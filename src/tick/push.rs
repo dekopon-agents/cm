@@ -660,6 +660,9 @@ pub fn begin(git: &dyn Git, checkout: &Path, campaign: &Path) -> crate::tick::Re
     if git.merge_attr(checkout, &segment)?.as_deref() != Some("union") {
         return Err(TickError::LedgerNotUnion { path: segment });
     }
+    // A torn append is cut before anything is committed: pushed, a union merge would give it a
+    // newline and leave an unreadable row on main. The caller holds the tick lock.
+    crate::tick::ledger::repair_torn_tail(campaign)?;
     let owned = checkout.join(OWNED_MARK).exists();
     if owned && Kept::load(checkout)?.is_some() {
         rebuild(git, checkout, campaign)?;
@@ -759,26 +762,15 @@ pub fn rebuild(git: &dyn Git, checkout: &Path, campaign: &Path) -> crate::tick::
         // The kept lines are saved before the reset and dropped only once pushed, so a rebuild
         // interrupted anywhere is finished by the next `begin`.
         let mut kept = Kept::load(checkout)?.unwrap_or_default();
-        union_into(&mut kept.ledger, ledger_lines(&ledger)?);
-        union_into(&mut kept.agents, whole_lines(&read_or_empty(&agents)?));
+        kept.ledger = with_occurrences(ledger_lines(&ledger)?, kept.ledger);
+        kept.agents = with_occurrences(whole_lines(&read_or_empty(&agents)?), kept.agents);
         kept.save(checkout)?;
         git.reset_to_origin(checkout)?;
         // Untracked segments survive a hard reset; their lines are in `kept`.
         let head = git.head(checkout)?;
         git.restore(checkout, &head, &[], &inside(checkout, &ledger))?;
-        let main_ledger: BTreeSet<String> = ledger_lines(&ledger)?.into_iter().collect();
-        let lost_ledger: Vec<String> = kept
-            .ledger
-            .into_iter()
-            .filter(|line| !main_ledger.contains(line))
-            .collect();
-        let main_agents: BTreeSet<String> =
-            whole_lines(&read_or_empty(&agents)?).into_iter().collect();
-        let lost_agents: Vec<String> = kept
-            .agents
-            .into_iter()
-            .filter(|line| !main_agents.contains(line))
-            .collect();
+        let lost_ledger = without(kept.ledger, ledger_lines(&ledger)?);
+        let lost_agents = without(kept.agents, whole_lines(&read_or_empty(&agents)?));
         for segment in crate::tick::ledger::append_lines(campaign, &lost_ledger)? {
             forced.push(inside(checkout, &campaign.join(segment)));
         }
@@ -863,14 +855,45 @@ impl Kept {
     }
 }
 
-/// Appends each of `lines` not already in `into`, in order.
-fn union_into(into: &mut Vec<String>, lines: Vec<String>) {
-    let mut seen: BTreeSet<String> = into.iter().cloned().collect();
+// Rows are compared as text with their occurrences counted: one intent can hold two identical
+// rows (a park, a retry, the same park again within one minute), and each one folds.
+fn counts(lines: &[String]) -> std::collections::BTreeMap<&str, usize> {
+    let mut counts = std::collections::BTreeMap::new();
     for line in lines {
-        if seen.insert(line.clone()) {
-            into.push(line);
+        *counts.entry(line.as_str()).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn with_occurrences(local: Vec<String>, saved: Vec<String>) -> Vec<String> {
+    let mut have: std::collections::BTreeMap<String, usize> = counts(&local)
+        .into_iter()
+        .map(|(line, n)| (line.to_owned(), n))
+        .collect();
+    let mut out = local;
+    for line in saved {
+        match have.get_mut(&line) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => out.push(line),
         }
     }
+    out
+}
+
+fn without(kept: Vec<String>, main: Vec<String>) -> Vec<String> {
+    let mut on_main: std::collections::BTreeMap<String, usize> = counts(&main)
+        .into_iter()
+        .map(|(line, n)| (line.to_owned(), n))
+        .collect();
+    kept.into_iter()
+        .filter(|line| match on_main.get_mut(line) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        })
+        .collect()
 }
 
 fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> crate::tick::Result<Option<T>> {
@@ -1457,6 +1480,44 @@ mod tests {
             scratch.on_main(&format!("{EPOCH}/CARD.md")).unwrap(),
             "card\n"
         );
+
+        // A killed record's torn receipt is cut before the recovery commit, so a coordinator
+        // ruling merged by union after it leaves every row readable.
+        {
+            let lock = tick_lock(&campaign);
+            let mut ledger = EffectLedger::open(&campaign, &lock).unwrap();
+            ledger.emitted(&clock(), &late, 5).unwrap();
+            ledger.park(&clock(), &late, "undecidable").unwrap();
+        }
+        begin(&system, &checkout, &campaign).unwrap();
+        let agent = scratch.clone("agent");
+        let ruled = scratch::campaign(&agent);
+        {
+            let lock = tick_lock(&ruled);
+            let mut ledger = EffectLedger::open(&ruled, &lock).unwrap();
+            ledger
+                .rule(&clock(), &late, crate::tick::ledger::Ruling::Retry)
+                .unwrap();
+            let segment = Path::new(EPOCH).join(ledger.active_segment());
+            commit_and_push(&system, &agent, &[segment], &[], "ruling").unwrap();
+        }
+        let segment = campaign.join(".cm/tick/effects-0001.jsonl");
+        scratch::append(
+            &segment,
+            "{\"row\":\"receipt\",\"at\":\"2026-11-22T18:00Z\",\"cyc",
+        );
+        let lock = tick_lock(&campaign);
+        begin(&system, &checkout, &campaign).unwrap();
+        let ledger = EffectLedger::open(&campaign, &lock).unwrap();
+        assert_eq!(
+            ledger.state(&late),
+            Some(IntentState::Open),
+            "the ruling folded in"
+        );
+        drop(lock);
+        let fresh = scratch.clone("fresh");
+        let on_main = EffectLedger::snapshot(&scratch::campaign(&fresh)).unwrap();
+        assert_eq!(on_main.rows(), ledger.rows(), "main reads back whole");
     }
 
     /// Real git, with a hook just before `reset_to_origin` and an optional kill just after it.
@@ -1709,6 +1770,58 @@ mod tests {
                 .contains("harvested"),
             "the harvester's row survives the rebuild"
         );
+
+        // Identical rows of one intent (park, retry, the same emission and park again in one
+        // minute) each survive the rebuild.
+        let repeat = scratch.dir.path().join("repeat");
+        let campaign = repeat.join(EPOCH);
+        ensure_checkout(&system, scratch.origin.to_str().unwrap(), &campaign).unwrap();
+        scratch::configure(&repeat);
+        let (twice, segment) = intend(&repeat, "01-a/u/twice");
+        let again = |first: bool| {
+            let lock = tick_lock(&campaign);
+            let mut ledger = EffectLedger::open(&campaign, &lock).unwrap();
+            if !first {
+                ledger
+                    .rule(&clock(), &twice, crate::tick::ledger::Ruling::Retry)
+                    .unwrap();
+            }
+            ledger.emitted(&clock(), &twice, 1).unwrap();
+            ledger.park(&clock(), &twice, "undecidable").unwrap();
+        };
+        again(true);
+        commit_and_push(
+            &system,
+            &repeat,
+            std::slice::from_ref(&segment),
+            &[],
+            "first",
+        )
+        .unwrap();
+        again(false);
+        fs::write(campaign.join("STATE.md"), "# State\n\nrepeat\n").unwrap();
+        system
+            .commit(&repeat, &[segment], &[rel("STATE.md")], "second")
+            .unwrap()
+            .unwrap();
+        let other = scratch.clone("repeat-other");
+        fs::write(
+            scratch::campaign(&other).join("STATE.md"),
+            "# State\n\nrepeat other\n",
+        )
+        .unwrap();
+        scratch::commit_all(&other, "other");
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        begin(&system, &repeat, &campaign).unwrap();
+        let ledger = EffectLedger::snapshot(&campaign).unwrap();
+        assert_eq!(ledger.state(&twice), Some(IntentState::Parked));
+        let parks = ledger
+            .rows()
+            .iter()
+            .filter(|row| matches!(row, crate::tick::ledger::LedgerRow::Parked { intent, .. } if *intent == twice))
+            .count();
+        assert_eq!(parks, 2);
+        assert!(!system.unpushed(&repeat).unwrap());
 
         // A checkout cm did not clone gets the error instead.
         let human = conflicting(&scratch, "human");

@@ -820,6 +820,11 @@ impl EffectLedger {
     }
 }
 
+// Only under the tick lock: it writes.
+pub(crate) fn repair_torn_tail(root: &Path) -> crate::tick::Result<()> {
+    load(&root.join(LEDGER_DIR), true).map(drop)
+}
+
 /// `push::rebuild`'s re-append (F3): each line, unparsed, goes to the active segment as one
 /// `write` and fsync, rolling segments as [`EffectLedger`]'s own appends do. Returns the
 /// segments it wrote, relative to the campaign folder.
