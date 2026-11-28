@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -7,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 use crate::tick::Result;
+use crate::tick::beat::Retirement;
 use crate::tick::proc::{Cmd, Exit, Proc, Ran, WHOLE_CAP};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -152,6 +154,7 @@ pub struct Ctx<'a> {
     clock: &'a dyn Clock,
     deadline: Cell<Instant>,
     checking: Cell<Duration>,
+    retirement: Cow<'a, Retirement>,
     timed_out: Cell<bool>,
 }
 
@@ -174,8 +177,14 @@ impl<'a> Ctx<'a> {
             clock: &SystemClock,
             deadline: Cell::new(now + budget.min(MAX_BUDGET)),
             checking: Cell::new(Duration::ZERO),
+            retirement: Cow::Owned(Retirement::default()),
             timed_out: Cell::new(false),
         }
+    }
+
+    pub(crate) fn with_retirement(mut self, retirement: &'a Retirement) -> Self {
+        self.retirement = Cow::Borrowed(retirement);
+        self
     }
 
     #[cfg(test)]
@@ -211,14 +220,15 @@ impl<'a> Ctx<'a> {
         self.timed_out.get()
     }
 
-    // gitsync calls this after each pull, so nothing of an earlier check is kept. The check's
-    // time, whatever its answer and also when it panics, is not the calling phase's.
+    // A fresh check's time belongs to the frame, even when the check panics.
     pub fn still_bound(&self) -> bool {
-        let _exempt = Exempt {
-            ctx: self,
-            started: self.clock.now(),
-        };
-        crate::tick::beat::bound(self.checkout, self.epoch, self.proc, self.env)
+        self.retirement.check(|| {
+            let _exempt = Exempt {
+                ctx: self,
+                started: self.clock.now(),
+            };
+            crate::tick::beat::bound(self.checkout, self.epoch, self.proc, self.env)
+        })
     }
 
     fn exempt(&self, took: Duration) {

@@ -64,8 +64,7 @@ fn push(ctx: &Ctx, report: &mut Report) {
             ctx,
             &["pull", "-q", "--rebase", "--autostash", "origin", "main"],
         ) {
-            // A successor's handoff that arrived with this pull retires this session: heartbeat.sh
-            // pushed nothing and said nothing.
+            // The frame remembers this answer even if origin becomes unreachable.
             if !ctx.still_bound() {
                 return;
             }
