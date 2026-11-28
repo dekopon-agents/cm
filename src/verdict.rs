@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::evidence::CampaignFile;
 use crate::forge::GithubRepo;
-use crate::host::{Host, stamp};
+use crate::host::{Host, instant, stamp};
 use crate::ledger::{
     QueueItem, add_queue_item, declared, evidence_dir, guard, item_heading, journal_line, one_line,
     read_existing,
@@ -1144,7 +1144,7 @@ pub fn record(
         return Ok(Outcome::refused(violations));
     };
     let verdict = block.verdict();
-    let at = stamp(host.now());
+    let now = host.now();
     let part_heads =
         fix_heads(verdicts.reviews.iter().filter(|review| {
             review.step == full && review.pr == pr && review.part.as_deref() == part
@@ -1230,7 +1230,7 @@ pub fn record(
     let report_file = CampaignFile::resolve(root, &copy).map_err(anyhow::Error::from)?;
     let recorded = Recorded {
         number,
-        at: at.clone(),
+        at: instant(now),
         step: full.clone(),
         reviewer: reviewer.map(str::to_owned),
         pr: pr.clone(),
@@ -1283,7 +1283,7 @@ pub fn record(
     }
     let journal = journal_line(
         root,
-        &at,
+        &stamp(now),
         &format!("review record {full} {id}: {verdict}"),
         &body,
     )?;
@@ -1293,7 +1293,7 @@ pub fn record(
             file: Some(report_file),
             ..Evidence::default()
         };
-        blocked = crate::commands::block_step(root, target, NON_CONVERGENCE, &at, &evidence)?;
+        blocked = crate::commands::block_step(root, target, NON_CONVERGENCE, now, &evidence)?;
     }
     let mut outcome = Outcome::default();
     outcome.line(format!(
@@ -1416,16 +1416,16 @@ pub fn cap_raise(
         outcome.violations = violations;
         return Ok(outcome);
     };
-    let at = stamp(host.now());
+    let now = host.now();
     verdicts.cap_raises.push(CapRaise {
         step: full.clone(),
         by,
         ruling: file.clone(),
-        at: at.clone(),
+        at: instant(now),
     });
     save(root, &verdicts)?;
     let (title, body, cap) = raise_entry(&verdicts.cap_raises, verdicts.cap_raises.len() - 1);
-    let journal = journal_line(root, &at, &title, &body)?;
+    let journal = journal_line(root, &stamp(now), &title, &body)?;
     outcome.line(format!(
         "{full}: review cap raised by {by} to {cap} passes by {file}"
     ));
@@ -1489,8 +1489,9 @@ fn journal_raises(root: &Path, verdicts: &Verdicts) -> Result<Vec<String>> {
     let mut written = Vec::new();
     for (index, raise) in raises.iter().enumerate() {
         let (title, body, _) = raise_entry(raises, index);
-        if !journal.contains(&crate::journal::entry(&raise.at, &title, Some(&body))) {
-            written.push(journal_line(root, &raise.at, &title, &body)?);
+        let stamp = crate::plan::instant(&raise.at).map_or_else(|| raise.at.clone(), stamp);
+        if !journal.contains(&crate::journal::entry(&stamp, &title, Some(&body))) {
+            written.push(journal_line(root, &stamp, &title, &body)?);
         }
     }
     Ok(written)
@@ -1577,7 +1578,7 @@ pub fn resolve(
             None
         }
     };
-    let at = stamp(host.now());
+    let now = host.now();
     let Some((key, logged)) = find(&mut verdicts, Some(&full), id) else {
         violations.push(Violation::new(
             &full,
@@ -1604,13 +1605,13 @@ pub fn resolve(
         return Ok(Outcome::refused(violations));
     };
     logged.resolution = Some(Resolution {
-        at: at.clone(),
+        at: instant(now),
         by: by.clone(),
     });
     save(root, &verdicts)?;
     let journal = journal_line(
         root,
-        &at,
+        &stamp(now),
         &format!("review resolve {full} {key}"),
         &format!("- by: {by}\n"),
     )?;
@@ -1748,7 +1749,7 @@ pub fn close_followup(host: &dyn Host, root: &Path, id: &str, by: &str) -> Resul
             return Ok(Outcome::refused(violations));
         }
     };
-    let at = stamp(host.now());
+    let now = host.now();
     let Some((key, logged)) = id
         .contains('.')
         .then(|| find(&mut verdicts, None, id))
@@ -1779,13 +1780,13 @@ pub fn close_followup(host: &dyn Host, root: &Path, id: &str, by: &str) -> Resul
         return Ok(Outcome::refused(violations));
     }
     logged.closed = Some(Closed {
-        at: at.clone(),
+        at: instant(now),
         by: by.trim().to_owned(),
     });
     save(root, &verdicts)?;
     let journal = journal_line(
         root,
-        &at,
+        &stamp(now),
         &format!("followups close {key}"),
         &format!("- by: {}\n", by.trim()),
     )?;

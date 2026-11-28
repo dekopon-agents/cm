@@ -15,7 +15,7 @@ use crate::forge::{
     TURN_READER_TIMEOUT, TagName, TurnRead, ci_green, read_remote_turn, read_session_context,
     reader_error,
 };
-use crate::host::{Host, stamp};
+use crate::host::{Host, instant, stamp};
 use crate::journal;
 use crate::limits::{TurnCommands, TurnProgram};
 use crate::outcome::{Outcome, Violation};
@@ -477,7 +477,7 @@ impl<'a> Run<'a> {
             reads,
             wanted: Vec::new(),
             planned: BTreeSet::new(),
-            at: stamp(now),
+            at: instant(now),
             units,
             dirty: BTreeSet::new(),
             moves: Vec::new(),
@@ -787,7 +787,7 @@ impl<'a> Run<'a> {
 
     fn pull(&mut self, url: &str, target: Option<&str>) -> Option<Read<PullRead>> {
         let fresh = self.last_read.get(url).filter(|read| {
-            read.at.parse::<jiff::Timestamp>().is_ok_and(|at| {
+            plan::instant(&read.at).is_some_and(|at| {
                 (jiff::SignedDuration::ZERO..PULL_MAX_AGE).contains(&self.now.duration_since(at))
             })
         });
@@ -2290,8 +2290,9 @@ fn run_sync(
             body.push('\n');
         }
         let title = format!("cm sync: {} move(s) from GitHub", run.moves.len());
-        journal::append(root, &journal::entry(&run.at, &title, Some(&body)))?;
-        outcome.field("journal", journal::heading(&run.at, &title));
+        let stamp = stamp(run.now);
+        journal::append(root, &journal::entry(&stamp, &title, Some(&body)))?;
+        outcome.field("journal", journal::heading(&stamp, &title));
     }
     if changed {
         store::write_json(&marker_path, &notified)?;

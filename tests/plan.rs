@@ -284,7 +284,7 @@ fn next_and_card_number_actions_with_the_same_commands() {
         (
             "Blocked",
             vec![
-                "5. `01-a/u/BLOCKED` blocked:until:epoch:WORKING since 2026-10-17T08:00Z; condition holds — `cm unblock 01-a/u/BLOCKED`",
+                "5. `01-a/u/BLOCKED` blocked:until:epoch:WORKING since 2026-10-17T08:00:00Z; condition holds — `cm unblock 01-a/u/BLOCKED`",
             ],
         ),
     ] {
@@ -341,6 +341,10 @@ fn base_unblock_marker_prevents_a_repeat_notification() {
     let host = at("2026-10-17T08:00:00Z");
     let c = campaign(&host);
     c.next_actions(&host);
+    let dir = c.root.join("01-a/u");
+    let mut unit = store::load_unit(&dir).unwrap();
+    unit.steps.get_mut("BLOCKED").unwrap().track.since = cm::host::stamp(host.now);
+    commands::write_unit(&dir, &unit).unwrap();
     let key = c.base_unblock_marker();
     let marker = c.root.join(".cm/unblock-notified.json");
     let before = fs::read(&marker).unwrap();
@@ -2021,7 +2025,7 @@ esac
 
     let (outcome, aged, args) = observe("aged", "2026-10-17T08:30:00Z");
     assert!(outcome.ok(), "{:?}", outcome.violations);
-    assert_eq!(aged.at, "2026-10-17T08:30Z");
+    assert_eq!(aged.at, "2026-10-17T08:30:00Z");
     assert_eq!(aged.ci_base.as_deref(), Some("new"));
     assert_eq!(aged.mergeable_state, Some("clean".to_owned().into()));
     assert_eq!(
@@ -3576,7 +3580,7 @@ fn withdrawing_a_watch_releases_advance_and_omits_it_from_next_json() {
     let journal = fs::read_to_string(c.root.join("JOURNAL.md")).unwrap();
     assert!(
         journal.ends_with(&cm::journal::entry(
-            at,
+            &cm::host::stamp(at.parse().unwrap()),
             &format!("watch {step}#1 withdrawn"),
             Some("- signal: \"log:old\"\n- reason: wrong signal\n"),
         )),
@@ -3608,7 +3612,7 @@ fn withdrawing_a_watch_releases_advance_and_omits_it_from_next_json() {
     let rendered = fs::read_to_string(c.root.join("01-a/u/STATE.md")).unwrap();
     assert!(
         rendered.contains(&format!(
-            "check#1: watch log:old by 2026-10-27T06:00Z, withdrawn {at}"
+            "check#1: watch log:old by 2026-10-27T06:00:00Z, withdrawn {at}"
         )),
         "{rendered}"
     );
@@ -3862,7 +3866,7 @@ fn editing_a_reopened_watch_does_not_reuse_its_old_resolution() {
     let journal = fs::read_to_string(c.root.join("JOURNAL.md")).unwrap();
     assert!(journal.ends_with(&cm::journal::entry(
         "2026-10-26T08:00Z", &format!("watch {step}#1 amended"),
-        Some("- old signal: \"log:old\"\n- new signal: \"metric:new\"\n- cleared stale resolution: 2026-10-26T08:00Z by 01-a/u/check/kickoff.md\n"),
+        Some("- old signal: \"log:old\"\n- new signal: \"metric:new\"\n- cleared stale resolution: 2026-10-26T08:00:00Z by 01-a/u/check/kickoff.md\n"),
     )), "{journal}");
     c.kickoff(step, "Go.\n");
     let unit = store::load_unit(&c.root.join("01-a/u")).unwrap();
@@ -4033,7 +4037,7 @@ fn state_watch_rows_preserve_the_base_wording_and_add_withdrawn() {
             "- check#1: watch log:open by 2026-10-29T06:00Z, open",
             "- check#2: watch log:resolved by 2026-10-29T06:00Z, resolved 2026-10-26T09:00Z by 01-a/u/check/kickoff.md",
             "- check#3: watch log:expired by 2026-10-27T06:00Z, expired: unresolved since 2026-10-27T07:00Z",
-            "- check#4: watch log:withdrawn by 2026-10-29T06:00Z, withdrawn 2026-10-28T07:00Z",
+            "- check#4: watch log:withdrawn by 2026-10-29T06:00:00Z, withdrawn 2026-10-28T07:00:00Z",
         ]
     );
 }
@@ -4229,7 +4233,7 @@ fn card_watch_withdrawals_are_visible_for_twenty_four_hours() {
     let state = fs::read_to_string(c.root.join("01-a/u/STATE.md")).unwrap();
     assert!(
         state.lines().any(|line| line
-            == "- check#1: watch log:withdrawn by 2026-10-29T06:00Z, withdrawn 2026-10-26T07:00Z"),
+            == "- check#1: watch log:withdrawn by 2026-10-29T06:00:00Z, withdrawn 2026-10-26T07:00:00Z"),
         "{state}"
     );
 }
@@ -4318,18 +4322,19 @@ fn card_watch_rows_are_short_and_only_show_relevant_live_watches() {
         .filter(|line| line.starts_with("- 01-a/u/live#"))
         .collect();
     assert_eq!(rows.len(), 3, "{card}");
-    assert!(rows[0].starts_with("- 01-a/u/live#3: open, deadline 2026-10-29T06:00Z; "));
-    assert!(rows[2].starts_with("- 01-a/u/live#2: withdrawn, deadline 2026-10-29T06:00Z; "));
+    assert!(rows[0].starts_with("- 01-a/u/live#3: open, deadline 2026-10-29T06:00:00Z; "));
+    assert!(rows[2].starts_with("- 01-a/u/live#2: withdrawn, deadline 2026-10-29T06:00:00Z; "));
     let preview = rows[0].split_once("; ").unwrap().1;
     assert_eq!(preview.chars().count(), 80);
     assert!(preview.ends_with('…'));
     assert!(
-        rows[1].starts_with("- 01-a/u/live#4: expired: unresolved, deadline 2026-10-27T06:00Z; ")
+        rows[1]
+            .starts_with("- 01-a/u/live#4: expired: unresolved, deadline 2026-10-27T06:00:00Z; ")
     );
     let state = fs::read_to_string(c.root.join("01-a/u/STATE.md")).unwrap();
     assert!(state.contains(&"界".repeat(200)), "{state}");
     assert!(
-        state.contains("resolved 2026-10-26T08:00Z by 01-a/u/live/kickoff.md"),
+        state.contains("resolved 2026-10-26T08:00:00Z by 01-a/u/live/kickoff.md"),
         "{state}"
     );
     fs::remove_file(&read).unwrap();
@@ -4345,7 +4350,7 @@ fn card_watch_rows_are_short_and_only_show_relevant_live_watches() {
     assert!(
         reopened
             .lines()
-            .any(|line| line.starts_with("- 01-a/u/live#1: open, deadline 2026-10-29T06:00Z; ")),
+            .any(|line| line.starts_with("- 01-a/u/live#1: open, deadline 2026-10-29T06:00:00Z; ")),
         "{reopened}"
     );
 }
@@ -4751,7 +4756,7 @@ fn blocked_until_epoch_reads_crlf_and_requires_an_exact_closing_delimiter() {
         assert_eq!(
             blocked.trim(),
             format!(
-                "1. `{target}` blocked:until:epoch:WORKING since 2026-10-17T08:00Z; condition {} — `{}`",
+                "1. `{target}` blocked:until:epoch:WORKING since 2026-10-17T08:00:00Z; condition {} — `{}`",
                 if met { "holds" } else { "does not hold" },
                 if met {
                     format!("cm unblock {target}")
@@ -5562,7 +5567,7 @@ esac"#
         Some(
             format!(
                 "Actionable: {shared} (oldest: {})",
-                cm::host::stamp(old.now)
+                cm::host::instant(old.now)
             )
             .as_str()
         )
@@ -5741,7 +5746,7 @@ fn the_attempt_stall_clock_is_the_steps_own_since_so_unblock_resets_it_and_a_rec
     let stalled = stalled.fields["stalled"].as_array().unwrap();
     assert_eq!(stalled.len(), 1, "{stalled:?}");
     assert_eq!(stalled[0]["target"], STEP);
-    assert_eq!(stalled[0]["since"], "2026-11-22T15:00Z");
+    assert_eq!(stalled[0]["since"], "2026-11-22T15:00:00Z");
 }
 
 #[cfg(unix)]
@@ -5850,7 +5855,7 @@ fn a_restart_after_a_takeover_resets_the_attempt_stall_clock() {
         fresh.fields["stalled"]
     );
     let later = plan::next_at(&c.root, None, None, at("2026-11-22T18:30:00Z").now).unwrap();
-    assert_eq!(later.fields["stalled"][0]["since"], "2026-11-22T16:10Z");
+    assert_eq!(later.fields["stalled"][0]["since"], "2026-11-22T16:10:00Z");
 }
 
 #[cfg(unix)]
@@ -5905,7 +5910,7 @@ fn on_a_reader_lane_an_unblock_after_the_last_turn_resets_the_attempt_stall_cloc
         quiet.fields["stalled"]
     );
     let later = plan::next_at(&c.root, None, None, at("2026-11-23T17:30:00Z").now).unwrap();
-    assert_eq!(later.fields["stalled"][0]["since"], "2026-11-23T15:00Z");
+    assert_eq!(later.fields["stalled"][0]["since"], "2026-11-23T15:00:00Z");
 }
 
 #[cfg(unix)]
@@ -6201,7 +6206,7 @@ esac
                 stall["since"].as_str().unwrap()
             ))
             .collect::<Vec<_>>(),
-        [(UNCONFIGURED, "2026-11-22T19:00Z")]
+        [(UNCONFIGURED, "2026-11-22T19:00:00Z")]
     );
 
     let act = coordinator_cm(&c, &["next", "--act"]).output().unwrap();
@@ -6223,7 +6228,7 @@ esac
     assert_eq!(
         lines.next(),
         Some(
-            "turn-ended 01-a/u/wrong-repo: thread wrong-repo completed 2026-11-23T03:30Z, no PR — `turn-logs wrong-repo --turn-id latest-turn`"
+            "turn-ended 01-a/u/wrong-repo: thread wrong-repo completed 2026-11-23T03:30:00Z, no PR — `turn-logs wrong-repo --turn-id latest-turn`"
         )
     );
     assert!(
@@ -6282,7 +6287,7 @@ esac
             .iter()
             .find(|stall| stall["target"] == target)
             .unwrap();
-        assert_eq!(stall["since"], "2026-11-23T03:25Z");
+        assert_eq!(stall["since"], "2026-11-23T03:25:00Z");
     }
     let actions = next.fields["actionable"].as_array().unwrap();
     let ended: Vec<_> = actions
@@ -6291,7 +6296,7 @@ esac
         .collect();
     assert_eq!(ended.len(), 2);
     assert_eq!(ended[1]["target"], FOREIGN_PR);
-    assert_eq!(ended[1]["since"], "2026-11-23T03:30Z");
+    assert_eq!(ended[1]["since"], "2026-11-23T03:30:00Z");
 
     attempt_action(
         &later,
@@ -6310,7 +6315,7 @@ esac
         .iter()
         .find(|stall| stall["target"] == FOREIGN_PR)
         .expect("ended Codex attempt still has an age stall");
-    assert_eq!(stale["since"], "2026-11-23T03:25Z");
+    assert_eq!(stale["since"], "2026-11-23T03:25:00Z");
     assert!(
         !next.fields["actionable"]
             .as_array()
@@ -6467,7 +6472,7 @@ fn launchable_steps_are_actions_on_the_predicate_next_lists_them_by() {
         launchable,
         [(
             "01-a/u/gate".to_owned(),
-            "2026-11-22T10:00Z".to_owned(),
+            "2026-11-22T10:00:00Z".to_owned(),
             "cm launch 01-a/u/gate --worktree '<worktree-path>'".to_owned()
         )]
     );
@@ -6478,7 +6483,7 @@ fn launchable_steps_are_actions_on_the_predicate_next_lists_them_by() {
         actions_of(&c, now, "launchable-not-launched"),
         [(
             "01-a/u/next".to_owned(),
-            "2026-11-22T12:00Z".to_owned(),
+            "2026-11-22T12:00:00Z".to_owned(),
             "cm launch 01-a/u/next".to_owned()
         )]
     );
@@ -6853,7 +6858,7 @@ fn stale_blocks_held_unblocks_and_expired_watches_owe_their_moves() {
         actions_of(&c, now, "stale-block"),
         [(
             "01-a/u/stuck".to_owned(),
-            "2026-11-21T10:00Z".to_owned(),
+            "2026-11-21T10:00:00Z".to_owned(),
             "cm unblock 01-a/u/stuck --evidence '<unblock-evidence-file>'".to_owned()
         )]
     );
@@ -6864,7 +6869,7 @@ fn stale_blocks_held_unblocks_and_expired_watches_owe_their_moves() {
         actions_of(&c, now, "unblock-now"),
         [(
             "01-a/u/held".to_owned(),
-            "2026-11-21T10:00Z".to_owned(),
+            "2026-11-21T10:00:00Z".to_owned(),
             "cm unblock 01-a/u/held".to_owned()
         )]
     );
@@ -6898,7 +6903,7 @@ fn stale_blocks_held_unblocks_and_expired_watches_owe_their_moves() {
         actions_of(&c, now, "expired-watch"),
         [(
             PROBE.to_owned(),
-            "2026-11-21T12:00Z".to_owned(),
+            "2026-11-21T12:00:00Z".to_owned(),
             format!("cm watch {PROBE} resolve 1 --evidence '<watch-evidence-file>'")
         )]
     );
@@ -8416,11 +8421,11 @@ fn card_guarantee_lines_name_the_oldest_of_each_wait() {
         lines,
         [
             "Deployed in 24 h: 1 (last: 2026-11-22T08:00Z)",
-            "Oldest open code card: 01-a/u/open since 2026-11-22T08:00Z",
+            "Oldest open code card: 01-a/u/open since 2026-11-22T08:00:00Z",
             "Oldest merge-ready: —",
             "Oldest unreleased merge: 01-a/u/one since 2026-11-22T09:00:00Z",
             "Oldest undeployed tag: gadget@1.0.0 since 2026-11-22T08:00Z",
-            "Launchable at sync: 1 (oldest: 2026-11-22T08:00Z)",
+            "Launchable at sync: 1 (oldest: 2026-11-22T08:00:00Z)",
         ],
         "{card}"
     );

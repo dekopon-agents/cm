@@ -297,7 +297,7 @@ fn merged_releases_accept_a_descendant_merge_sha() {
         let mut expected = before.clone();
         expected.steps.get_mut("1.0.0").unwrap().track.evidence.sha = Some(second.clone());
         expected.history.push(cm::state::Move {
-            at: "2026-10-08T08:00Z".into(),
+            at: "2026-10-08T08:00:00Z".into(),
             target: step.into(),
             from: Phase::Merged,
             to: Phase::Merged,
@@ -441,7 +441,7 @@ fn github_merge_time_appears_in_state_and_close_accounting() {
         assert_eq!(unit.schema, cm::state::SCHEMA);
         let track = &unit.steps["BUILD"].track;
         assert_eq!(track.evidence.merged_at.as_deref(), merged_at);
-        assert_eq!(track.since, cm::host::stamp(later.now()));
+        assert_eq!(track.since, cm::host::instant(later.now()));
         let shown = merged_at.unwrap_or(&track.since);
         let state = fs::read_to_string(c.root.join("01-first/alpha/STATE.md")).unwrap();
         let row = state
@@ -543,7 +543,7 @@ fn close_counts_real_release_remerges_once_and_preserves_the_original_pr_time() 
     assert_eq!(
         fs::read_to_string(c.root.join("JOURNAL.md")).unwrap(),
         format!(
-            "{journal}\n## 2026-10-09T08:00Z — cm close\n\n- sealed: unit init, launch and advance refuse from here; the journal stays open for follow-up observations\n- merged: {step} at {}\n- merged: {step} at 2026-10-09T08:00Z\n",
+            "{journal}\n## 2026-10-09T08:00Z — cm close\n\n- sealed: unit init, launch and advance refuse from here; the journal stays open for follow-up observations\n- merged: {step} at {}\n- merged: {step} at 2026-10-09T08:00:00Z\n",
             lifecycle_fixture::MERGED_AT
         ),
     );
@@ -1064,7 +1064,7 @@ fn close_requires_an_outcome_for_every_admitted_idea() {
         format!(
             "{before}\n{}",
             cm::journal::entry(
-                closed.fields["closed"].as_str().unwrap(),
+                &cm::host::stamp(closed.fields["closed"].as_str().unwrap().parse().unwrap()),
                 "cm close",
                 Some(
                     "- sealed: unit init, launch and advance refuse from here; the journal stays open for follow-up observations\n- idea: IDEA-9003 partial to unassigned\n- idea: IDEA-9001 deferred to unassigned\n"
@@ -1146,7 +1146,7 @@ fn close_journals_every_outcome_word_and_target() {
     let closed = commands::close(&cm::host::System, &c.root).unwrap();
     assert!(closed.ok(), "{:?}", closed.violations);
     let entry = cm::journal::entry(
-        closed.fields["closed"].as_str().unwrap(),
+        &cm::host::stamp(closed.fields["closed"].as_str().unwrap().parse().unwrap()),
         "cm close",
         Some(
             "- sealed: unit init, launch and advance refuse from here; the journal stays open for follow-up observations\n- idea: IDEA-9005 landed\n- idea: IDEA-9004 cancelled\n- idea: IDEA-9003 superseded by IDEA-9005\n- idea: IDEA-9002 partial to unassigned\n- idea: IDEA-9001 deferred to unassigned\n",
@@ -1189,7 +1189,7 @@ fn close_looks_up_the_outcome_for_this_epoch_in_history() {
         format!(
             "{before}\n{}",
             cm::journal::entry(
-                closed.fields["closed"].as_str().unwrap(),
+                &cm::host::stamp(closed.fields["closed"].as_str().unwrap().parse().unwrap()),
                 "cm close",
                 Some(
                     "- sealed: unit init, launch and advance refuse from here; the journal stays open for follow-up observations\n- idea: IDEA-9001 deferred to unassigned\n"
@@ -1212,7 +1212,7 @@ fn close_with_unconfigured_ideas_keeps_lint_clean_and_the_existing_journal_shape
         format!(
             "{before}\n{}",
             cm::journal::entry(
-                closed.fields["closed"].as_str().unwrap(),
+                &cm::host::stamp(closed.fields["closed"].as_str().unwrap().parse().unwrap()),
                 "cm close",
                 Some(
                     "- sealed: unit init, launch and advance refuse from here; the journal stays open for follow-up observations\n"
@@ -1246,7 +1246,7 @@ fn close_without_an_ideas_key_keeps_the_existing_journal_shape() {
             format!(
                 "{before}\n{}",
                 cm::journal::entry(
-                    closed.fields["closed"].as_str().unwrap(),
+                    &cm::host::stamp(closed.fields["closed"].as_str().unwrap().parse().unwrap()),
                     "cm close",
                     Some(
                         "- sealed: unit init, launch and advance refuse from here; the journal stays open for follow-up observations\n"
@@ -1348,7 +1348,7 @@ fn close_seals_the_campaign() {
     assert!(closed.ok(), "{:#?}", closed.violations);
     assert_eq!(
         store::load_campaign(&c.root).unwrap().closed.as_deref(),
-        Some("2026-10-15T18:00Z")
+        Some("2026-10-15T18:00:00Z")
     );
     let journal = fs::read_to_string(c.root.join("JOURNAL.md")).unwrap();
     assert!(journal.contains("## 2026-10-15T18:00Z — cm close\n"));
