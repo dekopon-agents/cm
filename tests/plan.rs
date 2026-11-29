@@ -9512,9 +9512,11 @@ impl WorkerPrFixture {
     const BRANCH: &str = "feature/worker";
 
     fn new() -> Self {
-        let host = Fake {
-            now: Timestamp::now(),
-        };
+        Self::launch_at(Timestamp::now())
+    }
+
+    fn launch_at(now: Timestamp) -> Self {
+        let host = Fake { now };
         let campaign = campaign(&host);
         let head = git(
             &campaign.root,
@@ -9522,7 +9524,7 @@ impl WorkerPrFixture {
         );
         assert!(head.contains("worker head"));
         let head = git(&campaign.root, &["rev-parse", "HEAD"]);
-        let (claim, receipt) = Self::launch_worker(&campaign, Self::STEP, Self::PR, &head);
+        let (claim, receipt) = Self::launch_worker(&host, &campaign, Self::STEP, Self::PR, &head);
         let gh = support::FakeGh::new(
             r#"printf '%s\n' "$*" >>"$FAKE_GH/calls"
 case "$*" in
@@ -9550,16 +9552,14 @@ esac"#,
     }
 
     fn launch_worker(
+        host: &Fake,
         campaign: &Campaign,
         step: &str,
         pr: &str,
         head: &str,
     ) -> (String, serde_json::Value) {
-        let host = Fake {
-            now: Timestamp::now(),
-        };
         let target = parse_target(step, true).unwrap();
-        assert!(declare_work(&host, campaign, step, Lane::Codex, &[], Work::Code).ok());
+        assert!(declare_work(host, campaign, step, Lane::Codex, &[], Work::Code).ok());
         campaign.kickoff(
             step,
             &format!(
@@ -9568,7 +9568,7 @@ esac"#,
             ),
         );
         let launched = commands::launch_remote(
-            &host,
+            host,
             &campaign.root,
             &target,
             Some(&campaign.root),
@@ -10074,11 +10074,18 @@ fn worker_pr_verification_and_precedence_follow_the_live_attempt() {
         ),
     ];
     for (pr, attempt, expected, synced_phase) in cases {
-        let f = F::new();
-        let host = Fake {
-            now: Timestamp::now(),
+        let stalled = attempt == "newer admitted, stalled";
+        let now = Timestamp::now();
+        let launched_at = if stalled {
+            now - jiff::SignedDuration::from_hours(3)
+        } else {
+            now
         };
+        let f = F::launch_at(launched_at);
         let branch = || {
+            let host = Fake {
+                now: Timestamp::now(),
+            };
             for act in [
                 Act::Begin {
                     kind: "branch".to_owned(),
@@ -10157,21 +10164,7 @@ fn worker_pr_verification_and_precedence_follow_the_live_attempt() {
             "current" => branch(),
             _ => unreachable!(),
         }
-        let actions = if attempt == "newer admitted, stalled" {
-            plan::next_at(
-                &f.campaign.root,
-                None,
-                None,
-                host.now + jiff::SignedDuration::from_hours(3),
-            )
-            .unwrap()
-            .fields["actionable"]
-                .as_array()
-                .unwrap()
-                .clone()
-        } else {
-            f.actions()
-        };
+        let actions = f.actions();
         let kinds: Vec<_> = actions
             .iter()
             .map(|action| action["kind"].as_str().unwrap())
@@ -10198,6 +10191,28 @@ fn worker_pr_verification_and_precedence_follow_the_live_attempt() {
                 "{rendered}"
             );
         }
+        if stalled {
+            let (code, claimed) = f.json(&[
+                "attempt",
+                F::STEP,
+                "claim",
+                "--expect",
+                "1",
+                "--coordinator",
+                "session_other",
+            ]);
+            assert_eq!(code, Some(0), "{claimed}");
+            let actions = f.actions();
+            let kinds: Vec<_> = actions
+                .iter()
+                .map(|action| action["kind"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                kinds,
+                ["stalled-attempt", "earlier-coordinator"],
+                "{actions:?}"
+            );
+        }
         let (code, synced) = f.json(&["sync"]);
         assert_eq!(code, Some(0), "{pr}/{attempt}: {synced}");
         assert_eq!(state(&f.campaign, F::STEP), synced_phase, "{pr}/{attempt}");
@@ -10219,11 +10234,19 @@ fn worker_pr_reads_share_a_pr_cache_and_a_deadline_across_steps() {
         f.deliver(&receipt);
     }
     assert_eq!(f.receipt_paths().len(), 4);
+    let host = Fake {
+        now: Timestamp::now(),
+    };
     for number in 8..=10 {
         let step = format!("01-a/u/worker-{number}");
         let pr = format!("https://github.com/o/r/pull/{number}");
-        let (claim, receipt) =
-            F::launch_worker(&f.campaign, &step, &pr, f.receipt["head"].as_str().unwrap());
+        let (claim, receipt) = F::launch_worker(
+            &host,
+            &f.campaign,
+            &step,
+            &pr,
+            f.receipt["head"].as_str().unwrap(),
+        );
         f.deliver_with(&receipt, &claim);
     }
     assert_eq!(
