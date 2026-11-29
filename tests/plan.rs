@@ -5600,6 +5600,7 @@ esac"#
         Act::End {
             outcome: cm::state::AttemptOutcome::Unknown,
             file: None,
+            at: None,
         },
     );
     attempt_action(
@@ -5836,6 +5837,7 @@ fn a_restart_after_a_takeover_resets_the_attempt_stall_clock() {
         Act::End {
             outcome: cm::state::AttemptOutcome::Unknown,
             file: None,
+            at: None,
         },
     );
     attempt_action(
@@ -6306,6 +6308,7 @@ esac
         Act::End {
             outcome: cm::state::AttemptOutcome::Unknown,
             file: None,
+            at: None,
         },
     );
     let next = plan::next_at(&c.root, None, None, later.now).unwrap();
@@ -6518,6 +6521,7 @@ fn an_ended_attempt_names_the_move_its_outcome_allows() {
             Act::End {
                 outcome,
                 file: None,
+                at: None,
             },
         );
         claims.insert(step, claim);
@@ -6547,6 +6551,7 @@ fn an_ended_attempt_names_the_move_its_outcome_allows() {
         Act::End {
             outcome: AttemptOutcome::Unknown,
             file: None,
+            at: None,
         },
     );
     // An attempt that ended complete with its PR recorded owes nothing here.
@@ -9224,6 +9229,7 @@ fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
                 Act::End {
                     outcome: cm::state::AttemptOutcome::Complete,
                     file: None,
+                    at: None,
                 },
             );
         }
@@ -9928,6 +9934,7 @@ fn worker_pr_attachment_survives_restarts_and_replay() {
         Act::End {
             outcome: cm::state::AttemptOutcome::Complete,
             file: None,
+            at: None,
         },
     ] {
         attempt_action(&host, &f.campaign, F::STEP, Some(&f.claim), act);

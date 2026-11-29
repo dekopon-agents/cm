@@ -133,7 +133,16 @@ fn end(
     outcome: AttemptOutcome,
     file: Option<PathBuf>,
 ) -> Outcome {
-    act(host, root, claim, Act::End { outcome, file })
+    act(
+        host,
+        root,
+        claim,
+        Act::End {
+            outcome,
+            file,
+            at: None,
+        },
+    )
 }
 
 /// Claims the attempt for `coordinator`, returning the new claim token on success.
@@ -575,7 +584,21 @@ fn restart_archives_unknown_and_dispatches_under_the_same_claim_and_cap() {
             rules(&restart(&host, &c.root, &token, None)),
             vec!["attempt-restart"]
         );
-        assert!(end(&host, &c.root, &token, AttemptOutcome::Unknown, None).ok());
+        let ended = act(
+            &host,
+            &c.root,
+            &token,
+            Act::End {
+                outcome: AttemptOutcome::Unknown,
+                file: None,
+                at: Some("2026-10-19T09:00:00Z".into()),
+            },
+        );
+        assert!(ended.ok(), "{:?}", ended.violations);
+        assert_eq!(
+            ended.fields["attempt"]["ended"]["reported"],
+            "2026-10-19T09:00:00Z"
+        );
         let before = status(&host, &c.root).fields["attempt"].clone();
         let journal = fs::read_to_string(c.root.join("JOURNAL.md")).unwrap();
         let notes = note(&c, "relane.md");
@@ -606,6 +629,7 @@ fn restart_archives_unknown_and_dispatches_under_the_same_claim_and_cap() {
             AttemptOutcome::Relaned
         );
         assert!(archived.ended.as_ref().unwrap().evidence.is_some());
+        assert!(archived.ended.as_ref().unwrap().reported.is_none());
         assert_eq!(
             fs::read_to_string(c.root.join("JOURNAL.md"))
                 .unwrap()
@@ -1275,6 +1299,173 @@ fn every_cm_written_state_time_has_second_precision() {
     timestamp_writes::gated(&recorded);
     timestamp_writes::escalation(&recorded);
     timestamp_writes::dispatch(&began);
+}
+
+#[test]
+fn reported_end_is_optional_and_bounded_by_the_first_began_and_the_command_clock() {
+    let launch_time = at("2026-10-08T07:03:55Z");
+    let later_action = at("2026-10-08T07:05:02Z");
+    let host = at("2026-10-08T07:05:12Z");
+    let first = Some("2026-10-08T07:04:20Z");
+    let legacy = Some("2026-10-08T07:04Z");
+    let cases = [
+        (
+            "UTC normalization to seconds",
+            first,
+            Some("2026-10-08T09:04:43.125+02:00"),
+            Ok(Some("2026-10-08T07:04:43Z")),
+        ),
+        ("optional flag", first, None, Ok(None)),
+        ("equal to first began", first, first, Ok(first)),
+        (
+            "equal to now",
+            first,
+            Some("2026-10-08T07:05:12Z"),
+            Ok(Some("2026-10-08T07:05:12Z")),
+        ),
+        (
+            "inside legacy minute",
+            legacy,
+            Some("2026-10-08T07:04:01Z"),
+            Ok(Some("2026-10-08T07:04:01Z")),
+        ),
+        (
+            "after legacy minute",
+            legacy,
+            Some("2026-10-08T07:05:01Z"),
+            Ok(Some("2026-10-08T07:05:01Z")),
+        ),
+        (
+            "no began lower bound",
+            None,
+            Some("2026-10-08T07:03:54Z"),
+            Ok(Some("2026-10-08T07:03:54Z")),
+        ),
+        (
+            "before first began",
+            first,
+            Some("2026-10-08T07:04:19Z"),
+            Err("earlier"),
+        ),
+        (
+            "before legacy minute",
+            legacy,
+            Some("2026-10-08T07:03:59Z"),
+            Err("earlier"),
+        ),
+        (
+            "future in the same second",
+            first,
+            Some("2026-10-08T07:05:12.001Z"),
+            Err("later"),
+        ),
+        (
+            "future without began",
+            None,
+            Some("2026-10-08T07:05:13Z"),
+            Err("later"),
+        ),
+        ("unparsable", first, Some("tomorrow"), Err("RFC 3339")),
+        (
+            "caller input missing seconds",
+            first,
+            legacy,
+            Err("RFC 3339"),
+        ),
+        (
+            "caller offset missing colon",
+            first,
+            Some("2026-10-08T09:04:43+0200"),
+            Err("RFC 3339"),
+        ),
+    ];
+    for (case, began, given, expected) in cases {
+        let c = campaign(&launch_time);
+        let token = launched(&launch_time, &c, None);
+        if let Some(began) = began {
+            let start = at(began);
+            if cm::host::is_stamp(began) {
+                historical_pending_thread(&start, &c);
+            } else {
+                assert!(begin(&start, &c.root, &token, "thread").ok());
+            }
+            assert!(record(&start, &c.root, &token, "thread", "thread-abc").ok());
+            assert!(begin(&later_action, &c.root, &token, "turn").ok());
+            assert!(record(&later_action, &c.root, &token, "turn", "turn-abc").ok());
+        }
+
+        let before = c.files();
+        let result = act(
+            &host,
+            &c.root,
+            &token,
+            Act::End {
+                outcome: AttemptOutcome::Complete,
+                file: None,
+                at: given.map(str::to_owned),
+            },
+        );
+        match expected {
+            Ok(reported) => {
+                assert!(result.ok(), "{case}: {:?}", result.violations);
+                let ended = &result.fields["attempt"]["ended"];
+                assert_eq!(ended["at"], "2026-10-08T07:05:12Z", "{case}");
+                assert_eq!(
+                    ended.get("reported"),
+                    reported.map(Value::from).as_ref(),
+                    "{case}"
+                );
+                let dir = c.root.join("01-a/u");
+                let path = store::state_path(&dir);
+                let state = fs::read(&path).unwrap();
+                let json: Value = store::read_json(&path).unwrap();
+                assert_eq!(&json["steps"]["S1"]["attempt"]["ended"], ended, "{case}");
+                let unit = store::load_unit(&dir).unwrap();
+                commands::write_unit(&dir, &unit).unwrap();
+                assert_eq!(fs::read(&path).unwrap(), state, "{case}");
+                let lint = cm::lint::lint_at(&c.root, host.now()).unwrap();
+                assert!(lint.ok(), "{case}: {:?}", lint.violations);
+            }
+            Err(reason) => {
+                assert_eq!(rules(&result), ["attempt-end-at"], "{case}");
+                assert!(
+                    result.violations[0].message.contains(reason),
+                    "{case}: {:?}",
+                    result.violations
+                );
+                assert_eq!(c.files(), before, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reported_end_survives_a_second_sync_without_changes() {
+    let host = at("2026-10-08T07:05:12Z");
+    let c = campaign(&host);
+    let token = launched(&host, &c, None);
+    let result = act(
+        &host,
+        &c.root,
+        &token,
+        Act::End {
+            outcome: AttemptOutcome::Complete,
+            file: None,
+            at: Some("2026-10-08T07:04:57Z".into()),
+        },
+    );
+    assert!(result.ok(), "{:?}", result.violations);
+    let path = store::state_path(&c.root.join("01-a/u"));
+    let bytes = fs::read(&path).unwrap();
+    let forge = FakeForge::default();
+    assert!(sync::sync(&host, &forge, &c.root).unwrap().ok());
+    git(&c.root, &["add", "."]);
+    git(&c.root, &["commit", "-qm", "first sync"]);
+    let later = at("2026-10-08T07:05:13Z");
+    assert!(sync::sync(&later, &forge, &c.root).unwrap().ok());
+    assert_eq!(git(&c.root, &["status", "--porcelain"]), "");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(cm::lint::lint_at(&c.root, later.now()).unwrap().ok());
 }
 
 #[test]

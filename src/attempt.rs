@@ -43,6 +43,7 @@ pub enum Act {
     End {
         outcome: AttemptOutcome,
         file: Option<PathBuf>,
+        at: Option<String>,
     },
 }
 
@@ -190,6 +191,46 @@ pub(crate) fn session_label(value: &str) -> String {
 
 fn launch_metadata(kind: &str) -> bool {
     matches!(kind, "branch" | "repo")
+}
+
+fn reported_end_at(text: &str, attempt: &Attempt, now: Timestamp) -> Result<String, &'static str> {
+    const FORMAT: &str = "--at must be an RFC 3339 timestamp";
+    // Jiff's Temporal parser also accepts reduced precision and ISO 8601 offsets.
+    let Some((datetime, suffix)) = text.as_bytes().split_at_checked(19) else {
+        return Err(FORMAT);
+    };
+    if datetime[4] != b'-'
+        || datetime[7] != b'-'
+        || !matches!(datetime[10], b'T' | b't')
+        || datetime[13] != b':'
+        || datetime[16] != b':'
+    {
+        return Err(FORMAT);
+    }
+    let offset = if let Some(fraction) = suffix.strip_prefix(b".") {
+        let digits = fraction
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        &fraction[digits..]
+    } else {
+        suffix
+    };
+    if !matches!(offset, [b'Z' | b'z'] | [b'+' | b'-', _, _, b':', _, _]) {
+        return Err(FORMAT);
+    }
+    let end: Timestamp = text.parse().map_err(|_| FORMAT)?;
+    if end > now {
+        return Err("--at is later than now");
+    }
+    if let Some(first) = attempt.actions.first() {
+        let began = crate::plan::instant(&first.began)
+            .ok_or("the attempt's first began time cannot be read")?;
+        if end < began {
+            return Err("--at is earlier than the attempt's first began time");
+        }
+    }
+    Ok(instant(end))
 }
 
 /// Read launch metadata from this attempt only. A newer unfinished record must not revive
@@ -746,6 +787,7 @@ pub(crate) fn attempt_with_dispatch(
     let mut turn_at = None;
     let mut request = None;
     let mut rejection = None;
+    let mut reported = None;
     let ended = attempt.ended.is_some();
     let title = match act {
         Act::Status => None,
@@ -1034,7 +1076,17 @@ pub(crate) fn attempt_with_dispatch(
                 .as_ref()
                 .map(|reason| format!("{} {kind} request {request} rejected: {reason}", attempt.id))
         }
-        Act::End { outcome, .. } => {
+        Act::End {
+            outcome,
+            at: reported_at,
+            ..
+        } => {
+            if let Some(text) = reported_at {
+                match reported_end_at(text, &attempt, now) {
+                    Ok(end) => reported = Some(end),
+                    Err(reason) => violations.push(Violation::new(&full, "attempt-end-at", reason)),
+                }
+            }
             if unresolved_dispatch {
                 violations.push(Violation::new(
                     &full,
@@ -1104,6 +1156,7 @@ pub(crate) fn attempt_with_dispatch(
         Act::Restart { lane, .. } => {
             attempt.ended = Some(Ended {
                 at: at.clone(),
+                reported: None,
                 outcome: AttemptOutcome::Relaned,
                 evidence: evidence
                     .clone()
@@ -1168,6 +1221,7 @@ pub(crate) fn attempt_with_dispatch(
         Act::End { outcome, .. } => {
             attempt.ended = Some(Ended {
                 at: at.clone(),
+                reported,
                 outcome: *outcome,
                 evidence: evidence.clone(),
             })
