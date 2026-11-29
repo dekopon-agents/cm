@@ -1094,6 +1094,115 @@ fn next_act_keeps_exit_0_with_nothing_to_act_on_and_1_with_an_action() {
     assert_eq!(json(&act)["ok"], true);
 }
 
+#[test]
+fn next_act_verification_keeps_available_rows_when_forge_evidence_is_missing() {
+    use cm::state::Phase;
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let step = "01-a/u/s";
+    let url = "https://github.com/example/project/pull/7";
+    let head = "a".repeat(40);
+    let base = "b".repeat(40);
+    let args = ["--json", "next", "--act", "--verify"];
+    assert!(cm(root, &["init"]).status.success());
+    assert_eq!(cm(root, &["next", "--verify"]).status.code(), Some(2));
+    assert_eq!(
+        cm(root, &["next", "--act", "--verify", "--lane", "codex"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        json(&cm(root, &args))["queue_observation"]["status"],
+        "complete"
+    );
+    assert!(
+        cm(root, &["init", step, "--lane", "codex"])
+            .status
+            .success()
+    );
+    let unit = root.join("01-a/u");
+    let mut state = cm::store::load_unit(&unit).unwrap();
+    let track = &mut state.steps.get_mut("s").unwrap().track;
+    track.state = Phase::PrOpen;
+    track.evidence.pr = Some(url.to_owned());
+    track.evidence.sha = Some(head.clone());
+    cm::commands::write_unit(&unit, &state).unwrap();
+    let sources = |report: &Value| -> Vec<String> {
+        report["queue_observation"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| issue["source"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let missing = json(&cm(root, &args));
+    assert_eq!(
+        sources(&missing),
+        ["forge-pull", "pull-observation-missing"]
+    );
+    assert_eq!(
+        missing["actionable"],
+        json(&cm(root, &["--json", "next", "--act"]))["actionable"]
+    );
+
+    let cached = cm::plan::pulls_path(root);
+    fs::write(&cached, "{\"bad\": {}}").unwrap();
+    let bad = json(&cm(root, &args));
+    assert_eq!(
+        sources(&bad),
+        [
+            "forge-pull",
+            "pull-ledger-unreadable",
+            "pull-observation-missing"
+        ]
+    );
+
+    let snapshot = json!({url: {"at": "2026-11-29T21:00Z", "target": step, "head": head,
+        "base": base, "head_ref": "work", "head_repo": "example/project", "mergeable_state": "clean"}});
+    fs::write(&cached, snapshot.to_string()).unwrap();
+    let live = json!({"state": "open", "merged": false, "merge_commit_sha": null,
+        "head": {"sha": head, "ref": "work", "repo": {"full_name": "example/project"}},
+        "base": {"sha": base}, "mergeable_state": "clean"});
+    let gh_reply = |body: &Value, checks: &str| {
+        let fake = support::FakeGh::new(&format!(
+            "case \"$2\" in\n  */pulls/7) printf '%s' '{body}';;\n  */check-runs*) {checks};;\n  */status*) printf '%s' '{{\"total_count\":0,\"statuses\":[]}}';;\n  *) exit 9;;\nesac\n"
+        ));
+        let result = Command::new(env!("CARGO_BIN_EXE_cm"))
+            .current_dir(root)
+            .args(args)
+            .env("PATH", fake.path())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        json(&result)
+    };
+    let failed = gh_reply(&live, "printf '%s' '{}' ");
+    assert_eq!(
+        failed["queue_observation"]["issues"][0]["source"],
+        "forge-checks"
+    );
+    assert_eq!(failed["actionable"][0]["kind"], "review-owed");
+    let no_checks = "printf '%s' '{\"total_count\":0,\"check_runs\":[]}'";
+    assert_eq!(
+        gh_reply(&live, no_checks)["queue_observation"]["status"],
+        "complete"
+    );
+    let moved = json!({"state": "merged", "merged": true, "merge_commit_sha": head});
+    assert_eq!(
+        sources(&gh_reply(&moved, no_checks)),
+        ["pull-merged-unreconciled"]
+    );
+    let closed = json!({"state": "closed", "merged": false, "merge_commit_sha": null});
+    assert_eq!(
+        sources(&gh_reply(&closed, no_checks)),
+        ["pull-closed-unmerged"]
+    );
+    assert_eq!(fs::read_to_string(cached).unwrap(), snapshot.to_string());
+}
+
 fn set_state(root: &Path, step: &str, edit: impl FnOnce(&mut cm::state::Step)) {
     let unit = root.join("09-daemon/chart-termination");
     let mut state = cm::store::load_unit(&unit).unwrap();

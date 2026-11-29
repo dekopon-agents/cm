@@ -16,6 +16,7 @@ use crate::forge::{Forge, GithubRepo, MergeableState, TagName};
 use crate::limits;
 use crate::lint::unit_dirs;
 use crate::outcome::{Outcome, Violation};
+use crate::queue_observation::{Observer, PullLedger};
 use crate::render::next_item;
 use crate::state::{
     After, Attempt, AttemptOutcome, Finish, Lane, Phase, Priority, RELEASES, Release, Step, Track,
@@ -656,7 +657,7 @@ pub fn instant(text: &str) -> Option<Timestamp> {
     })
 }
 
-fn steps(units: &Units) -> impl Iterator<Item = (String, &Step)> {
+pub(crate) fn steps(units: &Units) -> impl Iterator<Item = (String, &Step)> {
     units.iter().flat_map(|(unit, state)| {
         state
             .steps
@@ -1702,13 +1703,13 @@ fn actionable(
     verdicts: &crate::verdict::Verdicts,
     forge: Option<&dyn Forge>,
     scope: (Option<&Target>, Option<Lane>),
-) -> Vec<Action> {
+) -> (Vec<Action>, PullLedger) {
     let verdict_prs: BTreeSet<_> = verdicts
         .reviews
         .iter()
         .filter_map(|row| row.pr.as_deref())
         .collect();
-    let seen: BTreeMap<String, Observed> = store::read_json(&pulls_path(root)).unwrap_or_default();
+    let seen = PullLedger::read(root);
     let mut actions = Vec::new();
     let releasing = release_holds(root, units, inputs);
     let deploying = deploy_holds(root, units, inputs);
@@ -1861,7 +1862,7 @@ fn actionable(
             // other step, a lane no model writes in included, needs its verdicts.
             let gated = !crate::commands::script_pin(&target, step);
             let name = part.map_or_else(|| target.clone(), |part| format!("{target}#{part}"));
-            let observed = seen.get(pr).filter(|observed| observed.target == name);
+            let observed = seen.stored(pr, &name);
             let head = observed
                 .and_then(|observed| observed.head.as_deref())
                 .or(track.evidence.sha.as_deref());
@@ -2024,7 +2025,7 @@ fn actionable(
             || action.target.clone(),
             |part| format!("{}#{part}", action.target),
         );
-        let observed = seen.get(&pr).filter(|observed| observed.target == name);
+        let observed = seen.stored(&pr, &name);
         action.head = observed
             .and_then(|observed| observed.head.clone())
             .or_else(|| track.and_then(|track| track.evidence.sha.clone()));
@@ -2053,7 +2054,7 @@ fn actionable(
                 b.kind,
             ))
     });
-    actions
+    (actions, seen)
 }
 
 fn action_target_matches(name: &str, target: Option<&Target>) -> bool {
@@ -2155,6 +2156,7 @@ fn card_actions(root: &Path, units: &Units, now: Timestamp) -> Vec<Action> {
         None,
         (None, None),
     )
+    .0
 }
 
 fn oldest<'a>(items: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
@@ -2492,9 +2494,12 @@ pub(crate) fn next_act(
     target: Option<&Target>,
     lane: Option<Lane>,
     now: Timestamp,
-    forge: Option<&dyn crate::forge::Forge>,
+    forge: &dyn Forge,
+    verify: bool,
 ) -> Result<(Outcome, bool)> {
     let mut outcome = Outcome::default();
+    let observer = verify.then(|| Observer::new(forge));
+    let forge: &dyn Forge = observer.as_ref().map_or(forge, |observer| observer);
     let mut actions = if store::load_campaign(root)?.closed.is_some() {
         Vec::new()
     } else {
@@ -2505,26 +2510,28 @@ pub(crate) fn next_act(
         };
         let stalled = stalls(&units, &inputs);
         let verdicts = crate::verdict::load(root)?;
-        let mut actions = confirm_merge_ready(
-            action_scope(
-                actionable(
-                    root,
-                    &units,
-                    &inputs,
-                    &stalled,
-                    &verdicts,
-                    forge,
-                    (target, lane),
-                ),
-                &units,
-                target,
-                lane,
-            ),
-            forge,
+        let (actions, pulls) = actionable(
+            root,
+            &units,
+            &inputs,
+            &stalled,
+            &verdicts,
+            Some(forge),
+            (target, lane),
         );
+        let mut actions =
+            confirm_merge_ready(action_scope(actions, &units, target, lane), Some(forge));
         // A campaign lane is no step, so a `--target` or `--lane` view leaves the line out.
         if target.is_none() && lane.is_none() {
             actions.extend(lane_paused(root, &inputs));
+        }
+        if let Some(observer) = &observer {
+            observer.verify(&units, &pulls);
+            for action in &actions {
+                if action.kind == ActionKind::WorkerPrAmbiguous {
+                    observer.issue("worker-pull-unresolved", &action.target);
+                }
+            }
         }
         actions
     };
@@ -2533,6 +2540,13 @@ pub(crate) fn next_act(
         outcome.line(format!("{} — `{}`", action.summary(), action.command));
     }
     outcome.field("actionable", json!(actions));
+    if let Some(observer) = observer {
+        let report = observer.report();
+        if let Some(status) = report["status"].as_str() {
+            outcome.line(format!("queue observation: {status}"));
+        }
+        outcome.field("queue_observation", report);
+    }
     // Executors hold `merge-ready` while the owner has unread queue items, as merges refuse then.
     outcome.field(
         "owner_queue_unread",
@@ -2892,7 +2906,8 @@ pub fn next_with(
                 &verdicts,
                 forge,
                 (target, lane),
-            ),
+            )
+            .0,
             &units,
             target,
             lane,

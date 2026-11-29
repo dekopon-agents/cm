@@ -619,6 +619,17 @@ lists launchable Codex steps as waiting and shows the reason. Named `cm next <st
 hold appears in regular `cm next`. CARD.md shows no hold: the usage percent is the caller's
 environment, not a campaign fact, so the card lists a held step as next.
 
+### Queue observation
+
+`cm --json next --act --verify` includes `queue_observation` for the full campaign queue.
+`status` is `complete` when the observed open PR ranges and CI agree with fresh forge reads.
+An `incomplete` result lists missing or stale records and unsuccessful reads under `issues`,
+with the available action rows retained for diagnosis. The command retains `next --act`'s
+exit codes. A watcher checks `queue_observation.status` before recording a verified sweep.
+
+The command is read-only. Run it against an exact ledger snapshot to bind its observation
+to that revision. Use the normal `cm sync` path to reconcile a stale campaign record.
+
 ### Remote turns
 
 An attempt's stall clock runs from the step's own stamp: a launch, a restart or an unblock
