@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use cm::tick::TickError;
 use cm::tick::act::{ActLine, Ctx, Env, Executor, Outcome, Registry, Report};
 use cm::tick::beat::{self, Beat, Phases};
-use cm::tick::gitsync::Mode;
+use cm::tick::gitsync::{self, Mode};
 use cm::tick::proc::{
     Cmd, Exit, FakeProc, KILL_AFTER, Keep, OUTPUT_CAP, Proc, Ran, Spilled, StdoutKeep, SystemProc,
     WHOLE_CAP,
@@ -4822,16 +4822,20 @@ fn the_built_cm_tick_unbound_with_a_bad_heartbeat_deadline_prints_nothing() {
 
 // SystemProc with the fixture's environment in place of the test runner's, for in-process
 // ticks whose phases run real git.
-struct Isolated<'a>(&'a Origin);
+struct Isolated<'a> {
+    origin: &'a Origin,
+    calls: RefCell<Vec<String>>,
+}
 
 impl Proc for Isolated<'_> {
     fn run(&self, cmd: &Cmd) -> cm::tick::Result<Ran> {
+        self.calls.borrow_mut().push(cmd.line());
         let mut cmd = cmd.clone();
         cmd.env_remove
             .extend(std::env::vars_os().map(|(name, _)| name));
         let own = std::mem::take(&mut cmd.env);
         cmd.env = self
-            .0
+            .origin
             .vars()
             .into_iter()
             .map(|(name, value)| (name.into(), value.into_os_string()))
@@ -4842,6 +4846,7 @@ impl Proc for Isolated<'_> {
 }
 
 struct Turn {
+    calls: Vec<String>,
     out: Vec<String>,
     phases: Vec<String>,
     executed: usize,
@@ -4884,11 +4889,15 @@ fn one_turn(origin: &Origin, sync: &Sync) -> Turn {
         ("CLAUDE_CODE_REMOTE_SESSION_ID", "cse_01abc"),
         ("TMPDIR", tmpdir.to_str().unwrap()),
     ]);
+    let proc = Isolated {
+        origin,
+        calls: RefCell::default(),
+    };
     let mut out = Vec::new();
     beat::run(
         &Beat {
             checkout: &checkout,
-            proc: &Isolated(origin),
+            proc: &proc,
             env: &env,
             registry: &registry,
             phases: &phases,
@@ -4898,6 +4907,7 @@ fn one_turn(origin: &Origin, sync: &Sync) -> Turn {
         &mut |line| out.push(line),
     );
     Turn {
+        calls: proc.calls.into_inner(),
         out,
         phases: phased.into_inner(),
         executed: seen.calls().len(),
@@ -4944,6 +4954,72 @@ fn a_successor_handoff_pulled_this_turn_retires_the_session_before_any_executor(
     assert!(
         origin.ct().join(EPOCH).join("handoff").join(NEXT).is_file(),
         "the pull brought the successor's handoff"
+    );
+}
+
+#[test]
+fn a_pulled_successor_retires_the_tick_even_if_origin_becomes_unreachable() {
+    let origin = Origin::new();
+    let checkout = origin.ct();
+    let gone = origin.path("origin.gone");
+    let next = format!("{EPOCH}/handoff/{NEXT}");
+    let pick = fs::read_to_string(checkout.join(beat::HANDOFF_PICK)).unwrap();
+    // Once origin is gone, a fresh check would accept the local pick and then fail its fetch.
+    let pick = format!(
+        "if [ ! -d \"$TICK_FIXTURE/origin.git\" ]; then printf '%s\\n' 'ok {EPOCH}/handoff/{OURS}'; exit 0; fi\n{pick}"
+    );
+    let recheck = Cell::new(None);
+    let sync = |ctx: &Ctx, mode, _: &RefCell<Vec<String>>| {
+        if mode == Mode::Always {
+            origin.push(
+                &[
+                    (beat::HANDOFF_PICK, &pick),
+                    (&next, &handoff("session_02next", Some(OURS))),
+                ],
+                "successor",
+            );
+        }
+        let report = gitsync::sync(ctx, mode);
+        if mode == Mode::Always {
+            fs::rename(origin.path("origin.git"), &gone).unwrap();
+            recheck.set(Some(ctx.still_bound()));
+        }
+        report
+    };
+
+    let turn = one_turn(&origin, &sync);
+    assert_eq!(
+        recheck.get(),
+        Some(false),
+        "the phase's next check stays unbound"
+    );
+    assert_eq!(turn.phases, ["gitsync Always"]);
+    assert_eq!(turn.executed, 0);
+    assert!(turn.out.is_empty(), "{:?}", turn.out);
+    assert!(origin.log("cm.log").is_empty(), "no cm next");
+    assert_eq!(
+        turn.calls,
+        [
+            &BOUND_CHECK[..],
+            &[
+                "git rev-parse --abbrev-ref HEAD",
+                "git status --porcelain",
+                "git pull -q --rebase --autostash origin main",
+            ],
+            &BOUND_CHECK[..2],
+        ]
+        .concat(),
+        "no later pick or fetch and no commit or push",
+    );
+    assert!(checkout.join(next).is_file(), "the pull landed the handoff");
+    assert!(!origin.path("origin.git").exists());
+    assert_eq!(
+        origin.git(&checkout, &["rev-parse", "HEAD"]),
+        origin.git(&gone, &["rev-parse", "main"]),
+    );
+    assert_eq!(
+        origin.git(&gone, &["log", "--format=%s", "main"]),
+        "successor\nepoch\n",
     );
 }
 
