@@ -131,6 +131,7 @@ version = "0.17.1"
 dependencies = [
  "anyhow",
  "clap",
+ "getrandom",
  "jiff",
  "rustix",
  "serde",

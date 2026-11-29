@@ -9015,3 +9015,295 @@ fn pr_1034_replay_compares_named_failures_and_refuses_stale_results() {
         "comparison-evidence-unavailable"
     );
 }
+
+#[test]
+fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
+    use cm::attempt::Act;
+    use cm::tick::exec::registry;
+    use serde_json::{Value, json};
+
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    let c = campaign(&host);
+    let registry = registry();
+    let cases = [
+        ("01-a/u/no-attempt", Lane::Codex, None, "", None),
+        (
+            "01-a/u/codex-worker",
+            Lane::Codex,
+            Some("Lane: codex-cloud (gpt-6.2-sol xhigh)"),
+            "",
+            Some("undispatched"),
+        ),
+        (
+            "00-release/dekopon/0.103.0",
+            Lane::Coordinator,
+            Some("Dispatch: thread"),
+            "",
+            Some("undispatched"),
+        ),
+        (
+            "01-a/u/manual-coordinator",
+            Lane::Coordinator,
+            None,
+            "",
+            None,
+        ),
+        ("01-a/u/manual-owner", Lane::Owner, None, "", None),
+        ("01-a/u/manual-mac", Lane::Mac, None, "", None),
+        ("01-a/u/manual-study", Lane::Coordinator, None, "", None),
+        (
+            "01-a/u/begun",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "begin",
+            Some("unreconciled"),
+        ),
+        (
+            "01-a/u/thread-only",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "thread",
+            Some("unreconciled"),
+        ),
+        (
+            "01-a/u/turn-recorded",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "turn",
+            None,
+        ),
+        (
+            "01-a/u/completed",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "end",
+            None,
+        ),
+        (
+            "01-a/u/expired",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "expire",
+            None,
+        ),
+        (
+            "01-a/u/blocked",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "block",
+            None,
+        ),
+        ("01-a/u/historical", Lane::Codex, None, "legacy", None),
+        (
+            "01-a/u/earlier",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "earlier",
+            Some("undispatched"),
+        ),
+        (
+            "01-a/u/driver",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "driver",
+            Some("undispatched"),
+        ),
+    ];
+    let mut expected = BTreeMap::new();
+    for (target, lane, intent, progress, kind) in cases {
+        let declared = if target.starts_with("00-release/") {
+            commands::declare(
+                &host,
+                &c.root.join(target),
+                &Declaration {
+                    lane: Some(Lane::Coordinator),
+                    ships: Ships {
+                        github: Some("dekopon-agents/dekopon".parse().unwrap()),
+                        tag: Some("v{version}".into()),
+                    },
+                    ..Declaration::default()
+                },
+            )
+            .unwrap()
+        } else {
+            declare_work(
+                &host,
+                &c,
+                target,
+                if lane == Lane::Mac {
+                    Lane::Coordinator
+                } else {
+                    lane
+                },
+                &[],
+                if target.ends_with("manual-study") {
+                    Work::Study
+                } else {
+                    Work::Code
+                },
+            )
+        };
+        assert!(declared.ok(), "{target}: {:?}", declared.violations);
+        let coordinator = match progress {
+            "earlier" => "session_earlier",
+            "driver" => "session_driver",
+            _ => "session_current",
+        };
+        let mut claim = launch_for(&host, &c, target, coordinator);
+        let mut generation = 1;
+        if progress == "earlier" {
+            let claimed = cm::attempt::attempt(
+                &host,
+                &c.root,
+                &parse_target(target, true).unwrap(),
+                None,
+                &Act::Claim {
+                    coordinator: coordinator.into(),
+                    expect: 1,
+                },
+            )
+            .unwrap();
+            assert!(claimed.ok());
+            claim = claimed.fields["claim"].as_str().unwrap().to_owned();
+            generation = 2;
+        }
+        if let Some(intent) = intent {
+            c.kickoff(target, &format!("repo: dekopon-agents/dekopon\n{intent}\n"));
+        }
+        let mut request = None;
+        if matches!(progress, "begin" | "thread" | "turn") {
+            let (code, begun) = current_json(
+                &c,
+                &["attempt", target, "--claim", &claim, "begin", "thread"],
+            );
+            assert_eq!(code, Some(0), "{begun}");
+            let id = begun["dispatch_request"].as_str().unwrap();
+            request = Some(id.to_owned());
+            if progress != "begin" {
+                let mut record = vec![
+                    "attempt",
+                    target,
+                    "--claim",
+                    &claim,
+                    "record",
+                    "thread",
+                    "thread-1",
+                    "--request",
+                    id,
+                ];
+                if progress == "turn" {
+                    record.extend(["--turn", "turn-1"]);
+                }
+                let (code, receipt) = current_json(&c, &record);
+                assert_eq!(code, Some(0), "{receipt}");
+            }
+        }
+        if matches!(progress, "end" | "legacy") {
+            let act = if progress == "end" {
+                Act::End {
+                    outcome: cm::state::AttemptOutcome::Complete,
+                    file: None,
+                }
+            } else {
+                Act::Begin {
+                    kind: "thread".into(),
+                }
+            };
+            attempt_action(&host, &c, target, Some(&claim), act);
+        }
+        if matches!(progress, "expire" | "block")
+            || lane == Lane::Mac
+            || target.ends_with("no-attempt")
+        {
+            let (unit, step) = target.rsplit_once('/').unwrap();
+            let path = store::state_path(&c.root.join(unit));
+            let mut state: Value = store::read_json(&path).unwrap();
+            let step = &mut state["steps"][step];
+            match progress {
+                "expire" => step["attempt"]["deadline"] = json!("2000-01-01T00:00:00Z"),
+                "block" => {
+                    step["state"] = json!("blocked:owner");
+                    step["blocked_from"] = json!("launched");
+                }
+                _ if lane == Lane::Mac => {
+                    step["lane"] = json!("mac");
+                    step["attempt"]["lane"] = json!("mac");
+                }
+                _ => {
+                    step.as_object_mut().unwrap().remove("attempt");
+                }
+            }
+            store::write_json(&path, &state).unwrap();
+        }
+        if let Some(kind) = kind {
+            let besides = if progress == "thread" {
+                "turn"
+            } else {
+                "thread"
+            };
+            let fence = format!("--generation {generation} --claim {claim}");
+            let (command, detail) = if let Some(request) = &request {
+                (
+                    format!("cm attempt {target} reconcile {besides} {request} {fence}"),
+                    format!("generation {generation} has no {besides} receipt for {request}"),
+                )
+            } else {
+                (
+                    format!("cm attempt {target} begin thread {fence}"),
+                    format!("generation {generation} owes thread dispatch"),
+                )
+            };
+            expected.insert(target, (kind, generation, request, command, detail, lane));
+        }
+    }
+    let (code, registered) = current_json(
+        &c,
+        &[
+            "lane",
+            "driver",
+            "add",
+            "tooling",
+            "--session",
+            "session_driver",
+            "--unit",
+            "01-a/u/driver",
+        ],
+    );
+    assert_eq!(code, Some(0), "{registered}");
+    let (_, next) = current_json(&c, &["next", "--act"]);
+    let actions = next["actionable"].as_array().unwrap();
+    let recovery: BTreeMap<_, _> = actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action["kind"].as_str(),
+                Some("undispatched" | "unreconciled")
+            )
+        })
+        .map(|action| (action["target"].as_str().unwrap(), action))
+        .collect();
+    assert_eq!(recovery.len(), expected.len(), "{next}");
+    let output = coordinator_cm(&c, &["next", "--act"]).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    for (target, (kind, generation, request, command, detail, lane)) in expected {
+        let action = recovery[target];
+        assert_eq!(action["kind"], kind, "{target}");
+        assert_eq!(action["generation"], generation, "{target}");
+        assert_eq!(action["request"], json!(request), "{target}");
+        assert_eq!(action["command"], command, "{target}");
+        let prefix = format!("{kind} {target}: {detail}");
+        let line = text
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .collect::<Vec<_>>();
+        assert_eq!(line.len(), 1, "{text}");
+        assert!(line[0].ends_with(&format!("— `{command}`")), "{line:?}");
+        assert_eq!(
+            registry.lookup(kind, Some(lane.name())).map(|(key, _)| key),
+            (kind == "unreconciled").then_some("unreconciled"),
+        );
+    }
+    assert_eq!(earlier_coordinators(&c).1, ["01-a/u/earlier"]);
+}

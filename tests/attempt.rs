@@ -770,3 +770,313 @@ fn launch_refuses_invalid_coordinator_labels_without_changing_state_or_journal()
         assert_eq!(c.files(), before);
     }
 }
+
+#[test]
+fn dispatch_reconciliation_recovers_an_interrupted_request_without_creating_another_worker() {
+    use std::cell::{Cell, RefCell};
+    use std::ffi::OsStr;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use cm::tick::act::{ActLine, Ctx, Env, Outcome as TickOutcome};
+    use cm::tick::exec::registry;
+    use cm::tick::proc::{Cmd, FakeProc, Proc, Ran, SystemProc};
+    use serde_json::{Value, json};
+
+    const STEP: &str = "01-a/u/S1";
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    let c = campaign(&host);
+    assert!(declare(&host, &c, STEP, Lane::Codex, &[]).ok());
+    c.kickoff(STEP, "Lane: codex-cloud (gpt-6.2-sol xhigh)\n");
+    let exe = OsStr::new(env!("CARGO_BIN_EXE_cm"));
+    let bin = c.root.parent().unwrap().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let gh = bin.join("gh");
+    fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let request = Rc::new(RefCell::new(String::new()));
+    let visible = Rc::new(Cell::new(false));
+    let drive = FakeProc::new({
+        let request = Rc::clone(&request);
+        let visible = Rc::clone(&visible);
+        let path = path.clone();
+        move |cmd| {
+            let args: Vec<_> = cmd.argv.iter().map(|arg| arg.to_str().unwrap()).collect();
+            let answer = |value: Value| Ok(Ran::code(0, value.to_string()));
+            match (cmd.program_name().as_str(), args.get(4).copied()) {
+                ("cm", _) => SystemProc.run(
+                    &cmd.clone()
+                        .env("PATH", &path)
+                        .env("CLAUDE_CODE_REMOTE_SESSION_ID", "cse_dispatch_fixture"),
+                ),
+                ("git", _) => Ok(Ran::code(0, "d".repeat(40))),
+                ("uv", Some("--write")) => {
+                    let index = args
+                        .iter()
+                        .position(|arg| *arg == "--client-message-id")
+                        .unwrap();
+                    assert!(request.borrow().is_empty(), "a worker was already created");
+                    request.replace(args[index + 1].to_owned());
+                    // The request reached the runtime, but cm never received the reply.
+                    Ok(Ran::code(2, ""))
+                }
+                ("uv", Some("api")) => answer(json!({"data": [
+                    {"id": "decoy-thread", "name": STEP},
+                    {"id": "original-thread", "name": STEP},
+                ]})),
+                ("uv", Some("jobs")) => {
+                    assert_eq!(args[5], "logs");
+                    let thread = args[6];
+                    let matches = thread == "original-thread" && visible.get();
+                    let (id, turn) = if matches {
+                        (request.borrow().clone(), "original-turn")
+                    } else {
+                        ("different-request".to_owned(), "decoy-turn")
+                    };
+                    answer(json!({"data": [{"turnId": turn, "item": {
+                        "type": "userMessage", "clientId": id
+                    }}]}))
+                }
+                _ => panic!("unexpected child {args:?}"),
+            }
+        }
+    });
+    let env: Env = [
+        ("HOME", "/fixture-home"),
+        ("CODEX_CLOUD_ENVIRONMENT_ID", "fixture-env"),
+        ("CODEX_CLOUD_PY", "/fixture-runtime"),
+    ]
+    .into_iter()
+    .collect();
+    let registry = registry();
+    let run = |line: Value| {
+        let ctx = Ctx::new(
+            &c.root,
+            Path::new("."),
+            &drive,
+            &env,
+            exe,
+            Duration::from_secs(30),
+        );
+        let line = ActLine::read(line, &c.root);
+        registry
+            .lookup(&line.kind(), line.lane.as_deref())
+            .unwrap()
+            .1
+            .run(&line, &ctx)
+    };
+    let cm = |args: &[&str]| {
+        let ran = SystemProc
+            .run(
+                &Cmd::new(exe)
+                    .args(["--json", "-C"])
+                    .arg(&c.root)
+                    .args(args)
+                    .env("PATH", &path),
+            )
+            .unwrap();
+        (
+            ran.exit.success(),
+            serde_json::from_slice::<Value>(&ran.stdout).unwrap(),
+        )
+    };
+    let next = || {
+        cm(&["next", "--act"]).1["actionable"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let launch = next()
+        .into_iter()
+        .find(|line| line["kind"] == "launchable-not-launched")
+        .unwrap();
+    assert!(matches!(run(launch.clone()), TickOutcome::Failed(_)));
+    let recover = || {
+        next()
+            .into_iter()
+            .find(|line| line["kind"] == "unreconciled")
+            .unwrap()
+    };
+    let first = recover();
+    let id = request.borrow().clone();
+    assert_eq!(first["request"], id);
+    assert_eq!(first["generation"], 1);
+    let unknown =
+        format!("request {id} remains unknown; coordinator must reconcile it before retrying");
+    assert!(
+        matches!(run(first.clone()), TickOutcome::Left(line) if line.ends_with(&format!("[{unknown}]")))
+    );
+    assert!(matches!(run(launch), TickOutcome::Failed(_)));
+
+    visible.set(true);
+    let claim = status(&host, &c.root).fields["claim"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let found = format!(
+        "accepted; `cm attempt {STEP} record thread original-thread --request {id} --turn original-turn --generation 1 --claim {claim}`"
+    );
+    for line in [first, recover()] {
+        assert!(
+            matches!(run(line), TickOutcome::Left(line) if line.ends_with(&format!("[{found}]")))
+        );
+    }
+    let record = [
+        "attempt",
+        STEP,
+        "--generation",
+        "1",
+        "--claim",
+        &claim,
+        "record",
+        "thread",
+        "original-thread",
+        "--request",
+        &id,
+        "--turn",
+        "original-turn",
+    ];
+    assert!(cm(&record).0);
+    let journal = fs::read(c.root.join("JOURNAL.md")).unwrap();
+    let (ok, duplicate) = cm(&record);
+    assert!(ok, "{duplicate}");
+    assert!(duplicate.get("journal").is_none(), "{duplicate}");
+    assert_eq!(fs::read(c.root.join("JOURNAL.md")).unwrap(), journal);
+    let mut conflict = record;
+    conflict[12] = "decoy-turn";
+    let (ok, refused) = cm(&conflict);
+    assert!(!ok);
+    assert_eq!(refused["violations"][0]["rule"], "attempt-receipt-conflict");
+    assert!(!next().iter().any(|line| line["kind"] == "unreconciled"));
+    let creates = drive
+        .calls()
+        .iter()
+        .filter(|cmd| cmd.argv.iter().any(|arg| arg == "create"))
+        .count();
+    assert_eq!(creates, 1);
+}
+
+#[test]
+fn a_verified_rejection_and_the_generation_fence_govern_dispatch_retry() {
+    use serde_json::Value;
+    use std::process::Command;
+
+    const STEP: &str = "01-a/u/S1";
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    let c = campaign(&host);
+    let old = launched(&host, &c, None);
+    c.kickoff(STEP, "Dispatch: thread\n");
+    let current = claim(&host, &c.root, "session_b", 1).unwrap();
+    let cm = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_cm"))
+            .args(["--json", "-C"])
+            .arg(&c.root)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            result.status.success(),
+            serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+        )
+    };
+    let (ok, stale) = cm(&[
+        "attempt",
+        STEP,
+        "begin",
+        "thread",
+        "--generation",
+        "1",
+        "--claim",
+        &current,
+    ]);
+    assert!(!ok);
+    assert_eq!(stale["violations"][0]["rule"], "attempt-fenced");
+    assert!(
+        stale["violations"][0]
+            .to_string()
+            .contains("claim --expect 2")
+            || stale["violations"][0]
+                .to_string()
+                .contains(r#""claim","--expect","2""#),
+        "{stale}"
+    );
+    let begin = [
+        "attempt",
+        STEP,
+        "begin",
+        "thread",
+        "--generation",
+        "2",
+        "--claim",
+        &current,
+    ];
+    let (ok, begun) = cm(&begin);
+    assert!(ok, "{begun}");
+    let id = begun["dispatch_request"].as_str().unwrap();
+    assert!(!cm(&begin).0);
+    let (ok, stale_lookup) = cm(&[
+        "attempt",
+        STEP,
+        "reconcile",
+        "thread",
+        id,
+        "--generation",
+        "1",
+        "--claim",
+        &current,
+    ]);
+    assert!(!ok);
+    assert!(
+        stale_lookup["violations"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("claim --expect 2")
+    );
+    assert!(!end(&host, &c.root, &current, AttemptOutcome::Unknown, None).ok());
+    let (ok, unknown) = cm(&[
+        "attempt", STEP, "reject", "thread", id, "timeout", "--claim", &current,
+    ]);
+    assert!(!ok);
+    assert_eq!(unknown["violations"][0]["rule"], "attempt-reject");
+    let rejected = serde_json::json!({
+        "error": "RPC thread/start: bad request",
+        "code": -32602,
+        "outcome": "rejected",
+        "receipt": {"stage": "before-thread-start", "client_message_id": id},
+    })
+    .to_string();
+    let rejection = [
+        "attempt", STEP, "reject", "thread", id, &rejected, "--claim",
+    ];
+    assert!(!cm(&[&rejection[..], &[&old]].concat()).0);
+    let (ok, refused) = cm(&[&rejection[..], &[&current]].concat());
+    assert!(ok, "{refused}");
+    let (ok, retried) = cm(&begin);
+    assert!(ok, "{retried}");
+    assert_ne!(retried["dispatch_request"], id);
+    assert_eq!(retried["attempt"]["claim"], current);
+    assert_eq!(retried["attempt"]["generation"], 2);
+    let (ok, conflict) = cm(&[
+        "attempt",
+        STEP,
+        "record",
+        "thread",
+        "old-thread",
+        "--request",
+        id,
+        "--claim",
+        &current,
+    ]);
+    assert!(!ok);
+    assert_eq!(
+        conflict["violations"][0]["rule"],
+        "attempt-receipt-conflict"
+    );
+}
