@@ -7,12 +7,13 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::{closed, write_unit};
-use crate::evidence::CampaignFile;
-use crate::host::{Host, stamp};
+use crate::evidence::{CampaignFile, WorkerPr, WorkerPrSlot};
+use crate::host::{Host, instant, stamp};
 use crate::journal;
-use crate::outcome::{self, Next, Outcome, Violation};
+use crate::outcome::{self, Arg, Input, Next, Outcome, Violation};
 use crate::state::{
-    Attempt, AttemptOutcome, Ended, External, Lane, ObservedContext, ObservedTurn, Phase,
+    Attempt, AttemptOutcome, Ended, External, Lane, ObservedContext, ObservedTurn, Phase, Release,
+    Step,
 };
 use crate::store::{self, CM_DIR, Target, is_name, is_subcampaign_name, lock};
 
@@ -142,11 +143,10 @@ pub(crate) fn dispatch_recovery<'a>(
     }
 }
 
-fn pending(attempt: &Attempt) -> Option<&External> {
-    attempt
-        .actions
-        .last()
-        .filter(|action| action.id.is_none() && action.rejection.is_none())
+fn pending_index(attempt: &Attempt) -> Option<usize> {
+    let index = attempt.actions.len().checked_sub(1)?;
+    let action = &attempt.actions[index];
+    (action.id.is_none() && action.rejection.is_none()).then_some(index)
 }
 
 fn receipt_id(id: &str) -> bool {
@@ -218,16 +218,18 @@ impl RemoteTurn<'_> {
     }
 }
 
+fn thread_action(action: &External, lane: Lane) -> bool {
+    action.kind == "thread" || (lane == Lane::ClaudeCloud && action.kind == "session")
+}
+
 /// An in-flight registration of a newer thread or turn supersedes an earlier observation.
 fn turn_actions(attempt: &Attempt, lane: Lane) -> Option<(&External, Option<&External>)> {
     let mut actions = attempt.actions.iter().rev();
-    let is_thread =
-        |kind: &str| kind == "thread" || (lane == Lane::ClaudeCloud && kind == "session");
-    let turn = actions.find(|action| action.kind == "turn" || is_thread(&action.kind))?;
+    let turn = actions.find(|action| action.kind == "turn" || thread_action(action, lane))?;
     if turn.kind != "turn" {
         return None;
     }
-    let thread = actions.find(|action| is_thread(&action.kind));
+    let thread = actions.find(|action| thread_action(action, lane));
     Some((turn, thread))
 }
 
@@ -277,6 +279,122 @@ pub(crate) fn remote_turn(attempt: &Attempt, lane: Lane) -> Option<RemoteTurn<'_
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerPrMatch {
+    Current,
+    EarlierTurn,
+    Unmatched,
+}
+
+pub(crate) fn worker_pr_matches(step: &Step, target: &str, receipt: &WorkerPr) -> WorkerPrMatch {
+    let identity = receipt.identity();
+    let Some(attempt) = step
+        .attempt
+        .as_ref()
+        .filter(|attempt| identity.step == target && identity.attempt == attempt.id)
+    else {
+        return WorkerPrMatch::Unmatched;
+    };
+    let lane = attempt.lane.or(step.lane).unwrap_or(Lane::Coordinator);
+    let Some(index) = attempt.actions.iter().rposition(|turn| {
+        turn.kind == "turn"
+            && turn.request.as_deref() == Some(identity.request)
+            && turn.id.as_deref() == Some(identity.turn)
+            && (turn.generation..=attempt.generation).contains(&receipt.generation)
+    }) else {
+        return WorkerPrMatch::Unmatched;
+    };
+    let thread = attempt.actions[..index]
+        .iter()
+        .rev()
+        .find(|action| thread_action(action, lane));
+    if thread.and_then(|thread| thread.id.as_deref()) != Some(identity.thread) {
+        return WorkerPrMatch::Unmatched;
+    }
+    if attempt.actions[index + 1..]
+        .iter()
+        .any(|action| action.kind == "turn" || thread_action(action, lane))
+    {
+        WorkerPrMatch::EarlierTurn
+    } else {
+        WorkerPrMatch::Current
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WorkerPrReceipts {
+    pub current: Vec<(PathBuf, WorkerPr)>,
+    pub unreadable: Option<(PathBuf, String)>,
+}
+
+impl WorkerPrReceipts {
+    pub(crate) fn requires_coordinator(&self) -> bool {
+        !self.current.is_empty() || self.unreadable.is_some()
+    }
+}
+
+pub(crate) fn worker_pr_receipts(root: &Path, target: &str, step: &Step) -> WorkerPrReceipts {
+    let mut receipts = WorkerPrReceipts::default();
+    if !awaits_worker_pr(root, target, step) {
+        return receipts;
+    }
+    let paths = match crate::evidence::worker_pr_paths(root, target) {
+        Ok(paths) => paths,
+        Err(error) => {
+            receipts.unreadable = Some((
+                crate::evidence::worker_pr_dir(root, target),
+                error.to_string(),
+            ));
+            return receipts;
+        }
+    };
+    for path in paths {
+        match WorkerPr::read(root, &path) {
+            Ok(receipt) if worker_pr_matches(step, target, &receipt) == WorkerPrMatch::Current => {
+                receipts.current.push((path, receipt));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                receipts
+                    .unreadable
+                    .get_or_insert_with(|| (path, error.to_string()));
+            }
+        }
+    }
+    receipts
+}
+
+pub(crate) fn worker_pr_advance(
+    target: &str,
+    step: &Step,
+    pr: Option<&str>,
+    head: Option<&str>,
+) -> [Arg; 9] {
+    let repo = if step.worktree.is_empty() || step.worktree.contains(char::is_control) {
+        Input::Checkout.into()
+    } else {
+        (&step.worktree).into()
+    };
+    [
+        "advance".into(),
+        target.into(),
+        "pr-open".into(),
+        "--pr".into(),
+        pr.map_or_else(|| Input::Pr.into(), Arg::from),
+        "--sha".into(),
+        head.map_or_else(|| Input::Revision.into(), Arg::from),
+        "--repo".into(),
+        repo,
+    ]
+}
+
+pub(crate) fn awaits_worker_pr(root: &Path, target: &str, step: &Step) -> bool {
+    step.track.state == Phase::Launched
+        && step.track.evidence.pr.is_none()
+        && step.parts.is_empty()
+        && dispatch_intent(root, target).is_some()
+}
+
 pub(crate) fn check_coordinator(full: &str, coordinator: &str) -> Option<Violation> {
     (coordinator.trim().is_empty() || coordinator.contains(['\n', '\r']))
         .then(|| Violation::new(full, "attempt-claim", "--coordinator is one non-empty line"))
@@ -285,9 +403,7 @@ pub(crate) fn check_coordinator(full: &str, coordinator: &str) -> Option<Violati
 /// Past the deadline; a deadline cm cannot read counts as past.
 pub(crate) fn expired(attempt: &Attempt, now: Timestamp) -> bool {
     attempt.deadline.as_deref().is_some_and(|deadline| {
-        deadline
-            .parse::<Timestamp>()
-            .map_or(true, |deadline| now >= deadline)
+        crate::plan::instant(deadline).is_none_or(|deadline| now >= deadline)
     })
 }
 
@@ -296,7 +412,7 @@ pub fn plan(attempt: &Attempt, now: Timestamp) -> (&'static str, String) {
     if let Some(ended) = &attempt.ended {
         return ("ended", format!("ended {} at {}", ended.outcome, ended.at));
     }
-    if let Some(action) = pending(attempt) {
+    if let Some(action) = pending_index(attempt).map(|index| &attempt.actions[index]) {
         if let Some(request) = &action.request {
             return (
                 "unknown",
@@ -392,7 +508,7 @@ pub(crate) fn attempt_with_dispatch(
         Act::End { .. } => host.github_rate_limit(),
         _ => None,
     };
-    let _lock = lock(root)?;
+    let state_lock = lock(root)?;
     let campaign = store::load_campaign(root)?;
     let mut violations = Vec::new();
     if !matches!(act, Act::Status) {
@@ -435,7 +551,7 @@ pub(crate) fn attempt_with_dispatch(
         return Ok(Outcome::refused(violations));
     };
     let now = host.now();
-    let at = stamp(now);
+    let at = instant(now);
     // A stale value is printed by `cm next --act` alone; it never refuses.
     let capped = (attempt.lane.or(step.and_then(|step| step.lane)) == Some(Lane::ClaudeCloud)
         && step.is_some_and(|step| crate::plan::active_attempt(step).is_some())
@@ -480,7 +596,149 @@ pub(crate) fn attempt_with_dispatch(
             "generation {generation}"
         ))]));
     }
-    let pending = pending(&attempt);
+    if let Act::Record { kind, id } = act
+        && kind == "worker-pr"
+    {
+        let step = step.expect("an attempt has a step");
+        let receipt = match serde_json::from_str::<WorkerPr>(id) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                violations.push(Violation::new(
+                    &full,
+                    "worker-pr-receipt",
+                    error.to_string(),
+                ));
+                return Ok(Outcome::refused(violations));
+            }
+        };
+        if receipt.generation != attempt.generation {
+            violations.push(fenced(&format!("generation {}", receipt.generation)));
+        } else if let Some(claim) = claim.filter(|claim| *claim != attempt.claim) {
+            violations.push(fenced(claim));
+        } else if claim.is_none_or(str::is_empty) {
+            violations.push(Violation::new(
+                &full,
+                "attempt-fenced",
+                "pass the current --claim",
+            ));
+        }
+        let reread = |reason| {
+            Violation::refuse_printed(
+                &full,
+                "worker-pr-receipt",
+                reason,
+                host.prefix().map(|prefix| {
+                    Next::run(outcome::cm(
+                        prefix,
+                        ["next".into(), "--act".into(), (&full).into()],
+                    ))
+                }),
+            )
+        };
+        let identity = worker_pr_matches(step, &full, &receipt);
+        if identity == WorkerPrMatch::Unmatched {
+            violations.push(reread(
+                "receipt does not match the current attempt's request, thread and turn",
+            ));
+        }
+        if !crate::commands::is_pr_url(&receipt.pr)
+            || !crate::evidence::exact_sha(&receipt.head)
+            || !receipt_id(&receipt.head_ref)
+        {
+            violations.push(reread(
+                "receipt needs a GitHub PR URL, full commit SHA and head branch",
+            ));
+        }
+        let attached = step
+            .track
+            .evidence
+            .pr
+            .as_deref()
+            .is_some_and(|pr| pr.eq_ignore_ascii_case(&receipt.pr));
+        if dispatch_intent(root, &full).is_none()
+            || (!attached
+                && (!awaits_worker_pr(root, &full, step)
+                    || step
+                        .track
+                        .check(
+                            &Phase::PrOpen,
+                            step.finish(Release::of_target(&full).is_some()),
+                        )
+                        .is_err()))
+        {
+            violations.push(reread("step does not owe an attachment from this worker"));
+        }
+        if !violations.is_empty() {
+            return Ok(Outcome::refused(violations));
+        }
+        let evidence = store::relative(root, &receipt.path(root));
+        let conflict = || {
+            Outcome::refused(vec![Violation::refuse_printed(
+                &full,
+                "worker-pr-receipt",
+                format!(
+                    "conflicting receipt at {evidence}. Verify the PR and head before attaching by hand"
+                ),
+                host.prefix().map(|prefix| {
+                    Next::run(outcome::cm(
+                        prefix,
+                        worker_pr_advance(&full, step, Some(&receipt.pr), None),
+                    ))
+                }),
+            )])
+        };
+        match receipt.recorded(root)? {
+            WorkerPrSlot::Duplicate => return Ok(Outcome::default()),
+            WorkerPrSlot::Conflict => return Ok(conflict()),
+            WorkerPrSlot::Empty => {}
+        }
+        if identity == WorkerPrMatch::EarlierTurn {
+            return Ok(Outcome::refused(vec![reread(
+                "receipt belongs to a superseded turn",
+            )]));
+        }
+        if !attached && !receipt.persist(root)? {
+            return Ok(conflict());
+        }
+        drop(state_lock);
+        let forge = crate::forge::Gh::default();
+        let mut reads = crate::sync::WorkerPrReads::new(Some(&forge));
+        match crate::sync::verify_worker_pr(root, &full, step, &receipt, &mut reads) {
+            Ok(()) => {}
+            Err(issue) => {
+                let mut outcome = Outcome::refused(vec![Violation::refuse_printed(
+                    &full,
+                    "worker-pr-receipt",
+                    format!(
+                        "worker PR receipt {evidence} at {} could not be verified ({issue})",
+                        receipt.head
+                    ),
+                    host.prefix().map(|prefix| {
+                        if attached {
+                            Next::run(outcome::cm(prefix, ["sync".into()]))
+                        } else {
+                            Next::run(outcome::cm(
+                                prefix,
+                                ["next".into(), "--act".into(), (&full).into()],
+                            ))
+                        }
+                    }),
+                )]);
+                if !attached {
+                    outcome.field("evidence", evidence);
+                }
+                return Ok(outcome);
+            }
+        }
+        let mut outcome = Outcome::default();
+        if !attached {
+            outcome.line(format!("worker PR receipt recorded at {evidence}"));
+            outcome.field("evidence", evidence);
+        }
+        return Ok(outcome);
+    }
+    let pending_index = pending_index(&attempt);
+    let pending = pending_index.map(|index| &attempt.actions[index]);
     let unresolved_dispatch = pending.is_some_and(|action| action.request.is_some());
     let intent = dispatch_intent(root, &full);
     let recovery = dispatch_recovery(&attempt, intent, now);
@@ -720,7 +978,7 @@ pub(crate) fn attempt_with_dispatch(
                             }),
                         ))
                     }
-                    Some(_) => record_at = attempt.actions.len().checked_sub(1),
+                    Some(_) => record_at = pending_index,
                 }
             }
             if !receipt_id(id) {
@@ -875,6 +1133,7 @@ pub(crate) fn attempt_with_dispatch(
             began: at.clone(),
             generation: attempt.generation,
             id: None,
+            recorded: None,
             request,
             rejection: None,
             job: dispatch.job || (kind == "thread" && intent == Some(Dispatch::Job)),
@@ -883,24 +1142,28 @@ pub(crate) fn attempt_with_dispatch(
             let index = record_at.expect("a validated receipt has a matching action");
             let action = &mut attempt.actions[index];
             let first = action.id.replace(id.clone()).is_none();
+            if first {
+                action.recorded = Some(at.clone());
+            }
             if first && kind == "thread" && action.job {
                 let turn = External {
                     kind: "turn".to_owned(),
                     id: dispatch.turn.map(str::to_owned),
+                    recorded: dispatch.turn.map(|_| at.clone()),
                     ..action.clone()
                 };
                 attempt.actions.insert(index + 1, turn);
             } else if let (Some(index), Some(turn)) = (turn_at, dispatch.turn) {
-                attempt.actions[index].id = Some(turn.to_owned());
+                let action = &mut attempt.actions[index];
+                if action.id.replace(turn.to_owned()).is_none() {
+                    action.recorded = Some(at.clone());
+                }
             }
         }
         Act::Record { .. } => {}
         Act::Reject { .. } => {
-            attempt
-                .actions
-                .last_mut()
-                .expect("a validated rejection has a pending action")
-                .rejection = rejection;
+            let index = pending_index.expect("a validated rejection has a pending action");
+            attempt.actions[index].rejection = rejection;
         }
         Act::End { outcome, .. } => {
             attempt.ended = Some(Ended {
@@ -926,11 +1189,12 @@ pub(crate) fn attempt_with_dispatch(
         if let Some(line) = &rate_limit {
             body.push_str(&format!("- {line}\n"));
         }
-        let heading = journal::heading(&at, &format!("attempt {full}: {title}"));
+        let stamp = stamp(now);
+        let heading = journal::heading(&stamp, &format!("attempt {full}: {title}"));
         journal::append(
             root,
             &journal::entry(
-                &at,
+                &stamp,
                 &format!("attempt {full}: {title}"),
                 if matches!(
                     act,
@@ -1194,11 +1458,11 @@ pub fn driver_add(
     if !violations.is_empty() {
         return Ok(Outcome::refused(violations));
     }
-    let at = stamp(host.now());
+    let now = host.now();
     let driver = Driver {
         session: session.to_owned(),
         units: prefixes,
-        at: at.clone(),
+        at: instant(now),
         by: by.to_owned(),
     };
     drivers.drivers.insert(lane.to_owned(), driver.clone());
@@ -1234,7 +1498,7 @@ pub fn driver_add(
     }
     let journal = match journal_then_write(
         root,
-        &at,
+        &stamp(now),
         &format!("lane driver add {lane}: {session}"),
         &body,
         &drivers,

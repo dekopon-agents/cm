@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 
 use crate::commands::closed;
 use crate::epoch::EPOCH;
-use crate::host::{Host, stamp};
+use crate::host::{Host, instant, stamp};
 use crate::journal;
 use crate::markdown::headings;
 use crate::outcome::{Outcome, Violation};
@@ -377,14 +377,15 @@ pub(crate) fn owner_queue_read(host: &dyn Host, root: &Path) -> Result<Outcome> 
     if !violations.is_empty() {
         return Ok(Outcome::refused(violations));
     }
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = instant(now);
     let items = queue_items(&text);
     let body = items
         .iter()
         .map(|item| format!("- {item}\n"))
         .collect::<String>();
     // Journal first: a failed journal write must never clear the unread refusal.
-    let journal = journal_line(root, &at, "owner-queue read", &body)?;
+    let journal = journal_line(root, &stamp(now), "owner-queue read", &body)?;
     let mut campaign = store::load_campaign(root)?;
     campaign.schema = crate::state::SCHEMA;
     campaign.owner_queue_read = Some(crate::state::OwnerQueueRead {
@@ -530,7 +531,16 @@ pub(crate) fn lint_owner_queue_items(root: &Path, units: &crate::plan::Units) ->
                 let since = crate::plan::instant(&track.since);
                 let why = match closed.get(&number) {
                     _ if open.contains(&number) => continue,
-                    Some(at) if crate::plan::instant(at) >= since => continue,
+                    // The close heading has minute precision, so a close in the
+                    // block's minute still satisfies the gate.
+                    Some(at)
+                        if since.is_none_or(|since| {
+                            crate::plan::instant(at)
+                                .is_some_and(|at| since.duration_since(at).as_secs() < 60)
+                        }) =>
+                    {
+                        continue;
+                    }
                     Some(at) => format!("item {number} was closed at {at}, before the block"),
                     None => format!("item {number} was never filed"),
                 };
@@ -1621,7 +1631,7 @@ pub fn evidence_pinned(
             "written meanwhile",
         )]));
     }
-    let at = stamp(host.now());
+    let now = host.now();
     let mut body = format!("- written: `{rel}`\n");
     let mut outcome = Outcome::default();
     if let Some(candidate) = candidate {
@@ -1642,11 +1652,11 @@ pub fn evidence_pinned(
             outcome.field("candidate", candidate.to_string());
             outcome.field("harness", harness.as_ref().map(ToString::to_string));
             step.pins
-                .push(crate::holds::pin(file, candidate, harness, &at));
+                .push(crate::holds::pin(file, candidate, harness, &instant(now)));
             crate::commands::write_unit(&dir, &unit)?;
         }
     }
-    let journal = journal_line(root, &at, &format!("evidence {full}"), &body)?;
+    let journal = journal_line(root, &stamp(now), &format!("evidence {full}"), &body)?;
     outcome.line(format!("wrote {rel}"));
     outcome.field("path", rel);
     outcome.field("journal", journal);

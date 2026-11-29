@@ -1824,7 +1824,7 @@ fn next_and_sync_flag_a_stalled_codex_launch_and_a_dirty_pr() {
     assert_eq!(soon.fields["stalled"], serde_json::json!([]));
     let late = plan::next_at(&c.root, None, None, at("2026-10-25T08:30:00Z").now).unwrap();
     assert_eq!(late.fields["stalled"][0]["target"], STEP);
-    assert_eq!(late.fields["stalled"][0]["since"], "2026-10-25T06:00Z");
+    assert_eq!(late.fields["stalled"][0]["since"], "2026-10-25T06:00:00Z");
     assert_eq!(late.fields["stalled"][0]["hours"], 2.5);
     assert!(
         late.lines
@@ -1870,7 +1870,10 @@ fn next_and_sync_flag_a_stalled_codex_launch_and_a_dirty_pr() {
             .any(|line| line.starts_with("dirty 01-a/u/S1: https://github.com/o/r/pull/7"))
     );
     let next = plan::next_at(&c.root, None, None, late_host.now).unwrap();
-    assert_eq!(next.fields["dirty"][0]["observed_at"], "2026-10-25T10:00Z");
+    assert_eq!(
+        next.fields["dirty"][0]["observed_at"],
+        "2026-10-25T10:00:00Z"
+    );
     let clean = FakeForge::open(&c.head(), &[]);
     assert_eq!(
         sync(&late_host, &clean, &c.root).unwrap().fields["dirty"],
@@ -1966,7 +1969,7 @@ fn sync_holds_a_codex_merge_at_pr_open_until_its_gate_holds() {
         let unit = store::load_unit(&c.root.join("01-a/u")).unwrap();
         let track = &unit.steps["S1"].track;
         assert_eq!(track.evidence.merged_at.as_deref(), merged_at);
-        assert_eq!(track.since, cm::host::stamp(later.now()));
+        assert_eq!(track.since, cm::host::instant(later.now()));
         assert_eq!(
             unit.history.last().unwrap().evidence.merged_at.as_deref(),
             merged_at
@@ -2055,7 +2058,7 @@ fn advance_merged_with_pr_records_merge_time_and_refuses_a_different_pr() {
             unit.steps["S1"].track.evidence.merged_at.as_deref(),
             expected
         );
-        assert_eq!(unit.steps["S1"].track.since, cm::host::stamp(later.now()));
+        assert_eq!(unit.steps["S1"].track.since, cm::host::instant(later.now()));
     }
 }
 
@@ -2166,14 +2169,14 @@ fn multipart_merge_time_uses_latest_part_and_requires_every_time() {
             let track = &unit.steps["S1"].track;
             assert_eq!(track.state, Phase::Merged);
             assert_eq!(track.evidence.merged_at.as_deref(), expected, "{mode}");
-            assert_eq!(track.since, cm::host::stamp(parent_at.now()));
+            assert_eq!(track.since, cm::host::instant(parent_at.now()));
             let moved = unit
                 .history
                 .iter()
                 .find(|moved| moved.target == STEP && moved.to == Phase::Merged)
                 .unwrap();
             assert_eq!(moved.evidence.merged_at.as_deref(), expected, "{mode}");
-            assert_eq!(moved.at, cm::host::stamp(parent_at.now()));
+            assert_eq!(moved.at, cm::host::instant(parent_at.now()));
             review_fixture::parts_at(&c, &parent_at, Phase::Released, [first, second]);
             assert!(sync(&parent_at, &forge, &c.root).unwrap().ok());
             let unit = store::load_unit(&c.root.join("01-a/u")).unwrap();
@@ -2400,7 +2403,7 @@ fn a_failed_sync_keeps_the_last_dirty_observation() {
     assert_eq!(rules(&failed), vec!["sync-unknown"]);
     assert_eq!(
         failed.fields["dirty"][0]["observed_at"],
-        "2026-10-25T06:00Z"
+        "2026-10-25T06:00:00Z"
     );
     let next = plan::next_at(&c.root, None, None, later.now).unwrap();
     assert_eq!(next.fields["dirty"][0]["target"], STEP);

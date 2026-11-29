@@ -121,6 +121,10 @@ pub fn stamp(now: Timestamp) -> String {
     now.strftime("%Y-%m-%dT%H:%MZ").to_string()
 }
 
+pub fn instant(now: Timestamp) -> String {
+    now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
 pub fn is_stamp(text: &str) -> bool {
     let bytes = text.as_bytes();
     let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);

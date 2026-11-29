@@ -100,6 +100,156 @@ pub(crate) fn exact_sha(sha: &str) -> bool {
     sha.len() == 40 && crate::state::is_commit(sha)
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkerPr {
+    pub step: String,
+    pub attempt: String,
+    pub generation: u32,
+    pub request: String,
+    pub thread: String,
+    pub turn: String,
+    pub pr: String,
+    pub head: String,
+    pub head_ref: String,
+}
+
+// The claim generation fences delivery. It is not part of an admitted receipt's identity.
+#[derive(PartialEq, Eq)]
+pub(crate) struct WorkerPrIdentity<'a> {
+    pub step: &'a str,
+    pub attempt: &'a str,
+    pub request: &'a str,
+    pub thread: &'a str,
+    pub turn: &'a str,
+    pub pr: &'a str,
+    pub head: &'a str,
+    pub head_ref: &'a str,
+}
+
+impl WorkerPrIdentity<'_> {
+    fn name(&self) -> String {
+        let fields = [
+            self.step,
+            self.attempt,
+            self.request,
+            self.thread,
+            self.turn,
+            &self.pr.to_ascii_lowercase(),
+            &self.head.to_ascii_lowercase(),
+            self.head_ref,
+        ];
+        let mut hash = Sha256::new();
+        for field in fields {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field);
+        }
+        format!("{:x}.json", hash.finalize())
+    }
+}
+
+pub(crate) enum WorkerPrSlot {
+    Empty,
+    Duplicate,
+    Conflict,
+}
+
+pub(crate) fn worker_pr_dir(root: &Path, step: &str) -> PathBuf {
+    root.join(step).join("evidence/worker-pr")
+}
+
+pub(crate) fn worker_pr_paths(root: &Path, step: &str) -> std::io::Result<Vec<PathBuf>> {
+    let dir = worker_pr_dir(root, step);
+    let entries = match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => fs::read_dir(dir)?,
+        Ok(_) => return Err(std::io::Error::other("receipt path is not a directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+impl WorkerPr {
+    pub(crate) fn identity(&self) -> WorkerPrIdentity<'_> {
+        WorkerPrIdentity {
+            step: &self.step,
+            attempt: &self.attempt,
+            request: &self.request,
+            thread: &self.thread,
+            turn: &self.turn,
+            pr: &self.pr,
+            head: &self.head,
+            head_ref: &self.head_ref,
+        }
+    }
+
+    pub(crate) fn read(root: &Path, path: &Path) -> anyhow::Result<Self> {
+        let file = CampaignFile::resolve(root, path)?;
+        anyhow::ensure!(
+            Path::new(file.as_str()) == path.strip_prefix(root)?,
+            "receipt path traverses a symlink"
+        );
+        let receipt: Self = crate::store::read_json(path)?;
+        anyhow::ensure!(
+            path == receipt.path(root),
+            "receipt key does not match its path"
+        );
+        Ok(receipt)
+    }
+
+    pub(crate) fn path(&self, root: &Path) -> PathBuf {
+        let identity = self.identity();
+        worker_pr_dir(root, identity.step).join(identity.name())
+    }
+
+    pub(crate) fn recorded(&self, root: &Path) -> anyhow::Result<WorkerPrSlot> {
+        let path = self.path(root);
+        match fs::symlink_metadata(&path) {
+            Ok(_)
+                if Self::read(root, &path)
+                    .is_ok_and(|stored| stored.identity() == self.identity()) =>
+            {
+                Ok(WorkerPrSlot::Duplicate)
+            }
+            Ok(_) => Ok(WorkerPrSlot::Conflict),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(WorkerPrSlot::Empty),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn persist(&self, root: &Path) -> anyhow::Result<bool> {
+        let dir = worker_pr_dir(root, &self.step);
+        // Each ancestor below the campaign root must be a real directory before making entries.
+        for relative in dir
+            .strip_prefix(root)?
+            .ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .skip(1)
+        {
+            let path = root.join(relative);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(path)?,
+                Ok(_) => anyhow::bail!("{} is not a directory", path.display()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        Ok(crate::store::create_new(&self.path(root), &bytes)?)
+    }
+}
+
 pub(crate) struct ReviewRange<'a> {
     pub pr: &'a str,
     pub base: &'a str,

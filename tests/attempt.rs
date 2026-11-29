@@ -4,12 +4,17 @@ use std::path::{Path, PathBuf};
 
 use cm::attempt::{self, Act};
 use cm::commands::{self, Declaration, Remote};
+use cm::holds;
 use cm::host::Host;
+use cm::ledger::{self, QueueItem};
 use cm::lint::lint;
 use cm::outcome::Outcome;
-use cm::state::{AttemptOutcome, Evidence, Lane, Phase};
+use cm::review::{self, ReviewArgs};
+use cm::state::{AttemptOutcome, Evidence, Lane, Phase, Step, Track};
 use cm::store::{self, parse_target};
+use cm::{sync, verdict};
 use jiff::Timestamp;
+use serde_json::Value;
 
 #[allow(dead_code)]
 mod support;
@@ -46,7 +51,12 @@ fn rules(outcome: &Outcome) -> Vec<&'static str> {
 
 #[path = "support/campaign.rs"]
 mod campaign_fixture;
-use campaign_fixture::{Campaign, campaign};
+use campaign_fixture::{Campaign, campaign, git};
+
+#[allow(dead_code)]
+#[path = "support/forge.rs"]
+mod forge_fixture;
+use forge_fixture::FakeForge;
 
 fn declare(host: &Fake, c: &Campaign, target: &str, lane: Lane, after: &[&str]) -> Outcome {
     let declaration = Declaration {
@@ -363,7 +373,7 @@ fn a_capped_attempt_keeps_its_deadline_across_a_replacement() {
     let first = launched(&host, &c, Some(30));
     assert_eq!(
         status(&host, &c.root).fields["attempt"]["deadline"],
-        "2026-10-19T09:30Z"
+        "2026-10-19T09:30:00Z"
     );
     for (kind, id) in [("thread", "t1"), ("turn", "u1")] {
         assert!(begin(&host, &c.root, &first, kind).ok());
@@ -1109,5 +1119,259 @@ fn every_later_dispatch_is_correlated_and_blocks_retry_until_reconciled() {
         let current = status(&host, &c.root);
         assert_eq!(current.fields["attempt"]["actions"][2]["request"], request);
         assert!(current.fields["next"].as_str().unwrap().contains(request));
+    }
+}
+
+#[path = "support/attention.rs"]
+mod attention_fixture;
+
+#[path = "support/timestamp_writes.rs"]
+mod timestamp_writes;
+
+#[test]
+fn worker_pr_receipt_rejects_unknown_fields_before_writing_evidence() {
+    let host = at("2026-11-29T01:02:00Z");
+    let c = campaign(&host);
+    let claim = launched(&host, &c, None);
+    let before = c.files();
+    let receipt = serde_json::json!({
+        "step": "01-a/u/S1", "attempt": "01-a/u/S1#1", "generation": 1,
+        "request": "request", "thread": "thread", "turn": "turn",
+        "pr": "https://github.com/o/r/pull/1", "head": "a".repeat(40), "head_ref": "feature",
+        "job_title": "untrusted matching field",
+    });
+    let refused = record(&host, &c.root, &claim, "worker-pr", &receipt.to_string());
+    assert_eq!(rules(&refused), ["worker-pr-receipt"]);
+    assert!(refused.violations[0].message.contains("unknown field"));
+    assert_eq!(c.files(), before);
+}
+
+#[test]
+fn every_cm_written_state_time_has_second_precision() {
+    let host = at("2026-10-19T10:04:15Z");
+    let began = at("2026-10-19T10:04:30Z");
+    let recorded = at("2026-10-19T10:04:40Z");
+    let c = campaign(&host);
+    let root = &c.root;
+    let step = target("01-a/u/S1");
+    let writes = timestamp_writes::Writes(&c);
+    writes.check();
+    let ok = |result| {
+        writes.wrote(result);
+    };
+
+    ok(commands::init(&host, &root.join("01-a/u")).unwrap());
+    ok(declare(&host, &c, "01-a/u/S1", Lane::ClaudeCloud, &[]));
+    let first = writes.wrote(launch(&host, &c, "01-a/u/S1", Some(30)));
+    let first = first.fields["attempt"]["claim"].as_str().unwrap();
+    assert_eq!(
+        status(&host, root).fields["attempt"]["deadline"],
+        "2026-10-19T10:34:15Z"
+    );
+    let claim = claim(&began, root, "session_b", 1).expect("the replacement claim");
+    writes.check();
+    assert_ne!(claim, first);
+    ok(begin(&began, root, &claim, "turn"));
+    assert!(
+        status(&began, root).fields["attempt"]["actions"][0]
+            .get("recorded")
+            .is_none()
+    );
+    let returned = writes.wrote(record(&recorded, root, &claim, "turn", "turn-abc"));
+    assert_eq!(
+        returned.fields["attempt"]["actions"][0]["began"],
+        "2026-10-19T10:04:30Z"
+    );
+    assert_eq!(
+        returned.fields["attempt"]["actions"][0]["recorded"],
+        "2026-10-19T10:04:40Z"
+    );
+    ok(end(&recorded, root, &claim, AttemptOutcome::Complete, None));
+
+    let head = "abcdef0123456789abcdef0123456789abcdef01";
+    ok(review::review(
+        &recorded,
+        root,
+        &step,
+        &ReviewArgs {
+            pr: "https://github.com/o/r/pull/1",
+            head,
+            model: "astra",
+            effort: "xhigh",
+            verdict: "fix-required",
+            findings: "1/0",
+            cost: "1",
+            wall: "2",
+            delta: None,
+        },
+    )
+    .unwrap());
+    let report = root.join("report.md");
+    fs::write(
+        &report,
+        format!(
+            "```cm-review\nhead: {head}\nF1 | contract | introduced | src/lib.rs:40 | drops refusal details\nF2 | guideline | inherited | - | simplify a helper\n```\n"
+        ),
+    )
+    .unwrap();
+    ok(verdict::record(&recorded, root, &step, &report, Some("astra"), None).unwrap());
+    ok(verdict::resolve(&recorded, root, &step, "R1.F1", head, &root.join(head)).unwrap());
+    ok(verdict::close_followup(&recorded, root, "R1.F2", head).unwrap());
+
+    ok(commands::amend(
+        &recorded,
+        root,
+        &step,
+        &commands::Amendment {
+            parts: vec!["part-a".into()],
+            ..commands::Amendment::default()
+        },
+    )
+    .unwrap());
+    for deadline in ["2026-10-19T10:04:50Z", "2026-10-19T10:08:37Z"] {
+        ok(holds::watch_add(&recorded, root, &step, "log:errors", deadline).unwrap());
+    }
+    let later = at("2026-10-19T10:05:10Z");
+    ok(sync::sync(&later, &FakeForge::default(), root).unwrap());
+    ok(holds::watch_resolve(&later, root, &step, 1, &report).unwrap());
+    ok(holds::watch_withdraw(&later, root, &step, 2, "no longer needed").unwrap());
+
+    let resume = fs::read(root.join("RESUME.md")).unwrap();
+    ok(ledger::owner_queue_add_blocking(
+        &later,
+        root,
+        &QueueItem {
+            title: "Choose the setting",
+            context: "A decision is due.",
+            question: "Proceed?",
+            recommendation: "Yes.",
+        },
+        Some(&step),
+    )
+    .unwrap());
+    let closed = at("2026-10-19T10:05:32Z");
+    ok(ledger::owner_queue_answer(&closed, root, 1, "Yes.").unwrap());
+    fs::write(root.join("RESUME.md"), resume).unwrap();
+    ok(commands::advance(
+        &closed,
+        root,
+        &target("01-a/u"),
+        &Phase::Blocked("owner".into()),
+        &Evidence::default(),
+        None,
+        None,
+    )
+    .unwrap());
+    ok(commands::close(&closed, root).unwrap());
+    let resume = fs::read_to_string(root.join("RESUME.md")).unwrap();
+    let (_, body) = resume.split_once("\n\n# Resume").unwrap();
+    fs::write(
+        root.join("RESUME.md"),
+        format!("> Campaign closed.\n\n# Resume{body}"),
+    )
+    .unwrap();
+    ok(cm::lint::lint_at(root, closed.now()).unwrap());
+
+    timestamp_writes::gated(&recorded);
+    timestamp_writes::escalation(&recorded);
+    timestamp_writes::dispatch(&began);
+}
+
+#[test]
+fn legacy_and_second_precision_attempts_survive_reads_and_quiet_sync() {
+    for (deadline, recorded, before, expires) in [
+        (
+            "2026-10-19T10:04Z",
+            None,
+            "2026-10-19T10:03:59Z",
+            "2026-10-19T10:04:00Z",
+        ),
+        (
+            "2026-10-19T10:04:30Z",
+            Some("2026-10-19T10:02:13Z"),
+            "2026-10-19T10:04:29Z",
+            "2026-10-19T10:04:30Z",
+        ),
+    ] {
+        let host = at("2026-10-19T10:01:12Z");
+        let c = campaign(&host);
+        let claim = launched(&host, &c, None);
+        assert!(begin(&host, &c.root, &claim, "turn").ok());
+        assert!(record(&host, &c.root, &claim, "turn", "turn-abc").ok());
+
+        let dir = c.root.join("01-a/u");
+        let path = store::state_path(&dir);
+        let mut value: Value = store::read_json(&path).unwrap();
+        let step = &mut value["steps"]["S1"];
+        step["attempt"]["deadline"] = deadline.into();
+        let action = step["attempt"]["actions"][0].as_object_mut().unwrap();
+        if let Some(at) = recorded {
+            action.insert("recorded".into(), at.into());
+        } else {
+            // Older writers omit the unknown field when rewriting the unit.
+            action.remove("recorded");
+            action.insert("began".into(), "2026-10-19T10:01Z".into());
+            step["since"] = "2026-10-19T10:01Z".into();
+        }
+        store::write_json(&path, &value).unwrap();
+        let unit = store::load_unit(&dir).unwrap();
+        commands::write_unit(&dir, &unit).unwrap();
+        assert_eq!(store::read_json::<Value>(&path).unwrap(), value);
+        let state = fs::read(&path).unwrap();
+        let rendered = fs::read(dir.join("STATE.md")).unwrap();
+        assert!(
+            std::str::from_utf8(&rendered)
+                .unwrap()
+                .contains(value["steps"]["S1"]["since"].as_str().unwrap())
+        );
+        let mut reader = at(before);
+        let read = status(&reader, &c.root);
+        assert_eq!(read.fields["plan"], "resume");
+        assert_eq!(
+            read.fields["attempt"]["actions"][0]
+                .get("recorded")
+                .and_then(Value::as_str),
+            recorded
+        );
+        assert_eq!(status(&at(expires), &c.root).fields["plan"], "expired");
+
+        let forge = FakeForge::default();
+        assert!(sync::sync(&reader, &forge, &c.root).unwrap().ok());
+        assert_eq!(fs::read(&path).unwrap(), state);
+        assert_eq!(fs::read(dir.join("STATE.md")).unwrap(), rendered);
+        git(&c.root, &["add", "."]);
+        git(&c.root, &["commit", "-qm", "first sync"]);
+        reader.now += jiff::SignedDuration::from_secs(1);
+        assert!(sync::sync(&reader, &forge, &c.root).unwrap().ok());
+        assert_eq!(git(&c.root, &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn part_rollup_uses_the_latest_instant_across_timestamp_precisions() {
+    let host = at("2026-10-19T10:04:55Z");
+    let c = campaign(&host);
+    let earlier = ("2026-10-19T10:04Z", "abcdef0");
+    let later = ("2026-10-19T10:04:30Z", "abcdef1");
+    for parts in [[earlier, later], [later, earlier]] {
+        let mut step = Step::new("2026-10-19T10:03Z");
+        step.track.state = Phase::Launched;
+        for (i, (since, sha)) in parts.into_iter().enumerate() {
+            let mut part = Track::new(since);
+            part.apply(
+                Phase::PrOpen,
+                since,
+                &Evidence {
+                    sha: Some(sha.into()),
+                    ..Evidence::default()
+                },
+            );
+            step.parts.insert(format!("part-{i}"), part);
+        }
+        assert_eq!(
+            step.roll_up_all(false, "2026-10-19T10:04:55Z", &Evidence::default(), &c.root,),
+            vec![(Phase::Launched, Phase::PrOpen)]
+        );
+        assert_eq!(step.track.evidence.sha.as_deref(), Some(later.1));
     }
 }

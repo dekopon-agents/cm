@@ -8,7 +8,7 @@ use anyhow::Result;
 use crate::cli::Slot;
 use crate::evidence::CampaignFile;
 use crate::forge::{CheckState, CommitSha, Forge, GithubRepo, PullState, TagName, ci_green};
-use crate::host::{Host, stamp};
+use crate::host::{Host, instant, stamp};
 use crate::journal;
 use crate::limits::{self, Limits};
 use crate::lint::{self, packet_files, packet_paths};
@@ -215,7 +215,8 @@ pub fn declare(host: &dyn Host, dir: &Path, declaration: &Declaration) -> Result
 fn init_campaign(host: &dyn Host, dir: &Path) -> Result<Outcome> {
     fs::create_dir_all(dir)?;
     let _lock = lock(dir)?;
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = instant(now);
     let mut state = if state_path(dir).exists() {
         store::load_campaign(dir)?
     } else {
@@ -296,7 +297,7 @@ fn init_campaign(host: &dyn Host, dir: &Path) -> Result<Outcome> {
                     adopted.join(", ")
                 ));
             }
-            let heading = record(dir, &at, "cm init", &body)?;
+            let heading = record(dir, &stamp(now), "cm init", &body)?;
             outcome.field("journal", heading);
         } else {
             violations.extend(guard);
@@ -326,7 +327,8 @@ fn init_unit(host: &dyn Host, root: &Path, dir: &Path, unit_name: &str) -> Resul
     if !guard.is_empty() {
         return Ok(Outcome::refused(guard));
     }
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = instant(now);
     fs::create_dir_all(dir.join(store::CM_DIR))?;
     let mut written = Vec::new();
     let unit = if state_path(dir).exists() {
@@ -346,7 +348,7 @@ fn init_unit(host: &dyn Host, root: &Path, dir: &Path, unit_name: &str) -> Resul
     if !written.is_empty() {
         let heading = record(
             root,
-            &at,
+            &stamp(now),
             &format!("init unit {unit_name}"),
             &format!("- written: {}\n", written.join(", ")),
         )?;
@@ -659,7 +661,8 @@ fn init_step(
     if !violations.is_empty() {
         return Ok(Outcome::refused(violations));
     }
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = instant(now);
     let mut new_step = Step {
         lane: Some(lane),
         artifacts: artifacts.clone(),
@@ -729,7 +732,7 @@ fn init_step(
         body.push_str(&format!("- kickoff: {full}/kickoff.md\n"));
     }
     body.push_str(&part_changes.join("\n"));
-    let heading = record(root, &at, &format!("init step {full}"), &body)?;
+    let heading = record(root, &stamp(now), &format!("init step {full}"), &body)?;
     let mut outcome = Outcome::default();
     outcome.line(match work {
         Work::Code => format!("declared {full} ({lane})"),
@@ -798,10 +801,11 @@ pub fn close(host: &dyn Host, root: &Path) -> Result<Outcome> {
     if !violations.is_empty() {
         return Ok(Outcome::refused(violations));
     }
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = instant(now);
     campaign.closed = Some(at.clone());
     write_json(&state_path(root), &campaign)?;
-    let heading = record(root, &at, "cm close", &body)?;
+    let heading = record(root, &stamp(now), "cm close", &body)?;
     crate::sync::render_resume(root, &plan::load_units(root)?, true)?;
     let mut outcome = Outcome::default();
     outcome.field("closed", at);
@@ -1773,7 +1777,8 @@ pub fn launch_remote(
     let (Some(limits), Some(unit), Some(prompt)) = (limits, unit.as_mut(), prompt) else {
         unreachable!("a launch with no violations has limits, a unit and a prompt");
     };
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = instant(now);
     let worktree_text = worktree
         .as_ref()
         .map(|worktree| worktree.to_string_lossy().into_owned())
@@ -1793,7 +1798,7 @@ pub fn launch_remote(
             claimed_at: at.clone(),
             deadline: remote
                 .cap_min
-                .map(|minutes| stamp(host.now() + jiff::SignedDuration::from_mins(minutes.into()))),
+                .map(|minutes| instant(now + jiff::SignedDuration::from_mins(minutes.into()))),
             claim: String::new(),
             actions: Vec::new(),
             observed_turn: None,
@@ -1801,7 +1806,7 @@ pub fn launch_remote(
             ended: None,
         });
         if let Some(attempt) = step.attempt.as_mut() {
-            attempt.mint(host.now());
+            attempt.mint(now);
         }
     }
     let attempt = step.attempt.clone().filter(|_| !local);
@@ -1864,7 +1869,7 @@ pub fn launch_remote(
             relative(root, &prompt)
         )),
     }
-    let heading = record(root, &at, &format!("launch {full}"), &body)?;
+    let heading = record(root, &stamp(now), &format!("launch {full}"), &body)?;
     let mut outcome = Outcome {
         lines: report,
         ..Outcome::default()
@@ -3108,7 +3113,7 @@ pub(crate) fn advance_held(
                             commit: head.clone(),
                             check,
                             file: found.clone(),
-                            at: stamp(host.now()),
+                            at: instant(host.now()),
                         })
                         .collect();
                 }
@@ -3134,7 +3139,8 @@ pub(crate) fn advance_held(
     if !violations.is_empty() {
         return Ok(Outcome::refused(violations));
     }
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = instant(now);
     let from = track.state.clone();
     let mut rolled = Vec::new();
     match &target.step {
@@ -3209,7 +3215,12 @@ pub(crate) fn advance_held(
         body.push_str(line);
         body.push('\n');
     }
-    let heading = record(root, &at, &format!("advance {full}: {from} → {to}"), &body)?;
+    let heading = record(
+        root,
+        &stamp(now),
+        &format!("advance {full}: {from} → {to}"),
+        &body,
+    )?;
     let mut outcome = Outcome::default();
     outcome.line(format!("{full}: {from} → {to}"));
     outcome.lines.extend(rolled_lines.iter().cloned());
@@ -3241,7 +3252,7 @@ pub(crate) fn block_step(
     root: &Path,
     target: &Target,
     reason: &str,
-    at: &str,
+    now: jiff::Timestamp,
     evidence: &Evidence,
 ) -> Result<Option<String>> {
     let unit_dir = root.join(&target.unit);
@@ -3279,9 +3290,10 @@ pub(crate) fn block_step(
         return Ok(None);
     }
     let from = step.track.state.clone();
-    step.track.apply(to.clone(), at, evidence);
+    let at = instant(now);
+    step.track.apply(to.clone(), &at, evidence);
     unit.history.push(Move {
-        at: at.to_owned(),
+        at,
         target: full.clone(),
         from: from.clone(),
         to: to.clone(),
@@ -3289,7 +3301,13 @@ pub(crate) fn block_step(
     });
     write_unit(&unit_dir, &unit)?;
     let body = format!("- evidence: {}\n", evidence.summary());
-    record(root, at, &format!("advance {full}: {from} → {to}"), &body).map(Some)
+    record(
+        root,
+        &stamp(now),
+        &format!("advance {full}: {from} → {to}"),
+        &body,
+    )
+    .map(Some)
 }
 
 fn unit_of(
@@ -3390,7 +3408,8 @@ pub fn unblock(
     if !violations.is_empty() {
         return Ok(Outcome::refused(violations));
     }
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = instant(now);
     let to = track.resting().clone();
     current.apply(to.clone(), &at, &evidence);
     unit.history.push(Move {
@@ -3418,7 +3437,7 @@ pub fn unblock(
     }
     let heading = record(
         root,
-        &at,
+        &stamp(now),
         &format!("unblock {full}: {} → {to}", track.state),
         &body,
     )?;
@@ -3746,7 +3765,7 @@ pub fn amend(
         }
     }
     if !amendment.parts.is_empty() {
-        let at = stamp(host.now());
+        let at = instant(host.now());
         add_parts(
             &full,
             &amendment.parts,
@@ -3863,7 +3882,8 @@ pub fn amend(
     if !violations.is_empty() {
         return Ok(Outcome::refused(violations));
     }
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = instant(now);
     if next.track.state != step.track.state {
         unit.history.push(Move {
             at: at.clone(),
@@ -3885,7 +3905,7 @@ pub fn amend(
     }
     write_unit(&root.join(&target.unit), &unit)?;
     let body: String = changes.iter().map(|line| format!("{line}\n")).collect();
-    let heading = record(root, &at, &format!("amend {full}"), &body)?;
+    let heading = record(root, &stamp(now), &format!("amend {full}"), &body)?;
     let mut outcome = Outcome::default();
     outcome.line(format!("amended {full}"));
     outcome.lines.extend(changes.iter().cloned());

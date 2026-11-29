@@ -1173,7 +1173,7 @@ pub(crate) struct ObservedTurn {
     pub pr_url: Option<String>,
 }
 
-/// One external action: `began` is written before the call, `id` once it returns.
+/// One external action: `began` is written before the call, `id` and `recorded` once it returns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct External {
     pub kind: String,
@@ -1181,6 +1181,8 @@ pub struct External {
     pub generation: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) request: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1318,7 +1320,7 @@ impl Step {
             })
             .collect();
         times
-            .and_then(|times| times.into_iter().max())
+            .and_then(|times| times.into_iter().max_by_key(|(at, _)| *at))
             .map(|(_, at)| at.clone())
     }
 
@@ -1354,7 +1356,7 @@ impl Step {
         let latest = self
             .parts
             .values()
-            .max_by(|a, b| a.since.cmp(&b.since))
+            .max_by_key(|part| crate::plan::instant(&part.since))
             .map(|part| part.evidence.clone())
             .unwrap_or_default();
         let evidence = if evidence.is_empty() {
