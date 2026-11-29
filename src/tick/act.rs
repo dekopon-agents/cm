@@ -60,7 +60,14 @@ impl ActLine {
     }
 
     pub fn text(&self) -> String {
-        format!("{} {}: {}", self.kind(), self.target(), self.command())
+        let kind = self.kind();
+        let mut text = format!("{kind} {}: {}", self.target(), self.command());
+        if kind == "worker-pr-ambiguous"
+            && let Some(evidence) = self.field("evidence")
+        {
+            text.push_str(&format!(" (coordinator: inspect {evidence})"));
+        }
+        text
     }
 
     pub fn field(&self, name: &str) -> Option<&str> {

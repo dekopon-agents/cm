@@ -9496,3 +9496,839 @@ fn dispatch_intent_distinguishes_legacy_threads_standalone_turns_and_worker_jobs
         }
     }
 }
+
+#[cfg(unix)]
+struct WorkerPrFixture {
+    campaign: Campaign,
+    gh: support::FakeGh,
+    claim: String,
+    receipt: serde_json::Value,
+}
+
+#[cfg(unix)]
+impl WorkerPrFixture {
+    const STEP: &str = "01-a/u/worker";
+    const PR: &str = "https://github.com/o/r/pull/7";
+    const BRANCH: &str = "feature/worker";
+
+    fn new() -> Self {
+        Self::launch_at(Timestamp::now())
+    }
+
+    fn launch_at(now: Timestamp) -> Self {
+        let host = Fake { now };
+        let campaign = campaign(&host);
+        let head = git(
+            &campaign.root,
+            &["commit", "--allow-empty", "-m", "worker head"],
+        );
+        assert!(head.contains("worker head"));
+        let head = git(&campaign.root, &["rev-parse", "HEAD"]);
+        let (claim, receipt) = Self::launch_worker(&host, &campaign, Self::STEP, Self::PR, &head);
+        let gh = support::FakeGh::new(
+            r#"printf '%s\n' "$*" >>"$FAKE_GH/calls"
+case "$*" in
+    "api repos/o/r/pulls/"*)
+        if [ -f "$FAKE_GH/unavailable" ]; then
+            exec sleep 40
+        fi ;;
+esac
+case "$*" in
+    "api repos/o/r/pulls/7"|"api repos/o/r/pulls/8"|"api repos/o/r/pulls/7 --include")
+        cat "$FAKE_GH/pull.json" ;;
+    "api --method GET repos/o/r/pulls -f state=open -f head=o:feature/worker -f per_page=2")
+        printf '[{"html_url":"https://github.com/o/r/pull/7"}]\n' ;;
+    *) exit 1 ;;
+esac"#,
+        );
+        let fixture = Self {
+            campaign,
+            gh,
+            claim,
+            receipt,
+        };
+        fixture.write_pull(&fixture.pull());
+        fixture
+    }
+
+    fn launch_worker(
+        host: &Fake,
+        campaign: &Campaign,
+        step: &str,
+        pr: &str,
+        head: &str,
+    ) -> (String, serde_json::Value) {
+        let target = parse_target(step, true).unwrap();
+        assert!(declare_work(host, campaign, step, Lane::Codex, &[], Work::Code).ok());
+        campaign.kickoff(
+            step,
+            &format!(
+                "repo: o/r\n\n# Build\n\n- Lane: codex-cloud (gpt-6.2-sol xhigh). You may push one branch `{}` to o/r.\n",
+                Self::BRANCH
+            ),
+        );
+        let launched = commands::launch_remote(
+            host,
+            &campaign.root,
+            &target,
+            Some(&campaign.root),
+            &commands::Remote {
+                coordinator: Some("session_current".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(launched.ok(), "{:?}", launched.violations);
+        let claim = launched.fields["attempt"]["claim"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (code, begun) = current_json(
+            campaign,
+            &[
+                "attempt", step, "--claim", &claim, "begin", "thread", "--job",
+            ],
+        );
+        assert_eq!(code, Some(0), "{begun}");
+        let request = begun["dispatch_request"].as_str().unwrap();
+        let (code, recorded) = current_json(
+            campaign,
+            &[
+                "attempt",
+                step,
+                "--claim",
+                &claim,
+                "record",
+                "thread",
+                "thread-1",
+                "--request",
+                request,
+                "--turn",
+                "turn-1",
+            ],
+        );
+        assert_eq!(code, Some(0), "{recorded}");
+        let receipt = serde_json::json!({
+            "step": step, "attempt": format!("{step}#1"), "generation": 1,
+            "request": request, "thread": "thread-1", "turn": "turn-1",
+            "pr": pr, "head": head, "head_ref": Self::BRANCH,
+        });
+        (claim, receipt)
+    }
+
+    fn followup_turn(&self, admit: bool) -> String {
+        let (code, begun) = self.json(&[
+            "attempt",
+            Self::STEP,
+            "--claim",
+            &self.claim,
+            "begin",
+            "turn",
+        ]);
+        assert_eq!(code, Some(0), "{begun}");
+        let request = begun["dispatch_request"].as_str().unwrap();
+        if admit {
+            let (code, recorded) = self.json(&[
+                "attempt",
+                Self::STEP,
+                "--claim",
+                &self.claim,
+                "record",
+                "turn",
+                "turn-2",
+                "--request",
+                request,
+            ]);
+            assert_eq!(code, Some(0), "{recorded}");
+        }
+        request.to_owned()
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.gh.fixture().join("calls")).unwrap_or_default()
+    }
+
+    fn pull(&self) -> serde_json::Value {
+        serde_json::json!({
+            "state": "open", "merged": false, "draft": false, "html_url": Self::PR,
+            "head": {
+                "sha": self.receipt["head"], "ref": Self::BRANCH, "repo": {"full_name": "o/r"},
+            },
+            "base": {"sha": "c".repeat(40), "repo": {"full_name": "o/r"}},
+        })
+    }
+
+    fn write_pull(&self, pull: &serde_json::Value) {
+        store::write_json(&self.gh.fixture().join("pull.json"), pull).unwrap();
+    }
+
+    fn cm(&self, args: &[&str], json: bool) -> std::process::Output {
+        let mut command = coordinator_cm(&self.campaign, args);
+        if json {
+            command.arg("--json");
+        }
+        command.env("PATH", self.gh.path()).output().unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> (Option<i32>, serde_json::Value) {
+        let output = self.cm(args, true);
+        let report = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+        (output.status.code(), report)
+    }
+
+    fn deliver(&self, receipt: &serde_json::Value) -> (Option<i32>, serde_json::Value) {
+        self.deliver_with(receipt, &self.claim)
+    }
+
+    fn deliver_with(
+        &self,
+        receipt: &serde_json::Value,
+        claim: &str,
+    ) -> (Option<i32>, serde_json::Value) {
+        self.json(&[
+            "attempt",
+            receipt["step"].as_str().unwrap(),
+            "--claim",
+            claim,
+            "record",
+            "worker-pr",
+            &receipt.to_string(),
+        ])
+    }
+
+    fn actions(&self) -> Vec<serde_json::Value> {
+        let (code, next) = self.json(&["next", Self::STEP, "--act"]);
+        assert!(matches!(code, Some(0 | 1)), "{next}");
+        next["actionable"].as_array().unwrap().clone()
+    }
+
+    fn receipt_paths(&self) -> Vec<std::path::PathBuf> {
+        let dir = Path::new(Self::STEP).join("evidence/worker-pr");
+        self.campaign
+            .files()
+            .into_keys()
+            .filter(|path| path.starts_with(&dir))
+            .collect()
+    }
+
+    fn attach_command(&self) -> String {
+        format!(
+            "cm advance {} pr-open --pr {} --sha {} --repo {}",
+            Self::STEP,
+            Self::PR,
+            self.receipt["head"].as_str().unwrap(),
+            self.campaign.root.display(),
+        )
+    }
+
+    fn attach(&self) {
+        let (code, report) = self.json(&[
+            "advance",
+            Self::STEP,
+            "pr-open",
+            "--pr",
+            Self::PR,
+            "--sha",
+            self.receipt["head"].as_str().unwrap(),
+            "--repo",
+            self.campaign.root.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(0), "{report}");
+        assert_eq!(state(&self.campaign, Self::STEP), Phase::PrOpen);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_pr_receipts_are_fenced_and_produce_one_coordinator_action() {
+    use WorkerPrFixture as F;
+    use serde_json::{Value, json};
+
+    let cases = [
+        ("valid", "attach-pr", None),
+        ("duplicate", "attach-pr", None),
+        (
+            "wrong receipt repo",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        (
+            "wrong forge repo",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        ("wrong PR", "worker-pr-ambiguous", Some("worker-pr-receipt")),
+        ("draft", "worker-pr-ambiguous", Some("worker-pr-receipt")),
+        ("closed", "worker-pr-ambiguous", Some("worker-pr-receipt")),
+        (
+            "wrong branch",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        (
+            "fork head",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        (
+            "unverifiable",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        ("head moved", "worker-pr-ambiguous", None),
+        (
+            "stale on arrival",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        ("wrong generation", "", Some("attempt-fenced")),
+        ("unknown attempt", "", Some("worker-pr-receipt")),
+        ("wrong request", "", Some("worker-pr-receipt")),
+        ("wrong turn", "", Some("worker-pr-receipt")),
+        ("no dispatch intent", "", Some("worker-pr-receipt")),
+        ("coordinator restart", "attach-pr", None),
+        ("already attached", "", None),
+    ];
+    for (name, kind, refusal) in cases {
+        let mut f = F::new();
+        let mut receipt = f.receipt.clone();
+        let mut pull = f.pull();
+        match name {
+            "wrong receipt repo" => receipt["pr"] = json!("https://github.com/other/r/pull/7"),
+            "wrong forge repo" => pull["base"]["repo"]["full_name"] = json!("other/r"),
+            "wrong PR" => receipt["pr"] = json!("https://github.com/o/r/pull/8"),
+            "draft" => pull["draft"] = json!(true),
+            "closed" => pull["state"] = json!("closed"),
+            "wrong branch" => {
+                receipt["head_ref"] = json!("another/branch");
+                pull["head"]["ref"] = receipt["head_ref"].clone();
+            }
+            "fork head" => pull["head"]["repo"]["full_name"] = json!("fork/r"),
+            "unverifiable" => pull["draft"] = Value::Null,
+            "stale on arrival" => pull["head"]["sha"] = json!("b".repeat(40)),
+            "wrong generation" => receipt["generation"] = json!(2),
+            "unknown attempt" => receipt["attempt"] = json!("01-a/u/worker#99"),
+            "wrong request" => receipt["request"] = json!("unknown-dispatch"),
+            "wrong turn" => receipt["turn"] = json!("previous-turn"),
+            "no dispatch intent" => f
+                .campaign
+                .kickoff(F::STEP, "repo: o/r\n\nBranch: feature/worker\n"),
+            "already attached" => f.attach(),
+            _ => {}
+        }
+        f.write_pull(&pull);
+
+        let (code, report) = f.deliver(&receipt);
+        if let Some(rule) = refusal {
+            assert_eq!(code, Some(1), "{name}: {report}");
+            assert_eq!(report["violations"][0]["rule"], rule, "{name}: {report}");
+            let command = if rule == "attempt-fenced" {
+                "claim --expect 1"
+            } else {
+                "next --act"
+            };
+            let next = &report["violations"][0]["next"];
+            assert!(next.to_string().contains(command), "{name}: {next}");
+        } else {
+            assert_eq!(code, Some(0), "{name}: {report}");
+        }
+        if name == "head moved" {
+            pull["head"]["sha"] = json!("b".repeat(40));
+            f.write_pull(&pull);
+        }
+        let paths = f.receipt_paths();
+        assert_eq!(paths.len(), usize::from(!kind.is_empty()), "{name}");
+        if name == "coordinator restart" {
+            let (code, claimed) = f.json(&["attempt", F::STEP, "claim", "--expect", "1"]);
+            assert_eq!(code, Some(0), "{claimed}");
+            f.claim = claimed["claim"].as_str().unwrap().to_owned();
+            let (code, stale) = f.deliver(&receipt);
+            assert_eq!(code, Some(1), "{stale}");
+            assert_eq!(stale["violations"][0]["rule"], "attempt-fenced");
+            receipt["generation"] = json!(2);
+            let before = f.campaign.files();
+            let (code, replay) = f.deliver(&receipt);
+            assert_eq!(code, Some(0), "{replay}");
+            assert_eq!(f.campaign.files(), before);
+        }
+        if name == "duplicate" || name == "already attached" {
+            let before = f.campaign.files();
+            let reads = fs::read_to_string(f.gh.fixture().join("calls")).unwrap();
+            let (code, report) = f.deliver(&receipt);
+            assert_eq!(code, Some(0), "{name}: {report}");
+            assert_eq!(f.campaign.files(), before, "{name}");
+            if name == "duplicate" {
+                assert_eq!(
+                    fs::read_to_string(f.gh.fixture().join("calls")).unwrap(),
+                    reads
+                );
+            }
+        }
+        let actions = f.actions();
+        if kind.is_empty() {
+            assert!(
+                actions.iter().all(|action| !matches!(
+                    action["kind"].as_str(),
+                    Some("attach-pr" | "worker-pr-ambiguous")
+                )),
+                "{name}: {actions:?}"
+            );
+        } else {
+            assert_eq!(actions.len(), 1, "{name}: {actions:?}");
+            let action = &actions[0];
+            assert_eq!(action["kind"], kind, "{name}: {action}");
+            assert_eq!(action["target"], F::STEP);
+            assert_eq!(action["evidence"], paths[0].to_str().unwrap());
+            if kind == "attach-pr" {
+                assert_eq!(action["command"], f.attach_command());
+            } else {
+                let output = f.cm(&["next", F::STEP, "--act"], false);
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                assert_eq!(stdout.lines().count(), 1, "{name}: {stdout}");
+                assert!(stdout.starts_with(&format!("{kind} {}: coordinator:", F::STEP)));
+                assert!(stdout.contains(paths[0].to_str().unwrap()), "{stdout}");
+            }
+        }
+        assert_eq!(
+            state(&f.campaign, F::STEP),
+            if name == "already attached" {
+                Phase::PrOpen
+            } else {
+                Phase::Launched
+            },
+            "{name}",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_pr_attachment_survives_restarts_and_replay() {
+    use WorkerPrFixture as F;
+    use cm::attempt::Act;
+
+    let f = F::new();
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    for act in [
+        Act::Begin {
+            kind: "branch".to_owned(),
+        },
+        Act::Record {
+            kind: "branch".to_owned(),
+            id: F::BRANCH.to_owned(),
+        },
+        Act::End {
+            outcome: cm::state::AttemptOutcome::Complete,
+            file: None,
+        },
+    ] {
+        attempt_action(&host, &f.campaign, F::STEP, Some(&f.claim), act);
+    }
+    let (code, delivered) = f.deliver(&f.receipt);
+    assert_eq!(code, Some(0), "{delivered}");
+    let (code, synced) = f.json(&["sync"]);
+    assert_eq!(code, Some(0), "{synced}");
+    assert_eq!(state(&f.campaign, F::STEP), Phase::Launched);
+    let output = f.cm(&["next", F::STEP, "--act"], false);
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.starts_with(&format!("attach-pr {}: ", F::STEP)));
+    assert!(stdout.contains(&f.attach_command()), "{stdout}");
+    f.attach();
+    let actions = f.actions();
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert_eq!(actions[0]["kind"], "review-owed", "{actions:?}");
+    assert_eq!(actions[0]["head"], f.receipt["head"]);
+    let before = f.campaign.files();
+    let (code, report) = f.deliver(&f.receipt);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(f.campaign.files(), before);
+    assert_eq!(f.actions(), actions);
+    assert_eq!(f.receipt_paths().len(), 1);
+
+    let next_head = "b".repeat(40);
+    let mut pull = f.pull();
+    pull["head"]["sha"] = serde_json::json!(next_head);
+    f.write_pull(&pull);
+    let (code, synced) = f.json(&["sync"]);
+    assert_eq!(code, Some(0), "{synced}");
+    let actions = f.actions();
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert_eq!(actions[0]["kind"], "review-owed");
+    assert_eq!(actions[0]["head"], next_head);
+    let before = f.campaign.files();
+    let (code, replay) = f.deliver(&f.receipt);
+    assert_eq!(code, Some(0), "{replay}");
+    assert_eq!(f.campaign.files(), before);
+    let mut late = f.receipt.clone();
+    late["head"] = serde_json::json!("d".repeat(40));
+    let (code, refused) = f.deliver(&late);
+    assert_eq!(code, Some(1), "{refused}");
+    assert_eq!(refused["violations"][0]["rule"], "worker-pr-receipt");
+    assert_eq!(f.campaign.files(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_pr_identity_keeps_one_receipt_per_admitted_request_and_pr_head() {
+    use WorkerPrFixture as F;
+    use serde_json::json;
+
+    for (case, newer_turn, adds_receipt, expects_attach) in [
+        ("exact duplicate", false, false, true),
+        ("same request after claim takeover", false, false, true),
+        ("new turn, same head", true, true, true),
+        ("corrected branch", false, true, true),
+        ("new turn, new head", true, true, true),
+        ("earlier admitted turn replay", true, false, false),
+    ] {
+        let mut f = F::new();
+        let mut first = f.receipt.clone();
+        if case == "corrected branch" {
+            first["head_ref"] = json!("feature/typo");
+        }
+        let (code, initial) = f.deliver(&first);
+        assert_eq!(
+            code,
+            Some(i32::from(case == "corrected branch")),
+            "{case}: {initial}"
+        );
+        let stored = f.receipt_paths();
+        assert_eq!(stored.len(), 1, "{case}");
+        let mut next = f.receipt.clone();
+        if case == "same request after claim takeover" {
+            let (code, claimed) = f.json(&["attempt", F::STEP, "claim", "--expect", "1"]);
+            assert_eq!(code, Some(0), "{claimed}");
+            f.claim = claimed["claim"].as_str().unwrap().to_owned();
+            next["generation"] = json!(2);
+        }
+        if newer_turn {
+            let request = f.followup_turn(true);
+            if case != "earlier admitted turn replay" {
+                next["request"] = json!(request);
+                next["turn"] = json!("turn-2");
+            }
+        }
+        if case == "new turn, new head" {
+            next["head"] = json!("b".repeat(40));
+            let mut pull = f.pull();
+            pull["head"]["sha"] = next["head"].clone();
+            f.write_pull(&pull);
+        }
+
+        let before = f.campaign.files();
+        let calls = f.calls();
+        let (code, report) = f.deliver(&next);
+        assert_eq!(code, Some(0), "{case}: {report}");
+        let evidence = if adds_receipt {
+            let evidence = report["evidence"].as_str().unwrap();
+            assert_eq!(f.receipt_paths().len(), 2, "{case}");
+            assert_ne!(Path::new(evidence), stored[0], "{case}");
+            assert_eq!(f.campaign.files()[&stored[0]], before[&stored[0]], "{case}");
+            evidence
+        } else {
+            assert_eq!(f.campaign.files(), before, "{case}");
+            assert_eq!(f.calls(), calls, "{case}");
+            stored[0].to_str().unwrap()
+        };
+        let actions = f.actions();
+        assert_eq!(
+            actions.len(),
+            usize::from(expects_attach),
+            "{case}: {actions:?}"
+        );
+        if expects_attach {
+            assert_eq!(actions[0]["kind"], "attach-pr", "{case}: {actions:?}");
+            assert_eq!(actions[0]["head"], next["head"], "{case}");
+            assert_eq!(actions[0]["evidence"], evidence, "{case}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_pr_verification_and_precedence_follow_the_live_attempt() {
+    use WorkerPrFixture as F;
+    use cm::attempt::Act;
+    use serde_json::{Value, json};
+
+    let cases = [
+        ("draft", "attached", "", Phase::PrOpen),
+        ("unavailable", "attached", "", Phase::PrOpen),
+        ("closed", "attached", "", Phase::PrOpen),
+        ("moved", "attached", "", Phase::PrOpen),
+        ("ready", "current", "attach-pr", Phase::Launched),
+        ("draft", "current", "worker-pr-ambiguous", Phase::Launched),
+        ("ready", "absent", "stalled-attempt", Phase::PrOpen),
+        (
+            "draft",
+            "truncated receipt",
+            "worker-pr-ambiguous",
+            Phase::Launched,
+        ),
+        (
+            "draft",
+            "unknown receipt field",
+            "worker-pr-ambiguous",
+            Phase::Launched,
+        ),
+        ("draft", "restarted", "undispatched", Phase::Launched),
+        (
+            "draft",
+            "restarted with branch",
+            "undispatched",
+            Phase::PrOpen,
+        ),
+        ("ready", "newer pending", "unreconciled", Phase::PrOpen),
+        ("ready", "newer admitted", "", Phase::PrOpen),
+        (
+            "ready",
+            "newer admitted, stalled",
+            "stalled-attempt",
+            Phase::PrOpen,
+        ),
+    ];
+    for (pr, attempt, expected, synced_phase) in cases {
+        let stalled = matches!(
+            attempt,
+            "current"
+                | "absent"
+                | "truncated receipt"
+                | "unknown receipt field"
+                | "newer admitted, stalled"
+        );
+        let now = Timestamp::now();
+        let launched_at = if stalled {
+            now - jiff::SignedDuration::from_hours(3)
+        } else {
+            now
+        };
+        let f = F::launch_at(launched_at);
+        let branch = || {
+            let host = Fake {
+                now: Timestamp::now(),
+            };
+            for act in [
+                Act::Begin {
+                    kind: "branch".to_owned(),
+                },
+                Act::Record {
+                    kind: "branch".to_owned(),
+                    id: F::BRANCH.to_owned(),
+                },
+            ] {
+                attempt_action(&host, &f.campaign, F::STEP, Some(&f.claim), act);
+            }
+        };
+        let mut pull = f.pull();
+        match pr {
+            "draft" => pull["draft"] = json!(true),
+            "unavailable" => pull["draft"] = Value::Null,
+            "closed" => pull["state"] = json!("closed"),
+            _ => {}
+        }
+        f.write_pull(&pull);
+        if attempt == "attached" {
+            f.attach();
+            let mut late = f.receipt.clone();
+            late["head"] = json!("d".repeat(40));
+            let before = f.campaign.files();
+            let (code, refused) = f.deliver(&late);
+            assert_eq!(code, Some(1), "{pr}: {refused}");
+            let violation = &refused["violations"][0];
+            assert_eq!(violation["rule"], "worker-pr-receipt", "{refused}");
+            assert!(
+                violation["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("evidence/worker-pr/"),
+                "{refused}"
+            );
+            assert!(
+                violation["next"][0]["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(" sync"),
+                "{refused}"
+            );
+            assert_eq!(f.campaign.files(), before, "{pr}");
+            assert_eq!(f.actions()[0]["kind"], "review-owed");
+            continue;
+        }
+
+        if attempt != "absent" {
+            let (code, delivered) = f.deliver(&f.receipt);
+            assert_eq!(code, Some(i32::from(pr == "draft")), "{delivered}");
+            let paths = f.receipt_paths();
+            assert_eq!(paths.len(), 1);
+            let path = f.campaign.root.join(&paths[0]);
+            match attempt {
+                "truncated receipt" => fs::write(&path, b"{").unwrap(),
+                "unknown receipt field" => {
+                    let mut malformed = f.receipt.clone();
+                    malformed["future_field"] = json!(true);
+                    store::write_json(&path, &malformed).unwrap();
+                }
+                _ => {}
+            }
+        }
+        match attempt {
+            "restarted" | "restarted with branch" => {
+                let (code, ended) =
+                    f.json(&["attempt", F::STEP, "--claim", &f.claim, "end", "unknown"]);
+                assert_eq!(code, Some(0), "{ended}");
+                let (code, restarted) = f.json(&[
+                    "attempt",
+                    F::STEP,
+                    "--claim",
+                    &f.claim,
+                    "restart",
+                    "--lane",
+                    "codex",
+                ]);
+                assert_eq!(code, Some(0), "{restarted}");
+                if attempt == "restarted with branch" {
+                    branch();
+                    f.write_pull(&f.pull());
+                }
+            }
+            "newer pending" | "newer admitted" | "newer admitted, stalled" => {
+                branch();
+                f.followup_turn(attempt != "newer pending");
+            }
+            "current" | "absent" | "truncated receipt" | "unknown receipt field" => branch(),
+            _ => unreachable!(),
+        }
+        let actions = f.actions();
+        let kinds: Vec<_> = actions
+            .iter()
+            .map(|action| action["kind"].as_str().unwrap())
+            .collect();
+
+        if attempt == "newer admitted, stalled" {
+            let (code, claimed) = f.json(&[
+                "attempt",
+                F::STEP,
+                "claim",
+                "--expect",
+                "1",
+                "--coordinator",
+                "session_other",
+            ]);
+            assert_eq!(code, Some(0), "{claimed}");
+            let actions = f.actions();
+            let kinds: Vec<_> = actions
+                .iter()
+                .map(|action| action["kind"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                kinds,
+                ["stalled-attempt", "earlier-coordinator"],
+                "{actions:?}"
+            );
+        }
+        let (code, synced) = f.json(&["sync"]);
+        assert_eq!(code, Some(0), "{pr}/{attempt}: {synced}");
+        assert_eq!(
+            (kinds.as_slice(), state(&f.campaign, F::STEP)),
+            (
+                (!expected.is_empty()).then_some(expected).as_slice(),
+                synced_phase
+            ),
+            "{pr}/{attempt}: {actions:?}",
+        );
+        if expected == "worker-pr-ambiguous" {
+            let path = f.receipt_paths();
+            let action = &actions[0];
+            let rendered = cm::tick::act::ActLine::read(action.clone(), &f.campaign.root).text();
+            assert!(
+                rendered.starts_with(&format!(
+                    "worker-pr-ambiguous {}: cm advance {} pr-open",
+                    F::STEP,
+                    F::STEP
+                )),
+                "{rendered}"
+            );
+            assert!(
+                rendered.ends_with(&format!(" (coordinator: inspect {})", path[0].display())),
+                "{rendered}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_pr_reads_share_a_pr_cache_and_a_deadline_across_steps() {
+    use WorkerPrFixture as F;
+    use cm::tick::proc::{Cmd, Exit, Proc, SystemProc};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    let f = F::new();
+    for head in ['a', 'b', 'd', 'e'] {
+        let mut receipt = f.receipt.clone();
+        receipt["head"] = json!(head.to_string().repeat(40));
+        f.deliver(&receipt);
+    }
+    assert_eq!(f.receipt_paths().len(), 4);
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    for number in 8..=10 {
+        let step = format!("01-a/u/worker-{number}");
+        let pr = format!("https://github.com/o/r/pull/{number}");
+        let (claim, receipt) = F::launch_worker(
+            &host,
+            &f.campaign,
+            &step,
+            &pr,
+            f.receipt["head"].as_str().unwrap(),
+        );
+        f.deliver_with(&receipt, &claim);
+    }
+    assert_eq!(
+        f.campaign
+            .files()
+            .keys()
+            .filter(|path| path
+                .parent()
+                .is_some_and(|dir| dir.ends_with("evidence/worker-pr")))
+            .count(),
+        7
+    );
+    fs::write(f.gh.fixture().join("calls"), "").unwrap();
+    fs::write(f.gh.fixture().join("unavailable"), "").unwrap();
+
+    let ran = SystemProc
+        .run(
+            &Cmd::new(env!("CARGO_BIN_EXE_cm"))
+                .arg("-C")
+                .arg(&f.campaign.root)
+                .args(["--json", "next", "--act"])
+                .env("PATH", f.gh.path())
+                .env("CLAUDE_CODE_REMOTE_SESSION_ID", "cse_current")
+                .env_remove("CM_CODEX_WEEKLY_PCT")
+                .timeout(Duration::from_secs(26)),
+        )
+        .unwrap();
+    assert_eq!(ran.exit, Exit::Code(1), "{ran:?}");
+    let report: Value = serde_json::from_slice(&ran.stdout).unwrap();
+    let actions = report["actionable"].as_array().unwrap();
+    assert_eq!(actions.len(), 4, "{report}");
+    for action in actions {
+        assert_eq!(action["kind"], "worker-pr-ambiguous", "{report}");
+    }
+    assert_eq!(
+        f.calls().lines().collect::<Vec<_>>(),
+        [
+            "api repos/o/r/pulls/7",
+            "api repos/o/r/pulls/10",
+            "api repos/o/r/pulls/8"
+        ],
+    );
+}

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::attempt::{Drivers, remote_turn, turn_began};
 use crate::commands::{check_release_pr, is_pr_url, shell_word};
 use crate::evidence::{ReviewRange, RustComparison};
-use crate::forge::{GithubRepo, MergeableState, TagName};
+use crate::forge::{Forge, GithubRepo, MergeableState, TagName};
 use crate::limits;
 use crate::lint::unit_dirs;
 use crate::outcome::{Outcome, Violation};
@@ -766,6 +766,8 @@ enum ActionKind {
     AttemptEnded,
     Undispatched,
     Unreconciled,
+    AttachPr,
+    WorkerPrAmbiguous,
     MergedUnreleased,
     UnblockNow,
     ExpiredWatch,
@@ -788,6 +790,8 @@ impl From<ActionKind> for &'static str {
             ActionKind::AttemptEnded => "attempt-ended",
             ActionKind::Undispatched => "undispatched",
             ActionKind::Unreconciled => "unreconciled",
+            ActionKind::AttachPr => "attach-pr",
+            ActionKind::WorkerPrAmbiguous => "worker-pr-ambiguous",
             ActionKind::MergedUnreleased => "merged-unreleased",
             ActionKind::UnblockNow => "unblock-now",
             ActionKind::ExpiredWatch => "expired-watch",
@@ -812,6 +816,8 @@ impl ActionKind {
             | Self::AttemptEnded
             | Self::Undispatched
             | Self::Unreconciled
+            | Self::AttachPr
+            | Self::WorkerPrAmbiguous
             | Self::MergedUnreleased
             | Self::UnblockNow
             | Self::ExpiredWatch
@@ -954,6 +960,8 @@ struct Action {
     request: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dispatch_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<String>,
     #[serde(skip)]
     description: String,
 }
@@ -986,6 +994,7 @@ impl Action {
             generation: None,
             request: None,
             dispatch_kind: None,
+            evidence: None,
             description,
         }
     }
@@ -1089,6 +1098,77 @@ fn drivers_over_cap(root: &Path, inputs: &ActionInputs) -> Vec<Action> {
             ))
         })
         .collect()
+}
+
+fn worker_pr_action(
+    root: &Path,
+    target: &str,
+    step: &Step,
+    reads: &mut crate::sync::WorkerPrReads<'_>,
+) -> Option<Action> {
+    use crate::attempt::{worker_pr_advance, worker_pr_receipts};
+    use crate::sync::WorkerPrIssue;
+
+    let receipts = worker_pr_receipts(root, target, step);
+    if !receipts.requires_coordinator() {
+        return None;
+    }
+    let command = |pr, head| {
+        crate::outcome::Move::new(crate::outcome::cm(
+            vec!["cm".to_owned()],
+            worker_pr_advance(target, step, pr, head),
+        ))
+        .command()
+    };
+    let ambiguous = |path: &Path, reason: &str| {
+        let evidence = relative(root, path);
+        let mut action = Action::new(
+            ActionKind::WorkerPrAmbiguous,
+            target,
+            &step.track.since,
+            command(None, None),
+            format!(
+                "coordinator: inspect {evidence} and verify the PR and head before attaching ({reason})"
+            ),
+        );
+        action.evidence = Some(evidence);
+        action
+    };
+    let mut verified = None;
+    let mut first_issue = None;
+    for (path, receipt) in receipts.current {
+        match crate::sync::verify_worker_pr(root, target, step, &receipt, reads) {
+            Ok(()) if verified.is_some() => {
+                return Some(ambiguous(
+                    &crate::evidence::worker_pr_dir(root, target),
+                    "more than one receipt matches an open, ready PR",
+                ));
+            }
+            Ok(()) => verified = Some((path, receipt)),
+            Err(issue @ WorkerPrIssue::ReadBudget) => {
+                return Some(ambiguous(&path, &issue.to_string()));
+            }
+            Err(issue @ (WorkerPrIssue::Unverified(_) | WorkerPrIssue::HeadMoved(_))) => {
+                first_issue.get_or_insert_with(|| (path, issue.to_string()));
+            }
+        }
+    }
+    let Some((path, receipt)) = verified else {
+        return first_issue
+            .or(receipts.unreadable)
+            .map(|(path, reason)| ambiguous(&path, &reason));
+    };
+    let mut action = Action::new(
+        ActionKind::AttachPr,
+        target,
+        &step.track.since,
+        command(Some(&receipt.pr), Some(&receipt.head)),
+        format!("worker opened {} at {}", receipt.pr, receipt.head),
+    );
+    action.pr = Some(receipt.pr);
+    action.head = Some(receipt.head);
+    action.evidence = Some(relative(root, &path));
+    Some(action)
 }
 
 fn dispatch_action(root: &Path, target: &str, step: &Step, now: Timestamp) -> Option<Action> {
@@ -1620,6 +1700,8 @@ fn actionable(
     inputs: &ActionInputs,
     stalled: &[Stall],
     verdicts: &crate::verdict::Verdicts,
+    forge: Option<&dyn Forge>,
+    scope: (Option<&Target>, Option<Lane>),
 ) -> Vec<Action> {
     let verdict_prs: BTreeSet<_> = verdicts
         .reviews
@@ -1656,7 +1738,17 @@ fn actionable(
             ));
         }
     }
+    let mut worker_pr_targets = BTreeSet::new();
+    let mut worker_pr_reads = crate::sync::WorkerPrReads::new(forge);
     for (target, step) in steps(units) {
+        if action_target_matches(&target, scope.0)
+            && scope.1.is_none_or(|lane| step.lane == Some(lane))
+            && let Some(action) = worker_pr_action(root, &target, step, &mut worker_pr_reads)
+        {
+            actions.push(action);
+            worker_pr_targets.insert(target);
+            continue;
+        }
         if let Some(action) = attempt_ended(&target, step, inputs.now) {
             actions.push(action);
         }
@@ -1880,21 +1972,26 @@ fn actionable(
             }
         }
     }
-    actions.extend(stalled.iter().filter(|stall| stall.active).map(|stall| {
-        Action::new(
-            ActionKind::StalledAttempt,
-            &stall.target,
-            &stall.since,
-            format!("cm attempt {}", shell_word(&stall.target)),
-            format!(
-                "stalled attempt {} ({}, {}h > {}h)",
-                stall.target,
-                stall.lane.map_or("remote", Lane::name),
-                stall.hours,
-                stall.limit
-            ),
-        )
-    }));
+    actions.extend(
+        stalled
+            .iter()
+            .filter(|stall| stall.active && !worker_pr_targets.contains(&stall.target))
+            .map(|stall| {
+                Action::new(
+                    ActionKind::StalledAttempt,
+                    &stall.target,
+                    &stall.since,
+                    format!("cm attempt {}", shell_word(&stall.target)),
+                    format!(
+                        "stalled attempt {} ({}, {}h > {}h)",
+                        stall.target,
+                        stall.lane.map_or("remote", Lane::name),
+                        stall.hours,
+                        stall.limit
+                    ),
+                )
+            }),
+    );
     for item in unblock_now(root, units, None) {
         let condition = item["condition"].as_str().unwrap_or_default();
         actions.push(Action::new(
@@ -1959,6 +2056,13 @@ fn actionable(
     actions
 }
 
+fn action_target_matches(name: &str, target: Option<&Target>) -> bool {
+    target.is_none_or(|target| {
+        split(name)
+            .is_some_and(|(unit, name)| unit == target.unit && Some(name) == target.step.as_deref())
+    })
+}
+
 fn action_scope(
     actions: Vec<Action>,
     units: &Units,
@@ -1968,13 +2072,10 @@ fn action_scope(
     actions
         .into_iter()
         .filter(|action| {
-            target.is_none_or(|target| {
-                split(&action.target).is_some_and(|(unit, name)| {
-                    unit == target.unit && Some(name) == target.step.as_deref()
+            action_target_matches(&action.target, target)
+                && lane.is_none_or(|lane| {
+                    step(units, &action.target).is_some_and(|step| step.lane == Some(lane))
                 })
-            }) && lane.is_none_or(|lane| {
-                step(units, &action.target).is_some_and(|step| step.lane == Some(lane))
-            })
         })
         .collect()
 }
@@ -2045,7 +2146,15 @@ fn card_actions(root: &Path, units: &Units, now: Timestamp) -> Vec<Action> {
     let stalled = stalls(units, &inputs);
     // Unlike next, sync has not historically refused an unreadable review ledger.
     let verdicts = crate::verdict::load(root).unwrap_or_default();
-    actionable(root, units, &inputs, &stalled, &verdicts)
+    actionable(
+        root,
+        units,
+        &inputs,
+        &stalled,
+        &verdicts,
+        None,
+        (None, None),
+    )
 }
 
 fn oldest<'a>(items: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
@@ -2398,7 +2507,15 @@ pub(crate) fn next_act(
         let verdicts = crate::verdict::load(root)?;
         let mut actions = confirm_merge_ready(
             action_scope(
-                actionable(root, &units, &inputs, &stalled, &verdicts),
+                actionable(
+                    root,
+                    &units,
+                    &inputs,
+                    &stalled,
+                    &verdicts,
+                    forge,
+                    (target, lane),
+                ),
                 &units,
                 target,
                 lane,
@@ -2767,7 +2884,15 @@ pub fn next_with(
     let stalled = stalls(&units, &inputs);
     let mut actions = confirm_merge_ready(
         action_scope(
-            actionable(root, &units, &inputs, &stalled, &verdicts),
+            actionable(
+                root,
+                &units,
+                &inputs,
+                &stalled,
+                &verdicts,
+                forge,
+                (target, lane),
+            ),
             &units,
             target,
             lane,
