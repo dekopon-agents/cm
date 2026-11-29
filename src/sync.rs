@@ -27,6 +27,108 @@ use crate::state::{
 };
 use crate::store::{self, lock, parse_target, write_atomic};
 
+fn kickoff_repo(text: &str) -> Option<GithubRepo> {
+    text.lines()
+        .take_while(|line| !line.starts_with('#'))
+        .find_map(|line| line.strip_prefix("repo:"))
+        .and_then(|repo| repo.trim().parse().ok())
+}
+
+fn kickoff_branch(text: &str) -> Option<&str> {
+    let mut branches = text.lines().filter_map(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix("- ").unwrap_or(line);
+        if let Some(branch) = line.strip_prefix("Branch:") {
+            return Some(branch.trim().trim_matches('`'));
+        }
+        line.strip_prefix("Lane:")?
+            .split_once("You may push one branch `")?
+            .1
+            .split_once('`')
+            .map(|(branch, _)| branch)
+    });
+    let branch = branches.next()?;
+    (!branch.is_empty() && branches.next().is_none()).then_some(branch)
+}
+
+pub(crate) enum WorkerPrIssue {
+    Unverified(String),
+    HeadMoved(String),
+}
+
+impl std::fmt::Display for WorkerPrIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unverified(reason) => f.write_str(reason),
+            Self::HeadMoved(live) => write!(f, "the PR head moved to {live}"),
+        }
+    }
+}
+
+pub(crate) fn verify_worker_pr(
+    root: &Path,
+    target: &str,
+    step: &Step,
+    receipt: &crate::evidence::WorkerPr,
+    forge: Option<&dyn Forge>,
+) -> std::result::Result<(), WorkerPrIssue> {
+    use crate::evidence::exact_sha;
+    let unverified = |reason: &str| WorkerPrIssue::Unverified(reason.to_owned());
+    if !crate::attempt::worker_pr_matches(step, target, receipt) {
+        return Err(unverified(
+            "receipt does not match the current attempt's request, thread and turn",
+        ));
+    }
+    let kickoff = std::fs::read_to_string(root.join(target).join("kickoff.md"))
+        .map_err(|_| unverified("kickoff is unreadable"))?;
+    let repo =
+        kickoff_repo(&kickoff).ok_or_else(|| unverified("kickoff repo is missing or invalid"))?;
+    let same_repo = |other: &GithubRepo| other.to_string().eq_ignore_ascii_case(&repo.to_string());
+    if !is_pr_url(&receipt.pr)
+        || !GithubRepo::of_pr(&receipt.pr)
+            .as_ref()
+            .is_some_and(same_repo)
+        || step
+            .github
+            .as_ref()
+            .is_some_and(|declared| !same_repo(declared))
+        || Release::of_target(target)
+            .as_ref()
+            .is_some_and(|release| check_release_pr(target, step, release, &repo).is_some())
+    {
+        return Err(unverified("receipt PR does not match the card repository"));
+    }
+    if kickoff_branch(&kickoff) != Some(receipt.head_ref.as_str()) {
+        return Err(unverified(
+            "receipt branch is not authorized by the kickoff",
+        ));
+    }
+    if !exact_sha(&receipt.head) {
+        return Err(unverified("receipt lacks a full commit SHA"));
+    }
+    let pull = forge
+        .ok_or_else(|| unverified("GitHub could not be read"))?
+        .ready_pull(&receipt.pr)
+        .map_err(|error| WorkerPrIssue::Unverified(error.to_string()))?
+        .filter(|pull| pull.state == PullState::Open)
+        .ok_or_else(|| unverified("GitHub did not confirm this PR is open and ready"))?;
+    if !pull.head_repo.as_ref().is_some_and(same_repo)
+        || pull.head_ref.as_deref() != Some(&receipt.head_ref)
+    {
+        return Err(unverified(
+            "GitHub reports a different head repository or branch",
+        ));
+    }
+    let head = pull
+        .head
+        .filter(|head| exact_sha(head.as_str()))
+        .ok_or_else(|| unverified("GitHub did not report a full head SHA"))?;
+    if !head.as_str().eq_ignore_ascii_case(&receipt.head) {
+        return Err(WorkerPrIssue::HeadMoved(head.to_string()));
+    }
+    Ok(())
+}
+
 pub const CARD: &str = "CARD.md";
 
 pub const BUDGET: Duration = Duration::from_secs(30);
@@ -1161,6 +1263,13 @@ impl<'a> Run<'a> {
             if !step.parts.is_empty() || (release.is_some() && !self.owner_unread.is_empty()) {
                 continue;
             }
+            // A worker receipt leaves attachment with the coordinator, including after a bad read.
+            if crate::attempt::awaits_worker_pr(self.root, &target, &step)
+                && !crate::evidence::worker_pr_paths(self.root, &target)
+                    .is_ok_and(|paths| paths.is_empty())
+            {
+                continue;
+            }
             let Some(attempt) = &step.attempt else {
                 continue;
             };
@@ -1168,12 +1277,7 @@ impl<'a> Run<'a> {
                 continue;
             };
             let kickoff = std::fs::read_to_string(self.root.join(&target).join("kickoff.md")).ok();
-            let kickoff_repo = kickoff.as_deref().and_then(|text| {
-                text.lines()
-                    .take_while(|line| !line.starts_with('#'))
-                    .find_map(|line| line.strip_prefix("repo:"))
-                    .and_then(|repo| repo.trim().parse::<GithubRepo>().ok())
-            });
+            let kickoff_repo = kickoff.as_deref().and_then(kickoff_repo);
             let declared = step.github.clone().or(kickoff_repo);
             let repo = declared
                 .clone()

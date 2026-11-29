@@ -7,12 +7,13 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::{closed, write_unit};
-use crate::evidence::CampaignFile;
+use crate::evidence::{CampaignFile, WorkerPr};
 use crate::host::{Host, stamp};
 use crate::journal;
 use crate::outcome::{self, Next, Outcome, Violation};
 use crate::state::{
-    Attempt, AttemptOutcome, Ended, External, Lane, ObservedContext, ObservedTurn, Phase,
+    Attempt, AttemptOutcome, Ended, External, Lane, ObservedContext, ObservedTurn, Phase, Release,
+    Step,
 };
 use crate::store::{self, CM_DIR, Target, is_name, is_subcampaign_name, lock};
 
@@ -277,6 +278,29 @@ pub(crate) fn remote_turn(attempt: &Attempt, lane: Lane) -> Option<RemoteTurn<'_
     })
 }
 
+pub(crate) fn worker_pr_matches(step: &Step, target: &str, receipt: &WorkerPr) -> bool {
+    let Some(attempt) = &step.attempt else {
+        return false;
+    };
+    let lane = attempt.lane.or(step.lane).unwrap_or(Lane::Coordinator);
+    let Some((turn, Some(thread))) = turn_actions(attempt, lane) else {
+        return false;
+    };
+    receipt.step == target
+        && receipt.attempt == attempt.id
+        && (turn.generation..=attempt.generation).contains(&receipt.generation)
+        && turn.request.as_deref() == Some(&receipt.request)
+        && turn.id.as_deref() == Some(&receipt.turn)
+        && thread.id.as_deref() == Some(&receipt.thread)
+}
+
+pub(crate) fn awaits_worker_pr(root: &Path, target: &str, step: &Step) -> bool {
+    step.track.state == Phase::Launched
+        && step.track.evidence.pr.is_none()
+        && step.parts.is_empty()
+        && dispatch_intent(root, target).is_some()
+}
+
 pub(crate) fn check_coordinator(full: &str, coordinator: &str) -> Option<Violation> {
     (coordinator.trim().is_empty() || coordinator.contains(['\n', '\r']))
         .then(|| Violation::new(full, "attempt-claim", "--coordinator is one non-empty line"))
@@ -392,7 +416,7 @@ pub(crate) fn attempt_with_dispatch(
         Act::End { .. } => host.github_rate_limit(),
         _ => None,
     };
-    let _lock = lock(root)?;
+    let state_lock = lock(root)?;
     let campaign = store::load_campaign(root)?;
     let mut violations = Vec::new();
     if !matches!(act, Act::Status) {
@@ -479,6 +503,107 @@ pub(crate) fn attempt_with_dispatch(
         return Ok(Outcome::refused(vec![fenced(&format!(
             "generation {generation}"
         ))]));
+    }
+    if let Act::Record { kind, id } = act
+        && kind == "worker-pr"
+    {
+        let step = step.expect("an attempt has a step");
+        let receipt = match serde_json::from_str::<WorkerPr>(id) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                violations.push(Violation::new(
+                    &full,
+                    "worker-pr-receipt",
+                    error.to_string(),
+                ));
+                return Ok(Outcome::refused(violations));
+            }
+        };
+        if receipt.generation != attempt.generation {
+            violations.push(fenced(&format!("generation {}", receipt.generation)));
+        } else if let Some(claim) = claim.filter(|claim| *claim != attempt.claim) {
+            violations.push(fenced(claim));
+        } else if claim.is_none_or(str::is_empty) {
+            violations.push(Violation::new(
+                &full,
+                "attempt-fenced",
+                "pass the current --claim",
+            ));
+        }
+        let reread = |reason| {
+            Violation::refuse_printed(
+                &full,
+                "worker-pr-receipt",
+                reason,
+                host.prefix().map(|prefix| {
+                    Next::run(outcome::cm(
+                        prefix,
+                        ["next".into(), "--act".into(), (&full).into()],
+                    ))
+                }),
+            )
+        };
+        if !worker_pr_matches(step, &full, &receipt) {
+            violations.push(reread(
+                "receipt does not match the current attempt's request, thread and turn",
+            ));
+        }
+        if !crate::commands::is_pr_url(&receipt.pr)
+            || !crate::evidence::exact_sha(&receipt.head)
+            || !receipt_id(&receipt.head_ref)
+        {
+            violations.push(reread(
+                "receipt needs a GitHub PR URL, full commit SHA and head branch",
+            ));
+        }
+        let attached = step
+            .track
+            .evidence
+            .pr
+            .as_deref()
+            .is_some_and(|pr| pr.eq_ignore_ascii_case(&receipt.pr));
+        if dispatch_intent(root, &full).is_none()
+            || (!attached
+                && (!awaits_worker_pr(root, &full, step)
+                    || step
+                        .track
+                        .check(
+                            &Phase::PrOpen,
+                            step.finish(Release::of_target(&full).is_some()),
+                        )
+                        .is_err()))
+        {
+            violations.push(reread("step does not owe an attachment from this worker"));
+        }
+        if !violations.is_empty() {
+            return Ok(Outcome::refused(violations));
+        }
+        if receipt.recorded(root)? {
+            return Ok(Outcome::default());
+        }
+        if !attached {
+            receipt.persist(root)?;
+        }
+        drop(state_lock);
+        if let Err(crate::sync::WorkerPrIssue::HeadMoved(live)) = crate::sync::verify_worker_pr(
+            root,
+            &full,
+            step,
+            &receipt,
+            Some(&crate::forge::Gh::default()),
+        ) {
+            return Ok(Outcome::refused(vec![reread(&format!(
+                "receipt head {} differs from live head {live}; re-read the PR",
+                receipt.head
+            ))]));
+        }
+        let mut outcome = Outcome::default();
+        if !attached {
+            let evidence = store::relative(root, &receipt.path(root));
+            outcome.line(format!("worker PR receipt recorded at {evidence}"));
+            outcome.field("evidence", evidence);
+        }
+        return Ok(outcome);
     }
     let pending = pending(&attempt);
     let unresolved_dispatch = pending.is_some_and(|action| action.request.is_some());

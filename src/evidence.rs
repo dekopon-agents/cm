@@ -100,6 +100,122 @@ pub(crate) fn exact_sha(sha: &str) -> bool {
     sha.len() == 40 && crate::state::is_commit(sha)
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkerPr {
+    pub step: String,
+    pub attempt: String,
+    pub generation: u32,
+    pub request: String,
+    pub thread: String,
+    pub turn: String,
+    pub pr: String,
+    pub head: String,
+    pub head_ref: String,
+}
+
+pub(crate) fn worker_pr_dir(root: &Path, step: &str) -> PathBuf {
+    root.join(step).join("evidence/worker-pr")
+}
+
+pub(crate) fn worker_pr_paths(root: &Path, step: &str) -> std::io::Result<Vec<PathBuf>> {
+    let dir = worker_pr_dir(root, step);
+    let entries = match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => fs::read_dir(dir)?,
+        Ok(_) => return Err(std::io::Error::other("receipt path is not a directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+impl WorkerPr {
+    fn name(&self) -> String {
+        let key = format!(
+            "{}\n{}\n{}",
+            self.attempt,
+            self.pr.to_ascii_lowercase(),
+            self.head.to_ascii_lowercase()
+        );
+        format!("{:x}.json", Sha256::digest(key))
+    }
+
+    pub(crate) fn read(root: &Path, path: &Path) -> anyhow::Result<Self> {
+        let file = CampaignFile::resolve(root, path)?;
+        anyhow::ensure!(
+            Path::new(file.as_str()) == path.strip_prefix(root)?,
+            "receipt path traverses a symlink"
+        );
+        let receipt: Self = crate::store::read_json(path)?;
+        anyhow::ensure!(
+            path.ends_with(receipt.name()),
+            "receipt key does not match its path"
+        );
+        Ok(receipt)
+    }
+
+    pub(crate) fn path(&self, root: &Path) -> PathBuf {
+        worker_pr_dir(root, &self.step).join(self.name())
+    }
+
+    pub(crate) fn recorded(&self, root: &Path) -> anyhow::Result<bool> {
+        let path = self.path(root);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let mut recorded = Self::read(root, &path)?;
+                // A claimant may redeliver after taking over the same admitted turn.
+                recorded.generation = self.generation;
+                anyhow::ensure!(
+                    recorded == *self,
+                    "conflicting receipt at {}",
+                    path.display()
+                );
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn persist(&self, root: &Path) -> anyhow::Result<()> {
+        let dir = worker_pr_dir(root, &self.step);
+        // Each ancestor below the campaign root must be a real directory before making entries.
+        for relative in dir
+            .strip_prefix(root)?
+            .ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .skip(1)
+        {
+            let path = root.join(relative);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(path)?,
+                Ok(_) => anyhow::bail!("{} is not a directory", path.display()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        let path = self.path(root);
+        anyhow::ensure!(
+            crate::store::create_new(&path, &bytes)?,
+            "receipt already exists at {}",
+            path.display()
+        );
+        Ok(())
+    }
+}
+
 pub(crate) struct ReviewRange<'a> {
     pub pr: &'a str,
     pub base: &'a str,

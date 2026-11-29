@@ -1111,3 +1111,21 @@ fn every_later_dispatch_is_correlated_and_blocks_retry_until_reconciled() {
         assert!(current.fields["next"].as_str().unwrap().contains(request));
     }
 }
+
+#[test]
+fn worker_pr_receipt_rejects_unknown_fields_before_writing_evidence() {
+    let host = at("2026-11-29T01:02:00Z");
+    let c = campaign(&host);
+    let claim = launched(&host, &c, None);
+    let before = c.files();
+    let receipt = serde_json::json!({
+        "step": "01-a/u/S1", "attempt": "01-a/u/S1#1", "generation": 1,
+        "request": "request", "thread": "thread", "turn": "turn",
+        "pr": "https://github.com/o/r/pull/1", "head": "a".repeat(40), "head_ref": "feature",
+        "job_title": "untrusted matching field",
+    });
+    let refused = record(&host, &c.root, &claim, "worker-pr", &receipt.to_string());
+    assert_eq!(rules(&refused), ["worker-pr-receipt"]);
+    assert!(refused.violations[0].message.contains("unknown field"));
+    assert_eq!(c.files(), before);
+}

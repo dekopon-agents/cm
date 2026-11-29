@@ -749,6 +749,8 @@ its own checklist contradicts (an empty `files:` included) as `weight-contradict
 | `launchable-not-launched` | the step is in `cm next`'s launchable list: one predicate serves both, so pauses and the Codex quota hold apply. `since` is the newest of the step's stamp and its gate targets' | the step's launch command |
 | `undispatched` | A launched attempt owes an external dispatch declared by its kickoff (`Dispatch: thread`, `session` or `turn`, or a Codex Cloud worker declaration) or has a recorded rejection | `cm attempt <step> begin <kind> --generation <G> --claim <token>` |
 | `unreconciled` | A launched dispatch is missing a receipt | `cm attempt <step> reconcile <kind> <request> --generation <G> --claim <token>` looks up the original client message ID before any retry, and a request that remains unknown stays with the coordinator |
+| `attach-pr` | A launched worker's receipt matches its attempt and GitHub confirms the kickoff repository, open and ready PR, branch and head. | `cm advance <step> pr-open --pr <url> --sha <sha> --repo <checkout>` |
+| `worker-pr-ambiguous` | The coordinator must inspect the named evidence path when a launched worker's PR receipt cannot be verified. | `cm next --act <step>` |
 | `attempt-ended` | a launched step with no PR (on it or any part) whose last attempt ended; a live attempt is `turn-ended` or `stalled-attempt` instead. Mac-lane steps are excluded | `cm attempt <step> restart --lane <lane>` after `end unknown` while the attempt's deadline is ahead, `cm attempt <step>` once it has passed; otherwise `cm advance <step> done --evidence …` for a step that finishes by evidence, or `cm advance <step> pr-open --pr … --sha …` |
 | `merged-unreleased` | `release_after_hours` is set, the campaign is not paused, and the oldest merge (GitHub's `merged_at`, else the step's stamp) of a repository some `00-release/<line>/*` step ships from is older than the dial. One line per line: the repository's own name wins, as in sync. Repositories with no release line, rollouts and studies never fire. Quiet while a release of the line is launched, `pr-open` or `merged`, or while a drafted one is launchable (that is its own line). `waiting_count` is the merged steps it holds | `cm init 00-release/<line>/'<version>' … --after …`, or the drafted release's `cm next`/`cm amend --kickoff-file` |
 | `released-undeployed` | `deploy_after_hours` is set, the campaign is not paused, and a line's newest release is older than the dial while no deploy step gated on its `tag:` (or a later one of the line) has merged: a pin ends at its merge. A deploy step is a rollout, a step named `…/pin` or `…/deploy`, or a step whose PR is in a repository no release line ships (a homelab pin); a code PR in a released repository that waits on the tag consumes it and deploys nothing. Lines no deploy step names never fire; quiet while a covering deploy is launched or `pr-open`, or launchable. `waiting_count` is the line's releases since its last deploy | the drafted deploy step's `cm next`/`cm amend --kickoff-file`, or `tools/cloud-env/deploy.sh 00-release/<line>/<version>` |
@@ -933,6 +935,14 @@ cleanly; schema 1 and 2 state from 0.3.x and 0.4.x loads unchanged. cm
 that uses studies or `--evidence` needs cm 0.4.0 or later on every machine that touches it.
 
 ### Attempts
+
+After opening a ready PR, deliver its JSON with `cm attempt <step> --claim TOKEN record worker-pr '<json>'`.
+The receipt has `step`, `attempt`, `generation`, `request`, `thread`, `turn`, `pr`, `head` and `head_ref`
+fields and is stored once per attempt, PR and head under the step's `evidence/worker-pr/`.
+Use the admitted turn's dispatch request ID and the current claim generation.
+The kickoff must declare dispatch intent, a `repo:` and an allowed branch, either `Branch: <ref>`
+or the `You may push one branch` declaration in its `Lane:` bullet.
+If the launch recorded a worktree, the attachment command names it. Otherwise substitute your checkout for `<checkout>`.
 
 A remote launch records `attempt` in the step's state before anything is dispatched: its id
 (`<step>#<launch>`), the coordinator generation that claimed it (1 at launch, with

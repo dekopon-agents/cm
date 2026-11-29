@@ -549,7 +549,7 @@ enum AttemptAct {
         #[arg(long, hide = true)]
         job: bool,
     },
-    /// Record the id the begun action returned.
+    #[command(about = "Record a returned id, or use record worker-pr with a JSON receipt")]
     Record {
         kind: String,
         id: String,

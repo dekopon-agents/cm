@@ -380,6 +380,11 @@ pub fn ci_green(checks: &[CheckState]) -> bool {
 pub trait Forge {
     fn pull(&self, url: &str) -> Result<Pull, ForgeError>;
 
+    // None means GitHub did not confirm the ready PR at this URL.
+    fn ready_pull(&self, _url: &str) -> Result<Option<Pull>, ForgeError> {
+        Err(ForgeError::Json)
+    }
+
     /// The sole open PR for a branch owned by this repository, if present.
     fn open_pull_for_branch(
         &self,
@@ -1094,12 +1099,15 @@ impl Gh {
         &self,
         url: &str,
         etags: Option<PageEtags<'_>>,
+        require_ready: bool,
     ) -> Result<Option<Pull>, ForgeError> {
         #[derive(Deserialize)]
         struct Rest {
             state: String,
             merged: bool,
             merge_commit_sha: Option<String>,
+            draft: Option<bool>,
+            html_url: Option<String>,
             #[serde(default)]
             merged_at: Option<String>,
             #[serde(default)]
@@ -1144,6 +1152,24 @@ impl Gh {
             (false, "closed") => PullState::Closed,
             _ => return Err(ForgeError::Json),
         };
+        if require_ready
+            && (state != PullState::Open
+                || rest.draft != Some(false)
+                || !rest
+                    .html_url
+                    .is_some_and(|reported| reported.eq_ignore_ascii_case(url))
+                || !rest
+                    .base
+                    .as_ref()
+                    .and_then(|base| base.repo.as_ref())
+                    .is_some_and(|repo| {
+                        GithubRepo::of_pr(url).is_some_and(|expected| {
+                            repo.full_name.eq_ignore_ascii_case(&expected.to_string())
+                        })
+                    }))
+        {
+            return Ok(None);
+        }
         Ok(Some(Pull {
             state,
             merge_commit: rest
@@ -1196,7 +1222,16 @@ impl Forge for Gh {
     }
 
     fn pull(&self, url: &str) -> Result<Pull, ForgeError> {
-        self.read_pull(url, None)?.ok_or(ForgeError::Json)
+        self.read_pull(url, None, false)?.ok_or(ForgeError::Json)
+    }
+
+    fn ready_pull(&self, url: &str) -> Result<Option<Pull>, ForgeError> {
+        // Leave time for the next --act process to report an unreadable PR during a tick.
+        Self {
+            program: self.program.clone(),
+            timeout: self.timeout.min(Duration::from_secs(5)),
+        }
+        .read_pull(url, None, true)
     }
 
     fn pull_conditional(
@@ -1211,6 +1246,7 @@ impl Forge for Gh {
                 previous,
                 observed: etags,
             }),
+            false,
         )
     }
 
