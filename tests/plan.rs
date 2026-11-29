@@ -9015,3 +9015,484 @@ fn pr_1034_replay_compares_named_failures_and_refuses_stale_results() {
         "comparison-evidence-unavailable"
     );
 }
+
+#[test]
+fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
+    use cm::attempt::Act;
+    use cm::tick::exec::registry;
+    use serde_json::{Value, json};
+
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    let c = campaign(&host);
+    let registry = registry();
+    let cases = [
+        ("01-a/u/no-attempt", Lane::Codex, None, "", None),
+        (
+            "01-a/u/codex-worker",
+            Lane::Codex,
+            Some("Lane: codex-cloud (gpt-6.2-sol xhigh)"),
+            "",
+            Some("undispatched"),
+        ),
+        (
+            "01-a/u/legacy-worker-lane",
+            Lane::Codex,
+            Some("Lane: gpt-6 low"),
+            "",
+            Some("undispatched"),
+        ),
+        (
+            "00-release/dekopon/0.103.0",
+            Lane::Coordinator,
+            Some(
+                "- Flow is 0.102.0's. A Codex worker (gpt-6.2-sol xhigh) opens the prep PR from `prep-brief.md`.",
+            ),
+            "",
+            Some("undispatched"),
+        ),
+        (
+            "01-a/u/manual-coordinator",
+            Lane::Coordinator,
+            Some("Lane: coordinator\nRead the prior work by a Codex worker."),
+            "",
+            None,
+        ),
+        ("01-a/u/manual-owner", Lane::Owner, None, "", None),
+        ("01-a/u/manual-mac", Lane::Mac, None, "", None),
+        ("01-a/u/manual-study", Lane::Coordinator, None, "", None),
+        (
+            "01-a/u/begun",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "begin",
+            Some("unreconciled"),
+        ),
+        (
+            "01-a/u/thread-only",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "thread",
+            Some("unreconciled"),
+        ),
+        (
+            "01-a/u/turn-recorded",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "turn",
+            None,
+        ),
+        (
+            "01-a/u/completed",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "end",
+            None,
+        ),
+        (
+            "01-a/u/expired",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "expire",
+            None,
+        ),
+        (
+            "01-a/u/blocked",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "block",
+            None,
+        ),
+        ("01-a/u/historical", Lane::Codex, None, "legacy", None),
+        (
+            "01-a/u/earlier",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "earlier",
+            Some("undispatched"),
+        ),
+        (
+            "01-a/u/driver",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "driver",
+            Some("undispatched"),
+        ),
+    ];
+    let mut expected = BTreeMap::new();
+    for (target, lane, intent, progress, kind) in cases {
+        let declared = if target.starts_with("00-release/") {
+            commands::declare(
+                &host,
+                &c.root.join(target),
+                &Declaration {
+                    lane: Some(Lane::Coordinator),
+                    ships: Ships {
+                        github: Some("dekopon-agents/dekopon".parse().unwrap()),
+                        tag: Some("v{version}".into()),
+                    },
+                    ..Declaration::default()
+                },
+            )
+            .unwrap()
+        } else {
+            declare_work(
+                &host,
+                &c,
+                target,
+                if lane == Lane::Mac {
+                    Lane::Coordinator
+                } else {
+                    lane
+                },
+                &[],
+                if target.ends_with("manual-study") {
+                    Work::Study
+                } else {
+                    Work::Code
+                },
+            )
+        };
+        assert!(declared.ok(), "{target}: {:?}", declared.violations);
+        let coordinator = match progress {
+            "earlier" => "session_earlier",
+            "driver" => "session_driver",
+            _ => "session_current",
+        };
+        let mut claim = launch_for(&host, &c, target, coordinator);
+        let mut generation = 1;
+        if progress == "earlier" {
+            let claimed = cm::attempt::attempt(
+                &host,
+                &c.root,
+                &parse_target(target, true).unwrap(),
+                None,
+                &Act::Claim {
+                    coordinator: coordinator.into(),
+                    expect: 1,
+                },
+            )
+            .unwrap();
+            assert!(claimed.ok());
+            claim = claimed.fields["claim"].as_str().unwrap().to_owned();
+            generation = 2;
+        }
+        if let Some(intent) = intent {
+            c.kickoff(target, &format!("repo: dekopon-agents/dekopon\n{intent}\n"));
+        }
+        let mut request = None;
+        if matches!(progress, "begin" | "thread" | "turn") {
+            let mut begin = vec!["attempt", target, "--claim", &claim, "begin", "thread"];
+            if progress != "begin" {
+                begin.push("--job");
+            }
+            let (code, begun) = current_json(&c, &begin);
+            assert_eq!(code, Some(0), "{begun}");
+            let id = begun["dispatch_request"].as_str().unwrap();
+            request = Some(id.to_owned());
+            if progress != "begin" {
+                let mut record = vec![
+                    "attempt",
+                    target,
+                    "--claim",
+                    &claim,
+                    "record",
+                    "thread",
+                    "thread-1",
+                    "--request",
+                    id,
+                ];
+                if progress == "turn" {
+                    record.extend(["--turn", "turn-1"]);
+                }
+                let (code, receipt) = current_json(&c, &record);
+                assert_eq!(code, Some(0), "{receipt}");
+            }
+        }
+        if progress == "end" {
+            attempt_action(
+                &host,
+                &c,
+                target,
+                Some(&claim),
+                Act::End {
+                    outcome: cm::state::AttemptOutcome::Complete,
+                    file: None,
+                },
+            );
+        }
+        if matches!(progress, "expire" | "block" | "legacy")
+            || lane == Lane::Mac
+            || target.ends_with("no-attempt")
+        {
+            let (unit, step) = target.rsplit_once('/').unwrap();
+            let path = store::state_path(&c.root.join(unit));
+            let mut state: Value = store::read_json(&path).unwrap();
+            let step = &mut state["steps"][step];
+            match progress {
+                "legacy" => {
+                    step["attempt"]["actions"] = json!([{
+                        "kind": "thread", "began": cm::host::stamp(host.now()), "generation": 1,
+                    }])
+                }
+                "expire" => step["attempt"]["deadline"] = json!("2000-01-01T00:00:00Z"),
+                "block" => {
+                    step["state"] = json!("blocked:owner");
+                    step["blocked_from"] = json!("launched");
+                }
+                _ if lane == Lane::Mac => {
+                    step["lane"] = json!("mac");
+                    step["attempt"]["lane"] = json!("mac");
+                }
+                _ => {
+                    step.as_object_mut().unwrap().remove("attempt");
+                }
+            }
+            store::write_json(&path, &state).unwrap();
+        }
+        if let Some(kind) = kind {
+            let besides = if progress == "thread" {
+                "turn"
+            } else {
+                "thread"
+            };
+            let fence = format!("--generation {generation} --claim {claim}");
+            let (command, detail) = if let Some(request) = &request {
+                (
+                    format!("cm attempt {target} reconcile {besides} {request} {fence}"),
+                    format!("generation {generation} has no {besides} receipt for {request}"),
+                )
+            } else {
+                let job = if matches!(
+                    target,
+                    "01-a/u/codex-worker"
+                        | "01-a/u/legacy-worker-lane"
+                        | "00-release/dekopon/0.103.0"
+                ) {
+                    " --job"
+                } else {
+                    ""
+                };
+                (
+                    format!("cm attempt {target} begin thread{job} {fence}"),
+                    format!("generation {generation} owes thread dispatch"),
+                )
+            };
+            expected.insert(target, (kind, generation, request, command, detail, lane));
+        }
+    }
+    let (code, registered) = current_json(
+        &c,
+        &[
+            "lane",
+            "driver",
+            "add",
+            "tooling",
+            "--session",
+            "session_driver",
+            "--unit",
+            "01-a/u/driver",
+        ],
+    );
+    assert_eq!(code, Some(0), "{registered}");
+    let (_, next) = current_json(&c, &["next", "--act"]);
+    let actions = next["actionable"].as_array().unwrap();
+    let recovery: BTreeMap<_, _> = actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action["kind"].as_str(),
+                Some("undispatched" | "unreconciled")
+            )
+        })
+        .map(|action| (action["target"].as_str().unwrap(), action))
+        .collect();
+    assert_eq!(recovery.len(), expected.len(), "{next}");
+    let output = coordinator_cm(&c, &["next", "--act"]).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    for (target, (kind, generation, request, command, detail, lane)) in expected {
+        let action = recovery[target];
+        assert_eq!(action["kind"], kind, "{target}");
+        assert_eq!(action["generation"], generation, "{target}");
+        assert_eq!(action["request"], json!(request), "{target}");
+        assert_eq!(action["command"], command, "{target}");
+        if matches!(
+            target,
+            "00-release/dekopon/0.103.0" | "01-a/u/legacy-worker-lane"
+        ) {
+            let args: Vec<_> = command.split_ascii_whitespace().skip(1).collect();
+            let (code, begun) = current_json(&c, &args);
+            assert_eq!(code, Some(0), "{target}: {begun}");
+            assert!(begun["dispatch_request"].is_string(), "{begun}");
+        }
+        let prefix = format!("{kind} {target}: {detail}");
+        let line = text
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .collect::<Vec<_>>();
+        assert_eq!(line.len(), 1, "{text}");
+        assert!(line[0].ends_with(&format!("— `{command}`")), "{line:?}");
+        assert_eq!(
+            registry.lookup(kind, Some(lane.name())).map(|(key, _)| key),
+            (kind == "unreconciled").then_some("unreconciled"),
+        );
+    }
+    assert_eq!(earlier_coordinators(&c).1, ["01-a/u/earlier"]);
+}
+
+#[test]
+fn dispatch_intent_distinguishes_legacy_threads_standalone_turns_and_worker_jobs() {
+    use serde_json::{Value, json};
+
+    const STEP: &str = "17-cm-errors/wake-rejection/build";
+    const WORKER: &str = "Lane: codex-cloud (gpt-6.2-sol xhigh)\n";
+    const STANDALONE: &str = "Dispatch: thread\n";
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    let cases = [
+        ("legacy worker", WORKER, true, false, false, None),
+        ("legacy standalone", STANDALONE, true, false, false, None),
+        ("unmarked thread", "Go.\n", false, false, false, None),
+        (
+            "standalone",
+            STANDALONE,
+            false,
+            false,
+            false,
+            Some("undispatched"),
+        ),
+        (
+            "worker declaration",
+            WORKER,
+            false,
+            false,
+            true,
+            Some("unreconciled"),
+        ),
+        ("worker command", WORKER, false, true, true, None),
+        (
+            "explicit job",
+            STANDALONE,
+            false,
+            false,
+            true,
+            Some("unreconciled"),
+        ),
+    ];
+
+    for (case, kickoff, legacy, printed, compound, expected) in cases {
+        let c = campaign(&host);
+        assert!(declare(&host, &c, STEP, Lane::Codex, &[]).ok());
+        let claim = launch_for(&host, &c, STEP, "session_current");
+        c.kickoff(STEP, kickoff);
+        let next = || {
+            let (_, next) = current_json(&c, &["next", STEP, "--act"]);
+            next["actionable"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|action| {
+                    matches!(
+                        action["kind"].as_str(),
+                        Some("undispatched" | "unreconciled")
+                    )
+                })
+                .cloned()
+        };
+        if legacy {
+            let path = store::state_path(&c.root.join("17-cm-errors/wake-rejection"));
+            let mut state: Value = store::read_json(&path).unwrap();
+            state["steps"]["build"]["attempt"]["actions"] = json!([{
+                "kind": "thread", "began": cm::host::stamp(host.now()), "generation": 1, "id": "t-legacy",
+            }]);
+            store::write_json(&path, &state).unwrap();
+            assert_eq!(next(), None, "{case}");
+            continue;
+        }
+
+        let (code, begun) = if printed {
+            let line = next().unwrap();
+            let command = line["command"].as_str().unwrap();
+            assert_eq!(
+                command,
+                format!("cm attempt {STEP} begin thread --job --generation 1 --claim {claim}")
+            );
+            current_json(
+                &c,
+                &command.split_ascii_whitespace().skip(1).collect::<Vec<_>>(),
+            )
+        } else {
+            let mut begin = vec!["attempt", STEP, "begin", "thread", "--claim", &claim];
+            if case == "explicit job" {
+                begin.push("--job");
+            }
+            current_json(&c, &begin)
+        };
+        assert_eq!(code, Some(0), "{case}: {begun}");
+        let thread = &begun["attempt"]["actions"][0];
+        assert_eq!(thread["job"].as_bool().unwrap_or(false), compound, "{case}");
+        let id = begun["dispatch_request"].as_str().unwrap();
+        let record = [
+            "attempt",
+            STEP,
+            "record",
+            "thread",
+            "t-1",
+            "--request",
+            id,
+            "--claim",
+            &claim,
+        ];
+        let record_with_turn = [&record[..], &["--turn", "u-1"]].concat();
+        if !compound {
+            let (code, invalid) = current_json(&c, &record_with_turn);
+            assert_eq!(code, Some(1), "{case}: {invalid}");
+        }
+        let receipt: &[&str] = if printed { &record_with_turn } else { &record };
+        let (code, recorded) = current_json(&c, receipt);
+        assert_eq!(code, Some(0), "{case}: {recorded}");
+        let line = next();
+        assert_eq!(
+            line.as_ref().and_then(|line| line["kind"].as_str()),
+            expected,
+            "{case}: {line:?}"
+        );
+        let turn = [
+            "attempt",
+            STEP,
+            "begin",
+            "turn",
+            "--generation",
+            "1",
+            "--claim",
+            &claim,
+        ];
+
+        if printed {
+            assert_eq!(recorded["attempt"]["actions"][1]["id"], "u-1");
+        } else if compound {
+            let line = line.unwrap();
+            assert_eq!(line["request"], id);
+            assert_eq!(line["dispatch_kind"], "turn");
+            assert_eq!(recorded["attempt"]["actions"].as_array().unwrap().len(), 2);
+            assert_eq!(current_json(&c, &turn).0, Some(1));
+            let (code, recorded) = current_json(&c, &record_with_turn);
+            assert_eq!(code, Some(0), "{case}: {recorded}");
+            assert_eq!(recorded["attempt"]["actions"][1]["id"], "u-1");
+            assert_eq!(next(), None, "{case}");
+        } else {
+            assert_eq!(recorded["attempt"]["actions"].as_array().unwrap().len(), 1);
+            if let Some(line) = line {
+                assert_eq!(
+                    line["command"],
+                    format!("cm attempt {STEP} begin turn --generation 1 --claim {claim}")
+                );
+                let (code, begun) = current_json(&c, &turn);
+                assert_eq!(code, Some(0), "{case}: {begun}");
+                assert_ne!(begun["dispatch_request"].as_str().unwrap(), id);
+            }
+        }
+    }
+}

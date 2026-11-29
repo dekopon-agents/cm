@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::tick::act::{ActLine, Ctx, Executor, Outcome, last_line};
 use crate::tick::exec::review_owed::{
@@ -9,6 +9,7 @@ use crate::tick::exec::review_owed::{
 use crate::tick::proc::Cmd;
 
 pub const KEY: &str = "launchable-not-launched.codex";
+pub(crate) const RECONCILE: &str = "unreconciled";
 
 const CODEX_CLOUD_PY: &str = ".claude/skills/codex-cloud/scripts/codex_cloud.py";
 
@@ -20,6 +21,26 @@ pub struct CodexDispatch;
 
 impl Executor for CodexDispatch {
     fn run(&self, line: &ActLine, ctx: &Ctx) -> Outcome {
+        if line.kind() == RECONCILE {
+            let result = match (
+                line.field("dispatch_kind"),
+                line.field("request"),
+                line.generation(),
+            ) {
+                (Some(kind), Some(request), Some(generation)) => {
+                    reconcile(ctx, &line.target(), kind, request, Some(generation), None)
+                }
+                _ => Ok((
+                    false,
+                    "coordinator must reconcile the original dispatch; no request id was recorded"
+                        .to_owned(),
+                )),
+            };
+            return match result {
+                Ok((_, note)) => Outcome::Left(format!("{} [{}]", line.text(), unbroken(note))),
+                Err(reason) => Outcome::Failed(unbroken(reason)),
+            };
+        }
         match dispatch(line, ctx) {
             Ok(lines) => Outcome::Done(lines.into_iter().map(unbroken).collect()),
             Err(reason) => Outcome::Failed(unbroken(reason)),
@@ -55,10 +76,7 @@ fn dispatch(line: &ActLine, ctx: &Ctx) -> Result<Vec<String>, String> {
         .non_empty("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is not set, so there is no ~/code/xrl/agents")?;
-    let cc = ctx
-        .env
-        .non_empty("CODEX_CLOUD_PY")
-        .map_or_else(|| home.join(CODEX_CLOUD_PY), PathBuf::from);
+    let cc = cloud_script(ctx)?;
     let agents = home.join(AGENTS);
     let git = |args: &[&str]| Cmd::new("git").arg("-C").arg(&agents).args(args);
     let _ = ctx.run(git(&["pull", "-q"]));
@@ -84,7 +102,16 @@ fn dispatch(line: &ActLine, ctx: &Ctx) -> Result<Vec<String>, String> {
             "cm launch recorded no attempt claim for {target}; nothing dispatched"
         ));
     };
-    ctx.cm("attempt", &[target, "--claim", claim, "begin", "thread"])?;
+    let begun = ctx.cm(
+        "attempt",
+        &[
+            target, "--claim", claim, "begin", "thread", "--job", "--json",
+        ],
+    )?;
+    let begin: Value = serde_json::from_str(&begun.stdout_text())
+        .map_err(|_| "cm begin returned no dispatch request id; nothing dispatched")?;
+    let request = id(&begin, "dispatch_request")
+        .ok_or("cm begin returned no dispatch request id; nothing dispatched")?;
     let started = jiff::Timestamp::now()
         .strftime("%Y-%m-%dT%H:%M:%S%.6f%:z")
         .to_string();
@@ -95,50 +122,99 @@ fn dispatch(line: &ActLine, ctx: &Ctx) -> Result<Vec<String>, String> {
             .args(["--write", "jobs", "create", "--environment-id", env_id])
             .arg("--prompt-file")
             .arg(prompt.path())
-            .args(["--model", model, "--effort", effort, "--title", target])
+            .args([
+                "--model",
+                model,
+                "--effort",
+                effort,
+                "--title",
+                target,
+                "--client-message-id",
+                request,
+            ])
             .cwd("/tmp"),
     );
     drop(prompt);
-    let (admitted, receipt, last) = match &created {
+    let (admitted, receipt, rejection, last) = match &created {
         Ok(ran) => {
-            let receipt = receipt(&ran.stdout_text());
-            let admitted = ran.exit.success()
-                && receipt.get("stage").and_then(Value::as_str) == Some("turn-admitted");
-            (admitted, receipt, last_line(ran))
+            let stdout = ran.stdout_text();
+            let receipt = receipt(&stdout);
+            let receipt = Value::Object(receipt);
+            let admitted = ran.exit.success() && receipt["stage"] == "turn-admitted";
+            let rejection = py_lines(&stdout)
+                .last()
+                .and_then(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|line| line["outcome"] == "rejected" && line["receipt"] == receipt);
+            (admitted, receipt, rejection, last_line(ran))
         }
-        Err(error) => (false, Map::new(), error.to_string()),
+        Err(error) => (false, Value::Null, None, error.to_string()),
     };
-    let thread = receipt
-        .get("thread_id")
-        .and_then(Value::as_str)
-        .filter(|thread| !thread.is_empty());
+    if !receipt.is_null()
+        && receipt.as_object().is_some_and(|object| !object.is_empty())
+        && receipt["client_message_id"] != request
+    {
+        return Err(format!(
+            "receipt does not match dispatch request {request}; reconcile the original request"
+        ));
+    }
+    let thread = id(&receipt, "thread_id");
+    let turn = id(&receipt, "turn_id");
     if let Some(thread) = thread {
-        ctx.cm(
-            "attempt",
-            &[target, "--claim", claim, "record", "thread", thread],
-        )
-        .map_err(|error| {
+        let mut args = vec![
+            target,
+            "--claim",
+            claim,
+            "record",
+            "thread",
+            thread,
+            "--request",
+            request,
+        ];
+        if let Some(turn) = turn {
+            args.extend(["--turn", turn]);
+        }
+        ctx.cm("attempt", &args).map_err(|error| {
             format!(
-                "thread {thread} was created but not recorded; inspect it before any retry: {error}"
+                "thread {thread} was created but not recorded; reconcile request {request}: {error}"
             )
         })?;
     }
-    if !admitted {
-        let stage = match receipt.get("stage") {
-            None => "no receipt".to_owned(),
-            Some(Value::String(stage)) => stage.clone(),
-            Some(other) => other.to_string(),
-        };
+    let rejected_kind = if thread.is_some() { "turn" } else { "thread" };
+    if let Some(rejection) = &rejection
+        && let Some(error) = verified_rejection(rejection, rejected_kind, request, thread)
+    {
+        ctx.cm(
+            "attempt",
+            &[
+                target,
+                "--claim",
+                claim,
+                "reject",
+                rejected_kind,
+                request,
+                &rejection.to_string(),
+            ],
+        )?;
+        return Err(format!(
+            "{rejected_kind} request {request} rejected: {error}"
+        ));
+    }
+    let (Some(thread), Some(_)) = (thread, turn) else {
+        let stage = receipt["stage"].as_str().unwrap_or("no receipt");
         return Err(match thread {
             Some(thread) => format!(
-                "thread {thread} recorded, but jobs create stopped at {stage}; inspect it before any retry: {last}"
+                "thread {thread} recorded, but jobs create stopped at {stage}; reconcile request {request}: {last}"
             ),
             None => format!(
-                "no thread recorded: jobs create stopped at {stage}; check for a job before any retry: {last}"
+                "no thread recorded: jobs create stopped at {stage}; reconcile request {request}: {last}"
             ),
         });
+    };
+    if !admitted {
+        return Err(format!(
+            "thread {thread} and turn recorded; jobs create failed: {last}"
+        ));
     }
-    let thread = thread.unwrap_or("unknown");
     let echoed = |name: &str| {
         receipt
             .get(name)
@@ -186,6 +262,199 @@ fn dispatch(line: &ActLine, ctx: &Ctx) -> Result<Vec<String>, String> {
     Ok(vec![format!(
         "launchable-not-launched {target}: dispatched (thread {thread}); AGENTS.jsonl row not written: {unwritten}"
     )])
+}
+
+pub(crate) fn verified_rejection<'a>(
+    response: &'a Value,
+    kind: &str,
+    request: &str,
+    thread: Option<&str>,
+) -> Option<&'a str> {
+    let receipt = &response["receipt"];
+    let error = response["error"].as_str()?;
+    if response["outcome"] != "rejected"
+        || !response["code"].is_i64()
+        || receipt["client_message_id"] != request
+        || !receipt["turn_id"].is_null()
+        || error.contains(char::is_control)
+    {
+        return None;
+    }
+    match kind {
+        "thread"
+            if receipt["stage"] == "before-thread-start"
+                && receipt["thread_id"].is_null()
+                && error.starts_with("RPC thread/start:") =>
+        {
+            Some(error)
+        }
+        "turn"
+            if receipt["stage"] == "thread-created"
+                && thread.is_some_and(|id| receipt["thread_id"] == id)
+                && error.starts_with("RPC turn/start:") =>
+        {
+            Some(error)
+        }
+        _ => None,
+    }
+}
+
+fn cloud_script(ctx: &Ctx) -> Result<PathBuf, String> {
+    if let Some(path) = ctx.env.non_empty("CODEX_CLOUD_PY") {
+        return Ok(PathBuf::from(path));
+    }
+    ctx.env
+        .non_empty("HOME")
+        .map(|home| Path::new(home).join(CODEX_CLOUD_PY))
+        .ok_or_else(|| "HOME is not set, so the Codex Cloud reader is unavailable".to_owned())
+}
+
+fn id<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value[key]
+        .as_str()
+        .filter(|id| !id.is_empty() && !id.contains(|c: char| c.is_control() || c.is_whitespace()))
+}
+
+pub(crate) fn reconcile(
+    ctx: &Ctx,
+    target: &str,
+    kind: &str,
+    request: &str,
+    generation: Option<u32>,
+    claim: Option<&str>,
+) -> Result<(bool, String), String> {
+    use crate::commands::shell_word;
+
+    let state = ctx.step_state(target)?;
+    let attempt = &state["attempt"];
+    let current = attempt["generation"]
+        .as_u64()
+        .ok_or("no attempt generation")?;
+    let token = attempt["claim"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .ok_or("no attempt claim")?;
+    let word = shell_word(target);
+    if generation.map(u64::from) != Some(current) || claim.is_some_and(|claim| claim != token) {
+        let coordinator = if crate::attempt::coordinator_label(&None).is_some() {
+            ""
+        } else {
+            " --coordinator '<coordinator>'"
+        };
+        return Err(format!(
+            "attempt fenced at generation {current}; `cm attempt {word} claim --expect {current}{coordinator}`"
+        ));
+    }
+    let actions = attempt["actions"].as_array().ok_or("no dispatch began")?;
+    let last = actions.last().ok_or("no dispatch began")?;
+    if state["state"] != "launched"
+        || !attempt["ended"].is_null()
+        || last["kind"] != kind
+        || last["request"] != request
+        || !last["id"].is_null()
+        || !last["rejection"].is_null()
+    {
+        return Err(format!(
+            "the step no longer owes reconciliation of {kind} request {request}"
+        ));
+    }
+    let unknown = || {
+        format!("request {request} remains unknown; coordinator must reconcile it before retrying")
+    };
+    if !matches!(kind, "thread" | "turn") {
+        return Ok((false, unknown()));
+    }
+    let cc = cloud_script(ctx)?;
+    let read = |args: &[&str]| -> Result<Value, String> {
+        let ran = ctx
+            .run(
+                Cmd::new("uv")
+                    .args(["run", "-q"])
+                    .arg(&cc)
+                    .args(args)
+                    .cwd("/tmp"),
+            )
+            .map_err(|error| error.to_string())?;
+        if !ran.exit.success() {
+            return Err(last_line(&ran));
+        }
+        serde_json::from_str(&ran.stdout_text()).map_err(|error| error.to_string())
+    };
+
+    let known_thread = actions
+        .iter()
+        .rev()
+        .find(|action| action["kind"] == "thread")
+        .and_then(|action| id(action, "id"));
+    let candidates = if let Some(thread) = known_thread {
+        vec![thread.to_owned()]
+    } else {
+        // Only the persisted client ID proves acceptance. The bounded scan may miss a job.
+        let params = json!({
+            "archived": false, "limit": 25, "sortKey": "updated_at",
+            "useStateDbOnly": true, "originators": ["codex_cloud"],
+        })
+        .to_string();
+        match read(&["api", "rpc", "thread/list", "--params", &params]) {
+            Ok(list) => list["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| id(row, "id").map(str::to_owned))
+                .collect(),
+            Err(error) => return Ok((false, format!("{} ({error})", unknown()))),
+        }
+    };
+    for thread in candidates {
+        let mut cursor = None;
+        for _ in 0..4 {
+            let mut args = vec!["jobs", "logs", &thread, "--limit", "50"];
+            if let Some(cursor) = cursor.as_deref() {
+                args.extend(["--cursor", cursor]);
+            }
+            let Ok(page) = read(&args) else { break };
+            if let Some(turn) = page["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|entry| {
+                    let item = &entry["item"];
+                    (matches!(item["type"].as_str(), Some("userMessage" | "UserMessage"))
+                        && item["clientId"] == request)
+                        .then(|| id(entry, "turnId"))
+                        .flatten()
+                })
+            {
+                let (id, extra) = if kind == "thread" {
+                    let extra = if last["job"] == true {
+                        format!(" --turn {}", shell_word(turn))
+                    } else {
+                        String::new()
+                    };
+                    (thread.as_str(), extra)
+                } else {
+                    (turn, String::new())
+                };
+                return Ok((
+                    true,
+                    format!(
+                        "accepted; `cm attempt {word} record {kind} {} --request {}{extra} --generation {current} --claim {}`",
+                        shell_word(id),
+                        shell_word(request),
+                        shell_word(token),
+                    ),
+                ));
+            }
+            let Some(next) = id(&page, "nextCursor") else {
+                break;
+            };
+            if cursor.as_deref() == Some(next) {
+                break;
+            }
+            cursor = Some(next.to_owned());
+        }
+    }
+    Ok((false, unknown()))
 }
 
 fn prompt_file(ctx: &Ctx, prompt: &str) -> Result<tempfile::NamedTempFile, String> {
@@ -239,6 +508,27 @@ fn lane_model(brief: &str) -> Option<(&str, &str)> {
             .unwrap_or(line)
             .strip_prefix("Lane:")
     })?;
+    model_effort(lane)
+}
+
+pub(crate) fn worker_declared(brief: &str) -> bool {
+    lane_model(brief).is_some()
+        || brief
+            .lines()
+            .flat_map(|line| line.split(". "))
+            .any(|sentence| {
+                let sentence = sentence.trim_start();
+                let sentence = sentence.strip_prefix("- ").unwrap_or(sentence);
+                sentence
+                    .strip_prefix("A Codex worker (")
+                    .and_then(|worker| worker.split_once(") "))
+                    .is_some_and(|(model, assignment)| {
+                        model_effort(model).is_some() && assignment.starts_with("opens the prep PR")
+                    })
+            })
+}
+
+fn model_effort(lane: &str) -> Option<(&str, &str)> {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     lane.match_indices("gpt-").find_map(|(at, _)| {
         if lane[..at].ends_with(word) {

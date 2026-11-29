@@ -213,6 +213,8 @@ enum Commands {
         /// The claim token `cm launch` or `claim` printed; begin, record and end need the current one.
         #[arg(long, global = true, value_name = "TOKEN")]
         claim: Option<String>,
+        #[arg(long, global = true, value_name = "GENERATION")]
+        generation: Option<u32>,
         #[command(subcommand)]
         act: Option<AttemptAct>,
     },
@@ -542,9 +544,33 @@ enum AttemptAct {
         expect: u32,
     },
     /// Record that an external action (thread, turn, session, cancel, …) is about to start.
-    Begin { kind: String },
+    Begin {
+        kind: String,
+        #[arg(long, hide = true)]
+        job: bool,
+    },
     /// Record the id the begun action returned.
-    Record { kind: String, id: String },
+    Record {
+        kind: String,
+        id: String,
+        #[arg(long, help = "The dispatch request id printed by begin")]
+        request: Option<String>,
+        #[arg(
+            long,
+            requires = "request",
+            help = "The initial turn id in a thread dispatch receipt"
+        )]
+        turn: Option<String>,
+    },
+    #[command(about = "Look up a begun dispatch by its original request id")]
+    Reconcile { kind: String, request: String },
+    #[command(about = "Record a verified rejection of the original request")]
+    Reject {
+        kind: String,
+        request: String,
+        #[arg(value_name = "REJECTION_JSON")]
+        receipt: String,
+    },
     /// End the attempt: complete, partial (with --evidence) or unknown.
     End {
         outcome: crate::state::AttemptOutcome,
@@ -1117,11 +1143,20 @@ fn run(cli: &Cli, host: &dyn Host) -> Result<(Outcome, ExitCode)> {
                 },
             )
         }
-        Commands::Attempt { target, claim, act } => {
-            use crate::attempt::Act;
+        Commands::Attempt {
+            target,
+            claim,
+            generation,
+            act,
+        } => {
+            use crate::attempt::{Act, DispatchOptions};
             let root = root()?;
             let text = target;
             let target = step_target(host, &root, text)?;
+            let mut dispatch = DispatchOptions {
+                generation: *generation,
+                ..DispatchOptions::default()
+            };
             let act = match act {
                 None => Act::Status,
                 Some(AttemptAct::Claim {
@@ -1139,17 +1174,90 @@ fn run(cli: &Cli, host: &dyn Host) -> Result<(Outcome, ExitCode)> {
                     lane: lane(host, text, given)?,
                     file: evidence.as_deref().map(|file| under_root(cli, file)),
                 },
-                Some(AttemptAct::Begin { kind }) => Act::Begin { kind: kind.clone() },
-                Some(AttemptAct::Record { kind, id }) => Act::Record {
+                Some(AttemptAct::Begin { kind, job }) => {
+                    dispatch.job = *job;
+                    Act::Begin { kind: kind.clone() }
+                }
+                Some(AttemptAct::Record {
+                    kind,
+                    id,
+                    request,
+                    turn,
+                }) => {
+                    dispatch.request = request.as_deref();
+                    dispatch.turn = turn.as_deref();
+                    Act::Record {
+                        kind: kind.clone(),
+                        id: id.clone(),
+                    }
+                }
+                Some(AttemptAct::Reconcile { kind, request }) => {
+                    use crate::tick::act::{Ctx, Env};
+                    use crate::tick::proc::SystemProc;
+                    let root = std::path::absolute(&root)?;
+                    let env = Env::system();
+                    let exe = std::env::current_exe()?;
+                    let ctx = Ctx::new(
+                        &root,
+                        &root,
+                        &SystemProc,
+                        &env,
+                        exe.as_os_str(),
+                        std::time::Duration::from_secs(120),
+                    );
+                    let full = format!(
+                        "{}/{}",
+                        target.unit,
+                        target.step.as_deref().unwrap_or_default()
+                    );
+                    return match crate::tick::exec::codex_dispatch::reconcile(
+                        &ctx,
+                        &full,
+                        kind,
+                        request,
+                        *generation,
+                        claim.as_deref(),
+                    ) {
+                        Ok((accepted, found)) => {
+                            let mut outcome = Outcome::default();
+                            outcome.field("request", request.clone());
+                            outcome.field("accepted", accepted);
+                            outcome.field("next", found.clone());
+                            outcome.line(found);
+                            Ok((outcome, ExitCode::SUCCESS))
+                        }
+                        Err(reason) => Ok((
+                            Outcome::refused(vec![Violation::new(
+                                &full,
+                                "attempt-reconcile",
+                                reason,
+                            )]),
+                            ExitCode::FAILURE,
+                        )),
+                    };
+                }
+                Some(AttemptAct::Reject {
+                    kind,
+                    request,
+                    receipt,
+                }) => Act::Reject {
                     kind: kind.clone(),
-                    id: id.clone(),
+                    request: request.clone(),
+                    receipt: receipt.clone(),
                 },
                 Some(AttemptAct::End { outcome, evidence }) => Act::End {
                     outcome: *outcome,
                     file: evidence.as_deref().map(|file| under_root(cli, file)),
                 },
             };
-            crate::attempt::attempt(host, &root, &target, claim.as_deref(), &act)
+            crate::attempt::attempt_with_dispatch(
+                host,
+                &root,
+                &target,
+                claim.as_deref(),
+                &act,
+                dispatch,
+            )
         }
         Commands::Lane {
             act:

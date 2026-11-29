@@ -67,6 +67,10 @@ impl ActLine {
         self.json.get(name).and_then(Value::as_str)
     }
 
+    pub(crate) fn generation(&self) -> Option<u32> {
+        self.json.get("generation")?.as_u64()?.try_into().ok()
+    }
+
     pub fn stdin(&self) -> Vec<u8> {
         let mut bytes = self.json.to_string().into_bytes();
         bytes.push(b'\n');

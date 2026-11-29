@@ -764,6 +764,8 @@ enum ActionKind {
     EarlierCoordinator,
     LaunchableNotLaunched,
     AttemptEnded,
+    Undispatched,
+    Unreconciled,
     MergedUnreleased,
     UnblockNow,
     ExpiredWatch,
@@ -784,6 +786,8 @@ impl From<ActionKind> for &'static str {
             ActionKind::EarlierCoordinator => "earlier-coordinator",
             ActionKind::LaunchableNotLaunched => "launchable-not-launched",
             ActionKind::AttemptEnded => "attempt-ended",
+            ActionKind::Undispatched => "undispatched",
+            ActionKind::Unreconciled => "unreconciled",
             ActionKind::MergedUnreleased => "merged-unreleased",
             ActionKind::UnblockNow => "unblock-now",
             ActionKind::ExpiredWatch => "expired-watch",
@@ -806,6 +810,8 @@ impl ActionKind {
             | Self::EarlierCoordinator
             | Self::LaunchableNotLaunched
             | Self::AttemptEnded
+            | Self::Undispatched
+            | Self::Unreconciled
             | Self::MergedUnreleased
             | Self::UnblockNow
             | Self::ExpiredWatch
@@ -942,6 +948,12 @@ struct Action {
     rust_comparison: Option<RustComparison>,
     #[serde(skip_serializing_if = "Option::is_none")]
     handoff: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch_kind: Option<String>,
     #[serde(skip)]
     description: String,
 }
@@ -971,6 +983,9 @@ impl Action {
             qualification: None,
             rust_comparison: None,
             handoff: None,
+            generation: None,
+            request: None,
+            dispatch_kind: None,
             description,
         }
     }
@@ -1074,6 +1089,68 @@ fn drivers_over_cap(root: &Path, inputs: &ActionInputs) -> Vec<Action> {
             ))
         })
         .collect()
+}
+
+fn dispatch_action(root: &Path, target: &str, step: &Step, now: Timestamp) -> Option<Action> {
+    use crate::attempt::{Dispatch, DispatchRecovery};
+    if step.track.state != Phase::Launched || step.track.evidence.pr.is_some() {
+        return None;
+    }
+    let attempt = active_attempt(step)?;
+    let target_word = shell_word(target);
+    let generation = attempt.generation;
+    let fence = format!(
+        "--generation {generation} --claim {}",
+        shell_word(&attempt.claim)
+    );
+    let intent = crate::attempt::dispatch_intent(root, target);
+    let mut action = match crate::attempt::dispatch_recovery(attempt, intent, now)? {
+        DispatchRecovery::Undispatched(dispatch) => {
+            let kind = dispatch.kind();
+            let job = if dispatch == Dispatch::Job {
+                " --job"
+            } else {
+                ""
+            };
+            Action::new(
+                ActionKind::Undispatched,
+                target,
+                &attempt.claimed_at,
+                format!("cm attempt {target_word} begin {kind}{job} {fence}"),
+                format!("generation {generation} owes {kind} dispatch"),
+            )
+        }
+        DispatchRecovery::Unreconciled(action) => {
+            let kind = action.kind.as_str();
+            let (command, detail) = match &action.request {
+                Some(request) => (
+                    format!(
+                        "cm attempt {target_word} reconcile {kind} {} {fence}",
+                        shell_word(request)
+                    ),
+                    format!("generation {generation} has no {kind} receipt for {request}"),
+                ),
+                None => (
+                    format!("cm attempt {target_word} --generation {generation}"),
+                    format!(
+                        "generation {generation} has no {kind} receipt or request id; coordinator must reconcile the original dispatch"
+                    ),
+                ),
+            };
+            let mut recovery = Action::new(
+                ActionKind::Unreconciled,
+                target,
+                &action.began,
+                command,
+                detail,
+            );
+            recovery.request.clone_from(&action.request);
+            recovery.dispatch_kind = Some(kind.to_owned());
+            recovery
+        }
+    };
+    action.generation = Some(generation);
+    Some(action)
 }
 
 /// A launched step with no PR whose last attempt has ended: the coordinator owes the next move.
@@ -1581,6 +1658,9 @@ fn actionable(
     }
     for (target, step) in steps(units) {
         if let Some(action) = attempt_ended(&target, step, inputs.now) {
+            actions.push(action);
+        }
+        if let Some(action) = dispatch_action(root, &target, step, inputs.now) {
             actions.push(action);
         }
         // A reviewer wait is a timer `review_waits` shows, not a block the coordinator owes.
