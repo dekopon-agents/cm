@@ -54,32 +54,30 @@ pub(crate) struct DispatchOptions<'a> {
 }
 
 pub(crate) fn dispatch_intent(root: &Path, target: &str) -> Option<&'static str> {
-    let brief = std::fs::read_to_string(root.join(target).join("kickoff.md")).ok()?;
-    let lines = || {
-        brief.lines().map(|line| {
-            let line = line.trim();
-            line.strip_prefix("- ").unwrap_or(line)
-        })
-    };
-    if let Some(kind) = lines().find_map(|line| line.strip_prefix("Dispatch:")) {
-        return match kind.trim() {
-            "thread" => Some("thread"),
-            "session" => Some("session"),
-            "turn" => Some("turn"),
-            _ => None,
-        };
+    use crate::tick::exec::{codex_dispatch::worker_declared, review_owed::universal_newlines};
+
+    let bytes = std::fs::read(root.join(target).join("kickoff.md")).ok()?;
+    let brief = String::from_utf8(universal_newlines(&bytes)).ok()?;
+    if worker_declared(&brief) {
+        return Some("thread");
     }
-    lines()
-        .any(|line| {
-            line.strip_prefix("Lane:")
-                .is_some_and(|lane| lane.trim_start().starts_with("codex-cloud ("))
-        })
-        .then_some("thread")
+    let kind = brief.lines().find_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("- ")
+            .unwrap_or(line)
+            .strip_prefix("Dispatch:")
+    })?;
+    match kind.trim() {
+        "thread" => Some("thread"),
+        "session" => Some("session"),
+        "turn" => Some("turn"),
+        _ => None,
+    }
 }
 
 pub(crate) enum DispatchRecovery<'a> {
     Undispatched(&'a str),
-    Unreconciled(&'a External, &'a str),
+    Unreconciled(&'a External),
 }
 
 pub(crate) fn dispatch_recovery<'a>(
@@ -105,10 +103,14 @@ pub(crate) fn dispatch_recovery<'a>(
                     || intent == Some(action.kind.as_str())
                     || (intent == Some("thread") && action.kind == "turn")) =>
         {
-            Some(DispatchRecovery::Unreconciled(action, &action.kind))
+            Some(DispatchRecovery::Unreconciled(action))
         }
-        Some(action) if action.kind == "thread" && intent == Some("thread") => {
-            Some(DispatchRecovery::Unreconciled(action, "turn"))
+        Some(action)
+            if action.kind == "thread"
+                && action.id.is_some()
+                && (intent == Some("thread") || action.request.is_some()) =>
+        {
+            (!expired(attempt, now)).then_some(DispatchRecovery::Undispatched("turn"))
         }
         None if !expired(attempt, now) => intent.map(DispatchRecovery::Undispatched),
         _ => None,
@@ -454,6 +456,7 @@ pub(crate) fn attempt_with_dispatch(
         ))]));
     }
     let pending = pending(&attempt);
+    let unresolved_dispatch = pending.is_some_and(|action| action.request.is_some());
     let intent = dispatch_intent(root, &full);
     let recovery = dispatch_recovery(&attempt, intent, now);
     let mut record_at = None;
@@ -464,7 +467,13 @@ pub(crate) fn attempt_with_dispatch(
     let title = match act {
         Act::Status => None,
         Act::Restart { lane, .. } => {
-            if attempt
+            if unresolved_dispatch {
+                violations.push(Violation::new(
+                    &full,
+                    "attempt-unknown",
+                    "reconcile the pending dispatch before restarting",
+                ));
+            } else if attempt
                 .ended
                 .as_ref()
                 .is_none_or(|end| end.outcome != AttemptOutcome::Unknown)
@@ -519,13 +528,20 @@ pub(crate) fn attempt_with_dispatch(
                     "the step no longer owes this dispatch",
                 ));
             }
+            if dispatch.job && kind != "thread" {
+                violations.push(Violation::new(
+                    &full,
+                    "attempt-kind",
+                    "--job begins a compound thread and turn dispatch",
+                ));
+            }
             if pending.is_some() {
                 violations.push(Violation::new(
                     &full,
                     "attempt-unknown",
                     plan(&attempt, now).1,
                 ));
-            } else if let Some(DispatchRecovery::Unreconciled(action, _)) = &recovery
+            } else if let Some(DispatchRecovery::Unreconciled(action)) = &recovery
                 && action.kind == *kind
             {
                 violations.push(Violation::new(
@@ -560,7 +576,7 @@ pub(crate) fn attempt_with_dispatch(
                     ),
                 ));
             }
-            if violations.is_empty() && (dispatch.job || undispatched) {
+            if violations.is_empty() && matches!(kind.as_str(), "thread" | "turn" | "session") {
                 request = Some(new_request()?);
             }
             Some(format!(
@@ -591,11 +607,14 @@ pub(crate) fn attempt_with_dispatch(
                         turn_at = attempt.actions.iter().position(|action| {
                             action.kind == "turn" && action.request.as_deref() == Some(request)
                         });
-                        if kind != "thread" || !receipt_id(turn) {
+                        if kind != "thread"
+                            || (!action.job && turn_at.is_none())
+                            || !receipt_id(turn)
+                        {
                             violations.push(Violation::new(
                                 &full,
                                 "attempt-record",
-                                "--turn requires a thread receipt and a one-word turn id",
+                                "--turn requires a compound thread receipt and a one-word turn id",
                             ));
                         }
                         if let Some(turn_at) = turn_at
@@ -619,7 +638,8 @@ pub(crate) fn attempt_with_dispatch(
                         format!("no {kind} began with request {request}"),
                     ));
                 }
-            } else if let Some(action) = pending.filter(|action| action.kind == *kind)
+            } else if let Some(action) =
+                pending.filter(|action| action.kind == *kind && (action.job || intent.is_some()))
                 && let Some(request) = &action.request
             {
                 violations.push(Violation::new(
@@ -631,7 +651,7 @@ pub(crate) fn attempt_with_dispatch(
                 match pending {
                     None if attempt.actions.last().is_some_and(|action| {
                         action.kind == *kind
-                            && action.request.is_none()
+                            && (action.request.is_none() || (!action.job && intent.is_none()))
                             && action.id.as_ref() == Some(id)
                     }) =>
                     {
@@ -734,7 +754,7 @@ pub(crate) fn attempt_with_dispatch(
                 .map(|reason| format!("{} {kind} request {request} rejected: {reason}", attempt.id))
         }
         Act::End { outcome, .. } => {
-            if pending.is_some_and(|action| action.request.is_some()) {
+            if unresolved_dispatch {
                 violations.push(Violation::new(
                     &full,
                     "attempt-unknown",
@@ -834,12 +854,13 @@ pub(crate) fn attempt_with_dispatch(
             id: None,
             request,
             rejection: None,
+            job: dispatch.job,
         }),
         Act::Record { kind, id } if title.is_some() => {
             let index = record_at.expect("a validated receipt has a matching action");
             let action = &mut attempt.actions[index];
             let first = action.id.replace(id.clone()).is_none();
-            if first && kind == "thread" && action.request.is_some() {
+            if first && kind == "thread" && action.job {
                 let turn = External {
                     kind: "turn".to_owned(),
                     id: dispatch.turn.map(str::to_owned),

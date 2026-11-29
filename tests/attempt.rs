@@ -99,6 +99,15 @@ fn begin(host: &Fake, root: &Path, claim: &str, kind: &str) -> Outcome {
     act(host, root, claim, Act::Begin { kind: kind.into() })
 }
 
+fn historical_pending_thread(host: &Fake, c: &Campaign) {
+    let path = store::state_path(&c.root.join("01-a/u"));
+    let mut state: serde_json::Value = store::read_json(&path).unwrap();
+    state["steps"]["S1"]["attempt"]["actions"] = serde_json::json!([{
+        "kind": "thread", "began": cm::host::stamp(host.now()), "generation": 1,
+    }]);
+    store::write_json(&path, &state).unwrap();
+}
+
 fn record(host: &Fake, root: &Path, claim: &str, kind: &str, id: &str) -> Outcome {
     let record = Act::Record {
         kind: kind.into(),
@@ -200,11 +209,11 @@ fn a_replacement_coordinator_resumes_one_execution_from_committed_state() {
 }
 
 #[test]
-fn an_action_with_no_id_closes_only_as_unknown() {
+fn a_historical_action_with_no_id_closes_only_as_unknown() {
     let host = at("2026-10-19T09:00:00Z");
     let c = campaign(&host);
     let token = launched(&host, &c, None);
-    assert!(begin(&host, &c.root, &token, "thread").ok());
+    historical_pending_thread(&host, &c);
     assert_eq!(status(&host, &c.root).fields["plan"], "unknown");
     assert_eq!(
         rules(&begin(&host, &c.root, &token, "thread")),
@@ -550,7 +559,7 @@ fn restart_archives_unknown_and_dispatches_under_the_same_claim_and_cap() {
         let c = campaign(&host);
         let token = launched(&host, &c, Some(30));
         if pending {
-            assert!(begin(&host, &c.root, &token, "thread").ok());
+            historical_pending_thread(&host, &c);
         }
         assert_eq!(
             rules(&restart(&host, &c.root, &token, None)),
@@ -626,29 +635,21 @@ fn begin_and_record_each_journal_one_line_with_every_action_field() {
     let host = at("2026-10-19T09:00:00Z");
     let c = campaign(&host);
     let token = launched(&host, &c, None);
-    for (result, expected) in [
-        (
-            begin(&host, &c.root, &token, "thread"),
-            "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 begins thread (generation 1)",
-        ),
-        (
-            record(&host, &c.root, &token, "thread", "t1"),
-            "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 thread t1 (generation 1)",
-        ),
-    ] {
-        assert!(result.ok());
-        assert_eq!(result.fields["journal"], expected);
-    }
+    let begun = begin(&host, &c.root, &token, "thread");
+    let request = begun.fields["dispatch_request"].as_str().unwrap();
+    let begin_heading = format!(
+        "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 begins thread (generation 1) request {request}"
+    );
+    assert!(begun.ok());
+    assert_eq!(begun.fields["journal"], begin_heading);
+    let recorded = record(&host, &c.root, &token, "thread", "t1");
+    let record_heading =
+        "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 thread t1 (generation 1)";
+    assert!(recorded.ok());
+    assert_eq!(recorded.fields["journal"], record_heading);
     let journal = fs::read_to_string(c.root.join("JOURNAL.md")).unwrap();
     let tail: Vec<_> = journal.lines().rev().take(3).collect();
-    assert_eq!(
-        tail,
-        vec![
-            "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 thread t1 (generation 1)",
-            "",
-            "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 begins thread (generation 1)",
-        ]
-    );
+    assert_eq!(tail, [record_heading, "", &begin_heading]);
 }
 
 #[test]
@@ -1079,4 +1080,34 @@ fn a_verified_rejection_and_the_generation_fence_govern_dispatch_retry() {
         conflict["violations"][0]["rule"],
         "attempt-receipt-conflict"
     );
+}
+
+#[test]
+fn every_later_dispatch_is_correlated_and_blocks_retry_until_reconciled() {
+    let host = at("2026-10-19T09:00:00Z");
+    for kind in ["thread", "turn", "session"] {
+        let c = campaign(&host);
+        let token = launched(&host, &c, None);
+        for (first, id) in [("thread", "t-1"), ("turn", "u-1")] {
+            assert!(begin(&host, &c.root, &token, first).ok());
+            assert!(record(&host, &c.root, &token, first, id).ok());
+        }
+        let begun = begin(&host, &c.root, &token, kind);
+        assert!(begun.ok(), "{kind}: {:?}", begun.violations);
+        let before = c.files();
+        let closed = end(&host, &c.root, &token, AttemptOutcome::Unknown, None);
+        assert_eq!(rules(&closed), ["attempt-unknown"], "{kind}: {closed:?}");
+        let restarted = restart(&host, &c.root, &token, None);
+        assert!(!restarted.ok(), "{kind}: {restarted:?}");
+        assert_eq!(
+            rules(&begin(&host, &c.root, &token, kind)),
+            ["attempt-unknown"],
+            "{kind}",
+        );
+        assert_eq!(c.files(), before, "{kind}");
+        let request = begun.fields["dispatch_request"].as_str().expect(kind);
+        let current = status(&host, &c.root);
+        assert_eq!(current.fields["attempt"]["actions"][2]["request"], request);
+        assert!(current.fields["next"].as_str().unwrap().contains(request));
+    }
 }

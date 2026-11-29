@@ -1112,7 +1112,8 @@ fn dispatch_action(root: &Path, target: &str, step: &Step, now: Timestamp) -> Op
             format!("cm attempt {target_word} begin {kind} {fence}"),
             format!("generation {generation} owes {kind} dispatch"),
         ),
-        DispatchRecovery::Unreconciled(action, kind) => {
+        DispatchRecovery::Unreconciled(action) => {
+            let kind = action.kind.as_str();
             let (command, detail) = match &action.request {
                 Some(request) => (
                     format!(

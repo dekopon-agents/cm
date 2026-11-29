@@ -9037,16 +9037,25 @@ fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
             Some("undispatched"),
         ),
         (
+            "01-a/u/legacy-worker-lane",
+            Lane::Codex,
+            Some("Lane: gpt-6 low"),
+            "",
+            Some("undispatched"),
+        ),
+        (
             "00-release/dekopon/0.103.0",
             Lane::Coordinator,
-            Some("Dispatch: thread"),
+            Some(
+                "- Flow is 0.102.0's. A Codex worker (gpt-6.2-sol xhigh) opens the prep PR from `prep-brief.md`.",
+            ),
             "",
             Some("undispatched"),
         ),
         (
             "01-a/u/manual-coordinator",
             Lane::Coordinator,
-            None,
+            Some("Lane: coordinator\nRead the prior work by a Codex worker."),
             "",
             None,
         ),
@@ -9174,10 +9183,11 @@ fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
         }
         let mut request = None;
         if matches!(progress, "begin" | "thread" | "turn") {
-            let (code, begun) = current_json(
-                &c,
-                &["attempt", target, "--claim", &claim, "begin", "thread"],
-            );
+            let mut begin = vec!["attempt", target, "--claim", &claim, "begin", "thread"];
+            if progress != "begin" {
+                begin.push("--job");
+            }
+            let (code, begun) = current_json(&c, &begin);
             assert_eq!(code, Some(0), "{begun}");
             let id = begun["dispatch_request"].as_str().unwrap();
             request = Some(id.to_owned());
@@ -9200,20 +9210,19 @@ fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
                 assert_eq!(code, Some(0), "{receipt}");
             }
         }
-        if matches!(progress, "end" | "legacy") {
-            let act = if progress == "end" {
+        if progress == "end" {
+            attempt_action(
+                &host,
+                &c,
+                target,
+                Some(&claim),
                 Act::End {
                     outcome: cm::state::AttemptOutcome::Complete,
                     file: None,
-                }
-            } else {
-                Act::Begin {
-                    kind: "thread".into(),
-                }
-            };
-            attempt_action(&host, &c, target, Some(&claim), act);
+                },
+            );
         }
-        if matches!(progress, "expire" | "block")
+        if matches!(progress, "expire" | "block" | "legacy")
             || lane == Lane::Mac
             || target.ends_with("no-attempt")
         {
@@ -9222,6 +9231,11 @@ fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
             let mut state: Value = store::read_json(&path).unwrap();
             let step = &mut state["steps"][step];
             match progress {
+                "legacy" => {
+                    step["attempt"]["actions"] = json!([{
+                        "kind": "thread", "began": cm::host::stamp(host.now()), "generation": 1,
+                    }])
+                }
                 "expire" => step["attempt"]["deadline"] = json!("2000-01-01T00:00:00Z"),
                 "block" => {
                     step["state"] = json!("blocked:owner");
@@ -9293,6 +9307,15 @@ fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
         assert_eq!(action["generation"], generation, "{target}");
         assert_eq!(action["request"], json!(request), "{target}");
         assert_eq!(action["command"], command, "{target}");
+        if matches!(
+            target,
+            "00-release/dekopon/0.103.0" | "01-a/u/legacy-worker-lane"
+        ) {
+            let args: Vec<_> = command.split_ascii_whitespace().skip(1).collect();
+            let (code, begun) = current_json(&c, &args);
+            assert_eq!(code, Some(0), "{target}: {begun}");
+            assert!(begun["dispatch_request"].is_string(), "{begun}");
+        }
         let prefix = format!("{kind} {target}: {detail}");
         let line = text
             .lines()
@@ -9306,4 +9329,77 @@ fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
         );
     }
     assert_eq!(earlier_coordinators(&c).1, ["01-a/u/earlier"]);
+}
+
+#[test]
+fn thread_receipts_preserve_the_standalone_and_compound_turn_boundaries() {
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    let step = "01-a/u/worker";
+
+    for compound in [false, true] {
+        let c = campaign(&host);
+        assert!(declare(&host, &c, step, Lane::Codex, &[]).ok());
+        let claim = launch_for(&host, &c, step, "session_current");
+        c.kickoff(step, "Dispatch: thread\n");
+        let mut begin = vec!["attempt", step, "begin", "thread", "--claim", &claim];
+        if compound {
+            begin.push("--job");
+        }
+        let (code, begun) = current_json(&c, &begin);
+        assert_eq!(code, Some(0), "{begun}");
+        let id = begun["dispatch_request"].as_str().unwrap();
+        let record = [
+            "attempt",
+            step,
+            "record",
+            "thread",
+            "t-1",
+            "--request",
+            id,
+            "--claim",
+            &claim,
+        ];
+        if !compound {
+            let (code, invalid) =
+                current_json(&c, &[&record[..], &["--turn", "u-unbegun"]].concat());
+            assert_eq!(code, Some(1), "{invalid}");
+        }
+        let (code, recorded) = current_json(&c, &record);
+        assert_eq!(code, Some(0), "{recorded}");
+        let (_, next) = current_json(&c, &["next", "--act"]);
+        let line = &next["actionable"][0];
+        let turn = [
+            "attempt",
+            step,
+            "begin",
+            "turn",
+            "--generation",
+            "1",
+            "--claim",
+            &claim,
+        ];
+
+        if compound {
+            assert_eq!(line["kind"], "unreconciled", "{line}");
+            assert_eq!(line["request"], id);
+            assert_eq!(line["dispatch_kind"], "turn");
+            assert_eq!(recorded["attempt"]["actions"].as_array().unwrap().len(), 2);
+            assert_eq!(current_json(&c, &turn).0, Some(1));
+            let (code, recorded) = current_json(&c, &[&record[..], &["--turn", "u-1"]].concat());
+            assert_eq!(code, Some(0), "{recorded}");
+            assert_eq!(recorded["attempt"]["actions"][1]["id"], "u-1");
+        } else {
+            assert_eq!(line["kind"], "undispatched", "{line}");
+            assert_eq!(
+                line["command"],
+                format!("cm attempt {step} begin turn --generation 1 --claim {claim}")
+            );
+            assert_eq!(recorded["attempt"]["actions"].as_array().unwrap().len(), 1);
+            let (code, begun) = current_json(&c, &turn);
+            assert_eq!(code, Some(0), "{begun}");
+            assert_ne!(begun["dispatch_request"].as_str().unwrap(), id);
+        }
+    }
 }

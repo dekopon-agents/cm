@@ -346,14 +346,13 @@ pub(crate) fn reconcile(
         ));
     }
     let actions = attempt["actions"].as_array().ok_or("no dispatch began")?;
+    let last = actions.last().ok_or("no dispatch began")?;
     if state["state"] != "launched"
         || !attempt["ended"].is_null()
-        || !actions.last().is_some_and(|last| {
-            last["kind"] == kind
-                && last["request"] == request
-                && last["id"].is_null()
-                && last["rejection"].is_null()
-        })
+        || last["kind"] != kind
+        || last["request"] != request
+        || !last["id"].is_null()
+        || !last["rejection"].is_null()
     {
         return Err(format!(
             "the step no longer owes reconciliation of {kind} request {request}"
@@ -427,7 +426,12 @@ pub(crate) fn reconcile(
                 })
             {
                 let (id, extra) = if kind == "thread" {
-                    (thread.as_str(), format!(" --turn {}", shell_word(turn)))
+                    let extra = if last["job"] == true {
+                        format!(" --turn {}", shell_word(turn))
+                    } else {
+                        String::new()
+                    };
+                    (thread.as_str(), extra)
                 } else {
                     (turn, String::new())
                 };
@@ -504,6 +508,27 @@ fn lane_model(brief: &str) -> Option<(&str, &str)> {
             .unwrap_or(line)
             .strip_prefix("Lane:")
     })?;
+    model_effort(lane)
+}
+
+pub(crate) fn worker_declared(brief: &str) -> bool {
+    lane_model(brief).is_some()
+        || brief
+            .lines()
+            .flat_map(|line| line.split(". "))
+            .any(|sentence| {
+                let sentence = sentence.trim_start();
+                let sentence = sentence.strip_prefix("- ").unwrap_or(sentence);
+                sentence
+                    .strip_prefix("A Codex worker (")
+                    .and_then(|worker| worker.split_once(") "))
+                    .is_some_and(|(model, assignment)| {
+                        model_effort(model).is_some() && assignment.starts_with("opens the prep PR")
+                    })
+            })
+}
+
+fn model_effort(lane: &str) -> Option<(&str, &str)> {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     lane.match_indices("gpt-").find_map(|(at, _)| {
         if lane[..at].ends_with(word) {
