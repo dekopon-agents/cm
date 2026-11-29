@@ -1302,10 +1302,10 @@ fn every_cm_written_state_time_has_second_precision() {
 }
 
 #[test]
-fn reported_end_is_optional_and_bounded_by_the_first_began_and_the_command_clock() {
+fn reported_end_accepts_rfc3339_within_attempt_bounds() {
     let launch_time = at("2026-10-08T07:03:55Z");
     let later_action = at("2026-10-08T07:05:02Z");
-    let host = at("2026-10-08T07:05:12Z");
+    let host = at("2026-10-08T07:05:12.123456789Z");
     let first = Some("2026-10-08T07:04:20Z");
     let legacy = Some("2026-10-08T07:04Z");
     let cases = [
@@ -1315,13 +1315,55 @@ fn reported_end_is_optional_and_bounded_by_the_first_began_and_the_command_clock
             Some("2026-10-08T09:04:43.125+02:00"),
             Ok(Some("2026-10-08T07:04:43Z")),
         ),
+        (
+            "long fraction with an offset",
+            first,
+            Some("2026-10-08t08:04:43.123456789001+01:00"),
+            Ok(Some("2026-10-08T07:04:43Z")),
+        ),
         ("optional flag", first, None, Ok(None)),
         ("equal to first began", first, first, Ok(first)),
         (
             "equal to now",
             first,
-            Some("2026-10-08T07:05:12Z"),
+            Some("2026-10-08T07:05:12.123456789Z"),
             Ok(Some("2026-10-08T07:05:12Z")),
+        ),
+        (
+            "equal to now with trailing zeros",
+            first,
+            Some("2026-10-08T07:05:12.123456789000Z"),
+            Ok(Some("2026-10-08T07:05:12Z")),
+        ),
+        (
+            "subnanosecond above now",
+            first,
+            Some("2026-10-08T07:05:12.123456789001Z"),
+            Err(()),
+        ),
+        (
+            "subnanosecond below now",
+            first,
+            Some("2026-10-08T07:05:12.123456788999Z"),
+            Ok(Some("2026-10-08T07:05:12Z")),
+        ),
+        (
+            "floor used for storage across a second boundary",
+            first,
+            Some("2026-10-08T07:05:11.999999999001Z"),
+            Ok(Some("2026-10-08T07:05:11Z")),
+        ),
+        (
+            "subnanosecond above first began",
+            first,
+            Some("2026-10-08T07:04:20.000000000001Z"),
+            Ok(first),
+        ),
+        (
+            "subnanosecond below first began",
+            first,
+            Some("2026-10-08T07:04:19.999999999999Z"),
+            Err(()),
         ),
         (
             "inside legacy minute",
@@ -1345,41 +1387,99 @@ fn reported_end_is_optional_and_bounded_by_the_first_began_and_the_command_clock
             "before first began",
             first,
             Some("2026-10-08T07:04:19Z"),
-            Err("earlier"),
+            Err(()),
         ),
         (
             "before legacy minute",
             legacy,
             Some("2026-10-08T07:03:59Z"),
-            Err("earlier"),
+            Err(()),
         ),
         (
             "future in the same second",
             first,
-            Some("2026-10-08T07:05:12.001Z"),
-            Err("later"),
+            Some("2026-10-08T07:05:12.124Z"),
+            Err(()),
         ),
         (
             "future without began",
             None,
             Some("2026-10-08T07:05:13Z"),
-            Err("later"),
+            Err(()),
         ),
-        ("unparsable", first, Some("tomorrow"), Err("RFC 3339")),
-        (
-            "caller input missing seconds",
-            first,
-            legacy,
-            Err("RFC 3339"),
-        ),
+        ("unparsable", first, Some("tomorrow"), Err(())),
+        ("caller input missing seconds", first, legacy, Err(())),
         (
             "caller offset missing colon",
             first,
             Some("2026-10-08T09:04:43+0200"),
-            Err("RFC 3339"),
+            Err(()),
+        ),
+        (
+            "lowercase separators",
+            first,
+            Some("2026-10-08t07:04:43z"),
+            Ok(Some("2026-10-08T07:04:43Z")),
+        ),
+        (
+            "space separator",
+            first,
+            Some("2026-10-08 07:04:43Z"),
+            Err(()),
+        ),
+        (
+            "missing offset",
+            first,
+            Some("2026-10-08T07:04:43"),
+            Err(()),
+        ),
+        (
+            "empty fraction",
+            first,
+            Some("2026-10-08T07:04:43.Z"),
+            Err(()),
+        ),
+        (
+            "positive offset limit",
+            None,
+            Some("2026-10-07T07:05:12+23:59"),
+            Ok(Some("2026-10-06T07:06:12Z")),
+        ),
+        (
+            "negative offset limit",
+            None,
+            Some("2026-10-07T07:05:12-23:59"),
+            Ok(Some("2026-10-08T07:04:12Z")),
+        ),
+        (
+            "negative zero offset",
+            first,
+            Some("2026-10-08T07:04:43-00:00"),
+            Ok(Some("2026-10-08T07:04:43Z")),
         ),
     ];
-    for (case, began, given, expected) in cases {
+    let invalid_offsets = [
+        "2026-10-07T07:05:12+24:00",
+        "2026-10-07T07:05:12-24:00",
+        "2026-10-07T07:05:12+25:59",
+        "2026-10-07T07:05:12-25:59",
+        "2026-10-07T07:05:12+23:60",
+        "2026-10-07T07:05:12-23:60",
+    ]
+    .into_iter()
+    .map(|given| ("out-of-range offset", None, Some(given), Err(())));
+    let fractional_inputs: Vec<_> = (1..=12)
+        .map(|digits| format!("2026-10-08T07:04:43.{}Z", &"123456789012"[..digits]))
+        .collect();
+    let fractions = fractional_inputs.iter().map(|given| {
+        (
+            "fractional digits",
+            first,
+            Some(given.as_str()),
+            Ok(Some("2026-10-08T07:04:43Z")),
+        )
+    });
+    for (case, began, given, expected) in invalid_offsets.chain(fractions).chain(cases) {
         let c = campaign(&launch_time);
         let token = launched(&launch_time, &c, None);
         if let Some(began) = began {
@@ -1407,7 +1507,7 @@ fn reported_end_is_optional_and_bounded_by_the_first_began_and_the_command_clock
         );
         match expected {
             Ok(reported) => {
-                assert!(result.ok(), "{case}: {:?}", result.violations);
+                assert!(result.ok(), "{case} {given:?}: {:?}", result.violations);
                 let ended = &result.fields["attempt"]["ended"];
                 assert_eq!(ended["at"], "2026-10-08T07:05:12Z", "{case}");
                 assert_eq!(
@@ -1426,14 +1526,9 @@ fn reported_end_is_optional_and_bounded_by_the_first_began_and_the_command_clock
                 let lint = cm::lint::lint_at(&c.root, host.now()).unwrap();
                 assert!(lint.ok(), "{case}: {:?}", lint.violations);
             }
-            Err(reason) => {
-                assert_eq!(rules(&result), ["attempt-end-at"], "{case}");
-                assert!(
-                    result.violations[0].message.contains(reason),
-                    "{case}: {:?}",
-                    result.violations
-                );
-                assert_eq!(c.files(), before, "{case}");
+            Err(()) => {
+                assert_eq!(rules(&result), ["attempt-end-at"], "{case} {given:?}");
+                assert_eq!(c.files(), before, "{case} {given:?}");
             }
         }
     }

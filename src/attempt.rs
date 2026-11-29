@@ -195,42 +195,71 @@ fn launch_metadata(kind: &str) -> bool {
 
 fn reported_end_at(text: &str, attempt: &Attempt, now: Timestamp) -> Result<String, &'static str> {
     const FORMAT: &str = "--at must be an RFC 3339 timestamp";
-    // Jiff's Temporal parser also accepts reduced precision and ISO 8601 offsets.
-    let Some((datetime, suffix)) = text.as_bytes().split_at_checked(19) else {
+    const FUTURE: &str = "--at is later than now";
+    // Check the RFC 3339 shape before giving the date and time to Jiff.
+    let Some((datetime, suffix)) = text.split_at_checked(19) else {
         return Err(FORMAT);
     };
-    if datetime[4] != b'-'
-        || datetime[7] != b'-'
-        || !matches!(datetime[10], b'T' | b't')
-        || datetime[13] != b':'
-        || datetime[16] != b':'
+    let bytes = datetime.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
     {
         return Err(FORMAT);
     }
-    let offset = if let Some(fraction) = suffix.strip_prefix(b".") {
-        let digits = fraction
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
+    let (fraction, offset) = if let Some(fraction_and_offset) = suffix.strip_prefix('.') {
+        let digits = fraction_and_offset
+            .bytes()
+            .take_while(u8::is_ascii_digit)
             .count();
-        &fraction[digits..]
+        if digits == 0 {
+            return Err(FORMAT);
+        }
+        fraction_and_offset.split_at(digits)
     } else {
-        suffix
+        ("", suffix)
     };
-    if !matches!(offset, [b'Z' | b'z'] | [b'+' | b'-', _, _, b':', _, _]) {
-        return Err(FORMAT);
+    match offset.as_bytes() {
+        [b'Z' | b'z'] => {}
+        [b'+' | b'-', tens, ones, b':', b'0'..=b'5', b'0'..=b'9']
+            if matches!(
+                [*tens, *ones],
+                [b'0'..=b'1', b'0'..=b'9'] | [b'2', b'0'..=b'3']
+            ) => {}
+        _ => return Err(FORMAT),
     }
-    let end: Timestamp = text.parse().map_err(|_| FORMAT)?;
-    if end > now {
-        return Err("--at is later than now");
+
+    // Jiff represents nanoseconds. A nonzero tail puts the instant between adjacent values.
+    let (parsed, nonzero_tail) = if fraction.len() > 9 {
+        let (nanos, tail) = fraction.split_at(9);
+        (
+            format!("{datetime}.{nanos}{offset}").parse(),
+            tail.bytes().any(|digit| digit != b'0'),
+        )
+    } else {
+        (text.parse(), false)
+    };
+    let floor: Timestamp = parsed.map_err(|_| FORMAT)?;
+    let ceil = if nonzero_tail {
+        floor
+            .checked_add(jiff::SignedDuration::from_nanos(1))
+            .map_err(|_| FUTURE)?
+    } else {
+        floor
+    };
+    if ceil > now {
+        return Err(FUTURE);
     }
     if let Some(first) = attempt.actions.first() {
         let began = crate::plan::instant(&first.began)
             .ok_or("the attempt's first began time cannot be read")?;
-        if end < began {
+        if floor < began {
             return Err("--at is earlier than the attempt's first began time");
         }
     }
-    Ok(instant(end))
+    Ok(instant(floor))
 }
 
 /// Read launch metadata from this attempt only. A newer unfinished record must not revive
