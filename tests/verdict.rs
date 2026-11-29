@@ -4937,7 +4937,10 @@ fn reviewer_classification_is_required_for_history_and_incoming_records() {
             if history {
                 let mut verdicts = verdict::load(&c.root).unwrap();
                 verdicts.reviews[2].reviewer = reviewer.map(str::to_owned);
-                store::write_json(&path, &verdicts).unwrap();
+                let mut legacy = serde_json::to_value(&verdicts).unwrap();
+                legacy.as_object_mut().unwrap().remove("cards");
+                store::write_json(&path, &legacy).unwrap();
+                fs::remove_file(c.root.join(STEP).join("evidence/reviews/card-7.md")).unwrap();
             }
             if capped.is_none() {
                 file_review_question(&host, &c, STEP);
@@ -4969,7 +4972,7 @@ fn reviewer_classification_is_required_for_history_and_incoming_records() {
                     fs::read_dir(c.root.join(STEP).join("evidence/reviews"))
                         .unwrap()
                         .count(),
-                    3
+                    if history { 3 } else { 4 }
                 );
                 if capped == Some(true) {
                     file_review_question(&host, &c, STEP);
@@ -5149,7 +5152,7 @@ fn the_built_cm_refuses_cap_raise_and_a_fourth_review_after_the_ledger_is_delete
 }
 
 #[test]
-fn only_a_report_copy_that_decides_the_count_must_be_readable() {
+fn the_card_count_survives_a_missing_report_copy() {
     let host = at("2026-10-25T06:00:00Z");
     let c = campaign(&host, true);
     let sol = c.report("sol", "00000000", &[], "ACCEPT");
@@ -5202,9 +5205,7 @@ fn only_a_report_copy_that_decides_the_count_must_be_readable() {
         Some("one"),
     )
     .unwrap();
-    assert_eq!(rules(&outcome), ["review-history-unreadable"]);
-    let next = format!("{:?}", outcome.violations[0].next);
-    assert!(next.contains("R1-astra.md"), "{next}");
+    assert_eq!(rules(&outcome), ["review-round-cap"]);
 }
 
 #[test]

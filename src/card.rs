@@ -1,0 +1,448 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::ledger::evidence_dir;
+use crate::outcome::{Next, Violation};
+use crate::store::{parse_target, relative, write_atomic};
+use crate::verdict::{self, FindingType, is_id, is_location, is_sha};
+
+const TITLE: &str = "# Review card\n\n";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Index {
+    pub(crate) step: String,
+    pub(crate) pr: Option<String>,
+    card: String,
+    rounds: usize,
+    head: String,
+    sha256: String,
+}
+
+impl Index {
+    pub(crate) fn path(&self) -> &str {
+        &self.card
+    }
+}
+
+pub(crate) fn path(root: &Path, step: &str, pr: Option<&str>) -> Result<PathBuf> {
+    let target = parse_target(step, true).map_err(anyhow::Error::msg)?;
+    let name = match pr {
+        Some(pr) => {
+            let number = pr
+                .rsplit('/')
+                .next()
+                .and_then(|number| number.parse::<u64>().ok())
+                .filter(|number| *number != 0)
+                .with_context(|| format!("cannot name the card for PR {pr:?}"))?;
+            format!("card-{number}.md")
+        }
+        None => "card.md".into(),
+    };
+    Ok(evidence_dir(root, &target).join("reviews").join(name))
+}
+
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Status {
+    Open,
+    Fixed(String),
+    Disputed(String),
+}
+
+impl Status {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "open" => Some(Self::Open),
+            _ => {
+                if let Some(sha) = text.strip_prefix("fixed at ").filter(|sha| is_sha(sha)) {
+                    Some(Self::Fixed(sha.to_owned()))
+                } else {
+                    text.strip_prefix("disputed: ")
+                        .filter(|reason| clean_text(reason))
+                        .map(|reason| Self::Disputed(reason.to_owned()))
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open => f.write_str("open"),
+            Self::Fixed(sha) => write!(f, "fixed at {sha}"),
+            Self::Disputed(reason) => write!(f, "disputed: {reason}"),
+        }
+    }
+}
+
+fn clean_text(text: &str) -> bool {
+    !text.is_empty() && text == text.trim() && !text.contains(|c: char| c.is_control() && c != '\t')
+}
+
+fn id_round(id: &str) -> Option<u32> {
+    let (round, id) = id.strip_prefix('R')?.split_once('.')?;
+    let number: u32 = round.parse().ok()?;
+    (number > 0 && round == number.to_string() && is_id(id)).then_some(number)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Answer {
+    pub(crate) at: String,
+    pub(crate) status: Status,
+}
+
+impl Answer {
+    pub(crate) fn parse(line: &str) -> Result<(String, Self)> {
+        let mut fields = line.splitn(3, '|').map(str::trim);
+        let id = fields.next().filter(|id| id_round(id).is_some());
+        let at = fields.next().filter(|at| *at != "-" && is_location(at));
+        let status = fields.next().and_then(Status::parse);
+        match (id, at, status) {
+            (Some(id), Some(at), Some(status)) => Ok((
+                id.to_owned(),
+                Self {
+                    at: at.to_owned(),
+                    status,
+                },
+            )),
+            _ => bail!(
+                "expected `answer: R<n>.<id> | <file:line> | <open|fixed at SHA|disputed: reason>`"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub(crate) id: String,
+    pub(crate) kind: FindingType,
+    pub(crate) at: String,
+    pub(crate) status: Status,
+    pub(crate) summary: String,
+}
+
+impl Entry {
+    fn render(&self, text: &mut String) {
+        use fmt::Write;
+        writeln!(
+            text,
+            "- {} | {} | {} | {}",
+            self.id,
+            self.kind.name(),
+            self.at,
+            self.status
+        )
+        .unwrap();
+        writeln!(text, "  Summary: {}", self.summary).unwrap();
+    }
+
+    fn parse(line: &str, summary: &str) -> Result<Self> {
+        let fields: Vec<_> = line
+            .strip_prefix("- ")
+            .context("expected a finding")?
+            .splitn(4, " | ")
+            .collect();
+        let [id, kind, at, status] = fields[..] else {
+            bail!("expected id, class, location and status");
+        };
+        ensure!(id_round(id).is_some(), "invalid finding id {id:?}");
+        let kind = FindingType::parse(kind).context("invalid finding class")?;
+        ensure!(is_location(at) && clean_text(at), "invalid location {at:?}");
+        let status = Status::parse(status).context("invalid finding status")?;
+        let summary = summary
+            .strip_prefix("  Summary: ")
+            .filter(|text| clean_text(text))
+            .context("expected a finding summary")?;
+        Ok(Self {
+            id: id.into(),
+            kind,
+            at: at.into(),
+            status,
+            summary: summary.into(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Round {
+    pub(crate) number: u32,
+    pub(crate) head: String,
+    pub(crate) counted: bool,
+    pub(crate) partless: Option<String>,
+    pub(crate) findings: Vec<Entry>,
+}
+
+impl Round {
+    fn render(&self, text: &mut String) {
+        use fmt::Write;
+        writeln!(text, "## R{} @{}", self.number, self.head).unwrap();
+        writeln!(
+            text,
+            "Capped round: {}",
+            if self.counted { "yes" } else { "no" }
+        )
+        .unwrap();
+        writeln!(
+            text,
+            "Step report SHA-256: {}",
+            self.partless.as_deref().unwrap_or("-")
+        )
+        .unwrap();
+        for entry in &self.findings {
+            entry.render(text);
+        }
+        text.push('\n');
+    }
+
+    fn parse(block: &str) -> Result<Self> {
+        let mut lines = block.split('\n');
+        let heading = lines
+            .next()
+            .and_then(|line| line.strip_prefix("## R"))
+            .context("expected a round heading")?;
+        let (number, head) = heading
+            .split_once(" @")
+            .context("expected a round number and head")?;
+        let n: u32 = number.parse().context("invalid round number")?;
+        ensure!(
+            n > 0 && number == n.to_string() && is_sha(head),
+            "invalid round number or head"
+        );
+        let counted = match lines.next() {
+            Some("Capped round: yes") => true,
+            Some("Capped round: no") => false,
+            _ => bail!("expected `Capped round: yes` or `Capped round: no`"),
+        };
+        let partless = match lines
+            .next()
+            .and_then(|line| line.strip_prefix("Step report SHA-256: "))
+        {
+            Some("-") => None,
+            Some(sha)
+                if counted
+                    && (sha == "unavailable"
+                        || (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))) =>
+            {
+                Some(sha.into())
+            }
+            _ => bail!("invalid step report SHA-256"),
+        };
+        let mut findings = Vec::new();
+        let mut ids = HashSet::new();
+        while let Some(line) = lines.next() {
+            let entry = Entry::parse(line, lines.next().context("missing finding summary")?)?;
+            ensure!(
+                id_round(&entry.id).is_some_and(|origin| origin <= n),
+                "finding {} precedes its first round",
+                entry.id
+            );
+            ensure!(
+                ids.insert(entry.id.clone()),
+                "duplicate finding {}",
+                entry.id
+            );
+            findings.push(entry);
+        }
+        Ok(Self {
+            number: n,
+            head: head.to_owned(),
+            counted,
+            partless,
+            findings,
+        })
+    }
+}
+
+pub(crate) struct Card {
+    pub(crate) path: PathBuf,
+    original_len: Option<usize>,
+    text: String,
+    pub(crate) rounds: Vec<Round>,
+    ends: Vec<usize>,
+}
+
+impl Card {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            original_len: None,
+            text: TITLE.to_owned(),
+            rounds: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    pub(crate) fn read(path: PathBuf) -> Result<Self> {
+        ensure!(
+            fs::symlink_metadata(&path)?.is_file(),
+            "expected a regular file"
+        );
+        let text = fs::read_to_string(&path)?;
+        let body = text
+            .strip_prefix(TITLE)
+            .context("expected the review card heading")?;
+        ensure!(!body.is_empty(), "the card has no rounds");
+        let mut card = Self::new(path);
+        let mut offset = TITLE.len();
+        for block in body.split_inclusive("\n\n") {
+            let round = Round::parse(
+                block
+                    .strip_suffix("\n\n")
+                    .context("incomplete round block")?,
+            )
+            .with_context(|| format!("round block {}", card.rounds.len() + 1))?;
+            card.validate_round(&round)?;
+            offset += block.len();
+            card.ends.push(offset);
+            card.rounds.push(round);
+        }
+        card.original_len = Some(text.len());
+        card.text = text;
+        Ok(card)
+    }
+
+    pub(crate) fn indexed(root: &Path, index: &Index) -> Result<Self> {
+        let path = path(root, &index.step, index.pr.as_deref())?;
+        ensure!(
+            relative(root, &path) == index.card,
+            "the index names an unexpected path"
+        );
+        let card = Self::read(path)?;
+        let round = index
+            .rounds
+            .checked_sub(1)
+            .context("the index has no rounds")?;
+        let end = card
+            .ends
+            .get(round)
+            .context("the card is missing recorded rounds")?;
+        ensure!(
+            digest(&card.text.as_bytes()[..*end]) == index.sha256
+                && card.rounds[round].head == index.head,
+            "the card changes previously recorded bytes"
+        );
+        Ok(card)
+    }
+
+    pub(crate) fn verify_recorded(&self, indexed: &Index) -> Result<()> {
+        ensure!(
+            self.rounds.len() == indexed.rounds,
+            "the card has rounds outside its cm index"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn open(&self) -> BTreeMap<String, Entry> {
+        self.rounds
+            .last()
+            .into_iter()
+            .flat_map(|round| &round.findings)
+            .filter(|entry| entry.status == Status::Open)
+            .map(|entry| (entry.id.clone(), entry.clone()))
+            .collect()
+    }
+
+    pub(crate) fn append(&mut self, round: Round) -> Result<()> {
+        let mut block = String::new();
+        round.render(&mut block);
+        Round::parse(block.strip_suffix("\n\n").unwrap()).context("cannot render round")?;
+        self.validate_round(&round)?;
+        self.text.push_str(&block);
+        self.ends.push(self.text.len());
+        self.rounds.push(round);
+        Ok(())
+    }
+
+    fn validate_round(&self, round: &Round) -> Result<()> {
+        ensure!(
+            self.rounds
+                .last()
+                .is_none_or(|previous| previous.number < round.number),
+            "round R{} is out of order",
+            round.number
+        );
+        let mut open = self.open();
+        for finding in &round.findings {
+            if id_round(&finding.id) != Some(round.number) {
+                let previous = open
+                    .remove(&finding.id)
+                    .with_context(|| format!("finding {} was not open", finding.id))?;
+                ensure!(
+                    previous.kind == finding.kind && previous.summary == finding.summary,
+                    "finding {} changes its class or summary",
+                    finding.id
+                );
+            }
+        }
+        ensure!(open.is_empty(), "an earlier open finding is missing");
+        Ok(())
+    }
+
+    pub(crate) fn index(&self, root: &Path, step: &str, pr: Option<String>) -> Index {
+        Index {
+            step: step.to_owned(),
+            pr,
+            card: relative(root, &self.path),
+            rounds: self.rounds.len(),
+            head: self.rounds.last().unwrap().head.clone(),
+            sha256: digest(self.text.as_bytes()),
+        }
+    }
+
+    pub(crate) fn changed(&self) -> bool {
+        self.original_len != Some(self.text.len())
+    }
+
+    pub(crate) fn write(&self) -> Result<()> {
+        write_atomic(&self.path, self.text.as_bytes())
+    }
+
+    pub(crate) fn restore(&self) -> Result<()> {
+        match self.original_len {
+            Some(len) => write_atomic(&self.path, &self.text.as_bytes()[..len]),
+            None => fs::remove_file(&self.path).map_err(Into::into),
+        }
+    }
+}
+
+pub(crate) fn lint(root: &Path) -> Vec<Violation> {
+    let verdicts = match verdict::load(root) {
+        Ok(verdicts) => verdicts,
+        Err(error) => {
+            return vec![Violation::refuse(
+                format!("{}/{}", crate::store::CM_DIR, verdict::VERDICTS),
+                "review-card-unreadable",
+                format!("cannot read the review card index: {error:#}"),
+                Next::settled("restore the review card index before retrying"),
+            )];
+        }
+    };
+    verdicts
+        .cards
+        .iter()
+        .filter_map(|index| {
+            Card::indexed(root, index)
+                .err()
+                .map(|error| Violation::review_card(&index.card, &error))
+        })
+        .collect()
+}
+
+pub(crate) fn ensure_missing(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => bail!("the card exists without a cm index entry"),
+    }
+}
