@@ -2056,27 +2056,45 @@ esac
 
 #[test]
 #[cfg(unix)]
-fn an_in_flight_304_cannot_restore_a_pull_observation_removed_by_a_concurrent_sync() {
+fn an_in_flight_304_preserves_a_newer_pr_state_or_branch_identity() {
+    use serde_json::{Value, json};
     use std::time::{Duration, Instant};
 
     let host = at("2026-10-17T08:00:00Z");
-    let c = campaign(&host);
-    let target = "01-a/u/S1";
+    let target = "00-release/r/1.0.0";
     let pr = "https://github.com/o/r/pull/1";
-    assert!(declare(&host, &c, target, Lane::Pi, &[]).ok());
-    kickoff(&c, target);
-    open_pr(&host, &c, target, pr);
+    let pull = json!({
+        "state": "open", "merged": false, "mergeable_state": "dirty",
+        "head": {"sha": "a".repeat(40), "ref": "release/1.0.0", "repo": {"full_name": "o/r"}},
+    });
 
-    let gh = support::FakeGh::with_http(
-        r#"[ "$#" = 2 ] && [ "$2" = rate_limit ] && exit 1
+    let mut renamed = pull.clone();
+    renamed["head"]["ref"] = json!("release/1.0.1");
+    let mut forked = pull.clone();
+    forked["head"]["repo"]["full_name"] = json!("fork/r");
+    for (name, replacement) in [
+        ("closed", json!({"state": "closed", "merged": false})),
+        ("renamed", renamed),
+        ("forked", forked),
+    ] {
+        let c = campaign(&host);
+        assert!(declare_release(&host, &c, target, "o/r", "v{version}").ok());
+        kickoff(&c, target);
+        open_pr(&host, &c, target, pr);
+
+        let gh = support::FakeGh::with_http(
+            r#"[ "$#" = 2 ] && [ "$2" = rate_limit ] && exit 1
 [ "$1" = api ] && [ "$2" = repos/o/r/pulls/1 ] && [ "$3" = --include ] || exit 90
 if [ "$#" = 3 ]; then
     printf 'HTTP/2.0 200 OK\r\nETag: "open"\r\n\r\n'
-    echo '{"state":"open","merged":false,"mergeable_state":"dirty"}'
+    cat "$FAKE_GH/initial.json"
 elif [ "$#" = 5 ] && [ "$4" = -H ] && [ "$5" = 'If-None-Match: "open"' ]; then
-    if [ -f "$FAKE_GH/started" ]; then
+    if [ -f "$FAKE_GH/probe" ]; then
+        printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
+        exit 1
+    elif [ -f "$FAKE_GH/started" ]; then
         printf 'HTTP/2.0 200 OK\r\n\r\n'
-        echo '{"state":"closed","merged":false}'
+        cat "$FAKE_GH/replacement.json"
     else
         touch "$FAKE_GH/started"
         while [ ! -f "$FAKE_GH/release" ]; do sleep 0.02; done
@@ -2087,41 +2105,76 @@ else
     exit 91
 fi
 "#,
-    );
-    let forge = Gh {
-        program: gh.program(),
-        timeout: Duration::from_secs(10),
-    };
-    let observe = || cm::sync::sync(&host, &forge, &c.root).unwrap();
-    let pulls = || {
-        store::read_json::<BTreeMap<String, plan::Observed>>(&plan::pulls_path(&c.root)).unwrap()
-    };
-    assert!(observe().ok());
-    assert_eq!(
-        pulls()[pr].mergeable_state,
-        Some(cm::forge::MergeableState::Dirty)
-    );
+        );
+        store::write_json(&gh.fixture().join("initial.json"), &pull).unwrap();
+        store::write_json(&gh.fixture().join("replacement.json"), &replacement).unwrap();
+        let forge = Gh {
+            program: gh.program(),
+            timeout: Duration::from_secs(10),
+        };
+        let observe = || cm::sync::sync(&host, &forge, &c.root).unwrap();
+        let pulls_path = plan::pulls_path(&c.root);
+        let pulls = || store::read_json::<Value>(&pulls_path).unwrap();
+        assert!(observe().ok());
+        let original = pulls();
+        assert_eq!(original[pr]["head_ref"], "release/1.0.0");
+        assert_eq!(original[pr]["head_repo"], "o/r");
 
-    std::thread::scope(|scope| {
-        let waiting = scope.spawn(observe);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !gh.fixture().join("started").exists() {
-            assert!(
-                Instant::now() < deadline,
-                "conditional request did not start"
-            );
-            std::thread::sleep(Duration::from_millis(20));
+        if name == "closed" {
+            let memo_path = c.root.join(".cm").join(cm::sync::PULLS_READ);
+            let memo = store::read_json::<Value>(&memo_path).unwrap();
+            let probe = gh.fixture().join("probe");
+            fs::write(&probe, "").unwrap();
+            for (field, value, legacy) in [
+                ("head_ref", json!("release/1.0.1"), false),
+                ("head_repo", json!("fork/r"), false),
+                ("head_ref", Value::Null, true),
+                ("head_repo", Value::Null, true),
+            ] {
+                let mut seen = original.clone();
+                let mut last_read = memo.clone();
+                seen[pr][field] = value.clone();
+                if legacy {
+                    last_read[pr][field] = value;
+                }
+                store::write_json(&pulls_path, &seen).unwrap();
+                store::write_json(&memo_path, &last_read).unwrap();
+                assert!(observe().ok(), "{field}, legacy={legacy}");
+                assert_eq!(pulls(), original, "{field}, legacy={legacy}");
+            }
+            fs::remove_file(probe).unwrap();
         }
-        let closed = observe();
-        let after_close = pulls();
-        fs::write(gh.fixture().join("release"), "").unwrap();
-        let resumed = waiting.join().unwrap();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(observe);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !gh.fixture().join("started").exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "conditional request did not start for {name}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let concurrent = observe();
+            let updated = pulls();
+            fs::write(gh.fixture().join("release"), "").unwrap();
+            let resumed = waiting.join().unwrap();
 
-        assert_eq!(rules(&closed), vec!["pr-closed"]);
-        assert!(after_close.is_empty());
-        assert!(resumed.ok(), "{:?}", resumed.violations);
-        assert!(pulls().is_empty(), "the closed PR returned to pulls.json");
-    });
+            if name == "closed" {
+                assert_eq!(rules(&concurrent), vec!["pr-closed"]);
+                assert_eq!(updated, json!({}));
+            } else {
+                assert!(concurrent.ok(), "{:?}", concurrent.violations);
+                assert_eq!(updated[pr]["head_ref"], replacement["head"]["ref"]);
+                assert_eq!(
+                    updated[pr]["head_repo"],
+                    replacement["head"]["repo"]["full_name"]
+                );
+                assert_eq!(updated[pr]["at"], original[pr]["at"]);
+            }
+            assert!(resumed.ok(), "{:?}", resumed.violations);
+            assert_eq!(pulls(), updated, "{name}");
+        });
+    }
 }
 
 #[test]
@@ -8632,6 +8685,20 @@ fn release_0_102_0_review_requires_its_authoritative_pr_and_observed_range() {
         ),
         (
             Pull {
+                base: Some(CommitSha::new("abcdef0")),
+                ..pull.clone()
+            },
+            "observed-base",
+        ),
+        (
+            Pull {
+                head_ref: None,
+                ..pull.clone()
+            },
+            "observed-release-branch",
+        ),
+        (
+            Pull {
                 base: Some(CommitSha::new(&head)),
                 ..pull.clone()
             },
@@ -8646,15 +8713,36 @@ fn release_0_102_0_review_requires_its_authoritative_pr_and_observed_range() {
         );
     }
 
-    // Reopened state from before the release-repo check, with a PR in a different owner.
+    forge.pulls.insert(pr.into(), pull);
+    assert!(sync(&host, &forge, &c.root).unwrap().ok());
     let unit_dir = c.root.join("00-release/dekopon");
-    let mut unit = store::load_unit(&unit_dir).unwrap();
-    unit.steps.get_mut("0.102.0").unwrap().track.evidence.pr =
-        Some("https://github.com/wrong-owner/dekopon/pull/5102".into());
-    store::write_json(&store::state_path(&unit_dir), &unit).unwrap();
+    let original = store::load_unit(&unit_dir).unwrap();
+    for (url, as_part, reason) in [
+        ("not a pull URL", false, "authoritative-pr"),
+        (
+            "https://github.com/wrong-owner/dekopon/pull/5102",
+            false,
+            "release-repo",
+        ),
+        (pr, true, "authoritative-release-pr"),
+    ] {
+        let mut unit = original.clone();
+        let step = unit.steps.get_mut("0.102.0").unwrap();
+        if as_part {
+            step.parts.insert("chart".into(), step.track.clone());
+        } else {
+            step.track.evidence.pr = Some(url.into());
+        }
+        store::write_json(&store::state_path(&unit_dir), &unit).unwrap();
+        assert_eq!(
+            review_action(&host, &c, target)["qualification"],
+            json!({"kind": "blocked", "reason": reason})
+        );
+    }
+    store::write_json(&store::state_path(&unit_dir), &original).unwrap();
     assert_eq!(
         review_action(&host, &c, target)["qualification"],
-        json!({"kind": "blocked", "reason": "release-repo"})
+        action["qualification"]
     );
 }
 
@@ -8687,7 +8775,6 @@ fn pr_1034_replay_compares_named_failures_and_refuses_stale_results() {
         json!({"kind": "ordinary"})
     );
 
-    // Simulate a release-like branch without a release declaration for this PR.
     forge.pulls.get_mut(pr).unwrap().head_ref = Some("release/0.102.0".into());
     assert!(sync(&host, &forge, &c.root).unwrap().ok());
     assert_eq!(
@@ -8725,7 +8812,7 @@ fn pr_1034_replay_compares_named_failures_and_refuses_stale_results() {
         "--locked",
         "--no-fail-fast",
     ];
-    let rerun = [
+    let narrower = [
         "cargo",
         "test",
         "-p",
@@ -8753,10 +8840,17 @@ fn pr_1034_replay_compares_named_failures_and_refuses_stale_results() {
     assert_eq!(refused["reason"], "head-only-failures");
     assert_eq!(refused["tests"], json!([flaky]));
 
-    evidence["reruns"] = json!([{
-        "base": run(base, &rerun, std::slice::from_ref(&flaky)),
-        "head": run(head, &rerun, std::slice::from_ref(&flaky)),
-    }]);
+    let pair = |argv: &[&str]| {
+        json!({
+            "base": run(base, argv, std::slice::from_ref(&flaky)),
+            "head": run(head, argv, std::slice::from_ref(&flaky)),
+        })
+    };
+    evidence["reruns"] = json!([pair(&narrower)]);
+    assert_eq!(compare(&evidence)["reason"], "comparison-rerun-argv");
+
+    let rerun = [full.as_slice(), &["digests::channel_schedule_and_watch"]].concat();
+    evidence["reruns"] = json!([pair(&rerun)]);
     let accepted = compare(&evidence);
     assert_eq!(accepted["status"], "pre-existing");
     assert_eq!(accepted["tests"], json!([flaky, bash]));
