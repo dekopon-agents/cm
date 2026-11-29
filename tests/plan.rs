@@ -9974,27 +9974,38 @@ fn worker_pr_attachment_survives_restarts_and_replay() {
 
 #[cfg(unix)]
 #[test]
-fn worker_pr_identity_keeps_one_receipt_per_attempt_pr_and_head() {
+fn worker_pr_identity_keeps_one_receipt_per_admitted_request_and_pr_head() {
     use WorkerPrFixture as F;
     use serde_json::json;
 
-    for (case, conflict, newer_turn) in [
-        ("exact duplicate", false, false),
-        ("corrected branch", true, false),
-        ("new turn, same head", true, true),
-        ("new turn, new head", false, true),
-        ("earlier admitted turn replay", false, true),
+    for (case, newer_turn, adds_receipt, expects_attach) in [
+        ("exact duplicate", false, false, true),
+        ("same request after claim takeover", false, false, true),
+        ("new turn, same head", true, true, true),
+        ("corrected branch", false, true, true),
+        ("new turn, new head", true, true, true),
+        ("earlier admitted turn replay", true, false, false),
     ] {
-        let f = F::new();
+        let mut f = F::new();
         let mut first = f.receipt.clone();
         if case == "corrected branch" {
             first["head_ref"] = json!("feature/typo");
         }
-        f.deliver(&first);
-        let paths = f.receipt_paths();
-        assert_eq!(paths.len(), 1, "{case}");
-        let stored = paths[0].to_str().unwrap();
+        let (code, initial) = f.deliver(&first);
+        assert_eq!(
+            code,
+            Some(i32::from(case == "corrected branch")),
+            "{case}: {initial}"
+        );
+        let stored = f.receipt_paths();
+        assert_eq!(stored.len(), 1, "{case}");
         let mut next = f.receipt.clone();
+        if case == "same request after claim takeover" {
+            let (code, claimed) = f.json(&["attempt", F::STEP, "claim", "--expect", "1"]);
+            assert_eq!(code, Some(0), "{claimed}");
+            f.claim = claimed["claim"].as_str().unwrap().to_owned();
+            next["generation"] = json!(2);
+        }
         if newer_turn {
             let request = f.followup_turn(true);
             if case != "earlier admitted turn replay" {
@@ -10002,8 +10013,7 @@ fn worker_pr_identity_keeps_one_receipt_per_attempt_pr_and_head() {
                 next["turn"] = json!("turn-2");
             }
         }
-        let new_head = case == "new turn, new head";
-        if new_head {
+        if case == "new turn, new head" {
             next["head"] = json!("b".repeat(40));
             let mut pull = f.pull();
             pull["head"]["sha"] = next["head"].clone();
@@ -10013,32 +10023,28 @@ fn worker_pr_identity_keeps_one_receipt_per_attempt_pr_and_head() {
         let before = f.campaign.files();
         let calls = f.calls();
         let (code, report) = f.deliver(&next);
-        if conflict {
-            assert_eq!(code, Some(1), "{case}: {report}");
-            let violation = &report["violations"][0];
-            assert_eq!(violation["rule"], "worker-pr-receipt", "{case}: {report}");
-            assert!(
-                violation["message"].as_str().unwrap().contains(stored),
-                "{case}: {report}"
-            );
-            let command = violation["next"][0]["command"].as_str().unwrap();
-            assert!(
-                command.contains(&format!("advance {} pr-open --pr {}", F::STEP, F::PR)),
-                "{command}"
-            );
-            assert!(command.contains("--sha '<revision>'"), "{command}");
-        } else {
-            assert_eq!(code, Some(0), "{case}: {report}");
-        }
-        if new_head {
+        assert_eq!(code, Some(0), "{case}: {report}");
+        let evidence = if adds_receipt {
+            let evidence = report["evidence"].as_str().unwrap();
             assert_eq!(f.receipt_paths().len(), 2, "{case}");
-            let actions = f.actions();
-            assert_eq!(actions.len(), 1, "{actions:?}");
-            assert_eq!(actions[0]["kind"], "attach-pr");
-            assert_eq!(actions[0]["head"], next["head"]);
+            assert_ne!(Path::new(evidence), stored[0], "{case}");
+            assert_eq!(f.campaign.files()[&stored[0]], before[&stored[0]], "{case}");
+            evidence
         } else {
             assert_eq!(f.campaign.files(), before, "{case}");
             assert_eq!(f.calls(), calls, "{case}");
+            stored[0].to_str().unwrap()
+        };
+        let actions = f.actions();
+        assert_eq!(
+            actions.len(),
+            usize::from(expects_attach),
+            "{case}: {actions:?}"
+        );
+        if expects_attach {
+            assert_eq!(actions[0]["kind"], "attach-pr", "{case}: {actions:?}");
+            assert_eq!(actions[0]["head"], next["head"], "{case}");
+            assert_eq!(actions[0]["evidence"], evidence, "{case}");
         }
     }
 }
@@ -10057,6 +10063,19 @@ fn worker_pr_verification_and_precedence_follow_the_live_attempt() {
         ("moved", "attached", "", Phase::PrOpen),
         ("ready", "current", "attach-pr", Phase::Launched),
         ("draft", "current", "worker-pr-ambiguous", Phase::Launched),
+        ("ready", "absent", "stalled-attempt", Phase::PrOpen),
+        (
+            "draft",
+            "truncated receipt",
+            "worker-pr-ambiguous",
+            Phase::Launched,
+        ),
+        (
+            "draft",
+            "unknown receipt field",
+            "worker-pr-ambiguous",
+            Phase::Launched,
+        ),
         ("draft", "restarted", "undispatched", Phase::Launched),
         (
             "draft",
@@ -10074,7 +10093,14 @@ fn worker_pr_verification_and_precedence_follow_the_live_attempt() {
         ),
     ];
     for (pr, attempt, expected, synced_phase) in cases {
-        let stalled = attempt == "newer admitted, stalled";
+        let stalled = matches!(
+            attempt,
+            "current"
+                | "absent"
+                | "truncated receipt"
+                | "unknown receipt field"
+                | "newer admitted, stalled"
+        );
         let now = Timestamp::now();
         let launched_at = if stalled {
             now - jiff::SignedDuration::from_hours(3)
@@ -10134,9 +10160,22 @@ fn worker_pr_verification_and_precedence_follow_the_live_attempt() {
             continue;
         }
 
-        let (code, delivered) = f.deliver(&f.receipt);
-        assert_eq!(code, Some(if pr == "draft" { 1 } else { 0 }), "{delivered}");
-        assert_eq!(f.receipt_paths().len(), 1);
+        if attempt != "absent" {
+            let (code, delivered) = f.deliver(&f.receipt);
+            assert_eq!(code, Some(i32::from(pr == "draft")), "{delivered}");
+            let paths = f.receipt_paths();
+            assert_eq!(paths.len(), 1);
+            let path = f.campaign.root.join(&paths[0]);
+            match attempt {
+                "truncated receipt" => fs::write(&path, b"{").unwrap(),
+                "unknown receipt field" => {
+                    let mut malformed = f.receipt.clone();
+                    malformed["future_field"] = json!(true);
+                    store::write_json(&path, &malformed).unwrap();
+                }
+                _ => {}
+            }
+        }
         match attempt {
             "restarted" | "restarted with branch" => {
                 let (code, ended) =
@@ -10161,7 +10200,7 @@ fn worker_pr_verification_and_precedence_follow_the_live_attempt() {
                 branch();
                 f.followup_turn(attempt != "newer pending");
             }
-            "current" => branch(),
+            "current" | "absent" | "truncated receipt" | "unknown receipt field" => branch(),
             _ => unreachable!(),
         }
         let actions = f.actions();
@@ -10169,29 +10208,8 @@ fn worker_pr_verification_and_precedence_follow_the_live_attempt() {
             .iter()
             .map(|action| action["kind"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            kinds,
-            (!expected.is_empty()).then_some(expected).as_slice(),
-            "{pr}/{attempt}: {actions:?}"
-        );
-        if expected == "worker-pr-ambiguous" {
-            let path = f.receipt_paths();
-            let action = &actions[0];
-            let rendered = cm::tick::act::ActLine::read(action.clone(), &f.campaign.root).text();
-            assert!(
-                rendered.starts_with(&format!(
-                    "worker-pr-ambiguous {}: cm advance {} pr-open",
-                    F::STEP,
-                    F::STEP
-                )),
-                "{rendered}"
-            );
-            assert!(
-                rendered.ends_with(&format!(" (coordinator: inspect {})", path[0].display())),
-                "{rendered}"
-            );
-        }
-        if stalled {
+
+        if attempt == "newer admitted, stalled" {
             let (code, claimed) = f.json(&[
                 "attempt",
                 F::STEP,
@@ -10215,7 +10233,31 @@ fn worker_pr_verification_and_precedence_follow_the_live_attempt() {
         }
         let (code, synced) = f.json(&["sync"]);
         assert_eq!(code, Some(0), "{pr}/{attempt}: {synced}");
-        assert_eq!(state(&f.campaign, F::STEP), synced_phase, "{pr}/{attempt}");
+        assert_eq!(
+            (kinds.as_slice(), state(&f.campaign, F::STEP)),
+            (
+                (!expected.is_empty()).then_some(expected).as_slice(),
+                synced_phase
+            ),
+            "{pr}/{attempt}: {actions:?}",
+        );
+        if expected == "worker-pr-ambiguous" {
+            let path = f.receipt_paths();
+            let action = &actions[0];
+            let rendered = cm::tick::act::ActLine::read(action.clone(), &f.campaign.root).text();
+            assert!(
+                rendered.starts_with(&format!(
+                    "worker-pr-ambiguous {}: cm advance {} pr-open",
+                    F::STEP,
+                    F::STEP
+                )),
+                "{rendered}"
+            );
+            assert!(
+                rendered.ends_with(&format!(" (coordinator: inspect {})", path[0].display())),
+                "{rendered}"
+            );
+        }
     }
 }
 

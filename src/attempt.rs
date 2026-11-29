@@ -328,6 +328,12 @@ pub(crate) struct WorkerPrReceipts {
     pub unreadable: Option<(PathBuf, String)>,
 }
 
+impl WorkerPrReceipts {
+    pub(crate) fn requires_coordinator(&self) -> bool {
+        !self.current.is_empty() || self.unreadable.is_some()
+    }
+}
+
 pub(crate) fn worker_pr_receipts(root: &Path, target: &str, step: &Step) -> WorkerPrReceipts {
     let mut receipts = WorkerPrReceipts::default();
     if !awaits_worker_pr(root, target, step) {

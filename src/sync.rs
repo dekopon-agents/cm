@@ -1313,10 +1313,7 @@ impl<'a> Run<'a> {
             if !step.parts.is_empty() || (release.is_some() && !self.owner_unread.is_empty()) {
                 continue;
             }
-            // Only the current turn's evidence leaves attachment with the coordinator.
-            if !crate::attempt::worker_pr_receipts(self.root, &target, &step)
-                .current
-                .is_empty()
+            if crate::attempt::worker_pr_receipts(self.root, &target, &step).requires_coordinator()
             {
                 continue;
             }

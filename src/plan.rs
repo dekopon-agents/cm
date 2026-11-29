@@ -1105,12 +1105,14 @@ fn worker_pr_action(
     target: &str,
     step: &Step,
     reads: &mut crate::sync::WorkerPrReads<'_>,
-) -> Option<(Action, bool)> {
+) -> Option<Action> {
     use crate::attempt::{worker_pr_advance, worker_pr_receipts};
     use crate::sync::WorkerPrIssue;
 
     let receipts = worker_pr_receipts(root, target, step);
-    let has_current_receipt = !receipts.current.is_empty();
+    if !receipts.requires_coordinator() {
+        return None;
+    }
     let command = |pr, head| {
         crate::outcome::Move::new(crate::outcome::cm(
             vec!["cm".to_owned()],
@@ -1130,7 +1132,7 @@ fn worker_pr_action(
             ),
         );
         action.evidence = Some(evidence);
-        (action, has_current_receipt)
+        action
     };
     let mut verified = None;
     let mut first_issue = None;
@@ -1166,7 +1168,7 @@ fn worker_pr_action(
     action.pr = Some(receipt.pr);
     action.head = Some(receipt.head);
     action.evidence = Some(relative(root, &path));
-    Some((action, has_current_receipt))
+    Some(action)
 }
 
 fn dispatch_action(root: &Path, target: &str, step: &Step, now: Timestamp) -> Option<Action> {
@@ -1741,14 +1743,11 @@ fn actionable(
     for (target, step) in steps(units) {
         if action_target_matches(&target, scope.0)
             && scope.1.is_none_or(|lane| step.lane == Some(lane))
-            && let Some((action, has_current_receipt)) =
-                worker_pr_action(root, &target, step, &mut worker_pr_reads)
+            && let Some(action) = worker_pr_action(root, &target, step, &mut worker_pr_reads)
         {
             actions.push(action);
-            if has_current_receipt {
-                worker_pr_targets.insert(target);
-                continue;
-            }
+            worker_pr_targets.insert(target);
+            continue;
         }
         if let Some(action) = attempt_ended(&target, step, inputs.now) {
             actions.push(action);

@@ -128,15 +128,23 @@ pub(crate) struct WorkerPrIdentity<'a> {
 }
 
 impl WorkerPrIdentity<'_> {
-    // Each attempt, PR and head has one slot. Other admitted identities at that slot conflict.
     fn name(&self) -> String {
-        let key = format!(
-            "{}\n{}\n{}",
+        let fields = [
+            self.step,
             self.attempt,
-            self.pr.to_ascii_lowercase(),
-            self.head.to_ascii_lowercase()
-        );
-        format!("{:x}.json", Sha256::digest(key))
+            self.request,
+            self.thread,
+            self.turn,
+            &self.pr.to_ascii_lowercase(),
+            &self.head.to_ascii_lowercase(),
+            self.head_ref,
+        ];
+        let mut hash = Sha256::new();
+        for field in fields {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field);
+        }
+        format!("{:x}.json", hash.finalize())
     }
 }
 
