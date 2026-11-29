@@ -53,13 +53,28 @@ pub(crate) struct DispatchOptions<'a> {
     pub turn: Option<&'a str>,
 }
 
-pub(crate) fn dispatch_intent(root: &Path, target: &str) -> Option<&'static str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dispatch<'a> {
+    Job,
+    Standalone(&'a str),
+}
+
+impl<'a> Dispatch<'a> {
+    pub(crate) fn kind(self) -> &'a str {
+        match self {
+            Self::Job => "thread",
+            Self::Standalone(kind) => kind,
+        }
+    }
+}
+
+pub(crate) fn dispatch_intent(root: &Path, target: &str) -> Option<Dispatch<'static>> {
     use crate::tick::exec::{codex_dispatch::worker_declared, review_owed::universal_newlines};
 
     let bytes = std::fs::read(root.join(target).join("kickoff.md")).ok()?;
     let brief = String::from_utf8(universal_newlines(&bytes)).ok()?;
     if worker_declared(&brief) {
-        return Some("thread");
+        return Some(Dispatch::Job);
     }
     let kind = brief.lines().find_map(|line| {
         let line = line.trim();
@@ -68,21 +83,21 @@ pub(crate) fn dispatch_intent(root: &Path, target: &str) -> Option<&'static str>
             .strip_prefix("Dispatch:")
     })?;
     match kind.trim() {
-        "thread" => Some("thread"),
-        "session" => Some("session"),
-        "turn" => Some("turn"),
+        "thread" => Some(Dispatch::Standalone("thread")),
+        "session" => Some(Dispatch::Standalone("session")),
+        "turn" => Some(Dispatch::Standalone("turn")),
         _ => None,
     }
 }
 
 pub(crate) enum DispatchRecovery<'a> {
-    Undispatched(&'a str),
+    Undispatched(Dispatch<'a>),
     Unreconciled(&'a External),
 }
 
 pub(crate) fn dispatch_recovery<'a>(
     attempt: &'a Attempt,
-    intent: Option<&'a str>,
+    intent: Option<Dispatch<'static>>,
     now: Timestamp,
 ) -> Option<DispatchRecovery<'a>> {
     if attempt.ended.is_some() {
@@ -95,22 +110,32 @@ pub(crate) fn dispatch_recovery<'a>(
         .find(|action| !launch_metadata(&action.kind));
     match latest {
         Some(action) if action.request.is_some() && action.rejection.is_some() => {
-            (!expired(attempt, now)).then_some(DispatchRecovery::Undispatched(&action.kind))
+            let retry = if action.job && action.kind == "thread" {
+                Dispatch::Job
+            } else {
+                Dispatch::Standalone(&action.kind)
+            };
+            (!expired(attempt, now)).then_some(DispatchRecovery::Undispatched(retry))
         }
         Some(action)
             if action.id.is_none()
                 && (action.request.is_some()
-                    || intent == Some(action.kind.as_str())
-                    || (intent == Some("thread") && action.kind == "turn")) =>
+                    || intent.is_some_and(|dispatch| {
+                        dispatch.kind() == action.kind
+                            || (dispatch.kind() == "thread" && action.kind == "turn")
+                    })) =>
         {
             Some(DispatchRecovery::Unreconciled(action))
         }
         Some(action)
             if action.kind == "thread"
                 && action.id.is_some()
-                && (intent == Some("thread") || action.request.is_some()) =>
+                && action.request.is_some()
+                && !action.job
+                && intent == Some(Dispatch::Standalone("thread")) =>
         {
-            (!expired(attempt, now)).then_some(DispatchRecovery::Undispatched("turn"))
+            (!expired(attempt, now))
+                .then_some(DispatchRecovery::Undispatched(Dispatch::Standalone("turn")))
         }
         None if !expired(attempt, now) => intent.map(DispatchRecovery::Undispatched),
         _ => None,
@@ -513,7 +538,7 @@ pub(crate) fn attempt_with_dispatch(
         }
         Act::Begin { kind } => {
             let undispatched = matches!(&recovery,
-                Some(DispatchRecovery::Undispatched(expected)) if *expected == kind);
+                Some(DispatchRecovery::Undispatched(expected)) if expected.kind() == kind);
             if (dispatch.generation.is_some() || dispatch.job)
                 && (!step.is_some_and(|step| step.track.state == Phase::Launched)
                     || !(undispatched
@@ -607,10 +632,8 @@ pub(crate) fn attempt_with_dispatch(
                         turn_at = attempt.actions.iter().position(|action| {
                             action.kind == "turn" && action.request.as_deref() == Some(request)
                         });
-                        if kind != "thread"
-                            || (!action.job && turn_at.is_none())
-                            || !receipt_id(turn)
-                        {
+                        let compound = kind == "thread" && (action.job || turn_at.is_some());
+                        if !compound || !receipt_id(turn) {
                             violations.push(Violation::new(
                                 &full,
                                 "attempt-record",
@@ -854,7 +877,7 @@ pub(crate) fn attempt_with_dispatch(
             id: None,
             request,
             rejection: None,
-            job: dispatch.job,
+            job: dispatch.job || (kind == "thread" && intent == Some(Dispatch::Job)),
         }),
         Act::Record { kind, id } if title.is_some() => {
             let index = record_at.expect("a validated receipt has a matching action");

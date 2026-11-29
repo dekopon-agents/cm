@@ -9264,8 +9264,18 @@ fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
                     format!("generation {generation} has no {besides} receipt for {request}"),
                 )
             } else {
+                let job = if matches!(
+                    target,
+                    "01-a/u/codex-worker"
+                        | "01-a/u/legacy-worker-lane"
+                        | "00-release/dekopon/0.103.0"
+                ) {
+                    " --job"
+                } else {
+                    ""
+                };
                 (
-                    format!("cm attempt {target} begin thread {fence}"),
+                    format!("cm attempt {target} begin thread{job} {fence}"),
                     format!("generation {generation} owes thread dispatch"),
                 )
             };
@@ -9332,27 +9342,101 @@ fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
 }
 
 #[test]
-fn thread_receipts_preserve_the_standalone_and_compound_turn_boundaries() {
+fn dispatch_intent_distinguishes_legacy_threads_standalone_turns_and_worker_jobs() {
+    use serde_json::{Value, json};
+
+    const STEP: &str = "17-cm-errors/wake-rejection/build";
+    const WORKER: &str = "Lane: codex-cloud (gpt-6.2-sol xhigh)\n";
+    const STANDALONE: &str = "Dispatch: thread\n";
     let host = Fake {
         now: Timestamp::now(),
     };
-    let step = "01-a/u/worker";
+    let cases = [
+        ("legacy worker", WORKER, true, false, false, None),
+        ("legacy standalone", STANDALONE, true, false, false, None),
+        ("unmarked thread", "Go.\n", false, false, false, None),
+        (
+            "standalone",
+            STANDALONE,
+            false,
+            false,
+            false,
+            Some("undispatched"),
+        ),
+        (
+            "worker declaration",
+            WORKER,
+            false,
+            false,
+            true,
+            Some("unreconciled"),
+        ),
+        ("worker command", WORKER, false, true, true, None),
+        (
+            "explicit job",
+            STANDALONE,
+            false,
+            false,
+            true,
+            Some("unreconciled"),
+        ),
+    ];
 
-    for compound in [false, true] {
+    for (case, kickoff, legacy, printed, compound, expected) in cases {
         let c = campaign(&host);
-        assert!(declare(&host, &c, step, Lane::Codex, &[]).ok());
-        let claim = launch_for(&host, &c, step, "session_current");
-        c.kickoff(step, "Dispatch: thread\n");
-        let mut begin = vec!["attempt", step, "begin", "thread", "--claim", &claim];
-        if compound {
-            begin.push("--job");
+        assert!(declare(&host, &c, STEP, Lane::Codex, &[]).ok());
+        let claim = launch_for(&host, &c, STEP, "session_current");
+        c.kickoff(STEP, kickoff);
+        let next = || {
+            let (_, next) = current_json(&c, &["next", STEP, "--act"]);
+            next["actionable"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|action| {
+                    matches!(
+                        action["kind"].as_str(),
+                        Some("undispatched" | "unreconciled")
+                    )
+                })
+                .cloned()
+        };
+        if legacy {
+            let path = store::state_path(&c.root.join("17-cm-errors/wake-rejection"));
+            let mut state: Value = store::read_json(&path).unwrap();
+            state["steps"]["build"]["attempt"]["actions"] = json!([{
+                "kind": "thread", "began": cm::host::stamp(host.now()), "generation": 1, "id": "t-legacy",
+            }]);
+            store::write_json(&path, &state).unwrap();
+            assert_eq!(next(), None, "{case}");
+            continue;
         }
-        let (code, begun) = current_json(&c, &begin);
-        assert_eq!(code, Some(0), "{begun}");
+
+        let (code, begun) = if printed {
+            let line = next().unwrap();
+            let command = line["command"].as_str().unwrap();
+            assert_eq!(
+                command,
+                format!("cm attempt {STEP} begin thread --job --generation 1 --claim {claim}")
+            );
+            current_json(
+                &c,
+                &command.split_ascii_whitespace().skip(1).collect::<Vec<_>>(),
+            )
+        } else {
+            let mut begin = vec!["attempt", STEP, "begin", "thread", "--claim", &claim];
+            if case == "explicit job" {
+                begin.push("--job");
+            }
+            current_json(&c, &begin)
+        };
+        assert_eq!(code, Some(0), "{case}: {begun}");
+        let thread = &begun["attempt"]["actions"][0];
+        assert_eq!(thread["job"].as_bool().unwrap_or(false), compound, "{case}");
         let id = begun["dispatch_request"].as_str().unwrap();
         let record = [
             "attempt",
-            step,
+            STEP,
             "record",
             "thread",
             "t-1",
@@ -9361,18 +9445,23 @@ fn thread_receipts_preserve_the_standalone_and_compound_turn_boundaries() {
             "--claim",
             &claim,
         ];
+        let record_with_turn = [&record[..], &["--turn", "u-1"]].concat();
         if !compound {
-            let (code, invalid) =
-                current_json(&c, &[&record[..], &["--turn", "u-unbegun"]].concat());
-            assert_eq!(code, Some(1), "{invalid}");
+            let (code, invalid) = current_json(&c, &record_with_turn);
+            assert_eq!(code, Some(1), "{case}: {invalid}");
         }
-        let (code, recorded) = current_json(&c, &record);
-        assert_eq!(code, Some(0), "{recorded}");
-        let (_, next) = current_json(&c, &["next", "--act"]);
-        let line = &next["actionable"][0];
+        let receipt: &[&str] = if printed { &record_with_turn } else { &record };
+        let (code, recorded) = current_json(&c, receipt);
+        assert_eq!(code, Some(0), "{case}: {recorded}");
+        let line = next();
+        assert_eq!(
+            line.as_ref().and_then(|line| line["kind"].as_str()),
+            expected,
+            "{case}: {line:?}"
+        );
         let turn = [
             "attempt",
-            step,
+            STEP,
             "begin",
             "turn",
             "--generation",
@@ -9381,25 +9470,29 @@ fn thread_receipts_preserve_the_standalone_and_compound_turn_boundaries() {
             &claim,
         ];
 
-        if compound {
-            assert_eq!(line["kind"], "unreconciled", "{line}");
+        if printed {
+            assert_eq!(recorded["attempt"]["actions"][1]["id"], "u-1");
+        } else if compound {
+            let line = line.unwrap();
             assert_eq!(line["request"], id);
             assert_eq!(line["dispatch_kind"], "turn");
             assert_eq!(recorded["attempt"]["actions"].as_array().unwrap().len(), 2);
             assert_eq!(current_json(&c, &turn).0, Some(1));
-            let (code, recorded) = current_json(&c, &[&record[..], &["--turn", "u-1"]].concat());
-            assert_eq!(code, Some(0), "{recorded}");
+            let (code, recorded) = current_json(&c, &record_with_turn);
+            assert_eq!(code, Some(0), "{case}: {recorded}");
             assert_eq!(recorded["attempt"]["actions"][1]["id"], "u-1");
+            assert_eq!(next(), None, "{case}");
         } else {
-            assert_eq!(line["kind"], "undispatched", "{line}");
-            assert_eq!(
-                line["command"],
-                format!("cm attempt {step} begin turn --generation 1 --claim {claim}")
-            );
             assert_eq!(recorded["attempt"]["actions"].as_array().unwrap().len(), 1);
-            let (code, begun) = current_json(&c, &turn);
-            assert_eq!(code, Some(0), "{begun}");
-            assert_ne!(begun["dispatch_request"].as_str().unwrap(), id);
+            if let Some(line) = line {
+                assert_eq!(
+                    line["command"],
+                    format!("cm attempt {STEP} begin turn --generation 1 --claim {claim}")
+                );
+                let (code, begun) = current_json(&c, &turn);
+                assert_eq!(code, Some(0), "{case}: {begun}");
+                assert_ne!(begun["dispatch_request"].as_str().unwrap(), id);
+            }
         }
     }
 }

@@ -1092,7 +1092,7 @@ fn drivers_over_cap(root: &Path, inputs: &ActionInputs) -> Vec<Action> {
 }
 
 fn dispatch_action(root: &Path, target: &str, step: &Step, now: Timestamp) -> Option<Action> {
-    use crate::attempt::DispatchRecovery;
+    use crate::attempt::{Dispatch, DispatchRecovery};
     if step.track.state != Phase::Launched || step.track.evidence.pr.is_some() {
         return None;
     }
@@ -1105,13 +1105,21 @@ fn dispatch_action(root: &Path, target: &str, step: &Step, now: Timestamp) -> Op
     );
     let intent = crate::attempt::dispatch_intent(root, target);
     let mut action = match crate::attempt::dispatch_recovery(attempt, intent, now)? {
-        DispatchRecovery::Undispatched(kind) => Action::new(
-            ActionKind::Undispatched,
-            target,
-            &attempt.claimed_at,
-            format!("cm attempt {target_word} begin {kind} {fence}"),
-            format!("generation {generation} owes {kind} dispatch"),
-        ),
+        DispatchRecovery::Undispatched(dispatch) => {
+            let kind = dispatch.kind();
+            let job = if dispatch == Dispatch::Job {
+                " --job"
+            } else {
+                ""
+            };
+            Action::new(
+                ActionKind::Undispatched,
+                target,
+                &attempt.claimed_at,
+                format!("cm attempt {target_word} begin {kind}{job} {fence}"),
+                format!("generation {generation} owes {kind} dispatch"),
+            )
+        }
         DispatchRecovery::Unreconciled(action) => {
             let kind = action.kind.as_str();
             let (command, detail) = match &action.request {
