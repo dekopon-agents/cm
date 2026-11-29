@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -18,10 +18,45 @@ use crate::verdict::{self, FindingType, is_id, is_location, is_sha};
 
 const TITLE: &str = "# Review card\n\n";
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Pr {
+    repo: String,
+    number: u64,
+}
+
+impl Pr {
+    pub(crate) fn of(url: Option<&str>) -> Result<Option<Self>> {
+        url.map(Self::parse).transpose()
+    }
+
+    fn parse(url: &str) -> Result<Self> {
+        let number = url
+            .rsplit('/')
+            .next()
+            .and_then(|number| number.parse::<u64>().ok())
+            .filter(|number| *number != 0);
+        let (Some(repo), Some(number)) =
+            (GithubRepo::of_pr(url).filter(|_| is_pr_url(url)), number)
+        else {
+            bail!("cannot name the card for PR {url:?}");
+        };
+        Ok(Self {
+            repo: repo.to_string().to_ascii_lowercase(),
+            number,
+        })
+    }
+}
+
+impl fmt::Display for Pr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "https://github.com/{}/pull/{}", self.repo, self.number)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Index {
     pub(crate) step: String,
-    pub(crate) pr: Option<String>,
+    pr: Option<String>,
     card: String,
     rounds: usize,
     head: String,
@@ -32,27 +67,16 @@ impl Index {
     pub(crate) fn path(&self) -> &str {
         &self.card
     }
+
+    pub(crate) fn pr(&self) -> Result<Option<Pr>> {
+        Pr::of(self.pr.as_deref())
+    }
 }
 
-pub(crate) fn path(root: &Path, step: &str, pr: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn path(root: &Path, step: &str, pr: Option<&Pr>) -> Result<PathBuf> {
     let target = parse_target(step, true).map_err(anyhow::Error::msg)?;
     let name = match pr {
-        Some(pr) => {
-            let number = pr
-                .rsplit('/')
-                .next()
-                .and_then(|number| number.parse::<u64>().ok())
-                .filter(|number| *number != 0);
-            let (Some(repo), Some(number)) =
-                (GithubRepo::of_pr(pr).filter(|_| is_pr_url(pr)), number)
-            else {
-                bail!("cannot name the card for PR {pr:?}");
-            };
-            format!(
-                "card-{}-{number}.md",
-                repo.to_string().to_ascii_lowercase().replace('/', "~")
-            )
-        }
+        Some(pr) => format!("card-{}-{}.md", pr.repo.replace('/', "~"), pr.number),
         None => "card.md".into(),
     };
     Ok(evidence_dir(root, &target).join("reviews").join(name))
@@ -280,6 +304,71 @@ impl Round {
     }
 }
 
+pub(crate) struct Obligations {
+    pub(crate) owed: BTreeSet<String>,
+    pub(crate) answerable: BTreeMap<String, Entry>,
+    pub(crate) open: BTreeMap<String, Entry>,
+}
+
+struct Standing {
+    origin: usize,
+    rank: usize,
+    entry: Entry,
+}
+
+struct Standings<'a> {
+    heads: Vec<&'a str>,
+    by_id: BTreeMap<String, Standing>,
+}
+
+impl<'a> Standings<'a> {
+    fn of(rounds: &'a [Round]) -> Self {
+        let mut standings = Self {
+            heads: Vec::new(),
+            by_id: BTreeMap::new(),
+        };
+        for round in rounds {
+            let rank = standings.rank(&round.head);
+            if rank == standings.heads.len() {
+                standings.heads.push(&round.head);
+            }
+            for entry in &round.findings {
+                let standing =
+                    standings
+                        .by_id
+                        .entry(entry.id.clone())
+                        .or_insert_with(|| Standing {
+                            origin: rank,
+                            rank,
+                            entry: entry.clone(),
+                        });
+                let open_wins =
+                    standing.entry.status == Status::Open && entry.status != Status::Open;
+                if rank > standing.rank || (rank == standing.rank && !open_wins) {
+                    standing.rank = rank;
+                    standing.entry = entry.clone();
+                }
+            }
+        }
+        standings
+    }
+
+    fn rank(&self, head: &str) -> usize {
+        self.heads
+            .iter()
+            .position(|seen| same_commit(seen, head))
+            .unwrap_or(self.heads.len())
+    }
+
+    fn open(&self) -> BTreeMap<String, Entry> {
+        self.by_id
+            .iter()
+            .filter(|(_, standing)| standing.entry.status == Status::Open)
+            .map(|(id, standing)| (id.clone(), standing.entry.clone()))
+            .collect()
+    }
+}
+
 pub(crate) struct Card {
     pub(crate) path: PathBuf,
     original_len: Option<usize>,
@@ -328,7 +417,7 @@ impl Card {
         Ok(card)
     }
 
-    pub(crate) fn indexed(root: &Path, index: &Index) -> Result<Self, Violation> {
+    pub(crate) fn indexed(root: &Path, index: &Index) -> Result<(Option<Pr>, Self), Violation> {
         let bad_index = |error| {
             Violation::review_card(
                 index.path(),
@@ -336,11 +425,12 @@ impl Card {
                 "restore the matching card index entry in .cm/verdicts.json",
             )
         };
+        let pr = index.pr().map_err(bad_index)?;
         let unbound = path(root, &index.step, None).map_err(bad_index)?;
-        let path = if index.pr.is_some() && relative(root, &unbound) == index.card {
+        let path = if pr.is_some() && relative(root, &unbound) == index.card {
             unbound
         } else {
-            path(root, &index.step, index.pr.as_deref()).map_err(bad_index)?
+            path(root, &index.step, pr.as_ref()).map_err(bad_index)?
         };
         if relative(root, &path) != index.card {
             return Err(bad_index(anyhow::anyhow!(
@@ -374,7 +464,7 @@ impl Card {
             )));
         }
         card.verify_recorded(index)?;
-        Ok(card)
+        Ok((pr, card))
     }
 
     fn verify_recorded(&self, index: &Index) -> Result<(), Violation> {
@@ -388,46 +478,32 @@ impl Card {
         Ok(())
     }
 
-    pub(crate) fn baseline(&self, head: &str) -> BTreeMap<String, Entry> {
+    pub(crate) fn open(&self) -> BTreeMap<String, Entry> {
+        Standings::of(&self.rounds).open()
+    }
+
+    pub(crate) fn obligations(&self, head: &str) -> Obligations {
         let first = self
             .rounds
             .iter()
             .position(|round| same_commit(&round.head, head))
             .unwrap_or(self.rounds.len());
-        Self::open_after(&self.rounds[..first])
-    }
-
-    pub(crate) fn open(&self) -> BTreeMap<String, Entry> {
-        Self::open_after(&self.rounds)
-    }
-
-    pub(crate) fn raised_at(&self, id: &str, head: &str) -> bool {
-        self.rounds
-            .iter()
-            .find(|round| Some(round.number) == id_round(id))
-            .is_some_and(|round| same_commit(&round.head, head))
-    }
-
-    fn open_after(rounds: &[Round]) -> BTreeMap<String, Entry> {
-        let mut open = BTreeMap::new();
-        let mut head: Option<&str> = None;
-        for round in rounds {
-            let same_head = head.is_some_and(|head| same_commit(head, &round.head));
-            open = round
-                .findings
-                .iter()
-                .filter(|entry| {
-                    entry.status == Status::Open || (same_head && open.contains_key(&entry.id))
-                })
-                .map(|entry| {
-                    let mut entry = entry.clone();
-                    entry.status = Status::Open;
-                    (entry.id.clone(), entry)
-                })
-                .collect();
-            head = Some(&round.head);
+        let mut answerable = Standings::of(&self.rounds[..first]).open();
+        let mut owed: BTreeSet<_> = answerable.keys().cloned().collect();
+        let now = Standings::of(&self.rounds);
+        let rank = now.rank(head);
+        let open = now.open();
+        owed.extend(
+            open.keys()
+                .filter(|id| now.by_id[*id].origin < rank)
+                .cloned(),
+        );
+        answerable.extend(open.clone());
+        Obligations {
+            owed,
+            answerable,
+            open,
         }
-        open
     }
 
     pub(crate) fn append(&mut self, round: Round) -> Result<()> {
@@ -449,13 +525,16 @@ impl Card {
             "round R{} is out of order",
             round.number
         );
-        let mut open = self.open();
-        let baseline = self.baseline(&round.head);
+        let Obligations {
+            answerable,
+            mut open,
+            ..
+        } = self.obligations(&round.head);
         for finding in &round.findings {
             if id_round(&finding.id) != Some(round.number) {
-                let previous = open
-                    .remove(&finding.id)
-                    .or_else(|| baseline.get(&finding.id).cloned())
+                open.remove(&finding.id);
+                let previous = answerable
+                    .get(&finding.id)
                     .with_context(|| format!("finding {} was not open", finding.id))?;
                 ensure!(
                     previous.kind == finding.kind && previous.summary == finding.summary,
@@ -468,10 +547,10 @@ impl Card {
         Ok(())
     }
 
-    pub(crate) fn index(&self, root: &Path, step: &str, pr: Option<String>) -> Index {
+    pub(crate) fn index(&self, root: &Path, step: &str, pr: Option<&Pr>) -> Index {
         Index {
             step: step.to_owned(),
-            pr,
+            pr: pr.map(Pr::to_string),
             card: relative(root, &self.path),
             rounds: self.rounds.len(),
             head: self.rounds.last().unwrap().head.clone(),

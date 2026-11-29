@@ -1,5 +1,5 @@
 #![allow(deprecated)]
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::card::{self, Answer, Card, Entry, Round, Status};
+use crate::card::{self, Answer, Card, Entry, Obligations, Pr, Round, Status};
 use crate::evidence::CampaignFile;
 use crate::forge::GithubRepo;
 use crate::host::{Host, instant, stamp};
@@ -946,18 +946,21 @@ fn step_pr(root: &Path, target: &Target, part: Option<&str>) -> Result<Option<St
         .and_then(|track| track.evidence.pr.clone()))
 }
 
-type StepCards = BTreeMap<Option<String>, Card>;
+type StepCards = BTreeMap<Option<Pr>, Card>;
 
-fn first_pr(verdicts: &Verdicts, step: &str, pr: &Option<String>) -> Option<String> {
-    verdicts
+fn first_pr(verdicts: &Verdicts, step: &str, current: &Option<Pr>) -> Result<Option<Pr>> {
+    match verdicts
         .reviews
         .iter()
         .filter(|row| row.step == step && row.pr.is_some())
         .min_by_key(|row| row.number)
-        .map_or_else(|| pr.clone(), |row| row.pr.clone())
+    {
+        Some(row) => Pr::of(row.pr.as_deref()),
+        None => Ok(current.clone()),
+    }
 }
 
-fn new_card(root: &Path, step: &str, pr: Option<&str>) -> Result<Card, Violation> {
+fn new_card(root: &Path, step: &str, pr: Option<&Pr>) -> Result<Card, Violation> {
     let path = card::path(root, step, pr).map_err(|error| {
         Violation::review_card(
             step,
@@ -1027,16 +1030,30 @@ fn same_step_report(
 fn load_step_cards(
     root: &Path,
     step: &str,
-    pr: &Option<String>,
+    pr: Option<&str>,
     verdicts: &Verdicts,
-) -> Result<StepCards, Violation> {
-    let first_pr = first_pr(verdicts, step, pr);
-    let bound = |pr: &Option<String>| pr.clone().or_else(|| first_pr.clone());
+) -> Result<(Option<Pr>, StepCards), Violation> {
+    let pr = Pr::of(pr).map_err(|error| {
+        Violation::review_card(
+            step,
+            &error,
+            "correct the step or PR reference that names the card",
+        )
+    })?;
+    let history = |error| {
+        Violation::review_card(
+            step,
+            &error,
+            "repair the PR reference in the step's verdict history in .cm/verdicts.json",
+        )
+    };
+    let first_pr = first_pr(verdicts, step, &pr).map_err(history)?;
+    let bound = |pr: Option<Pr>| pr.or_else(|| first_pr.clone());
     let mut cards = StepCards::new();
     let mut paths = HashSet::new();
     for index in verdicts.cards.iter().filter(|index| index.step == step) {
-        let card = Card::indexed(root, index)?;
-        if !paths.insert(card.path.clone()) || cards.insert(bound(&index.pr), card).is_some() {
+        let (indexed, card) = Card::indexed(root, index)?;
+        if !paths.insert(card.path.clone()) || cards.insert(bound(indexed), card).is_some() {
             return Err(Violation::review_card(
                 index.path(),
                 &anyhow::anyhow!("duplicate card in the index"),
@@ -1044,24 +1061,17 @@ fn load_step_cards(
             ));
         }
     }
-    let mut legacy: Vec<_> = verdicts
-        .reviews
-        .iter()
-        .filter(|row| row.step == step && !cards.contains_key(&bound(&row.pr)))
-        .collect();
-    legacy.sort_by_key(|row| row.number);
-    for row in legacy {
-        let key = bound(&row.pr);
+    let mut legacy = Vec::new();
+    for row in verdicts.reviews.iter().filter(|row| row.step == step) {
+        let key = bound(Pr::of(row.pr.as_deref()).map_err(history)?);
         if !cards.contains_key(&key) {
-            let card = new_card(root, step, key.as_deref())?;
-            if !paths.insert(card.path.clone()) {
-                return Err(Violation::review_card(
-                    relative(root, &card.path),
-                    &anyhow::anyhow!("different PRs have the same card path"),
-                    "reconcile the conflicting PR references in the step's verdict history",
-                ));
-            }
-            cards.insert(key.clone(), card);
+            legacy.push((key, row));
+        }
+    }
+    legacy.sort_by_key(|(_, row)| row.number);
+    for (key, row) in legacy {
+        if !cards.contains_key(&key) {
+            cards.insert(key.clone(), new_card(root, step, key.as_ref())?);
         }
         let capped = capped_reviewer(row.reviewer.as_deref()).map_err(|error| {
             history_refusal(
@@ -1123,18 +1133,10 @@ fn load_step_cards(
             )
         })?;
     }
-    if !cards.contains_key(pr) {
-        let card = new_card(root, step, pr.as_deref())?;
-        if paths.contains(&card.path) {
-            return Err(Violation::review_card(
-                relative(root, &card.path),
-                &anyhow::anyhow!("different PRs have the same card path"),
-                "reconcile the step's current PR reference with its verdict history",
-            ));
-        }
-        cards.insert(pr.clone(), card);
+    if !cards.contains_key(&pr) {
+        cards.insert(pr.clone(), new_card(root, step, pr.as_ref())?);
     }
-    Ok(cards)
+    Ok((pr, cards))
 }
 
 fn card_findings(
@@ -1144,21 +1146,20 @@ fn card_findings(
     step: &str,
     number: u32,
 ) -> Result<Vec<Entry>, Vec<Violation>> {
-    let baseline = card.baseline(&block.head);
-    let mut open = card.open();
-    let owed: BTreeSet<&String> = baseline
-        .keys()
-        .chain(open.keys().filter(|id| !card.raised_at(id, &block.head)))
-        .collect();
+    let Obligations {
+        owed,
+        answerable,
+        mut open,
+    } = card.obligations(&block.head);
     let violations: Vec<_> = owed
         .iter()
-        .filter(|id| !block.answers.contains_key(**id))
+        .filter(|id| !block.answers.contains_key(*id))
         .map(|id| Violation::card_open_unanswered(step, id))
         .chain(
             block
                 .answers
                 .keys()
-                .filter(|id| !baseline.contains_key(*id) && !open.contains_key(*id))
+                .filter(|id| !answerable.contains_key(*id))
                 .map(|id| Violation::card_answer_unknown(step, id)),
         )
         .collect();
@@ -1178,7 +1179,7 @@ fn card_findings(
         })
         .collect();
     for (id, answer) in &block.answers {
-        let mut entry = open.get(id).or_else(|| baseline.get(id)).cloned().unwrap();
+        let mut entry = answerable[id].clone();
         entry.at.clone_from(&answer.at);
         entry.status.clone_from(&answer.status);
         open.insert(id.clone(), entry);
@@ -1225,7 +1226,7 @@ fn save_record(
         for (pr, card) in changed {
             card.write()?;
             written.push(card);
-            let index = card.index(root, step, pr.clone());
+            let index = card.index(root, step, pr.as_ref());
             if let Some(row) = verdicts
                 .cards
                 .iter_mut()
@@ -1380,8 +1381,8 @@ pub fn record(
         return Ok(Outcome::refused(violations));
     }
     let (review, report_text) = block.as_mut().unwrap();
-    let mut cards = match load_step_cards(root, &full, &pr, &verdicts) {
-        Ok(cards) => cards,
+    let (key, mut cards) = match load_step_cards(root, &full, pr.as_deref(), &verdicts) {
+        Ok(loaded) => loaded,
         Err(violation) => return Ok(Outcome::refused(vec![violation])),
     };
     let capped = match capped_reviewer(reviewer) {
@@ -1423,7 +1424,7 @@ pub fn record(
             )]));
         }
     }
-    let card = cards.get_mut(&pr).unwrap();
+    let card = cards.get_mut(&key).unwrap();
     let card_rows = match card_findings(review, card, &verdicts.reviews, &full, number) {
         Ok(rows) => rows,
         Err(violations) => return Ok(Outcome::refused(violations)),
@@ -1857,7 +1858,6 @@ fn by_of(root: &Path, text: &str, path: &Path) -> Result<By, String> {
     ))
 }
 
-/// `R<n>.<id>` names one finding and every copy carried from it; a bare `<id>` the latest holding it.
 fn find(
     verdicts: &Verdicts,
     step: Option<&str>,
@@ -2253,16 +2253,19 @@ pub fn brief(root: &Path, target: &Target) -> Result<Outcome> {
         };
         let verdicts = load(root)?;
         for track in tracks {
-            let pr = &track.evidence.pr;
-            let first = first_pr(&verdicts, &full, pr);
-            let bound = |pr: &Option<String>| pr.clone().or_else(|| first.clone());
-            let rel = match verdicts
-                .cards
-                .iter()
-                .find(|index| index.step == full && bound(&index.pr) == bound(pr))
-            {
-                Some(index) => index.path().to_owned(),
-                None => relative(root, &card::path(root, &full, bound(pr).as_deref())?),
+            let pr = Pr::of(track.evidence.pr.as_deref())?;
+            let first = first_pr(&verdicts, &full, &pr)?;
+            let key = pr.or_else(|| first.clone());
+            let mut rel = None;
+            for index in verdicts.cards.iter().filter(|index| index.step == full) {
+                if index.pr()?.or_else(|| first.clone()) == key {
+                    rel = Some(index.path().to_owned());
+                    break;
+                }
+            }
+            let rel = match rel {
+                Some(rel) => rel,
+                None => relative(root, &card::path(root, &full, key.as_ref())?),
             };
             if !cards.contains(&rel) {
                 cards.push(rel);

@@ -429,8 +429,10 @@ impl Violation {
         Self::refuse(
             step,
             "card-answer-unknown",
-            format!("finding {id} is neither in the head's baseline nor open on the review card"),
-            Next::settled("answer only IDs open on the review card or in the head's baseline"),
+            format!(
+                "finding {id} is neither owed at the report's head nor open on the review card"
+            ),
+            Next::settled("answer only IDs the head owes or that are open on the review card"),
         )
     }
 

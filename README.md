@@ -1104,25 +1104,31 @@ Adding parts to a blocked step preserves the original block start.
 ### Review cards
 
 `cm review record` appends one round to `<step>/evidence/reviews/card-<owner>~<repo>-<n>.md`
-for the PR `https://github.com/<owner>/<repo>/pull/<n>` (owner and repo lowercased), or
-`card.md` in the same folder before a PR is recorded. The first PR of a step takes over the step's
-pre-PR history: an existing `card.md` stays where it is, bytes, ids and counted rounds unchanged,
-and later rounds for that PR append to it; pre-PR verdict rows without a card migrate into the
-first PR's card. A later PR starts its own card. `cm brief` prints the card each track's PR
-uses, with all applicable paths for a multipart step. Use the card for fix and confirm rounds.
-Each round shows the head, findings and their status: `open`, `fixed at <sha>`,
-`disputed: <reason>`, or `follow-up` for a non-blocking finding, which no answer addresses. A
-finding keeps its `R<n>.<id>`, the round that raised it, in every later round while open, and in
-every cm output that names it.
+for the PR `https://github.com/<owner>/<repo>/pull/<n>`, or `card.md` in the same folder before
+a PR is recorded. A PR is its owner and repository, compared without case, and its number, so
+`https://github.com/O/R/pull/007` and `https://github.com/o/r/pull/7` name the same card
+`card-o~r-7.md` wherever cm reads a PR: the step's current PR, verdict rows, the card index and
+`cm brief`. The index records it as `https://github.com/o/r/pull/7`. The first PR of a step
+takes over the step's pre-PR history: an existing `card.md` stays where it is, bytes, ids and
+counted rounds unchanged, and later rounds for that PR append to it; pre-PR verdict rows without
+a card migrate into the first PR's card. A later PR starts its own card. `cm brief` prints the
+card each track's PR uses, with all applicable paths for a multipart step. Use the card for fix
+and confirm rounds. Each round shows the head, findings and their status: `open`,
+`fixed at <sha>`, `disputed: <reason>`, or `follow-up` for a non-blocking finding, which no
+answer addresses. A finding keeps its `R<n>.<id>`, the round that raised it, in every later round
+while open, and in every cm output that names it.
 
-A report owes answers for the head's baseline, the findings open at the last card round before
-the head's first round, and for every finding still open on the card that an earlier head raised.
-It need not answer a finding another reviewer raised at its own head, but it may answer any
-finding open on the card. Each answer is appended to the round as submitted, with its location
-and status. Reviewers at one head can disagree: an open answer wins, so the finding stays open on
-the card, and later heads owe it, until a round at a later head closes it. Add `confirm:` to the
-`cm-review` block before the answer lines. The card determines what is owed even when the marker
-is absent. Reports can also add ordinary finding lines.
+Heads are ordered by their first round on the card, and a head the card does not hold yet comes
+after all of them. A report at a head owes an answer for every finding open just before that
+head's first round, and for every finding still open that an earlier head raised. A finding
+raised at a head is not owed at that head, even by another reviewer; it is owed at every later
+head while it stays open. A report may also answer any finding open on the card. Each answer is
+appended to the round as submitted, with its location and status. A finding's status is set by
+the latest head that answered it, and at that head an open answer wins: reviewers at one head can
+disagree, both reports stay on the card, and the finding stays open, owed at later heads, until a
+round at a later head closes it. A round at an earlier head leaves its status as it is. Add
+`confirm:` to the `cm-review` block before the answer lines. The card determines what is owed
+with or without the marker. Reports can also add ordinary finding lines.
 
 ````markdown
 ```cm-review
@@ -1134,8 +1140,8 @@ answer: R1.F3 | src/lib.rs:182 | open
 ```
 ````
 
-An unanswered owed ID refuses the report (`card-open-unanswered`). An answer to an ID neither in
-the baseline nor open on the card gives `card-answer-unknown`. An open blocking answer computes
+An unanswered owed ID refuses the report (`card-open-unanswered`). An answer to an ID that is
+neither owed nor open on the card gives `card-answer-unknown`. An open blocking answer computes
 FIX REQUIRED. The `-` location is available for new findings when no file applies. An answer
 requires a file and line.
 
