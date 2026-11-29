@@ -149,7 +149,7 @@ fn satisfied_step_condition_unblocks_without_a_file_and_journals_the_condition()
     assert_eq!(state(&c, "01-a/u/consumer"), Phase::Launched);
     let unit = store::load_unit(&c.root.join("01-a/u")).unwrap();
     let expected = cm::journal::entry(
-        &unit.history.last().unwrap().at,
+        &cm::host::stamp(unit.history.last().unwrap().at.parse().unwrap()),
         "unblock 01-a/u/consumer: blocked:until:01-a/u/gate → launched",
         Some("- condition: until:01-a/u/gate holds"),
     );

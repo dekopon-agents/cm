@@ -384,7 +384,7 @@ fn a_worker_session_over_the_cap_is_listed_after_turn_ended_and_its_resume_turn_
     s.sync(&at(5));
     assert_eq!(
         s.attempt()["observed_context"],
-        serde_json::json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:05Z"})
+        serde_json::json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:05:00Z"})
     );
     assert_eq!(
         s.attempt()["observed_turn"]["completed_at"],
@@ -396,7 +396,7 @@ fn a_worker_session_over_the_cap_is_listed_after_turn_ended_and_its_resume_turn_
         [
             "turn-ended 01-a/u/cloud: thread session_worker completed 2030-01-01T10:04:00Z, no PR — `turn-logs session_worker turn-1`".to_owned(),
             format!(
-                "context-over 01-a/u/cloud: session_worker at 250k > 200k cap (read 2030-01-01T10:05Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
+                "context-over 01-a/u/cloud: session_worker at 250k > 200k cap (read 2030-01-01T10:05:00Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
             ),
         ]
     );
@@ -404,7 +404,7 @@ fn a_worker_session_over_the_cap_is_listed_after_turn_ended_and_its_resume_turn_
     let context = &json["actionable"][1];
     assert_eq!(context["kind"], "context-over");
     assert_eq!(context["target"], STEP);
-    assert_eq!(context["since"], "2030-01-01T10:05Z");
+    assert_eq!(context["since"], "2030-01-01T10:05:00Z");
     assert_eq!(context["command"], "cm attempt 01-a/u/cloud begin session");
 
     let recorded = s.attempt()["actions"].clone();
@@ -418,7 +418,7 @@ fn a_worker_session_over_the_cap_is_listed_after_turn_ended_and_its_resume_turn_
     assert_eq!(
         resumed.violations[0].message,
         format!(
-            "session session_worker is at 250k, over the 200k context cap (read 2030-01-01T10:05Z): never resume it; {REMEDY}: `cm attempt 01-a/u/cloud begin session`, create the session, then `cm attempt 01-a/u/cloud record session '<fresh-session>'`"
+            "session session_worker is at 250k, over the 200k context cap (read 2030-01-01T10:05:00Z): never resume it; {REMEDY}: `cm attempt 01-a/u/cloud begin session`, create the session, then `cm attempt 01-a/u/cloud record session '<fresh-session>'`"
         )
     );
     assert_eq!(
@@ -484,7 +484,7 @@ fn a_session_at_or_under_the_cap_is_neither_listed_nor_refused() {
     assert_eq!(
         s.context_lines(),
         [format!(
-            "context-over 01-a/u/cloud: session_worker at 201k > 200k cap (read 2030-01-01T10:05Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
+            "context-over 01-a/u/cloud: session_worker at 201k > 200k cap (read 2030-01-01T10:05:00Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
         )]
     );
 }
@@ -502,18 +502,18 @@ fn a_failed_read_keeps_the_value_stale_so_it_is_listed_but_never_refuses() {
     );
     assert_eq!(
         s.attempt()["observed_context"],
-        serde_json::json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:05Z", "unread_since": "2030-01-01T10:10Z"})
+        serde_json::json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:05:00Z", "unread_since": "2030-01-01T10:10:00Z"})
     );
     s.sync(&at(15));
     assert_eq!(
         s.attempt()["observed_context"]["unread_since"],
-        "2030-01-01T10:10Z",
+        "2030-01-01T10:10:00Z",
         "staleness dates from the first failed read"
     );
     assert_eq!(
         s.context_lines(),
         [format!(
-            "context-over 01-a/u/cloud: session_worker at 250k > 200k cap (read 2030-01-01T10:05Z; stale: unread since 2030-01-01T10:10Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
+            "context-over 01-a/u/cloud: session_worker at 250k > 200k cap (read 2030-01-01T10:05:00Z; stale: unread since 2030-01-01T10:10:00Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
         )]
     );
     let resumed = s.try_act(
@@ -540,7 +540,7 @@ fn a_failed_read_keeps_the_value_stale_so_it_is_listed_but_never_refuses() {
     s.sync(&at(15));
     assert_eq!(
         s.attempt()["observed_context"],
-        serde_json::json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:15Z"}),
+        serde_json::json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:15:00Z"}),
         "a read that delivers again makes the value fresh"
     );
     let refused = s.try_act(
@@ -581,7 +581,7 @@ fn a_missing_or_non_integer_value_records_nothing_and_warns_once_per_sync() {
     s.sync(&at(10));
     assert_eq!(
         s.attempt()["observed_context"]["unread_since"],
-        "2030-01-01T10:10Z",
+        "2030-01-01T10:10:00Z",
         "a missing value keeps the earlier one, stale"
     );
 }
@@ -615,7 +615,7 @@ fn a_sync_that_reads_an_unchanged_value_rewrites_no_state() {
     s.sync(&at(15));
     assert_eq!(
         s.attempt()["observed_context"]["read_at"],
-        "2030-01-01T10:15Z"
+        "2030-01-01T10:15:00Z"
     );
 }
 
@@ -629,7 +629,7 @@ fn with_no_reader_configured_a_recorded_value_is_neither_listed_nor_refused() {
     assert_eq!(s.attempt()["observed_context"]["used_tokens"], 250000);
     assert_eq!(
         s.attempt()["observed_context"]["unread_since"],
-        "2030-01-01T10:10Z",
+        "2030-01-01T10:10:00Z",
         "a sync that reads nothing stales the value"
     );
     assert!(s.context_lines().is_empty(), "{:?}", s.act_lines());
@@ -698,7 +698,7 @@ fn a_fix_round_at_pr_open_is_read_and_its_resume_refused() {
     );
     assert_eq!(
         s.attempt()["observed_context"]["unread_since"],
-        "2030-01-01T10:15Z"
+        "2030-01-01T10:15:00Z"
     );
 }
 
@@ -713,20 +713,20 @@ fn a_lane_driver_over_the_cap_is_listed_with_its_reregistration_and_kept_off_the
     s.sync(&at(10));
     assert_eq!(
         s.lane_context(),
-        serde_json::json!({"tooling": {"session": DRIVER, "used_tokens": 260000, "read_at": "2030-01-01T10:10Z"}})
+        serde_json::json!({"tooling": {"session": DRIVER, "used_tokens": 260000, "read_at": "2030-01-01T10:10:00Z"}})
     );
     assert_eq!(
         s.context_lines(),
         [
             format!(
-                "context-over 01-a/u/cloud: session_worker at 260k > 200k cap (read 2030-01-01T10:10Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
+                "context-over 01-a/u/cloud: session_worker at 260k > 200k cap (read 2030-01-01T10:10:00Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
             ),
-            "context-over lane:tooling: session_driver at 260k > 200k cap (read 2030-01-01T10:10Z); hand off to a fresh driver session from the lane's handoff — `cm lane driver add tooling --session '<fresh-session>' --unit 01-a/u`".to_owned(),
+            "context-over lane:tooling: session_driver at 260k > 200k cap (read 2030-01-01T10:10:00Z); hand off to a fresh driver session from the lane's handoff — `cm lane driver add tooling --session '<fresh-session>' --unit 01-a/u`".to_owned(),
         ]
     );
     let card = fs::read_to_string(s.c.root.join("CARD.md")).unwrap();
     assert!(
-        card.contains("Actionable: 1 (oldest: 2030-01-01T10:10Z)"),
+        card.contains("Actionable: 1 (oldest: 2030-01-01T10:10:00Z)"),
         "the card counts the worker's line, not the driver's: {card}"
     );
 
@@ -844,11 +844,11 @@ mod interleaved {
         interleaved(&s, &at(5), &at(6), || s.reports("250000"));
         assert_eq!(
             s.attempt()["observed_context"],
-            json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:06Z"})
+            json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:06:00Z"})
         );
         assert_eq!(
             s.lane_context(),
-            json!({"tooling": {"session": DRIVER, "used_tokens": 250000, "read_at": "2030-01-01T10:06Z"}})
+            json!({"tooling": {"session": DRIVER, "used_tokens": 250000, "read_at": "2030-01-01T10:06:00Z"}})
         );
         assert_eq!(s.context_lines().len(), 2, "{:?}", s.act_lines());
         assert_eq!(
@@ -864,7 +864,7 @@ mod interleaved {
         s.sync(&at(5));
         s.fails();
         interleaved(&s, &at(6), &at(7), || s.reports("250000"));
-        let fresh = |session: &str| json!({"session": session, "used_tokens": 250000, "read_at": "2030-01-01T10:07Z"});
+        let fresh = |session: &str| json!({"session": session, "used_tokens": 250000, "read_at": "2030-01-01T10:07:00Z"});
         assert_eq!(s.attempt()["observed_context"], fresh(WORKER));
         assert_eq!(s.lane_context()["tooling"], fresh(DRIVER));
         assert_eq!(
@@ -882,7 +882,7 @@ mod interleaved {
         s.sync(&at(6));
         s.reports("250000");
         interleaved(&s, &at(7), &at(8), || s.fails());
-        let stale = |session: &str| json!({"session": session, "used_tokens": 250000, "read_at": "2030-01-01T10:07Z", "unread_since": "2030-01-01T10:08Z"});
+        let stale = |session: &str| json!({"session": session, "used_tokens": 250000, "read_at": "2030-01-01T10:07:00Z", "unread_since": "2030-01-01T10:08:00Z"});
         assert_eq!(s.attempt()["observed_context"], stale(WORKER));
         assert_eq!(s.lane_context()["tooling"], stale(DRIVER));
         let resumed = s.try_act(&at(9), begin("turn"));
@@ -983,12 +983,12 @@ fn a_session_only_attempt_is_read_with_an_empty_turn() {
     );
     assert_eq!(
         s.attempt()["observed_context"],
-        json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:05Z"})
+        json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:05:00Z"})
     );
     assert_eq!(
         s.context_lines(),
         [format!(
-            "context-over 01-a/u/cloud: session_worker at 250k > 200k cap (read 2030-01-01T10:05Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
+            "context-over 01-a/u/cloud: session_worker at 250k > 200k cap (read 2030-01-01T10:05:00Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
         )]
     );
     assert_eq!(
@@ -1006,7 +1006,7 @@ fn a_session_only_attempt_is_read_with_an_empty_turn() {
     assert_eq!(s.runs(), ["session_fresh/", "session_fresh/"]);
     assert_eq!(
         s.attempt()["observed_context"],
-        json!({"session": "session_fresh", "used_tokens": 20000, "read_at": "2030-01-01T10:10Z"}),
+        json!({"session": "session_fresh", "used_tokens": 20000, "read_at": "2030-01-01T10:10:00Z"}),
         "the fresh session the remedy names is read"
     );
     assert!(s.context_lines().is_empty(), "{:?}", s.act_lines());
@@ -1039,7 +1039,7 @@ fn a_hung_reader_costs_a_sync_one_reader_timeout() {
         s.attempt()["observed_context"].clone(),
         s.lane_context()["tooling"].clone(),
     ] {
-        assert_eq!(context["unread_since"], "2030-01-01T10:05Z", "{context}");
+        assert_eq!(context["unread_since"], "2030-01-01T10:05:00Z", "{context}");
     }
 }
 
@@ -1093,7 +1093,7 @@ fn a_session_recorded_again_in_its_cse_spelling_keeps_its_value() {
     s.sync(&at(15));
     assert_eq!(
         s.attempt()["observed_context"],
-        json!({"session": WORKER, "used_tokens": 150000, "read_at": "2030-01-01T10:05Z", "unread_since": "2030-01-01T10:15Z"})
+        json!({"session": WORKER, "used_tokens": 150000, "read_at": "2030-01-01T10:05:00Z", "unread_since": "2030-01-01T10:15:00Z"})
     );
 }
 
@@ -1310,14 +1310,14 @@ fn a_driver_read_that_fails_goes_stale_and_warns() {
     );
     assert_eq!(
         s.lane_context(),
-        json!({"tooling": {"session": DRIVER, "used_tokens": 260000, "read_at": "2030-01-01T10:05Z"}})
+        json!({"tooling": {"session": DRIVER, "used_tokens": 260000, "read_at": "2030-01-01T10:05:00Z"}})
     );
     let line = |stale: &str| {
         format!(
             "context-over lane:tooling: session_driver at 260k > 200k cap (read {stale}); hand off to a fresh driver session from the lane's handoff — `cm lane driver add tooling --session '<fresh-session>' --unit 01-a/u`"
         )
     };
-    assert_eq!(s.context_lines(), [line("2030-01-01T10:05Z")]);
+    assert_eq!(s.context_lines(), [line("2030-01-01T10:05:00Z")]);
 
     fs::write(s.file("fail-session_driver"), "").unwrap();
     let failed = s.sync(&at(10));
@@ -1328,14 +1328,14 @@ fn a_driver_read_that_fails_goes_stale_and_warns() {
     assert_eq!(
         s.context_lines(),
         [line(
-            "2030-01-01T10:05Z; stale: unread since 2030-01-01T10:10Z"
+            "2030-01-01T10:05:00Z; stale: unread since 2030-01-01T10:10:00Z"
         )]
     );
     fs::remove_file(s.file("fail-session_driver")).unwrap();
     s.sync(&at(15));
     assert_eq!(
         s.lane_context()["tooling"],
-        json!({"session": DRIVER, "used_tokens": 260000, "read_at": "2030-01-01T10:15Z"})
+        json!({"session": DRIVER, "used_tokens": 260000, "read_at": "2030-01-01T10:15:00Z"})
     );
 
     s.reports_for(DRIVER, "null");
@@ -1348,7 +1348,7 @@ fn a_driver_read_that_fails_goes_stale_and_warns() {
     );
     assert_eq!(
         s.lane_context()["tooling"]["unread_since"],
-        "2030-01-01T10:20Z"
+        "2030-01-01T10:20:00Z"
     );
 
     s.reports_for(DRIVER, "260000");
@@ -1360,7 +1360,7 @@ fn a_driver_read_that_fails_goes_stale_and_warns() {
     );
     assert_eq!(
         s.lane_context()["tooling"]["unread_since"],
-        "2030-01-01T10:20Z"
+        "2030-01-01T10:20:00Z"
     );
 
     fs::remove_file(s.file("thread-session_driver")).unwrap();
@@ -1372,7 +1372,7 @@ fn a_driver_read_that_fails_goes_stale_and_warns() {
     assert!(s.runs().is_empty());
     assert_eq!(
         s.lane_context()["tooling"]["unread_since"],
-        "2030-01-01T10:35Z",
+        "2030-01-01T10:35:00Z",
         "a sync that reads no driver stales its value"
     );
     assert!(s.context_lines().is_empty(), "{:?}", s.act_lines());
@@ -1439,7 +1439,7 @@ impl Forge for Between<'_> {
 
 #[test]
 fn a_newer_record_between_a_syncs_read_and_its_write_leaves_that_read_unapplied() {
-    let read = json!({"session": WORKER, "used_tokens": 150000, "read_at": "2030-01-01T10:05Z"});
+    let read = json!({"session": WORKER, "used_tokens": 150000, "read_at": "2030-01-01T10:05:00Z"});
     for case in ["restart", "turn", "session"] {
         let s = Scratch::new();
         s.reports("150000");
@@ -1484,7 +1484,7 @@ fn a_newer_record_between_a_syncs_read_and_its_write_leaves_that_read_unapplied(
         s.sync(&at(7));
         assert_eq!(
             s.attempt()["observed_context"],
-            json!({"session": session, "used_tokens": 165000, "read_at": "2030-01-01T10:07Z"}),
+            json!({"session": session, "used_tokens": 165000, "read_at": "2030-01-01T10:07:00Z"}),
             "{case}: the next sync reads it"
         );
     }
@@ -1507,12 +1507,12 @@ fn a_driver_session_registered_between_a_syncs_read_and_its_write_leaves_that_re
     assert_eq!(s.runs(), ["session_worker/turn-1", "session_driver/"]);
     assert_eq!(
         s.lane_context(),
-        json!({"tooling": {"session": DRIVER, "used_tokens": 150000, "read_at": "2030-01-01T10:05Z"}})
+        json!({"tooling": {"session": DRIVER, "used_tokens": 150000, "read_at": "2030-01-01T10:05:00Z"}})
     );
     s.sync(&at(7));
     assert_eq!(
         s.lane_context(),
-        json!({"tooling": {"session": "session_second", "used_tokens": 165000, "read_at": "2030-01-01T10:07Z"}}),
+        json!({"tooling": {"session": "session_second", "used_tokens": 165000, "read_at": "2030-01-01T10:07:00Z"}}),
         "the next sync reads it"
     );
 }
@@ -1527,13 +1527,13 @@ fn a_newer_sessions_read_replaces_the_earlier_sessions_value() {
     s.sync(&at(10));
     assert_eq!(
         s.attempt()["observed_context"],
-        json!({"session": "session_second", "used_tokens": 255000, "read_at": "2030-01-01T10:10Z"}),
+        json!({"session": "session_second", "used_tokens": 255000, "read_at": "2030-01-01T10:10:00Z"}),
         "within 10k of the earlier session's value, but another session's"
     );
     assert_eq!(
         s.context_lines(),
         [format!(
-            "context-over 01-a/u/cloud: session_second at 255k > 200k cap (read 2030-01-01T10:10Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
+            "context-over 01-a/u/cloud: session_second at 255k > 200k cap (read 2030-01-01T10:10:00Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
         )]
     );
     s.record_session(&at(11), "session_third");
@@ -1575,18 +1575,18 @@ fn a_value_moves_in_state_only_by_10k_or_across_the_cap() {
         assert_eq!(value(&s.lane_context()["tooling"]), attempt, "{tokens}");
         attempt
     };
-    let stamp = |minute: u32| format!("2030-01-01T10:{minute:02}Z");
-    assert_eq!(recorded("260000", 15), (260000, stamp(15)));
-    assert_eq!(recorded("201000", 20), (201000, stamp(20)));
+    let read_at = |minute: u32| format!("2030-01-01T10:{minute:02}:00Z");
+    assert_eq!(recorded("260000", 15), (260000, read_at(15)));
+    assert_eq!(recorded("201000", 20), (201000, read_at(20)));
     assert_eq!(
         recorded("199500", 25),
-        (199500, stamp(25)),
+        (199500, read_at(25)),
         "across the cap"
     );
-    assert_eq!(recorded("200000", 30), (199500, stamp(25)));
+    assert_eq!(recorded("200000", 30), (199500, read_at(25)));
     assert_eq!(
         recorded("200001", 35),
-        (200001, stamp(35)),
+        (200001, read_at(35)),
         "across the cap"
     );
 }
@@ -1605,7 +1605,7 @@ fn a_value_no_sync_reads_goes_stale_and_never_refuses() {
     s.sync(&at(10));
     assert_eq!(
         s.attempt()["observed_context"]["unread_since"],
-        "2030-01-01T10:10Z"
+        "2030-01-01T10:10:00Z"
     );
 }
 
@@ -1621,7 +1621,7 @@ fn a_sync_while_a_fresh_session_is_created_keeps_reading_the_capped_one() {
     assert_eq!(s.runs(), ["session_worker/", "session_worker/"]);
     assert_eq!(
         s.attempt()["observed_context"],
-        json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:05Z"})
+        json!({"session": WORKER, "used_tokens": 250000, "read_at": "2030-01-01T10:05:00Z"})
     );
     assert_eq!(
         rules(&s.try_act(&at(11), record("session", WORKER))),
@@ -1642,7 +1642,7 @@ fn a_stale_value_is_listed_for_its_session_under_either_label() {
     assert_eq!(
         s.context_lines(),
         [format!(
-            "context-over 01-a/u/cloud: cse_worker at 250k > 200k cap (read 2030-01-01T10:05Z; stale: unread since 2030-01-01T10:10Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
+            "context-over 01-a/u/cloud: cse_worker at 250k > 200k cap (read 2030-01-01T10:05:00Z; stale: unread since 2030-01-01T10:10:00Z); {REMEDY} — `cm attempt 01-a/u/cloud begin session`"
         )]
     );
 }

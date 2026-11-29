@@ -10,7 +10,7 @@ use crate::commands::shell_word;
 use crate::commands::write_unit;
 use crate::evidence::CampaignFile;
 use crate::forge::{CheckState, CommitSha, Conclusion, Forge, GithubRepo};
-use crate::host::{Host, stamp};
+use crate::host::{Host, instant, stamp};
 use crate::ledger::{guard, journal_line, one_line};
 use crate::outcome::{Outcome, Violation};
 use crate::plan::{self, Units};
@@ -401,7 +401,7 @@ pub fn known_red(
     }
     let dir = root.join(&target.unit);
     let mut unit = store::load_unit(&dir)?;
-    let at = stamp(host.now());
+    let now = host.now();
     let exception = KnownRed {
         commit: args.commit.to_ascii_lowercase(),
         standing: args.standing,
@@ -410,7 +410,7 @@ pub fn known_red(
         reason: args.reason.trim().to_owned(),
         owner: args.owner.trim().to_owned(),
         until,
-        at: at.clone(),
+        at: instant(now),
         closed: None,
     };
     let Some(step) = unit
@@ -447,7 +447,7 @@ pub fn known_red(
             }
         ));
     }
-    let journal = journal_line(root, &at, &format!("known-red {full}"), &body)?;
+    let journal = journal_line(root, &stamp(now), &format!("known-red {full}"), &body)?;
     let mut outcome = Outcome::default();
     outcome.line(format!(
         "{full}: known-red {} at {} until {}",
@@ -525,13 +525,12 @@ pub fn watch_add(
     else {
         return Ok(Outcome::refused(violations));
     };
-    let at = stamp(now);
     let id = step.watches.iter().map(|watch| watch.id).max().unwrap_or(0) + 1;
     let watch = Watch {
         id,
         signal,
-        deadline: stamp(deadline),
-        added: at.clone(),
+        deadline: instant(deadline),
+        added: instant(now),
         resolved: None,
         expired: None,
         withdrawn: None,
@@ -543,7 +542,7 @@ pub fn watch_add(
         journal_signal(&watch.signal),
         watch.deadline
     );
-    let journal = journal_line(root, &at, &format!("watch {full}#{id}"), &body)?;
+    let journal = journal_line(root, &stamp(now), &format!("watch {full}#{id}"), &body)?;
     let mut outcome = Outcome::default();
     outcome.line(format!(
         "{full}#{id}: watching {} until {}",
@@ -627,7 +626,7 @@ pub fn watch_withdraw(
     let (Some(watch), true) = (watch, violations.is_empty()) else {
         return Ok(Outcome::refused(violations));
     };
-    let at = stamp(now);
+    let at = instant(now);
     watch.withdrawn = Some(at.clone());
     let reason = reason.trim();
     let mut body = format!(
@@ -636,7 +635,12 @@ pub fn watch_withdraw(
     );
     roll_up_watch(root, &mut unit, target, &at, &mut body);
     write_unit(&dir, &unit)?;
-    let journal = journal_line(root, &at, &format!("watch {full}#{id} withdrawn"), &body)?;
+    let journal = journal_line(
+        root,
+        &stamp(now),
+        &format!("watch {full}#{id} withdrawn"),
+        &body,
+    )?;
     let mut outcome = Outcome::default();
     outcome.line(format!("{full}#{id}: withdrawn: {reason}"));
     outcome.field("target", full);
@@ -733,7 +737,7 @@ pub fn watch_resolve(
     let (Some(watch), Some(evidence), true) = (watch, evidence, violations.is_empty()) else {
         return Ok(Outcome::refused(violations));
     };
-    let at = stamp(now);
+    let at = instant(now);
     watch.resolved = Some(Resolved {
         at: at.clone(),
         evidence: evidence.clone(),
@@ -753,7 +757,12 @@ pub fn watch_resolve(
     );
     roll_up_watch(root, &mut unit, target, &at, &mut body);
     write_unit(&dir, &unit)?;
-    let journal = journal_line(root, &at, &format!("watch {full}#{id} resolved"), &body)?;
+    let journal = journal_line(
+        root,
+        &stamp(now),
+        &format!("watch {full}#{id} resolved"),
+        &body,
+    )?;
     let mut outcome = Outcome::default();
     outcome.line(format!("{full}#{id}: resolved by {evidence}"));
     outcome.field("target", full);

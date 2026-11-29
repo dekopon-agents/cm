@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::host::{Host, stamp};
+use crate::host::{Host, instant, stamp};
 use crate::ledger::{declared, guard, journal_line, one_line, read_existing};
 use crate::markdown::first_difference;
 use crate::outcome::{Outcome, Violation};
@@ -321,8 +321,9 @@ fn save_reviews(root: &Path, reviews: &Reviews) -> Result<()> {
 }
 
 fn review_entry(review: &Review) -> String {
+    let stamp = crate::plan::instant(&review.at).map_or_else(|| review.at.clone(), stamp);
     crate::journal::entry(
-        &review.at,
+        &stamp,
         &format!(
             "review {} #{}: {}",
             review.step, review.number, review.verdict
@@ -462,11 +463,11 @@ pub fn review(host: &dyn Host, root: &Path, target: &Target, args: &ReviewArgs) 
     if fresh && !root.join(REVIEW_OFF).exists() {
         write_atomic(&root.join(REVIEW_OFF), render_reviews(&reviews).as_bytes())?;
     }
-    let at = stamp(host.now());
+    let now = host.now();
     let number = reviews.rows.iter().map(Row::number).max().unwrap_or(0) + 1;
     let review = Review {
         number,
-        at: at.clone(),
+        at: instant(now),
         step: full.clone(),
         pr: args.pr.to_owned(),
         head: args.head.to_owned(),
@@ -483,8 +484,10 @@ pub fn review(host: &dyn Host, root: &Path, target: &Target, args: &ReviewArgs) 
     reviews.rows.push(Row::Review(Box::new(review)));
     save_reviews(root, &reviews)?;
     crate::journal::append(root, &entry)?;
-    let journal =
-        crate::journal::heading(&at, &format!("review {full} #{number}: {}", args.verdict));
+    let journal = crate::journal::heading(
+        &stamp(now),
+        &format!("review {full} #{number}: {}", args.verdict),
+    );
     let mut outcome = Outcome::default();
     outcome.line(format!("{REVIEW_OFF} row #{number}"));
     outcome.field("number", number);

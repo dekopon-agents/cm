@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::{closed, write_unit};
 use crate::evidence::{CampaignFile, WorkerPr, WorkerPrSlot};
-use crate::host::{Host, stamp};
+use crate::host::{Host, instant, stamp};
 use crate::journal;
 use crate::outcome::{self, Arg, Input, Next, Outcome, Violation};
 use crate::state::{
@@ -143,11 +143,10 @@ pub(crate) fn dispatch_recovery<'a>(
     }
 }
 
-fn pending(attempt: &Attempt) -> Option<&External> {
-    attempt
-        .actions
-        .last()
-        .filter(|action| action.id.is_none() && action.rejection.is_none())
+fn pending_index(attempt: &Attempt) -> Option<usize> {
+    let index = attempt.actions.len().checked_sub(1)?;
+    let action = &attempt.actions[index];
+    (action.id.is_none() && action.rejection.is_none()).then_some(index)
 }
 
 fn receipt_id(id: &str) -> bool {
@@ -404,9 +403,7 @@ pub(crate) fn check_coordinator(full: &str, coordinator: &str) -> Option<Violati
 /// Past the deadline; a deadline cm cannot read counts as past.
 pub(crate) fn expired(attempt: &Attempt, now: Timestamp) -> bool {
     attempt.deadline.as_deref().is_some_and(|deadline| {
-        deadline
-            .parse::<Timestamp>()
-            .map_or(true, |deadline| now >= deadline)
+        crate::plan::instant(deadline).is_none_or(|deadline| now >= deadline)
     })
 }
 
@@ -415,7 +412,7 @@ pub fn plan(attempt: &Attempt, now: Timestamp) -> (&'static str, String) {
     if let Some(ended) = &attempt.ended {
         return ("ended", format!("ended {} at {}", ended.outcome, ended.at));
     }
-    if let Some(action) = pending(attempt) {
+    if let Some(action) = pending_index(attempt).map(|index| &attempt.actions[index]) {
         if let Some(request) = &action.request {
             return (
                 "unknown",
@@ -554,7 +551,7 @@ pub(crate) fn attempt_with_dispatch(
         return Ok(Outcome::refused(violations));
     };
     let now = host.now();
-    let at = stamp(now);
+    let at = instant(now);
     // A stale value is printed by `cm next --act` alone; it never refuses.
     let capped = (attempt.lane.or(step.and_then(|step| step.lane)) == Some(Lane::ClaudeCloud)
         && step.is_some_and(|step| crate::plan::active_attempt(step).is_some())
@@ -740,7 +737,8 @@ pub(crate) fn attempt_with_dispatch(
         }
         return Ok(outcome);
     }
-    let pending = pending(&attempt);
+    let pending_index = pending_index(&attempt);
+    let pending = pending_index.map(|index| &attempt.actions[index]);
     let unresolved_dispatch = pending.is_some_and(|action| action.request.is_some());
     let intent = dispatch_intent(root, &full);
     let recovery = dispatch_recovery(&attempt, intent, now);
@@ -980,7 +978,7 @@ pub(crate) fn attempt_with_dispatch(
                             }),
                         ))
                     }
-                    Some(_) => record_at = attempt.actions.len().checked_sub(1),
+                    Some(_) => record_at = pending_index,
                 }
             }
             if !receipt_id(id) {
@@ -1135,6 +1133,7 @@ pub(crate) fn attempt_with_dispatch(
             began: at.clone(),
             generation: attempt.generation,
             id: None,
+            recorded: None,
             request,
             rejection: None,
             job: dispatch.job || (kind == "thread" && intent == Some(Dispatch::Job)),
@@ -1143,24 +1142,28 @@ pub(crate) fn attempt_with_dispatch(
             let index = record_at.expect("a validated receipt has a matching action");
             let action = &mut attempt.actions[index];
             let first = action.id.replace(id.clone()).is_none();
+            if first {
+                action.recorded = Some(at.clone());
+            }
             if first && kind == "thread" && action.job {
                 let turn = External {
                     kind: "turn".to_owned(),
                     id: dispatch.turn.map(str::to_owned),
+                    recorded: dispatch.turn.map(|_| at.clone()),
                     ..action.clone()
                 };
                 attempt.actions.insert(index + 1, turn);
             } else if let (Some(index), Some(turn)) = (turn_at, dispatch.turn) {
-                attempt.actions[index].id = Some(turn.to_owned());
+                let action = &mut attempt.actions[index];
+                if action.id.replace(turn.to_owned()).is_none() {
+                    action.recorded = Some(at.clone());
+                }
             }
         }
         Act::Record { .. } => {}
         Act::Reject { .. } => {
-            attempt
-                .actions
-                .last_mut()
-                .expect("a validated rejection has a pending action")
-                .rejection = rejection;
+            let index = pending_index.expect("a validated rejection has a pending action");
+            attempt.actions[index].rejection = rejection;
         }
         Act::End { outcome, .. } => {
             attempt.ended = Some(Ended {
@@ -1186,11 +1189,12 @@ pub(crate) fn attempt_with_dispatch(
         if let Some(line) = &rate_limit {
             body.push_str(&format!("- {line}\n"));
         }
-        let heading = journal::heading(&at, &format!("attempt {full}: {title}"));
+        let stamp = stamp(now);
+        let heading = journal::heading(&stamp, &format!("attempt {full}: {title}"));
         journal::append(
             root,
             &journal::entry(
-                &at,
+                &stamp,
                 &format!("attempt {full}: {title}"),
                 if matches!(
                     act,
@@ -1454,11 +1458,11 @@ pub fn driver_add(
     if !violations.is_empty() {
         return Ok(Outcome::refused(violations));
     }
-    let at = stamp(host.now());
+    let now = host.now();
     let driver = Driver {
         session: session.to_owned(),
         units: prefixes,
-        at: at.clone(),
+        at: instant(now),
         by: by.to_owned(),
     };
     drivers.drivers.insert(lane.to_owned(), driver.clone());
@@ -1494,7 +1498,7 @@ pub fn driver_add(
     }
     let journal = match journal_then_write(
         root,
-        &at,
+        &stamp(now),
         &format!("lane driver add {lane}: {session}"),
         &body,
         &drivers,

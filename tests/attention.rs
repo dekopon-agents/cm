@@ -3,7 +3,7 @@ use std::path::Path;
 #[allow(dead_code)]
 mod support;
 
-use cm::attention::{self, Action, Check, Evidence, Github, PullRequest};
+use cm::attention::{self, Action, Check, Evidence, PullRequest};
 use cm::host::Host;
 use cm::{commands, lint};
 
@@ -20,12 +20,9 @@ impl Host for Clock {
     }
 }
 
-struct Fixture(Evidence);
-impl Github for Fixture {
-    fn observe(&self, _: &str) -> Evidence {
-        self.0.clone()
-    }
-}
+#[path = "support/attention.rs"]
+mod attention_fixture;
+use attention_fixture::Fixture;
 
 const URL: &str = "https://github.com/example/project/pull/41";
 
@@ -108,7 +105,7 @@ fn changed_head_invalidates_readiness_and_identical_runs_do_not_append() {
     assert!(lint::lint(dir.path()).unwrap().ok());
     assert!(!dir.path().join("01-work").exists());
     let row = &out.fields["observations"][URL];
-    assert_eq!(row["observed_at"], "2026-10-10T14:00Z");
+    assert_eq!(row["observed_at"], "2026-10-10T14:00:00Z");
     assert_eq!(row["evidence"]["pr"]["updatedAt"], "2026-10-10T13:00:00Z");
 }
 
