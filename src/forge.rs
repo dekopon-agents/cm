@@ -381,7 +381,7 @@ pub trait Forge {
     fn pull(&self, url: &str) -> Result<Pull, ForgeError>;
 
     // None means GitHub did not confirm the ready PR at this URL.
-    fn ready_pull(&self, _url: &str) -> Result<Option<Pull>, ForgeError> {
+    fn ready_pull(&self, _url: &str, _timeout: Duration) -> Result<Option<Pull>, ForgeError> {
         Err(ForgeError::Json)
     }
 
@@ -1225,11 +1225,10 @@ impl Forge for Gh {
         self.read_pull(url, None, false)?.ok_or(ForgeError::Json)
     }
 
-    fn ready_pull(&self, url: &str) -> Result<Option<Pull>, ForgeError> {
-        // Leave time for the next --act process to report an unreadable PR during a tick.
+    fn ready_pull(&self, url: &str, timeout: Duration) -> Result<Option<Pull>, ForgeError> {
         Self {
             program: self.program.clone(),
-            timeout: self.timeout.min(Duration::from_secs(5)),
+            timeout: self.timeout.min(timeout),
         }
         .read_pull(url, None, true)
     }

@@ -51,9 +51,11 @@ fn kickoff_branch(text: &str) -> Option<&str> {
     (!branch.is_empty() && branches.next().is_none()).then_some(branch)
 }
 
+#[derive(Clone)]
 pub(crate) enum WorkerPrIssue {
     Unverified(String),
     HeadMoved(String),
+    ReadBudget,
 }
 
 impl std::fmt::Display for WorkerPrIssue {
@@ -61,7 +63,56 @@ impl std::fmt::Display for WorkerPrIssue {
         match self {
             Self::Unverified(reason) => f.write_str(reason),
             Self::HeadMoved(live) => write!(f, "the PR head moved to {live}"),
+            Self::ReadBudget => f.write_str("the GitHub verification budget expired"),
         }
+    }
+}
+
+pub(crate) struct WorkerPrReads<'a> {
+    forge: Option<&'a dyn Forge>,
+    deadline: Instant,
+    pulls: BTreeMap<String, std::result::Result<Pull, WorkerPrIssue>>,
+}
+
+impl<'a> WorkerPrReads<'a> {
+    pub(crate) fn new(forge: Option<&'a dyn Forge>) -> Self {
+        Self {
+            forge,
+            deadline: Instant::now() + Duration::from_secs(12),
+            pulls: BTreeMap::new(),
+        }
+    }
+
+    fn ready(&mut self, url: &str) -> std::result::Result<&Pull, WorkerPrIssue> {
+        let forge = self
+            .forge
+            .ok_or_else(|| WorkerPrIssue::Unverified("GitHub could not be read".to_owned()))?;
+        let deadline = self.deadline;
+        self.pulls
+            .entry(url.to_ascii_lowercase())
+            .or_insert_with(|| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(WorkerPrIssue::ReadBudget);
+                }
+                let timeout = remaining.min(Duration::from_secs(5));
+                forge
+                    .ready_pull(url, timeout)
+                    .map_err(|error| match error {
+                        ForgeError::Timeout(_) if Instant::now() >= deadline => {
+                            WorkerPrIssue::ReadBudget
+                        }
+                        other => WorkerPrIssue::Unverified(other.to_string()),
+                    })?
+                    .filter(|pull| pull.state == PullState::Open)
+                    .ok_or_else(|| {
+                        WorkerPrIssue::Unverified(
+                            "GitHub did not confirm this PR is open and ready".to_owned(),
+                        )
+                    })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -70,22 +121,25 @@ pub(crate) fn verify_worker_pr(
     target: &str,
     step: &Step,
     receipt: &crate::evidence::WorkerPr,
-    forge: Option<&dyn Forge>,
+    reads: &mut WorkerPrReads<'_>,
 ) -> std::result::Result<(), WorkerPrIssue> {
+    use crate::attempt::{WorkerPrMatch, worker_pr_matches};
     use crate::evidence::exact_sha;
+
     let unverified = |reason: &str| WorkerPrIssue::Unverified(reason.to_owned());
-    if !crate::attempt::worker_pr_matches(step, target, receipt) {
+    if worker_pr_matches(step, target, receipt) != WorkerPrMatch::Current {
         return Err(unverified(
             "receipt does not match the current attempt's request, thread and turn",
         ));
     }
+    let identity = receipt.identity();
     let kickoff = std::fs::read_to_string(root.join(target).join("kickoff.md"))
         .map_err(|_| unverified("kickoff is unreadable"))?;
     let repo =
         kickoff_repo(&kickoff).ok_or_else(|| unverified("kickoff repo is missing or invalid"))?;
     let same_repo = |other: &GithubRepo| other.to_string().eq_ignore_ascii_case(&repo.to_string());
-    if !is_pr_url(&receipt.pr)
-        || !GithubRepo::of_pr(&receipt.pr)
+    if !is_pr_url(identity.pr)
+        || !GithubRepo::of_pr(identity.pr)
             .as_ref()
             .is_some_and(same_repo)
         || step
@@ -98,22 +152,17 @@ pub(crate) fn verify_worker_pr(
     {
         return Err(unverified("receipt PR does not match the card repository"));
     }
-    if kickoff_branch(&kickoff) != Some(receipt.head_ref.as_str()) {
+    if kickoff_branch(&kickoff) != Some(identity.head_ref) {
         return Err(unverified(
             "receipt branch is not authorized by the kickoff",
         ));
     }
-    if !exact_sha(&receipt.head) {
+    if !exact_sha(identity.head) {
         return Err(unverified("receipt lacks a full commit SHA"));
     }
-    let pull = forge
-        .ok_or_else(|| unverified("GitHub could not be read"))?
-        .ready_pull(&receipt.pr)
-        .map_err(|error| WorkerPrIssue::Unverified(error.to_string()))?
-        .filter(|pull| pull.state == PullState::Open)
-        .ok_or_else(|| unverified("GitHub did not confirm this PR is open and ready"))?;
+    let pull = reads.ready(identity.pr)?;
     if !pull.head_repo.as_ref().is_some_and(same_repo)
-        || pull.head_ref.as_deref() != Some(&receipt.head_ref)
+        || pull.head_ref.as_deref() != Some(identity.head_ref)
     {
         return Err(unverified(
             "GitHub reports a different head repository or branch",
@@ -121,9 +170,10 @@ pub(crate) fn verify_worker_pr(
     }
     let head = pull
         .head
+        .as_ref()
         .filter(|head| exact_sha(head.as_str()))
         .ok_or_else(|| unverified("GitHub did not report a full head SHA"))?;
-    if !head.as_str().eq_ignore_ascii_case(&receipt.head) {
+    if !head.as_str().eq_ignore_ascii_case(identity.head) {
         return Err(WorkerPrIssue::HeadMoved(head.to_string()));
     }
     Ok(())
@@ -1263,10 +1313,10 @@ impl<'a> Run<'a> {
             if !step.parts.is_empty() || (release.is_some() && !self.owner_unread.is_empty()) {
                 continue;
             }
-            // A worker receipt leaves attachment with the coordinator, including after a bad read.
-            if crate::attempt::awaits_worker_pr(self.root, &target, &step)
-                && !crate::evidence::worker_pr_paths(self.root, &target)
-                    .is_ok_and(|paths| paths.is_empty())
+            // Only the current turn's evidence leaves attachment with the coordinator.
+            if !crate::attempt::worker_pr_receipts(self.root, &target, &step)
+                .current
+                .is_empty()
             {
                 continue;
             }

@@ -100,7 +100,7 @@ pub(crate) fn exact_sha(sha: &str) -> bool {
     sha.len() == 40 && crate::state::is_commit(sha)
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkerPr {
     pub step: String,
@@ -112,6 +112,38 @@ pub(crate) struct WorkerPr {
     pub pr: String,
     pub head: String,
     pub head_ref: String,
+}
+
+// The claim generation fences delivery. It is not part of an admitted receipt's identity.
+#[derive(PartialEq, Eq)]
+pub(crate) struct WorkerPrIdentity<'a> {
+    pub step: &'a str,
+    pub attempt: &'a str,
+    pub request: &'a str,
+    pub thread: &'a str,
+    pub turn: &'a str,
+    pub pr: &'a str,
+    pub head: &'a str,
+    pub head_ref: &'a str,
+}
+
+impl WorkerPrIdentity<'_> {
+    // Each attempt, PR and head has one slot. Other admitted identities at that slot conflict.
+    fn name(&self) -> String {
+        let key = format!(
+            "{}\n{}\n{}",
+            self.attempt,
+            self.pr.to_ascii_lowercase(),
+            self.head.to_ascii_lowercase()
+        );
+        format!("{:x}.json", Sha256::digest(key))
+    }
+}
+
+pub(crate) enum WorkerPrSlot {
+    Empty,
+    Duplicate,
+    Conflict,
 }
 
 pub(crate) fn worker_pr_dir(root: &Path, step: &str) -> PathBuf {
@@ -138,14 +170,17 @@ pub(crate) fn worker_pr_paths(root: &Path, step: &str) -> std::io::Result<Vec<Pa
 }
 
 impl WorkerPr {
-    fn name(&self) -> String {
-        let key = format!(
-            "{}\n{}\n{}",
-            self.attempt,
-            self.pr.to_ascii_lowercase(),
-            self.head.to_ascii_lowercase()
-        );
-        format!("{:x}.json", Sha256::digest(key))
+    pub(crate) fn identity(&self) -> WorkerPrIdentity<'_> {
+        WorkerPrIdentity {
+            step: &self.step,
+            attempt: &self.attempt,
+            request: &self.request,
+            thread: &self.thread,
+            turn: &self.turn,
+            pr: &self.pr,
+            head: &self.head,
+            head_ref: &self.head_ref,
+        }
     }
 
     pub(crate) fn read(root: &Path, path: &Path) -> anyhow::Result<Self> {
@@ -156,36 +191,33 @@ impl WorkerPr {
         );
         let receipt: Self = crate::store::read_json(path)?;
         anyhow::ensure!(
-            path.ends_with(receipt.name()),
+            path == receipt.path(root),
             "receipt key does not match its path"
         );
         Ok(receipt)
     }
 
     pub(crate) fn path(&self, root: &Path) -> PathBuf {
-        worker_pr_dir(root, &self.step).join(self.name())
+        let identity = self.identity();
+        worker_pr_dir(root, identity.step).join(identity.name())
     }
 
-    pub(crate) fn recorded(&self, root: &Path) -> anyhow::Result<bool> {
+    pub(crate) fn recorded(&self, root: &Path) -> anyhow::Result<WorkerPrSlot> {
         let path = self.path(root);
         match fs::symlink_metadata(&path) {
-            Ok(_) => {
-                let mut recorded = Self::read(root, &path)?;
-                // A claimant may redeliver after taking over the same admitted turn.
-                recorded.generation = self.generation;
-                anyhow::ensure!(
-                    recorded == *self,
-                    "conflicting receipt at {}",
-                    path.display()
-                );
-                Ok(true)
+            Ok(_)
+                if Self::read(root, &path)
+                    .is_ok_and(|stored| stored.identity() == self.identity()) =>
+            {
+                Ok(WorkerPrSlot::Duplicate)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Ok(_) => Ok(WorkerPrSlot::Conflict),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(WorkerPrSlot::Empty),
             Err(error) => Err(error.into()),
         }
     }
 
-    pub(crate) fn persist(&self, root: &Path) -> anyhow::Result<()> {
+    pub(crate) fn persist(&self, root: &Path) -> anyhow::Result<bool> {
         let dir = worker_pr_dir(root, &self.step);
         // Each ancestor below the campaign root must be a real directory before making entries.
         for relative in dir
@@ -206,13 +238,7 @@ impl WorkerPr {
         }
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
-        let path = self.path(root);
-        anyhow::ensure!(
-            crate::store::create_new(&path, &bytes)?,
-            "receipt already exists at {}",
-            path.display()
-        );
-        Ok(())
+        Ok(crate::store::create_new(&self.path(root), &bytes)?)
     }
 }
 

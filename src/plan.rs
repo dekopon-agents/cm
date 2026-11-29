@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::attempt::{Drivers, remote_turn, turn_began};
 use crate::commands::{check_release_pr, is_pr_url, shell_word};
-use crate::evidence::{ReviewRange, RustComparison, WorkerPr};
+use crate::evidence::{ReviewRange, RustComparison};
 use crate::forge::{Forge, GithubRepo, MergeableState, TagName};
 use crate::limits;
 use crate::lint::unit_dirs;
@@ -1104,76 +1104,69 @@ fn worker_pr_action(
     root: &Path,
     target: &str,
     step: &Step,
-    forge: Option<&dyn Forge>,
-) -> Option<Action> {
-    use crate::evidence::{worker_pr_dir, worker_pr_paths};
+    reads: &mut crate::sync::WorkerPrReads<'_>,
+) -> Option<(Action, bool)> {
+    use crate::attempt::{worker_pr_advance, worker_pr_receipts};
+    use crate::sync::WorkerPrIssue;
 
-    if !crate::attempt::awaits_worker_pr(root, target, step) {
-        return None;
-    }
+    let receipts = worker_pr_receipts(root, target, step);
+    let has_current_receipt = !receipts.current.is_empty();
+    let command = |pr, head| {
+        crate::outcome::Move::new(crate::outcome::cm(
+            vec!["cm".to_owned()],
+            worker_pr_advance(target, step, pr, head),
+        ))
+        .command()
+    };
     let ambiguous = |path: &Path, reason: &str| {
         let evidence = relative(root, path);
         let mut action = Action::new(
             ActionKind::WorkerPrAmbiguous,
             target,
             &step.track.since,
-            format!("cm next --act {}", shell_word(target)),
-            format!("coordinator: inspect {evidence}; {reason}"),
+            command(None, None),
+            format!(
+                "coordinator: inspect {evidence} and verify the PR and head before attaching ({reason})"
+            ),
         );
         action.evidence = Some(evidence);
-        action
-    };
-    let paths = match worker_pr_paths(root, target) {
-        Ok(paths) => paths,
-        Err(error) => return Some(ambiguous(&worker_pr_dir(root, target), &error.to_string())),
+        (action, has_current_receipt)
     };
     let mut verified = None;
     let mut first_issue = None;
-    for path in paths {
-        let receipt = WorkerPr::read(root, &path)
-            .map_err(|error| error.to_string())
-            .and_then(|receipt| {
-                crate::sync::verify_worker_pr(root, target, step, &receipt, forge)
-                    .map_err(|reason| reason.to_string())?;
-                Ok(receipt)
-            });
-        match receipt {
-            Ok(_) if verified.is_some() => {
+    for (path, receipt) in receipts.current {
+        match crate::sync::verify_worker_pr(root, target, step, &receipt, reads) {
+            Ok(()) if verified.is_some() => {
                 return Some(ambiguous(
-                    &worker_pr_dir(root, target),
+                    &crate::evidence::worker_pr_dir(root, target),
                     "more than one receipt matches an open, ready PR",
                 ));
             }
-            Ok(receipt) => verified = Some((path, receipt)),
-            Err(reason) if first_issue.is_none() => first_issue = Some((path, reason)),
-            Err(_) => {}
+            Ok(()) => verified = Some((path, receipt)),
+            Err(issue @ WorkerPrIssue::ReadBudget) => {
+                return Some(ambiguous(&path, &issue.to_string()));
+            }
+            Err(issue @ (WorkerPrIssue::Unverified(_) | WorkerPrIssue::HeadMoved(_))) => {
+                first_issue.get_or_insert_with(|| (path, issue.to_string()));
+            }
         }
     }
     let Some((path, receipt)) = verified else {
-        return first_issue.map(|(path, reason)| ambiguous(&path, &reason));
-    };
-    let repo = if step.worktree.is_empty() || step.worktree.contains(char::is_control) {
-        "<checkout>"
-    } else {
-        &step.worktree
+        return first_issue
+            .or(receipts.unreadable)
+            .map(|(path, reason)| ambiguous(&path, &reason));
     };
     let mut action = Action::new(
         ActionKind::AttachPr,
         target,
         &step.track.since,
-        format!(
-            "cm advance {} pr-open --pr {} --sha {} --repo {}",
-            shell_word(target),
-            shell_word(&receipt.pr),
-            shell_word(&receipt.head),
-            shell_word(repo),
-        ),
+        command(Some(&receipt.pr), Some(&receipt.head)),
         format!("worker opened {} at {}", receipt.pr, receipt.head),
     );
     action.pr = Some(receipt.pr);
     action.head = Some(receipt.head);
     action.evidence = Some(relative(root, &path));
-    Some(action)
+    Some((action, has_current_receipt))
 }
 
 fn dispatch_action(root: &Path, target: &str, step: &Step, now: Timestamp) -> Option<Action> {
@@ -1744,14 +1737,18 @@ fn actionable(
         }
     }
     let mut worker_pr_targets = BTreeSet::new();
+    let mut worker_pr_reads = crate::sync::WorkerPrReads::new(forge);
     for (target, step) in steps(units) {
         if action_target_matches(&target, scope.0)
             && scope.1.is_none_or(|lane| step.lane == Some(lane))
-            && let Some(action) = worker_pr_action(root, &target, step, forge)
+            && let Some((action, has_current_receipt)) =
+                worker_pr_action(root, &target, step, &mut worker_pr_reads)
         {
             actions.push(action);
-            worker_pr_targets.insert(target);
-            continue;
+            if has_current_receipt {
+                worker_pr_targets.insert(target);
+                continue;
+            }
         }
         if let Some(action) = attempt_ended(&target, step, inputs.now) {
             actions.push(action);

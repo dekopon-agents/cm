@@ -7,10 +7,10 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::{closed, write_unit};
-use crate::evidence::{CampaignFile, WorkerPr};
+use crate::evidence::{CampaignFile, WorkerPr, WorkerPrSlot};
 use crate::host::{Host, stamp};
 use crate::journal;
-use crate::outcome::{self, Next, Outcome, Violation};
+use crate::outcome::{self, Arg, Input, Next, Outcome, Violation};
 use crate::state::{
     Attempt, AttemptOutcome, Ended, External, Lane, ObservedContext, ObservedTurn, Phase, Release,
     Step,
@@ -219,16 +219,18 @@ impl RemoteTurn<'_> {
     }
 }
 
+fn thread_action(action: &External, lane: Lane) -> bool {
+    action.kind == "thread" || (lane == Lane::ClaudeCloud && action.kind == "session")
+}
+
 /// An in-flight registration of a newer thread or turn supersedes an earlier observation.
 fn turn_actions(attempt: &Attempt, lane: Lane) -> Option<(&External, Option<&External>)> {
     let mut actions = attempt.actions.iter().rev();
-    let is_thread =
-        |kind: &str| kind == "thread" || (lane == Lane::ClaudeCloud && kind == "session");
-    let turn = actions.find(|action| action.kind == "turn" || is_thread(&action.kind))?;
+    let turn = actions.find(|action| action.kind == "turn" || thread_action(action, lane))?;
     if turn.kind != "turn" {
         return None;
     }
-    let thread = actions.find(|action| is_thread(&action.kind));
+    let thread = actions.find(|action| thread_action(action, lane));
     Some((turn, thread))
 }
 
@@ -278,20 +280,107 @@ pub(crate) fn remote_turn(attempt: &Attempt, lane: Lane) -> Option<RemoteTurn<'_
     })
 }
 
-pub(crate) fn worker_pr_matches(step: &Step, target: &str, receipt: &WorkerPr) -> bool {
-    let Some(attempt) = &step.attempt else {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerPrMatch {
+    Current,
+    EarlierTurn,
+    Unmatched,
+}
+
+pub(crate) fn worker_pr_matches(step: &Step, target: &str, receipt: &WorkerPr) -> WorkerPrMatch {
+    let identity = receipt.identity();
+    let Some(attempt) = step
+        .attempt
+        .as_ref()
+        .filter(|attempt| identity.step == target && identity.attempt == attempt.id)
+    else {
+        return WorkerPrMatch::Unmatched;
     };
     let lane = attempt.lane.or(step.lane).unwrap_or(Lane::Coordinator);
-    let Some((turn, Some(thread))) = turn_actions(attempt, lane) else {
-        return false;
+    let Some(index) = attempt.actions.iter().rposition(|turn| {
+        turn.kind == "turn"
+            && turn.request.as_deref() == Some(identity.request)
+            && turn.id.as_deref() == Some(identity.turn)
+            && (turn.generation..=attempt.generation).contains(&receipt.generation)
+    }) else {
+        return WorkerPrMatch::Unmatched;
     };
-    receipt.step == target
-        && receipt.attempt == attempt.id
-        && (turn.generation..=attempt.generation).contains(&receipt.generation)
-        && turn.request.as_deref() == Some(&receipt.request)
-        && turn.id.as_deref() == Some(&receipt.turn)
-        && thread.id.as_deref() == Some(&receipt.thread)
+    let thread = attempt.actions[..index]
+        .iter()
+        .rev()
+        .find(|action| thread_action(action, lane));
+    if thread.and_then(|thread| thread.id.as_deref()) != Some(identity.thread) {
+        return WorkerPrMatch::Unmatched;
+    }
+    if attempt.actions[index + 1..]
+        .iter()
+        .any(|action| action.kind == "turn" || thread_action(action, lane))
+    {
+        WorkerPrMatch::EarlierTurn
+    } else {
+        WorkerPrMatch::Current
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WorkerPrReceipts {
+    pub current: Vec<(PathBuf, WorkerPr)>,
+    pub unreadable: Option<(PathBuf, String)>,
+}
+
+pub(crate) fn worker_pr_receipts(root: &Path, target: &str, step: &Step) -> WorkerPrReceipts {
+    let mut receipts = WorkerPrReceipts::default();
+    if !awaits_worker_pr(root, target, step) {
+        return receipts;
+    }
+    let paths = match crate::evidence::worker_pr_paths(root, target) {
+        Ok(paths) => paths,
+        Err(error) => {
+            receipts.unreadable = Some((
+                crate::evidence::worker_pr_dir(root, target),
+                error.to_string(),
+            ));
+            return receipts;
+        }
+    };
+    for path in paths {
+        match WorkerPr::read(root, &path) {
+            Ok(receipt) if worker_pr_matches(step, target, &receipt) == WorkerPrMatch::Current => {
+                receipts.current.push((path, receipt));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                receipts
+                    .unreadable
+                    .get_or_insert_with(|| (path, error.to_string()));
+            }
+        }
+    }
+    receipts
+}
+
+pub(crate) fn worker_pr_advance(
+    target: &str,
+    step: &Step,
+    pr: Option<&str>,
+    head: Option<&str>,
+) -> [Arg; 9] {
+    let repo = if step.worktree.is_empty() || step.worktree.contains(char::is_control) {
+        Input::Checkout.into()
+    } else {
+        (&step.worktree).into()
+    };
+    [
+        "advance".into(),
+        target.into(),
+        "pr-open".into(),
+        "--pr".into(),
+        pr.map_or_else(|| Input::Pr.into(), Arg::from),
+        "--sha".into(),
+        head.map_or_else(|| Input::Revision.into(), Arg::from),
+        "--repo".into(),
+        repo,
+    ]
 }
 
 pub(crate) fn awaits_worker_pr(root: &Path, target: &str, step: &Step) -> bool {
@@ -543,7 +632,8 @@ pub(crate) fn attempt_with_dispatch(
                 }),
             )
         };
-        if !worker_pr_matches(step, &full, &receipt) {
+        let identity = worker_pr_matches(step, &full, &receipt);
+        if identity == WorkerPrMatch::Unmatched {
             violations.push(reread(
                 "receipt does not match the current attempt's request, thread and turn",
             ));
@@ -578,28 +668,67 @@ pub(crate) fn attempt_with_dispatch(
         if !violations.is_empty() {
             return Ok(Outcome::refused(violations));
         }
-        if receipt.recorded(root)? {
-            return Ok(Outcome::default());
+        let evidence = store::relative(root, &receipt.path(root));
+        let conflict = || {
+            Outcome::refused(vec![Violation::refuse_printed(
+                &full,
+                "worker-pr-receipt",
+                format!(
+                    "conflicting receipt at {evidence}. Verify the PR and head before attaching by hand"
+                ),
+                host.prefix().map(|prefix| {
+                    Next::run(outcome::cm(
+                        prefix,
+                        worker_pr_advance(&full, step, Some(&receipt.pr), None),
+                    ))
+                }),
+            )])
+        };
+        match receipt.recorded(root)? {
+            WorkerPrSlot::Duplicate => return Ok(Outcome::default()),
+            WorkerPrSlot::Conflict => return Ok(conflict()),
+            WorkerPrSlot::Empty => {}
         }
-        if !attached {
-            receipt.persist(root)?;
+        if identity == WorkerPrMatch::EarlierTurn {
+            return Ok(Outcome::refused(vec![reread(
+                "receipt belongs to a superseded turn",
+            )]));
+        }
+        if !attached && !receipt.persist(root)? {
+            return Ok(conflict());
         }
         drop(state_lock);
-        if let Err(crate::sync::WorkerPrIssue::HeadMoved(live)) = crate::sync::verify_worker_pr(
-            root,
-            &full,
-            step,
-            &receipt,
-            Some(&crate::forge::Gh::default()),
-        ) {
-            return Ok(Outcome::refused(vec![reread(&format!(
-                "receipt head {} differs from live head {live}; re-read the PR",
-                receipt.head
-            ))]));
+        let forge = crate::forge::Gh::default();
+        let mut reads = crate::sync::WorkerPrReads::new(Some(&forge));
+        match crate::sync::verify_worker_pr(root, &full, step, &receipt, &mut reads) {
+            Ok(()) => {}
+            Err(issue) => {
+                let mut outcome = Outcome::refused(vec![Violation::refuse_printed(
+                    &full,
+                    "worker-pr-receipt",
+                    format!(
+                        "worker PR receipt {evidence} at {} could not be verified ({issue})",
+                        receipt.head
+                    ),
+                    host.prefix().map(|prefix| {
+                        if attached {
+                            Next::run(outcome::cm(prefix, ["sync".into()]))
+                        } else {
+                            Next::run(outcome::cm(
+                                prefix,
+                                ["next".into(), "--act".into(), (&full).into()],
+                            ))
+                        }
+                    }),
+                )]);
+                if !attached {
+                    outcome.field("evidence", evidence);
+                }
+                return Ok(outcome);
+            }
         }
         let mut outcome = Outcome::default();
         if !attached {
-            let evidence = store::relative(root, &receipt.path(root));
             outcome.line(format!("worker PR receipt recorded at {evidence}"));
             outcome.field("evidence", evidence);
         }
