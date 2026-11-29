@@ -401,12 +401,16 @@ impl Violation {
         }
     }
 
-    pub(crate) fn review_card(path: impl Into<String>, error: &anyhow::Error) -> Self {
+    pub(crate) fn review_card(
+        path: impl Into<String>,
+        error: &anyhow::Error,
+        remedy: &str,
+    ) -> Self {
         Self::refuse(
             path,
             "review-card-unreadable",
             format!("cannot use the review card: {error:#}"),
-            Next::settled("restore the recorded review card before retrying"),
+            Next::settled(remedy),
         )
     }
 
@@ -414,7 +418,7 @@ impl Violation {
         Self::refuse(
             step,
             "card-open-unanswered",
-            format!("the confirm report has no answer for open finding {id}"),
+            format!("the report has no answer for open baseline finding {id}"),
             Next::settled(format!(
                 "add an answer for {id} with a file:line and status"
             )),
@@ -425,8 +429,8 @@ impl Violation {
         Self::refuse(
             step,
             "card-answer-unknown",
-            format!("finding {id} is not open on the review card"),
-            Next::settled("answer only IDs open on the review card"),
+            format!("finding {id} is not open in the review card baseline"),
+            Next::settled("answer only IDs open at the last earlier head on the review card"),
         )
     }
 

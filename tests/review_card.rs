@@ -91,111 +91,250 @@ fn rules(result: &(Output, Value)) -> Vec<&str> {
 }
 
 #[test]
-fn confirm_answers_every_open_id_and_preserves_the_written_prefix() {
+fn rounds_answer_the_earlier_head_baseline() {
     let campaign = campaign(Some(PR));
     let root = &campaign.root;
-    let recorded = ok(record(
-        root,
-        "initial",
-        "abcdef0",
-        concat!(
-            "F1 | contract | introduced | src/lib.rs:20 | first defect\n",
-            "F2 | guideline | exposed | src/lib.rs:30 | second finding\n",
-        ),
-        "astra",
-    ));
-    assert_eq!(recorded["card"], CARD);
+    store::write_json(
+        &root.join(LEDGER),
+        &json!({
+            "reviews": [{
+                "number": 1, "at": "2026-11-29T00:00Z", "step": STEP, "pr": PR,
+                "reviewer": "astra", "head": "abcdef0", "verdict": "fix-required",
+                "report": "missing-report.md",
+                "findings": [
+                    {"id": "F1", "type": "contract", "origin": "introduced",
+                     "at": "src/lib.rs:20", "summary": "first defect", "blocking": true},
+                    {"id": "F2", "type": "guideline", "origin": "introduced",
+                     "at": "src/lib.rs:30", "summary": "unclosed follow-up", "blocking": false},
+                    {"id": "F3", "type": "taste", "origin": "inherited",
+                     "at": "src/lib.rs:40", "summary": "closed follow-up", "blocking": false,
+                     "closed": {"at": "2026-11-29T00:01Z", "by": "abcdef0"}}
+                ]
+            }]
+        }),
+    )
+    .unwrap();
+
+    let migrated = ok(record(root, "migrate", "abcdef0", "", "sol"));
+    assert_eq!(migrated["card"], CARD);
     let first = read(root, CARD);
     assert!(first.contains("R1.F1 | contract | src/lib.rs:20 | open"));
-    assert!(first.contains("R1.F2 | guideline | src/lib.rs:30 | open"));
+    assert!(first.contains("R1.F2 | guideline | src/lib.rs:30 | follow-up"));
+    assert!(first.contains("R1.F3 | taste | src/lib.rs:40 | fixed at abcdef0"));
     assert_eq!(
         ok(cli(root, &["brief", STEP]))["review_cards"],
         json!([CARD])
     );
 
-    let before = read(root, LEDGER);
-    let missing = record(root, "missing", "abcdef1", "confirm:\n", "claude");
-    assert_eq!(
-        rules(&missing),
-        ["card-open-unanswered", "card-open-unanswered"]
-    );
-    for (violation, id) in missing.1["violations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(["R1.F1", "R1.F2"])
-    {
-        assert!(violation["message"].as_str().unwrap().ends_with(id));
+    enum Expected<'a> {
+        Refused(&'a str, &'a str),
+        Recorded(&'a str, &'a [&'a str]),
     }
-    assert_eq!(read(root, CARD), first);
-    assert_eq!(read(root, LEDGER), before);
 
-    let second = ok(record(
-        root,
-        "confirm-one",
-        "abcdef1",
-        concat!(
-            "confirm:\n",
-            "answer: R1.F1 | src/lib.rs:21 | open\n",
-            "answer: R1.F2 | src/lib.rs:31 | disputed: the rule allows it\n",
+    use Expected::{Recorded, Refused};
+    let cases = [
+        (
+            "missing marker",
+            "abcdef1",
+            "",
+            "claude",
+            Refused("card-open-unanswered", "R1.F1"),
         ),
-        "claude",
-    ));
-    assert_eq!(second["verdict"], "FIX REQUIRED");
-    let next = read(root, CARD);
-    assert!(next.starts_with(&first));
-    assert!(next[first.len()..].contains("R1.F1 | contract | src/lib.rs:21 | open"));
-    assert!(
-        next[first.len()..]
-            .contains("R1.F2 | guideline | src/lib.rs:31 | disputed: the rule allows it")
-    );
+        (
+            "empty confirm",
+            "abcdef1",
+            "confirm:\n",
+            "claude",
+            Refused("card-open-unanswered", "R1.F1"),
+        ),
+        (
+            "first at new head",
+            "abcdef1",
+            concat!(
+                "confirm:\n",
+                "answer: R1.F1 | src/lib.rs:21 | fixed at abcdef1\n",
+                "F1 | contract | introduced | src/main.rs:11 | new defect\n",
+            ),
+            "claude",
+            Recorded(
+                "FIX REQUIRED",
+                &[
+                    "R1.F1 | contract | src/lib.rs:21 | fixed at abcdef1",
+                    "R3.F1 | contract | src/main.rs:11 | open",
+                ],
+            ),
+        ),
+        (
+            "same head, baseline only",
+            "abcdef1",
+            concat!("confirm:\n", "answer: R1.F1 | src/lib.rs:22 | open\n",),
+            "astra",
+            Recorded(
+                "FIX REQUIRED",
+                &[
+                    "R1.F1 | contract | src/lib.rs:22 | open",
+                    "R3.F1 | contract | src/main.rs:11 | open",
+                ],
+            ),
+        ),
+        (
+            "same head, later fix",
+            "abcdef100",
+            concat!(
+                "confirm:\n",
+                "answer: R1.F1 | src/lib.rs:23 | fixed at abcdef1\n",
+            ),
+            "sol",
+            Recorded(
+                "ACCEPT",
+                &[
+                    "R1.F1 | contract | src/lib.rs:22 | open",
+                    "R3.F1 | contract | src/main.rs:11 | open",
+                ],
+            ),
+        ),
+        (
+            "unknown id",
+            "abcdef1",
+            concat!(
+                "confirm:\n",
+                "answer: R1.F1 | src/lib.rs:24 | fixed at abcdef1\n",
+                "answer: R9.F1 | src/lib.rs:24 | fixed at abcdef1\n",
+            ),
+            "sol",
+            Refused("card-answer-unknown", "R9.F1"),
+        ),
+        (
+            "both still open at the next head",
+            "abcdef2",
+            concat!(
+                "confirm:\n",
+                "answer: R3.F1 | src/main.rs:12 | fixed at abcdef2\n",
+            ),
+            "sol",
+            Refused("card-open-unanswered", "R1.F1"),
+        ),
+        (
+            "both answered at the next head",
+            "abcdef2",
+            concat!(
+                "confirm:\n",
+                "answer: R1.F1 | src/lib.rs:25 | fixed at abcdef2\n",
+                "answer: R3.F1 | src/main.rs:12 | disputed: this branch already handles it\n",
+            ),
+            "sol",
+            Recorded(
+                "ACCEPT",
+                &[
+                    "R1.F1 | contract | src/lib.rs:25 | fixed at abcdef2",
+                    "R3.F1 | contract | src/main.rs:12 | disputed: this branch already handles it",
+                ],
+            ),
+        ),
+        (
+            "late reviewer at a previously reviewed head",
+            "abcdef1",
+            concat!(
+                "confirm:\n",
+                "answer: R1.F1 | src/lib.rs:26 | fixed at abcdef1\n",
+                "answer: R3.F1 | src/main.rs:13 | fixed at abcdef1\n",
+            ),
+            "sol",
+            Refused("card-answer-unknown", "R3.F1"),
+        ),
+    ];
+
+    let mut card = first;
+    let mut rounds = 2;
+    for (index, (name, head, body, reviewer, expected)) in cases.into_iter().enumerate() {
+        let before = read(root, LEDGER);
+        let result = record(root, &format!("case-{index}"), head, body, reviewer);
+        match expected {
+            Refused(rule, id) => {
+                assert_eq!(rules(&result), [rule], "{name}");
+                assert!(
+                    result.1["violations"][0]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(id),
+                    "{name}"
+                );
+                assert_eq!(read(root, CARD), card, "{name}");
+                assert_eq!(read(root, LEDGER), before, "{name}");
+            }
+            Recorded(verdict, findings) => {
+                assert_eq!(ok(result)["verdict"], verdict, "{name}");
+                let next = read(root, CARD);
+                let added = next.strip_prefix(&card).unwrap();
+                assert_eq!(added.matches("## R").count(), 1, "{name}");
+                for finding in findings {
+                    assert!(added.contains(finding), "{name}: {added}");
+                }
+                assert!(
+                    !added.contains("R1.F2") && !added.contains("R1.F3"),
+                    "{name}: {added}"
+                );
+                card = next;
+                rounds += 1;
+            }
+        }
+    }
 
     ok(cli(
         root,
         &["review", "resolve", STEP, "R1.F1", "--by", "abcdef2"],
     ));
-    assert_eq!(read(root, CARD), next);
-    let resolved: Value = serde_json::from_str(&read(root, LEDGER)).unwrap();
-    for round in resolved["reviews"].as_array().unwrap() {
+    assert_eq!(read(root, CARD), card);
+    let ledger: Value = serde_json::from_str(&read(root, LEDGER)).unwrap();
+    for index in [0, 3] {
         assert_eq!(
-            round["findings"][0]["resolution"]["by"]["commit"],
+            ledger["reviews"][index]["findings"][0]["resolution"]["by"]["commit"],
             "abcdef2"
         );
     }
-
-    let third = ok(record(
-        root,
-        "confirm-two",
-        "abcdef2",
-        concat!(
-            "confirm:\n",
-            "answer: R1.F1 | src/lib.rs:22 | fixed at abcdef2\n",
-        ),
-        "astra",
-    ));
-    assert_eq!(third["verdict"], "ACCEPT");
-    let card = read(root, CARD);
-    assert!(card.starts_with(&next));
-    assert_eq!(card.matches("## R").count(), 3);
-    assert!(card[next.len()..].contains("R1.F1 | contract | src/lib.rs:22 | fixed at abcdef2"));
-    assert!(!card[next.len()..].contains("R1.F2"));
-    let ledger: Value = serde_json::from_str(&read(root, LEDGER)).unwrap();
     let index = &ledger["cards"][0];
     assert_eq!(index["step"], STEP);
     assert_eq!(index["pr"], PR);
     assert_eq!(index["card"], CARD);
-    assert_eq!(index["rounds"], 3);
+    assert_eq!(index["rounds"], rounds);
     assert_eq!(index["head"], "abcdef2");
+}
 
+#[test]
+fn lint_refuses_an_indexed_card_with_changed_history_or_an_unrecorded_tail() {
+    let campaign = campaign(Some(PR));
+    let root = &campaign.root;
+    ok(record(root, "first", "abcdef0", "", "astra"));
+    let card = read(root, CARD);
     ok(cli(root, &["lint"]));
-    fs::write(
-        root.join(CARD),
-        card.replacen("first defect", "changed wording", 1),
-    )
-    .unwrap();
-    let lint = cli(root, &["lint"]);
-    assert!(rules(&lint).contains(&"review-card-unreadable"));
-    assert_eq!(lint.1["violations"][0]["path"], CARD);
+
+    for (changed, remedy) in [
+        (
+            card.replacen("abcdef0", "abcdef1", 1),
+            "restore the recorded review card from campaign history",
+        ),
+        (
+            format!("{card}## R2 @abcdef1\nCapped round: no\nStep report SHA-256: -\n\n"),
+            "remove the unrecorded tail and submit the report through cm review record",
+        ),
+    ] {
+        fs::write(root.join(CARD), changed).unwrap();
+        let lint = cli(root, &["lint"]);
+        assert_eq!(rules(&lint), ["review-card-unreadable"]);
+        assert_eq!(lint.1["violations"][0]["path"], CARD);
+        assert_eq!(lint.1["violations"][0]["next"][0]["why"], remedy);
+    }
+
+    fs::write(root.join(CARD), card).unwrap();
+    let mut ledger: Value = serde_json::from_str(&read(root, LEDGER)).unwrap();
+    ledger.as_object_mut().unwrap().remove("cards");
+    store::write_json(&root.join(LEDGER), &ledger).unwrap();
+    let refused = record(root, "second", "abcdef1", "", "claude");
+    assert_eq!(rules(&refused), ["review-card-unreadable"]);
+    assert_eq!(
+        refused.1["violations"][0]["next"][0]["why"],
+        "restore the matching index entry in .cm/verdicts.json or move an unrecorded card aside"
+    );
 }
 
 #[test]

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ledger::evidence_dir;
 use crate::outcome::{Next, Violation};
+use crate::state::same_commit;
 use crate::store::{parse_target, relative, write_atomic};
 use crate::verdict::{self, FindingType, is_id, is_location, is_sha};
 
@@ -55,6 +56,7 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Status {
     Open,
+    Followup,
     Fixed(String),
     Disputed(String),
 }
@@ -63,6 +65,7 @@ impl Status {
     fn parse(text: &str) -> Option<Self> {
         match text {
             "open" => Some(Self::Open),
+            "follow-up" => Some(Self::Followup),
             _ => {
                 if let Some(sha) = text.strip_prefix("fixed at ").filter(|sha| is_sha(sha)) {
                     Some(Self::Fixed(sha.to_owned()))
@@ -80,6 +83,7 @@ impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Open => f.write_str("open"),
+            Self::Followup => f.write_str("follow-up"),
             Self::Fixed(sha) => write!(f, "fixed at {sha}"),
             Self::Disputed(reason) => write!(f, "disputed: {reason}"),
         }
@@ -107,7 +111,10 @@ impl Answer {
         let mut fields = line.splitn(3, '|').map(str::trim);
         let id = fields.next().filter(|id| id_round(id).is_some());
         let at = fields.next().filter(|at| *at != "-" && is_location(at));
-        let status = fields.next().and_then(Status::parse);
+        let status = fields
+            .next()
+            .and_then(Status::parse)
+            .filter(|status| *status != Status::Followup);
         match (id, at, status) {
             (Some(id), Some(at), Some(status)) => Ok((
                 id.to_owned(),
@@ -312,40 +319,84 @@ impl Card {
         Ok(card)
     }
 
-    pub(crate) fn indexed(root: &Path, index: &Index) -> Result<Self> {
-        let path = path(root, &index.step, index.pr.as_deref())?;
-        ensure!(
-            relative(root, &path) == index.card,
-            "the index names an unexpected path"
-        );
-        let card = Self::read(path)?;
+    pub(crate) fn indexed(root: &Path, index: &Index) -> Result<Self, Violation> {
+        let bad_index = |error| {
+            Violation::review_card(
+                index.path(),
+                &error,
+                "restore the matching card index entry in .cm/verdicts.json",
+            )
+        };
+        let path = path(root, &index.step, index.pr.as_deref()).map_err(bad_index)?;
+        if relative(root, &path) != index.card {
+            return Err(bad_index(anyhow::anyhow!(
+                "the index names an unexpected path"
+            )));
+        }
         let round = index
             .rounds
             .checked_sub(1)
-            .context("the index has no rounds")?;
+            .ok_or_else(|| bad_index(anyhow::anyhow!("the index has no rounds")))?;
+        let restore_card = |error| {
+            Violation::review_card(
+                index.path(),
+                &error,
+                "restore the recorded review card from campaign history",
+            )
+        };
+        let card = Self::read(path).map_err(restore_card)?;
         let end = card
             .ends
             .get(round)
-            .context("the card is missing recorded rounds")?;
-        ensure!(
-            digest(&card.text.as_bytes()[..*end]) == index.sha256
-                && card.rounds[round].head == index.head,
-            "the card changes previously recorded bytes"
-        );
+            .ok_or_else(|| restore_card(anyhow::anyhow!("the card is missing recorded rounds")))?;
+        if digest(&card.text.as_bytes()[..*end]) != index.sha256 {
+            return Err(restore_card(anyhow::anyhow!(
+                "the card changes previously recorded bytes"
+            )));
+        }
+        if card.rounds[round].head != index.head {
+            return Err(bad_index(anyhow::anyhow!(
+                "the index names a different head from the card"
+            )));
+        }
+        card.verify_recorded(index)?;
         Ok(card)
     }
 
-    pub(crate) fn verify_recorded(&self, indexed: &Index) -> Result<()> {
-        ensure!(
-            self.rounds.len() == indexed.rounds,
-            "the card has rounds outside its cm index"
-        );
+    fn verify_recorded(&self, index: &Index) -> Result<(), Violation> {
+        if self.rounds.len() != index.rounds {
+            return Err(Violation::review_card(
+                index.path(),
+                &anyhow::anyhow!("the card has rounds outside its cm index"),
+                "remove the unrecorded tail and submit the report through cm review record",
+            ));
+        }
         Ok(())
     }
 
+    pub(crate) fn baseline(&self, head: &str) -> BTreeMap<String, Entry> {
+        let first = self
+            .rounds
+            .iter()
+            .position(|round| same_commit(&round.head, head))
+            .unwrap_or(self.rounds.len());
+        Self::open_in(self.rounds[..first].last())
+    }
+
+    pub(crate) fn open_at(&self, head: &str) -> BTreeMap<String, Entry> {
+        Self::open_in(
+            self.rounds
+                .iter()
+                .rfind(|round| same_commit(&round.head, head)),
+        )
+    }
+
     pub(crate) fn open(&self) -> BTreeMap<String, Entry> {
-        self.rounds
-            .last()
+        Self::open_in(self.rounds.last())
+    }
+
+    fn open_in(round: Option<&Round>) -> BTreeMap<String, Entry> {
+        round
             .into_iter()
             .flat_map(|round| &round.findings)
             .filter(|entry| entry.status == Status::Open)
@@ -373,10 +424,12 @@ impl Card {
             round.number
         );
         let mut open = self.open();
+        let baseline = self.baseline(&round.head);
         for finding in &round.findings {
             if id_round(&finding.id) != Some(round.number) {
                 let previous = open
                     .remove(&finding.id)
+                    .or_else(|| baseline.get(&finding.id).cloned())
                     .with_context(|| format!("finding {} was not open", finding.id))?;
                 ensure!(
                     previous.kind == finding.kind && previous.summary == finding.summary,
@@ -431,18 +484,18 @@ pub(crate) fn lint(root: &Path) -> Vec<Violation> {
     verdicts
         .cards
         .iter()
-        .filter_map(|index| {
-            Card::indexed(root, index)
-                .err()
-                .map(|error| Violation::review_card(&index.card, &error))
-        })
+        .filter_map(|index| Card::indexed(root, index).err())
         .collect()
 }
 
-pub(crate) fn ensure_missing(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-        Ok(_) => bail!("the card exists without a cm index entry"),
-    }
+pub(crate) fn ensure_missing(root: &Path, path: &Path) -> Result<(), Violation> {
+    let (error, remedy) = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => (error.into(), "restore access to the review card path"),
+        Ok(_) => (
+            anyhow::anyhow!("the card exists without a cm index entry"),
+            "restore the matching index entry in .cm/verdicts.json or move an unrecorded card aside",
+        ),
+    };
+    Err(Violation::review_card(relative(root, path), &error, remedy))
 }

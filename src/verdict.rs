@@ -131,7 +131,6 @@ impl Finding {
 /// A parsed `cm-review` block and the verdict line after it, if the report has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
-    confirm: bool,
     answers: BTreeMap<String, Answer>,
     pub head: String,
     pub findings: Vec<Finding>,
@@ -529,7 +528,6 @@ pub fn parse_report(text: &str) -> Result<Block, Vec<BlockError>> {
     }
     match (head, errors.is_empty()) {
         (Some(head), true) => Ok(Block {
-            confirm,
             answers,
             head,
             findings,
@@ -943,9 +941,14 @@ fn step_pr(root: &Path, target: &Target, part: Option<&str>) -> Result<Option<St
 type StepCards = BTreeMap<Option<String>, Card>;
 
 fn new_card(root: &Path, step: &str, pr: Option<&str>) -> Result<Card, Violation> {
-    let path = card::path(root, step, pr).map_err(|error| Violation::review_card(step, &error))?;
-    card::ensure_missing(&path)
-        .map_err(|error| Violation::review_card(relative(root, &path), &error))?;
+    let path = card::path(root, step, pr).map_err(|error| {
+        Violation::review_card(
+            step,
+            &error,
+            "correct the step or PR reference that names the card",
+        )
+    })?;
+    card::ensure_missing(root, &path)?;
     Ok(Card::new(path))
 }
 
@@ -966,7 +969,7 @@ fn resolution_status(logged: &Logged) -> Status {
         None => match &logged.closed {
             Some(closed) if is_sha(&closed.by) => Status::Fixed(closed.by.clone()),
             Some(closed) => Status::Disputed(closed.by.clone()),
-            None => Status::Open,
+            None => Status::Followup,
         },
     }
 }
@@ -1013,16 +1016,12 @@ fn load_step_cards(
     let mut cards = StepCards::new();
     let mut paths = HashSet::new();
     for index in verdicts.cards.iter().filter(|index| index.step == step) {
-        let card = Card::indexed(root, index)
-            .and_then(|card| {
-                card.verify_recorded(index)?;
-                Ok(card)
-            })
-            .map_err(|error| Violation::review_card(index.path(), &error))?;
+        let card = Card::indexed(root, index)?;
         if !paths.insert(card.path.clone()) || cards.insert(index.pr.clone(), card).is_some() {
             return Err(Violation::review_card(
                 index.path(),
                 &anyhow::anyhow!("duplicate card in the index"),
+                "restore unique card entries in .cm/verdicts.json",
             ));
         }
     }
@@ -1039,6 +1038,7 @@ fn load_step_cards(
                 return Err(Violation::review_card(
                     relative(root, &card.path),
                     &anyhow::anyhow!("different PRs have the same card path"),
+                    "reconcile the conflicting PR references in the step's verdict history",
                 ));
             }
             cards.insert(row.pr.clone(), card);
@@ -1077,11 +1077,15 @@ fn load_step_cards(
         }
         let card = cards.get_mut(&row.pr).unwrap();
         let mut findings: Vec<_> = card.open().into_values().collect();
-        findings.extend(
-            row.findings
-                .iter()
-                .map(|logged| entry(row.number, &logged.finding, resolution_status(logged))),
-        );
+        let unresolved = row.unresolved();
+        findings.extend(row.findings.iter().map(|logged| {
+            let status = if unresolved.contains(&logged) {
+                Status::Open
+            } else {
+                resolution_status(logged)
+            };
+            entry(row.number, &logged.finding, status)
+        }));
         card.append(Round {
             number: row.number,
             head: row.head.clone(),
@@ -1089,7 +1093,13 @@ fn load_step_cards(
             partless,
             findings,
         })
-        .map_err(|error| Violation::review_card(relative(root, &card.path), &error))?;
+        .map_err(|error| {
+            Violation::review_card(
+                relative(root, &card.path),
+                &error,
+                "repair the legacy finding or round in .cm/verdicts.json before migrating it",
+            )
+        })?;
     }
     if !cards.contains_key(pr) {
         let card = new_card(root, step, pr.as_deref())?;
@@ -1097,6 +1107,7 @@ fn load_step_cards(
             return Err(Violation::review_card(
                 relative(root, &card.path),
                 &anyhow::anyhow!("different PRs have the same card path"),
+                "reconcile the step's current PR reference with its verdict history",
             ));
         }
         cards.insert(pr.clone(), card);
@@ -1111,56 +1122,69 @@ fn card_findings(
     step: &str,
     number: u32,
 ) -> Result<Vec<Entry>, Vec<Violation>> {
-    let mut open = card.open();
-    if block.confirm {
-        let violations: Vec<_> = open
-            .keys()
-            .filter(|id| !block.answers.contains_key(*id))
-            .map(|id| Violation::card_open_unanswered(step, id))
-            .chain(
-                block
-                    .answers
-                    .keys()
-                    .filter(|id| !open.contains_key(*id))
-                    .map(|id| Violation::card_answer_unknown(step, id)),
-            )
-            .collect();
-        if !violations.is_empty() {
-            return Err(violations);
-        }
+    let mut baseline = card.baseline(&block.head);
+    let violations: Vec<_> = baseline
+        .keys()
+        .filter(|id| !block.answers.contains_key(*id))
+        .map(|id| Violation::card_open_unanswered(step, id))
+        .chain(
+            block
+                .answers
+                .keys()
+                .filter(|id| !baseline.contains_key(*id))
+                .map(|id| Violation::card_answer_unknown(step, id)),
+        )
+        .collect();
+    if !violations.is_empty() {
+        return Err(violations);
     }
     let mut findings: Vec<_> = block
         .findings
         .iter()
-        .map(|finding| entry(number, finding, Status::Open))
+        .map(|finding| {
+            let status = if finding.blocks() {
+                Status::Open
+            } else {
+                Status::Followup
+            };
+            entry(number, finding, status)
+        })
         .collect();
-    for (id, row) in &mut open {
-        if let Some(answer) = block.answers.get(id) {
-            row.at.clone_from(&answer.at);
-            row.status.clone_from(&answer.status);
-            if answer.status == Status::Open {
-                let (round, finding) = id.split_once('.').unwrap();
-                let origin = reviews
-                    .iter()
-                    .find(|review| review.step == step && review.id() == round)
-                    .and_then(|review| {
-                        review
-                            .findings
-                            .iter()
-                            .find(|logged| logged.finding.id == finding)
-                    });
-                let Some(origin) = origin else {
-                    return Err(vec![Violation::review_card(
-                        card.path.display().to_string(),
-                        &anyhow::anyhow!("missing verdict finding {id}"),
-                    )]);
-                };
-                if origin.blocking {
-                    let mut finding = origin.finding.clone();
-                    finding.id.clone_from(id);
-                    finding.at.clone_from(&answer.at);
-                    block.findings.push(finding);
-                }
+    let mut open = card.open();
+    let mut at_head = card.open_at(&block.head);
+    for (id, answer) in &block.answers {
+        let mut entry = baseline.remove(id).unwrap();
+        entry.at.clone_from(&answer.at);
+        entry.status.clone_from(&answer.status);
+        if answer.status != Status::Open
+            && let Some(earlier_open) = at_head.remove(id)
+        {
+            entry = earlier_open;
+        }
+        open.insert(id.clone(), entry);
+        if answer.status == Status::Open {
+            let (round, finding) = id.split_once('.').unwrap();
+            let origin = reviews
+                .iter()
+                .find(|review| review.step == step && review.id() == round)
+                .and_then(|review| {
+                    review
+                        .findings
+                        .iter()
+                        .find(|logged| logged.finding.id == finding)
+                });
+            let Some(origin) = origin else {
+                return Err(vec![Violation::review_card(
+                    card.path.display().to_string(),
+                    &anyhow::anyhow!("missing verdict finding {id}"),
+                    "restore the original finding in .cm/verdicts.json",
+                )]);
+            };
+            if origin.blocking {
+                let mut finding = origin.finding.clone();
+                finding.id.clone_from(id);
+                finding.at.clone_from(&answer.at);
+                block.findings.push(finding);
             }
         }
     }
@@ -1394,6 +1418,7 @@ pub fn record(
         return Ok(Outcome::refused(vec![Violation::review_card(
             relative(root, &card.path),
             &error,
+            "correct the report finding or round named in the error",
         )]));
     }
     let card_rel = relative(root, &card.path);
