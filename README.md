@@ -1084,8 +1084,10 @@ other line is `<id> | <type> | <origin> | <file:line> | <summary>`: the id is le
 and `_`, unique in the block; the type is `contract`, `guideline` or `taste`; the origin is
 `introduced`, `exposed` (an existing defect this change makes reachable or worse) or `inherited`;
 the place is `<path>:<line>`, `<path>:<start>-<end>`, or `-` for a finding outside any file; the
-summary is the rest of the line. A block with no finding lines is a review with no findings. Other
-fenced blocks may come before it.
+summary is the rest of the line. A `confirm:` line and `answer:` lines for findings open on the
+review card can come between `head:` and the finding lines ([Review cards](#review-cards)); they
+are answers, not findings. A block with no finding lines raises no new findings. Other fenced
+blocks may come before it.
 
 The verdict is computed: FIX REQUIRED iff a finding is `contract` and `introduced` or `exposed`.
 Those findings block; every other finding is a follow-up (`cm followups`). `.cm/verdicts.json`
@@ -1101,19 +1103,26 @@ Adding parts to a blocked step preserves the original block start.
 
 ### Review cards
 
-`cm review record` appends one round to `<step>/evidence/reviews/card-<PR>.md`, or `card.md`
-in the same folder before a PR is recorded. `cm brief` prints the card path, with all
-applicable paths for a multipart step. Use the card for fix and confirm rounds. Each
-round shows the head, findings and their status. A finding keeps its `R<n>.<id>`
-while open. Fix and dispute decisions appear in a later block.
+`cm review record` appends one round to `<step>/evidence/reviews/card-<owner>~<repo>-<n>.md`
+for the PR `https://github.com/<owner>/<repo>/pull/<n>` (owner and repo lowercased), or
+`card.md` in the same folder before a PR is recorded. The first PR of a step takes over the step's
+pre-PR history: an existing `card.md` stays where it is, bytes, ids and counted rounds unchanged,
+and later rounds for that PR append to it; pre-PR verdict rows without a card migrate into the
+first PR's card. A later PR starts its own card. `cm brief` prints the card each track's PR
+uses, with all applicable paths for a multipart step. Use the card for fix and confirm rounds.
+Each round shows the head, findings and their status: `open`, `fixed at <sha>`,
+`disputed: <reason>`, or `follow-up` for a non-blocking finding, which no answer addresses. A
+finding keeps its `R<n>.<id>`, the round that raised it, in every later round while open, and in
+every cm output that names it.
 
-Every report owes answers for the findings open in the last card round at an earlier
-head. Every reviewer at a given head uses the baseline from before its first
-recorded round, even if another reviewer has already answered those IDs. Findings raised at that head enter the
-baseline for later heads. If reviewers at one head disagree, an open answer wins.
-Add `confirm:` to the `cm-review` block before the answer lines. The card
-determines what is owed even when the marker is absent. Reports can also add
-ordinary finding lines.
+A report owes answers for the head's baseline, the findings open at the last card round before
+the head's first round, and for every finding still open on the card that an earlier head raised.
+It need not answer a finding another reviewer raised at its own head, but it may answer any
+finding open on the card. Each answer is appended to the round as submitted, with its location
+and status. Reviewers at one head can disagree: an open answer wins, so the finding stays open on
+the card, and later heads owe it, until a round at a later head closes it. Add `confirm:` to the
+`cm-review` block before the answer lines. The card determines what is owed even when the marker
+is absent. Reports can also add ordinary finding lines.
 
 ````markdown
 ```cm-review
@@ -1125,20 +1134,20 @@ answer: R1.F3 | src/lib.rs:182 | open
 ```
 ````
 
-An unanswered baseline ID refuses the report (`card-open-unanswered`). An answer
-to an ID outside the baseline gives `card-answer-unknown`. An open blocking answer
-computes FIX REQUIRED. The `-` location is available for new
-findings when no file applies. An answer requires a file and line.
+An unanswered owed ID refuses the report (`card-open-unanswered`). An answer to an ID neither in
+the baseline nor open on the card gives `card-answer-unknown`. An open blocking answer computes
+FIX REQUIRED. The `-` location is available for new findings when no file applies. An answer
+requires a file and line.
 
-The first record for a step with older verdicts recreates its rounds and findings
-from the recorded rows. Unresolved blocking findings enter the baseline. The
-card labels an unresolved non-blocking finding `follow-up`, and migration shows
-recorded closures for closed follow-ups. `.cm/verdicts.json` indexes each card by
-step and PR, with its path, round count, last head and checksum. It also holds the
-report and finding rows the merge gate reads. `cm review resolve` updates the
-original finding and its unresolved carried copies there. Confirm answers record
-card status in a later round. `cm lint` and `cm review record` refuse unreadable
-cards, changes to indexed bytes, missing rounds, and hand-appended rounds.
+The first record for a step with older verdicts recreates its rounds and findings from the
+recorded rows. Unresolved blocking findings stay open. The card labels a non-blocking finding
+`follow-up` and shows recorded closures for closed follow-ups. `.cm/verdicts.json` indexes each
+card by step and PR, with its path, round count, last head and checksum. It also holds the report
+and finding rows the merge gate reads. `cm review resolve <step> R<n>.<id>` resolves every
+unresolved occurrence of the finding, the original and each copy an open answer carried; it
+answers `resolve-done` only when none is left. Confirm answers record card status in a later
+round. `cm lint` and `cm review record` refuse unreadable cards, changes to indexed bytes,
+missing rounds, and hand-appended rounds.
 
 ### Rounds
 
@@ -1158,8 +1167,8 @@ Final ACCEPT reports and additional reviewers at an existing head can still be r
 An ordinary review round fails to converge when it has more blocking findings than the previous
 report from the same reviewer kind on the same PR and part. The first report in that scope converges; equal or
 falling counts converge. Counts use the report's original blocking findings, including findings
-later resolved. A finding marked fixed returning remains the reviewer's prose: cm does not
-track finding identity across reports.
+later resolved. A finding marked fixed that returns is answered `open` under its card id, and
+that open answer counts as one of the report's blocking findings.
 
 A non-converging round prints `converging: false` and journals the owner's ruling:
 

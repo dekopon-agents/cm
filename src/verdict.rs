@@ -1,5 +1,5 @@
 #![allow(deprecated)]
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -635,6 +635,14 @@ impl Recorded {
         format!("R{}", self.number)
     }
 
+    pub fn key(&self, logged: &Logged) -> String {
+        if is_id(&logged.finding.id) {
+            format!("{}.{}", self.id(), logged.finding.id)
+        } else {
+            logged.finding.id.clone()
+        }
+    }
+
     pub fn unresolved(&self) -> Vec<&Logged> {
         self.findings
             .iter()
@@ -940,6 +948,15 @@ fn step_pr(root: &Path, target: &Target, part: Option<&str>) -> Result<Option<St
 
 type StepCards = BTreeMap<Option<String>, Card>;
 
+fn first_pr(verdicts: &Verdicts, step: &str, pr: &Option<String>) -> Option<String> {
+    verdicts
+        .reviews
+        .iter()
+        .filter(|row| row.step == step && row.pr.is_some())
+        .min_by_key(|row| row.number)
+        .map_or_else(|| pr.clone(), |row| row.pr.clone())
+}
+
 fn new_card(root: &Path, step: &str, pr: Option<&str>) -> Result<Card, Violation> {
     let path = card::path(root, step, pr).map_err(|error| {
         Violation::review_card(
@@ -952,9 +969,9 @@ fn new_card(root: &Path, step: &str, pr: Option<&str>) -> Result<Card, Violation
     Ok(Card::new(path))
 }
 
-fn entry(number: u32, finding: &Finding, status: Status) -> Entry {
+fn entry(id: String, finding: &Finding, status: Status) -> Entry {
     Entry {
-        id: format!("R{number}.{}", finding.id),
+        id,
         kind: finding.kind,
         at: finding.at.clone(),
         summary: finding.summary.clone(),
@@ -1013,11 +1030,13 @@ fn load_step_cards(
     pr: &Option<String>,
     verdicts: &Verdicts,
 ) -> Result<StepCards, Violation> {
+    let first_pr = first_pr(verdicts, step, pr);
+    let bound = |pr: &Option<String>| pr.clone().or_else(|| first_pr.clone());
     let mut cards = StepCards::new();
     let mut paths = HashSet::new();
     for index in verdicts.cards.iter().filter(|index| index.step == step) {
         let card = Card::indexed(root, index)?;
-        if !paths.insert(card.path.clone()) || cards.insert(index.pr.clone(), card).is_some() {
+        if !paths.insert(card.path.clone()) || cards.insert(bound(&index.pr), card).is_some() {
             return Err(Violation::review_card(
                 index.path(),
                 &anyhow::anyhow!("duplicate card in the index"),
@@ -1028,12 +1047,13 @@ fn load_step_cards(
     let mut legacy: Vec<_> = verdicts
         .reviews
         .iter()
-        .filter(|row| row.step == step && !cards.contains_key(&row.pr))
+        .filter(|row| row.step == step && !cards.contains_key(&bound(&row.pr)))
         .collect();
     legacy.sort_by_key(|row| row.number);
     for row in legacy {
-        if !cards.contains_key(&row.pr) {
-            let card = new_card(root, step, row.pr.as_deref())?;
+        let key = bound(&row.pr);
+        if !cards.contains_key(&key) {
+            let card = new_card(root, step, key.as_deref())?;
             if !paths.insert(card.path.clone()) {
                 return Err(Violation::review_card(
                     relative(root, &card.path),
@@ -1041,7 +1061,7 @@ fn load_step_cards(
                     "reconcile the conflicting PR references in the step's verdict history",
                 ));
             }
-            cards.insert(row.pr.clone(), card);
+            cards.insert(key.clone(), card);
         }
         let capped = capped_reviewer(row.reviewer.as_deref()).map_err(|error| {
             history_refusal(
@@ -1075,17 +1095,19 @@ fn load_step_cards(
                 .map_err(|error| history_refusal(step, &error))?;
             }
         }
-        let card = cards.get_mut(&row.pr).unwrap();
-        let mut findings: Vec<_> = card.open().into_values().collect();
+        let card = cards.get_mut(&key).unwrap();
+        let mut findings = card.open();
         let unresolved = row.unresolved();
-        findings.extend(row.findings.iter().map(|logged| {
+        for logged in &row.findings {
             let status = if unresolved.contains(&logged) {
                 Status::Open
             } else {
                 resolution_status(logged)
             };
-            entry(row.number, &logged.finding, status)
-        }));
+            let id = row.key(logged);
+            findings.insert(id.clone(), entry(id, &logged.finding, status));
+        }
+        let findings = findings.into_values().collect();
         card.append(Round {
             number: row.number,
             head: row.head.clone(),
@@ -1122,16 +1144,21 @@ fn card_findings(
     step: &str,
     number: u32,
 ) -> Result<Vec<Entry>, Vec<Violation>> {
-    let mut baseline = card.baseline(&block.head);
-    let violations: Vec<_> = baseline
+    let baseline = card.baseline(&block.head);
+    let mut open = card.open();
+    let owed: BTreeSet<&String> = baseline
         .keys()
-        .filter(|id| !block.answers.contains_key(*id))
+        .chain(open.keys().filter(|id| !card.raised_at(id, &block.head)))
+        .collect();
+    let violations: Vec<_> = owed
+        .iter()
+        .filter(|id| !block.answers.contains_key(**id))
         .map(|id| Violation::card_open_unanswered(step, id))
         .chain(
             block
                 .answers
                 .keys()
-                .filter(|id| !baseline.contains_key(*id))
+                .filter(|id| !baseline.contains_key(*id) && !open.contains_key(*id))
                 .map(|id| Violation::card_answer_unknown(step, id)),
         )
         .collect();
@@ -1147,20 +1174,13 @@ fn card_findings(
             } else {
                 Status::Followup
             };
-            entry(number, finding, status)
+            entry(format!("R{number}.{}", finding.id), finding, status)
         })
         .collect();
-    let mut open = card.open();
-    let mut at_head = card.open_at(&block.head);
     for (id, answer) in &block.answers {
-        let mut entry = baseline.remove(id).unwrap();
+        let mut entry = open.get(id).or_else(|| baseline.get(id)).cloned().unwrap();
         entry.at.clone_from(&answer.at);
         entry.status.clone_from(&answer.status);
-        if answer.status != Status::Open
-            && let Some(earlier_open) = at_head.remove(id)
-        {
-            entry = earlier_open;
-        }
         open.insert(id.clone(), entry);
         if answer.status == Status::Open {
             let (round, finding) = id.split_once('.').unwrap();
@@ -1209,7 +1229,7 @@ fn save_record(
             if let Some(row) = verdicts
                 .cards
                 .iter_mut()
-                .find(|row| row.step == step && row.pr == *pr)
+                .find(|row| row.path() == index.path())
             {
                 *row = index;
             } else {
@@ -1554,13 +1574,13 @@ pub fn record(
         .findings
         .iter()
         .filter(|logged| logged.blocking)
-        .map(|logged| format!("{id}.{}", logged.finding.id))
+        .map(|logged| recorded.key(logged))
         .collect();
     let followups: Vec<String> = recorded
         .findings
         .iter()
         .filter(|logged| !logged.blocking)
-        .map(|logged| format!("{id}.{}", logged.finding.id))
+        .map(|logged| recorded.key(logged))
         .collect();
     verdicts.reviews.push(recorded);
     save_record(root, &mut verdicts, &full, &cards, &copy)?;
@@ -1837,30 +1857,53 @@ fn by_of(root: &Path, text: &str, path: &Path) -> Result<By, String> {
     ))
 }
 
-/// `R<n>.<id>` names one review's finding; a bare `<id>` the step's latest review holding it.
-fn find<'a>(
-    verdicts: &'a mut Verdicts,
+/// `R<n>.<id>` names one finding and every copy carried from it; a bare `<id>` the latest holding it.
+fn find(
+    verdicts: &Verdicts,
     step: Option<&str>,
     id: &str,
-) -> Option<(String, &'a mut Logged)> {
-    let (number, bare) = match id.split_once('.') {
-        Some((review, bare)) => (Some(review.strip_prefix('R')?.parse::<u32>().ok()?), bare),
-        None => (None, id),
+) -> Option<(String, Vec<(usize, usize)>)> {
+    let mut id = id;
+    while let Some((round, rest)) = id.split_once('.')
+        && rest.contains('.')
+        && round
+            .strip_prefix('R')
+            .is_some_and(|number| number.parse::<u32>().is_ok())
+    {
+        id = rest;
+    }
+    let in_step = |review: &&Recorded| step.is_none_or(|step| review.step == step);
+    let key = if id.contains('.') {
+        id.to_owned()
+    } else {
+        verdicts
+            .reviews
+            .iter()
+            .rev()
+            .filter(in_step)
+            .find_map(|review| {
+                review
+                    .findings
+                    .iter()
+                    .find(|logged| logged.finding.id == id)
+                    .map(|logged| review.key(logged))
+            })?
     };
-    let review = verdicts.reviews.iter_mut().rev().find(|review| {
-        step.is_none_or(|step| review.step == step)
-            && number.is_none_or(|number| review.number == number)
-            && review
+    let occurrences: Vec<_> = verdicts
+        .reviews
+        .iter()
+        .enumerate()
+        .filter(|(_, review)| in_step(review))
+        .flat_map(|(i, review)| {
+            review
                 .findings
                 .iter()
-                .any(|logged| logged.finding.id == bare)
-    })?;
-    let key = format!("{}.{bare}", review.id());
-    let logged = review
-        .findings
-        .iter_mut()
-        .find(|logged| logged.finding.id == bare)?;
-    Some((key, logged))
+                .enumerate()
+                .filter(|(_, logged)| review.key(logged) == key)
+                .map(move |(j, _)| (i, j))
+        })
+        .collect();
+    (!occurrences.is_empty()).then_some((key, occurrences))
 }
 
 pub fn resolve(
@@ -1888,7 +1931,7 @@ pub fn resolve(
         }
     };
     let now = host.now();
-    let Some((key, logged)) = find(&mut verdicts, Some(&full), id) else {
+    let Some((key, occurrences)) = find(&verdicts, Some(&full), id) else {
         violations.push(Violation::new(
             &full,
             "finding-unknown",
@@ -1896,14 +1939,28 @@ pub fn resolve(
         ));
         return Ok(Outcome::refused(violations));
     };
-    if !logged.blocking {
+    let blocking: Vec<_> = occurrences
+        .into_iter()
+        .filter(|&(i, j)| verdicts.reviews[i].findings[j].blocking)
+        .collect();
+    if blocking.is_empty() {
         violations.push(Violation::new(
             &full,
             "resolve-not-blocking",
             format!("{key} is a follow-up, not a blocking finding; close it with `cm followups close {key} --by …`"),
         ));
     }
-    if let Some(done) = &logged.resolution {
+    let outstanding: Vec<_> = blocking
+        .iter()
+        .copied()
+        .filter(|&(i, j)| verdicts.reviews[i].findings[j].resolution.is_none())
+        .collect();
+    if let Some(done) = blocking
+        .iter()
+        .rev()
+        .find_map(|&(i, j)| verdicts.reviews[i].findings[j].resolution.as_ref())
+        .filter(|_| outstanding.is_empty())
+    {
         violations.push(Violation::new(
             &full,
             "resolve-done",
@@ -1917,27 +1974,8 @@ pub fn resolve(
         at: instant(now),
         by: by.clone(),
     };
-    let canonical = if is_id(&logged.finding.id) {
-        key.as_str()
-    } else {
-        &logged.finding.id
-    }
-    .to_owned();
-    logged.resolution = Some(resolution.clone());
-    let (source, source_id) = canonical.split_once('.').unwrap();
-    for review in verdicts
-        .reviews
-        .iter_mut()
-        .filter(|review| review.step == full)
-    {
-        let original = review.id() == source;
-        for logged in &mut review.findings {
-            if logged.resolution.is_none()
-                && (logged.finding.id == canonical || (original && logged.finding.id == source_id))
-            {
-                logged.resolution = Some(resolution.clone());
-            }
-        }
+    for (i, j) in outstanding {
+        verdicts.reviews[i].findings[j].resolution = Some(resolution.clone());
     }
     save(root, &verdicts)?;
     let journal = journal_line(
@@ -1958,7 +1996,7 @@ pub fn resolve(
 
 fn followup_json(review: &Recorded, logged: &Logged) -> Value {
     json!({
-        "id": format!("{}.{}", review.id(), logged.finding.id),
+        "id": review.key(logged),
         "step": review.step,
         "pr": review.pr,
         "head": review.head,
@@ -2022,13 +2060,12 @@ pub fn followups(root: &Path, epoch: bool) -> Result<Outcome> {
                     == *repo
             }) {
                 outcome.line(format!(
-                    "- [ ] `{}` ({}, {}): {} — {}.{}, {} {}",
+                    "- [ ] `{}` ({}, {}): {} — {}, {} {}",
                     logged.finding.at,
                     logged.finding.kind.name(),
                     logged.finding.origin.name(),
                     logged.finding.summary,
-                    review.id(),
-                    logged.finding.id,
+                    review.key(logged),
                     review.step,
                     pr_short(review.pr.as_deref()),
                 ));
@@ -2042,9 +2079,8 @@ pub fn followups(root: &Path, epoch: bool) -> Result<Outcome> {
                 |closed| format!("closed ({})", closed.by),
             );
             outcome.line(format!(
-                "{}.{} {status} {} {} {}/{} {} — {}",
-                review.id(),
-                logged.finding.id,
+                "{} {status} {} {} {}/{} {} — {}",
+                review.key(logged),
                 review.step,
                 pr_short(review.pr.as_deref()),
                 logged.finding.kind.name(),
@@ -2081,9 +2117,9 @@ pub fn close_followup(host: &dyn Host, root: &Path, id: &str, by: &str) -> Resul
         }
     };
     let now = host.now();
-    let Some((key, logged)) = id
+    let Some((key, occurrences)) = id
         .contains('.')
-        .then(|| find(&mut verdicts, None, id))
+        .then(|| find(&verdicts, None, id))
         .flatten()
     else {
         violations.push(Violation::new(
@@ -2093,6 +2129,8 @@ pub fn close_followup(host: &dyn Host, root: &Path, id: &str, by: &str) -> Resul
         ));
         return Ok(Outcome::refused(violations));
     };
+    let (i, j) = occurrences[0];
+    let logged = &mut verdicts.reviews[i].findings[j];
     if logged.blocking {
         violations.push(Violation::new(
             VERDICTS,
@@ -2213,9 +2251,19 @@ pub fn brief(root: &Path, target: &Target) -> Result<Outcome> {
         } else {
             step.parts.values().collect()
         };
+        let verdicts = load(root)?;
         for track in tracks {
-            let card = card::path(root, &full, track.evidence.pr.as_deref())?;
-            let rel = relative(root, &card);
+            let pr = &track.evidence.pr;
+            let first = first_pr(&verdicts, &full, pr);
+            let bound = |pr: &Option<String>| pr.clone().or_else(|| first.clone());
+            let rel = match verdicts
+                .cards
+                .iter()
+                .find(|index| index.step == full && bound(&index.pr) == bound(pr))
+            {
+                Some(index) => index.path().to_owned(),
+                None => relative(root, &card::path(root, &full, bound(pr).as_deref())?),
+            };
             if !cards.contains(&rel) {
                 cards.push(rel);
             }
@@ -2554,7 +2602,7 @@ fn review_gap(
             review
                 .unresolved()
                 .into_iter()
-                .map(move |logged| format!("{}.{}", review.id(), logged.finding.id))
+                .map(move |logged| review.key(logged))
         })
         .collect();
     if !open.is_empty() {

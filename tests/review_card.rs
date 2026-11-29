@@ -13,7 +13,7 @@ mod fixture;
 
 const STEP: &str = "01-a/unit/build";
 const PR: &str = "https://github.com/o/r/pull/7";
-const CARD: &str = "01-a/unit/build/evidence/reviews/card-7.md";
+const CARD: &str = "01-a/unit/build/evidence/reviews/card-o~r-7.md";
 const LEDGER: &str = ".cm/verdicts.json";
 
 fn campaign(pr: Option<&str>) -> fixture::Campaign {
@@ -71,6 +71,17 @@ fn record(root: &Path, name: &str, head: &str, body: &str, reviewer: &str) -> (O
     )
 }
 
+fn set_pr(root: &Path, pr: &str) {
+    let dir = root.join("01-a/unit");
+    let mut unit = store::load_unit(&dir).unwrap();
+    unit.steps.get_mut("build").unwrap().track.evidence.pr = Some(pr.into());
+    commands::write_unit(&dir, &unit).unwrap();
+}
+
+fn card_of(pr: &str) -> String {
+    format!("{STEP}/evidence/reviews/{pr}")
+}
+
 fn ok(result: (Output, Value)) -> Value {
     assert!(result.0.status.success(), "{}", result.1);
     result.1
@@ -91,7 +102,7 @@ fn rules(result: &(Output, Value)) -> Vec<&str> {
 }
 
 #[test]
-fn rounds_answer_the_earlier_head_baseline() {
+fn a_report_owes_the_baseline_and_earlier_head_ids_and_may_answer_any_open_id() {
     let campaign = campaign(Some(PR));
     let root = &campaign.root;
     store::write_json(
@@ -134,6 +145,13 @@ fn rounds_answer_the_earlier_head_baseline() {
     use Expected::{Recorded, Refused};
     let cases = [
         (
+            "same head as the raising round may answer its id",
+            "abcdef0",
+            "confirm:\nanswer: R1.F1 | src/lib.rs:20 | open\n",
+            "sol",
+            Recorded("FIX REQUIRED", &["R1.F1 | contract | src/lib.rs:20 | open"]),
+        ),
+        (
             "missing marker",
             "abcdef1",
             "",
@@ -160,7 +178,7 @@ fn rounds_answer_the_earlier_head_baseline() {
                 "FIX REQUIRED",
                 &[
                     "R1.F1 | contract | src/lib.rs:21 | fixed at abcdef1",
-                    "R3.F1 | contract | src/main.rs:11 | open",
+                    "R4.F1 | contract | src/main.rs:11 | open",
                 ],
             ),
         ),
@@ -173,7 +191,24 @@ fn rounds_answer_the_earlier_head_baseline() {
                 "FIX REQUIRED",
                 &[
                     "R1.F1 | contract | src/lib.rs:22 | open",
-                    "R3.F1 | contract | src/main.rs:11 | open",
+                    "R4.F1 | contract | src/main.rs:11 | open",
+                ],
+            ),
+        ),
+        (
+            "same head, a second reviewer answers an id raised at the head",
+            "abcdef1",
+            concat!(
+                "confirm:\n",
+                "answer: R1.F1 | src/lib.rs:22 | open\n",
+                "answer: R4.F1 | src/main.rs:14 | open\n",
+            ),
+            "sol",
+            Recorded(
+                "FIX REQUIRED",
+                &[
+                    "R1.F1 | contract | src/lib.rs:22 | open",
+                    "R4.F1 | contract | src/main.rs:14 | open",
                 ],
             ),
         ),
@@ -188,8 +223,8 @@ fn rounds_answer_the_earlier_head_baseline() {
             Recorded(
                 "ACCEPT",
                 &[
-                    "R1.F1 | contract | src/lib.rs:22 | open",
-                    "R3.F1 | contract | src/main.rs:11 | open",
+                    "R1.F1 | contract | src/lib.rs:23 | fixed at abcdef1",
+                    "R4.F1 | contract | src/main.rs:14 | open",
                 ],
             ),
         ),
@@ -209,7 +244,7 @@ fn rounds_answer_the_earlier_head_baseline() {
             "abcdef2",
             concat!(
                 "confirm:\n",
-                "answer: R3.F1 | src/main.rs:12 | fixed at abcdef2\n",
+                "answer: R4.F1 | src/main.rs:12 | fixed at abcdef2\n",
             ),
             "sol",
             Refused("card-open-unanswered", "R1.F1"),
@@ -220,14 +255,14 @@ fn rounds_answer_the_earlier_head_baseline() {
             concat!(
                 "confirm:\n",
                 "answer: R1.F1 | src/lib.rs:25 | fixed at abcdef2\n",
-                "answer: R3.F1 | src/main.rs:12 | disputed: this branch already handles it\n",
+                "answer: R4.F1 | src/main.rs:12 | disputed: this branch already handles it\n",
             ),
             "sol",
             Recorded(
                 "ACCEPT",
                 &[
                     "R1.F1 | contract | src/lib.rs:25 | fixed at abcdef2",
-                    "R3.F1 | contract | src/main.rs:12 | disputed: this branch already handles it",
+                    "R4.F1 | contract | src/main.rs:12 | disputed: this branch already handles it",
                 ],
             ),
         ),
@@ -237,10 +272,10 @@ fn rounds_answer_the_earlier_head_baseline() {
             concat!(
                 "confirm:\n",
                 "answer: R1.F1 | src/lib.rs:26 | fixed at abcdef1\n",
-                "answer: R3.F1 | src/main.rs:13 | fixed at abcdef1\n",
+                "answer: R4.F1 | src/main.rs:13 | fixed at abcdef1\n",
             ),
             "sol",
-            Refused("card-answer-unknown", "R3.F1"),
+            Refused("card-answer-unknown", "R4.F1"),
         ),
     ];
 
@@ -286,7 +321,7 @@ fn rounds_answer_the_earlier_head_baseline() {
     ));
     assert_eq!(read(root, CARD), card);
     let ledger: Value = serde_json::from_str(&read(root, LEDGER)).unwrap();
-    for index in [0, 3] {
+    for index in [0, 2, 4, 5] {
         assert_eq!(
             ledger["reviews"][index]["findings"][0]["resolution"]["by"]["commit"],
             "abcdef2"
@@ -338,7 +373,7 @@ fn lint_refuses_an_indexed_card_with_changed_history_or_an_unrecorded_tail() {
 }
 
 #[test]
-fn migration_uses_logged_findings_and_carries_the_step_cap_across_cards() {
+fn migration_uses_logged_findings_and_carries_the_step_cap_into_the_bound_card() {
     let campaign = campaign(None);
     let root = &campaign.root;
     let old_card = format!("{STEP}/evidence/reviews/card.md");
@@ -381,10 +416,7 @@ fn migration_uses_logged_findings_and_carries_the_step_cap_across_cards() {
     assert_eq!(migrated.matches("R1.F1 | contract").count(), 3);
     assert!(migrated.contains("stored finding"));
 
-    let dir = root.join("01-a/unit");
-    let mut unit = store::load_unit(&dir).unwrap();
-    unit.steps.get_mut("build").unwrap().track.evidence.pr = Some(PR.into());
-    commands::write_unit(&dir, &unit).unwrap();
+    set_pr(root, PR);
 
     let mut ledger: Value = serde_json::from_str(&read(root, LEDGER)).unwrap();
     for row in ledger["reviews"].as_array_mut().unwrap() {
@@ -409,9 +441,21 @@ fn migration_uses_logged_findings_and_carries_the_step_cap_across_cards() {
             "Continue.",
         ],
     ));
-    ok(record(root, "fourth", "abcdef3", "", "claude"));
-    assert!(read(root, CARD).contains("## R4 @abcdef3"));
-    assert_eq!(read(root, &old_card), migrated);
+    ok(record(
+        root,
+        "fourth",
+        "abcdef3",
+        "confirm:\nanswer: R1.F1 | src/lib.rs:10 | fixed at abcdef3\n",
+        "claude",
+    ));
+    let bound = read(root, &old_card);
+    assert!(
+        bound
+            .strip_prefix(&migrated)
+            .unwrap()
+            .starts_with("## R4 @abcdef3")
+    );
+    assert!(!root.join(CARD).exists());
 }
 
 #[test]
@@ -461,4 +505,250 @@ fn a_failed_index_write_leaves_the_card_and_report_ready_for_retry() {
     ok(record(root, "second", "abcdef1", "", "claude"));
     assert!(read(root, CARD).starts_with(&first));
     assert_eq!(read(root, CARD).matches("## R").count(), 2);
+}
+
+#[test]
+fn a_carried_finding_keeps_its_card_id_in_output_lookup_and_resolve() {
+    let campaign = campaign(Some(PR));
+    let root = &campaign.root;
+    ok(record(
+        root,
+        "first",
+        "abcdef0",
+        concat!(
+            "F1 | contract | introduced | src/lib.rs:1 | defect\n",
+            "F2 | guideline | introduced | src/lib.rs:2 | follow-up\n",
+        ),
+        "astra",
+    ));
+    ok(cli(
+        root,
+        &["review", "resolve", STEP, "R1.F1", "--by", "abcdef1"],
+    ));
+    fs::write(
+        root.join("reopen.md"),
+        "```cm-review\nhead: abcdef1\nconfirm:\nanswer: R1.F1 | src/lib.rs:3 | open\n```\n",
+    )
+    .unwrap();
+
+    let resolve = |id| vec!["review", "resolve", STEP, id, "--by", "abcdef2"];
+    type Expected<'a> = Result<(&'a str, Value), &'a str>;
+    let cases: [(&str, Vec<&str>, Expected); 5] = [
+        (
+            "record output",
+            vec![
+                "review",
+                "record",
+                STEP,
+                "reopen.md",
+                "--reviewer",
+                "claude",
+            ],
+            Ok(("/blocking", json!(["R1.F1"]))),
+        ),
+        (
+            "follow-up listing",
+            vec!["followups"],
+            Ok(("/followups/0/id", json!("R1.F2"))),
+        ),
+        (
+            "resolve finds the carried occurrence",
+            resolve("R1.F1"),
+            Ok(("/id", json!("R1.F1"))),
+        ),
+        (
+            "every occurrence is resolved",
+            resolve("R1.F1"),
+            Err("resolve-done"),
+        ),
+        (
+            "a review-qualified spelling names the same finding",
+            resolve("R2.R1.F1"),
+            Err("resolve-done"),
+        ),
+    ];
+    for (name, args, expected) in cases {
+        let result = cli(root, &args);
+        match expected {
+            Ok((pointer, value)) => assert_eq!(ok(result).pointer(pointer), Some(&value), "{name}"),
+            Err(rule) => assert_eq!(rules(&result), [rule], "{name}"),
+        }
+    }
+    let ledger: Value = serde_json::from_str(&read(root, LEDGER)).unwrap();
+    for review in ledger["reviews"].as_array().unwrap() {
+        assert!(review["findings"][0]["resolution"].is_object(), "{review}");
+    }
+}
+
+#[test]
+fn a_submitted_answer_is_appended_as_submitted_and_open_wins_at_its_head() {
+    for status in [
+        "open",
+        "fixed at abcdef1",
+        "disputed: the caller validates it",
+    ] {
+        let campaign = campaign(Some(PR));
+        let root = &campaign.root;
+        ok(record(
+            root,
+            "first",
+            "abcdef0",
+            "F1 | contract | introduced | src/lib.rs:1 | defect\n",
+            "astra",
+        ));
+        ok(record(
+            root,
+            "open",
+            "abcdef1",
+            "confirm:\nanswer: R1.F1 | src/lib.rs:2 | open\n",
+            "claude",
+        ));
+        let before = read(root, CARD);
+        ok(record(
+            root,
+            "submitted",
+            "abcdef1",
+            &format!("confirm:\nanswer: R1.F1 | src/lib.rs:3 | {status}\n"),
+            "sol",
+        ));
+        let card = read(root, CARD);
+        let added = card.strip_prefix(&before).unwrap();
+        assert!(
+            added.contains(&format!("- R1.F1 | contract | src/lib.rs:3 | {status}\n")),
+            "{status}: {added}"
+        );
+        let next = record(root, "next", "abcdef2", "confirm:\n", "sol");
+        assert_eq!(rules(&next), ["card-open-unanswered"], "{status}");
+    }
+}
+
+#[test]
+fn the_first_pr_inherits_pre_pr_review_history_once() {
+    const LATER: &str = "https://github.com/o/r/pull/8";
+    let pre_pr = card_of("card.md");
+    let first_pr = card_of("card-o~r-7.md");
+    let cases = [
+        ("recorded card", true, &pre_pr),
+        ("legacy rows", false, &first_pr),
+    ];
+    for (name, recorded, history) in cases {
+        let campaign = campaign(None);
+        let root = &campaign.root;
+        if recorded {
+            ok(record(
+                root,
+                "first",
+                "abcdef0",
+                "F1 | contract | introduced | src/lib.rs:1 | defect\n",
+                "astra",
+            ));
+        } else {
+            store::write_json(
+                &root.join(LEDGER),
+                &json!({"reviews": [{
+                    "number": 1, "at": "2026-11-29T00:00Z", "step": STEP,
+                    "reviewer": "astra", "head": "abcdef0", "verdict": "fix-required",
+                    "report": "missing-report.md",
+                    "findings": [{"id": "F1", "type": "contract", "origin": "introduced",
+                                  "at": "src/lib.rs:1", "summary": "defect", "blocking": true}]
+                }]}),
+            )
+            .unwrap();
+        }
+        let before = fs::read_to_string(root.join(history)).unwrap_or_default();
+        set_pr(root, PR);
+        let brief = || ok(cli(root, &["brief", STEP]))["review_cards"].clone();
+        assert_eq!(brief(), json!([history]), "{name}");
+
+        let unanswered = record(root, "empty", "abcdef1", "confirm:\n", "claude");
+        assert_eq!(rules(&unanswered), ["card-open-unanswered"], "{name}");
+        let answered = ok(record(
+            root,
+            "answered",
+            "abcdef1",
+            "confirm:\nanswer: R1.F1 | src/lib.rs:2 | fixed at abcdef1\n",
+            "claude",
+        ));
+        assert_eq!(answered["card"], json!(history), "{name}");
+        let card = read(root, history);
+        assert!(card.starts_with(&before), "{name}");
+        assert_eq!(card.matches("## R").count(), 2, "{name}");
+        assert_eq!(card.matches("Capped round: yes").count(), 2, "{name}");
+        for other in [&pre_pr, &first_pr]
+            .into_iter()
+            .filter(|path| *path != history)
+        {
+            assert!(!root.join(other).exists(), "{name}: {other}");
+        }
+        let ledger: Value = serde_json::from_str(&read(root, LEDGER)).unwrap();
+        assert_eq!(
+            ledger["cards"],
+            json!([{"step": STEP, "pr": PR, "card": history, "rounds": 2,
+                    "head": "abcdef1", "sha256": ledger["cards"][0]["sha256"]}]),
+            "{name}"
+        );
+        assert_eq!(brief(), json!([history]), "{name}");
+        ok(cli(root, &["lint"]));
+
+        set_pr(root, LATER);
+        let later = ok(record(root, "later", "abcdef2", "", "claude"));
+        assert_eq!(later["card"], json!(card_of("card-o~r-8.md")), "{name}");
+        assert_eq!(read(root, history), card, "{name}");
+        ok(cli(root, &["lint"]));
+    }
+}
+
+#[test]
+fn card_files_are_named_by_the_repository_qualified_pr() {
+    let cases = [
+        ("https://github.com/o/r/pull/7", "card-o~r-7.md"),
+        ("https://github.com/o/other/pull/7", "card-o~other-7.md"),
+        ("https://github.com/o.r/x/pull/7", "card-o.r~x-7.md"),
+        ("https://github.com/o/r.x/pull/7", "card-o~r.x-7.md"),
+        ("https://github.com/O/R/pull/8", "card-o~r-8.md"),
+    ];
+
+    let live = campaign(None);
+    let root = &live.root;
+    for (index, (pr, card)) in cases.iter().enumerate() {
+        set_pr(root, pr);
+        let head = format!("abcdef{index}");
+        assert_eq!(
+            ok(cli(root, &["brief", STEP]))["review_cards"],
+            json!([card_of(card)]),
+            "{pr}"
+        );
+        let recorded = ok(record(root, &format!("r{index}"), &head, "", "sol"));
+        assert_eq!(recorded["card"], json!(card_of(card)), "{pr}");
+        assert!(
+            read(root, &card_of(card)).contains(&format!("@{head}")),
+            "{pr}"
+        );
+    }
+    ok(cli(root, &["lint"]));
+    let ledger: Value = serde_json::from_str(&read(root, LEDGER)).unwrap();
+    assert_eq!(ledger["cards"].as_array().unwrap().len(), cases.len());
+
+    let legacy = campaign(Some(cases[0].0));
+    let root = &legacy.root;
+    let rows: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (pr, _))| {
+            json!({
+                "number": index + 1, "at": "2026-11-29T00:00Z", "step": STEP, "pr": pr,
+                "reviewer": "sol", "head": format!("abcdef{index}"), "verdict": "accept",
+                "report": "missing-report.md"
+            })
+        })
+        .collect();
+    store::write_json(&root.join(LEDGER), &json!({ "reviews": rows })).unwrap();
+    ok(record(root, "migrate", "abcdef9", "", "sol"));
+    for (index, (pr, card)) in cases.iter().enumerate() {
+        assert!(
+            read(root, &card_of(card)).contains(&format!("## R{} @abcdef{index}", index + 1)),
+            "{pr}"
+        );
+    }
+    ok(cli(root, &["lint"]));
 }

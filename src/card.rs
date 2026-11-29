@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::commands::is_pr_url;
+use crate::forge::GithubRepo;
 use crate::ledger::evidence_dir;
 use crate::outcome::{Next, Violation};
 use crate::state::same_commit;
@@ -40,9 +42,16 @@ pub(crate) fn path(root: &Path, step: &str, pr: Option<&str>) -> Result<PathBuf>
                 .rsplit('/')
                 .next()
                 .and_then(|number| number.parse::<u64>().ok())
-                .filter(|number| *number != 0)
-                .with_context(|| format!("cannot name the card for PR {pr:?}"))?;
-            format!("card-{number}.md")
+                .filter(|number| *number != 0);
+            let (Some(repo), Some(number)) =
+                (GithubRepo::of_pr(pr).filter(|_| is_pr_url(pr)), number)
+            else {
+                bail!("cannot name the card for PR {pr:?}");
+            };
+            format!(
+                "card-{}-{number}.md",
+                repo.to_string().to_ascii_lowercase().replace('/', "~")
+            )
         }
         None => "card.md".into(),
     };
@@ -327,7 +336,12 @@ impl Card {
                 "restore the matching card index entry in .cm/verdicts.json",
             )
         };
-        let path = path(root, &index.step, index.pr.as_deref()).map_err(bad_index)?;
+        let unbound = path(root, &index.step, None).map_err(bad_index)?;
+        let path = if index.pr.is_some() && relative(root, &unbound) == index.card {
+            unbound
+        } else {
+            path(root, &index.step, index.pr.as_deref()).map_err(bad_index)?
+        };
         if relative(root, &path) != index.card {
             return Err(bad_index(anyhow::anyhow!(
                 "the index names an unexpected path"
@@ -380,28 +394,40 @@ impl Card {
             .iter()
             .position(|round| same_commit(&round.head, head))
             .unwrap_or(self.rounds.len());
-        Self::open_in(self.rounds[..first].last())
-    }
-
-    pub(crate) fn open_at(&self, head: &str) -> BTreeMap<String, Entry> {
-        Self::open_in(
-            self.rounds
-                .iter()
-                .rfind(|round| same_commit(&round.head, head)),
-        )
+        Self::open_after(&self.rounds[..first])
     }
 
     pub(crate) fn open(&self) -> BTreeMap<String, Entry> {
-        Self::open_in(self.rounds.last())
+        Self::open_after(&self.rounds)
     }
 
-    fn open_in(round: Option<&Round>) -> BTreeMap<String, Entry> {
-        round
-            .into_iter()
-            .flat_map(|round| &round.findings)
-            .filter(|entry| entry.status == Status::Open)
-            .map(|entry| (entry.id.clone(), entry.clone()))
-            .collect()
+    pub(crate) fn raised_at(&self, id: &str, head: &str) -> bool {
+        self.rounds
+            .iter()
+            .find(|round| Some(round.number) == id_round(id))
+            .is_some_and(|round| same_commit(&round.head, head))
+    }
+
+    fn open_after(rounds: &[Round]) -> BTreeMap<String, Entry> {
+        let mut open = BTreeMap::new();
+        let mut head: Option<&str> = None;
+        for round in rounds {
+            let same_head = head.is_some_and(|head| same_commit(head, &round.head));
+            open = round
+                .findings
+                .iter()
+                .filter(|entry| {
+                    entry.status == Status::Open || (same_head && open.contains_key(&entry.id))
+                })
+                .map(|entry| {
+                    let mut entry = entry.clone();
+                    entry.status = Status::Open;
+                    (entry.id.clone(), entry)
+                })
+                .collect();
+            head = Some(&round.head);
+        }
+        open
     }
 
     pub(crate) fn append(&mut self, round: Round) -> Result<()> {

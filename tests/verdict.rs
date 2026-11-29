@@ -5033,7 +5033,7 @@ fn reviewer_classification_is_required_for_history_and_incoming_records() {
                 let mut legacy = serde_json::to_value(&verdicts).unwrap();
                 legacy.as_object_mut().unwrap().remove("cards");
                 store::write_json(&path, &legacy).unwrap();
-                fs::remove_file(c.root.join(STEP).join("evidence/reviews/card-7.md")).unwrap();
+                fs::remove_file(c.root.join(STEP).join("evidence/reviews/card-o~r-7.md")).unwrap();
             }
             if capped.is_none() {
                 file_review_question(&host, &c, STEP);

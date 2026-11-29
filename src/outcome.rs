@@ -418,7 +418,7 @@ impl Violation {
         Self::refuse(
             step,
             "card-open-unanswered",
-            format!("the report has no answer for open baseline finding {id}"),
+            format!("the report has no answer for owed open finding {id}"),
             Next::settled(format!(
                 "add an answer for {id} with a file:line and status"
             )),
@@ -429,8 +429,8 @@ impl Violation {
         Self::refuse(
             step,
             "card-answer-unknown",
-            format!("finding {id} is not open in the review card baseline"),
-            Next::settled("answer only IDs open at the last earlier head on the review card"),
+            format!("finding {id} is neither in the head's baseline nor open on the review card"),
+            Next::settled("answer only IDs open on the review card or in the head's baseline"),
         )
     }
 
