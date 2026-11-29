@@ -1,6 +1,8 @@
+#![allow(deprecated)]
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -8,8 +10,9 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::attempt::{Drivers, remote_turn, turn_began};
-use crate::commands::shell_word;
-use crate::forge::{GithubRepo, MergeableState, TagName};
+use crate::commands::{check_release_pr, is_pr_url, shell_word};
+use crate::evidence::{ReviewRange, RustComparison};
+use crate::forge::{Forge, GithubRepo, MergeableState, TagName};
 use crate::limits;
 use crate::lint::unit_dirs;
 use crate::outcome::{Outcome, Violation};
@@ -43,6 +46,74 @@ pub fn track<'a>(units: &'a Units, target: &str) -> Option<&'a Track> {
         Some((name, part)) => step(units, name)?.parts.get(part),
         None => step(units, target).map(|step| &step.track),
     }
+}
+
+const NEAREST: usize = 5;
+
+pub(crate) fn nearest(units: &Units, text: &str, with_step: bool) -> Vec<String> {
+    let text = text.trim_matches('/');
+    let ranked = |ids: Vec<String>| {
+        let mut ids: Vec<(usize, String)> = ids
+            .into_iter()
+            .map(|id| (distance(&id, text), id))
+            .collect();
+        ids.sort();
+        ids
+    };
+    let declared = units
+        .iter()
+        .flat_map(|(unit, state)| {
+            (!with_step)
+                .then(|| unit.clone())
+                .into_iter()
+                .chain(state.steps.keys().map(move |step| format!("{unit}/{step}")))
+        })
+        .collect();
+    let close: Vec<String> = ranked(declared)
+        .into_iter()
+        .take_while(|(edits, _)| *edits <= 2)
+        .map(|(_, id)| id)
+        .take(NEAREST)
+        .collect();
+    if !close.is_empty() {
+        return close;
+    }
+    let mut parts = text.split('/');
+    let (Some(area), Some(unit)) = (parts.next(), parts.next()) else {
+        return Vec::new();
+    };
+    let unit = format!("{area}/{unit}");
+    let Some(state) = units.get(&unit) else {
+        return Vec::new();
+    };
+    ranked(
+        state
+            .steps
+            .keys()
+            .map(|step| format!("{unit}/{step}"))
+            .collect(),
+    )
+    .into_iter()
+    .map(|(_, id)| id)
+    .take(NEAREST)
+    .collect()
+}
+
+pub(crate) fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1)
+                .min(row[j] + 1)
+                .min(diagonal + usize::from(x != *y));
+            diagonal = above;
+        }
+    }
+    row[b.len()]
 }
 
 pub struct Gate {
@@ -594,7 +665,7 @@ fn steps(units: &Units) -> impl Iterator<Item = (String, &Step)> {
     })
 }
 
-fn active_attempt(step: &Step) -> Option<&Attempt> {
+pub(crate) fn active_attempt(step: &Step) -> Option<&Attempt> {
     step.attempt.as_ref().filter(|attempt| {
         attempt.ended.is_none() && matches!(step.track.resting(), Phase::Launched | Phase::PrOpen)
     })
@@ -693,12 +764,18 @@ enum ActionKind {
     EarlierCoordinator,
     LaunchableNotLaunched,
     AttemptEnded,
+    Undispatched,
+    Unreconciled,
+    AttachPr,
+    WorkerPrAmbiguous,
     MergedUnreleased,
     UnblockNow,
     ExpiredWatch,
     MergeReady,
     StaleBlock,
     ReleasedUndeployed,
+    LanePaused,
+    ContextOver,
 }
 
 impl From<ActionKind> for &'static str {
@@ -711,12 +788,18 @@ impl From<ActionKind> for &'static str {
             ActionKind::EarlierCoordinator => "earlier-coordinator",
             ActionKind::LaunchableNotLaunched => "launchable-not-launched",
             ActionKind::AttemptEnded => "attempt-ended",
+            ActionKind::Undispatched => "undispatched",
+            ActionKind::Unreconciled => "unreconciled",
+            ActionKind::AttachPr => "attach-pr",
+            ActionKind::WorkerPrAmbiguous => "worker-pr-ambiguous",
             ActionKind::MergedUnreleased => "merged-unreleased",
             ActionKind::UnblockNow => "unblock-now",
             ActionKind::ExpiredWatch => "expired-watch",
             ActionKind::MergeReady => "merge-ready",
             ActionKind::StaleBlock => "stale-block",
             ActionKind::ReleasedUndeployed => "released-undeployed",
+            ActionKind::LanePaused => "lane-paused",
+            ActionKind::ContextOver => "context-over",
         }
     }
 }
@@ -731,12 +814,18 @@ impl ActionKind {
             | Self::EarlierCoordinator
             | Self::LaunchableNotLaunched
             | Self::AttemptEnded
+            | Self::Undispatched
+            | Self::Unreconciled
+            | Self::AttachPr
+            | Self::WorkerPrAmbiguous
             | Self::MergedUnreleased
             | Self::UnblockNow
             | Self::ExpiredWatch
             | Self::MergeReady
             | Self::StaleBlock
-            | Self::ReleasedUndeployed => 2,
+            | Self::ReleasedUndeployed
+            | Self::LanePaused
+            | Self::ContextOver => 2,
         }
     }
 
@@ -747,6 +836,94 @@ impl ActionKind {
             self,
             Self::LaunchableNotLaunched | Self::UnblockNow | Self::ExpiredWatch
         )
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum ReviewQualification {
+    Ordinary,
+    ReleasePrep {
+        repo: GithubRepo,
+        version: String,
+        tag: TagName,
+        branch: String,
+    },
+    Blocked {
+        reason: &'static str,
+    },
+}
+
+fn qualify_review(action: &mut Action, root: &Path, step: &Step, observed: Option<&Observed>) {
+    let qualified = || {
+        let pr = action
+            .pr
+            .as_deref()
+            .filter(|pr| is_pr_url(pr))
+            .ok_or("authoritative-pr")?;
+        let release = Release::of_target(&action.target)
+            .map(|release| {
+                if action.part.is_some() {
+                    return Err("authoritative-release-pr");
+                }
+                let repo = GithubRepo::of_pr(pr).ok_or("release-repo")?;
+                if let Some(violation) = check_release_pr(&action.target, step, &release, &repo) {
+                    return Err(violation.rule);
+                }
+                Ok((release, repo))
+            })
+            .transpose()?;
+        let observed = observed.ok_or("observed-pr")?;
+        let head = observed
+            .head
+            .as_deref()
+            .filter(|sha| crate::evidence::exact_sha(sha))
+            .ok_or("observed-head")?;
+        let base = observed
+            .base
+            .as_deref()
+            .filter(|sha| crate::evidence::exact_sha(sha))
+            .ok_or("observed-base")?;
+        if head.eq_ignore_ascii_case(base) {
+            return Err("distinct-head-and-base");
+        }
+        let qualification = match release {
+            Some((release, repo)) => {
+                let branch = format!("release/{}", release.version);
+                let head_repo = observed.head_repo.as_ref().ok_or("observed-head-repo")?;
+                if !head_repo
+                    .to_string()
+                    .eq_ignore_ascii_case(&repo.to_string())
+                {
+                    return Err("release-head-repo");
+                }
+                if observed
+                    .head_ref
+                    .as_deref()
+                    .ok_or("observed-release-branch")?
+                    != branch
+                {
+                    return Err("release-branch");
+                }
+                ReviewQualification::ReleasePrep {
+                    repo,
+                    version: release.version.to_string(),
+                    tag: step.release_tag(&release),
+                    branch,
+                }
+            }
+            None => ReviewQualification::Ordinary,
+        };
+        Ok((qualification, ReviewRange { pr, base, head }))
+    };
+    match qualified() {
+        Ok((qualification, range)) => {
+            let comparison =
+                RustComparison::read(root, &action.target, action.part.as_deref(), range);
+            action.qualification = Some(qualification);
+            action.rust_comparison = Some(comparison);
+        }
+        Err(reason) => action.qualification = Some(ReviewQualification::Blocked { reason }),
     }
 }
 
@@ -771,6 +948,20 @@ struct Action {
     base: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ci_green: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qualification: Option<ReviewQualification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rust_comparison: Option<RustComparison>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handoff: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<String>,
     #[serde(skip)]
     description: String,
 }
@@ -797,6 +988,13 @@ impl Action {
             head: None,
             base: None,
             ci_green: None,
+            qualification: None,
+            rust_comparison: None,
+            handoff: None,
+            generation: None,
+            request: None,
+            dispatch_kind: None,
+            evidence: None,
             description,
         }
     }
@@ -805,7 +1003,7 @@ impl Action {
         let kind = <&str>::from(self.kind);
         let detail = self.description.replace(char::is_control, " ");
         let prefix = format!("{kind} {}: {detail}", self.target);
-        if self.kind == ActionKind::TurnEnded {
+        if matches!(self.kind, ActionKind::TurnEnded | ActionKind::ContextOver) {
             prefix
         } else {
             format!(
@@ -847,6 +1045,192 @@ fn waiting_counts(root: &Path, units: &Units, actions: &mut [Action]) {
             seen.len() - 1
         });
     }
+}
+
+fn context_over(context: &crate::state::ObservedContext, remedy: &str) -> String {
+    let stale = context
+        .unread_since
+        .as_deref()
+        .map(|since| format!("; stale: unread since {since}"))
+        .unwrap_or_default();
+    format!(
+        "{} at {}k > {}k cap (read {}{stale}); {remedy}",
+        context.session,
+        context.kilotokens(),
+        limits::CONTEXT_CAP_TOKENS / 1000,
+        context.read_at
+    )
+}
+
+// The registry is caller-relative, so CARD.md, which reads no registry, lists none of these.
+fn drivers_over_cap(root: &Path, inputs: &ActionInputs) -> Vec<Action> {
+    if inputs.turn_commands.for_lane(Lane::ClaudeCloud).is_none() {
+        return Vec::new();
+    }
+    let contexts: BTreeMap<String, crate::state::ObservedContext> =
+        store::read_json(&crate::sync::lane_context_path(root)).unwrap_or_default();
+    inputs
+        .drivers
+        .drivers
+        .iter()
+        .filter_map(|(lane, driver)| {
+            let context = contexts.get(lane).filter(|context| {
+                context.session == crate::attempt::session_label(&driver.session)
+                    && context.over_cap()
+            })?;
+            let units: String = driver
+                .units
+                .iter()
+                .map(|unit| format!(" --unit {}", shell_word(unit)))
+                .collect();
+            Some(Action::new(
+                ActionKind::ContextOver,
+                &format!("lane:{lane}"),
+                &context.read_at,
+                format!(
+                    "cm lane driver add {} --session '<fresh-session>'{units}",
+                    shell_word(lane)
+                ),
+                context_over(
+                    context,
+                    "hand off to a fresh driver session from the lane's handoff",
+                ),
+            ))
+        })
+        .collect()
+}
+
+fn worker_pr_action(
+    root: &Path,
+    target: &str,
+    step: &Step,
+    reads: &mut crate::sync::WorkerPrReads<'_>,
+) -> Option<Action> {
+    use crate::attempt::{worker_pr_advance, worker_pr_receipts};
+    use crate::sync::WorkerPrIssue;
+
+    let receipts = worker_pr_receipts(root, target, step);
+    if !receipts.requires_coordinator() {
+        return None;
+    }
+    let command = |pr, head| {
+        crate::outcome::Move::new(crate::outcome::cm(
+            vec!["cm".to_owned()],
+            worker_pr_advance(target, step, pr, head),
+        ))
+        .command()
+    };
+    let ambiguous = |path: &Path, reason: &str| {
+        let evidence = relative(root, path);
+        let mut action = Action::new(
+            ActionKind::WorkerPrAmbiguous,
+            target,
+            &step.track.since,
+            command(None, None),
+            format!(
+                "coordinator: inspect {evidence} and verify the PR and head before attaching ({reason})"
+            ),
+        );
+        action.evidence = Some(evidence);
+        action
+    };
+    let mut verified = None;
+    let mut first_issue = None;
+    for (path, receipt) in receipts.current {
+        match crate::sync::verify_worker_pr(root, target, step, &receipt, reads) {
+            Ok(()) if verified.is_some() => {
+                return Some(ambiguous(
+                    &crate::evidence::worker_pr_dir(root, target),
+                    "more than one receipt matches an open, ready PR",
+                ));
+            }
+            Ok(()) => verified = Some((path, receipt)),
+            Err(issue @ WorkerPrIssue::ReadBudget) => {
+                return Some(ambiguous(&path, &issue.to_string()));
+            }
+            Err(issue @ (WorkerPrIssue::Unverified(_) | WorkerPrIssue::HeadMoved(_))) => {
+                first_issue.get_or_insert_with(|| (path, issue.to_string()));
+            }
+        }
+    }
+    let Some((path, receipt)) = verified else {
+        return first_issue
+            .or(receipts.unreadable)
+            .map(|(path, reason)| ambiguous(&path, &reason));
+    };
+    let mut action = Action::new(
+        ActionKind::AttachPr,
+        target,
+        &step.track.since,
+        command(Some(&receipt.pr), Some(&receipt.head)),
+        format!("worker opened {} at {}", receipt.pr, receipt.head),
+    );
+    action.pr = Some(receipt.pr);
+    action.head = Some(receipt.head);
+    action.evidence = Some(relative(root, &path));
+    Some(action)
+}
+
+fn dispatch_action(root: &Path, target: &str, step: &Step, now: Timestamp) -> Option<Action> {
+    use crate::attempt::{Dispatch, DispatchRecovery};
+    if step.track.state != Phase::Launched || step.track.evidence.pr.is_some() {
+        return None;
+    }
+    let attempt = active_attempt(step)?;
+    let target_word = shell_word(target);
+    let generation = attempt.generation;
+    let fence = format!(
+        "--generation {generation} --claim {}",
+        shell_word(&attempt.claim)
+    );
+    let intent = crate::attempt::dispatch_intent(root, target);
+    let mut action = match crate::attempt::dispatch_recovery(attempt, intent, now)? {
+        DispatchRecovery::Undispatched(dispatch) => {
+            let kind = dispatch.kind();
+            let job = if dispatch == Dispatch::Job {
+                " --job"
+            } else {
+                ""
+            };
+            Action::new(
+                ActionKind::Undispatched,
+                target,
+                &attempt.claimed_at,
+                format!("cm attempt {target_word} begin {kind}{job} {fence}"),
+                format!("generation {generation} owes {kind} dispatch"),
+            )
+        }
+        DispatchRecovery::Unreconciled(action) => {
+            let kind = action.kind.as_str();
+            let (command, detail) = match &action.request {
+                Some(request) => (
+                    format!(
+                        "cm attempt {target_word} reconcile {kind} {} {fence}",
+                        shell_word(request)
+                    ),
+                    format!("generation {generation} has no {kind} receipt for {request}"),
+                ),
+                None => (
+                    format!("cm attempt {target_word} --generation {generation}"),
+                    format!(
+                        "generation {generation} has no {kind} receipt or request id; coordinator must reconcile the original dispatch"
+                    ),
+                ),
+            };
+            let mut recovery = Action::new(
+                ActionKind::Unreconciled,
+                target,
+                &action.began,
+                command,
+                detail,
+            );
+            recovery.request.clone_from(&action.request);
+            recovery.dispatch_kind = Some(kind.to_owned());
+            recovery
+        }
+    };
+    action.generation = Some(generation);
+    Some(action)
 }
 
 /// A launched step with no PR whose last attempt has ended: the coordinator owes the next move.
@@ -1316,6 +1700,8 @@ fn actionable(
     inputs: &ActionInputs,
     stalled: &[Stall],
     verdicts: &crate::verdict::Verdicts,
+    forge: Option<&dyn Forge>,
+    scope: (Option<&Target>, Option<Lane>),
 ) -> Vec<Action> {
     let verdict_prs: BTreeSet<_> = verdicts
         .reviews
@@ -1352,8 +1738,21 @@ fn actionable(
             ));
         }
     }
+    let mut worker_pr_targets = BTreeSet::new();
+    let mut worker_pr_reads = crate::sync::WorkerPrReads::new(forge);
     for (target, step) in steps(units) {
+        if action_target_matches(&target, scope.0)
+            && scope.1.is_none_or(|lane| step.lane == Some(lane))
+            && let Some(action) = worker_pr_action(root, &target, step, &mut worker_pr_reads)
+        {
+            actions.push(action);
+            worker_pr_targets.insert(target);
+            continue;
+        }
         if let Some(action) = attempt_ended(&target, step, inputs.now) {
+            actions.push(action);
+        }
+        if let Some(action) = dispatch_action(root, &target, step, inputs.now) {
             actions.push(action);
         }
         // A reviewer wait is a timer `review_waits` shows, not a block the coordinator owes.
@@ -1435,6 +1834,20 @@ fn actionable(
                 completed_at,
                 command,
                 format!("thread {} completed {completed_at}, no PR", turn.thread),
+            ));
+        }
+        if let Some(attempt) = active_attempt(step)
+            && attempt.lane.or(step.lane) == Some(Lane::ClaudeCloud)
+            && inputs.turn_commands.for_lane(Lane::ClaudeCloud).is_some()
+            && let Some(context) = crate::attempt::current_context(attempt)
+            && context.over_cap()
+        {
+            actions.push(Action::new(
+                ActionKind::ContextOver,
+                &target,
+                &context.read_at,
+                format!("cm attempt {} begin session", shell_word(&target)),
+                context_over(context, crate::attempt::FRESH_SESSION),
             ));
         }
         let mut review = |part: Option<&str>, track: &Track| {
@@ -1559,21 +1972,26 @@ fn actionable(
             }
         }
     }
-    actions.extend(stalled.iter().filter(|stall| stall.active).map(|stall| {
-        Action::new(
-            ActionKind::StalledAttempt,
-            &stall.target,
-            &stall.since,
-            format!("cm attempt {}", shell_word(&stall.target)),
-            format!(
-                "stalled attempt {} ({}, {}h > {}h)",
-                stall.target,
-                stall.lane.map_or("remote", Lane::name),
-                stall.hours,
-                stall.limit
-            ),
-        )
-    }));
+    actions.extend(
+        stalled
+            .iter()
+            .filter(|stall| stall.active && !worker_pr_targets.contains(&stall.target))
+            .map(|stall| {
+                Action::new(
+                    ActionKind::StalledAttempt,
+                    &stall.target,
+                    &stall.since,
+                    format!("cm attempt {}", shell_word(&stall.target)),
+                    format!(
+                        "stalled attempt {} ({}, {}h > {}h)",
+                        stall.target,
+                        stall.lane.map_or("remote", Lane::name),
+                        stall.hours,
+                        stall.limit
+                    ),
+                )
+            }),
+    );
     for item in unblock_now(root, units, None) {
         let condition = item["condition"].as_str().unwrap_or_default();
         actions.push(Action::new(
@@ -1584,6 +2002,7 @@ fn actionable(
             format!("{condition} holds"),
         ));
     }
+    actions.extend(drivers_over_cap(root, inputs));
     waiting_counts(root, units, &mut actions);
     actions.extend(releasing);
     actions.extend(deploying);
@@ -1614,6 +2033,9 @@ fn actionable(
             .filter(|observed| observed.ci_head.is_some() && observed.ci_head == action.head)
             .and_then(|observed| observed.ci_green);
         action.pr = Some(pr);
+        if action.kind == ActionKind::ReviewOwed {
+            qualify_review(action, root, step, observed);
+        }
     }
     actions.sort_by(|a, b| {
         (
@@ -1634,6 +2056,13 @@ fn actionable(
     actions
 }
 
+fn action_target_matches(name: &str, target: Option<&Target>) -> bool {
+    target.is_none_or(|target| {
+        split(name)
+            .is_some_and(|(unit, name)| unit == target.unit && Some(name) == target.step.as_deref())
+    })
+}
+
 fn action_scope(
     actions: Vec<Action>,
     units: &Units,
@@ -1643,13 +2072,10 @@ fn action_scope(
     actions
         .into_iter()
         .filter(|action| {
-            target.is_none_or(|target| {
-                split(&action.target).is_some_and(|(unit, name)| {
-                    unit == target.unit && Some(name) == target.step.as_deref()
+            action_target_matches(&action.target, target)
+                && lane.is_none_or(|lane| {
+                    step(units, &action.target).is_some_and(|step| step.lane == Some(lane))
                 })
-            }) && lane.is_none_or(|lane| {
-                step(units, &action.target).is_some_and(|step| step.lane == Some(lane))
-            })
         })
         .collect()
 }
@@ -1720,7 +2146,15 @@ fn card_actions(root: &Path, units: &Units, now: Timestamp) -> Vec<Action> {
     let stalled = stalls(units, &inputs);
     // Unlike next, sync has not historically refused an unreadable review ledger.
     let verdicts = crate::verdict::load(root).unwrap_or_default();
-    actionable(root, units, &inputs, &stalled, &verdicts)
+    actionable(
+        root,
+        units,
+        &inputs,
+        &stalled,
+        &verdicts,
+        None,
+        (None, None),
+    )
 }
 
 fn oldest<'a>(items: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
@@ -1862,6 +2296,197 @@ pub(crate) fn card_lines(
     ]
 }
 
+fn campaign_lanes(root: &Path, drivers: &Drivers) -> BTreeSet<String> {
+    let briefs = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            let lane = name.strip_prefix("LANE-")?.strip_suffix(".md")?;
+            (!lane.is_empty()).then(|| lane.to_owned())
+        });
+    briefs.chain(drivers.drivers.keys().cloned()).collect()
+}
+
+fn entry_lane<'a>(title: &str, lanes: &'a BTreeSet<String>) -> Option<&'a str> {
+    let title = title.to_lowercase();
+    lanes
+        .iter()
+        .find(|lane| {
+            let lane = lane.to_lowercase();
+            title.starts_with(&format!("lane {lane}:"))
+                || title.starts_with(&format!("{lane} lane:"))
+        })
+        .map(String::as_str)
+}
+
+fn has_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|token| token.eq_ignore_ascii_case(word))
+}
+
+fn handoff_paths(line: &str) -> impl Iterator<Item = &str> {
+    line.split(|c: char| c.is_whitespace() || "`()[],;\"'".contains(c))
+        .map(|word| word.trim_end_matches(['.', ':']))
+        .filter(|word| {
+            word.starts_with("handoff/") && word.ends_with(".md") && !word.contains("..")
+        })
+}
+
+struct Pause {
+    at: Option<Timestamp>,
+    stamp: String,
+    title: String,
+    handoffs: Vec<String>,
+}
+
+#[derive(Default)]
+struct LaneRecord {
+    pause: Option<Pause>,
+    latest: Option<Timestamp>,
+}
+
+// One pass that keeps per lane only its open pause and newest stamp: the journal only grows. Only
+// the lanes' own entry titles are read; no entry's text dates the unpause.
+fn lane_journal(root: &Path, lanes: &BTreeSet<String>) -> Option<BTreeMap<String, LaneRecord>> {
+    let file = fs::File::open(root.join(store::JOURNAL)).ok()?;
+    let mut records = BTreeMap::<String, LaneRecord>::new();
+    let mut reading: Option<String> = None;
+    for line in BufReader::new(file).lines() {
+        let line = line.ok()?;
+        let Some((stamp, title)) = crate::journal::split_heading(&line) else {
+            if let Some(pause) = reading
+                .as_ref()
+                .and_then(|lane| records.get_mut(lane))
+                .and_then(|record| record.pause.as_mut())
+            {
+                pause
+                    .handoffs
+                    .extend(handoff_paths(&line).map(str::to_owned));
+            }
+            continue;
+        };
+        reading = None;
+        let at = instant(stamp);
+        let Some(lane) = entry_lane(title, lanes) else {
+            continue;
+        };
+        let record = records.entry(lane.to_owned()).or_default();
+        record.latest = record.latest.max(at);
+        // `resumed` wins: "resumed after the paused window" is no pause.
+        if has_word(title, "resumed") {
+            record.pause = None;
+        } else if has_word(title, "paused") {
+            record.pause = Some(Pause {
+                at,
+                stamp: stamp.to_owned(),
+                title: title.to_owned(),
+                handoffs: Vec::new(),
+            });
+            reading = Some(lane.to_owned());
+        }
+    }
+    Some(records)
+}
+
+fn lane_handoff(root: &Path, paths: &[String], lane: &str) -> Option<(String, Option<String>)> {
+    let role = format!("role=lane-{lane}");
+    paths.iter().find_map(|path| {
+        let text = fs::read_to_string(root.join(path)).ok()?;
+        let line = text.lines().find(|line| line.starts_with("Handoff:"))?;
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.contains(&role.as_str()).then(|| {
+            let lineage = fields
+                .iter()
+                .find_map(|field| field.strip_prefix("lineage="))
+                .map(str::to_owned);
+            (path.clone(), lineage)
+        })
+    })
+}
+
+fn lane_paused(root: &Path, inputs: &ActionInputs) -> Vec<Action> {
+    if inputs.paused {
+        return Vec::new();
+    }
+    let lanes = campaign_lanes(root, &inputs.drivers);
+    if lanes.is_empty() {
+        return Vec::new();
+    }
+    let Some(lanes) = lane_journal(root, &lanes) else {
+        return Vec::new();
+    };
+    if lanes.values().all(|record| record.pause.is_none()) {
+        return Vec::new();
+    }
+    // The unpause is the commit that set it: with no such commit to date it, a pause cannot be
+    // shown to predate it or a lane entry to follow it, so the pause stands until the lane resumes.
+    let unpause = limits::unpause(root);
+    let mut out = Vec::new();
+    for (lane, record) in &lanes {
+        let Some(pause) = &record.pause else {
+            continue;
+        };
+        let (since, reason) = match &unpause {
+            Ok(unpause) => {
+                if pause.at.is_none_or(|at| at >= unpause.at)
+                    || record.latest.is_some_and(|at| at > unpause.at)
+                {
+                    continue;
+                }
+                (
+                    unpause.at.to_string(),
+                    format!(
+                        "no lane entry after the unpause (LIMITS.toml commit {})",
+                        unpause.sha.chars().take(12).collect::<String>()
+                    ),
+                )
+            }
+            Err(why) => (
+                pause
+                    .at
+                    .map_or_else(|| pause.stamp.clone(), |at| at.to_string()),
+                format!("the unpause cannot be dated ({why}), so the pause stands"),
+            ),
+        };
+        let handoff = lane_handoff(root, &pause.handoffs, lane);
+        let session = inputs
+            .drivers
+            .drivers
+            .get(lane)
+            .map(|driver| driver.session.clone())
+            .or_else(|| handoff.as_ref().and_then(|(_, lineage)| lineage.clone()));
+        let from = handoff.as_ref().map_or_else(
+            || format!("its journal entry {}", pause.stamp),
+            |(path, _)| path.clone(),
+        );
+        let title = pause.title.split_once(':').map_or("", |(prefix, _)| prefix);
+        let command = format!(
+            "send_message {} {}",
+            session
+                .as_deref()
+                .map_or_else(|| "'<lane-session>'".to_owned(), shell_word),
+            shell_word(&format!(
+                "LIMITS.toml is paused = false: resume lane {lane} from {from}, then journal `{title}: resumed`"
+            ))
+        );
+        let mut action = Action::new(
+            ActionKind::LanePaused,
+            lane,
+            &since,
+            command,
+            format!(
+                "paused at {} (`{}`), {reason}",
+                pause.stamp,
+                pause.title.replace('`', "'")
+            ),
+        );
+        action.handoff = handoff.map(|(path, _)| path);
+        out.push(action);
+    }
+    out
+}
+
 pub(crate) fn next_act(
     root: &Path,
     target: Option<&Target>,
@@ -1880,15 +2505,28 @@ pub(crate) fn next_act(
         };
         let stalled = stalls(&units, &inputs);
         let verdicts = crate::verdict::load(root)?;
-        confirm_merge_ready(
+        let mut actions = confirm_merge_ready(
             action_scope(
-                actionable(root, &units, &inputs, &stalled, &verdicts),
+                actionable(
+                    root,
+                    &units,
+                    &inputs,
+                    &stalled,
+                    &verdicts,
+                    forge,
+                    (target, lane),
+                ),
                 &units,
                 target,
                 lane,
             ),
             forge,
-        )
+        );
+        // A campaign lane is no step, so a `--target` or `--lane` view leaves the line out.
+        if target.is_none() && lane.is_none() {
+            actions.extend(lane_paused(root, &inputs));
+        }
+        actions
     };
     actions.sort_by_key(|action| (action.priority, action.kind.act_priority()));
     for action in &actions {
@@ -1920,6 +2558,10 @@ pub struct Observed {
     pub at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_repo: Option<GithubRepo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mergeable_state: Option<MergeableState>,
 }
@@ -2240,15 +2882,27 @@ pub fn next_with(
     outcome.field("review_waits", review_waits);
     let verdicts = crate::verdict::load(root)?;
     let stalled = stalls(&units, &inputs);
-    let actions = confirm_merge_ready(
+    let mut actions = confirm_merge_ready(
         action_scope(
-            actionable(root, &units, &inputs, &stalled, &verdicts),
+            actionable(
+                root,
+                &units,
+                &inputs,
+                &stalled,
+                &verdicts,
+                forge,
+                (target, lane),
+            ),
             &units,
             target,
             lane,
         ),
         forge,
     );
+    // As in `--act`, so both list the same actions; CARD.md, rendered by sync, leaves it out.
+    if target.is_none() && lane.is_none() {
+        actions.extend(lane_paused(root, &inputs));
+    }
     let driven = driver_held(&units, &inputs, target, lane);
     let quota = limits::codex_pause();
     let quota = (!paused).then_some(quota.as_deref()).flatten();
@@ -2554,6 +3208,11 @@ pub(crate) fn block_condition(text: &str, unit: &str) -> Result<String, String> 
             .ok_or("owner-queue condition needs a positive item number")?;
         return Ok(format!("owner-queue:{n}"));
     }
+    if let Some(number) = text.strip_prefix("mac-lane:") {
+        let n = crate::ledger::queue_item_number(number)
+            .ok_or("mac-lane condition needs a positive item number")?;
+        return Ok(format!("mac-lane:{n}"));
+    }
     match After::parse(text, unit)? {
         After::Pin(_) => Err("pin gates are not supported in blocked:until:".into()),
         after => Ok(after.to_string()),
@@ -2572,6 +3231,10 @@ pub(crate) fn block_met(root: &Path, units: &Units, unit: &str, condition: &str)
             root.join("OWNER-QUEUE.md").is_file()
                 && !crate::ledger::open_items(root).contains(&number)
         });
+    }
+    if let Some(number) = condition.strip_prefix("mac-lane:") {
+        return crate::ledger::queue_item_number(number)
+            .is_some_and(|number| crate::ledger::mac_lane_complete(root, number));
     }
     After::parse(condition, unit).is_ok_and(|after| gate(units, &after).met())
 }

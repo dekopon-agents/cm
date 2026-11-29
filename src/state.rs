@@ -273,7 +273,10 @@ impl Track {
         }
     }
 
-    fn successor(&self, finish: Finish) -> Option<Phase> {
+    pub fn next_state(&self, finish: Finish) -> Option<Phase> {
+        if self.state.is_final() {
+            return None;
+        }
         match (self.resting(), finish) {
             (Phase::Merged, Finish::Rollout) => Some(Phase::Deployed),
             (phase, _) => phase.successor(),
@@ -325,7 +328,7 @@ impl Track {
         if blocked && to == resting {
             return Ok(());
         }
-        let next = self.successor(finish);
+        let next = self.next_state(finish);
         if next.as_ref() == Some(to) {
             return Ok(());
         }
@@ -671,6 +674,21 @@ impl After {
             }));
         }
         step(text).map(After::Merged)
+    }
+
+    // Whether a text `parse` refuses was refused for its step id: that refusal alone lists every
+    // gate form. It follows `parse`'s own order of prefixes.
+    pub(crate) fn refuses_step(text: &str) -> bool {
+        if text.starts_with("tag:") || text.starts_with("deployed:") {
+            return false;
+        }
+        if text.starts_with("pr-open:") {
+            return true;
+        }
+        match text.strip_prefix("pin:") {
+            Some(pin) => pin.rsplit_once('@').is_some_and(|(_, sha)| is_commit(sha)),
+            None => true,
+        }
     }
 
     pub fn target(&self) -> String {
@@ -1072,7 +1090,76 @@ pub struct Attempt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) observed_turn: Option<ObservedTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) observed_context: Option<ObservedContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ended>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ObservedContext {
+    pub session: String,
+    pub used_tokens: u64,
+    // The sync that recorded this value. A later read less than CONTEXT_RECORD_STEP_TOKENS from it,
+    // on the same side of the cap, keeps it, so a working session's syncs rewrite no state.
+    pub read_at: String,
+    // Set by the first sync that did not read the session (its read failed, carried no value or
+    // was not made); a value with it set is stale and never refuses a resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_since: Option<String>,
+}
+
+impl ObservedContext {
+    pub(crate) fn over_cap(&self) -> bool {
+        self.used_tokens > crate::limits::CONTEXT_CAP_TOKENS
+    }
+
+    pub(crate) fn fresh(&self) -> bool {
+        self.unread_since.is_none()
+    }
+
+    fn holds(&self, tokens: u64) -> bool {
+        self.used_tokens.abs_diff(tokens) < crate::limits::CONTEXT_RECORD_STEP_TOKENS
+            && (tokens > crate::limits::CONTEXT_CAP_TOKENS) == self.over_cap()
+    }
+
+    pub(crate) fn staled(&self, at: &str) -> Self {
+        Self {
+            unread_since: self.unread_since.clone().or_else(|| Some(at.to_owned())),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn unread(earlier: Option<&Self>, at: &str) -> Option<Self> {
+        earlier.map(|earlier| earlier.staled(at))
+    }
+
+    pub(crate) fn after_read(
+        earlier: Option<&Self>,
+        session: &str,
+        tokens: Option<u64>,
+        at: &str,
+    ) -> Option<Self> {
+        let same = earlier.filter(|earlier| {
+            crate::attempt::session_label(&earlier.session)
+                == crate::attempt::session_label(session)
+        });
+        match (tokens, same) {
+            (Some(tokens), Some(earlier)) if earlier.fresh() && earlier.holds(tokens) => {
+                Some(earlier.clone())
+            }
+            (Some(tokens), _) => Some(Self {
+                session: session.to_owned(),
+                used_tokens: tokens,
+                read_at: at.to_owned(),
+                unread_since: None,
+            }),
+            (None, same) => Self::unread(same, at),
+        }
+    }
+
+    pub(crate) fn kilotokens(&self) -> u64 {
+        self.used_tokens.div_ceil(1000)
+    }
 }
 
 /// A status sync observed for the turn identified by the current attempt's records.
@@ -1086,7 +1173,7 @@ pub(crate) struct ObservedTurn {
     pub pr_url: Option<String>,
 }
 
-/// One external action: `began` is written before the call, `id` once it returns.
+/// One external action: `began` is written before the call, `id` and `recorded` once it returns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct External {
     pub kind: String,
@@ -1094,6 +1181,14 @@ pub struct External {
     pub generation: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rejection: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) job: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1225,7 +1320,7 @@ impl Step {
             })
             .collect();
         times
-            .and_then(|times| times.into_iter().max())
+            .and_then(|times| times.into_iter().max_by_key(|(at, _)| *at))
             .map(|(_, at)| at.clone())
     }
 
@@ -1248,7 +1343,7 @@ impl Step {
     ) -> Option<(Phase, Phase)> {
         let reach = self.parts_reach()?;
         let from = self.track.state.clone();
-        let next = self.track.successor(self.finish(release));
+        let next = self.track.next_state(self.finish(release));
         if next.as_ref() != Some(&reach)
             || self.track.blocked_from.is_some()
             || self.track.check(&reach, self.finish(release)).is_err()
@@ -1261,7 +1356,7 @@ impl Step {
         let latest = self
             .parts
             .values()
-            .max_by(|a, b| a.since.cmp(&b.since))
+            .max_by_key(|part| crate::plan::instant(&part.since))
             .map(|part| part.evidence.clone())
             .unwrap_or_default();
         let evidence = if evidence.is_empty() {

@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
@@ -7,22 +8,176 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::attempt::{recorded_id, remote_turn};
+use crate::attempt::{Drivers, last_recorded_session, recorded_id, remote_turn, session_label};
 use crate::commands::{check_release_pr, closed, is_pr_url, write_unit};
 use crate::forge::{
     CheckState, CommitSha, Forge, ForgeError, GithubRepo, MergeableState, Pull, PullState,
-    TURN_READER_TIMEOUT, TagName, TurnRead, ci_green, read_remote_turn,
+    TURN_READER_TIMEOUT, TagName, TurnRead, ci_green, read_remote_turn, read_session_context,
+    reader_error,
 };
-use crate::host::{Host, stamp};
+use crate::host::{Host, instant, stamp};
 use crate::journal;
-use crate::limits::TurnCommands;
+use crate::limits::{TurnCommands, TurnProgram};
 use crate::outcome::{Outcome, Violation};
 use crate::plan::{self, Units};
 use crate::render;
 use crate::state::{
-    Evidence, Lane, Move, ObservedTurn, Phase, Release, Step, Track, Version, Work,
+    Attempt, Evidence, Lane, Move, ObservedContext, ObservedTurn, Phase, Release, Step, Track,
+    Version, Work,
 };
 use crate::store::{self, lock, parse_target, write_atomic};
+
+fn kickoff_repo(text: &str) -> Option<GithubRepo> {
+    text.lines()
+        .take_while(|line| !line.starts_with('#'))
+        .find_map(|line| line.strip_prefix("repo:"))
+        .and_then(|repo| repo.trim().parse().ok())
+}
+
+fn kickoff_branch(text: &str) -> Option<&str> {
+    let mut branches = text.lines().filter_map(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix("- ").unwrap_or(line);
+        if let Some(branch) = line.strip_prefix("Branch:") {
+            return Some(branch.trim().trim_matches('`'));
+        }
+        line.strip_prefix("Lane:")?
+            .split_once("You may push one branch `")?
+            .1
+            .split_once('`')
+            .map(|(branch, _)| branch)
+    });
+    let branch = branches.next()?;
+    (!branch.is_empty() && branches.next().is_none()).then_some(branch)
+}
+
+#[derive(Clone)]
+pub(crate) enum WorkerPrIssue {
+    Unverified(String),
+    HeadMoved(String),
+    ReadBudget,
+}
+
+impl std::fmt::Display for WorkerPrIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unverified(reason) => f.write_str(reason),
+            Self::HeadMoved(live) => write!(f, "the PR head moved to {live}"),
+            Self::ReadBudget => f.write_str("the GitHub verification budget expired"),
+        }
+    }
+}
+
+pub(crate) struct WorkerPrReads<'a> {
+    forge: Option<&'a dyn Forge>,
+    deadline: Instant,
+    pulls: BTreeMap<String, std::result::Result<Pull, WorkerPrIssue>>,
+}
+
+impl<'a> WorkerPrReads<'a> {
+    pub(crate) fn new(forge: Option<&'a dyn Forge>) -> Self {
+        Self {
+            forge,
+            deadline: Instant::now() + Duration::from_secs(12),
+            pulls: BTreeMap::new(),
+        }
+    }
+
+    fn ready(&mut self, url: &str) -> std::result::Result<&Pull, WorkerPrIssue> {
+        let forge = self
+            .forge
+            .ok_or_else(|| WorkerPrIssue::Unverified("GitHub could not be read".to_owned()))?;
+        let deadline = self.deadline;
+        self.pulls
+            .entry(url.to_ascii_lowercase())
+            .or_insert_with(|| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(WorkerPrIssue::ReadBudget);
+                }
+                let timeout = remaining.min(Duration::from_secs(5));
+                forge
+                    .ready_pull(url, timeout)
+                    .map_err(|error| match error {
+                        ForgeError::Timeout(_) if Instant::now() >= deadline => {
+                            WorkerPrIssue::ReadBudget
+                        }
+                        other => WorkerPrIssue::Unverified(other.to_string()),
+                    })?
+                    .filter(|pull| pull.state == PullState::Open)
+                    .ok_or_else(|| {
+                        WorkerPrIssue::Unverified(
+                            "GitHub did not confirm this PR is open and ready".to_owned(),
+                        )
+                    })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+pub(crate) fn verify_worker_pr(
+    root: &Path,
+    target: &str,
+    step: &Step,
+    receipt: &crate::evidence::WorkerPr,
+    reads: &mut WorkerPrReads<'_>,
+) -> std::result::Result<(), WorkerPrIssue> {
+    use crate::attempt::{WorkerPrMatch, worker_pr_matches};
+    use crate::evidence::exact_sha;
+
+    let unverified = |reason: &str| WorkerPrIssue::Unverified(reason.to_owned());
+    if worker_pr_matches(step, target, receipt) != WorkerPrMatch::Current {
+        return Err(unverified(
+            "receipt does not match the current attempt's request, thread and turn",
+        ));
+    }
+    let identity = receipt.identity();
+    let kickoff = std::fs::read_to_string(root.join(target).join("kickoff.md"))
+        .map_err(|_| unverified("kickoff is unreadable"))?;
+    let repo =
+        kickoff_repo(&kickoff).ok_or_else(|| unverified("kickoff repo is missing or invalid"))?;
+    let same_repo = |other: &GithubRepo| other.to_string().eq_ignore_ascii_case(&repo.to_string());
+    if !is_pr_url(identity.pr)
+        || !GithubRepo::of_pr(identity.pr)
+            .as_ref()
+            .is_some_and(same_repo)
+        || step
+            .github
+            .as_ref()
+            .is_some_and(|declared| !same_repo(declared))
+        || Release::of_target(target)
+            .as_ref()
+            .is_some_and(|release| check_release_pr(target, step, release, &repo).is_some())
+    {
+        return Err(unverified("receipt PR does not match the card repository"));
+    }
+    if kickoff_branch(&kickoff) != Some(identity.head_ref) {
+        return Err(unverified(
+            "receipt branch is not authorized by the kickoff",
+        ));
+    }
+    if !exact_sha(identity.head) {
+        return Err(unverified("receipt lacks a full commit SHA"));
+    }
+    let pull = reads.ready(identity.pr)?;
+    if !pull.head_repo.as_ref().is_some_and(same_repo)
+        || pull.head_ref.as_deref() != Some(identity.head_ref)
+    {
+        return Err(unverified(
+            "GitHub reports a different head repository or branch",
+        ));
+    }
+    let head = pull
+        .head
+        .as_ref()
+        .filter(|head| exact_sha(head.as_str()))
+        .ok_or_else(|| unverified("GitHub did not report a full head SHA"))?;
+    if !head.as_str().eq_ignore_ascii_case(identity.head) {
+        return Err(WorkerPrIssue::HeadMoved(head.to_string()));
+    }
+    Ok(())
+}
 
 pub const CARD: &str = "CARD.md";
 
@@ -41,6 +196,16 @@ pub struct Moved {
 
 type Read<T> = Result<T, ForgeError>;
 type TurnQuery = (String, String, String, Vec<String>);
+type SessionQuery = (String, String, Vec<String>);
+
+enum Sample {
+    Read {
+        session: String,
+        tokens: Option<u64>,
+    },
+    Unread,
+    Pending,
+}
 
 const PULL_MAX_AGE: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
 
@@ -48,6 +213,8 @@ const PULL_MAX_AGE: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
 pub const PULLS_READ: &str = "pulls-read.json";
 
 const UNREADABLE_NOTIFIED: &str = "unreadable-notified.json";
+
+const LANE_CONTEXT: &str = "lane-context.json";
 
 // A PR's 304 restores the stored observation, so its ETag goes out only while `.cm/pulls.json`
 // holds the one it validated; a check page's ETag is keyed by its own head's URL.
@@ -59,6 +226,10 @@ struct LastRead {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_repo: Option<GithubRepo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     mergeable_state: Option<MergeableState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     etags: BTreeMap<String, String>,
@@ -68,6 +239,8 @@ impl LastRead {
     fn validates(&self, seen: &plan::Observed) -> bool {
         self.head == seen.head
             && self.base == seen.base
+            && self.head_ref == seen.head_ref
+            && self.head_repo == seen.head_repo
             && self.mergeable_state == seen.mergeable_state
     }
 }
@@ -92,6 +265,7 @@ struct OpenChecks {
 struct Reads {
     branch_pulls: BTreeMap<(String, GithubRepo, String), Read<Option<String>>>,
     turns: BTreeMap<TurnQuery, Result<TurnRead, String>>,
+    sessions: BTreeMap<SessionQuery, Result<Option<u64>, String>>,
     pulls: BTreeMap<String, Read<PullRead>>,
     open_checks: BTreeMap<(GithubRepo, CommitSha), Read<OpenChecks>>,
     tags: BTreeMap<(GithubRepo, TagName), Read<bool>>,
@@ -236,6 +410,23 @@ struct Run<'a> {
     discovery_warnings: Vec<String>,
     turn_commands: TurnCommands,
     turn_warnings: Vec<String>,
+    lane_contexts: BTreeMap<String, ObservedContext>,
+    reader_deadline: ReaderDeadline,
+}
+
+#[derive(Clone, Copy)]
+struct ReaderDeadline {
+    // None when another sync held the context lock past it: no context read runs, and no value
+    // it would read is written.
+    at: Option<Instant>,
+    length: Duration,
+}
+
+impl ReaderDeadline {
+    const UNSET: Self = Self {
+        at: None,
+        length: TURN_READER_TIMEOUT,
+    };
 }
 
 struct Tracked {
@@ -276,6 +467,7 @@ impl<'a> Run<'a> {
         now: jiff::Timestamp,
         units: Units,
         owner_unread: Vec<String>,
+        reader_deadline: ReaderDeadline,
     ) -> Self {
         let turn_commands = TurnCommands::read(root);
         let turn_warnings = turn_commands.errors().cloned().collect();
@@ -285,7 +477,7 @@ impl<'a> Run<'a> {
             reads,
             wanted: Vec::new(),
             planned: BTreeSet::new(),
-            at: stamp(now),
+            at: instant(now),
             units,
             dirty: BTreeSet::new(),
             moves: Vec::new(),
@@ -304,6 +496,8 @@ impl<'a> Run<'a> {
             discovery_warnings: Vec::new(),
             turn_commands,
             turn_warnings,
+            lane_contexts: store::read_json(&lane_context_path(root)).unwrap_or_default(),
+            reader_deadline,
         }
     }
 
@@ -351,6 +545,8 @@ impl<'a> Run<'a> {
 
     fn walk(&mut self) {
         self.observe_turns();
+        self.observe_contexts();
+        self.observe_drivers();
         self.discover_pulls();
         self.merges();
         self.tags();
@@ -591,7 +787,7 @@ impl<'a> Run<'a> {
 
     fn pull(&mut self, url: &str, target: Option<&str>) -> Option<Read<PullRead>> {
         let fresh = self.last_read.get(url).filter(|read| {
-            read.at.parse::<jiff::Timestamp>().is_ok_and(|at| {
+            plan::instant(&read.at).is_some_and(|at| {
                 (jiff::SignedDuration::ZERO..PULL_MAX_AGE).contains(&self.now.duration_since(at))
             })
         });
@@ -601,6 +797,9 @@ impl<'a> Run<'a> {
             .filter(|seen| {
                 Some(seen.target.as_str()) == target
                     && fresh.is_some_and(|read| read.validates(seen))
+                    // Older observations have no branch identity. A release needs a full read.
+                    && (target.and_then(Release::of_target).is_none()
+                        || seen.head_ref.is_some() && seen.head_repo.is_some())
             })
             .cloned();
         let validators = fresh
@@ -627,7 +826,8 @@ impl<'a> Run<'a> {
                     merge_commit: None,
                     merged_at: None,
                     head: seen.head.as_ref().map(CommitSha::new),
-                    head_ref: None,
+                    head_ref: seen.head_ref,
+                    head_repo: seen.head_repo,
                     base: seen.base.as_ref().map(CommitSha::new),
                     mergeable_state: seen.mergeable_state.clone(),
                 };
@@ -860,7 +1060,10 @@ impl<'a> Run<'a> {
                 "turn",
                 |reads| &mut reads.turns,
                 key,
-                move |_| read_remote_turn(&argv, &thread, &turn_id, TURN_READER_TIMEOUT),
+                move |_| {
+                    read_remote_turn(&argv, &thread, &turn_id, TURN_READER_TIMEOUT)
+                        .map_err(|error| reader_error(&error))
+                },
             ) {
                 Some(Ok(read)) if read.done => {
                     let completed_at = read
@@ -903,11 +1106,215 @@ impl<'a> Run<'a> {
         }
     }
 
+    fn observe_contexts(&mut self) {
+        if self.planning() {
+            return;
+        }
+        let lane = Lane::ClaudeCloud;
+        let reader = self
+            .turn_commands
+            .for_lane(lane)
+            .map(|programs| programs.reader.clone());
+        let attempts: Vec<_> = self
+            .units
+            .iter()
+            .flat_map(|(unit, state)| {
+                state.steps.iter().filter_map(move |(name, step)| {
+                    let attempt = step.attempt.as_ref()?;
+                    let live = plan::active_attempt(step).is_some();
+                    (attempt.lane.or(step.lane) == Some(lane)
+                        && (live || attempt.observed_context.is_some()))
+                    .then(|| {
+                        let launched = step.track.state == Phase::Launched;
+                        (format!("{unit}/{name}"), launched, live, attempt.clone())
+                    })
+                })
+            })
+            .collect();
+        for (target, launched, live, attempt) in attempts {
+            let earlier = attempt.observed_context.as_ref();
+            let observed = match reader.as_ref().filter(|_| live) {
+                Some(reader) => match self.read_worker_context(&target, launched, &attempt, reader)
+                {
+                    Sample::Read { session, tokens } => {
+                        ObservedContext::after_read(earlier, &session, tokens, &self.at)
+                    }
+                    Sample::Unread => ObservedContext::unread(earlier, &self.at),
+                    Sample::Pending => continue,
+                },
+                None => ObservedContext::unread(earlier, &self.at),
+            };
+            if observed != attempt.observed_context {
+                let (unit, name) = plan::split(&target).expect("step target has a unit and name");
+                let attempt = self
+                    .units
+                    .get_mut(unit)
+                    .expect("scanned unit")
+                    .steps
+                    .get_mut(name)
+                    .expect("scanned step")
+                    .attempt
+                    .as_mut()
+                    .expect("scanned attempt");
+                attempt.observed_context = observed;
+                self.dirty.insert(unit.to_owned());
+            }
+        }
+    }
+
+    fn read_worker_context(
+        &mut self,
+        target: &str,
+        launched: bool,
+        attempt: &Attempt,
+        reader: &TurnProgram,
+    ) -> Sample {
+        let ReaderDeadline { at, length } = self.reader_deadline;
+        let Some(deadline) = at else {
+            if last_recorded_session(attempt).is_some() {
+                self.turn_warnings
+                    .push(format!("{target}: {}", context_lock_held(length)));
+            }
+            return Sample::Pending;
+        };
+        let (session, read, warned) = if let Some(turn) = remote_turn(attempt, Lane::ClaudeCloud) {
+            let argv = reader.argv(turn.thread, turn.turn);
+            // The key observe_turns reads a launched step under, so its reader runs once a sync.
+            let key = (
+                attempt.id.clone(),
+                turn.thread.to_owned(),
+                turn.turn.to_owned(),
+                argv.clone(),
+            );
+            let (thread, turn_id) = (key.1.clone(), key.2.clone());
+            let read = self.read(
+                "turn",
+                |reads| &mut reads.turns,
+                key,
+                move |_| {
+                    within(deadline, length, |timeout| {
+                        read_remote_turn(&argv, &thread, &turn_id, timeout)
+                    })
+                },
+            );
+            let Some(read) = read else {
+                return Sample::Pending;
+            };
+            let read = read.map(|read| read.context_used_tokens);
+            (turn.thread.to_owned(), read, launched)
+        } else if let Some(session) = last_recorded_session(attempt) {
+            let argv = reader.argv(session, "");
+            let key = (attempt.id.clone(), session.to_owned(), argv.clone());
+            let wanted = session.to_owned();
+            let read = self.read(
+                "session",
+                |reads| &mut reads.sessions,
+                key,
+                move |_| {
+                    within(deadline, length, |timeout| {
+                        read_session_context(&argv, &wanted, timeout)
+                    })
+                },
+            );
+            let Some(read) = read else {
+                return Sample::Pending;
+            };
+            (session.to_owned(), read, false)
+        } else {
+            return Sample::Unread;
+        };
+        let tokens = match read {
+            Ok(tokens) => {
+                if tokens.is_none() {
+                    self.turn_warnings.push(missing_context(target, &session));
+                }
+                tokens
+            }
+            Err(error) => {
+                if !warned {
+                    self.turn_warnings.push(format!("{target}: {error}"));
+                }
+                None
+            }
+        };
+        Sample::Read { session, tokens }
+    }
+
+    fn observe_drivers(&mut self) {
+        if self.planning() {
+            return;
+        }
+        let Some(programs) = self.turn_commands.for_lane(Lane::ClaudeCloud) else {
+            let at = self.at.clone();
+            for observed in self.lane_contexts.values_mut() {
+                *observed = observed.staled(&at);
+            }
+            return;
+        };
+        let Ok(drivers) = Drivers::read(self.root) else {
+            return;
+        };
+        let reader = programs.reader.clone();
+        self.lane_contexts
+            .retain(|lane, _| drivers.drivers.contains_key(lane));
+        for (lane, driver) in drivers.drivers {
+            let session = session_label(&driver.session);
+            let ReaderDeadline { at, length } = self.reader_deadline;
+            let read = match at {
+                Some(deadline) => {
+                    let argv = reader.argv(&session, "");
+                    let key = (format!("lane:{lane}"), session.clone(), argv.clone());
+                    let wanted = session.clone();
+                    let read = self.read(
+                        "session",
+                        |reads| &mut reads.sessions,
+                        key,
+                        move |_| {
+                            within(deadline, length, |timeout| {
+                                read_session_context(&argv, &wanted, timeout)
+                            })
+                        },
+                    );
+                    let Some(read) = read else {
+                        continue;
+                    };
+                    read
+                }
+                None => {
+                    self.turn_warnings
+                        .push(format!("lane {lane}: {}", context_lock_held(length)));
+                    continue;
+                }
+            };
+            let tokens = match read {
+                Ok(Some(tokens)) => Some(tokens),
+                Ok(None) => {
+                    self.turn_warnings
+                        .push(missing_context(&format!("lane {lane}"), &session));
+                    None
+                }
+                Err(error) => {
+                    self.turn_warnings.push(format!("lane {lane}: {error}"));
+                    None
+                }
+            };
+            let earlier = self.lane_contexts.get(&lane);
+            match ObservedContext::after_read(earlier, &session, tokens, &self.at) {
+                Some(observed) => self.lane_contexts.insert(lane, observed),
+                None => self.lane_contexts.remove(&lane),
+            };
+        }
+    }
+
     fn discover_pulls(&mut self) {
         for (target, step) in self.steps_at(&Phase::Launched) {
             let release = Release::of_target(&target);
             // A recorded branch or returned URL belongs to the attempt, with no part identity.
             if !step.parts.is_empty() || (release.is_some() && !self.owner_unread.is_empty()) {
+                continue;
+            }
+            if crate::attempt::worker_pr_receipts(self.root, &target, &step).requires_coordinator()
+            {
                 continue;
             }
             let Some(attempt) = &step.attempt else {
@@ -917,12 +1324,7 @@ impl<'a> Run<'a> {
                 continue;
             };
             let kickoff = std::fs::read_to_string(self.root.join(&target).join("kickoff.md")).ok();
-            let kickoff_repo = kickoff.as_deref().and_then(|text| {
-                text.lines()
-                    .take_while(|line| !line.starts_with('#'))
-                    .find_map(|line| line.strip_prefix("repo:"))
-                    .and_then(|repo| repo.trim().parse::<GithubRepo>().ok())
-            });
+            let kickoff_repo = kickoff.as_deref().and_then(kickoff_repo);
             let declared = step.github.clone().or(kickoff_repo);
             let repo = declared
                 .clone()
@@ -1051,6 +1453,8 @@ impl<'a> Run<'a> {
                 if seen.at != *at
                     || seen.head.as_deref() != pull.head.as_ref().map(CommitSha::as_str)
                     || seen.base.as_deref() != pull.base.as_ref().map(CommitSha::as_str)
+                    || seen.head_ref != pull.head_ref
+                    || seen.head_repo != pull.head_repo
                     || seen.mergeable_state != pull.mergeable_state
                 {
                     // Another sync published a full read while this read was in flight.
@@ -1116,6 +1520,8 @@ impl<'a> Run<'a> {
                 Pull {
                     state: PullState::Open,
                     head,
+                    head_ref,
+                    head_repo,
                     mergeable_state,
                     base,
                     ..
@@ -1192,6 +1598,8 @@ impl<'a> Run<'a> {
                         target: target.clone(),
                         at: cached_at.unwrap_or_else(|| self.at.clone()),
                         head: head.map(|head| head.to_string()),
+                        head_ref,
+                        head_repo,
                         mergeable_state,
                     };
                     // A read that saw no new fact keeps the stored observation and its stamp, so
@@ -1207,6 +1615,8 @@ impl<'a> Run<'a> {
                             at,
                             head: observed.head.clone(),
                             base: observed.base.clone(),
+                            head_ref: observed.head_ref.clone(),
+                            head_repo: observed.head_repo.clone(),
                             mergeable_state: observed.mergeable_state.clone(),
                             etags,
                         };
@@ -1496,6 +1906,47 @@ impl<'a> Run<'a> {
     }
 }
 
+fn missing_context(subject: &str, session: &str) -> String {
+    format!(
+        "{subject}: turn reader reported no integer context_used_tokens for {session}; its {}k context cap is unchecked",
+        crate::limits::CONTEXT_CAP_TOKENS / 1000
+    )
+}
+
+fn context_lock_held(length: Duration) -> String {
+    format!(
+        "context not read: another cm sync held the context lock past this sync's shared {}s reader deadline",
+        length.as_secs()
+    )
+}
+
+// Context reads past the launched steps' turn reads share the sync's reader deadline, which the
+// context lock wait and those turn reads spend too, so a hung reader never costs a sync two
+// reader timeouts.
+fn within<T>(
+    deadline: Instant,
+    length: Duration,
+    read: impl FnOnce(Duration) -> Result<T, ForgeError>,
+) -> Result<T, String> {
+    let shared = length.as_secs();
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(format!(
+            "turn reader not run: this sync's reader runs passed their shared {shared}s deadline"
+        ));
+    }
+    read(left).map_err(|error| match error {
+        ForgeError::Timeout(_) => {
+            format!("turn reader did not answer by this sync's shared {shared}s reader deadline")
+        }
+        error => reader_error(&error),
+    })
+}
+
+pub(crate) fn lane_context_path(root: &Path) -> std::path::PathBuf {
+    root.join(store::CM_DIR).join(LANE_CONTEXT)
+}
+
 // EPOCH.md's `epoch` slug, else a fixed name: a checkout under another folder name renders the
 // same card.
 fn card_name(root: &Path) -> String {
@@ -1574,6 +2025,7 @@ fn prefetch(
             now,
             units.clone(),
             owner_unread.to_vec(),
+            ReaderDeadline::UNSET,
         );
         plan.walk();
         reads = std::mem::take(&mut plan.reads);
@@ -1668,7 +2120,30 @@ fn run_sync(
             READERS,
         ),
     };
-    let mut read = Run::new(root, Access::Read(forge), reads, now, units, owner_unread);
+    let mut read = Run::new(
+        root,
+        Access::Read(forge),
+        reads,
+        now,
+        units,
+        owner_unread,
+        ReaderDeadline::UNSET,
+    );
+    let length = read.turn_commands.context_deadline();
+    let deadline = Instant::now() + length;
+    // Held from before the first reader run until this sync has written what it read, so syncs
+    // read and record context values one at a time, in order. Taken on the read walk's own
+    // configuration, so no context read runs without it.
+    let context = if read.turn_commands.for_lane(Lane::ClaudeCloud).is_some() {
+        Some(store::context_lock(root, deadline)?)
+    } else {
+        None
+    };
+    let reader_deadline = ReaderDeadline {
+        at: (!matches!(context, Some(None))).then_some(deadline),
+        length,
+    };
+    read.reader_deadline = reader_deadline;
     read.walk();
     // Sampled after the reads, so `used` counts this sync's own.
     let rate_limit = forge.rate_limit();
@@ -1694,6 +2169,7 @@ fn run_sync(
         now,
         plan::load_units(root)?,
         crate::ledger::unread_owner_queue(root)?,
+        reader_deadline,
     );
     run.walk();
     phases.enter("write");
@@ -1708,9 +2184,12 @@ fn run_sync(
             track.state == Phase::PrOpen && track.evidence.pr.as_deref() == Some(url.as_str())
         });
         if failed && current {
-            // The PR went unread, so its CI is unknown now: keep the rest, never the green.
+            // Keep the last range for existing callers. Release qualification needs a branch read.
+            let release = Release::of_target(&observed.target).is_some();
             open.entry(url).or_insert(plan::Observed {
                 ci_green: None,
+                head_ref: observed.head_ref.filter(|_| !release),
+                head_repo: observed.head_repo.filter(|_| !release),
                 ..observed
             });
         }
@@ -1726,6 +2205,12 @@ fn run_sync(
         }
     }
     last_read.retain(|url, _| open.contains_key(url));
+    let lane_context = lane_context_path(root);
+    let recorded: BTreeMap<String, ObservedContext> =
+        store::read_json(&lane_context).unwrap_or_default();
+    if run.lane_contexts != recorded {
+        store::write_json(&lane_context, &run.lane_contexts)?;
+    }
     let mut campaign = store::load_campaign(root)?;
     campaign.schema = crate::state::SCHEMA;
     store::write_json(&store::state_path(root), &campaign)?;
@@ -1737,6 +2222,7 @@ fn run_sync(
         store::ignore(root, PULLS_READ)?;
         store::write_json(&last_read_path, &last_read)?;
     }
+    drop(context);
     phases.enter("journal");
     let mut outcome = Outcome::refused(std::mem::take(&mut run.violations));
     crate::ledger::owner_queue_banner(root, &mut outcome)?;
@@ -1804,8 +2290,9 @@ fn run_sync(
             body.push('\n');
         }
         let title = format!("cm sync: {} move(s) from GitHub", run.moves.len());
-        journal::append(root, &journal::entry(&run.at, &title, Some(&body)))?;
-        outcome.field("journal", journal::heading(&run.at, &title));
+        let stamp = stamp(run.now);
+        journal::append(root, &journal::entry(&stamp, &title, Some(&body)))?;
+        outcome.field("journal", journal::heading(&stamp, &title));
     }
     if changed {
         store::write_json(&marker_path, &notified)?;

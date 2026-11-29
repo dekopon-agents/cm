@@ -14,6 +14,7 @@ pub struct FakeForge {
     pub images: BTreeMap<(String, String), Read>,
     pub artifact_queries: Mutex<Vec<String>>,
     pub pulls: BTreeMap<String, Pull>,
+    pub checks_by_sha: BTreeMap<String, Vec<CheckState>>,
     pub tags: BTreeMap<(String, String), BTreeSet<String>>,
     pub broken: BTreeSet<String>,
     pub calls: Mutex<usize>,
@@ -50,6 +51,7 @@ impl FakeForge {
             images: self.images.clone(),
             artifact_queries: Mutex::default(),
             pulls: self.pulls.clone(),
+            checks_by_sha: self.checks_by_sha.clone(),
             tags: self.tags.clone(),
             broken: self.broken.clone(),
             calls: Mutex::default(),
@@ -150,7 +152,10 @@ impl Forge for FakeForge {
             .is_some_and(|shas| shas.contains(sha.as_str())))
     }
 
-    fn checks(&self, _: &GithubRepo, _: &CommitSha) -> Result<Vec<CheckState>, ForgeError> {
-        Err(ForgeError::Spawn)
+    fn checks(&self, _: &GithubRepo, sha: &CommitSha) -> Result<Vec<CheckState>, ForgeError> {
+        self.checks_by_sha
+            .get(sha.as_str())
+            .cloned()
+            .ok_or(ForgeError::Spawn)
     }
 }

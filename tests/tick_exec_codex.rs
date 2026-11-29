@@ -18,6 +18,7 @@ const EPOCH: &str = "store/epochs/ep";
 const STEP: &str = "08-egress/shopping-vm/guest-flag";
 const PR: &str = "https://github.com/dekopon-agents/vm-runner/pull/77";
 const CLAIM: &str = "2:session_x:2026-11-25T10:00:00Z";
+const REQUEST: &str = "5ad630b2-0f45-48aa-a337-0f0d903dc879";
 const KICKOFF: &str = "repo: dekopon-agents/vm-runner
 
 Before anything else, read https://raw.githubusercontent.com/xrl/agents/<STEERING-SHA>/steering/GPT.md.
@@ -158,9 +159,13 @@ case \"$1\" in
   brief) echo 'the brief' ;;
   launch) printf '%s' '{launched}' > '{state}' ;;
 esac
+case \"$*\" in
+  *'begin thread --job'*) printf '%s\n' '{begin}' ;;
+esac
 exit 0
 ",
                 log = self.log(),
+                begin = json!({"dispatch_request": REQUEST}),
                 state = self
                     .epoch()
                     .join("08-egress/shopping-vm/.cm/state.json")
@@ -183,7 +188,11 @@ exit 0
     fn fake_uv(&self, receipts: &[Value], code: i32) {
         let rows: Vec<String> = receipts
             .iter()
-            .map(|receipt| json!({"receipt": receipt}).to_string())
+            .map(|receipt| {
+                let mut receipt = receipt.clone();
+                receipt["client_message_id"] = REQUEST.into();
+                json!({"receipt": receipt}).to_string()
+            })
             .collect();
         let root = self.root().display();
         self.fake(
@@ -325,7 +334,7 @@ esac
 fn admitted() -> Vec<Value> {
     vec![
         json!({"stage": "before-thread-start"}),
-        json!({"stage": "turn-admitted", "thread_id": "t-1", "model": "gpt-6.2-sol", "reasoning_effort": "xhigh"}),
+        json!({"stage": "turn-admitted", "thread_id": "t-1", "turn_id": "turn-1", "client_message_id": REQUEST, "model": "gpt-6.2-sol", "reasoning_effort": "xhigh"}),
     ]
 }
 
@@ -366,11 +375,13 @@ fn a_codex_dispatch_runs_the_cm_attempt_sequence_with_the_lane_model() {
             format!("git -C {} pull -q", agents.display()),
             format!("git -C {} rev-parse HEAD", agents.display()),
             format!("cm launch -C {EPOCH} {STEP}"),
-            format!("cm attempt -C {EPOCH} {STEP} --claim {CLAIM} begin thread"),
+            format!("cm attempt -C {EPOCH} {STEP} --claim {CLAIM} begin thread --job --json"),
             format!(
-                "uv run -q /opt/cc.py --write jobs create --environment-id acct~env --prompt-file {prompt_path} --model gpt-6.2-sol --effort xhigh --title {STEP}"
+                "uv run -q /opt/cc.py --write jobs create --environment-id acct~env --prompt-file {prompt_path} --model gpt-6.2-sol --effort xhigh --title {STEP} --client-message-id {REQUEST}"
             ),
-            format!("cm attempt -C {EPOCH} {STEP} --claim {CLAIM} record thread t-1"),
+            format!(
+                "cm attempt -C {EPOCH} {STEP} --claim {CLAIM} record thread t-1 --request {REQUEST} --turn turn-1"
+            ),
             format!(
                 "python3 -I {}/tools/agent-ledger/record.py manual --step {STEP} --role writer --harness codex-cloud --model-requested gpt-6.2-sol --model-echoed gpt-6.2-sol --effort-requested xhigh --effort-echoed xhigh --session-id t-1 --ts-start {ts} --epoch ep --source cm tick codex dispatch --out {EPOCH}/AGENTS.jsonl",
                 fixture.ct().display()
@@ -452,12 +463,12 @@ fn a_create_that_never_started_a_turn_fails_with_the_thread_recorded() {
     assert_eq!(
         outcome,
         Outcome::Failed(format!(
-            "thread t-9 recorded, but jobs create stopped at thread-created; inspect it before any retry: {}",
-            json!({"receipt": {"stage": "thread-created", "thread_id": "t-9"}})
+            "thread t-9 recorded, but jobs create stopped at thread-created; reconcile request {REQUEST}: {}",
+            json!({"receipt": {"stage": "thread-created", "thread_id": "t-9", "client_message_id": REQUEST}})
         ))
     );
     assert!(fixture.calls("cm ").contains(&format!(
-        "cm attempt -C {EPOCH} {STEP} --claim {CLAIM} record thread t-9"
+        "cm attempt -C {EPOCH} {STEP} --claim {CLAIM} record thread t-9 --request {REQUEST}"
     )));
     assert_eq!(fixture.calls("python3 "), Vec::<String>::new());
 
@@ -479,7 +490,7 @@ fn a_create_that_never_started_a_turn_fails_with_the_thread_recorded() {
     assert!(
         failed_with(
             &outcome,
-            "thread t-1 recorded, but jobs create stopped at turn-admitted;"
+            "thread t-1 and turn recorded; jobs create failed:"
         ),
         "an admitted turn from a create that exited nonzero still fails: {outcome:?}"
     );
@@ -489,10 +500,9 @@ fn a_create_that_never_started_a_turn_fails_with_the_thread_recorded() {
     let outcome = fixture.codex(&[]);
     assert_eq!(
         outcome,
-        Outcome::Failed(
-            "no thread recorded: jobs create stopped at no receipt; check for a job before any retry: exit 1"
-                .to_owned()
-        )
+        Outcome::Failed(format!(
+            "no thread recorded: jobs create stopped at no receipt; reconcile request {REQUEST}: exit 1"
+        ))
     );
     assert_eq!(fixture.calls("cm attempt").len(), 1, "only begin thread");
 }
@@ -643,10 +653,12 @@ fn a_thread_cm_does_not_record_is_named_in_the_failure() {
             "echo \"cm $*\" >> '{log}'
 case \"$*\" in
   *'record thread'*) echo 'error: stale claim' >&2; exit 1 ;;
+  *'begin thread --job'*) printf '%s\n' '{begin}' ;;
   launch*) printf '%s' '{state}' > '{path}' ;;
 esac
 ",
             log = fixture.log(),
+            begin = json!({"dispatch_request": REQUEST}),
             state = json!({"steps": {"guest-flag": {"attempt": {"claim": CLAIM}}}}),
             path = fixture
                 .epoch()
@@ -656,7 +668,9 @@ esac
     );
     assert_eq!(
         fixture.codex(&[]),
-        Outcome::Failed("thread t-1 was created but not recorded; inspect it before any retry: cm attempt failed: error: stale claim".to_owned())
+        Outcome::Failed(format!(
+            "thread t-1 was created but not recorded; reconcile request {REQUEST}: cm attempt failed: error: stale claim"
+        ))
     );
     assert_eq!(fixture.calls("python3 "), Vec::<String>::new());
 }
@@ -677,7 +691,10 @@ fn a_ledger_row_not_written_is_one_line_after_the_dispatch() {
 #[test]
 fn codex_cloud_py_defaults_to_the_skill_under_home_and_unechoed_settings_are_unknown() {
     let fixture = Fixture::new();
-    fixture.fake_uv(&[json!({"stage": "turn-admitted", "thread_id": "t-2"})], 0);
+    fixture.fake_uv(
+        &[json!({"stage": "turn-admitted", "thread_id": "t-2", "turn_id": "turn-2"})],
+        0,
+    );
     assert_eq!(fixture.codex(&[("CODEX_CLOUD_PY", "")]), nothing());
     let uv = &fixture.calls("uv ")[0];
     assert!(
@@ -1140,6 +1157,9 @@ fn a_child_that_cannot_run_is_named_where_its_failure_would_be() {
                 ) {
                     ("git", Some("rev-parse")) => Ran::code(0, format!("{}\n", steering())),
                     ("uv", _) => Ran::code(0, json!({"receipt": admitted()[1]}).to_string()),
+                    ("cm", _) if cmd.argv.iter().any(|arg| arg == "begin") => {
+                        Ran::code(0, json!({"dispatch_request": REQUEST}).to_string())
+                    }
                     _ => Ran::code(0, ""),
                 },
             )
@@ -1159,7 +1179,9 @@ fn a_child_that_cannot_run_is_named_where_its_failure_would_be() {
     let review = || json!({"kind": "review-owed", "target": STEP, "command": "cm brief x"});
     assert_eq!(
         run(&CodexDispatch, launch(), "uv"),
-        Outcome::Failed("no thread recorded: jobs create stopped at no receipt; check for a job before any retry: uv: entity not found".to_owned())
+        Outcome::Failed(format!(
+            "no thread recorded: jobs create stopped at no receipt; reconcile request {REQUEST}: uv: entity not found"
+        ))
     );
     assert_eq!(
         run(&CodexDispatch, launch(), "python3"),
@@ -1383,8 +1405,12 @@ case \"$1\" in
   brief) cat '{root}/brief.txt' ;;
   launch) printf '%s' '{launched}' > '{state}' ;;
 esac
+case \"$*\" in
+  *'begin thread --job'*) printf '%s\n' '{begin}' ;;
+esac
 exit 0
 ",
+            begin = json!({"dispatch_request": REQUEST}),
             log = fixture.log(),
             root = fixture.root().display(),
             launched = both(json!({"claim": CLAIM})),
@@ -1404,7 +1430,7 @@ exit 0
         ),
     );
     fixture.fake("uv", "[ \"$1 $2\" = 'run -q' ] && shift 2\nexec \"$@\"\n");
-    let receipt = json!({"receipt": {"stage": "turn-admitted", "thread_id": "t-1", "model": "gpt-6.2-sol", "reasoning_effort": "xhigh"}});
+    let receipt = json!({"receipt": {"stage": "turn-admitted", "thread_id": "t-1", "turn_id": "turn-1", "client_message_id": REQUEST, "model": "gpt-6.2-sol", "reasoning_effort": "xhigh"}});
     script(
         &fixture.root().join("codex_cloud.py"),
         &format!(
@@ -1471,8 +1497,10 @@ fn the_built_cm_tick_dispatches_starts_astra_and_collects_at_a_later_tick() {
     assert_eq!(
         fixture.calls("cm attempt"),
         [
-            format!("cm attempt -C {EPOCH} {new} --claim {CLAIM} begin thread"),
-            format!("cm attempt -C {EPOCH} {new} --claim {CLAIM} record thread t-1"),
+            format!("cm attempt -C {EPOCH} {new} --claim {CLAIM} begin thread --job --json"),
+            format!(
+                "cm attempt -C {EPOCH} {new} --claim {CLAIM} record thread t-1 --request {REQUEST} --turn turn-1"
+            ),
         ]
     );
     let created = &fixture.calls("codex_cloud.py ")[0];
@@ -1480,7 +1508,7 @@ fn the_built_cm_tick_dispatches_starts_astra_and_collects_at_a_later_tick() {
         created.starts_with(
             "codex_cloud.py --write jobs create --environment-id acct~env --prompt-file "
         ) && created.ends_with(&format!(
-            " --model gpt-6.2-sol --effort xhigh --title {new}"
+            " --model gpt-6.2-sol --effort xhigh --title {new} --client-message-id {REQUEST}"
         )),
         "{created}"
     );

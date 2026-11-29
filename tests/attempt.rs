@@ -4,12 +4,17 @@ use std::path::{Path, PathBuf};
 
 use cm::attempt::{self, Act};
 use cm::commands::{self, Declaration, Remote};
+use cm::holds;
 use cm::host::Host;
+use cm::ledger::{self, QueueItem};
 use cm::lint::lint;
 use cm::outcome::Outcome;
-use cm::state::{AttemptOutcome, Evidence, Lane, Phase};
+use cm::review::{self, ReviewArgs};
+use cm::state::{AttemptOutcome, Evidence, Lane, Phase, Step, Track};
 use cm::store::{self, parse_target};
+use cm::{sync, verdict};
 use jiff::Timestamp;
+use serde_json::Value;
 
 #[allow(dead_code)]
 mod support;
@@ -46,7 +51,12 @@ fn rules(outcome: &Outcome) -> Vec<&'static str> {
 
 #[path = "support/campaign.rs"]
 mod campaign_fixture;
-use campaign_fixture::{Campaign, campaign};
+use campaign_fixture::{Campaign, campaign, git};
+
+#[allow(dead_code)]
+#[path = "support/forge.rs"]
+mod forge_fixture;
+use forge_fixture::FakeForge;
 
 fn declare(host: &Fake, c: &Campaign, target: &str, lane: Lane, after: &[&str]) -> Outcome {
     let declaration = Declaration {
@@ -97,6 +107,15 @@ fn act(host: &Fake, root: &Path, claim: &str, act: Act) -> Outcome {
 
 fn begin(host: &Fake, root: &Path, claim: &str, kind: &str) -> Outcome {
     act(host, root, claim, Act::Begin { kind: kind.into() })
+}
+
+fn historical_pending_thread(host: &Fake, c: &Campaign) {
+    let path = store::state_path(&c.root.join("01-a/u"));
+    let mut state: serde_json::Value = store::read_json(&path).unwrap();
+    state["steps"]["S1"]["attempt"]["actions"] = serde_json::json!([{
+        "kind": "thread", "began": cm::host::stamp(host.now()), "generation": 1,
+    }]);
+    store::write_json(&path, &state).unwrap();
 }
 
 fn record(host: &Fake, root: &Path, claim: &str, kind: &str, id: &str) -> Outcome {
@@ -200,11 +219,11 @@ fn a_replacement_coordinator_resumes_one_execution_from_committed_state() {
 }
 
 #[test]
-fn an_action_with_no_id_closes_only_as_unknown() {
+fn a_historical_action_with_no_id_closes_only_as_unknown() {
     let host = at("2026-10-19T09:00:00Z");
     let c = campaign(&host);
     let token = launched(&host, &c, None);
-    assert!(begin(&host, &c.root, &token, "thread").ok());
+    historical_pending_thread(&host, &c);
     assert_eq!(status(&host, &c.root).fields["plan"], "unknown");
     assert_eq!(
         rules(&begin(&host, &c.root, &token, "thread")),
@@ -354,7 +373,7 @@ fn a_capped_attempt_keeps_its_deadline_across_a_replacement() {
     let first = launched(&host, &c, Some(30));
     assert_eq!(
         status(&host, &c.root).fields["attempt"]["deadline"],
-        "2026-10-19T09:30Z"
+        "2026-10-19T09:30:00Z"
     );
     for (kind, id) in [("thread", "t1"), ("turn", "u1")] {
         assert!(begin(&host, &c.root, &first, kind).ok());
@@ -550,7 +569,7 @@ fn restart_archives_unknown_and_dispatches_under_the_same_claim_and_cap() {
         let c = campaign(&host);
         let token = launched(&host, &c, Some(30));
         if pending {
-            assert!(begin(&host, &c.root, &token, "thread").ok());
+            historical_pending_thread(&host, &c);
         }
         assert_eq!(
             rules(&restart(&host, &c.root, &token, None)),
@@ -626,29 +645,21 @@ fn begin_and_record_each_journal_one_line_with_every_action_field() {
     let host = at("2026-10-19T09:00:00Z");
     let c = campaign(&host);
     let token = launched(&host, &c, None);
-    for (result, expected) in [
-        (
-            begin(&host, &c.root, &token, "thread"),
-            "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 begins thread (generation 1)",
-        ),
-        (
-            record(&host, &c.root, &token, "thread", "t1"),
-            "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 thread t1 (generation 1)",
-        ),
-    ] {
-        assert!(result.ok());
-        assert_eq!(result.fields["journal"], expected);
-    }
+    let begun = begin(&host, &c.root, &token, "thread");
+    let request = begun.fields["dispatch_request"].as_str().unwrap();
+    let begin_heading = format!(
+        "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 begins thread (generation 1) request {request}"
+    );
+    assert!(begun.ok());
+    assert_eq!(begun.fields["journal"], begin_heading);
+    let recorded = record(&host, &c.root, &token, "thread", "t1");
+    let record_heading =
+        "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 thread t1 (generation 1)";
+    assert!(recorded.ok());
+    assert_eq!(recorded.fields["journal"], record_heading);
     let journal = fs::read_to_string(c.root.join("JOURNAL.md")).unwrap();
     let tail: Vec<_> = journal.lines().rev().take(3).collect();
-    assert_eq!(
-        tail,
-        vec![
-            "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 thread t1 (generation 1)",
-            "",
-            "## 2026-10-19T09:00Z — attempt 01-a/u/S1: 01-a/u/S1#1 begins thread (generation 1)",
-        ]
-    );
+    assert_eq!(tail, [record_heading, "", &begin_heading]);
 }
 
 #[test]
@@ -768,5 +779,599 @@ fn launch_refuses_invalid_coordinator_labels_without_changing_state_or_journal()
             .collect();
         assert_eq!(rules, ["attempt-claim"], "{report}");
         assert_eq!(c.files(), before);
+    }
+}
+
+#[test]
+fn dispatch_reconciliation_recovers_an_interrupted_request_without_creating_another_worker() {
+    use std::cell::{Cell, RefCell};
+    use std::ffi::OsStr;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use cm::tick::act::{ActLine, Ctx, Env, Outcome as TickOutcome};
+    use cm::tick::exec::registry;
+    use cm::tick::proc::{Cmd, FakeProc, Proc, Ran, SystemProc};
+    use serde_json::{Value, json};
+
+    const STEP: &str = "01-a/u/S1";
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    let c = campaign(&host);
+    assert!(declare(&host, &c, STEP, Lane::Codex, &[]).ok());
+    c.kickoff(STEP, "Lane: codex-cloud (gpt-6.2-sol xhigh)\n");
+    let exe = OsStr::new(env!("CARGO_BIN_EXE_cm"));
+    let bin = c.root.parent().unwrap().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let gh = bin.join("gh");
+    fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let request = Rc::new(RefCell::new(String::new()));
+    let visible = Rc::new(Cell::new(false));
+    let drive = FakeProc::new({
+        let request = Rc::clone(&request);
+        let visible = Rc::clone(&visible);
+        let path = path.clone();
+        move |cmd| {
+            let args: Vec<_> = cmd.argv.iter().map(|arg| arg.to_str().unwrap()).collect();
+            let answer = |value: Value| Ok(Ran::code(0, value.to_string()));
+            match (cmd.program_name().as_str(), args.get(4).copied()) {
+                ("cm", _) => SystemProc.run(
+                    &cmd.clone()
+                        .env("PATH", &path)
+                        .env("CLAUDE_CODE_REMOTE_SESSION_ID", "cse_dispatch_fixture"),
+                ),
+                ("git", _) => Ok(Ran::code(0, "d".repeat(40))),
+                ("uv", Some("--write")) => {
+                    let index = args
+                        .iter()
+                        .position(|arg| *arg == "--client-message-id")
+                        .unwrap();
+                    assert!(request.borrow().is_empty(), "a worker was already created");
+                    request.replace(args[index + 1].to_owned());
+                    // The request reached the runtime, but cm never received the reply.
+                    Ok(Ran::code(2, ""))
+                }
+                ("uv", Some("api")) => answer(json!({"data": [
+                    {"id": "decoy-thread", "name": STEP},
+                    {"id": "original-thread", "name": STEP},
+                ]})),
+                ("uv", Some("jobs")) => {
+                    assert_eq!(args[5], "logs");
+                    let thread = args[6];
+                    let matches = thread == "original-thread" && visible.get();
+                    let (id, turn) = if matches {
+                        (request.borrow().clone(), "original-turn")
+                    } else {
+                        ("different-request".to_owned(), "decoy-turn")
+                    };
+                    answer(json!({"data": [{"turnId": turn, "item": {
+                        "type": "userMessage", "clientId": id
+                    }}]}))
+                }
+                _ => panic!("unexpected child {args:?}"),
+            }
+        }
+    });
+    let env: Env = [
+        ("HOME", "/fixture-home"),
+        ("CODEX_CLOUD_ENVIRONMENT_ID", "fixture-env"),
+        ("CODEX_CLOUD_PY", "/fixture-runtime"),
+    ]
+    .into_iter()
+    .collect();
+    let registry = registry();
+    let run = |line: Value| {
+        let ctx = Ctx::new(
+            &c.root,
+            Path::new("."),
+            &drive,
+            &env,
+            exe,
+            Duration::from_secs(30),
+        );
+        let line = ActLine::read(line, &c.root);
+        registry
+            .lookup(&line.kind(), line.lane.as_deref())
+            .unwrap()
+            .1
+            .run(&line, &ctx)
+    };
+    let cm = |args: &[&str]| {
+        let ran = SystemProc
+            .run(
+                &Cmd::new(exe)
+                    .args(["--json", "-C"])
+                    .arg(&c.root)
+                    .args(args)
+                    .env("PATH", &path),
+            )
+            .unwrap();
+        (
+            ran.exit.success(),
+            serde_json::from_slice::<Value>(&ran.stdout).unwrap(),
+        )
+    };
+    let next = || {
+        cm(&["next", "--act"]).1["actionable"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let launch = next()
+        .into_iter()
+        .find(|line| line["kind"] == "launchable-not-launched")
+        .unwrap();
+    assert!(matches!(run(launch.clone()), TickOutcome::Failed(_)));
+    let recover = || {
+        next()
+            .into_iter()
+            .find(|line| line["kind"] == "unreconciled")
+            .unwrap()
+    };
+    let first = recover();
+    let id = request.borrow().clone();
+    assert_eq!(first["request"], id);
+    assert_eq!(first["generation"], 1);
+    let unknown =
+        format!("request {id} remains unknown; coordinator must reconcile it before retrying");
+    assert!(
+        matches!(run(first.clone()), TickOutcome::Left(line) if line.ends_with(&format!("[{unknown}]")))
+    );
+    assert!(matches!(run(launch), TickOutcome::Failed(_)));
+
+    visible.set(true);
+    let claim = status(&host, &c.root).fields["claim"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let found = format!(
+        "accepted; `cm attempt {STEP} record thread original-thread --request {id} --turn original-turn --generation 1 --claim {claim}`"
+    );
+    for line in [first, recover()] {
+        assert!(
+            matches!(run(line), TickOutcome::Left(line) if line.ends_with(&format!("[{found}]")))
+        );
+    }
+    let record = [
+        "attempt",
+        STEP,
+        "--generation",
+        "1",
+        "--claim",
+        &claim,
+        "record",
+        "thread",
+        "original-thread",
+        "--request",
+        &id,
+        "--turn",
+        "original-turn",
+    ];
+    assert!(cm(&record).0);
+    let journal = fs::read(c.root.join("JOURNAL.md")).unwrap();
+    let (ok, duplicate) = cm(&record);
+    assert!(ok, "{duplicate}");
+    assert!(duplicate.get("journal").is_none(), "{duplicate}");
+    assert_eq!(fs::read(c.root.join("JOURNAL.md")).unwrap(), journal);
+    let mut conflict = record;
+    conflict[12] = "decoy-turn";
+    let (ok, refused) = cm(&conflict);
+    assert!(!ok);
+    assert_eq!(refused["violations"][0]["rule"], "attempt-receipt-conflict");
+    assert!(!next().iter().any(|line| line["kind"] == "unreconciled"));
+    let creates = drive
+        .calls()
+        .iter()
+        .filter(|cmd| cmd.argv.iter().any(|arg| arg == "create"))
+        .count();
+    assert_eq!(creates, 1);
+}
+
+#[test]
+fn a_verified_rejection_and_the_generation_fence_govern_dispatch_retry() {
+    use serde_json::Value;
+    use std::process::Command;
+
+    const STEP: &str = "01-a/u/S1";
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    let c = campaign(&host);
+    let old = launched(&host, &c, None);
+    c.kickoff(STEP, "Dispatch: thread\n");
+    let current = claim(&host, &c.root, "session_b", 1).unwrap();
+    let cm = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_cm"))
+            .args(["--json", "-C"])
+            .arg(&c.root)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            result.status.success(),
+            serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+        )
+    };
+    let (ok, stale) = cm(&[
+        "attempt",
+        STEP,
+        "begin",
+        "thread",
+        "--generation",
+        "1",
+        "--claim",
+        &current,
+    ]);
+    assert!(!ok);
+    assert_eq!(stale["violations"][0]["rule"], "attempt-fenced");
+    assert!(
+        stale["violations"][0]
+            .to_string()
+            .contains("claim --expect 2")
+            || stale["violations"][0]
+                .to_string()
+                .contains(r#""claim","--expect","2""#),
+        "{stale}"
+    );
+    let begin = [
+        "attempt",
+        STEP,
+        "begin",
+        "thread",
+        "--generation",
+        "2",
+        "--claim",
+        &current,
+    ];
+    let (ok, begun) = cm(&begin);
+    assert!(ok, "{begun}");
+    let id = begun["dispatch_request"].as_str().unwrap();
+    assert!(!cm(&begin).0);
+    let (ok, stale_lookup) = cm(&[
+        "attempt",
+        STEP,
+        "reconcile",
+        "thread",
+        id,
+        "--generation",
+        "1",
+        "--claim",
+        &current,
+    ]);
+    assert!(!ok);
+    assert!(
+        stale_lookup["violations"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("claim --expect 2")
+    );
+    assert!(!end(&host, &c.root, &current, AttemptOutcome::Unknown, None).ok());
+    let (ok, unknown) = cm(&[
+        "attempt", STEP, "reject", "thread", id, "timeout", "--claim", &current,
+    ]);
+    assert!(!ok);
+    assert_eq!(unknown["violations"][0]["rule"], "attempt-reject");
+    let rejected = serde_json::json!({
+        "error": "RPC thread/start: bad request",
+        "code": -32602,
+        "outcome": "rejected",
+        "receipt": {"stage": "before-thread-start", "client_message_id": id},
+    })
+    .to_string();
+    let rejection = [
+        "attempt", STEP, "reject", "thread", id, &rejected, "--claim",
+    ];
+    assert!(!cm(&[&rejection[..], &[&old]].concat()).0);
+    let (ok, refused) = cm(&[&rejection[..], &[&current]].concat());
+    assert!(ok, "{refused}");
+    let (ok, retried) = cm(&begin);
+    assert!(ok, "{retried}");
+    assert_ne!(retried["dispatch_request"], id);
+    assert_eq!(retried["attempt"]["claim"], current);
+    assert_eq!(retried["attempt"]["generation"], 2);
+    let (ok, conflict) = cm(&[
+        "attempt",
+        STEP,
+        "record",
+        "thread",
+        "old-thread",
+        "--request",
+        id,
+        "--claim",
+        &current,
+    ]);
+    assert!(!ok);
+    assert_eq!(
+        conflict["violations"][0]["rule"],
+        "attempt-receipt-conflict"
+    );
+}
+
+#[test]
+fn every_later_dispatch_is_correlated_and_blocks_retry_until_reconciled() {
+    let host = at("2026-10-19T09:00:00Z");
+    for kind in ["thread", "turn", "session"] {
+        let c = campaign(&host);
+        let token = launched(&host, &c, None);
+        for (first, id) in [("thread", "t-1"), ("turn", "u-1")] {
+            assert!(begin(&host, &c.root, &token, first).ok());
+            assert!(record(&host, &c.root, &token, first, id).ok());
+        }
+        let begun = begin(&host, &c.root, &token, kind);
+        assert!(begun.ok(), "{kind}: {:?}", begun.violations);
+        let before = c.files();
+        let closed = end(&host, &c.root, &token, AttemptOutcome::Unknown, None);
+        assert_eq!(rules(&closed), ["attempt-unknown"], "{kind}: {closed:?}");
+        let restarted = restart(&host, &c.root, &token, None);
+        assert!(!restarted.ok(), "{kind}: {restarted:?}");
+        assert_eq!(
+            rules(&begin(&host, &c.root, &token, kind)),
+            ["attempt-unknown"],
+            "{kind}",
+        );
+        assert_eq!(c.files(), before, "{kind}");
+        let request = begun.fields["dispatch_request"].as_str().expect(kind);
+        let current = status(&host, &c.root);
+        assert_eq!(current.fields["attempt"]["actions"][2]["request"], request);
+        assert!(current.fields["next"].as_str().unwrap().contains(request));
+    }
+}
+
+#[path = "support/attention.rs"]
+mod attention_fixture;
+
+#[path = "support/timestamp_writes.rs"]
+mod timestamp_writes;
+
+#[test]
+fn worker_pr_receipt_rejects_unknown_fields_before_writing_evidence() {
+    let host = at("2026-11-29T01:02:00Z");
+    let c = campaign(&host);
+    let claim = launched(&host, &c, None);
+    let before = c.files();
+    let receipt = serde_json::json!({
+        "step": "01-a/u/S1", "attempt": "01-a/u/S1#1", "generation": 1,
+        "request": "request", "thread": "thread", "turn": "turn",
+        "pr": "https://github.com/o/r/pull/1", "head": "a".repeat(40), "head_ref": "feature",
+        "job_title": "untrusted matching field",
+    });
+    let refused = record(&host, &c.root, &claim, "worker-pr", &receipt.to_string());
+    assert_eq!(rules(&refused), ["worker-pr-receipt"]);
+    assert!(refused.violations[0].message.contains("unknown field"));
+    assert_eq!(c.files(), before);
+}
+
+#[test]
+fn every_cm_written_state_time_has_second_precision() {
+    let host = at("2026-10-19T10:04:15Z");
+    let began = at("2026-10-19T10:04:30Z");
+    let recorded = at("2026-10-19T10:04:40Z");
+    let c = campaign(&host);
+    let root = &c.root;
+    let step = target("01-a/u/S1");
+    let writes = timestamp_writes::Writes(&c);
+    writes.check();
+    let ok = |result| {
+        writes.wrote(result);
+    };
+
+    ok(commands::init(&host, &root.join("01-a/u")).unwrap());
+    ok(declare(&host, &c, "01-a/u/S1", Lane::ClaudeCloud, &[]));
+    let first = writes.wrote(launch(&host, &c, "01-a/u/S1", Some(30)));
+    let first = first.fields["attempt"]["claim"].as_str().unwrap();
+    assert_eq!(
+        status(&host, root).fields["attempt"]["deadline"],
+        "2026-10-19T10:34:15Z"
+    );
+    let claim = claim(&began, root, "session_b", 1).expect("the replacement claim");
+    writes.check();
+    assert_ne!(claim, first);
+    ok(begin(&began, root, &claim, "turn"));
+    assert!(
+        status(&began, root).fields["attempt"]["actions"][0]
+            .get("recorded")
+            .is_none()
+    );
+    let returned = writes.wrote(record(&recorded, root, &claim, "turn", "turn-abc"));
+    assert_eq!(
+        returned.fields["attempt"]["actions"][0]["began"],
+        "2026-10-19T10:04:30Z"
+    );
+    assert_eq!(
+        returned.fields["attempt"]["actions"][0]["recorded"],
+        "2026-10-19T10:04:40Z"
+    );
+    ok(end(&recorded, root, &claim, AttemptOutcome::Complete, None));
+
+    let head = "abcdef0123456789abcdef0123456789abcdef01";
+    ok(review::review(
+        &recorded,
+        root,
+        &step,
+        &ReviewArgs {
+            pr: "https://github.com/o/r/pull/1",
+            head,
+            model: "astra",
+            effort: "xhigh",
+            verdict: "fix-required",
+            findings: "1/0",
+            cost: "1",
+            wall: "2",
+            delta: None,
+        },
+    )
+    .unwrap());
+    let report = root.join("report.md");
+    fs::write(
+        &report,
+        format!(
+            "```cm-review\nhead: {head}\nF1 | contract | introduced | src/lib.rs:40 | drops refusal details\nF2 | guideline | inherited | - | simplify a helper\n```\n"
+        ),
+    )
+    .unwrap();
+    ok(verdict::record(&recorded, root, &step, &report, Some("astra"), None).unwrap());
+    ok(verdict::resolve(&recorded, root, &step, "R1.F1", head, &root.join(head)).unwrap());
+    ok(verdict::close_followup(&recorded, root, "R1.F2", head).unwrap());
+
+    ok(commands::amend(
+        &recorded,
+        root,
+        &step,
+        &commands::Amendment {
+            parts: vec!["part-a".into()],
+            ..commands::Amendment::default()
+        },
+    )
+    .unwrap());
+    for deadline in ["2026-10-19T10:04:50Z", "2026-10-19T10:08:37Z"] {
+        ok(holds::watch_add(&recorded, root, &step, "log:errors", deadline).unwrap());
+    }
+    let later = at("2026-10-19T10:05:10Z");
+    ok(sync::sync(&later, &FakeForge::default(), root).unwrap());
+    ok(holds::watch_resolve(&later, root, &step, 1, &report).unwrap());
+    ok(holds::watch_withdraw(&later, root, &step, 2, "no longer needed").unwrap());
+
+    let resume = fs::read(root.join("RESUME.md")).unwrap();
+    ok(ledger::owner_queue_add_blocking(
+        &later,
+        root,
+        &QueueItem {
+            title: "Choose the setting",
+            context: "A decision is due.",
+            question: "Proceed?",
+            recommendation: "Yes.",
+        },
+        Some(&step),
+    )
+    .unwrap());
+    let closed = at("2026-10-19T10:05:32Z");
+    ok(ledger::owner_queue_answer(&closed, root, 1, "Yes.").unwrap());
+    fs::write(root.join("RESUME.md"), resume).unwrap();
+    ok(commands::advance(
+        &closed,
+        root,
+        &target("01-a/u"),
+        &Phase::Blocked("owner".into()),
+        &Evidence::default(),
+        None,
+        None,
+    )
+    .unwrap());
+    ok(commands::close(&closed, root).unwrap());
+    let resume = fs::read_to_string(root.join("RESUME.md")).unwrap();
+    let (_, body) = resume.split_once("\n\n# Resume").unwrap();
+    fs::write(
+        root.join("RESUME.md"),
+        format!("> Campaign closed.\n\n# Resume{body}"),
+    )
+    .unwrap();
+    ok(cm::lint::lint_at(root, closed.now()).unwrap());
+
+    timestamp_writes::gated(&recorded);
+    timestamp_writes::escalation(&recorded);
+    timestamp_writes::dispatch(&began);
+}
+
+#[test]
+fn legacy_and_second_precision_attempts_survive_reads_and_quiet_sync() {
+    for (deadline, recorded, before, expires) in [
+        (
+            "2026-10-19T10:04Z",
+            None,
+            "2026-10-19T10:03:59Z",
+            "2026-10-19T10:04:00Z",
+        ),
+        (
+            "2026-10-19T10:04:30Z",
+            Some("2026-10-19T10:02:13Z"),
+            "2026-10-19T10:04:29Z",
+            "2026-10-19T10:04:30Z",
+        ),
+    ] {
+        let host = at("2026-10-19T10:01:12Z");
+        let c = campaign(&host);
+        let claim = launched(&host, &c, None);
+        assert!(begin(&host, &c.root, &claim, "turn").ok());
+        assert!(record(&host, &c.root, &claim, "turn", "turn-abc").ok());
+
+        let dir = c.root.join("01-a/u");
+        let path = store::state_path(&dir);
+        let mut value: Value = store::read_json(&path).unwrap();
+        let step = &mut value["steps"]["S1"];
+        step["attempt"]["deadline"] = deadline.into();
+        let action = step["attempt"]["actions"][0].as_object_mut().unwrap();
+        if let Some(at) = recorded {
+            action.insert("recorded".into(), at.into());
+        } else {
+            // Older writers omit the unknown field when rewriting the unit.
+            action.remove("recorded");
+            action.insert("began".into(), "2026-10-19T10:01Z".into());
+            step["since"] = "2026-10-19T10:01Z".into();
+        }
+        store::write_json(&path, &value).unwrap();
+        let unit = store::load_unit(&dir).unwrap();
+        commands::write_unit(&dir, &unit).unwrap();
+        assert_eq!(store::read_json::<Value>(&path).unwrap(), value);
+        let state = fs::read(&path).unwrap();
+        let rendered = fs::read(dir.join("STATE.md")).unwrap();
+        assert!(
+            std::str::from_utf8(&rendered)
+                .unwrap()
+                .contains(value["steps"]["S1"]["since"].as_str().unwrap())
+        );
+        let mut reader = at(before);
+        let read = status(&reader, &c.root);
+        assert_eq!(read.fields["plan"], "resume");
+        assert_eq!(
+            read.fields["attempt"]["actions"][0]
+                .get("recorded")
+                .and_then(Value::as_str),
+            recorded
+        );
+        assert_eq!(status(&at(expires), &c.root).fields["plan"], "expired");
+
+        let forge = FakeForge::default();
+        assert!(sync::sync(&reader, &forge, &c.root).unwrap().ok());
+        assert_eq!(fs::read(&path).unwrap(), state);
+        assert_eq!(fs::read(dir.join("STATE.md")).unwrap(), rendered);
+        git(&c.root, &["add", "."]);
+        git(&c.root, &["commit", "-qm", "first sync"]);
+        reader.now += jiff::SignedDuration::from_secs(1);
+        assert!(sync::sync(&reader, &forge, &c.root).unwrap().ok());
+        assert_eq!(git(&c.root, &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn part_rollup_uses_the_latest_instant_across_timestamp_precisions() {
+    let host = at("2026-10-19T10:04:55Z");
+    let c = campaign(&host);
+    let earlier = ("2026-10-19T10:04Z", "abcdef0");
+    let later = ("2026-10-19T10:04:30Z", "abcdef1");
+    for parts in [[earlier, later], [later, earlier]] {
+        let mut step = Step::new("2026-10-19T10:03Z");
+        step.track.state = Phase::Launched;
+        for (i, (since, sha)) in parts.into_iter().enumerate() {
+            let mut part = Track::new(since);
+            part.apply(
+                Phase::PrOpen,
+                since,
+                &Evidence {
+                    sha: Some(sha.into()),
+                    ..Evidence::default()
+                },
+            );
+            step.parts.insert(format!("part-{i}"), part);
+        }
+        assert_eq!(
+            step.roll_up_all(false, "2026-10-19T10:04:55Z", &Evidence::default(), &c.root,),
+            vec![(Phase::Launched, Phase::PrOpen)]
+        );
+        assert_eq!(step.track.evidence.sha.as_deref(), Some(later.1));
     }
 }

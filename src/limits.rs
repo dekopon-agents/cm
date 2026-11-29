@@ -1,7 +1,12 @@
+#![allow(deprecated)]
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use toml::{Table, Value};
 
+use crate::forge::TURN_READER_TIMEOUT;
 use crate::outcome::Violation;
 use crate::state::Lane;
 
@@ -27,6 +32,12 @@ pub struct Limits {
 
 /// `codex_stall_hours` when LIMITS.toml leaves it out.
 pub const CODEX_STALL_HOURS: f64 = 2.0;
+
+pub(crate) const CONTEXT_CAP_TOKENS: u64 = 200_000;
+
+// A context value moves on in state only by this much, or across the cap, so the heartbeat's
+// commit of a working session's syncs is not one per beat.
+pub(crate) const CONTEXT_RECORD_STEP_TOKENS: u64 = 10_000;
 
 /// Keys a campaign may leave out; each is checked when present.
 const OPTIONAL: [(&str, Shape); 3] = [
@@ -82,6 +93,7 @@ impl StallLimits {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct TurnProgram(Vec<String>);
 
 impl TurnProgram {
@@ -172,7 +184,30 @@ const TURN_READER_LANES: [Lane; 2] = [Lane::Codex, Lane::ClaudeCloud];
 
 type TurnSetup = Result<Option<TurnPair>, Vec<String>>;
 
-pub(crate) struct TurnCommands(Result<[TurnSetup; TURN_READER_LANES.len()], String>);
+const CONTEXT_DEADLINE_KEY: &str = "claude_cloud_context_deadline_secs";
+const CONTEXT_DEADLINE_MAX_SECS: u64 = 86_400;
+
+fn context_deadline(table: &Table) -> Result<Duration, String> {
+    let Some(value) = table.get(CONTEXT_DEADLINE_KEY) else {
+        return Ok(TURN_READER_TIMEOUT);
+    };
+    value
+        .as_integer()
+        .and_then(|secs| u64::try_from(secs).ok())
+        .filter(|secs| (1..=CONTEXT_DEADLINE_MAX_SECS).contains(secs))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            format!(
+                "LIMITS.toml `{CONTEXT_DEADLINE_KEY}` must be a whole number of seconds from 1 to {CONTEXT_DEADLINE_MAX_SECS}; the deadline stays {}s",
+                TURN_READER_TIMEOUT.as_secs()
+            )
+        })
+}
+
+pub(crate) struct TurnCommands {
+    lanes: Result<[TurnSetup; TURN_READER_LANES.len()], String>,
+    context_deadline: Result<Duration, String>,
+}
 
 impl TurnCommands {
     pub(crate) fn read(root: &Path) -> Self {
@@ -183,23 +218,141 @@ impl TurnCommands {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Table::new()),
             Err(error) => Err(format!("cannot read LIMITS.toml: {error}")),
         };
-        Self(table.map(|table| TURN_READER_LANES.map(|lane| TurnPair::read(&table, lane))))
+        Self {
+            context_deadline: table
+                .as_ref()
+                .map_or(Ok(TURN_READER_TIMEOUT), context_deadline),
+            lanes: table.map(|table| TURN_READER_LANES.map(|lane| TurnPair::read(&table, lane))),
+        }
     }
 
     pub(crate) fn for_lane(&self, lane: Lane) -> Option<&TurnPair> {
         let index = TURN_READER_LANES.iter().position(|known| *known == lane)?;
-        self.0.as_ref().ok()?[index].as_ref().ok()?.as_ref()
+        self.lanes.as_ref().ok()?[index].as_ref().ok()?.as_ref()
+    }
+
+    // The shared deadline of a sync's context reads and its context lock wait.
+    pub(crate) fn context_deadline(&self) -> Duration {
+        *self
+            .context_deadline
+            .as_ref()
+            .unwrap_or(&TURN_READER_TIMEOUT)
     }
 
     pub(crate) fn errors(&self) -> impl Iterator<Item = &String> {
-        self.0.as_ref().err().into_iter().chain(
-            self.0
-                .iter()
-                .flatten()
-                .filter_map(|configured| configured.as_ref().err())
-                .flatten(),
-        )
+        self.lanes
+            .as_ref()
+            .err()
+            .into_iter()
+            .chain(
+                self.lanes
+                    .iter()
+                    .flatten()
+                    .filter_map(|configured| configured.as_ref().err())
+                    .flatten(),
+            )
+            .chain(self.context_deadline.as_ref().err())
     }
+}
+
+// `at` is the author date, when the coordinator made the change: a later rebase moves only the
+// committer date.
+pub(crate) struct Unpause {
+    pub at: jiff::Timestamp,
+    pub sha: String,
+}
+
+fn git_out(root: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn paused_at(root: &Path, commit: &str) -> Option<bool> {
+    let text = git_out(root, &["show", &format!("{commit}:./LIMITS.toml")])?;
+    text.parse::<Table>().ok()?.get("paused")?.as_bool()
+}
+
+// The first-parent history of LIMITS.toml, merges included and with no line filter: a merge can
+// carry the change, and TOML reads spellings of the key (`"paused"`) a line pattern misses.
+pub(crate) fn unpause(root: &Path) -> Result<Unpause, String> {
+    let unreadable = || "`git log` cannot read LIMITS.toml's history".to_owned();
+    let mut log = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "log",
+            "--first-parent",
+            "--format=%H %aI %P",
+            "--",
+            "LIMITS.toml",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| unreadable())?;
+    let walked = log
+        .stdout
+        .take()
+        .and_then(|stdout| newest_unpause(root, BufReader::new(stdout)));
+    // Stopped early, git need not list the rest; at the end of the list it has exited, and a kill
+    // then could turn its exit status into a signal.
+    if walked.is_some() {
+        let _ = log.kill();
+    }
+    let listed = log.wait().is_ok_and(|status| status.success());
+    walked.unwrap_or_else(|| {
+        Err(if listed {
+            "no commit in LIMITS.toml's history changes `paused` from true to false".to_owned()
+        } else {
+            unreadable()
+        })
+    })
+}
+
+fn newest_unpause(root: &Path, log: impl BufRead) -> Option<Result<Unpause, String>> {
+    for line in log.lines() {
+        let line = line.ok()?;
+        let mut fields = line.split_whitespace();
+        let (Some(sha), Some(date)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let short = &sha[..sha.len().min(12)];
+        match paused_at(root, sha) {
+            Some(false) => {}
+            Some(true) => {
+                return Some(Err(format!(
+                    "the newest LIMITS.toml commit that reads `paused` ({short}) sets it to true; `paused = false` is not committed"
+                )));
+            }
+            None => continue,
+        }
+        let Some(parent) = fields.next() else {
+            return Some(Err(format!(
+                "commit {short} sets `paused = false` but its parent is not in this clone (shallow?)"
+            )));
+        };
+        if paused_at(root, parent) != Some(true) {
+            continue;
+        }
+        return Some(
+            date.parse()
+                .map(|at| Unpause {
+                    at,
+                    sha: sha.to_owned(),
+                })
+                .map_err(|_| format!("commit {short} has an unreadable author date `{date}`")),
+        );
+    }
+    None
 }
 
 pub(crate) fn codex_pause() -> Option<String> {

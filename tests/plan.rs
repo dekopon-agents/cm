@@ -284,7 +284,7 @@ fn next_and_card_number_actions_with_the_same_commands() {
         (
             "Blocked",
             vec![
-                "5. `01-a/u/BLOCKED` blocked:until:epoch:WORKING since 2026-10-17T08:00Z; condition holds — `cm unblock 01-a/u/BLOCKED`",
+                "5. `01-a/u/BLOCKED` blocked:until:epoch:WORKING since 2026-10-17T08:00:00Z; condition holds — `cm unblock 01-a/u/BLOCKED`",
             ],
         ),
     ] {
@@ -341,6 +341,10 @@ fn base_unblock_marker_prevents_a_repeat_notification() {
     let host = at("2026-10-17T08:00:00Z");
     let c = campaign(&host);
     c.next_actions(&host);
+    let dir = c.root.join("01-a/u");
+    let mut unit = store::load_unit(&dir).unwrap();
+    unit.steps.get_mut("BLOCKED").unwrap().track.since = cm::host::stamp(host.now);
+    commands::write_unit(&dir, &unit).unwrap();
     let key = c.base_unblock_marker();
     let marker = c.root.join(".cm/unblock-notified.json");
     let before = fs::read(&marker).unwrap();
@@ -1267,6 +1271,7 @@ fn merged(sha: &str) -> Pull {
         merged_at: None,
         head: None,
         head_ref: None,
+        head_repo: None,
         base: None,
         mergeable_state: None,
     }
@@ -1326,6 +1331,7 @@ fn sync_moves_steps_from_github_state_and_renders_the_card() {
             merged_at: None,
             head: None,
             head_ref: None,
+            head_repo: None,
             base: None,
             mergeable_state: None,
         },
@@ -1918,7 +1924,7 @@ repos/o/r/pulls/1)
     first)
         [ "$#" = 3 ] || exit 91
         printf 'HTTP/2.0 200 OK\r\nETag: W/"old-pull"\r\n\r\n'
-        echo '{"state":"open","merged":false,"head":{"sha":"head"},"base":{"sha":"old"},"mergeable_state":"dirty"}' ;;
+        echo '{"state":"open","merged":false,"head":{"sha":"head","ref":"work","repo":{"full_name":"o/r"}},"base":{"sha":"old"},"mergeable_state":"dirty"}' ;;
     same)
         [ "$#" = 5 ] && [ "$4" = -H ] && [ "$5" = 'If-None-Match: W/"old-pull"' ] || exit 92
         printf 'HTTP/2.0 304 Not Modified\r\n\r\n\377'
@@ -1991,6 +1997,8 @@ esac
 
     let (outcome, first, args) = observe("first", "2026-10-17T08:00:00Z");
     assert!(outcome.ok(), "{:?}", outcome.violations);
+    assert_eq!(first.head_ref.as_deref(), Some("work"));
+    assert_eq!(first.head_repo, Some("o/r".parse().unwrap()));
     assert_eq!(
         validators(),
         BTreeMap::from([
@@ -2017,7 +2025,7 @@ esac
 
     let (outcome, aged, args) = observe("aged", "2026-10-17T08:30:00Z");
     assert!(outcome.ok(), "{:?}", outcome.violations);
-    assert_eq!(aged.at, "2026-10-17T08:30Z");
+    assert_eq!(aged.at, "2026-10-17T08:30:00Z");
     assert_eq!(aged.ci_base.as_deref(), Some("new"));
     assert_eq!(aged.mergeable_state, Some("clean".to_owned().into()));
     assert_eq!(
@@ -2052,27 +2060,45 @@ esac
 
 #[test]
 #[cfg(unix)]
-fn an_in_flight_304_cannot_restore_a_pull_observation_removed_by_a_concurrent_sync() {
+fn an_in_flight_304_preserves_a_newer_pr_state_or_branch_identity() {
+    use serde_json::{Value, json};
     use std::time::{Duration, Instant};
 
     let host = at("2026-10-17T08:00:00Z");
-    let c = campaign(&host);
-    let target = "01-a/u/S1";
+    let target = "00-release/r/1.0.0";
     let pr = "https://github.com/o/r/pull/1";
-    assert!(declare(&host, &c, target, Lane::Pi, &[]).ok());
-    kickoff(&c, target);
-    open_pr(&host, &c, target, pr);
+    let pull = json!({
+        "state": "open", "merged": false, "mergeable_state": "dirty",
+        "head": {"sha": "a".repeat(40), "ref": "release/1.0.0", "repo": {"full_name": "o/r"}},
+    });
 
-    let gh = support::FakeGh::with_http(
-        r#"[ "$#" = 2 ] && [ "$2" = rate_limit ] && exit 1
+    let mut renamed = pull.clone();
+    renamed["head"]["ref"] = json!("release/1.0.1");
+    let mut forked = pull.clone();
+    forked["head"]["repo"]["full_name"] = json!("fork/r");
+    for (name, replacement) in [
+        ("closed", json!({"state": "closed", "merged": false})),
+        ("renamed", renamed),
+        ("forked", forked),
+    ] {
+        let c = campaign(&host);
+        assert!(declare_release(&host, &c, target, "o/r", "v{version}").ok());
+        kickoff(&c, target);
+        open_pr(&host, &c, target, pr);
+
+        let gh = support::FakeGh::with_http(
+            r#"[ "$#" = 2 ] && [ "$2" = rate_limit ] && exit 1
 [ "$1" = api ] && [ "$2" = repos/o/r/pulls/1 ] && [ "$3" = --include ] || exit 90
 if [ "$#" = 3 ]; then
     printf 'HTTP/2.0 200 OK\r\nETag: "open"\r\n\r\n'
-    echo '{"state":"open","merged":false,"mergeable_state":"dirty"}'
+    cat "$FAKE_GH/initial.json"
 elif [ "$#" = 5 ] && [ "$4" = -H ] && [ "$5" = 'If-None-Match: "open"' ]; then
-    if [ -f "$FAKE_GH/started" ]; then
+    if [ -f "$FAKE_GH/probe" ]; then
+        printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
+        exit 1
+    elif [ -f "$FAKE_GH/started" ]; then
         printf 'HTTP/2.0 200 OK\r\n\r\n'
-        echo '{"state":"closed","merged":false}'
+        cat "$FAKE_GH/replacement.json"
     else
         touch "$FAKE_GH/started"
         while [ ! -f "$FAKE_GH/release" ]; do sleep 0.02; done
@@ -2083,41 +2109,76 @@ else
     exit 91
 fi
 "#,
-    );
-    let forge = Gh {
-        program: gh.program(),
-        timeout: Duration::from_secs(10),
-    };
-    let observe = || cm::sync::sync(&host, &forge, &c.root).unwrap();
-    let pulls = || {
-        store::read_json::<BTreeMap<String, plan::Observed>>(&plan::pulls_path(&c.root)).unwrap()
-    };
-    assert!(observe().ok());
-    assert_eq!(
-        pulls()[pr].mergeable_state,
-        Some(cm::forge::MergeableState::Dirty)
-    );
+        );
+        store::write_json(&gh.fixture().join("initial.json"), &pull).unwrap();
+        store::write_json(&gh.fixture().join("replacement.json"), &replacement).unwrap();
+        let forge = Gh {
+            program: gh.program(),
+            timeout: Duration::from_secs(10),
+        };
+        let observe = || cm::sync::sync(&host, &forge, &c.root).unwrap();
+        let pulls_path = plan::pulls_path(&c.root);
+        let pulls = || store::read_json::<Value>(&pulls_path).unwrap();
+        assert!(observe().ok());
+        let original = pulls();
+        assert_eq!(original[pr]["head_ref"], "release/1.0.0");
+        assert_eq!(original[pr]["head_repo"], "o/r");
 
-    std::thread::scope(|scope| {
-        let waiting = scope.spawn(observe);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !gh.fixture().join("started").exists() {
-            assert!(
-                Instant::now() < deadline,
-                "conditional request did not start"
-            );
-            std::thread::sleep(Duration::from_millis(20));
+        if name == "closed" {
+            let memo_path = c.root.join(".cm").join(cm::sync::PULLS_READ);
+            let memo = store::read_json::<Value>(&memo_path).unwrap();
+            let probe = gh.fixture().join("probe");
+            fs::write(&probe, "").unwrap();
+            for (field, value, legacy) in [
+                ("head_ref", json!("release/1.0.1"), false),
+                ("head_repo", json!("fork/r"), false),
+                ("head_ref", Value::Null, true),
+                ("head_repo", Value::Null, true),
+            ] {
+                let mut seen = original.clone();
+                let mut last_read = memo.clone();
+                seen[pr][field] = value.clone();
+                if legacy {
+                    last_read[pr][field] = value;
+                }
+                store::write_json(&pulls_path, &seen).unwrap();
+                store::write_json(&memo_path, &last_read).unwrap();
+                assert!(observe().ok(), "{field}, legacy={legacy}");
+                assert_eq!(pulls(), original, "{field}, legacy={legacy}");
+            }
+            fs::remove_file(probe).unwrap();
         }
-        let closed = observe();
-        let after_close = pulls();
-        fs::write(gh.fixture().join("release"), "").unwrap();
-        let resumed = waiting.join().unwrap();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(observe);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !gh.fixture().join("started").exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "conditional request did not start for {name}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let concurrent = observe();
+            let updated = pulls();
+            fs::write(gh.fixture().join("release"), "").unwrap();
+            let resumed = waiting.join().unwrap();
 
-        assert_eq!(rules(&closed), vec!["pr-closed"]);
-        assert!(after_close.is_empty());
-        assert!(resumed.ok(), "{:?}", resumed.violations);
-        assert!(pulls().is_empty(), "the closed PR returned to pulls.json");
-    });
+            if name == "closed" {
+                assert_eq!(rules(&concurrent), vec!["pr-closed"]);
+                assert_eq!(updated, json!({}));
+            } else {
+                assert!(concurrent.ok(), "{:?}", concurrent.violations);
+                assert_eq!(updated[pr]["head_ref"], replacement["head"]["ref"]);
+                assert_eq!(
+                    updated[pr]["head_repo"],
+                    replacement["head"]["repo"]["full_name"]
+                );
+                assert_eq!(updated[pr]["at"], original[pr]["at"]);
+            }
+            assert!(resumed.ok(), "{:?}", resumed.violations);
+            assert_eq!(pulls(), updated, "{name}");
+        });
+    }
 }
 
 #[test]
@@ -3072,6 +3133,7 @@ fn open(head: &str) -> Pull {
         merged_at: None,
         head: Some(CommitSha::new(head)),
         head_ref: None,
+        head_repo: None,
         base: None,
         mergeable_state: None,
     }
@@ -3518,7 +3580,7 @@ fn withdrawing_a_watch_releases_advance_and_omits_it_from_next_json() {
     let journal = fs::read_to_string(c.root.join("JOURNAL.md")).unwrap();
     assert!(
         journal.ends_with(&cm::journal::entry(
-            at,
+            &cm::host::stamp(at.parse().unwrap()),
             &format!("watch {step}#1 withdrawn"),
             Some("- signal: \"log:old\"\n- reason: wrong signal\n"),
         )),
@@ -3550,7 +3612,7 @@ fn withdrawing_a_watch_releases_advance_and_omits_it_from_next_json() {
     let rendered = fs::read_to_string(c.root.join("01-a/u/STATE.md")).unwrap();
     assert!(
         rendered.contains(&format!(
-            "check#1: watch log:old by 2026-10-27T06:00Z, withdrawn {at}"
+            "check#1: watch log:old by 2026-10-27T06:00:00Z, withdrawn {at}"
         )),
         "{rendered}"
     );
@@ -3804,7 +3866,7 @@ fn editing_a_reopened_watch_does_not_reuse_its_old_resolution() {
     let journal = fs::read_to_string(c.root.join("JOURNAL.md")).unwrap();
     assert!(journal.ends_with(&cm::journal::entry(
         "2026-10-26T08:00Z", &format!("watch {step}#1 amended"),
-        Some("- old signal: \"log:old\"\n- new signal: \"metric:new\"\n- cleared stale resolution: 2026-10-26T08:00Z by 01-a/u/check/kickoff.md\n"),
+        Some("- old signal: \"log:old\"\n- new signal: \"metric:new\"\n- cleared stale resolution: 2026-10-26T08:00:00Z by 01-a/u/check/kickoff.md\n"),
     )), "{journal}");
     c.kickoff(step, "Go.\n");
     let unit = store::load_unit(&c.root.join("01-a/u")).unwrap();
@@ -3975,7 +4037,7 @@ fn state_watch_rows_preserve_the_base_wording_and_add_withdrawn() {
             "- check#1: watch log:open by 2026-10-29T06:00Z, open",
             "- check#2: watch log:resolved by 2026-10-29T06:00Z, resolved 2026-10-26T09:00Z by 01-a/u/check/kickoff.md",
             "- check#3: watch log:expired by 2026-10-27T06:00Z, expired: unresolved since 2026-10-27T07:00Z",
-            "- check#4: watch log:withdrawn by 2026-10-29T06:00Z, withdrawn 2026-10-28T07:00Z",
+            "- check#4: watch log:withdrawn by 2026-10-29T06:00:00Z, withdrawn 2026-10-28T07:00:00Z",
         ]
     );
 }
@@ -4171,7 +4233,7 @@ fn card_watch_withdrawals_are_visible_for_twenty_four_hours() {
     let state = fs::read_to_string(c.root.join("01-a/u/STATE.md")).unwrap();
     assert!(
         state.lines().any(|line| line
-            == "- check#1: watch log:withdrawn by 2026-10-29T06:00Z, withdrawn 2026-10-26T07:00Z"),
+            == "- check#1: watch log:withdrawn by 2026-10-29T06:00:00Z, withdrawn 2026-10-26T07:00:00Z"),
         "{state}"
     );
 }
@@ -4260,18 +4322,19 @@ fn card_watch_rows_are_short_and_only_show_relevant_live_watches() {
         .filter(|line| line.starts_with("- 01-a/u/live#"))
         .collect();
     assert_eq!(rows.len(), 3, "{card}");
-    assert!(rows[0].starts_with("- 01-a/u/live#3: open, deadline 2026-10-29T06:00Z; "));
-    assert!(rows[2].starts_with("- 01-a/u/live#2: withdrawn, deadline 2026-10-29T06:00Z; "));
+    assert!(rows[0].starts_with("- 01-a/u/live#3: open, deadline 2026-10-29T06:00:00Z; "));
+    assert!(rows[2].starts_with("- 01-a/u/live#2: withdrawn, deadline 2026-10-29T06:00:00Z; "));
     let preview = rows[0].split_once("; ").unwrap().1;
     assert_eq!(preview.chars().count(), 80);
     assert!(preview.ends_with('…'));
     assert!(
-        rows[1].starts_with("- 01-a/u/live#4: expired: unresolved, deadline 2026-10-27T06:00Z; ")
+        rows[1]
+            .starts_with("- 01-a/u/live#4: expired: unresolved, deadline 2026-10-27T06:00:00Z; ")
     );
     let state = fs::read_to_string(c.root.join("01-a/u/STATE.md")).unwrap();
     assert!(state.contains(&"界".repeat(200)), "{state}");
     assert!(
-        state.contains("resolved 2026-10-26T08:00Z by 01-a/u/live/kickoff.md"),
+        state.contains("resolved 2026-10-26T08:00:00Z by 01-a/u/live/kickoff.md"),
         "{state}"
     );
     fs::remove_file(&read).unwrap();
@@ -4287,7 +4350,7 @@ fn card_watch_rows_are_short_and_only_show_relevant_live_watches() {
     assert!(
         reopened
             .lines()
-            .any(|line| line.starts_with("- 01-a/u/live#1: open, deadline 2026-10-29T06:00Z; ")),
+            .any(|line| line.starts_with("- 01-a/u/live#1: open, deadline 2026-10-29T06:00:00Z; ")),
         "{reopened}"
     );
 }
@@ -4693,7 +4756,7 @@ fn blocked_until_epoch_reads_crlf_and_requires_an_exact_closing_delimiter() {
         assert_eq!(
             blocked.trim(),
             format!(
-                "1. `{target}` blocked:until:epoch:WORKING since 2026-10-17T08:00Z; condition {} — `{}`",
+                "1. `{target}` blocked:until:epoch:WORKING since 2026-10-17T08:00:00Z; condition {} — `{}`",
                 if met { "holds" } else { "does not hold" },
                 if met {
                     format!("cm unblock {target}")
@@ -4771,6 +4834,115 @@ fn blocked_until_epoch_and_removed_owner_heading_use_current_files() {
 }
 
 #[test]
+fn mac_lane_fixture_only_unblocks_dated_done_items() {
+    let host = at("2026-10-17T08:00:00Z");
+    let c = campaign(&host);
+    fs::write(
+        c.root.join("MAC-LANE.md"),
+        include_str!("fixtures/mac-lane/MAC-LANE.md"),
+    )
+    .unwrap();
+    for number in 1..=7 {
+        let target = format!("01-a/u/item-{number}");
+        assert!(declare(&host, &c, &target, Lane::Codex, &[]).ok());
+        assert!(
+            advance(
+                &host,
+                &c,
+                &target,
+                &format!("blocked:until:mac-lane:{number}"),
+                Evidence::default(),
+            )
+            .ok()
+        );
+        let target = parse_target(&target, true).unwrap();
+        let outcome = commands::unblock(&host, &c.root, &target, None).unwrap();
+        assert_eq!(
+            outcome.ok(),
+            matches!(number, 1 | 3),
+            "Mac lane item {number}"
+        );
+    }
+}
+
+#[test]
+fn mac_lane_completion_releases_every_matching_wait_after_reload() {
+    let host = at("2026-10-17T08:00:00Z");
+    let c = campaign(&host);
+    let mac_lane = c.root.join("MAC-LANE.md");
+    let same_item = ["01-a/u/first", "02-other/v/second"];
+    let unrelated = "01-a/u/unrelated";
+    let pending = "44. **PARTIAL 2026-10-17** (working). **Run Rust tests**\n45. **Other work**\n";
+    fs::write(&mac_lane, pending).unwrap();
+    for (target, number) in same_item
+        .into_iter()
+        .map(|target| (target, 44))
+        .chain([(unrelated, 45)])
+    {
+        assert!(declare(&host, &c, target, Lane::Codex, &[]).ok());
+        assert!(
+            advance(
+                &host,
+                &c,
+                target,
+                &format!("blocked:until:mac-lane:{number}"),
+                Evidence::default()
+            )
+            .ok()
+        );
+    }
+    let offered = || {
+        let result = plan::next(&c.root, None, None).unwrap();
+        result.fields["unblock_now"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["target"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for ledger in [
+        "",
+        pending,
+        "44. **HELD 2026-10-17** **Run Rust tests**\n",
+        "44. **DONE yesterday** **Run Rust tests**\n",
+        "44. **DONE 2026-02-30:** **Run Rust tests**\n",
+        "44. **DONE 2026-10-17::** **Run Rust tests**\n",
+        "44. **DONE 2026-10-17** **Run Rust tests**\n44. **Duplicate**\n",
+    ] {
+        fs::write(&mac_lane, ledger).unwrap();
+        assert!(offered().is_empty(), "{ledger}");
+    }
+    fs::remove_file(&mac_lane).unwrap();
+    assert!(offered().is_empty());
+    fs::write(&mac_lane, pending).unwrap();
+    assert!(
+        cm::ledger::mac_lane_done(&host, &c.root, 44, "Compared head and base")
+            .unwrap()
+            .ok()
+    );
+    assert_eq!(offered(), same_item);
+    for target in same_item {
+        let parsed = parse_target(target, true).unwrap();
+        assert!(
+            cm::commands::unblock(&host, &c.root, &parsed, None)
+                .unwrap()
+                .ok()
+        );
+        assert_eq!(state(&c, target), Phase::Drafted);
+        assert!(
+            !cm::commands::unblock(&host, &c.root, &parsed, None)
+                .unwrap()
+                .ok()
+        );
+    }
+    assert!(offered().is_empty());
+    assert_eq!(
+        state(&c, unrelated),
+        Phase::Blocked("until:mac-lane:45".into())
+    );
+}
+
+#[test]
 fn blocked_until_short_step_resolves_against_its_unit() {
     let host = at("2026-10-17T08:00:00Z");
     let c = campaign(&host);
@@ -4796,6 +4968,8 @@ fn blocked_until_short_step_resolves_against_its_unit() {
         "blocked:until:pin:S1@abcdef0",
         "blocked:until:owner-queue:0",
         "blocked:until:owner-queue:+2",
+        "blocked:until:mac-lane:0",
+        "blocked:until:mac-lane:+44",
     ] {
         assert!(invalid.parse::<Phase>().is_err(), "{invalid}");
     }
@@ -5393,7 +5567,7 @@ esac"#
         Some(
             format!(
                 "Actionable: {shared} (oldest: {})",
-                cm::host::stamp(old.now)
+                cm::host::instant(old.now)
             )
             .as_str()
         )
@@ -5572,7 +5746,7 @@ fn the_attempt_stall_clock_is_the_steps_own_since_so_unblock_resets_it_and_a_rec
     let stalled = stalled.fields["stalled"].as_array().unwrap();
     assert_eq!(stalled.len(), 1, "{stalled:?}");
     assert_eq!(stalled[0]["target"], STEP);
-    assert_eq!(stalled[0]["since"], "2026-11-22T15:00Z");
+    assert_eq!(stalled[0]["since"], "2026-11-22T15:00:00Z");
 }
 
 #[cfg(unix)]
@@ -5681,7 +5855,7 @@ fn a_restart_after_a_takeover_resets_the_attempt_stall_clock() {
         fresh.fields["stalled"]
     );
     let later = plan::next_at(&c.root, None, None, at("2026-11-22T18:30:00Z").now).unwrap();
-    assert_eq!(later.fields["stalled"][0]["since"], "2026-11-22T16:10Z");
+    assert_eq!(later.fields["stalled"][0]["since"], "2026-11-22T16:10:00Z");
 }
 
 #[cfg(unix)]
@@ -5736,7 +5910,7 @@ fn on_a_reader_lane_an_unblock_after_the_last_turn_resets_the_attempt_stall_cloc
         quiet.fields["stalled"]
     );
     let later = plan::next_at(&c.root, None, None, at("2026-11-23T17:30:00Z").now).unwrap();
-    assert_eq!(later.fields["stalled"][0]["since"], "2026-11-23T15:00Z");
+    assert_eq!(later.fields["stalled"][0]["since"], "2026-11-23T15:00:00Z");
 }
 
 #[cfg(unix)]
@@ -6032,7 +6206,7 @@ esac
                 stall["since"].as_str().unwrap()
             ))
             .collect::<Vec<_>>(),
-        [(UNCONFIGURED, "2026-11-22T19:00Z")]
+        [(UNCONFIGURED, "2026-11-22T19:00:00Z")]
     );
 
     let act = coordinator_cm(&c, &["next", "--act"]).output().unwrap();
@@ -6054,7 +6228,7 @@ esac
     assert_eq!(
         lines.next(),
         Some(
-            "turn-ended 01-a/u/wrong-repo: thread wrong-repo completed 2026-11-23T03:30Z, no PR — `turn-logs wrong-repo --turn-id latest-turn`"
+            "turn-ended 01-a/u/wrong-repo: thread wrong-repo completed 2026-11-23T03:30:00Z, no PR — `turn-logs wrong-repo --turn-id latest-turn`"
         )
     );
     assert!(
@@ -6113,7 +6287,7 @@ esac
             .iter()
             .find(|stall| stall["target"] == target)
             .unwrap();
-        assert_eq!(stall["since"], "2026-11-23T03:25Z");
+        assert_eq!(stall["since"], "2026-11-23T03:25:00Z");
     }
     let actions = next.fields["actionable"].as_array().unwrap();
     let ended: Vec<_> = actions
@@ -6122,7 +6296,7 @@ esac
         .collect();
     assert_eq!(ended.len(), 2);
     assert_eq!(ended[1]["target"], FOREIGN_PR);
-    assert_eq!(ended[1]["since"], "2026-11-23T03:30Z");
+    assert_eq!(ended[1]["since"], "2026-11-23T03:30:00Z");
 
     attempt_action(
         &later,
@@ -6141,7 +6315,7 @@ esac
         .iter()
         .find(|stall| stall["target"] == FOREIGN_PR)
         .expect("ended Codex attempt still has an age stall");
-    assert_eq!(stale["since"], "2026-11-23T03:25Z");
+    assert_eq!(stale["since"], "2026-11-23T03:25:00Z");
     assert!(
         !next.fields["actionable"]
             .as_array()
@@ -6298,7 +6472,7 @@ fn launchable_steps_are_actions_on_the_predicate_next_lists_them_by() {
         launchable,
         [(
             "01-a/u/gate".to_owned(),
-            "2026-11-22T10:00Z".to_owned(),
+            "2026-11-22T10:00:00Z".to_owned(),
             "cm launch 01-a/u/gate --worktree '<worktree-path>'".to_owned()
         )]
     );
@@ -6309,7 +6483,7 @@ fn launchable_steps_are_actions_on_the_predicate_next_lists_them_by() {
         actions_of(&c, now, "launchable-not-launched"),
         [(
             "01-a/u/next".to_owned(),
-            "2026-11-22T12:00Z".to_owned(),
+            "2026-11-22T12:00:00Z".to_owned(),
             "cm launch 01-a/u/next".to_owned()
         )]
     );
@@ -6684,7 +6858,7 @@ fn stale_blocks_held_unblocks_and_expired_watches_owe_their_moves() {
         actions_of(&c, now, "stale-block"),
         [(
             "01-a/u/stuck".to_owned(),
-            "2026-11-21T10:00Z".to_owned(),
+            "2026-11-21T10:00:00Z".to_owned(),
             "cm unblock 01-a/u/stuck --evidence '<unblock-evidence-file>'".to_owned()
         )]
     );
@@ -6695,7 +6869,7 @@ fn stale_blocks_held_unblocks_and_expired_watches_owe_their_moves() {
         actions_of(&c, now, "unblock-now"),
         [(
             "01-a/u/held".to_owned(),
-            "2026-11-21T10:00Z".to_owned(),
+            "2026-11-21T10:00:00Z".to_owned(),
             "cm unblock 01-a/u/held".to_owned()
         )]
     );
@@ -6729,7 +6903,7 @@ fn stale_blocks_held_unblocks_and_expired_watches_owe_their_moves() {
         actions_of(&c, now, "expired-watch"),
         [(
             PROBE.to_owned(),
-            "2026-11-21T12:00Z".to_owned(),
+            "2026-11-21T12:00:00Z".to_owned(),
             format!("cm watch {PROBE} resolve 1 --evidence '<watch-evidence-file>'")
         )]
     );
@@ -7893,6 +8067,7 @@ impl Forge for GreenPulls {
             merged_at: None,
             head: self.0.get(url).map(|head| CommitSha::new(head.clone())),
             head_ref: None,
+            head_repo: None,
             base: Some(CommitSha::new("b".repeat(40))),
             mergeable_state: Some("clean".to_owned().into()),
         })
@@ -7971,6 +8146,8 @@ fn a_script_pin_is_merge_ready_on_clean_green_ci_and_owes_no_review() {
                 target: step.to_owned(),
                 at: "2026-11-25T08:00Z".into(),
                 head: Some(head),
+                head_ref: None,
+                head_repo: None,
                 mergeable_state: Some("clean".to_owned().into()),
             },
         );
@@ -8032,6 +8209,8 @@ fn a_pi_or_undeclared_lane_pr_is_merge_ready_after_one_verdict() {
                 target: step.to_owned(),
                 at: "2026-11-25T08:00Z".into(),
                 head: Some(head),
+                head_ref: None,
+                head_repo: None,
                 mergeable_state: Some("clean".to_owned().into()),
             },
         );
@@ -8242,11 +8421,11 @@ fn card_guarantee_lines_name_the_oldest_of_each_wait() {
         lines,
         [
             "Deployed in 24 h: 1 (last: 2026-11-22T08:00Z)",
-            "Oldest open code card: 01-a/u/open since 2026-11-22T08:00Z",
+            "Oldest open code card: 01-a/u/open since 2026-11-22T08:00:00Z",
             "Oldest merge-ready: —",
             "Oldest unreleased merge: 01-a/u/one since 2026-11-22T09:00:00Z",
             "Oldest undeployed tag: gadget@1.0.0 since 2026-11-22T08:00Z",
-            "Launchable at sync: 1 (oldest: 2026-11-22T08:00Z)",
+            "Launchable at sync: 1 (oldest: 2026-11-22T08:00:00Z)",
         ],
         "{card}"
     );
@@ -8530,5 +8709,1631 @@ fn one_parts_merge_is_not_its_steps_deploy() {
     assert_eq!(
         moved("01-a/u/pin"),
         "Deployed in 24 h: 1 (last: 2026-11-22T15:00Z)"
+    );
+}
+
+fn review_action(host: &Fake, c: &Campaign, target: &str) -> serde_json::Value {
+    let scope = parse_target(target, true).unwrap();
+    let out = plan::next_with(&c.root, Some(&scope), None, host.now(), None).unwrap();
+    out.fields["actionable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["kind"] == "review-owed")
+        .expect("review owed")
+        .clone()
+}
+
+#[test]
+fn release_0_102_0_review_requires_its_authoritative_pr_and_observed_range() {
+    use serde_json::json;
+
+    let host = at("2026-11-28T17:50Z");
+    let c = campaign(&host);
+    let target = "00-release/dekopon/0.102.0";
+    let repo = "dekopon-agents/dekopon";
+    let pr = "https://github.com/dekopon-agents/dekopon/pull/5102";
+    let branch = "release/0.102.0";
+    let head = "a".repeat(40);
+    let base = "db60e028d1d906f77287168e435521f871871e0f";
+
+    assert!(declare_release(&host, &c, target, repo, "v{version}").ok());
+    kickoff(&c, target);
+    open_pr(&host, &c, target, pr);
+    assert_eq!(
+        review_action(&host, &c, target)["qualification"],
+        json!({"kind": "blocked", "reason": "observed-pr"})
+    );
+
+    let mut forge = FakeForge::default();
+    let pull = Pull {
+        head_ref: Some(branch.into()),
+        head_repo: Some(repo.parse().unwrap()),
+        base: Some(CommitSha::new(base)),
+        ..open(&head)
+    };
+    forge.pulls.insert(pr.into(), pull.clone());
+    assert!(sync(&host, &forge, &c.root).unwrap().ok());
+    let action = review_action(&host, &c, target);
+    assert_eq!(action["pr"], pr);
+    assert_eq!(action["head"], head);
+    assert_eq!(action["base"], base);
+    assert_eq!(
+        action["qualification"],
+        json!({
+            "kind": "release-prep",
+            "repo": repo,
+            "version": "0.102.0",
+            "tag": "v0.102.0",
+            "branch": branch
+        })
+    );
+
+    forge.broken.insert(pr.into());
+    assert!(rules(&sync(&host, &forge, &c.root).unwrap()).contains(&"sync-unknown"));
+    assert_eq!(
+        review_action(&host, &c, target)["qualification"],
+        json!({"kind": "blocked", "reason": "observed-head-repo"})
+    );
+    forge.broken.remove(pr);
+
+    for (changed, reason) in [
+        (
+            Pull {
+                head_ref: Some("release/0.101.0".into()),
+                ..pull.clone()
+            },
+            "release-branch",
+        ),
+        (
+            Pull {
+                head_repo: Some("fork-owner/dekopon".parse().unwrap()),
+                ..pull.clone()
+            },
+            "release-head-repo",
+        ),
+        (
+            Pull {
+                head: Some(CommitSha::new("abcdef0")),
+                ..pull.clone()
+            },
+            "observed-head",
+        ),
+        (
+            Pull {
+                base: Some(CommitSha::new("abcdef0")),
+                ..pull.clone()
+            },
+            "observed-base",
+        ),
+        (
+            Pull {
+                head_ref: None,
+                ..pull.clone()
+            },
+            "observed-release-branch",
+        ),
+        (
+            Pull {
+                base: Some(CommitSha::new(&head)),
+                ..pull.clone()
+            },
+            "distinct-head-and-base",
+        ),
+    ] {
+        forge.pulls.insert(pr.into(), changed);
+        assert!(sync(&host, &forge, &c.root).unwrap().ok());
+        assert_eq!(
+            review_action(&host, &c, target)["qualification"],
+            json!({"kind": "blocked", "reason": reason})
+        );
+    }
+
+    forge.pulls.insert(pr.into(), pull);
+    assert!(sync(&host, &forge, &c.root).unwrap().ok());
+    let unit_dir = c.root.join("00-release/dekopon");
+    let original = store::load_unit(&unit_dir).unwrap();
+    for (url, as_part, reason) in [
+        ("not a pull URL", false, "authoritative-pr"),
+        (
+            "https://github.com/wrong-owner/dekopon/pull/5102",
+            false,
+            "release-repo",
+        ),
+        (pr, true, "authoritative-release-pr"),
+    ] {
+        let mut unit = original.clone();
+        let step = unit.steps.get_mut("0.102.0").unwrap();
+        if as_part {
+            step.parts.insert("chart".into(), step.track.clone());
+        } else {
+            step.track.evidence.pr = Some(url.into());
+        }
+        store::write_json(&store::state_path(&unit_dir), &unit).unwrap();
+        assert_eq!(
+            review_action(&host, &c, target)["qualification"],
+            json!({"kind": "blocked", "reason": reason})
+        );
+    }
+    store::write_json(&store::state_path(&unit_dir), &original).unwrap();
+    assert_eq!(
+        review_action(&host, &c, target)["qualification"],
+        action["qualification"]
+    );
+}
+
+#[test]
+fn pr_1034_replay_compares_named_failures_and_refuses_stale_results() {
+    use serde_json::json;
+
+    let host = at("2026-11-28T17:50Z");
+    let c = campaign(&host);
+    let target = "13-rx/issuer-core/kid";
+    let repo = "dekopon-agents/dekopon";
+    let pr = "https://github.com/dekopon-agents/dekopon/pull/1034";
+    let head = "ba650e951aeab04c3d42af792f1a6246f0cdad01";
+    let base = "0be8b01455856031356880060556ef226a4e5f18";
+    let mut forge = FakeForge::default();
+    let pull = Pull {
+        head_repo: Some(repo.parse().unwrap()),
+        head_ref: Some("mnemosyne/issuer-core-kid".into()),
+        base: Some(CommitSha::new(base)),
+        ..open(head)
+    };
+
+    assert!(declare(&host, &c, target, Lane::Pi, &[]).ok());
+    kickoff(&c, target);
+    open_pr(&host, &c, target, pr);
+    forge.pulls.insert(pr.into(), pull.clone());
+    assert!(sync(&host, &forge, &c.root).unwrap().ok());
+    assert_eq!(
+        review_action(&host, &c, target)["qualification"],
+        json!({"kind": "ordinary"})
+    );
+
+    forge.pulls.get_mut(pr).unwrap().head_ref = Some("release/0.102.0".into());
+    assert!(sync(&host, &forge, &c.root).unwrap().ok());
+    assert_eq!(
+        review_action(&host, &c, target)["qualification"],
+        json!({"kind": "ordinary"})
+    );
+
+    let dir = c.root.join(target).join("evidence");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("rust-comparison-{head}.json"));
+    let conditions = json!({
+        "rustc_commit": "c".repeat(40),
+        "cargo_commit": "d".repeat(40),
+        "target": "aarch64-apple-darwin",
+        "environment_sha256": "e".repeat(64),
+    });
+    let bash = json!({"harness": "dekopon-shell/lib", "name": "ifs::real_bash"});
+    let flaky =
+        json!({"harness": "dekopon-brokerd/lib", "name": "digests::channel_schedule_and_watch"});
+    let run = |revision, argv: &[&str], failures: &[serde_json::Value]| {
+        json!({
+            "revision": revision,
+            "conditions": conditions,
+            "argv": argv,
+            "exit": 101,
+            "completed": true,
+            "failed_tests": failures,
+        })
+    };
+    let full = [
+        "cargo",
+        "test",
+        "--workspace",
+        "--all-features",
+        "--locked",
+        "--no-fail-fast",
+    ];
+    let narrower = [
+        "cargo",
+        "test",
+        "-p",
+        "dekopon-brokerd",
+        "--locked",
+        "digests::channel_schedule_and_watch",
+    ];
+    let mut evidence = json!({
+        "schema": 1,
+        "pr": pr,
+        "primary": {
+            "base": run(base, &full, std::slice::from_ref(&bash)),
+            "head": run(head, &full, &[bash.clone(), flaky.clone()]),
+        },
+    });
+    let compare = |evidence: &serde_json::Value| {
+        store::write_json(&path, evidence).unwrap();
+        let raw = fs::read(&path).unwrap();
+        let action = review_action(&host, &c, target);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        action["rust_comparison"].clone()
+    };
+    let refused = compare(&evidence);
+    assert_eq!(refused["status"], "refused");
+    assert_eq!(refused["reason"], "head-only-failures");
+    assert_eq!(refused["tests"], json!([flaky]));
+
+    let pair = |argv: &[&str]| {
+        json!({
+            "base": run(base, argv, std::slice::from_ref(&flaky)),
+            "head": run(head, argv, std::slice::from_ref(&flaky)),
+        })
+    };
+    evidence["reruns"] = json!([pair(&narrower)]);
+    assert_eq!(compare(&evidence)["reason"], "comparison-rerun-argv");
+
+    let rerun = [full.as_slice(), &["digests::channel_schedule_and_watch"]].concat();
+    evidence["reruns"] = json!([pair(&rerun)]);
+    let accepted = compare(&evidence);
+    assert_eq!(accepted["status"], "pre-existing");
+    assert_eq!(accepted["tests"], json!([flaky, bash]));
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        accepted["sha256"],
+        format!("{:x}", Sha256::digest(fs::read(&path).unwrap()))
+    );
+
+    let mut changed = evidence.clone();
+    changed["reruns"][0]["base"]["conditions"]["environment_sha256"] = json!("f".repeat(64));
+    assert_eq!(compare(&changed)["reason"], "comparison-conditions");
+
+    for side in ["base", "head"] {
+        changed = evidence.clone();
+        changed["primary"][side]["revision"] = json!("f".repeat(40));
+        assert_eq!(compare(&changed)["reason"], "comparison-range", "{side}");
+    }
+
+    changed = evidence.clone();
+    changed["pr"] = json!("https://github.com/dekopon-agents/dekopon/pull/5102");
+    assert_eq!(compare(&changed)["reason"], "comparison-pr");
+
+    assert_eq!(compare(&evidence)["status"], "pre-existing");
+    forge.pulls.insert(
+        pr.into(),
+        Pull {
+            base: Some(CommitSha::new("f".repeat(40))),
+            ..pull.clone()
+        },
+    );
+    assert!(sync(&host, &forge, &c.root).unwrap().ok());
+    assert_eq!(
+        review_action(&host, &c, target)["rust_comparison"]["reason"],
+        "comparison-range"
+    );
+    let moved_head = "f".repeat(40);
+    forge.pulls.insert(
+        pr.into(),
+        Pull {
+            head: Some(CommitSha::new(&moved_head)),
+            ..pull
+        },
+    );
+    assert!(sync(&host, &forge, &c.root).unwrap().ok());
+    let moved = review_action(&host, &c, target);
+    assert_eq!(moved["head"], moved_head);
+    assert_eq!(moved["base"], base);
+    assert_eq!(
+        moved["rust_comparison"]["reason"],
+        "comparison-evidence-unavailable"
+    );
+}
+
+#[test]
+fn dispatch_recovery_lines_follow_the_attempt_and_the_kickoff_intent() {
+    use cm::attempt::Act;
+    use cm::tick::exec::registry;
+    use serde_json::{Value, json};
+
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    let c = campaign(&host);
+    let registry = registry();
+    let cases = [
+        ("01-a/u/no-attempt", Lane::Codex, None, "", None),
+        (
+            "01-a/u/codex-worker",
+            Lane::Codex,
+            Some("Lane: codex-cloud (gpt-6.2-sol xhigh)"),
+            "",
+            Some("undispatched"),
+        ),
+        (
+            "01-a/u/legacy-worker-lane",
+            Lane::Codex,
+            Some("Lane: gpt-6 low"),
+            "",
+            Some("undispatched"),
+        ),
+        (
+            "00-release/dekopon/0.103.0",
+            Lane::Coordinator,
+            Some(
+                "- Flow is 0.102.0's. A Codex worker (gpt-6.2-sol xhigh) opens the prep PR from `prep-brief.md`.",
+            ),
+            "",
+            Some("undispatched"),
+        ),
+        (
+            "01-a/u/manual-coordinator",
+            Lane::Coordinator,
+            Some("Lane: coordinator\nRead the prior work by a Codex worker."),
+            "",
+            None,
+        ),
+        ("01-a/u/manual-owner", Lane::Owner, None, "", None),
+        ("01-a/u/manual-mac", Lane::Mac, None, "", None),
+        ("01-a/u/manual-study", Lane::Coordinator, None, "", None),
+        (
+            "01-a/u/begun",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "begin",
+            Some("unreconciled"),
+        ),
+        (
+            "01-a/u/thread-only",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "thread",
+            Some("unreconciled"),
+        ),
+        (
+            "01-a/u/turn-recorded",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "turn",
+            None,
+        ),
+        (
+            "01-a/u/completed",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "end",
+            None,
+        ),
+        (
+            "01-a/u/expired",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "expire",
+            None,
+        ),
+        (
+            "01-a/u/blocked",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "block",
+            None,
+        ),
+        ("01-a/u/historical", Lane::Codex, None, "legacy", None),
+        (
+            "01-a/u/earlier",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "earlier",
+            Some("undispatched"),
+        ),
+        (
+            "01-a/u/driver",
+            Lane::Codex,
+            Some("Dispatch: thread"),
+            "driver",
+            Some("undispatched"),
+        ),
+    ];
+    let mut expected = BTreeMap::new();
+    for (target, lane, intent, progress, kind) in cases {
+        let declared = if target.starts_with("00-release/") {
+            commands::declare(
+                &host,
+                &c.root.join(target),
+                &Declaration {
+                    lane: Some(Lane::Coordinator),
+                    ships: Ships {
+                        github: Some("dekopon-agents/dekopon".parse().unwrap()),
+                        tag: Some("v{version}".into()),
+                    },
+                    ..Declaration::default()
+                },
+            )
+            .unwrap()
+        } else {
+            declare_work(
+                &host,
+                &c,
+                target,
+                if lane == Lane::Mac {
+                    Lane::Coordinator
+                } else {
+                    lane
+                },
+                &[],
+                if target.ends_with("manual-study") {
+                    Work::Study
+                } else {
+                    Work::Code
+                },
+            )
+        };
+        assert!(declared.ok(), "{target}: {:?}", declared.violations);
+        let coordinator = match progress {
+            "earlier" => "session_earlier",
+            "driver" => "session_driver",
+            _ => "session_current",
+        };
+        let mut claim = launch_for(&host, &c, target, coordinator);
+        let mut generation = 1;
+        if progress == "earlier" {
+            let claimed = cm::attempt::attempt(
+                &host,
+                &c.root,
+                &parse_target(target, true).unwrap(),
+                None,
+                &Act::Claim {
+                    coordinator: coordinator.into(),
+                    expect: 1,
+                },
+            )
+            .unwrap();
+            assert!(claimed.ok());
+            claim = claimed.fields["claim"].as_str().unwrap().to_owned();
+            generation = 2;
+        }
+        if let Some(intent) = intent {
+            c.kickoff(target, &format!("repo: dekopon-agents/dekopon\n{intent}\n"));
+        }
+        let mut request = None;
+        if matches!(progress, "begin" | "thread" | "turn") {
+            let mut begin = vec!["attempt", target, "--claim", &claim, "begin", "thread"];
+            if progress != "begin" {
+                begin.push("--job");
+            }
+            let (code, begun) = current_json(&c, &begin);
+            assert_eq!(code, Some(0), "{begun}");
+            let id = begun["dispatch_request"].as_str().unwrap();
+            request = Some(id.to_owned());
+            if progress != "begin" {
+                let mut record = vec![
+                    "attempt",
+                    target,
+                    "--claim",
+                    &claim,
+                    "record",
+                    "thread",
+                    "thread-1",
+                    "--request",
+                    id,
+                ];
+                if progress == "turn" {
+                    record.extend(["--turn", "turn-1"]);
+                }
+                let (code, receipt) = current_json(&c, &record);
+                assert_eq!(code, Some(0), "{receipt}");
+            }
+        }
+        if progress == "end" {
+            attempt_action(
+                &host,
+                &c,
+                target,
+                Some(&claim),
+                Act::End {
+                    outcome: cm::state::AttemptOutcome::Complete,
+                    file: None,
+                },
+            );
+        }
+        if matches!(progress, "expire" | "block" | "legacy")
+            || lane == Lane::Mac
+            || target.ends_with("no-attempt")
+        {
+            let (unit, step) = target.rsplit_once('/').unwrap();
+            let path = store::state_path(&c.root.join(unit));
+            let mut state: Value = store::read_json(&path).unwrap();
+            let step = &mut state["steps"][step];
+            match progress {
+                "legacy" => {
+                    step["attempt"]["actions"] = json!([{
+                        "kind": "thread", "began": cm::host::stamp(host.now()), "generation": 1,
+                    }])
+                }
+                "expire" => step["attempt"]["deadline"] = json!("2000-01-01T00:00:00Z"),
+                "block" => {
+                    step["state"] = json!("blocked:owner");
+                    step["blocked_from"] = json!("launched");
+                }
+                _ if lane == Lane::Mac => {
+                    step["lane"] = json!("mac");
+                    step["attempt"]["lane"] = json!("mac");
+                }
+                _ => {
+                    step.as_object_mut().unwrap().remove("attempt");
+                }
+            }
+            store::write_json(&path, &state).unwrap();
+        }
+        if let Some(kind) = kind {
+            let besides = if progress == "thread" {
+                "turn"
+            } else {
+                "thread"
+            };
+            let fence = format!("--generation {generation} --claim {claim}");
+            let (command, detail) = if let Some(request) = &request {
+                (
+                    format!("cm attempt {target} reconcile {besides} {request} {fence}"),
+                    format!("generation {generation} has no {besides} receipt for {request}"),
+                )
+            } else {
+                let job = if matches!(
+                    target,
+                    "01-a/u/codex-worker"
+                        | "01-a/u/legacy-worker-lane"
+                        | "00-release/dekopon/0.103.0"
+                ) {
+                    " --job"
+                } else {
+                    ""
+                };
+                (
+                    format!("cm attempt {target} begin thread{job} {fence}"),
+                    format!("generation {generation} owes thread dispatch"),
+                )
+            };
+            expected.insert(target, (kind, generation, request, command, detail, lane));
+        }
+    }
+    let (code, registered) = current_json(
+        &c,
+        &[
+            "lane",
+            "driver",
+            "add",
+            "tooling",
+            "--session",
+            "session_driver",
+            "--unit",
+            "01-a/u/driver",
+        ],
+    );
+    assert_eq!(code, Some(0), "{registered}");
+    let (_, next) = current_json(&c, &["next", "--act"]);
+    let actions = next["actionable"].as_array().unwrap();
+    let recovery: BTreeMap<_, _> = actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action["kind"].as_str(),
+                Some("undispatched" | "unreconciled")
+            )
+        })
+        .map(|action| (action["target"].as_str().unwrap(), action))
+        .collect();
+    assert_eq!(recovery.len(), expected.len(), "{next}");
+    let output = coordinator_cm(&c, &["next", "--act"]).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    for (target, (kind, generation, request, command, detail, lane)) in expected {
+        let action = recovery[target];
+        assert_eq!(action["kind"], kind, "{target}");
+        assert_eq!(action["generation"], generation, "{target}");
+        assert_eq!(action["request"], json!(request), "{target}");
+        assert_eq!(action["command"], command, "{target}");
+        if matches!(
+            target,
+            "00-release/dekopon/0.103.0" | "01-a/u/legacy-worker-lane"
+        ) {
+            let args: Vec<_> = command.split_ascii_whitespace().skip(1).collect();
+            let (code, begun) = current_json(&c, &args);
+            assert_eq!(code, Some(0), "{target}: {begun}");
+            assert!(begun["dispatch_request"].is_string(), "{begun}");
+        }
+        let prefix = format!("{kind} {target}: {detail}");
+        let line = text
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .collect::<Vec<_>>();
+        assert_eq!(line.len(), 1, "{text}");
+        assert!(line[0].ends_with(&format!("— `{command}`")), "{line:?}");
+        assert_eq!(
+            registry.lookup(kind, Some(lane.name())).map(|(key, _)| key),
+            (kind == "unreconciled").then_some("unreconciled"),
+        );
+    }
+    assert_eq!(earlier_coordinators(&c).1, ["01-a/u/earlier"]);
+}
+
+#[test]
+fn dispatch_intent_distinguishes_legacy_threads_standalone_turns_and_worker_jobs() {
+    use serde_json::{Value, json};
+
+    const STEP: &str = "17-cm-errors/wake-rejection/build";
+    const WORKER: &str = "Lane: codex-cloud (gpt-6.2-sol xhigh)\n";
+    const STANDALONE: &str = "Dispatch: thread\n";
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    let cases = [
+        ("legacy worker", WORKER, true, false, false, None),
+        ("legacy standalone", STANDALONE, true, false, false, None),
+        ("unmarked thread", "Go.\n", false, false, false, None),
+        (
+            "standalone",
+            STANDALONE,
+            false,
+            false,
+            false,
+            Some("undispatched"),
+        ),
+        (
+            "worker declaration",
+            WORKER,
+            false,
+            false,
+            true,
+            Some("unreconciled"),
+        ),
+        ("worker command", WORKER, false, true, true, None),
+        (
+            "explicit job",
+            STANDALONE,
+            false,
+            false,
+            true,
+            Some("unreconciled"),
+        ),
+    ];
+
+    for (case, kickoff, legacy, printed, compound, expected) in cases {
+        let c = campaign(&host);
+        assert!(declare(&host, &c, STEP, Lane::Codex, &[]).ok());
+        let claim = launch_for(&host, &c, STEP, "session_current");
+        c.kickoff(STEP, kickoff);
+        let next = || {
+            let (_, next) = current_json(&c, &["next", STEP, "--act"]);
+            next["actionable"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|action| {
+                    matches!(
+                        action["kind"].as_str(),
+                        Some("undispatched" | "unreconciled")
+                    )
+                })
+                .cloned()
+        };
+        if legacy {
+            let path = store::state_path(&c.root.join("17-cm-errors/wake-rejection"));
+            let mut state: Value = store::read_json(&path).unwrap();
+            state["steps"]["build"]["attempt"]["actions"] = json!([{
+                "kind": "thread", "began": cm::host::stamp(host.now()), "generation": 1, "id": "t-legacy",
+            }]);
+            store::write_json(&path, &state).unwrap();
+            assert_eq!(next(), None, "{case}");
+            continue;
+        }
+
+        let (code, begun) = if printed {
+            let line = next().unwrap();
+            let command = line["command"].as_str().unwrap();
+            assert_eq!(
+                command,
+                format!("cm attempt {STEP} begin thread --job --generation 1 --claim {claim}")
+            );
+            current_json(
+                &c,
+                &command.split_ascii_whitespace().skip(1).collect::<Vec<_>>(),
+            )
+        } else {
+            let mut begin = vec!["attempt", STEP, "begin", "thread", "--claim", &claim];
+            if case == "explicit job" {
+                begin.push("--job");
+            }
+            current_json(&c, &begin)
+        };
+        assert_eq!(code, Some(0), "{case}: {begun}");
+        let thread = &begun["attempt"]["actions"][0];
+        assert_eq!(thread["job"].as_bool().unwrap_or(false), compound, "{case}");
+        let id = begun["dispatch_request"].as_str().unwrap();
+        let record = [
+            "attempt",
+            STEP,
+            "record",
+            "thread",
+            "t-1",
+            "--request",
+            id,
+            "--claim",
+            &claim,
+        ];
+        let record_with_turn = [&record[..], &["--turn", "u-1"]].concat();
+        if !compound {
+            let (code, invalid) = current_json(&c, &record_with_turn);
+            assert_eq!(code, Some(1), "{case}: {invalid}");
+        }
+        let receipt: &[&str] = if printed { &record_with_turn } else { &record };
+        let (code, recorded) = current_json(&c, receipt);
+        assert_eq!(code, Some(0), "{case}: {recorded}");
+        let line = next();
+        assert_eq!(
+            line.as_ref().and_then(|line| line["kind"].as_str()),
+            expected,
+            "{case}: {line:?}"
+        );
+        let turn = [
+            "attempt",
+            STEP,
+            "begin",
+            "turn",
+            "--generation",
+            "1",
+            "--claim",
+            &claim,
+        ];
+
+        if printed {
+            assert_eq!(recorded["attempt"]["actions"][1]["id"], "u-1");
+        } else if compound {
+            let line = line.unwrap();
+            assert_eq!(line["request"], id);
+            assert_eq!(line["dispatch_kind"], "turn");
+            assert_eq!(recorded["attempt"]["actions"].as_array().unwrap().len(), 2);
+            assert_eq!(current_json(&c, &turn).0, Some(1));
+            let (code, recorded) = current_json(&c, &record_with_turn);
+            assert_eq!(code, Some(0), "{case}: {recorded}");
+            assert_eq!(recorded["attempt"]["actions"][1]["id"], "u-1");
+            assert_eq!(next(), None, "{case}");
+        } else {
+            assert_eq!(recorded["attempt"]["actions"].as_array().unwrap().len(), 1);
+            if let Some(line) = line {
+                assert_eq!(
+                    line["command"],
+                    format!("cm attempt {STEP} begin turn --generation 1 --claim {claim}")
+                );
+                let (code, begun) = current_json(&c, &turn);
+                assert_eq!(code, Some(0), "{case}: {begun}");
+                assert_ne!(begun["dispatch_request"].as_str().unwrap(), id);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct WorkerPrFixture {
+    campaign: Campaign,
+    gh: support::FakeGh,
+    claim: String,
+    receipt: serde_json::Value,
+}
+
+#[cfg(unix)]
+impl WorkerPrFixture {
+    const STEP: &str = "01-a/u/worker";
+    const PR: &str = "https://github.com/o/r/pull/7";
+    const BRANCH: &str = "feature/worker";
+
+    fn new() -> Self {
+        Self::launch_at(Timestamp::now())
+    }
+
+    fn launch_at(now: Timestamp) -> Self {
+        let host = Fake { now };
+        let campaign = campaign(&host);
+        let head = git(
+            &campaign.root,
+            &["commit", "--allow-empty", "-m", "worker head"],
+        );
+        assert!(head.contains("worker head"));
+        let head = git(&campaign.root, &["rev-parse", "HEAD"]);
+        let (claim, receipt) = Self::launch_worker(&host, &campaign, Self::STEP, Self::PR, &head);
+        let gh = support::FakeGh::new(
+            r#"printf '%s\n' "$*" >>"$FAKE_GH/calls"
+case "$*" in
+    "api repos/o/r/pulls/"*)
+        if [ -f "$FAKE_GH/unavailable" ]; then
+            exec sleep 40
+        fi ;;
+esac
+case "$*" in
+    "api repos/o/r/pulls/7"|"api repos/o/r/pulls/8"|"api repos/o/r/pulls/7 --include")
+        cat "$FAKE_GH/pull.json" ;;
+    "api --method GET repos/o/r/pulls -f state=open -f head=o:feature/worker -f per_page=2")
+        printf '[{"html_url":"https://github.com/o/r/pull/7"}]\n' ;;
+    *) exit 1 ;;
+esac"#,
+        );
+        let fixture = Self {
+            campaign,
+            gh,
+            claim,
+            receipt,
+        };
+        fixture.write_pull(&fixture.pull());
+        fixture
+    }
+
+    fn launch_worker(
+        host: &Fake,
+        campaign: &Campaign,
+        step: &str,
+        pr: &str,
+        head: &str,
+    ) -> (String, serde_json::Value) {
+        let target = parse_target(step, true).unwrap();
+        assert!(declare_work(host, campaign, step, Lane::Codex, &[], Work::Code).ok());
+        campaign.kickoff(
+            step,
+            &format!(
+                "repo: o/r\n\n# Build\n\n- Lane: codex-cloud (gpt-6.2-sol xhigh). You may push one branch `{}` to o/r.\n",
+                Self::BRANCH
+            ),
+        );
+        let launched = commands::launch_remote(
+            host,
+            &campaign.root,
+            &target,
+            Some(&campaign.root),
+            &commands::Remote {
+                coordinator: Some("session_current".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(launched.ok(), "{:?}", launched.violations);
+        let claim = launched.fields["attempt"]["claim"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (code, begun) = current_json(
+            campaign,
+            &[
+                "attempt", step, "--claim", &claim, "begin", "thread", "--job",
+            ],
+        );
+        assert_eq!(code, Some(0), "{begun}");
+        let request = begun["dispatch_request"].as_str().unwrap();
+        let (code, recorded) = current_json(
+            campaign,
+            &[
+                "attempt",
+                step,
+                "--claim",
+                &claim,
+                "record",
+                "thread",
+                "thread-1",
+                "--request",
+                request,
+                "--turn",
+                "turn-1",
+            ],
+        );
+        assert_eq!(code, Some(0), "{recorded}");
+        let receipt = serde_json::json!({
+            "step": step, "attempt": format!("{step}#1"), "generation": 1,
+            "request": request, "thread": "thread-1", "turn": "turn-1",
+            "pr": pr, "head": head, "head_ref": Self::BRANCH,
+        });
+        (claim, receipt)
+    }
+
+    fn followup_turn(&self, admit: bool) -> String {
+        let (code, begun) = self.json(&[
+            "attempt",
+            Self::STEP,
+            "--claim",
+            &self.claim,
+            "begin",
+            "turn",
+        ]);
+        assert_eq!(code, Some(0), "{begun}");
+        let request = begun["dispatch_request"].as_str().unwrap();
+        if admit {
+            let (code, recorded) = self.json(&[
+                "attempt",
+                Self::STEP,
+                "--claim",
+                &self.claim,
+                "record",
+                "turn",
+                "turn-2",
+                "--request",
+                request,
+            ]);
+            assert_eq!(code, Some(0), "{recorded}");
+        }
+        request.to_owned()
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.gh.fixture().join("calls")).unwrap_or_default()
+    }
+
+    fn pull(&self) -> serde_json::Value {
+        serde_json::json!({
+            "state": "open", "merged": false, "draft": false, "html_url": Self::PR,
+            "head": {
+                "sha": self.receipt["head"], "ref": Self::BRANCH, "repo": {"full_name": "o/r"},
+            },
+            "base": {"sha": "c".repeat(40), "repo": {"full_name": "o/r"}},
+        })
+    }
+
+    fn write_pull(&self, pull: &serde_json::Value) {
+        store::write_json(&self.gh.fixture().join("pull.json"), pull).unwrap();
+    }
+
+    fn cm(&self, args: &[&str], json: bool) -> std::process::Output {
+        let mut command = coordinator_cm(&self.campaign, args);
+        if json {
+            command.arg("--json");
+        }
+        command.env("PATH", self.gh.path()).output().unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> (Option<i32>, serde_json::Value) {
+        let output = self.cm(args, true);
+        let report = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+        (output.status.code(), report)
+    }
+
+    fn deliver(&self, receipt: &serde_json::Value) -> (Option<i32>, serde_json::Value) {
+        self.deliver_with(receipt, &self.claim)
+    }
+
+    fn deliver_with(
+        &self,
+        receipt: &serde_json::Value,
+        claim: &str,
+    ) -> (Option<i32>, serde_json::Value) {
+        self.json(&[
+            "attempt",
+            receipt["step"].as_str().unwrap(),
+            "--claim",
+            claim,
+            "record",
+            "worker-pr",
+            &receipt.to_string(),
+        ])
+    }
+
+    fn actions(&self) -> Vec<serde_json::Value> {
+        let (code, next) = self.json(&["next", Self::STEP, "--act"]);
+        assert!(matches!(code, Some(0 | 1)), "{next}");
+        next["actionable"].as_array().unwrap().clone()
+    }
+
+    fn receipt_paths(&self) -> Vec<std::path::PathBuf> {
+        let dir = Path::new(Self::STEP).join("evidence/worker-pr");
+        self.campaign
+            .files()
+            .into_keys()
+            .filter(|path| path.starts_with(&dir))
+            .collect()
+    }
+
+    fn attach_command(&self) -> String {
+        format!(
+            "cm advance {} pr-open --pr {} --sha {} --repo {}",
+            Self::STEP,
+            Self::PR,
+            self.receipt["head"].as_str().unwrap(),
+            self.campaign.root.display(),
+        )
+    }
+
+    fn attach(&self) {
+        let (code, report) = self.json(&[
+            "advance",
+            Self::STEP,
+            "pr-open",
+            "--pr",
+            Self::PR,
+            "--sha",
+            self.receipt["head"].as_str().unwrap(),
+            "--repo",
+            self.campaign.root.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(0), "{report}");
+        assert_eq!(state(&self.campaign, Self::STEP), Phase::PrOpen);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_pr_receipts_are_fenced_and_produce_one_coordinator_action() {
+    use WorkerPrFixture as F;
+    use serde_json::{Value, json};
+
+    let cases = [
+        ("valid", "attach-pr", None),
+        ("duplicate", "attach-pr", None),
+        (
+            "wrong receipt repo",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        (
+            "wrong forge repo",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        ("wrong PR", "worker-pr-ambiguous", Some("worker-pr-receipt")),
+        ("draft", "worker-pr-ambiguous", Some("worker-pr-receipt")),
+        ("closed", "worker-pr-ambiguous", Some("worker-pr-receipt")),
+        (
+            "wrong branch",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        (
+            "fork head",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        (
+            "unverifiable",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        ("head moved", "worker-pr-ambiguous", None),
+        (
+            "stale on arrival",
+            "worker-pr-ambiguous",
+            Some("worker-pr-receipt"),
+        ),
+        ("wrong generation", "", Some("attempt-fenced")),
+        ("unknown attempt", "", Some("worker-pr-receipt")),
+        ("wrong request", "", Some("worker-pr-receipt")),
+        ("wrong turn", "", Some("worker-pr-receipt")),
+        ("no dispatch intent", "", Some("worker-pr-receipt")),
+        ("coordinator restart", "attach-pr", None),
+        ("already attached", "", None),
+    ];
+    for (name, kind, refusal) in cases {
+        let mut f = F::new();
+        let mut receipt = f.receipt.clone();
+        let mut pull = f.pull();
+        match name {
+            "wrong receipt repo" => receipt["pr"] = json!("https://github.com/other/r/pull/7"),
+            "wrong forge repo" => pull["base"]["repo"]["full_name"] = json!("other/r"),
+            "wrong PR" => receipt["pr"] = json!("https://github.com/o/r/pull/8"),
+            "draft" => pull["draft"] = json!(true),
+            "closed" => pull["state"] = json!("closed"),
+            "wrong branch" => {
+                receipt["head_ref"] = json!("another/branch");
+                pull["head"]["ref"] = receipt["head_ref"].clone();
+            }
+            "fork head" => pull["head"]["repo"]["full_name"] = json!("fork/r"),
+            "unverifiable" => pull["draft"] = Value::Null,
+            "stale on arrival" => pull["head"]["sha"] = json!("b".repeat(40)),
+            "wrong generation" => receipt["generation"] = json!(2),
+            "unknown attempt" => receipt["attempt"] = json!("01-a/u/worker#99"),
+            "wrong request" => receipt["request"] = json!("unknown-dispatch"),
+            "wrong turn" => receipt["turn"] = json!("previous-turn"),
+            "no dispatch intent" => f
+                .campaign
+                .kickoff(F::STEP, "repo: o/r\n\nBranch: feature/worker\n"),
+            "already attached" => f.attach(),
+            _ => {}
+        }
+        f.write_pull(&pull);
+
+        let (code, report) = f.deliver(&receipt);
+        if let Some(rule) = refusal {
+            assert_eq!(code, Some(1), "{name}: {report}");
+            assert_eq!(report["violations"][0]["rule"], rule, "{name}: {report}");
+            let command = if rule == "attempt-fenced" {
+                "claim --expect 1"
+            } else {
+                "next --act"
+            };
+            let next = &report["violations"][0]["next"];
+            assert!(next.to_string().contains(command), "{name}: {next}");
+        } else {
+            assert_eq!(code, Some(0), "{name}: {report}");
+        }
+        if name == "head moved" {
+            pull["head"]["sha"] = json!("b".repeat(40));
+            f.write_pull(&pull);
+        }
+        let paths = f.receipt_paths();
+        assert_eq!(paths.len(), usize::from(!kind.is_empty()), "{name}");
+        if name == "coordinator restart" {
+            let (code, claimed) = f.json(&["attempt", F::STEP, "claim", "--expect", "1"]);
+            assert_eq!(code, Some(0), "{claimed}");
+            f.claim = claimed["claim"].as_str().unwrap().to_owned();
+            let (code, stale) = f.deliver(&receipt);
+            assert_eq!(code, Some(1), "{stale}");
+            assert_eq!(stale["violations"][0]["rule"], "attempt-fenced");
+            receipt["generation"] = json!(2);
+            let before = f.campaign.files();
+            let (code, replay) = f.deliver(&receipt);
+            assert_eq!(code, Some(0), "{replay}");
+            assert_eq!(f.campaign.files(), before);
+        }
+        if name == "duplicate" || name == "already attached" {
+            let before = f.campaign.files();
+            let reads = fs::read_to_string(f.gh.fixture().join("calls")).unwrap();
+            let (code, report) = f.deliver(&receipt);
+            assert_eq!(code, Some(0), "{name}: {report}");
+            assert_eq!(f.campaign.files(), before, "{name}");
+            if name == "duplicate" {
+                assert_eq!(
+                    fs::read_to_string(f.gh.fixture().join("calls")).unwrap(),
+                    reads
+                );
+            }
+        }
+        let actions = f.actions();
+        if kind.is_empty() {
+            assert!(
+                actions.iter().all(|action| !matches!(
+                    action["kind"].as_str(),
+                    Some("attach-pr" | "worker-pr-ambiguous")
+                )),
+                "{name}: {actions:?}"
+            );
+        } else {
+            assert_eq!(actions.len(), 1, "{name}: {actions:?}");
+            let action = &actions[0];
+            assert_eq!(action["kind"], kind, "{name}: {action}");
+            assert_eq!(action["target"], F::STEP);
+            assert_eq!(action["evidence"], paths[0].to_str().unwrap());
+            if kind == "attach-pr" {
+                assert_eq!(action["command"], f.attach_command());
+            } else {
+                let output = f.cm(&["next", F::STEP, "--act"], false);
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                assert_eq!(stdout.lines().count(), 1, "{name}: {stdout}");
+                assert!(stdout.starts_with(&format!("{kind} {}: coordinator:", F::STEP)));
+                assert!(stdout.contains(paths[0].to_str().unwrap()), "{stdout}");
+            }
+        }
+        assert_eq!(
+            state(&f.campaign, F::STEP),
+            if name == "already attached" {
+                Phase::PrOpen
+            } else {
+                Phase::Launched
+            },
+            "{name}",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_pr_attachment_survives_restarts_and_replay() {
+    use WorkerPrFixture as F;
+    use cm::attempt::Act;
+
+    let f = F::new();
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    for act in [
+        Act::Begin {
+            kind: "branch".to_owned(),
+        },
+        Act::Record {
+            kind: "branch".to_owned(),
+            id: F::BRANCH.to_owned(),
+        },
+        Act::End {
+            outcome: cm::state::AttemptOutcome::Complete,
+            file: None,
+        },
+    ] {
+        attempt_action(&host, &f.campaign, F::STEP, Some(&f.claim), act);
+    }
+    let (code, delivered) = f.deliver(&f.receipt);
+    assert_eq!(code, Some(0), "{delivered}");
+    let (code, synced) = f.json(&["sync"]);
+    assert_eq!(code, Some(0), "{synced}");
+    assert_eq!(state(&f.campaign, F::STEP), Phase::Launched);
+    let output = f.cm(&["next", F::STEP, "--act"], false);
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.starts_with(&format!("attach-pr {}: ", F::STEP)));
+    assert!(stdout.contains(&f.attach_command()), "{stdout}");
+    f.attach();
+    let actions = f.actions();
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert_eq!(actions[0]["kind"], "review-owed", "{actions:?}");
+    assert_eq!(actions[0]["head"], f.receipt["head"]);
+    let before = f.campaign.files();
+    let (code, report) = f.deliver(&f.receipt);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(f.campaign.files(), before);
+    assert_eq!(f.actions(), actions);
+    assert_eq!(f.receipt_paths().len(), 1);
+
+    let next_head = "b".repeat(40);
+    let mut pull = f.pull();
+    pull["head"]["sha"] = serde_json::json!(next_head);
+    f.write_pull(&pull);
+    let (code, synced) = f.json(&["sync"]);
+    assert_eq!(code, Some(0), "{synced}");
+    let actions = f.actions();
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert_eq!(actions[0]["kind"], "review-owed");
+    assert_eq!(actions[0]["head"], next_head);
+    let before = f.campaign.files();
+    let (code, replay) = f.deliver(&f.receipt);
+    assert_eq!(code, Some(0), "{replay}");
+    assert_eq!(f.campaign.files(), before);
+    let mut late = f.receipt.clone();
+    late["head"] = serde_json::json!("d".repeat(40));
+    let (code, refused) = f.deliver(&late);
+    assert_eq!(code, Some(1), "{refused}");
+    assert_eq!(refused["violations"][0]["rule"], "worker-pr-receipt");
+    assert_eq!(f.campaign.files(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_pr_identity_keeps_one_receipt_per_admitted_request_and_pr_head() {
+    use WorkerPrFixture as F;
+    use serde_json::json;
+
+    for (case, newer_turn, adds_receipt, expects_attach) in [
+        ("exact duplicate", false, false, true),
+        ("same request after claim takeover", false, false, true),
+        ("new turn, same head", true, true, true),
+        ("corrected branch", false, true, true),
+        ("new turn, new head", true, true, true),
+        ("earlier admitted turn replay", true, false, false),
+    ] {
+        let mut f = F::new();
+        let mut first = f.receipt.clone();
+        if case == "corrected branch" {
+            first["head_ref"] = json!("feature/typo");
+        }
+        let (code, initial) = f.deliver(&first);
+        assert_eq!(
+            code,
+            Some(i32::from(case == "corrected branch")),
+            "{case}: {initial}"
+        );
+        let stored = f.receipt_paths();
+        assert_eq!(stored.len(), 1, "{case}");
+        let mut next = f.receipt.clone();
+        if case == "same request after claim takeover" {
+            let (code, claimed) = f.json(&["attempt", F::STEP, "claim", "--expect", "1"]);
+            assert_eq!(code, Some(0), "{claimed}");
+            f.claim = claimed["claim"].as_str().unwrap().to_owned();
+            next["generation"] = json!(2);
+        }
+        if newer_turn {
+            let request = f.followup_turn(true);
+            if case != "earlier admitted turn replay" {
+                next["request"] = json!(request);
+                next["turn"] = json!("turn-2");
+            }
+        }
+        if case == "new turn, new head" {
+            next["head"] = json!("b".repeat(40));
+            let mut pull = f.pull();
+            pull["head"]["sha"] = next["head"].clone();
+            f.write_pull(&pull);
+        }
+
+        let before = f.campaign.files();
+        let calls = f.calls();
+        let (code, report) = f.deliver(&next);
+        assert_eq!(code, Some(0), "{case}: {report}");
+        let evidence = if adds_receipt {
+            let evidence = report["evidence"].as_str().unwrap();
+            assert_eq!(f.receipt_paths().len(), 2, "{case}");
+            assert_ne!(Path::new(evidence), stored[0], "{case}");
+            assert_eq!(f.campaign.files()[&stored[0]], before[&stored[0]], "{case}");
+            evidence
+        } else {
+            assert_eq!(f.campaign.files(), before, "{case}");
+            assert_eq!(f.calls(), calls, "{case}");
+            stored[0].to_str().unwrap()
+        };
+        let actions = f.actions();
+        assert_eq!(
+            actions.len(),
+            usize::from(expects_attach),
+            "{case}: {actions:?}"
+        );
+        if expects_attach {
+            assert_eq!(actions[0]["kind"], "attach-pr", "{case}: {actions:?}");
+            assert_eq!(actions[0]["head"], next["head"], "{case}");
+            assert_eq!(actions[0]["evidence"], evidence, "{case}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_pr_verification_and_precedence_follow_the_live_attempt() {
+    use WorkerPrFixture as F;
+    use cm::attempt::Act;
+    use serde_json::{Value, json};
+
+    let cases = [
+        ("draft", "attached", "", Phase::PrOpen),
+        ("unavailable", "attached", "", Phase::PrOpen),
+        ("closed", "attached", "", Phase::PrOpen),
+        ("moved", "attached", "", Phase::PrOpen),
+        ("ready", "current", "attach-pr", Phase::Launched),
+        ("draft", "current", "worker-pr-ambiguous", Phase::Launched),
+        ("ready", "absent", "stalled-attempt", Phase::PrOpen),
+        (
+            "draft",
+            "truncated receipt",
+            "worker-pr-ambiguous",
+            Phase::Launched,
+        ),
+        (
+            "draft",
+            "unknown receipt field",
+            "worker-pr-ambiguous",
+            Phase::Launched,
+        ),
+        ("draft", "restarted", "undispatched", Phase::Launched),
+        (
+            "draft",
+            "restarted with branch",
+            "undispatched",
+            Phase::PrOpen,
+        ),
+        ("ready", "newer pending", "unreconciled", Phase::PrOpen),
+        ("ready", "newer admitted", "", Phase::PrOpen),
+        (
+            "ready",
+            "newer admitted, stalled",
+            "stalled-attempt",
+            Phase::PrOpen,
+        ),
+    ];
+    for (pr, attempt, expected, synced_phase) in cases {
+        let stalled = matches!(
+            attempt,
+            "current"
+                | "absent"
+                | "truncated receipt"
+                | "unknown receipt field"
+                | "newer admitted, stalled"
+        );
+        let now = Timestamp::now();
+        let launched_at = if stalled {
+            now - jiff::SignedDuration::from_hours(3)
+        } else {
+            now
+        };
+        let f = F::launch_at(launched_at);
+        let branch = || {
+            let host = Fake {
+                now: Timestamp::now(),
+            };
+            for act in [
+                Act::Begin {
+                    kind: "branch".to_owned(),
+                },
+                Act::Record {
+                    kind: "branch".to_owned(),
+                    id: F::BRANCH.to_owned(),
+                },
+            ] {
+                attempt_action(&host, &f.campaign, F::STEP, Some(&f.claim), act);
+            }
+        };
+        let mut pull = f.pull();
+        match pr {
+            "draft" => pull["draft"] = json!(true),
+            "unavailable" => pull["draft"] = Value::Null,
+            "closed" => pull["state"] = json!("closed"),
+            _ => {}
+        }
+        f.write_pull(&pull);
+        if attempt == "attached" {
+            f.attach();
+            let mut late = f.receipt.clone();
+            late["head"] = json!("d".repeat(40));
+            let before = f.campaign.files();
+            let (code, refused) = f.deliver(&late);
+            assert_eq!(code, Some(1), "{pr}: {refused}");
+            let violation = &refused["violations"][0];
+            assert_eq!(violation["rule"], "worker-pr-receipt", "{refused}");
+            assert!(
+                violation["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("evidence/worker-pr/"),
+                "{refused}"
+            );
+            assert!(
+                violation["next"][0]["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(" sync"),
+                "{refused}"
+            );
+            assert_eq!(f.campaign.files(), before, "{pr}");
+            assert_eq!(f.actions()[0]["kind"], "review-owed");
+            continue;
+        }
+
+        if attempt != "absent" {
+            let (code, delivered) = f.deliver(&f.receipt);
+            assert_eq!(code, Some(i32::from(pr == "draft")), "{delivered}");
+            let paths = f.receipt_paths();
+            assert_eq!(paths.len(), 1);
+            let path = f.campaign.root.join(&paths[0]);
+            match attempt {
+                "truncated receipt" => fs::write(&path, b"{").unwrap(),
+                "unknown receipt field" => {
+                    let mut malformed = f.receipt.clone();
+                    malformed["future_field"] = json!(true);
+                    store::write_json(&path, &malformed).unwrap();
+                }
+                _ => {}
+            }
+        }
+        match attempt {
+            "restarted" | "restarted with branch" => {
+                let (code, ended) =
+                    f.json(&["attempt", F::STEP, "--claim", &f.claim, "end", "unknown"]);
+                assert_eq!(code, Some(0), "{ended}");
+                let (code, restarted) = f.json(&[
+                    "attempt",
+                    F::STEP,
+                    "--claim",
+                    &f.claim,
+                    "restart",
+                    "--lane",
+                    "codex",
+                ]);
+                assert_eq!(code, Some(0), "{restarted}");
+                if attempt == "restarted with branch" {
+                    branch();
+                    f.write_pull(&f.pull());
+                }
+            }
+            "newer pending" | "newer admitted" | "newer admitted, stalled" => {
+                branch();
+                f.followup_turn(attempt != "newer pending");
+            }
+            "current" | "absent" | "truncated receipt" | "unknown receipt field" => branch(),
+            _ => unreachable!(),
+        }
+        let actions = f.actions();
+        let kinds: Vec<_> = actions
+            .iter()
+            .map(|action| action["kind"].as_str().unwrap())
+            .collect();
+
+        if attempt == "newer admitted, stalled" {
+            let (code, claimed) = f.json(&[
+                "attempt",
+                F::STEP,
+                "claim",
+                "--expect",
+                "1",
+                "--coordinator",
+                "session_other",
+            ]);
+            assert_eq!(code, Some(0), "{claimed}");
+            let actions = f.actions();
+            let kinds: Vec<_> = actions
+                .iter()
+                .map(|action| action["kind"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                kinds,
+                ["stalled-attempt", "earlier-coordinator"],
+                "{actions:?}"
+            );
+        }
+        let (code, synced) = f.json(&["sync"]);
+        assert_eq!(code, Some(0), "{pr}/{attempt}: {synced}");
+        assert_eq!(
+            (kinds.as_slice(), state(&f.campaign, F::STEP)),
+            (
+                (!expected.is_empty()).then_some(expected).as_slice(),
+                synced_phase
+            ),
+            "{pr}/{attempt}: {actions:?}",
+        );
+        if expected == "worker-pr-ambiguous" {
+            let path = f.receipt_paths();
+            let action = &actions[0];
+            let rendered = cm::tick::act::ActLine::read(action.clone(), &f.campaign.root).text();
+            assert!(
+                rendered.starts_with(&format!(
+                    "worker-pr-ambiguous {}: cm advance {} pr-open",
+                    F::STEP,
+                    F::STEP
+                )),
+                "{rendered}"
+            );
+            assert!(
+                rendered.ends_with(&format!(" (coordinator: inspect {})", path[0].display())),
+                "{rendered}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_pr_reads_share_a_pr_cache_and_a_deadline_across_steps() {
+    use WorkerPrFixture as F;
+    use cm::tick::proc::{Cmd, Exit, Proc, SystemProc};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    let f = F::new();
+    for head in ['a', 'b', 'd', 'e'] {
+        let mut receipt = f.receipt.clone();
+        receipt["head"] = json!(head.to_string().repeat(40));
+        f.deliver(&receipt);
+    }
+    assert_eq!(f.receipt_paths().len(), 4);
+    let host = Fake {
+        now: Timestamp::now(),
+    };
+    for number in 8..=10 {
+        let step = format!("01-a/u/worker-{number}");
+        let pr = format!("https://github.com/o/r/pull/{number}");
+        let (claim, receipt) = F::launch_worker(
+            &host,
+            &f.campaign,
+            &step,
+            &pr,
+            f.receipt["head"].as_str().unwrap(),
+        );
+        f.deliver_with(&receipt, &claim);
+    }
+    assert_eq!(
+        f.campaign
+            .files()
+            .keys()
+            .filter(|path| path
+                .parent()
+                .is_some_and(|dir| dir.ends_with("evidence/worker-pr")))
+            .count(),
+        7
+    );
+    fs::write(f.gh.fixture().join("calls"), "").unwrap();
+    fs::write(f.gh.fixture().join("unavailable"), "").unwrap();
+
+    let ran = SystemProc
+        .run(
+            &Cmd::new(env!("CARGO_BIN_EXE_cm"))
+                .arg("-C")
+                .arg(&f.campaign.root)
+                .args(["--json", "next", "--act"])
+                .env("PATH", f.gh.path())
+                .env("CLAUDE_CODE_REMOTE_SESSION_ID", "cse_current")
+                .env_remove("CM_CODEX_WEEKLY_PCT")
+                .timeout(Duration::from_secs(26)),
+        )
+        .unwrap();
+    assert_eq!(ran.exit, Exit::Code(1), "{ran:?}");
+    let report: Value = serde_json::from_slice(&ran.stdout).unwrap();
+    let actions = report["actionable"].as_array().unwrap();
+    assert_eq!(actions.len(), 4, "{report}");
+    for action in actions {
+        assert_eq!(action["kind"], "worker-pr-ambiguous", "{report}");
+    }
+    assert_eq!(
+        f.calls().lines().collect::<Vec<_>>(),
+        [
+            "api repos/o/r/pulls/7",
+            "api repos/o/r/pulls/10",
+            "api repos/o/r/pulls/8"
+        ],
     );
 }

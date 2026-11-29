@@ -248,6 +248,8 @@ pub struct Pull {
     pub head: Option<CommitSha>,
     /// The PR's head branch, when GitHub reports it.
     pub head_ref: Option<String>,
+    /// The head branch's repository, which can differ from the PR's repository for a fork.
+    pub head_repo: Option<GithubRepo>,
     /// The base branch's tip, as GitHub reports it.
     pub base: Option<CommitSha>,
     /// GitHub's `mergeable_state` (`clean`, `dirty`, `blocked`, `unknown`, …), lower case.
@@ -377,6 +379,11 @@ pub fn ci_green(checks: &[CheckState]) -> bool {
 
 pub trait Forge {
     fn pull(&self, url: &str) -> Result<Pull, ForgeError>;
+
+    // None means GitHub did not confirm the ready PR at this URL.
+    fn ready_pull(&self, _url: &str, _timeout: Duration) -> Result<Option<Pull>, ForgeError> {
+        Err(ForgeError::Json)
+    }
 
     /// The sole open PR for a branch owned by this repository, if present.
     fn open_pull_for_branch(
@@ -823,35 +830,73 @@ pub(crate) struct TurnRead {
     turn_id: Option<String>,
     pub completed_at: Option<String>,
     pub pr_url: Option<String>,
+    #[serde(skip)]
+    pub context_used_tokens: Option<u64>,
+}
+
+// A pass of its own over the reader's output, so a value cm cannot read costs the context
+// record alone: the turn read parses as if the field were absent.
+fn context_used_tokens(stdout: &[u8]) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Context {
+        context_used_tokens: Option<u64>,
+    }
+    serde_json::from_slice::<Context>(stdout)
+        .ok()?
+        .context_used_tokens
 }
 
 pub(crate) const TURN_READER_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(crate) fn read_session_context(
+    argv: &[String],
+    session: &str,
+    timeout: Duration,
+) -> Result<Option<u64>, ForgeError> {
+    #[derive(Deserialize)]
+    struct SessionRead {
+        thread_id: Option<String>,
+    }
+    let (program, args) = argv.split_first().ok_or(ForgeError::Spawn)?;
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let output = run(Path::new(program), &args, timeout, None)?;
+    if !output.status.success() {
+        return Err(ForgeError::Exit(output.status.code()));
+    }
+    let read: SessionRead = serde_json::from_slice(&output.stdout).map_err(|_| ForgeError::Json)?;
+    if read.thread_id.as_deref().is_some_and(|id| id != session) {
+        return Err(ForgeError::Json);
+    }
+    Ok(context_used_tokens(&output.stdout))
+}
+
+pub(crate) fn reader_error(error: &ForgeError) -> String {
+    fmt::from_fn(|f| error.fmt_program("turn reader", f)).to_string()
+}
 
 pub(crate) fn read_remote_turn(
     argv: &[String],
     thread: &str,
     turn: &str,
     timeout: Duration,
-) -> Result<TurnRead, String> {
-    let read = || {
-        let (program, args) = argv.split_first().ok_or(ForgeError::Spawn)?;
-        let args: Vec<_> = args.iter().map(String::as_str).collect();
-        let output = run(Path::new(program), &args, timeout, None)?;
-        if !output.status.success() {
-            return Err(ForgeError::Exit(output.status.code()));
-        }
-        let status: TurnRead =
-            serde_json::from_slice(&output.stdout).map_err(|_| ForgeError::Json)?;
-        if status.turn_status.trim().is_empty()
-            || (status.successful && !status.done)
-            || status.thread_id.as_deref().is_some_and(|id| id != thread)
-            || status.turn_id.as_deref().is_some_and(|id| id != turn)
-        {
-            return Err(ForgeError::Json);
-        }
-        Ok(status)
-    };
-    read().map_err(|error| fmt::from_fn(|f| error.fmt_program("turn reader", f)).to_string())
+) -> Result<TurnRead, ForgeError> {
+    let (program, args) = argv.split_first().ok_or(ForgeError::Spawn)?;
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let output = run(Path::new(program), &args, timeout, None)?;
+    if !output.status.success() {
+        return Err(ForgeError::Exit(output.status.code()));
+    }
+    let mut status: TurnRead =
+        serde_json::from_slice(&output.stdout).map_err(|_| ForgeError::Json)?;
+    status.context_used_tokens = context_used_tokens(&output.stdout);
+    if status.turn_status.trim().is_empty()
+        || (status.successful && !status.done)
+        || status.thread_id.as_deref().is_some_and(|id| id != thread)
+        || status.turn_id.as_deref().is_some_and(|id| id != turn)
+    {
+        return Err(ForgeError::Json);
+    }
+    Ok(status)
 }
 
 fn crate_read(
@@ -1054,12 +1099,15 @@ impl Gh {
         &self,
         url: &str,
         etags: Option<PageEtags<'_>>,
+        require_ready: bool,
     ) -> Result<Option<Pull>, ForgeError> {
         #[derive(Deserialize)]
         struct Rest {
             state: String,
             merged: bool,
             merge_commit_sha: Option<String>,
+            draft: Option<bool>,
+            html_url: Option<String>,
             #[serde(default)]
             merged_at: Option<String>,
             #[serde(default)]
@@ -1074,6 +1122,11 @@ impl Gh {
             sha: String,
             #[serde(rename = "ref")]
             name: Option<String>,
+            repo: Option<Repo>,
+        }
+        #[derive(Deserialize)]
+        struct Repo {
+            full_name: String,
         }
         let path = url
             .strip_prefix("https://github.com/")
@@ -1099,6 +1152,24 @@ impl Gh {
             (false, "closed") => PullState::Closed,
             _ => return Err(ForgeError::Json),
         };
+        if require_ready
+            && (state != PullState::Open
+                || rest.draft != Some(false)
+                || !rest
+                    .html_url
+                    .is_some_and(|reported| reported.eq_ignore_ascii_case(url))
+                || !rest
+                    .base
+                    .as_ref()
+                    .and_then(|base| base.repo.as_ref())
+                    .is_some_and(|repo| {
+                        GithubRepo::of_pr(url).is_some_and(|expected| {
+                            repo.full_name.eq_ignore_ascii_case(&expected.to_string())
+                        })
+                    }))
+        {
+            return Ok(None);
+        }
         Ok(Some(Pull {
             state,
             merge_commit: rest
@@ -1107,6 +1178,10 @@ impl Gh {
                 .map(CommitSha::new),
             merged_at: rest.merged_at.filter(|_| state == PullState::Merged),
             head_ref: rest.head.as_ref().and_then(|head| head.name.clone()),
+            head_repo: rest
+                .head
+                .as_ref()
+                .and_then(|head| head.repo.as_ref()?.full_name.parse().ok()),
             head: rest.head.map(|head| CommitSha::new(head.sha)),
             base: rest.base.map(|base| CommitSha::new(base.sha)),
             mergeable_state: rest
@@ -1147,7 +1222,15 @@ impl Forge for Gh {
     }
 
     fn pull(&self, url: &str) -> Result<Pull, ForgeError> {
-        self.read_pull(url, None)?.ok_or(ForgeError::Json)
+        self.read_pull(url, None, false)?.ok_or(ForgeError::Json)
+    }
+
+    fn ready_pull(&self, url: &str, timeout: Duration) -> Result<Option<Pull>, ForgeError> {
+        Self {
+            program: self.program.clone(),
+            timeout: self.timeout.min(timeout),
+        }
+        .read_pull(url, None, true)
     }
 
     fn pull_conditional(
@@ -1162,6 +1245,7 @@ impl Forge for Gh {
                 previous,
                 observed: etags,
             }),
+            false,
         )
     }
 
@@ -1424,10 +1508,61 @@ mod tests {
         let start = Instant::now();
         let result = read_remote_turn(&argv, "thread", "turn", timeout);
         assert!((timeout..Duration::from_secs(2)).contains(&start.elapsed()));
-        let error = result
-            .err()
-            .expect("held stdout must time out even after valid JSON");
+        let error = reader_error(
+            &result
+                .err()
+                .expect("held stdout must time out even after valid JSON"),
+        );
         assert!(error.starts_with("turn reader did not answer"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_context_size_cm_cannot_read_costs_the_context_only() {
+        let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+        let digits = "9".repeat(400);
+        let values = [
+            "1e999",
+            digits.as_str(),
+            r#"{"bad":1e400}"#,
+            deep.as_str(),
+            "1,\"context_used_tokens\":2",
+            "\"\\0377\"",
+            "-1",
+            "2.5",
+            "2e5",
+            "\"250000\"",
+            "null",
+            "true",
+            "[250000]",
+            "18446744073709551616",
+        ];
+        for value in values {
+            let turn = format!(
+                r#"printf '{{"done":true,"successful":true,"turn_status":"completed","context_used_tokens":%b}}' '{value}'"#
+            );
+            let argv = ["sh".to_owned(), "-c".to_owned(), turn];
+            let read = read_remote_turn(&argv, "thread", "turn", Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("{value}: {error}"));
+            assert!(read.done, "{value}");
+            assert_eq!(read.context_used_tokens, None, "{value}");
+            let session =
+                format!(r#"printf '{{"thread_id":"thread","context_used_tokens":%b}}' '{value}'"#);
+            let argv = ["sh".to_owned(), "-c".to_owned(), session];
+            assert_eq!(
+                read_session_context(&argv, "thread", Duration::from_secs(5)),
+                Ok(None),
+                "{value}"
+            );
+        }
+        let argv = [
+            "sh",
+            "-c",
+            r#"printf '{"done":false,"successful":false,"turn_status":"inProgress","context_used_tokens":250000}'"#,
+        ]
+        .map(str::to_owned);
+        let read = read_remote_turn(&argv, "thread", "turn", Duration::from_secs(5)).unwrap();
+        assert_eq!(read.context_used_tokens, Some(250000));
     }
 
     #[test]

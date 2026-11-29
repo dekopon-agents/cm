@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
@@ -5,7 +6,7 @@ use std::process::Command;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::host::{Host, stamp};
+use crate::host::{Host, instant, stamp};
 use crate::outcome::{Outcome, Violation};
 use crate::{journal, store};
 
@@ -541,8 +542,9 @@ pub fn run(
         } else {
             old.unwrap().action.clone()
         };
+        let now = host.now();
         let row = Observation {
-            observed_at: stamp(host.now()),
+            observed_at: instant(now),
             worker: worker.into(),
             coordinator: coordinator.into(),
             last_head,
@@ -576,7 +578,7 @@ pub fn run(
                 let body = serde_json::to_string(&row)?;
                 journal::append(
                     &root,
-                    &journal::entry(&row.observed_at, &format!("attention {url}"), Some(&body)),
+                    &journal::entry(&stamp(now), &format!("attention {url}"), Some(&body)),
                 )?;
                 saved.insert(url.clone(), row.clone());
                 store::write_json(&path, &saved)?;

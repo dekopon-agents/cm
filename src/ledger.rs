@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -7,7 +8,7 @@ use anyhow::{Context, Result};
 
 use crate::commands::closed;
 use crate::epoch::EPOCH;
-use crate::host::{Host, stamp};
+use crate::host::{Host, instant, stamp};
 use crate::journal;
 use crate::markdown::headings;
 use crate::outcome::{Outcome, Violation};
@@ -111,6 +112,24 @@ pub fn feedback_headings(text: &str) -> Vec<FeedbackHeading> {
             })
         })
         .collect()
+}
+
+pub(crate) fn missing_command_entry(root: &Path, what: &str) -> Option<String> {
+    let text = fs::read_to_string(root.join(FEEDBACK)).ok()?;
+    let wanted = format!("missing command: {}", what.trim());
+    headings(&text)
+        .into_iter()
+        .filter(|heading| heading.level == 3)
+        .find_map(|heading| {
+            let [id, _urgency, title] = heading
+                .text
+                .splitn(3, " · ")
+                .collect::<Vec<_>>()
+                .try_into()
+                .ok()?;
+            let id = id.trim();
+            (feedback_id(id).is_some() && title.trim() == wanted).then(|| id.to_owned())
+        })
 }
 
 pub fn lint_feedback(root: &Path) -> Vec<Violation> {
@@ -358,14 +377,15 @@ pub(crate) fn owner_queue_read(host: &dyn Host, root: &Path) -> Result<Outcome> 
     if !violations.is_empty() {
         return Ok(Outcome::refused(violations));
     }
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = instant(now);
     let items = queue_items(&text);
     let body = items
         .iter()
         .map(|item| format!("- {item}\n"))
         .collect::<String>();
     // Journal first: a failed journal write must never clear the unread refusal.
-    let journal = journal_line(root, &at, "owner-queue read", &body)?;
+    let journal = journal_line(root, &stamp(now), "owner-queue read", &body)?;
     let mut campaign = store::load_campaign(root)?;
     campaign.schema = crate::state::SCHEMA;
     campaign.owner_queue_read = Some(crate::state::OwnerQueueRead {
@@ -397,19 +417,27 @@ pub(crate) fn queue_item_number(text: &str) -> Option<u32> {
 }
 
 /// A second-level OWNER-QUEUE.md heading in cm's `N. <title>` form.
-fn item_heading(text: &str) -> Option<u32> {
+pub(crate) fn item_heading(text: &str) -> Option<u32> {
     let (number, title) = text.split_once(". ")?;
     queue_item_number(number).filter(|_| !title.trim().is_empty())
 }
 
 /// The numbers of the items open in OWNER-QUEUE.md.
 pub(crate) fn open_items(root: &Path) -> std::collections::BTreeSet<u32> {
+    open_titles(root).into_keys().collect()
+}
+
+pub(crate) fn open_titles(root: &Path) -> std::collections::BTreeMap<u32, String> {
     fs::read_to_string(root.join(QUEUE_FILE))
         .map(|text| {
             headings(&text)
                 .iter()
                 .filter(|heading| heading.level == 2)
-                .filter_map(|heading| item_heading(heading.text))
+                .filter_map(|heading| {
+                    let number = item_heading(heading.text)?;
+                    let title = heading.text.split_once(". ")?.1.trim().to_owned();
+                    Some((number, title))
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -503,7 +531,16 @@ pub(crate) fn lint_owner_queue_items(root: &Path, units: &crate::plan::Units) ->
                 let since = crate::plan::instant(&track.since);
                 let why = match closed.get(&number) {
                     _ if open.contains(&number) => continue,
-                    Some(at) if crate::plan::instant(at) >= since => continue,
+                    // The close heading has minute precision, so a close in the
+                    // block's minute still satisfies the gate.
+                    Some(at)
+                        if since.is_none_or(|since| {
+                            crate::plan::instant(at)
+                                .is_some_and(|at| since.duration_since(at).as_secs() < 60)
+                        }) =>
+                    {
+                        continue;
+                    }
                     Some(at) => format!("item {number} was closed at {at}, before the block"),
                     None => format!("item {number} was never filed"),
                 };
@@ -1182,6 +1219,26 @@ pub fn mac_lane_open(root: &Path) -> Result<Vec<MacItem>> {
     Ok(items.into_iter().filter(|item| item.state.open()).collect())
 }
 
+pub(crate) fn mac_lane_complete(root: &Path, number: u32) -> bool {
+    let Ok(Some(text)) = read_existing(&root.join(MAC_LANE_FILE)) else {
+        return false;
+    };
+    let Ok(items) = mac_lane_items(&text) else {
+        return false;
+    };
+    let mut matches = items.iter().filter(|item| item.number == number);
+    let Some(item) = matches.next() else {
+        return false;
+    };
+    matches.next().is_none()
+        && item.state == MacState::Done
+        && text[item.head..]
+            .strip_prefix("**DONE ")
+            .and_then(|status| status.split_once("**"))
+            .map(|(date, _)| date.strip_suffix(':').unwrap_or(date))
+            .is_some_and(|date| date.parse::<jiff::civil::Date>().is_ok())
+}
+
 pub fn lint_mac_lane(root: &Path) -> Vec<Violation> {
     let text = match read_existing(&root.join(MAC_LANE_FILE)) {
         Ok(Some(text)) => text,
@@ -1574,7 +1631,7 @@ pub fn evidence_pinned(
             "written meanwhile",
         )]));
     }
-    let at = stamp(host.now());
+    let now = host.now();
     let mut body = format!("- written: `{rel}`\n");
     let mut outcome = Outcome::default();
     if let Some(candidate) = candidate {
@@ -1595,11 +1652,11 @@ pub fn evidence_pinned(
             outcome.field("candidate", candidate.to_string());
             outcome.field("harness", harness.as_ref().map(ToString::to_string));
             step.pins
-                .push(crate::holds::pin(file, candidate, harness, &at));
+                .push(crate::holds::pin(file, candidate, harness, &instant(now)));
             crate::commands::write_unit(&dir, &unit)?;
         }
     }
-    let journal = journal_line(root, &at, &format!("evidence {full}"), &body)?;
+    let journal = journal_line(root, &stamp(now), &format!("evidence {full}"), &body)?;
     outcome.line(format!("wrote {rel}"));
     outcome.field("path", rel);
     outcome.field("journal", journal);

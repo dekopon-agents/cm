@@ -43,17 +43,76 @@ cargo install --locked --git https://github.com/dekopon-agents/cm
 
 ## Commands
 
-Every command takes `--json` (one JSON object on stdout with `ok` and `violations`) and `-C DIR`
-(the campaign folder; found by walking up from the current directory otherwise). Exit 0 is
-success, 1 is a refusal or violations (every one listed, never only the first), 2 is a usage
-error. `review wait` additionally uses 3 for its deadline and 4 for unreadable campaign/unit/review state in that command.
+Every command takes `--json` (one JSON object on stdout with `ok` and `violations`, whatever the
+exit) and `-C DIR` (the campaign folder; found by walking up from the current directory
+otherwise). Exit 0 is success. 1 is a refusal or violations (every one listed, never only the
+first), each with its `rule` and `next`: among them a value cm reads against the campaign (a step
+or unit id, the `advance` state with its `blocked:until:` condition, an `--after`, `--drop-after`
+or `known-red --until` gate, a `--lane`, a `cm epoch` move) and an I/O error. 2 is a usage error,
+rule `usage`: an unknown subcommand or flag, a missing argument, or a value clap reads by its
+shape (a commit SHA, a reviewer name, `owner/name`, a pin, a number). `--help` and `--version`
+exit 0. `review wait` additionally uses 3 for its deadline and 4 for unreadable campaign/unit/review state in that command, and refuses an unknown step or part of a well-formed id with 2.
+
+A refusal prints `path[:line]: rule: cause` as its first line, then its next move(s), indented: the
+exact command with cm's real values filled in (step, claim, item number), and a quoted
+`'<placeholder>'` only for what the caller alone has (a title, a reason, a file it writes). When
+there are several moves, each sits under its condition (`next, when …:`). `missing-command:` names
+a change no cm verb makes and the FEEDBACK.md entry that records it, or, when none does, the
+`cm feedback 'missing command: …' --urgency queued --body-file '<body-file>'` recipe. `next: nothing;
+<why>` means what the caller wanted already holds. Nothing runs a move for you. Refusals not yet
+migrated to this contract print only the first line.
+
+Under `--json`, each `violations[]` object has `path`, `line` (when known), `rule`, `message` and
+`next`, a list (empty for an unmigrated refusal):
+
+| `kind` | Fields |
+|---|---|
+| `run` | `when` (the condition, or null for a lone move), `argv` (placeholders as `<name>`), `inputs` (the placeholder names; `[]` means it runs as is), `command` (quoted as `cm next` quotes) |
+| `missing-command` | `what`, `recorded` (the FEEDBACK.md id, or null), `argv`, `inputs`, `command` (the adopt when recorded, else the `cm feedback` recipe) |
+| `settled` | `why` |
+
+`jq '.violations[].next[] | select(.kind == "missing-command")'` lists the gaps that bite.
+
+A refusal the arguments themselves draw is read after the campaign is found, so its moves carry
+the campaign's values, and it writes nothing:
+
+| Rule | When | `next` |
+|---|---|---|
+| `step-unknown` | a step or unit id that is not `<NN-name>/<unit>[/<step>]`, or, for `cm advance`, `cm amend` and `cm unblock`, one its unit does not declare (`unit-missing`, at the unit's path, when the unit is absent) | the same command with each declared id within two edits of it, else with the steps of the unit it names (five at most); then `cm next`, or for `cm advance` the `cm init … --lane '<lane>'` that declares it |
+| `block-condition` | a `blocked:` reason that is not one word; a `blocked:until:` condition cm cannot read, `owner-queue:<word>` and `owner-queue:0` among them (a step or release no unit declares, or the blocked step itself, is written as given) | `cm owner-queue add … --block <step>`, and `cm advance <step> blocked:until:owner-queue:<N>` for each open numbered item; for a step condition, the nearest declared steps other than the blocked one; for a reason, the reason as one word; `nothing` when the step is final |
+| `advance-refused` | an `advance` state that is no state | the same command with a state the advance accepts: `superseded` when `--by` is given, else a state within two edits of the word, else the next legal one (`done` for a step that finishes with evidence); each evidence flag that state requires and was not given: the recorded PR for `--pr` and a rollout's recorded merge for `deployed --sha`, else `--pr '<pr>'`, `--sha '<revision>'`, `--tag '<tag>'`, `--digest '<digest>'` or `--evidence '<evidence-file>'` (none for `done` when the step's evidence folder holds one file, which `done` reads); `cm launch <step>` from drafted, with `--worktree` on a local lane taking the given `--repo` (as `--worktree=<path>` when it begins with `-`; no move when it is not UTF-8), else `'<checkout>'`; `nothing` when the track is final or is a deployed part |
+| `after-parse` | a gate cm cannot read | the same command with the nearest declared step other than the declaring one as the gate (a pin keeps its revision only when it is a commit, else takes that step's recorded head, else is left out), with each of the step's own gates for `--drop-after`, or without the gate unless that leaves `cm amend` nothing to change; `cm next` when none is left (`known-red --until` has no gate to drop) |
+| `lane-unknown` | a `--lane` that names no lane | the same command with the nearest lane, or with `'<lane>'` |
+| `epoch-status` | a `cm epoch` word that is no move | `cm epoch` with the move EPOCH.md is ready for, and `'<revision>'` for each pin it needs that EPOCH.md holds null, or each move under the status it follows when EPOCH.md has none; `cm close` first when closing an epoch whose campaign is open |
+
+A move edits the argument it repairs where clap reads it, by its place in the command, never by
+its text, so other arguments that hold the same words are left as they were.
+
+A usage error's one move is the verb's usage line as clap renders it (`cm advance [OPTIONS]
+<TARGET> <STATE>`), the one in clap's error when it has one: its `<…>` and `[…]` words are clap's
+own placeholders, so it never runs as is. Its path is the subcommands clap was reading (`cm
+owner-queue strike`), an option's value never among them, and without `--json` it prints on
+stderr, where clap printed it.
+
+An error that has no refusal of its own is rule `io`, its path the file it failed on, and its JSON
+object keeps the error text as `error`. Without `--json` it prints on stderr:
+
+| Cause | `next` |
+|---|---|
+| a `.cm/*.json` cm cannot read or parse | `git checkout HEAD -- <path>`, as `git -C <campaign> …` when cm runs from elsewhere |
+| `.cm/lock` cm cannot take | the same command again |
+| no campaign at or above the folder | in a campaign-trail checkout, the same command as `cm -C store/epochs/<slug> …` for its one PLANNING or WORKING epoch (one move per epoch when there are several), the path relative to the current folder; anywhere else `cm init <dir>`. A path that begins with `-` is passed as `--root=<path>` and `cm init -- <dir>` |
+| anything else | the same command again |
+
+`cm lint` still finds its campaign its own way: an unreadable campaign `.cm/state.json` reads to it
+as `no-campaign`.
 
 | Command | Contract |
 |---|---|
 | `cm init [DIR]` | Writes `RESUME.md`, `JOURNAL.md`, `LIMITS.toml`, `OWNER-QUEUE.md` and `.cm/state.json` from templates embedded in the binary. Never overwrites: in an existing folder it writes only what is missing and adopts each existing file as the baseline once it lints clean. `cm init <NN-name>/<unit>` inside a campaign writes the unit's `.cm/state.json` and its rendered `STATE.md`. |
 | `cm init <NN-name>/<unit>/<step> --lane L [--after A]… [--study \| --kind rollout] [--github OWNER/NAME] [--tag PATTERN] [--artifact SPEC] [--kickoff-file F]` | Declares a step `drafted` in lane `pi`, `codex`, `claude-cloud`, `fable`, `owner`, `coordinator` (run by the coordinator session) or `mac` (work that requires the owner’s Mac), creating the unit if needed. `--study` marks a step that ships no PR: like an `owner`-lane step it finishes with `cm advance <step> done --evidence <path>` (see [Finishing](#finishing)). `--kind rollout` declares a rollout step that moves directly from `merged` to `deployed` with a merge SHA and an Argo sync evidence file. It is mutually exclusive with `--study`, cannot declare a release, and refuses `--lane mac` with `mac-lane-rollout`. Each `--after` is one gate, including `pin:<step>@<sha>` for a recorded head (see [Order](#order)); every step or release it names must already be declared, so the order has no cycles. `--kickoff-file F` writes `kickoff.md` from a non-empty file of at most 1 MiB (`-` reads stdin), never replacing an existing one, and journals one line. `--github` and `--tag` declare a release step's repository and tag (see [Releases](#releases)). A relative folder resolves against `-C` when it is given. A declaration is changed only by `cm amend`: a different one is `step-declared`, and the same one again repairs what an interrupted declaration left half written (the step folder, a missing kickoff when `--kickoff-file` is given, a missing or stale `STATE.md`) without replaying the journal, or else is a no-op. |
 | `cm next [<NN-name>/<unit>/<step>] [--lane L] [--act]` | Without `--act`, numbers every item with its next cm command (`command` on each JSON item), shared with CARD.md’s Next, Waiting and Blocked sections; named inputs appear as quoted placeholders (see [Order](#order)). Prints `NEW OWNER-QUEUE since last read: <items>` and JSON `owner_queue_unread` for unread headings. Lists the launchable steps, declared `drafted` with every `--after` met, `kickoff.md` written, `LIMITS.toml` not paused and no Codex quota hold (`steps`), the rest with what each waits on (`waiting`), and the merged release steps that wait for their tag (`tags`). It reports `stalled` launches without a PR after their lane’s stall limit (default two hours), and `dirty` open PRs whose last sync reported `mergeable_state: dirty`. `driver_held`, present only when there is one, notes each live attempt a registered lane driver holds (see [Lane drivers](#lane-drivers)), as an unnumbered `note:` line with no command. See [Remote turns](#remote-turns) for the fallback and `--act` output. `stale_base`, beside `dirty`, reports a still-open PR whose last observed base differs from its recorded CI base, including parts. `review_waits` lists tracks blocked as `EVIDENCE-BLOCKED` or `REVIEW_BLOCKED`, including parts, with block stamp and elapsed seconds (clamped at zero). A step-scope wait on multipart work reports no PR or head because the step evidence aggregates its parts; part-track and single-step waits retain their own PR/head. Record a reviewer wait with the existing `advance … blocked:<reason>`; unblocking clears it. CARD.md and lint also surface these waits; a timer is informational. Nothing is next while `LIMITS.toml` is paused. `tags` is in version order. Given a step without `--act`, it refuses (exit 1) unless that step is next, naming every unmet gate, and lists a refused step under `waiting`, never `steps`. Mac-lane steps stay in the Mac queue. A named Mac step reports `mac-lane-dispatch`. |
-| `cm sync [--budget-secs N]` | Prints the same unread owner-queue banner as `next`, without acknowledging. Reads GitHub and tap formulas with read-only `gh api` calls, and declared crates and images with read-only `curl` requests, each killed after 60 seconds, without holding `.cm/lock`, up to eight at once; then it takes the lock, reloads the state and applies the moves that still hold. For launched Codex and Claude Cloud steps, it observes configured turn readers and looks for open PRs by recorded branch or a completed turn’s returned PR URL. With a verified PR URL and head SHA, it moves the step to `pr-open`. It also moves `pr-open` → `merged` when the PR merged (the merge commit and GitHub's optional `merged_at` are the evidence; `since` remains the sync time), a release step `merged` → `released` when its declared tag exists in its repository and contains the prep merge and every declared artifact is published at the release version (see [Releases](#releases)), any other non-rollout step `merged` → `released` by the first release of its repository whose tag contains its merge, and `released` → `deployed` once a `deployed` release of the same line contains its merge. One journal entry lists the moves, new notifications and unreadable publication observations; a sync with none journals nothing, nor does one whose only notes are unreadable publications already journaled and unreadable at every sync since that read them, which `.cm/unreadable-notified.json` records (each is still printed and a `sync-unknown`). A merged release whose publication goes unread, because it lacks its prep PR or merge commit, its prep PR is in another repository than the one it ships from, its tag read fails, or its tag is absent or lacks the merge, keeps its record until the publication is read again. A release that leaves `merged` (blocked, or released) drops its record, so one blocked and then unblocked while its publication stays unreadable journals the identical entry again. A `.cm/unreadable-notified.json` that cm cannot parse (empty, cut short, or another shape) stops the sync with an error naming the file before it writes any file but the lock it takes (`.cm/lock`, and `.cm/.gitignore`, made only when missing). Unreadable PR and tag observations alone add no journal entry. It refreshes the marked status span in `RESUME.md` from state (step counts, newest released and deployed version per release line, and epoch status), preserving all owner prose and silently leaving files without markers alone. It renders `CARD.md` with no run stamp, titled by EPOCH.md's `epoch` slug (else `campaign`, never the folder's name); the clock changes it only across a threshold (a stall limit, a watch deadline, the 24 hours a withdrawn watch stays listed). CARD also shows the actionable count, its oldest timestamp and the [guarantee lines](#card-guarantees). Sync keeps in `.cm/pulls.json` what it saw of each open PR (head, base, `mergeable_state`, last completed CI head/base; a PR GitHub did not answer for keeps its last observation and stamp while its step rests at `pr-open` on it), and reports `stalled` and `dirty` as `cm next` does. An observation is replaced only when its head, base, `mergeable_state` or CI head/base changes, so its stamp is when sync first saw it. Sync writes each file, `CARD.md` included, only when its bytes change: a sync that finds nothing new writes no file and journals nothing. An open PR read sends its stored ETag within 30 minutes of the PR's last full read, where an unchanged response can reuse the observation; past that, open PR fields are read in full. Pending CI pages send theirs while the PR's head is the stored one, at any age. A PR's ETag is sent only while `.cm/pulls.json` holds the observation it validated; a CI page's ETag is keyed by that page's own head-SHA URL and kept only for a page with a pending check. Sync keeps each open PR's last full read time and ETags in `.cm/pulls-read.json`, which it lists in `.cm/.gitignore`; without it, as in a fresh clone, every open PR is read in full once. A separate `rate_limit` read, after the other reads and before taking the lock, samples core used (counting this sync's reads), limit and reset (Unix seconds) and prints it (JSON `rate_limit`). The sample has a five-second timeout and is omitted if unavailable. A sync that fails, or takes longer than `--budget-secs` (default 30), prints its wall time and each phase's (`phase read: …`, with the forge reads it made; JSON `timing`), or prints them on stderr when it stops with an error. A model-lane step (`codex`, `claude-cloud`, `fable`, `coordinator`, other than a script pin) whose PR merged moves to `merged` only when its merge gate holds at the PR's head; otherwise it stays `pr-open` and each unmet condition is a `merge-gate` violation. A PR closed unmerged (`pr-closed`) or an observation `gh` or `curl` could not make (`sync-unknown`) exits 1 after the rest is applied. |
+| `cm sync [--budget-secs N]` | Prints the same unread owner-queue banner as `next`, without acknowledging. Reads GitHub and tap formulas with read-only `gh api` calls, and declared crates and images with read-only `curl` requests, each killed after 60 seconds, without holding `.cm/lock`, up to eight at once; then it takes the lock, reloads the state and applies the moves that still hold. For launched Codex and Claude Cloud steps, it observes configured turn readers and looks for open PRs by recorded branch or a completed turn’s returned PR URL. With a verified PR URL and head SHA, it moves the step to `pr-open` unless there is a current worker receipt or unreadable receipt evidence, which calls for coordinator attachment through `cm next --act`. It also moves `pr-open` → `merged` when the PR merged (the merge commit and GitHub's optional `merged_at` are the evidence; `since` remains the sync time), a release step `merged` → `released` when its declared tag exists in its repository and contains the prep merge and every declared artifact is published at the release version (see [Releases](#releases)), any other non-rollout step `merged` → `released` by the first release of its repository whose tag contains its merge, and `released` → `deployed` once a `deployed` release of the same line contains its merge. One journal entry lists the moves, new notifications and unreadable publication observations; a sync with none journals nothing, nor does one whose only notes are unreadable publications already journaled and unreadable at every sync since that read them, which `.cm/unreadable-notified.json` records (each is still printed and a `sync-unknown`). A merged release whose publication goes unread, because it lacks its prep PR or merge commit, its prep PR is in another repository than the one it ships from, its tag read fails, or its tag is absent or lacks the merge, keeps its record until the publication is read again. A release that leaves `merged` (blocked, or released) drops its record, so one blocked and then unblocked while its publication stays unreadable journals the identical entry again. A `.cm/unreadable-notified.json` that cm cannot parse (empty, cut short, or another shape) stops the sync with an error naming the file before it writes any file but the lock it takes (`.cm/lock`, and `.cm/.gitignore`, made only when missing). Unreadable PR and tag observations alone add no journal entry. It refreshes the marked status span in `RESUME.md` from state (step counts, newest released and deployed version per release line, and epoch status), preserving all owner prose and silently leaving files without markers alone. It renders `CARD.md` with no run stamp, titled by EPOCH.md's `epoch` slug (else `campaign`, never the folder's name); the clock changes it only across a threshold (a stall limit, a watch deadline, the 24 hours a withdrawn watch stays listed). CARD also shows the actionable count, its oldest timestamp and the [guarantee lines](#card-guarantees). Sync keeps in `.cm/pulls.json` what it saw of each open PR (head, base, `mergeable_state`, last completed CI head/base; a PR GitHub did not answer for keeps its last observation and stamp while its step rests at `pr-open` on it), and reports `stalled` and `dirty` as `cm next` does. An observation is replaced only when its head, base, `mergeable_state` or CI head/base changes, so its stamp is when sync first saw it. Sync writes each file, `CARD.md` included, only when its bytes change: a sync that finds nothing new writes no file and journals nothing. An open PR read sends its stored ETag within 30 minutes of the PR's last full read, where an unchanged response can reuse the observation; past that, open PR fields are read in full. Pending CI pages send theirs while the PR's head is the stored one, at any age. A PR's ETag is sent only while `.cm/pulls.json` holds the observation it validated; a CI page's ETag is keyed by that page's own head-SHA URL and kept only for a page with a pending check. Sync keeps each open PR's last full read time and ETags in `.cm/pulls-read.json`, which it lists in `.cm/.gitignore`; without it, as in a fresh clone, every open PR is read in full once. A separate `rate_limit` read, after the other reads and before taking the lock, samples core used (counting this sync's reads), limit and reset (Unix seconds) and prints it (JSON `rate_limit`). The sample has a five-second timeout and is omitted if unavailable. A sync that fails, or takes longer than `--budget-secs` (default 30), prints its wall time and each phase's (`phase read: …`, with the forge reads it made; JSON `timing`), or prints them on stderr when it stops with an error. A model-lane step (`codex`, `claude-cloud`, `fable`, `coordinator`, other than a script pin) whose PR merged moves to `merged` only when its merge gate holds at the PR's head; otherwise it stays `pr-open` and each unmet condition is a `merge-gate` violation. A PR closed unmerged (`pr-closed`) or an observation `gh` or `curl` could not make (`sync-unknown`) exits 1 after the rest is applied. |
 | `cm epoch planning\|working\|closed [--skill-revision R] [--plan-revision S]` | Moves `EPOCH.md`'s front matter one status along `OPEN → PLANNING → WORKING → CLOSED`, stamps `planning_started_at`, `working_started_at` or `closed_at` with the date, sets the pins it is given, journals the move, and refreshes RESUME.md’s generated status span. It refuses a null pin: PLANNING needs `skill_revision`, WORKING and CLOSED also `approved_plan_revision`. `closed` follows `cm close`. |
 | `cm idea admit <id>` | Admits an idea to this epoch, appends its id to `EPOCH.md`'s `ideas:` list in admission order, and journals the action. Repeating it completes interrupted writes without duplicating entries. |
 | `cm idea move <id> <maturity>` | Moves an admitted idea forward through `captured → exploring → designed`; skipping a maturity is allowed. |
@@ -80,7 +139,7 @@ error. `review wait` additionally uses 3 for its deadline and 4 for unreadable c
 | `cm evidence <NN-name>/<unit>/<step> --name NAME --body-file F [--candidate STEP[@SHA] [--harness STEP[@SHA]]]` | Writes `<step>/evidence/<NAME>.md` once from a non-empty body and journals the path. `cm advance <step> done` without `--evidence` takes the step's one evidence file when it has exactly one. `--candidate` and `--harness` pin the file to the commits it was produced against (see [Pinned evidence](#pinned-evidence)). |
 | `cm review <step> --pr URL --head SHA --model ID --effort E --verdict accept\|fix-required --findings C/F --cost USD --wall MIN [--delta FROM_SHA]`, `cm review --import` | Appends one row to the review ledger `.cm/reviews.json` and renders `REVIEW-OFF.md` from it, rows in PR order with a delta review under its PR, and journals the row. The rows a hand-written `REVIEW-OFF.md` already holds are imported once, kept cell for cell, and the text before and after the table (per-PR adjudications, rules) is kept byte for byte (`--import`, or the first `cm review`). The step must be declared (`step-unknown`); an imported delta row is the one whose `#` cell carries `Δ`. After that a hand edit is `review-hand-edit`, as for `STATE.md`. |
 | `cm review wait <step> --head SHA --reviewer KIND --deadline RFC3339 [--part NAME]` | Blocks until `.cm/verdicts.json` records the named round: step, current PR, part, reviewer and head (either verdict). Re-reads the step’s current PR and review ledger once per second without holding the campaign lock; missing ledger means empty. Exit 0 / `wait_status: recorded`, 3 / `deadline`, 4 / `unreadable`; Invalid head/reviewer arguments and unknown step/part scopes exit 2 (`refused` for scope refusals); This command alone uses strict campaign discovery: read/decode errors and invalid campaign state exit 4, including a malformed inner campaign without falling through to an outer campaign; a genuinely absent campaign exits 2. Unreadable or malformed declared unit state or review ledger also exits 4. Writes nothing. Run it as a background command to await a review instead of polling. |
-| `cm review record <step> <report-file> [--reviewer KIND] [--part NAME]` | Parses the `cm-review` block that ends the report (see [Review verdicts](#review-verdicts)), computes the verdict, copies the report to `<step>/evidence/reviews/R<n>[-KIND].md` and records the review in `.cm/verdicts.json` as `R<n>`, its findings as `R<n>.<id>`. Refuses a report with no block or a malformed one (`review-block`, one per problem, with its line), an undeclared step and a report already recorded for the step (`review-duplicate`). A report whose own verdict line disagrees with the computed one is recorded with the computed verdict and the disagreement printed and journaled. `--part` selects a declared part and its PR; it is required on multipart steps. Distinct FIX REQUIRED heads on the current PR count toward the ten-pass step cap; rising blocking counts request an independent reader and only a non-converging `fresh-opus` round blocks the step (see [Rounds](#rounds)). |
+| `cm review record <step> <report-file> --reviewer KIND [--part NAME]` | Parses the `cm-review` block that ends the report (see [Review verdicts](#review-verdicts)), computes the verdict, copies the report to `<step>/evidence/reviews/R<n>-KIND.md` and records the review in `.cm/verdicts.json` as `R<n>`, its findings as `R<n>.<id>`. `--reviewer` is required: omitting it is a usage error (exit 2), and a well-formed name of no known model family is refused (`review-reviewer`). Refuses a report with no block or a malformed one (`review-block`, one per problem, with its line), an undeclared step and a report already recorded for the step (`review-duplicate`). A report whose own verdict line disagrees with the computed one is recorded with the computed verdict and the disagreement printed and journaled. `--part` selects a declared part and its PR; it is required on multipart steps. Starting with round four, a Claude or Astra review needs an `OWNER-QUEUE.md` item naming the step (`review-round-cap`); file one with `cm owner-queue add`. The count uses the step's recorded Claude and Astra reports in `.cm/verdicts.json`, including `astra` and every `*-astra` model ID; unreadable or indeterminate history refuses recording (`review-history-unreadable`). Distinct FIX REQUIRED heads on the current PR count toward the ten-pass step cap; rising blocking counts request an independent reader and only a non-converging `fresh-opus` round blocks the step (see [Rounds](#rounds)). |
 | `cm review resolve <step> <finding> --by <commit\|ruling-file>` | Records what resolved a blocking finding: `R<n>.<id>`, or `<id>` in the step's latest review holding it; an id whose `R<n>` is not a review number names no finding (`finding-unknown`). `--by` is a ruling file in the campaign when that path exists, else a commit SHA. A follow-up is `resolve-not-blocking`; a second resolution is `resolve-done`. |
 | `cm ruling <step> "<text>"` | Appends `- YYYY-MM-DD: <text>` to `<step>/evidence/coordinator-scope.md`, creating it with `# Scope and coordinator rulings: <step>` when it is missing, and journals the line. |
 | `cm brief <step>` | Prints the step's `kickoff.md`, then `## Coordinator scope and rulings` and the step's `evidence/coordinator-scope.md` (or a line saying none is recorded): the brief for `astra-review.sh start` and review packets. `--json` puts it in `brief`. Refuses a step with no `kickoff.md`. |
@@ -100,7 +159,7 @@ error. `review wait` additionally uses 3 for its deadline and 4 for unreadable c
 6. `gitsync` (`Mode::IfDirty`) when an executor ran, then the bound check again.
 7. `claude_md`.
 
-`Ctx::still_bound()` runs the same check afresh, nothing cached, and spends none of the calling phase's budget: its time, whatever the check answers and also when it panics, moves that `Ctx`'s deadline out by the check's whole time and is left out of the phase's wall time. Each call moves the deadline by its own check's time, so a phase that calls it N times can run N checks longer. gitsync calls it after each successful pull, before the push: once a successor's handoff has arrived it pushes nothing and prints nothing, as heartbeat.sh's `is_bound || exit 0` did (`a_pull_that_lands_a_successor_s_handoff_pushes_nothing_and_says_nothing_where_its_twin_pushes`). The frame's re-check then runs the check again: unbound, it stops the tick; bound (the check answered differently within the tick), the tick goes on with the commit unpushed. The next turn pushes it when the unbound answer did not last, and never when a successor's handoff did arrive, since every later turn is then silent (see the table below). A retire that holds for the rest of the tick, a change to cm's core, must land before `cm tick` replaces heartbeat.sh.
+`Ctx::still_bound()` runs outside the calling phase's budget, so a fresh check moves that `Ctx`'s deadline out by the check's time and is left out of the phase's wall time, even when it panics. gitsync calls it after each successful pull, before the push (`a_pull_that_lands_a_successor_s_handoff_pushes_nothing_and_says_nothing_where_its_twin_pushes`). Once any bound check answers unbound, retirement is sticky for the rest of the tick, so later checks skip origin and the tick stops before any further phase, push or act line (`a_pulled_successor_retires_the_tick_even_if_origin_becomes_unreachable`).
 
 **Where `cm tick` and heartbeat.sh differ.** B is bound, U unbound; each row's test shows the `cm tick` side.
 
@@ -129,8 +188,6 @@ error. `review wait` additionally uses 3 for its deadline and 4 for unreadable c
 | the directive phase's reading | grep's, no deadline | in-process, no deadline; linear in the journal's bytes, with at most 64 pickup probes per byte (`PROBES_PER_BYTE`, pinned at 64 by `the_probe_budget_is_64_per_byte`); the work-bound table runs every shape at one probe per byte, since a shape reaches 64 only in a journal of megabytes | `every_journal_shape_costs_work_in_proportion_to_its_bytes` |
 | a journal line holding a pickup, when two to three times its size is more memory than is left | each grep short of memory for it fails alone (`memory exhausted`) and the script goes on | the line is held whole beside a read buffer of up to twice the journal's longest line, and Rust's allocation abort ends the tick (exit 134): a 60 MB line under `ulimit -v 131072`, where 40 MB fits | `a_journal_line_of_pickups_past_half_a_128_mib_address_space_ends_the_tick`, `a_journal_line_of_ten_thousand_pickups_is_read_in_a_128_mib_address_space` |
 | pickups × distinct heading lengths past 64 probes per journal byte | one `grep -cF` per directive, however long | the scan stops, names the pickups it left (`heartbeat: pickups in JOURNAL.md from line L on (N line(s)) were not checked: …`) and lists every directive it has not found yet, so a directive is listed again rather than missed | `past_its_probe_budget_the_scan_names_the_pickups_it_left_and_lists_what_it_has_not_found`, `the_scan_stops_at_the_first_probe_past_its_budget_and_says_so`, `the_note_names_the_first_pickup_line_the_budget_left_and_how_many_there_are` |
-| the check answers unbound after a git sync's pull, then bound at the frame's re-check: its answer changed, or the re-check's own `git fetch` failed, which counts bound; after the `Always` or the `IfDirty` sync | exits, silent | the push is skipped and the tick goes on (the pin refresh, directives, collect, the act loop and its executors, the CLAUDE.md import); the next turn pushes the commit when the unbound answer did not last, and never when a successor's handoff did arrive, since every later turn is silent. A retire that holds for the rest of the tick (cm core) must land before `cm tick` replaces heartbeat.sh | `a_check_that_answers_unbound_after_the_pull_and_bound_at_the_re_check_leaves_the_commit_for_the_next_tick`, `a_re_check_whose_fetch_fails_counts_bound_after_a_check_that_retired_the_session` |
-| a pull that retires the session | 2 handoff picks, before its sync and after the pull | 3, the frame's re-check too | `a_pull_that_retires_the_session_costs_three_handoff_picks_and_the_tick_says_nothing` |
 | a journal that cannot be read (`ELOOP`, `EISDIR`), or a handoff folder that cannot be read | `no JOURNAL.md heading …`, or nothing for the folder | `heartbeat: could not read <path>: <error>; owner directives not listed` and the wall line | `a_handoff_folder_or_journal_that_cannot_be_read_is_named` |
 | a coordinator handoff that cannot be read (`EACCES`) beside one that can | grep skips it: the other handoffs' stamp lists the directives | `heartbeat: could not read <path>: <error>; owner directives not listed` and the wall line | `a_coordinator_handoff_that_cannot_be_read_is_named_and_lists_nothing` |
 | two stamps, one a glob that matches in the checkout (`*`, or `C*` beside a `CARD.md`) | the "more than one stamp_entry" line names the matching files in its place, since the stamps are echoed unquoted | the stamps as written | `stamps_that_bash_would_glob_or_take_as_echo_options_are_named_as_written` |
@@ -209,7 +266,7 @@ Executors:
   - `run(Cmd)`: in the checkout, at most what is left of the budget;
   - `cm(sub, args)`, `cm_cmd`/`cm_run` (stdin, `--json`), `step_state(target)` and `pull(line, step)`, plus `last_line(&Ran)`, all with act_lib.py's messages (a cm cut at the `Whole` cap, or when memory runs out first, fails as `cm <sub>'s output was too large to keep in memory (64 MiB at most) and it was killed`);
   - `pause(d)`, which a fake records without waiting;
-  - `still_bound()`, the frame's bound check run afresh, outside the budget.
+  - `still_bound()`, the frame's bound check, outside the budget.
 - Executor code itself must not block: only its children are bounded. Only a child the budget cut short makes the loop print the timeout line.
 
 Children:
@@ -415,7 +472,8 @@ Campaign `.cm/state.json`:
 
 `closed` appears only after `cm close`. Optional `owner_queue_read` records the read stamp and heading identities; only an explicit queue read writes it. Beside it, `.cm/verdicts.json` is the computed-verdict
 ledger (see [Review verdicts](#review-verdicts)), `.cm/lane-drivers.json` the registered lane
-drivers (see [Lane drivers](#lane-drivers)) and `.cm/pulls.json` the open PRs the last
+drivers (see [Lane drivers](#lane-drivers)), `.cm/lane-context.json` their sessions' context
+sizes as `cm sync` recorded them (see [Context caps](#context-caps)) and `.cm/pulls.json` the open PRs the last
 `cm sync` saw (optional `base`, `ci_head` and `ci_base` remember its base and last completed CI observation); a campaign without them reads as having none. `written` are files cm wrote, `adopted` are files that existed and linted clean at `cm init`.
 `journal.baseline_lines` is where cm's stamped region starts; an adopted journal keeps its old
 headings.
@@ -495,9 +553,12 @@ the tag it was declared with (`release-tag`), and its `pr-open --pr` must be in 
 
 `cm advance <step> blocked:until:<condition>` records a checkable block. Conditions
 are the state gates from `--after` (`<step>`, `pr-open:<step>`, `tag:<line>@<version>`,
-`deployed:<line>@<version>`), plus `epoch:WORKING` and `owner-queue:<n>` (item
-heading removed from OWNER-QUEUE.md). `<n>` is a positive item number within `u32`, parsed by one parser for
-headings, conditions, checks and lint. A block on `owner-queue:<n>` refuses unless item n is open
+`deployed:<line>@<version>`), plus `epoch:WORKING`, `owner-queue:<n>` (item
+heading removed from OWNER-QUEUE.md), and `mac-lane:<n>` (a unique item in
+MAC-LANE.md stamped `DONE YYYY-MM-DD` or `DONE YYYY-MM-DD:` with a valid date).
+A second trailing colon leaves the wait blocked.
+`<n>` is a positive item number within `u32`. Owner-queue headings, conditions,
+checks and lint share one number parser. A block on `owner-queue:<n>` refuses unless item n is open
 now (`owner-queue-not-open`); file the question and block in one command with
 `cm owner-queue add … --block <step>`. `cm next` lists satisfied blocks under
 `unblock now` (`unblock_now` in JSON), with a numbered
@@ -576,8 +637,91 @@ It returns `done`, `successful`, and `turn_status` as JSON, with optional `compl
 `pr_url`. A PR URL from the reader must match the step’s repository and, when a branch was
 recorded at launch, GitHub must report that branch as the PR head. Sync reports unparseable
 LIMITS.toml, invalid command pairs, and reader failures in `turn_reader_warnings`.
+A Claude Cloud reader also returns the session's context size as an optional
+`context_used_tokens` integer (see [Context caps](#context-caps)).
 
-`cm next --act` prints only actionable lines, each starting with `<kind> <step>:`. It lists
+### Context caps
+
+A Claude Cloud session over the 200k-token context cap is never resumed: its next round starts in
+a fresh session, briefed from the step's handoff, open findings, head and the diff since the last
+reviewed head. cm holds no credential for the sessions API; the operator's
+`claude_cloud_turn_reader` reports the size, and with no reader configured nothing below is read,
+listed or refused.
+
+`cm sync` runs the reader for each live Claude Cloud attempt (at `launched` or `pr-open`, not
+ended) and records `observed_context` on the attempt. When the attempt's newest record is a turn,
+the turn read serves (at `launched`, one run for the turn read and its context); otherwise sync
+reads the last session the attempt recorded as it reads a lane driver's, with `{turn}` empty
+(below), also while a newer `begin session` waits for its id. The record holds the `session`
+read, its `used_tokens`, the `read_at` of the sync that recorded that value and, from the first
+sync that does not read it (the read fails, carries no value or is left no time, no reader is
+configured, or the attempt is no longer live), `unread_since`. A value with `unread_since` is
+stale until a read delivers one again. A later read within 10k tokens of the recorded value, on
+the same side of the cap, leaves the record as it is, so a working session's syncs rewrite no
+state; a move of 10k or more, or across the cap, records the new value. A `context_used_tokens`
+cm cannot read as an unsigned integer (missing, `null`, negative, fractional, a string, out of
+range, a duplicated key or any other value) records nothing, leaves the turn read exactly as if
+the field were absent and adds one `turn_reader_warnings` entry per step per sync;
+`completed_at`, `pr_url` and `turn-ended` do not depend on it. An attempt keeps one value, for
+the session sync reads: a read of a newer `session` (or `thread`) replaces the earlier
+session's value, and a failed read of it drops that value.
+
+For each registered lane driver, and only those, sync also runs the Claude Cloud reader with
+`{thread}` the driver's session (a `cse_` registration read as `session_`) and `{turn}` empty,
+and reads only `context_used_tokens` (and, when present, `thread_id`, which must name that
+session) from its answer, into `.cm/lane-context.json` keyed by lane name. Its values follow the
+attempts' rules: stale from a failed or empty read, or a sync with no reader configured, and kept
+within 10k; a removed driver's value goes, and a campaign with no driver gets no file.
+A reader given an empty `{turn}` is asked about the session alone: it exits 0 and prints one JSON
+object with the session's current `context_used_tokens`, and may add `thread_id`. It need not
+report `done`, `successful` or `turn_status`, which cm ignores there. A nonzero exit, output cm cannot
+parse, or a `thread_id` naming another session is a failed read; a missing or
+non-integer `context_used_tokens` records nothing and warns as for attempts.
+
+These reads run before sync takes the campaign lock, as the turn reads do. With a Claude Cloud
+reader configured, sync first takes the context lock, an flock on the `.cm` directory that
+`cm attempt` and `cm advance` never wait on, and holds it from before its first reader run until
+it has written what it read, so concurrent syncs read and record context values one at a time,
+each over the one before. A sync that cannot take it within the shared deadline below runs its
+turn reads but no context read, and writes none of the values it would read: each stays as it
+is, and the sync warns `context not read: …`. A restart, a newer turn or session recorded, or a
+newer session registered for a lane driver, between a sync's read and its write, leaves that read
+unapplied.
+The reads this adds (an attempt at `pr-open` or with no turn, and each lane driver) share one
+deadline, 15 s from when sync starts waiting for the context lock, which the wait and the
+launched steps' own turn reads also spend. A read the deadline cuts warns `turn reader did not
+answer by this sync's shared 15s reader deadline`, one it leaves no time for is not run and warns
+`turn reader not run: …`, and both leave the value stale, so a hung reader costs a sync one 15 s
+timeout, not one per read. The reads must fit in those 15 s together: with two in a sync, such
+as one launched step's turn read and a lane driver's, a reader slower than 7.5 s a call leaves
+the second too little time on every sync, and its value stays stale. Set
+`claude_cloud_context_deadline_secs` in LIMITS.toml, a whole number of seconds from 1 to 86400,
+to give the deadline another length, which its warnings then name; any other value warns in
+`turn_reader_warnings` and the deadline stays 15 s. A longer deadline also lets a hung context
+reader hold its sync, and the context lock, that long, while every other `cm sync` waits up to
+its own deadline for the lock.
+
+`cm next --act` lists `context-over` (below) for a live attempt or a registered driver whose
+current session's value exceeds 200000 tokens, stale ones included, which say so:
+
+```text
+context-over 01-a/u/cloud: session_worker at 250k > 200k cap (read 2030-01-01T10:05Z); start a fresh session from the step's handoff, open findings, head and the diff since the last reviewed head — `cm attempt 01-a/u/cloud begin session`
+context-over lane:tooling: session_driver at 260k > 200k cap (read 2030-01-01T10:10Z; stale: unread since 2030-01-01T10:20Z); hand off to a fresh driver session from the lane's handoff — `cm lane driver add tooling --session '<fresh-session>' --unit 01-a/u`
+```
+
+Sizes round up to the next thousand tokens. A driver line's target is `lane:<name>`; CARD.md,
+which reads no lane-driver registry, neither lists nor counts it.
+
+`cm attempt` refuses a resume of a live attempt's session whose recorded value is over the cap
+and fresh (a stale one never refuses), as `attempt-context-over`, naming the fresh-session
+commands: `begin turn` while the attempt's current session is that one, and `record session <id>`
+(or `record thread <id>`) that names it again, in its `session_` or `cse_` spelling. `begin
+session` is never refused, and nor is `record turn`: by then the turn was sent, and its id is what
+the attempt must keep. Since an attempt keeps the value of the session sync reads, once a sync has
+read a newer session, `record session` naming the earlier one is not refused until a sync reads
+that one again as the current session.
+
+`cm next --act` prints only actionable lines, each starting with `<kind> <step>:` (`<kind> <lane>:` for `lane-paused`). It lists
 `turn-ended` first, then `review-owed`, then the other kinds by the number of steps waiting
 behind them; lines of a unit amended with `--priority now` come before all others. JSON carries
 `kind`, `since`, `waiting_count`, `priority` and `command` in the `actionable` list and, where
@@ -604,22 +748,85 @@ its own checklist contradicts (an empty `files:` included) as `weight-contradict
 | `stalled-attempt` | a live attempt passed its lane's stall limit (see above) | `cm attempt <step>` |
 | `earlier-coordinator` | a live attempt is claimed by another coordinator | `cm attempt <step> claim --expect <generation>` |
 | `launchable-not-launched` | the step is in `cm next`'s launchable list: one predicate serves both, so pauses and the Codex quota hold apply. `since` is the newest of the step's stamp and its gate targets' | the step's launch command |
+| `undispatched` | A launched attempt owes an external dispatch declared by its kickoff (`Dispatch: thread`, `session` or `turn`, or a Codex Cloud worker declaration) or has a recorded rejection | `cm attempt <step> begin <kind> --generation <G> --claim <token>` |
+| `unreconciled` | A launched dispatch is missing a receipt | `cm attempt <step> reconcile <kind> <request> --generation <G> --claim <token>` looks up the original client message ID before any retry, and a request that remains unknown stays with the coordinator |
+| `attach-pr` | A launched worker's receipt matches its attempt and GitHub confirms the kickoff repository, open and ready PR, branch and head. | `cm advance <step> pr-open --pr <url> --sha <sha> --repo <checkout>` |
+| `worker-pr-ambiguous` | The coordinator inspects the named evidence and verifies the PR and head before attaching by hand. | `cm advance <step> pr-open --pr <pr> --sha <revision> --repo <checkout>` |
 | `attempt-ended` | a launched step with no PR (on it or any part) whose last attempt ended; a live attempt is `turn-ended` or `stalled-attempt` instead. Mac-lane steps are excluded | `cm attempt <step> restart --lane <lane>` after `end unknown` while the attempt's deadline is ahead, `cm attempt <step>` once it has passed; otherwise `cm advance <step> done --evidence …` for a step that finishes by evidence, or `cm advance <step> pr-open --pr … --sha …` |
 | `merged-unreleased` | `release_after_hours` is set, the campaign is not paused, and the oldest merge (GitHub's `merged_at`, else the step's stamp) of a repository some `00-release/<line>/*` step ships from is older than the dial. One line per line: the repository's own name wins, as in sync. Repositories with no release line, rollouts and studies never fire. Quiet while a release of the line is launched, `pr-open` or `merged`, or while a drafted one is launchable (that is its own line). `waiting_count` is the merged steps it holds | `cm init 00-release/<line>/'<version>' … --after …`, or the drafted release's `cm next`/`cm amend --kickoff-file` |
 | `released-undeployed` | `deploy_after_hours` is set, the campaign is not paused, and a line's newest release is older than the dial while no deploy step gated on its `tag:` (or a later one of the line) has merged: a pin ends at its merge. A deploy step is a rollout, a step named `…/pin` or `…/deploy`, or a step whose PR is in a repository no release line ships (a homelab pin); a code PR in a released repository that waits on the tag consumes it and deploys nothing. Lines no deploy step names never fire; quiet while a covering deploy is launched or `pr-open`, or launchable. `waiting_count` is the line's releases since its last deploy | the drafted deploy step's `cm next`/`cm amend --kickoff-file`, or `tools/cloud-env/deploy.sh 00-release/<line>/<version>` |
 | `unblock-now` | each `unblock now` line `cm next` prints | its `cm unblock <step>` |
 | `expired-watch` | an unresolved watch is past its deadline | `cm watch <step> resolve <id> --evidence …` (or `withdraw <id> --reason …`) |
 | `merge-ready` | a `pr-open` PR whose observed head is the head CI completed green at (`ci_green` in `.cm/pulls.json`: sync re-reads finished CI in full with each full PR read, at least every 30 minutes, and clears the value on a read that finds checks still running or fails, and when the PR itself goes unread), whose `mergeable_state` is `clean`, and whose merge gate has no gaps there (only a script pin, a rollout named `…/pin` or `…/deploy`, needs no review). Before `cm next` lists it, a fresh read of GitHub must find the PR still open at that head, `mergeable_state` clean and CI green there; a failed read or no GitHub drops the line. A blocked step merges none of its parts. Each action carries its `part`. A red check leaves `mergeable_state` unstable or blocked, so a known-red merge never shows here; it stays with `cm advance … merged`. Quiet while `paused = true`, the owner's stop; the Codex quota hold, which holds dispatch only, does not quiet it | `cm advance <step> merged --pr <url> --sha '<merge-sha>'` after the merge |
+| `context-over` | a live Claude Cloud attempt's current session, or a registered lane driver's, read over the 200k-token context cap ([Context caps](#context-caps)) | `cm attempt <step> begin session`, or `cm lane driver add <name> --session '<fresh-session>' --unit …` |
 | `stale-block` | a free-text `blocked:` older than 24 h: lint's `block-stale`, without lint's journal-mention silencer. Reviewer waits (`EVIDENCE-BLOCKED`, `REVIEW_BLOCKED`) are `review_waits` timers, not owed blocks | `cm unblock <step> --evidence …` |
+| `lane-paused` | LIMITS.toml says `paused = false` and a campaign lane (a `LANE-<name>.md` brief or a registered driver) is parked: the newest of its journal entries whose title holds `resumed` or `paused` (an entry is the lane's when its title starts `Lane <name>:` or `<name> lane:`, any case; `resumed` wins in one title) is a pause stamped before the unpause, and no entry of the lane is stamped after the unpause's minute. The unpause is a structured record: the author date of the newest commit in LIMITS.toml's first-parent history, a merge included, whose `paused` (any key spelling TOML reads, `"paused"` too) is false where its first parent's is true. Journal text is never parsed for it: an entry that states or restates `paused = false` counts for nothing. When that history cannot date the unpause (no git, an uncommitted `paused = false`, a shallow clone, no commit that sets it), the check fails closed: every lane whose newest state entry is a pause is listed, `since` is that pause's own time, and the line says why, until the lane journals a `resumed` entry. The target is the lane name; `since` is the unpause (or, failing closed, the pause); JSON adds `handoff`, the first `handoff/*.md` the pause entry names whose `Handoff:` line has `role=lane-<name>`. Quiet while `paused = true`. `--target` and `--lane` views and CARD.md leave it out | `send_message <session> '…resume lane <name> from <handoff>, then journal `Lane <name>: resumed`'`: the session is the registered driver's, else the handoff's `lineage=` |
 
 `pr-open-unreviewed` is the old name of `review-owed`, which now also covers a new head after a
 verdict and a FIX REQUIRED head. Plain `cm next` prints the actions it does not already list as
 a next, unblock or watch item.
 
+#### Review qualification
+
+On a `review-owed` action from `cm next --act --json`, match the top-level `pr`, `base`
+and `head` to the PR and both full revisions under review. The action's `qualification.kind`
+is `ordinary`, `release-prep`, or `blocked`. A release prep has a declared release step,
+its recorded PR in the release repository, and the observed `release/<version>` branch in
+that repository. Its qualification gives `repo`, `version`, `tag` and `branch`. A blocked
+qualification gives a machine-readable `reason` for the missing or mismatched prerequisite.
+Run `cm sync` to read the current PR observation before qualifying a range.
+
+Every qualified action reports `rust_comparison`, including a refused disposition with
+`comparison-evidence-unavailable` when its receipt is missing. The comparison reads raw test results
+from `<step>/evidence/rust-comparison-<head>.json` (append `-<part>` before `.json` for a part).
+The file has `schema: 1`, the authoritative `pr`, one `primary` pair and optional `reruns`.
+Each pair contains `base` and `head` runs. Each run includes its full `revision`, `argv`
+(the normalized, locked Cargo test invocation), raw process `exit`, `completed` (whether the
+test results are complete), and `failed_tests` (objects with a unique Cargo test `harness` and
+the exact test `name`). Its `conditions` pin `rustc_commit`, `cargo_commit`, `target` and
+`environment_sha256` (the digest of the equivalent environment, including fixtures).
+
+Receipts refuse unknown fields at every level. Completed Cargo test runs use exit `0`
+with an empty failure list or exit `101` with at least one named failure. The primary
+head must report a failure. A rerun keeps the entire primary `argv` in order and can
+append only positional test-name filters. Cargo allows one appended filter before a
+`--` separator. An existing separator passes appended filters to libtest.
+
+`rust_comparison.status: pre-existing` names every matched head failure and cites the raw
+`evidence` and its `sha256`. A rerun can supply a match if both revisions fail the same
+named test under the preserved invocation and pinned conditions. Consumers match the
+disposition to all raw failures in the Rust test check for the same PR and range.
+
+| Qualification refusal | Meaning |
+| --- | --- |
+| `authoritative-pr`, `authoritative-release-pr` | A valid recorded PR is required. A release takes its step's PR. |
+| `release-repo`, `release-head-repo` | The PR or its head branch belongs to the wrong repository. |
+| `observed-pr`, `observed-head`, `observed-base` | Sync must observe the PR or the named full revision. |
+| `distinct-head-and-base` | The observed revisions are equal. |
+| `observed-head-repo`, `observed-release-branch`, `release-branch` | Sync must observe the head repository and the expected release branch. |
+
+| Comparison refusal | Meaning |
+| --- | --- |
+| `comparison-evidence-unavailable`, `comparison-evidence-unreadable` | The receipt is inaccessible or fails JSON or field validation. |
+| `comparison-schema` | The receipt schema is unsupported. |
+| `comparison-pr`, `comparison-range` | The receipt belongs to another PR or revision range. |
+| `comparison-conditions` | The environment, toolchain, target or paired Cargo invocations fail comparability checks. |
+| `comparison-rerun-argv` | The rerun changed primary arguments or appended something other than test-name filters. |
+| `head-test-passed`, `incomplete-test-results` | The primary head passed or a run lacks complete, consistent test results. |
+| `head-only-failures` | The returned `tests` still lack matching named base failures. |
+
+##### Limits
+
+A prep PR shared by two release steps, as in dekopon#1016, qualifies only the release step
+named by the PR observation. The second step has no qualification from that observation.
+When a release omits `--github`, the existing `ships_from` check matches the repository
+name to the release line. An explicit `--github` declaration matches the full owner and repository.
+
 `earlier-coordinator` lists a live attempt claimed by a session other than the one running cm,
 unless a registered lane driver whose units cover the step holds it ([Lane drivers](#lane-drivers));
 `--act` prints no note for those. CARD.md's `Actionable:` count leaves out caller-relative items
-(`earlier-coordinator`), which `cm next --act` still lists.
+(`earlier-coordinator`), which `cm next --act` still lists, and `lane-paused`, which reads the
+journal and git history rather than the units' facts.
 
 ### CARD guarantees
 
@@ -636,7 +843,7 @@ Oldest undeployed tag: <line>@<version> since <stamp>
 Launchable at sync: <count> (oldest: <stamp>)
 ```
 
-`Actionable` counts every `--act` kind. `Deployed in 24 h` counts the deploy steps that reached
+`Actionable` counts every `--act` kind but `earlier-coordinator` and `lane-paused` (see above). `Deployed in 24 h` counts the deploy steps that reached
 `merged` or `deployed` in the last 24 hours by the step's own move (a part's move is not the step's deploy): a rollout, or a `tag:`-gated
 pin (`…/pin`, `…/deploy`) or step whose PR is in a repository no release line ships, the set
 `released-undeployed` reads. Its
@@ -730,6 +937,21 @@ that uses studies or `--evidence` needs cm 0.4.0 or later on every machine that 
 
 ### Attempts
 
+After the worker opens a ready PR, the coordinator delivers its JSON with `cm attempt <step> --claim TOKEN record worker-pr '<json>'`, which requires the live claim.
+The receipt has `step`, `attempt`, `generation`, `request`, `thread`, `turn`, `pr`, `head` and `head_ref`
+fields and is stored under the step's `evidence/worker-pr/`, keyed by the attempt, admitted request, thread, turn, PR, head and head branch.
+Use the admitted turn's dispatch request ID and the current claim generation.
+A current receipt or unreadable receipt evidence takes precedence in `cm next --act` and leaves PR attachment with the coordinator.
+
+| Receipt delivery | Result |
+|---|---|
+| Exact receipt replay | A no-op under the current claim. |
+| Receipt path occupied by unreadable or different contents | `worker-pr-receipt` names the stored path and `cm advance … pr-open` for the coordinator to use after verifying the PR and head. |
+| Verification fails | `worker-pr-receipt` gives the evidence path and a reread command, and a receipt for a step awaiting attachment stays available to `cm next --act`. |
+The kickoff must declare dispatch intent, a `repo:` and an allowed branch, either `Branch: <ref>`
+or the `You may push one branch` declaration in its `Lane:` bullet.
+If the launch recorded a worktree, the attachment command names it. Otherwise substitute your checkout for `<checkout>`.
+
 A remote launch records `attempt` in the step's state before anything is dispatched: its id
 (`<step>#<launch>`), the coordinator generation that claimed it (1 at launch, with
 `--coordinator`), its claim token `<generation>:<coordinator>:<claim instant>`, and, with `--cap-min`, the absolute `deadline` a replacement inherits instead of
@@ -756,6 +978,9 @@ takes the winner's state. An omitted `--coordinator` defaults to trimmed
 `CLAUDE_CODE_REMOTE_SESSION_ID`, with a leading `cse_` mapped to `session_`. When that variable
 is unset or whitespace-only, `claim` still requires `--coordinator` (a usage error without it);
 `cm launch` keeps its `—` fallback. Explicit labels take precedence and are used as given.
+On the Claude Cloud lane, a session `cm sync` read over the context cap is not resumed:
+`begin turn` on it and `record session` naming it again are `attempt-context-over` (see
+[Context caps](#context-caps)).
 
 A step still at `launched` can launch again once its last attempt has `ended` recorded:
 `cm launch <step>` picks the newest `resume*.md` when present (otherwise `kickoff.md`),
@@ -881,6 +1106,7 @@ Each distinct reviewed head of the current PR with a computed FIX REQUIRED verdi
 pass, however many reviewers reviewed it. ACCEPT reports and reports on earlier PRs do not
 consume passes. `rounds` counts fix passes for the selected part; `passes` counts them for the
 step's current PR. A new 11th fix pass is refused with `review-cap`: `session cap of 10 passes`.
+`cm review cap-raise <step> --by <1-3> --ruling <file>` raises that one step's cap by N once an owner ruling file is committed in the campaign (`cap-ruling` otherwise); a ruling file raises once (`cap-raise-done`), raises add up, and the raise is kept in `.cm/verdicts.json` and journaled (`the_cap_of_ten_refuses_the_eleventh_fix_pass_without_a_raise`, `a_raise_of_one_lets_the_eleventh_pass_record_and_refuses_the_twelfth`, `a_raise_leaves_another_steps_cap_at_ten`, `a_missing_or_uncommitted_ruling_raises_nothing`, `a_ruling_is_committed_as_it_stands_only_byte_for_byte`, `a_regular_file_in_place_of_a_committed_symlink_is_not_committed`, `a_ruling_named_with_a_line_break_raises_nothing`, `a_second_raise_from_the_same_ruling_is_refused_naming_the_first`, `a_ruling_raises_one_step_once_and_an_undeclared_step_not_at_all`, `raises_add_up_and_each_is_saved_and_journaled`, `cap_raise_takes_by_one_to_three`). A raise saved without its journal entry, after a failed journal write, is journaled by the next `cap-raise` or `review record`, and each stops with an error while it cannot be (`a_raise_whose_journal_write_failed_is_journaled_before_it_counts`).
 Final ACCEPT reports and additional reviewers at an existing head can still be recorded.
 
 An ordinary review round fails to converge when it has more blocking findings than the previous

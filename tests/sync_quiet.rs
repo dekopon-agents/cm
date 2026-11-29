@@ -151,6 +151,7 @@ fn open(head: &str) -> Pull {
         merged_at: None,
         head: Some(CommitSha::new(head)),
         head_ref: None,
+        head_repo: None,
         base: Some(CommitSha::new("b".repeat(40))),
         mergeable_state: Some("clean".to_owned().into()),
     }
@@ -163,6 +164,7 @@ fn merged(sha: &str) -> Pull {
         merged_at: Some("2026-10-17T07:30:00Z".into()),
         head: None,
         head_ref: None,
+        head_repo: None,
         base: None,
         mergeable_state: None,
     }
@@ -394,7 +396,10 @@ fn a_second_sync_leaves_git_status_clean() {
     // time; an hour later it is read in full.
     let read_at = |memo: &Path| fs::read_to_string(memo).unwrap();
     let before = read_at(&memo);
-    assert!(before.contains("\"at\": \"2026-10-17T08:00Z\""), "{before}");
+    assert!(
+        before.contains("\"at\": \"2026-10-17T08:00:00Z\""),
+        "{before}"
+    );
     for now in ["2026-10-17T08:10:00Z", "2026-10-17T08:20:00Z"] {
         reads(now, Reader::Concurrent(&forge));
         assert_eq!(read_at(&memo), before, "a 304 at {now} is not a full read");
@@ -418,7 +423,7 @@ fn a_second_sync_leaves_git_status_clean() {
             .count(),
         1
     );
-    assert!(read_at(&memo).contains("\"at\": \"2026-10-17T09:00Z\""));
+    assert!(read_at(&memo).contains("\"at\": \"2026-10-17T09:00:00Z\""));
     // A fresh clone has no read times: it reads every PR in full once.
     fs::remove_file(&memo).unwrap();
     reads("2026-10-17T09:01:00Z", Reader::Serial(&forge));

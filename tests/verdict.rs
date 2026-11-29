@@ -138,6 +138,7 @@ impl Forge for FakeForge {
                 .then(|| CommitSha::new(self.head.clone())),
             head: Some(CommitSha::new(self.head.clone())),
             head_ref: None,
+            head_repo: None,
             base: self.base.clone().map(CommitSha::new),
             mergeable_state: Some(self.mergeable.to_owned().into()),
         })
@@ -959,6 +960,7 @@ fn rising_counts_request_a_fresh_reader_until_one_is_recorded() {
             .len(),
         1
     );
+    file_review_question(&host, &c, STEP);
     let fresh = c.report("fresh", "ddddddd4", &[], "ACCEPT");
     assert!(record(&host, &c, &fresh, "fresh-opus").ok());
     assert_eq!(
@@ -1186,14 +1188,14 @@ fn fresh_read_baselines_use_the_head_maximum_in_either_recording_order() {
                     &review_fixture::BLOCKING,
                     "FIX REQUIRED",
                 );
-                assert!(record(&host, &c, &older, "other").ok());
+                assert!(record(&host, &c, &older, "gpt-other").ok());
                 if pending {
-                    for (reviewer, head) in [("astra", "aaaaaaa0"), ("claude", "bbbbbbb0")] {
+                    for (reviewer, head) in [("sol", "aaaaaaa0"), ("terra", "bbbbbbb0")] {
                         let report = c.report(&format!("initial-{reviewer}"), head, &[], "ACCEPT");
                         assert!(record(&host, &c, &report, reviewer).ok());
                     }
                 }
-                let mut reports = [("astra", 1), ("claude", 2)];
+                let mut reports = [("sol", 1), ("terra", 2)];
                 if reverse {
                     reports.reverse();
                 }
@@ -1278,7 +1280,7 @@ fn a_fresh_round_compares_with_its_trigger_and_each_block_queues_the_owner() {
                 &review_fixture::BLOCKING[..count],
                 "FIX REQUIRED",
             );
-            assert!(record(&host, &c, &report, "astra").ok());
+            assert!(record(&host, &c, &report, "sol").ok());
         }
         let report = c.report(
             &format!("fresh{cycle}"),
@@ -1386,6 +1388,7 @@ fn counts_compare_the_same_reviewer_and_pr_and_include_accepted_rounds() {
         record(&host, &c, &equal, "astra").fields["converging"],
         true
     );
+    file_review_question(&host, &c, STEP);
     let accepted = c.report("accepted", "ddddddd4", &[], "ACCEPT");
     assert!(record(&host, &c, &accepted, "astra").ok());
     let returned = c.report(
@@ -1476,6 +1479,7 @@ fn part_rounds_use_the_parts_pr_and_do_not_mix_counts() {
     .unwrap();
     assert_eq!(rules(&unknown), vec!["part-unknown"]);
     assert_eq!(sha256(&c.root.join(".cm/verdicts.json")), before);
+    file_review_question(&host, &c, STEP);
     for (part, count, round, converging) in [
         ("-one", 1, 1, true),
         ("two", 3, 1, true),
@@ -1561,6 +1565,7 @@ fn part_rounds_use_the_parts_pr_and_do_not_mix_counts() {
 fn the_fix_pass_cap_ignores_accepts_second_reviewers_and_earlier_prs() {
     let host = at("2026-10-25T06:00:00Z");
     let c = campaign(&host, true);
+    file_review_question(&host, &c, STEP);
     let old = c.report(
         "old",
         "aaaaaaaa",
@@ -1614,7 +1619,7 @@ fn the_fix_pass_cap_ignores_accepts_second_reviewers_and_earlier_prs() {
     assert_eq!(rules(&refused), vec!["review-cap"]);
     assert_eq!(
         refused.violations[0].message,
-        "session cap of 10 passes; an 11th fix pass on the current PR is refused"
+        "session cap of 10 passes; an 11th fix pass on the current PR is refused; an owner ruling raises it: `cm review cap-raise <step> --by <1-3> --ruling <file>`"
     );
     assert_eq!(paths.map(|path| sha256(&c.root.join(path))), before);
     assert!(
@@ -1698,7 +1703,7 @@ fn merge_gate_repair_commands_select_the_part_in_advance_and_sync() {
     let missing = advance();
     assert!(missing.violations.iter().any(|violation| violation.message
         == format!(
-            "no review of {head} is recorded; `cm review record {STEP} <report> --part=-one`"
+            "no review of {head} is recorded; `cm review record {STEP} <report> --reviewer <astra|claude> --part=-one`"
         )));
     let report = c.report("astra-review-7-part", &head, &[], "ACCEPT");
     c.receipt("astra-review-7-part", &head, "gpt-6-astra", "xhigh");
@@ -1819,7 +1824,7 @@ fn next_and_sync_flag_a_stalled_codex_launch_and_a_dirty_pr() {
     assert_eq!(soon.fields["stalled"], serde_json::json!([]));
     let late = plan::next_at(&c.root, None, None, at("2026-10-25T08:30:00Z").now).unwrap();
     assert_eq!(late.fields["stalled"][0]["target"], STEP);
-    assert_eq!(late.fields["stalled"][0]["since"], "2026-10-25T06:00Z");
+    assert_eq!(late.fields["stalled"][0]["since"], "2026-10-25T06:00:00Z");
     assert_eq!(late.fields["stalled"][0]["hours"], 2.5);
     assert!(
         late.lines
@@ -1865,7 +1870,10 @@ fn next_and_sync_flag_a_stalled_codex_launch_and_a_dirty_pr() {
             .any(|line| line.starts_with("dirty 01-a/u/S1: https://github.com/o/r/pull/7"))
     );
     let next = plan::next_at(&c.root, None, None, late_host.now).unwrap();
-    assert_eq!(next.fields["dirty"][0]["observed_at"], "2026-10-25T10:00Z");
+    assert_eq!(
+        next.fields["dirty"][0]["observed_at"],
+        "2026-10-25T10:00:00Z"
+    );
     let clean = FakeForge::open(&c.head(), &[]);
     assert_eq!(
         sync(&late_host, &clean, &c.root).unwrap().fields["dirty"],
@@ -1961,7 +1969,7 @@ fn sync_holds_a_codex_merge_at_pr_open_until_its_gate_holds() {
         let unit = store::load_unit(&c.root.join("01-a/u")).unwrap();
         let track = &unit.steps["S1"].track;
         assert_eq!(track.evidence.merged_at.as_deref(), merged_at);
-        assert_eq!(track.since, cm::host::stamp(later.now()));
+        assert_eq!(track.since, cm::host::instant(later.now()));
         assert_eq!(
             unit.history.last().unwrap().evidence.merged_at.as_deref(),
             merged_at
@@ -2050,7 +2058,7 @@ fn advance_merged_with_pr_records_merge_time_and_refuses_a_different_pr() {
             unit.steps["S1"].track.evidence.merged_at.as_deref(),
             expected
         );
-        assert_eq!(unit.steps["S1"].track.since, cm::host::stamp(later.now()));
+        assert_eq!(unit.steps["S1"].track.since, cm::host::instant(later.now()));
     }
 }
 
@@ -2161,14 +2169,14 @@ fn multipart_merge_time_uses_latest_part_and_requires_every_time() {
             let track = &unit.steps["S1"].track;
             assert_eq!(track.state, Phase::Merged);
             assert_eq!(track.evidence.merged_at.as_deref(), expected, "{mode}");
-            assert_eq!(track.since, cm::host::stamp(parent_at.now()));
+            assert_eq!(track.since, cm::host::instant(parent_at.now()));
             let moved = unit
                 .history
                 .iter()
                 .find(|moved| moved.target == STEP && moved.to == Phase::Merged)
                 .unwrap();
             assert_eq!(moved.evidence.merged_at.as_deref(), expected, "{mode}");
-            assert_eq!(moved.at, cm::host::stamp(parent_at.now()));
+            assert_eq!(moved.at, cm::host::instant(parent_at.now()));
             review_fixture::parts_at(&c, &parent_at, Phase::Released, [first, second]);
             assert!(sync(&parent_at, &forge, &c.root).unwrap().ok());
             let unit = store::load_unit(&c.root.join("01-a/u")).unwrap();
@@ -2395,7 +2403,7 @@ fn a_failed_sync_keeps_the_last_dirty_observation() {
     assert_eq!(rules(&failed), vec!["sync-unknown"]);
     assert_eq!(
         failed.fields["dirty"][0]["observed_at"],
-        "2026-10-25T06:00Z"
+        "2026-10-25T06:00:00Z"
     );
     let next = plan::next_at(&c.root, None, None, later.now).unwrap();
     assert_eq!(next.fields["dirty"][0]["target"], STEP);
@@ -2542,7 +2550,10 @@ fn a_merge_that_resolved_conflicts_needs_its_own_review() {
     let report = c.report("astra-review-7-merge", &merge, &[], "ACCEPT");
     c.receipt("astra-review-7-merge", &merge, "gpt-6-astra", "xhigh");
     assert!(record(&host, &c, &report, "astra").ok());
+    file_review_question(&host, &c, STEP);
     claude_accept(&host, &c, &merge);
+    let read = review_fixture::owner_read(&c.root);
+    assert!(read.status.success(), "{read:?}");
     let merged = merge_with(&host, &c, &base);
     assert!(merged.ok(), "{:?}", merged.violations);
 }
@@ -4476,6 +4487,9 @@ fn each_part_of_a_multipart_step_is_merge_ready_on_its_own_pr() {
     )
     .unwrap();
     assert!(recorded.ok(), "{:?}", recorded.violations);
+    file_review_question(&host, &c, STEP);
+    let read = review_fixture::owner_read(&c.root);
+    assert!(read.status.success(), "{read:?}");
     let claude = c.write(
         "drafts/claude-two.md",
         &format!(
@@ -4723,17 +4737,20 @@ fn reviews_recorded_before_parts_can_be_recorded_again_for_a_part() {
     assert!(!gaps().is_empty());
     let astra = c.root.join(STEP).join("evidence/astra-review-7/report.md");
     let claude = c.root.join(format!("drafts/claude-{head}.md"));
-    for (report, reviewer) in [(&astra, "astra"), (&claude, "claude")] {
-        let again = verdict::record(
-            &host,
-            &c.root,
-            &target(),
-            report,
-            Some(reviewer),
-            Some("one"),
-        )
-        .unwrap();
-        assert!(again.ok(), "{:?}", again.violations);
+    {
+        let part = "one";
+        for (report, reviewer) in [(&astra, "astra"), (&claude, "claude")] {
+            let again = verdict::record(
+                &host,
+                &c.root,
+                &target(),
+                report,
+                Some(reviewer),
+                Some(part),
+            )
+            .unwrap();
+            assert!(again.ok(), "{part} {reviewer}: {:?}", again.violations);
+        }
     }
     assert!(gaps().is_empty(), "{:?}", gaps());
     // Within one PR and part a report is still recorded once.
@@ -4776,4 +4793,886 @@ fn a_report_recorded_before_pr_open_is_not_recorded_again_as_another_family() {
         rules(&record(&host, &c, &astra, "claude")),
         ["review-duplicate"]
     );
+}
+
+fn file_review_question(host: &Fake, c: &Campaign, step: &str) -> u32 {
+    let filed = cm::ledger::owner_queue_add(
+        host,
+        &c.root,
+        &cm::ledger::QueueItem {
+            title: "More review rounds",
+            context: &format!("Another review for `{step}`"),
+            question: "Continue reviewing?",
+            recommendation: "Continue.",
+        },
+    )
+    .unwrap();
+    assert!(filed.ok(), "{:?}", filed.violations);
+    filed.fields["item"].as_u64().unwrap().try_into().unwrap()
+}
+
+#[test]
+fn the_fourth_claude_or_astra_review_needs_a_queue_item_naming_the_step() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    for (index, reviewer) in ["astra", "claude-opus-5-5-xhigh", "opus-r12"]
+        .into_iter()
+        .enumerate()
+    {
+        let report = c.report(
+            &format!("round-{index}"),
+            &format!("{index:08x}"),
+            &[],
+            "ACCEPT",
+        );
+        let recorded = record(&host, &c, &report, reviewer);
+        assert!(recorded.ok(), "{:?}", recorded.violations);
+    }
+    let mut unit = store::load_unit(&c.root.join("01-a/u")).unwrap();
+    unit.steps.get_mut("S1").unwrap().track.evidence.pr =
+        Some("https://github.com/o/r/pull/8".into());
+    commands::write_unit(&c.root.join("01-a/u"), &unit).unwrap();
+    file_review_question(&host, &c, &format!("{STEP}-other"));
+    let report = c.report("fourth", "abcdef04", &[], "ACCEPT");
+    let verdicts = c.root.join(".cm/verdicts.json");
+    let before = fs::read(&verdicts).unwrap();
+    let journal_before = journal(&c);
+
+    let refused = record(&host, &c, &report, "astra");
+    assert_eq!(rules(&refused), ["review-round-cap"]);
+    let refusal = &refused.violations[0];
+    assert_eq!(refusal.path, STEP);
+    assert_eq!(
+        refusal.message,
+        format!(
+            "cannot record review round 4 for {STEP}: OWNER-QUEUE.md has no item that names the step. File an item with `cm owner-queue add`"
+        )
+    );
+    assert_eq!(
+        refusal.next_json()[0]["argv"],
+        serde_json::json!([
+            "cm",
+            "owner-queue",
+            "add",
+            format!("Review round 4 for {STEP}"),
+            "--context",
+            "<context>",
+            "--question",
+            "<question>",
+            "--recommendation",
+            "<recommendation>"
+        ])
+    );
+    assert_eq!(fs::read(&verdicts).unwrap(), before);
+    assert_eq!(journal(&c), journal_before);
+    assert!(
+        !c.root
+            .join(STEP)
+            .join("evidence/reviews/R4-astra.md")
+            .exists()
+    );
+
+    let item = file_review_question(&host, &c, STEP);
+    let fourth = record(&host, &c, &report, "astra");
+    assert!(fourth.ok(), "{:?}", fourth.violations);
+    assert_eq!(fourth.fields["id"], "R4");
+
+    let answered_body = format!(
+        "Context: Another review for `{STEP}`\n\nContinue reviewing?\n\nRecommendation: Continue.\n\nAnswer: Yes.\n"
+    );
+    assert!(
+        cm::ledger::owner_queue_edit(&host, &c.root, item, &answered_body)
+            .unwrap()
+            .ok()
+    );
+    let report = c.report("fifth", "abcdef05", &[], "ACCEPT");
+    let fifth = record(&host, &c, &report, "claude");
+    assert!(fifth.ok(), "{:?}", fifth.violations);
+}
+
+#[test]
+fn reviewer_classification_is_required_for_history_and_incoming_records() {
+    let host = at("2026-10-25T06:00:00Z");
+    for (reviewer, capped) in [
+        (Some("astra"), Some(true)),
+        (Some("ASTRA"), Some(true)),
+        (Some("gpt-6-astra"), Some(true)),
+        (Some("gpt-6.2-astra"), Some(true)),
+        (Some("GPT-6.2-ASTRA"), Some(true)),
+        (Some("reviewer-astra"), Some(true)),
+        (Some("gpt-6.2-astra-xhigh"), Some(true)),
+        (Some("astra-xhigh"), Some(true)),
+        (Some("gpt-6-astra-high"), Some(true)),
+        (Some("gpt-6.2-astra_xhigh"), Some(true)),
+        (Some("gpt-6.2-astra.1"), Some(true)),
+        (Some("claude"), Some(true)),
+        (Some("claude-opus-5-5-xhigh"), Some(true)),
+        (Some("opus"), Some(true)),
+        (Some("opus-r12"), Some(true)),
+        (Some("fresh-opus"), Some(true)),
+        (Some("fable"), Some(true)),
+        (Some("sonnet"), Some(true)),
+        (Some("haiku"), Some(true)),
+        (Some("sol"), Some(false)),
+        (Some("terra"), Some(false)),
+        (Some("gpt-6-sol"), Some(false)),
+        (None, None),
+        (Some(""), None),
+        (Some("other"), None),
+        (Some("astral"), None),
+        (Some("claudette"), None),
+    ] {
+        for history in [false, true] {
+            let c = campaign(&host, true);
+            for (index, identity) in ["astra", "gpt-6-astra", "gpt-6.2-astra"]
+                .into_iter()
+                .enumerate()
+            {
+                let report = c.report(
+                    &format!("round-{index}"),
+                    &format!("{index:08x}"),
+                    &[],
+                    "ACCEPT",
+                );
+                assert!(record(&host, &c, &report, identity).ok());
+            }
+            let path = c.root.join(".cm/verdicts.json");
+            if history {
+                let mut verdicts = verdict::load(&c.root).unwrap();
+                verdicts.reviews[2].reviewer = reviewer.map(str::to_owned);
+                store::write_json(&path, &verdicts).unwrap();
+            }
+            if capped.is_none() {
+                file_review_question(&host, &c, STEP);
+            }
+            let report = c.report("fourth", "abcdef04", &[], "ACCEPT");
+            let before = fs::read(&path).unwrap();
+            let journal_before = journal(&c);
+            let incoming = if history { Some("astra") } else { reviewer };
+            let outcome =
+                verdict::record(&host, &c.root, &target(), &report, incoming, None).unwrap();
+            let expected = match capped {
+                Some(true) => vec!["review-round-cap"],
+                Some(false) => Vec::new(),
+                None if history => vec!["review-history-unreadable"],
+                None => vec!["review-reviewer"],
+            };
+            assert_eq!(
+                rules(&outcome),
+                expected,
+                "reviewer={reviewer:?}, history={history}: {:?}",
+                outcome.violations
+            );
+            if outcome.ok() {
+                assert_eq!(outcome.fields["id"], "R4");
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), before);
+                assert_eq!(journal(&c), journal_before);
+                assert_eq!(
+                    fs::read_dir(c.root.join(STEP).join("evidence/reviews"))
+                        .unwrap()
+                        .count(),
+                    3
+                );
+                if capped == Some(true) {
+                    file_review_question(&host, &c, STEP);
+                    let recorded =
+                        verdict::record(&host, &c.root, &target(), &report, incoming, None)
+                            .unwrap();
+                    assert!(recorded.ok(), "{:?}", recorded.violations);
+                    assert_eq!(recorded.fields["id"], "R4");
+                }
+                if capped.is_none() {
+                    let cause = match reviewer {
+                        None => "reviewer identity is missing".to_owned(),
+                        Some("") => "not a".to_owned(),
+                        Some(name) => format!("reviewer `{name}`"),
+                    };
+                    assert!(outcome.violations[0].message.contains(&cause));
+                    if !history {
+                        let next = format!("{:?}", outcome.violations[0].next);
+                        assert!(next.contains("--reviewer"), "{next}");
+                    }
+                    if history {
+                        let remedy = format!("{:?}", outcome.violations[0].next);
+                        assert!(remedy.contains("R3"), "{remedy}");
+                        if let Some(name) = reviewer.filter(|name| !name.is_empty()) {
+                            assert!(remedy.contains(name), "{remedy}");
+                        }
+                        let outcome =
+                            verdict::record(&host, &c.root, &target(), &report, Some("sol"), None)
+                                .unwrap();
+                        assert_eq!(rules(&outcome), ["review-history-unreadable"]);
+                        assert_eq!(fs::read(&path).unwrap(), before);
+                        assert_eq!(journal(&c), journal_before);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_damaged_ledger_is_refused_by_every_reader() {
+    let host = at("2026-10-25T06:00:00Z");
+    for damage in ["empty", "duplicate-reviews", "duplicate-reviewer"] {
+        let c = campaign(&host, true);
+        for index in 0..3 {
+            let report = c.report(
+                &format!("round-{index}"),
+                &format!("{index:08x}"),
+                &[],
+                "ACCEPT",
+            );
+            assert!(record(&host, &c, &report, "astra").ok());
+        }
+        let path = c.root.join(".cm/verdicts.json");
+        let text = fs::read_to_string(&path).unwrap();
+        let damaged = match damage {
+            "empty" => "{}".to_owned(),
+            "duplicate-reviews" => format!(
+                "{},\"reviews\": []}}",
+                text.trim_end().trim_end_matches('}').trim_end()
+            ),
+            _ => text.replacen(
+                "\"reviewer\": \"astra\"",
+                "\"reviewer\": \"astra\", \"reviewer\": \"sol\"",
+                1,
+            ),
+        };
+        assert_ne!(damaged, text, "{damage}");
+        fs::write(&path, &damaged).unwrap();
+        assert!(verdict::load(&c.root).is_err(), "{damage}");
+        let report = c.report("fourth", "abcdef04", &[], "ACCEPT");
+        assert_eq!(
+            rules(&record(&host, &c, &report, "astra")),
+            ["review-history-unreadable"],
+            "{damage}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), damaged, "{damage}");
+    }
+}
+
+#[test]
+fn every_ledger_writer_refuses_history_it_cannot_read() {
+    let host = at("2026-10-25T06:00:00Z");
+    for damage in ["absent", "unreadable"] {
+        for writer in ["record", "cap-raise", "resolve", "close-followup"] {
+            let c = campaign(&host, true);
+            for index in 0..3 {
+                let report = c.report(
+                    &format!("round-{index}"),
+                    &format!("{index:08x}"),
+                    &[],
+                    "ACCEPT",
+                );
+                assert!(record(&host, &c, &report, "astra").ok());
+            }
+            let ruling = commit_ruling(&c, "rulings/more.md");
+            let next = c.report("fourth", "abcdef04", &[], "ACCEPT");
+            let path = c.root.join(".cm/verdicts.json");
+            let damaged = match damage {
+                "absent" => {
+                    fs::remove_file(&path).unwrap();
+                    None
+                }
+                _ => {
+                    fs::write(&path, "not json").unwrap();
+                    Some("not json".to_owned())
+                }
+            };
+            let journal_before = journal(&c);
+            let outcome = match writer {
+                "record" => verdict::record(&host, &c.root, &target(), &next, Some("claude"), None),
+                "cap-raise" => verdict::cap_raise(&host, &c.root, &target(), 1, &ruling),
+                "resolve" => verdict::resolve(
+                    &host,
+                    &c.root,
+                    &target(),
+                    "F1",
+                    &ruling.to_string_lossy(),
+                    &ruling,
+                ),
+                _ => verdict::close_followup(&host, &c.root, "R1.F1", "abc1234"),
+            }
+            .unwrap();
+            assert_eq!(
+                rules(&outcome),
+                ["review-history-unreadable"],
+                "{writer} {damage}: {:?}",
+                outcome.violations
+            );
+            assert_eq!(fs::read_to_string(&path).ok(), damaged, "{writer} {damage}");
+            assert_eq!(journal(&c), journal_before, "{writer} {damage}");
+        }
+    }
+}
+
+#[test]
+fn the_built_cm_refuses_cap_raise_and_a_fourth_review_after_the_ledger_is_deleted() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    for index in 0..3 {
+        let report = c.report(
+            &format!("round-{index}"),
+            &format!("{index:08x}"),
+            &[],
+            "ACCEPT",
+        );
+        assert!(record(&host, &c, &report, "astra").ok());
+    }
+    let ruling = commit_ruling(&c, "rulings/more.md");
+    let next = c.report("fourth", "abcdef04", &[], "ACCEPT");
+    let path = c.root.join(".cm/verdicts.json");
+    fs::remove_file(&path).unwrap();
+    let cm = |args: &[&str], file: &Path, tail: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cm"))
+            .arg("-C")
+            .arg(&c.root)
+            .args(args)
+            .arg(file)
+            .args(tail)
+            .output()
+            .unwrap()
+    };
+    let raised = cm(
+        &["review", "cap-raise", STEP, "--by", "1", "--ruling"],
+        &ruling,
+        &[],
+    );
+    assert!(!raised.status.success(), "{raised:?}");
+    assert!(!path.exists());
+    let recorded = cm(
+        &["review", "record", STEP],
+        &next,
+        &["--reviewer", "claude"],
+    );
+    assert!(!recorded.status.success(), "{recorded:?}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn only_a_report_copy_that_decides_the_count_must_be_readable() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    let sol = c.report("sol", "00000000", &[], "ACCEPT");
+    assert!(record(&host, &c, &sol, "sol").ok());
+    fs::remove_file(c.root.join(STEP).join("evidence/reviews/R1-sol.md")).unwrap();
+    let amendment = commands::Amendment {
+        parts: vec!["one".into()],
+        ..Default::default()
+    };
+    assert!(
+        commands::amend(&host, &c.root, &target(), &amendment)
+            .unwrap()
+            .ok()
+    );
+    let report = c.report("first", "00000001", &[], "ACCEPT");
+    let outcome = verdict::record(
+        &host,
+        &c.root,
+        &target(),
+        &report,
+        Some("astra"),
+        Some("one"),
+    )
+    .unwrap();
+    assert!(outcome.ok(), "{:?}", outcome.violations);
+
+    let c = campaign(&host, true);
+    for index in 0..3 {
+        let report = c.report(
+            &format!("round-{index}"),
+            &format!("{index:08x}"),
+            &[],
+            "ACCEPT",
+        );
+        assert!(record(&host, &c, &report, "astra").ok());
+    }
+    fs::remove_file(c.root.join(STEP).join("evidence/reviews/R1-astra.md")).unwrap();
+    assert!(
+        commands::amend(&host, &c.root, &target(), &amendment)
+            .unwrap()
+            .ok()
+    );
+    let report = c.report("fourth", "abcdef04", &[], "ACCEPT");
+    let outcome = verdict::record(
+        &host,
+        &c.root,
+        &target(),
+        &report,
+        Some("astra"),
+        Some("one"),
+    )
+    .unwrap();
+    assert_eq!(rules(&outcome), ["review-history-unreadable"]);
+    let next = format!("{:?}", outcome.violations[0].next);
+    assert!(next.contains("R1-astra.md"), "{next}");
+}
+
+#[test]
+fn review_record_refuses_uncountable_verdict_history() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    let initial = c.report("initial", "abcdef01", &[], "ACCEPT");
+    let saved = record(&host, &c, &initial, "astra");
+    assert!(saved.ok(), "{:?}", saved.violations);
+    let report = c.report("next", "abcdef02", &[], "ACCEPT");
+    let path = c.root.join(".cm/verdicts.json");
+    let before = journal(&c);
+
+    fs::remove_file(&path).unwrap();
+    let absent = record(&host, &c, &report, "claude");
+    assert_eq!(rules(&absent), ["review-history-unreadable"]);
+    assert!(!path.exists());
+
+    fs::create_dir(&path).unwrap();
+    let unreadable = record(&host, &c, &report, "claude");
+    assert_eq!(rules(&unreadable), ["review-history-unreadable"]);
+    fs::remove_dir(&path).unwrap();
+
+    for invalid in ["broken JSON", "{}"] {
+        fs::write(&path, invalid).unwrap();
+        let malformed = record(&host, &c, &report, "claude");
+        assert_eq!(rules(&malformed), ["review-history-unreadable"]);
+        assert_eq!(malformed.violations[0].path, ".cm/verdicts.json");
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+    assert_eq!(journal(&c), before);
+    assert!(
+        !c.root
+            .join(STEP)
+            .join("evidence/reviews/R2-claude.md")
+            .exists()
+    );
+}
+
+fn ten_passes(host: &Fake, c: &Campaign, step: &store::Target) {
+    let full = format!("{}/{}", step.unit, step.step.as_deref().unwrap());
+    file_review_question(host, c, &full);
+    for round in 1..=10 {
+        let report = c.report(
+            &format!("{}-p{round}", step.step.as_deref().unwrap()),
+            &format!("{round:040x}"),
+            &review_fixture::BLOCKING[..1],
+            "FIX REQUIRED",
+        );
+        let recorded = verdict::record(host, &c.root, step, &report, Some("astra"), None).unwrap();
+        assert!(recorded.ok(), "{:?}", recorded.violations);
+    }
+}
+
+fn fix_pass(host: &Fake, c: &Campaign, name: &str, head: &str) -> Outcome {
+    let report = c.report(name, head, &review_fixture::BLOCKING[..1], "FIX REQUIRED");
+    record(host, c, &report, "astra")
+}
+
+// A command without the runner's GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE, and with HOME,
+// GIT_CONFIG_GLOBAL and TMPDIR of its own inside the campaign's temporary folder.
+fn fixture_command(c: &Campaign, program: &str) -> Command {
+    let base = c._temp.path();
+    for dir in ["home", "tmp"] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    fs::write(
+        base.join("gitconfig"),
+        "[user]\n\tname = cm\n\temail = cm@example.com\n[commit]\n\tgpgsign = false\n",
+    )
+    .unwrap();
+    let mut command = Command::new(program);
+    command
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("HOME", base.join("home"))
+        .env("GIT_CONFIG_GLOBAL", base.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("TMPDIR", base.join("tmp"));
+    command
+}
+
+fn commit_all(c: &Campaign, name: &str) {
+    for args in [
+        &["add", "--", name][..],
+        &["commit", "-q", "-m", "ruling"][..],
+    ] {
+        let output = fixture_command(c, "git")
+            .arg("-C")
+            .arg(&c.root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+}
+
+fn commit_ruling(c: &Campaign, name: &str) -> PathBuf {
+    let path = c.write(name, "The owner allows more passes.\n");
+    commit_all(c, name);
+    path
+}
+
+fn journal(c: &Campaign) -> String {
+    fs::read_to_string(c.root.join("JOURNAL.md")).unwrap()
+}
+
+#[test]
+fn the_cap_of_ten_refuses_the_eleventh_fix_pass_without_a_raise() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    ten_passes(&host, &c, &target());
+    let refused = fix_pass(&host, &c, "eleventh", "bbbbbbb1");
+    assert_eq!(rules(&refused), vec!["review-cap"]);
+    assert!(
+        refused.violations[0]
+            .message
+            .contains("cm review cap-raise")
+    );
+}
+
+#[test]
+fn a_raise_of_one_lets_the_eleventh_pass_record_and_refuses_the_twelfth() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    ten_passes(&host, &c, &target());
+    let ruling = commit_ruling(&c, "rulings/more.md");
+    let raised = verdict::cap_raise(&host, &c.root, &target(), 1, &ruling).unwrap();
+    assert!(raised.ok(), "{:?}", raised.violations);
+    assert_eq!(raised.fields["cap"], 11);
+    let eleventh = fix_pass(&host, &c, "eleventh", "bbbbbbb1");
+    assert!(eleventh.ok(), "{:?}", eleventh.violations);
+    assert_eq!(eleventh.fields["passes"], 11);
+    let twelfth = fix_pass(&host, &c, "twelfth", "bbbbbbb2");
+    assert_eq!(rules(&twelfth), vec!["review-cap"]);
+    assert!(twelfth.violations[0].message.contains("session cap of 11"));
+}
+
+#[test]
+fn a_missing_or_uncommitted_ruling_raises_nothing() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    ten_passes(&host, &c, &target());
+    let missing =
+        verdict::cap_raise(&host, &c.root, &target(), 1, &c.root.join("none.md")).unwrap();
+    assert_eq!(rules(&missing), vec!["cap-ruling"]);
+    let loose = c.write("rulings/loose.md", "Not committed.\n");
+    let uncommitted = verdict::cap_raise(&host, &c.root, &target(), 1, &loose).unwrap();
+    assert_eq!(rules(&uncommitted), vec!["cap-ruling"]);
+    git(&c.root, &["add", "rulings/loose.md"]);
+    git(&c.root, &["commit", "-q", "-m", "loose"]);
+    c.write("rulings/loose.md", "Edited after the commit.\n");
+    let edited = verdict::cap_raise(&host, &c.root, &target(), 1, &loose).unwrap();
+    assert_eq!(rules(&edited), vec!["cap-ruling"]);
+    assert!(verdict::load(&c.root).unwrap().cap_raises.is_empty());
+    assert_eq!(
+        rules(&fix_pass(&host, &c, "eleventh", "bbbbbbb1")),
+        vec!["review-cap"]
+    );
+}
+
+#[test]
+fn a_second_raise_from_the_same_ruling_is_refused_naming_the_first() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    let ruling = commit_ruling(&c, "rulings/once.md");
+    let first = verdict::cap_raise(&host, &c.root, &target(), 2, &ruling).unwrap();
+    assert!(first.ok(), "{:?}", first.violations);
+    let again = verdict::cap_raise(&host, &c.root, &target(), 1, &ruling).unwrap();
+    assert_eq!(rules(&again), vec!["cap-raise-done"]);
+    assert!(again.violations[0].message.contains("by 2"));
+    let other = commit_ruling(&c, "rulings/twice.md");
+    assert!(
+        verdict::cap_raise(&host, &c.root, &target(), 1, &other)
+            .unwrap()
+            .ok()
+    );
+    assert_eq!(verdict::load(&c.root).unwrap().cap_raises.len(), 2);
+}
+
+#[test]
+fn a_raise_leaves_another_steps_cap_at_ten() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    let declaration = Declaration {
+        lane: Some(Lane::Codex),
+        ..Declaration::default()
+    };
+    let second = parse_target("01-a/u/S2", true).unwrap();
+    assert!(
+        commands::declare(&host, &c.root.join("01-a/u/S2"), &declaration)
+            .unwrap()
+            .ok()
+    );
+    fs::write(
+        c.root.join("01-a/u/S2/kickoff.md"),
+        "Build the other thing.\n",
+    )
+    .unwrap();
+    let remote = Remote {
+        no_parts: None,
+        coordinator: Some("session_a".into()),
+        cap_min: None,
+    };
+    let launched = commands::launch_remote(&host, &c.root, &second, None, &remote).unwrap();
+    assert!(launched.ok(), "{:?}", launched.violations);
+    let opened = commands::advance(
+        &host,
+        &c.root,
+        &second,
+        &Phase::PrOpen,
+        &Evidence {
+            pr: Some("https://github.com/o/r/pull/9".into()),
+            sha: Some(c.head()),
+            ..Evidence::default()
+        },
+        None,
+        Some(&c.repo),
+    )
+    .unwrap();
+    assert!(opened.ok(), "{:?}", opened.violations);
+    let ruling = commit_ruling(&c, "rulings/s1.md");
+    assert!(
+        verdict::cap_raise(&host, &c.root, &target(), 3, &ruling)
+            .unwrap()
+            .ok()
+    );
+    ten_passes(&host, &c, &second);
+    let report = c.report(
+        "s2-eleventh",
+        "bbbbbbb1",
+        &review_fixture::BLOCKING[..1],
+        "FIX REQUIRED",
+    );
+    let refused = verdict::record(&host, &c.root, &second, &report, Some("astra"), None).unwrap();
+    assert_eq!(rules(&refused), vec!["review-cap"]);
+}
+
+#[test]
+fn raises_add_up_and_each_is_saved_and_journaled() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    ten_passes(&host, &c, &target());
+    let two = commit_ruling(&c, "rulings/two.md");
+    let first = verdict::cap_raise(&host, &c.root, &target(), 2, &two).unwrap();
+    assert!(first.ok(), "{:?}", first.violations);
+    let one = commit_ruling(&c, "rulings/one.md");
+    let second = verdict::cap_raise(&host, &c.root, &target(), 1, &one).unwrap();
+    assert!(second.ok(), "{:?}", second.violations);
+    assert_eq!(
+        (first.fields["cap"].clone(), second.fields["cap"].clone()),
+        (12.into(), 13.into())
+    );
+    let saved: Vec<_> = verdict::load(&c.root)
+        .unwrap()
+        .cap_raises
+        .into_iter()
+        .map(|raise| (raise.step, raise.by, raise.ruling.to_string()))
+        .collect();
+    assert_eq!(
+        saved,
+        [
+            (STEP.to_owned(), 2, "rulings/two.md".to_owned()),
+            (STEP.to_owned(), 1, "rulings/one.md".to_owned()),
+        ]
+    );
+    let text = journal(&c);
+    for (raised, by, body) in [
+        (&first, 2, "- ruling: rulings/two.md\n- cap: 12 passes\n"),
+        (&second, 1, "- ruling: rulings/one.md\n- cap: 13 passes\n"),
+    ] {
+        let heading = raised.fields["journal"].as_str().unwrap();
+        assert_eq!(
+            heading,
+            format!("## 2026-10-25T06:00Z — review cap-raise 01-a/u/S1 +{by}")
+        );
+        assert_eq!(
+            text.matches(&format!("{heading}\n\n{body}")).count(),
+            1,
+            "{text}"
+        );
+    }
+    for (round, head) in [(11, "bbbbbbb1"), (12, "bbbbbbb2"), (13, "bbbbbbb3")] {
+        let recorded = fix_pass(&host, &c, &format!("pass-{round}"), head);
+        assert!(recorded.ok(), "{:?}", recorded.violations);
+        assert_eq!(recorded.fields["passes"], round);
+    }
+    let refused = fix_pass(&host, &c, "pass-14", "bbbbbbb4");
+    assert_eq!(rules(&refused), vec!["review-cap"]);
+    assert!(
+        refused.violations[0].message.starts_with(
+            "session cap of 13 passes (10 plus 3 raised by owner ruling); fix pass 14"
+        )
+    );
+    assert!(lint(&c.root).unwrap().ok());
+}
+
+#[test]
+fn cap_raise_takes_by_one_to_three() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    commit_ruling(&c, "rulings/cli.md");
+    let run = |by: &str| {
+        fixture_command(&c, env!("CARGO_BIN_EXE_cm"))
+            .arg("-C")
+            .arg(&c.root)
+            .args(["review", "cap-raise", STEP, "--by", by])
+            .args(["--ruling", "rulings/cli.md"])
+            .output()
+            .unwrap()
+    };
+    for by in ["0", "4"] {
+        let output = run(by);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--by"));
+    }
+    assert!(verdict::load(&c.root).unwrap().cap_raises.is_empty());
+    let output = run("3");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("01-a/u/S1: review cap raised by 3 to 13 passes by rulings/cli.md")
+    );
+    assert_eq!(verdict::load(&c.root).unwrap().cap_raises[0].by, 3);
+}
+
+#[test]
+fn a_ruling_raises_one_step_once_and_an_undeclared_step_not_at_all() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    let declaration = Declaration {
+        lane: Some(Lane::Codex),
+        ..Declaration::default()
+    };
+    assert!(
+        commands::declare(&host, &c.root.join("01-a/u/S2"), &declaration)
+            .unwrap()
+            .ok()
+    );
+    let ruling = commit_ruling(&c, "rulings/s1.md");
+    let raised = verdict::cap_raise(&host, &c.root, &target(), 1, &ruling).unwrap();
+    assert!(raised.ok(), "{:?}", raised.violations);
+    let second = parse_target("01-a/u/S2", true).unwrap();
+    let again = verdict::cap_raise(&host, &c.root, &second, 1, &ruling).unwrap();
+    assert_eq!(rules(&again), vec!["cap-raise-done"]);
+    assert!(
+        again.violations[0]
+            .message
+            .contains("the cap of 01-a/u/S1 by 1")
+    );
+    let fresh = commit_ruling(&c, "rulings/s9.md");
+    let unknown = parse_target("01-a/u/S9", true).unwrap();
+    let before = journal(&c);
+    let refused = verdict::cap_raise(&host, &c.root, &unknown, 1, &fresh).unwrap();
+    assert_eq!(rules(&refused), vec!["step-unknown"]);
+    assert_eq!(verdict::load(&c.root).unwrap().cap_raises.len(), 1);
+    assert_eq!(journal(&c), before);
+}
+
+#[test]
+fn a_ruling_is_committed_as_it_stands_only_byte_for_byte() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    let path = c.root.join("rulings/bytes.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let committed = b"The owner allows \xff more passes.\n";
+    fs::write(&path, committed).unwrap();
+    commit_all(&c, "rulings/bytes.md");
+    fs::write(&path, "The owner allows \u{fffd} more passes.\n").unwrap();
+    let decoded_alike = verdict::cap_raise(&host, &c.root, &target(), 1, &path).unwrap();
+    assert_eq!(rules(&decoded_alike), vec!["cap-ruling"]);
+    assert!(verdict::load(&c.root).unwrap().cap_raises.is_empty());
+    fs::write(&path, committed).unwrap();
+    let raised = verdict::cap_raise(&host, &c.root, &target(), 1, &path).unwrap();
+    assert!(raised.ok(), "{:?}", raised.violations);
+}
+
+#[test]
+fn a_regular_file_in_place_of_a_committed_symlink_is_not_committed() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    let link = c.root.join("rulings/link.md");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("elsewhere.md", &link).unwrap();
+    commit_all(&c, "rulings/link.md");
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, "elsewhere.md").unwrap();
+    let replaced = verdict::cap_raise(&host, &c.root, &target(), 1, &link).unwrap();
+    assert_eq!(rules(&replaced), vec!["cap-ruling"]);
+    assert!(verdict::load(&c.root).unwrap().cap_raises.is_empty());
+    commit_all(&c, "rulings/link.md");
+    let raised = verdict::cap_raise(&host, &c.root, &target(), 1, &link).unwrap();
+    assert!(raised.ok(), "{:?}", raised.violations);
+}
+
+#[test]
+fn a_ruling_named_with_a_line_break_raises_nothing() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    for name in [
+        "rulings/ruling\n## forged-heading.md",
+        "rulings/ruling\r## forged-heading.md",
+    ] {
+        let ruling = commit_ruling(&c, name);
+        let before = journal(&c);
+        let refused = verdict::cap_raise(&host, &c.root, &target(), 1, &ruling).unwrap();
+        assert_eq!(rules(&refused), vec!["cap-ruling"]);
+        assert!(refused.violations[0].message.contains("line break"));
+        assert!(verdict::load(&c.root).unwrap().cap_raises.is_empty());
+        assert_eq!(journal(&c), before);
+    }
+    let after = fix_pass(&host, &c, "after", "bbbbbbb1");
+    assert!(after.ok(), "{:?}", after.violations);
+}
+
+#[test]
+fn a_raise_whose_journal_write_failed_is_journaled_before_it_counts() {
+    let host = at("2026-10-25T06:00:00Z");
+    let c = campaign(&host, true);
+    ten_passes(&host, &c, &target());
+    let blocker = c.root.join(".JOURNAL.md.cm-tmp");
+    let first = commit_ruling(&c, "rulings/first.md");
+    fs::create_dir(&blocker).unwrap();
+    assert!(verdict::cap_raise(&host, &c.root, &target(), 1, &first).is_err());
+    assert_eq!(verdict::load(&c.root).unwrap().cap_raises.len(), 1);
+    assert!(!journal(&c).contains("review cap-raise"));
+    assert!(verdict::cap_raise(&host, &c.root, &target(), 1, &first).is_err());
+    let eleventh = c.report(
+        "eleventh",
+        "bbbbbbb1",
+        &review_fixture::BLOCKING[..1],
+        "FIX REQUIRED",
+    );
+    assert!(verdict::record(&host, &c.root, &target(), &eleventh, Some("astra"), None).is_err());
+    assert_eq!(verdict::load(&c.root).unwrap().reviews.len(), 10);
+    assert!(!journal(&c).contains("review cap-raise"));
+    fs::remove_dir(&blocker).unwrap();
+    let recorded = record(&host, &c, &eleventh, "astra");
+    assert!(recorded.ok(), "{:?}", recorded.violations);
+    let text = journal(&c);
+    let raise = text
+        .find(" — review cap-raise 01-a/u/S1 +1\n\n- ruling: rulings/first.md\n- cap: 11 passes\n")
+        .unwrap();
+    assert!(raise < text.find(" — review record 01-a/u/S1 R11").unwrap());
+
+    let second = commit_ruling(&c, "rulings/second.md");
+    fs::create_dir(&blocker).unwrap();
+    assert!(verdict::cap_raise(&host, &c.root, &target(), 1, &second).is_err());
+    fs::remove_dir(&blocker).unwrap();
+    let again = verdict::cap_raise(&host, &c.root, &target(), 1, &second).unwrap();
+    assert_eq!(rules(&again), vec!["cap-raise-done"]);
+    assert_eq!(
+        again.lines,
+        ["journaled an earlier raise: ## 2026-10-25T06:00Z — review cap-raise 01-a/u/S1 +1"]
+    );
+    let text = journal(&c);
+    assert_eq!(text.matches("review cap-raise").count(), 2, "{text}");
+    assert!(text.contains("- ruling: rulings/second.md\n- cap: 12 passes\n"));
+    assert!(
+        verdict::cap_raise(&host, &c.root, &target(), 1, &second)
+            .unwrap()
+            .lines
+            .is_empty()
+    );
+    assert_eq!(journal(&c), text);
+    assert!(lint(&c.root).unwrap().ok());
 }
