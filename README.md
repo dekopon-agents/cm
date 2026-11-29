@@ -159,7 +159,7 @@ as `no-campaign`.
 6. `gitsync` (`Mode::IfDirty`) when an executor ran, then the bound check again.
 7. `claude_md`.
 
-`Ctx::still_bound()` runs the same check afresh, nothing cached, and spends none of the calling phase's budget: its time, whatever the check answers and also when it panics, moves that `Ctx`'s deadline out by the check's whole time and is left out of the phase's wall time. Each call moves the deadline by its own check's time, so a phase that calls it N times can run N checks longer. gitsync calls it after each successful pull, before the push: once a successor's handoff has arrived it pushes nothing and prints nothing, as heartbeat.sh's `is_bound || exit 0` did (`a_pull_that_lands_a_successor_s_handoff_pushes_nothing_and_says_nothing_where_its_twin_pushes`). The frame's re-check then runs the check again: unbound, it stops the tick; bound (the check answered differently within the tick), the tick goes on with the commit unpushed. The next turn pushes it when the unbound answer did not last, and never when a successor's handoff did arrive, since every later turn is then silent (see the table below). A retire that holds for the rest of the tick, a change to cm's core, must land before `cm tick` replaces heartbeat.sh.
+`Ctx::still_bound()` runs outside the calling phase's budget, so a fresh check moves that `Ctx`'s deadline out by the check's time and is left out of the phase's wall time, even when it panics. gitsync calls it after each successful pull, before the push (`a_pull_that_lands_a_successor_s_handoff_pushes_nothing_and_says_nothing_where_its_twin_pushes`). Once any bound check answers unbound, retirement is sticky for the rest of the tick, so later checks skip origin and the tick stops before any further phase, push or act line (`a_pulled_successor_retires_the_tick_even_if_origin_becomes_unreachable`).
 
 **Where `cm tick` and heartbeat.sh differ.** B is bound, U unbound; each row's test shows the `cm tick` side.
 
@@ -188,8 +188,6 @@ as `no-campaign`.
 | the directive phase's reading | grep's, no deadline | in-process, no deadline; linear in the journal's bytes, with at most 64 pickup probes per byte (`PROBES_PER_BYTE`, pinned at 64 by `the_probe_budget_is_64_per_byte`); the work-bound table runs every shape at one probe per byte, since a shape reaches 64 only in a journal of megabytes | `every_journal_shape_costs_work_in_proportion_to_its_bytes` |
 | a journal line holding a pickup, when two to three times its size is more memory than is left | each grep short of memory for it fails alone (`memory exhausted`) and the script goes on | the line is held whole beside a read buffer of up to twice the journal's longest line, and Rust's allocation abort ends the tick (exit 134): a 60 MB line under `ulimit -v 131072`, where 40 MB fits | `a_journal_line_of_pickups_past_half_a_128_mib_address_space_ends_the_tick`, `a_journal_line_of_ten_thousand_pickups_is_read_in_a_128_mib_address_space` |
 | pickups × distinct heading lengths past 64 probes per journal byte | one `grep -cF` per directive, however long | the scan stops, names the pickups it left (`heartbeat: pickups in JOURNAL.md from line L on (N line(s)) were not checked: …`) and lists every directive it has not found yet, so a directive is listed again rather than missed | `past_its_probe_budget_the_scan_names_the_pickups_it_left_and_lists_what_it_has_not_found`, `the_scan_stops_at_the_first_probe_past_its_budget_and_says_so`, `the_note_names_the_first_pickup_line_the_budget_left_and_how_many_there_are` |
-| the check answers unbound after a git sync's pull, then bound at the frame's re-check: its answer changed, or the re-check's own `git fetch` failed, which counts bound; after the `Always` or the `IfDirty` sync | exits, silent | the push is skipped and the tick goes on (the pin refresh, directives, collect, the act loop and its executors, the CLAUDE.md import); the next turn pushes the commit when the unbound answer did not last, and never when a successor's handoff did arrive, since every later turn is silent. A retire that holds for the rest of the tick (cm core) must land before `cm tick` replaces heartbeat.sh | `a_check_that_answers_unbound_after_the_pull_and_bound_at_the_re_check_leaves_the_commit_for_the_next_tick`, `a_re_check_whose_fetch_fails_counts_bound_after_a_check_that_retired_the_session` |
-| a pull that retires the session | 2 handoff picks, before its sync and after the pull | 3, the frame's re-check too | `a_pull_that_retires_the_session_costs_three_handoff_picks_and_the_tick_says_nothing` |
 | a journal that cannot be read (`ELOOP`, `EISDIR`), or a handoff folder that cannot be read | `no JOURNAL.md heading …`, or nothing for the folder | `heartbeat: could not read <path>: <error>; owner directives not listed` and the wall line | `a_handoff_folder_or_journal_that_cannot_be_read_is_named` |
 | a coordinator handoff that cannot be read (`EACCES`) beside one that can | grep skips it: the other handoffs' stamp lists the directives | `heartbeat: could not read <path>: <error>; owner directives not listed` and the wall line | `a_coordinator_handoff_that_cannot_be_read_is_named_and_lists_nothing` |
 | two stamps, one a glob that matches in the checkout (`*`, or `C*` beside a `CARD.md`) | the "more than one stamp_entry" line names the matching files in its place, since the stamps are echoed unquoted | the stamps as written | `stamps_that_bash_would_glob_or_take_as_echo_options_are_named_as_written` |
@@ -267,7 +265,7 @@ Executors:
   - `run(Cmd)`: in the checkout, at most what is left of the budget;
   - `cm(sub, args)`, `cm_cmd`/`cm_run` (stdin, `--json`), `step_state(target)` and `pull(line, step)`, plus `last_line(&Ran)`, all with act_lib.py's messages (a cm cut at the `Whole` cap, or when memory runs out first, fails as `cm <sub>'s output was too large to keep in memory (64 MiB at most) and it was killed`);
   - `pause(d)`, which a fake records without waiting;
-  - `still_bound()`, the frame's bound check run afresh, outside the budget.
+  - `still_bound()`, the frame's bound check, outside the budget.
 - Executor code itself must not block: only its children are bounded. Only a child the budget cut short makes the loop print the timeout line.
 
 Children:
@@ -554,9 +552,12 @@ the tag it was declared with (`release-tag`), and its `pr-open --pr` must be in 
 
 `cm advance <step> blocked:until:<condition>` records a checkable block. Conditions
 are the state gates from `--after` (`<step>`, `pr-open:<step>`, `tag:<line>@<version>`,
-`deployed:<line>@<version>`), plus `epoch:WORKING` and `owner-queue:<n>` (item
-heading removed from OWNER-QUEUE.md). `<n>` is a positive item number within `u32`, parsed by one parser for
-headings, conditions, checks and lint. A block on `owner-queue:<n>` refuses unless item n is open
+`deployed:<line>@<version>`), plus `epoch:WORKING`, `owner-queue:<n>` (item
+heading removed from OWNER-QUEUE.md), and `mac-lane:<n>` (a unique item in
+MAC-LANE.md stamped `DONE YYYY-MM-DD` or `DONE YYYY-MM-DD:` with a valid date).
+A second trailing colon leaves the wait blocked.
+`<n>` is a positive item number within `u32`. Owner-queue headings, conditions,
+checks and lint share one number parser. A block on `owner-queue:<n>` refuses unless item n is open
 now (`owner-queue-not-open`); file the question and block in one command with
 `cm owner-queue add … --block <step>`. `cm next` lists satisfied blocks under
 `unblock now` (`unblock_now` in JSON), with a numbered

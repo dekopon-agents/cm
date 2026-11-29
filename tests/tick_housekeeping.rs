@@ -745,40 +745,24 @@ impl Scratch {
 }
 
 #[test]
-fn a_check_that_answers_unbound_after_the_pull_and_bound_at_the_re_check_leaves_the_commit_for_the_next_tick()
- {
-    let scratch = picking("ok\nmissing\nok\n");
-    assert_eq!(scratch.tick_with_logging_cm(), [LISTED]);
-    assert_eq!(scratch.picks(), "3\n");
-    assert_eq!(
-        scratch.phases(),
-        format!("setup.sh --list-pins\nastra-review.sh collect {EPOCH}/{GATE}\n")
-    );
+fn a_new_tick_can_push_the_commit_left_by_a_retired_tick() {
+    let scratch = picking("ok\nmissing\n");
+    assert!(scratch.tick_with_logging_cm().is_empty());
+    assert_eq!(scratch.picks(), "2\n");
     assert_eq!(scratch.origin_log(), ["start"]);
     assert_eq!(
         scratch.git(&scratch.ct(), &["log", "--format=%s", "-1"]),
         "chore(mnemosyne): heartbeat sync\n"
     );
-    assert_eq!(
-        fs::read_to_string(scratch.path().join("cm.log")).unwrap(),
-        format!("cm --json next -C {EPOCH} --act\n")
-    );
+    assert_eq!(scratch.phases(), "");
+    assert!(!scratch.path().join("cm.log").exists());
+
     assert_eq!(scratch.tick_with_logging_cm(), [LISTED]);
-    assert_eq!(scratch.picks(), "6\n");
+    assert_eq!(scratch.picks(), "5\n");
     assert_eq!(
         scratch.origin_log(),
         ["chore(mnemosyne): heartbeat sync", "start"]
     );
-}
-
-#[test]
-fn a_pull_that_retires_the_session_costs_three_handoff_picks_and_the_tick_says_nothing() {
-    let scratch = picking("ok\nmissing\nmissing\n");
-    assert_eq!(scratch.tick_with_logging_cm(), Vec::<String>::new());
-    assert_eq!(scratch.picks(), "3\n");
-    assert_eq!(scratch.origin_log(), ["start"]);
-    assert!(!scratch.path().join("cm.log").exists());
-    assert_eq!(scratch.phases(), "");
 }
 
 #[test]
@@ -803,59 +787,6 @@ fn the_built_cm_tick_without_home_syncs_and_lists_where_heartbeat_sh_stopped_at_
         fs::read_to_string(scratch.path().join("cm.log")).unwrap(),
         format!("cm --json next -C {EPOCH} --act\n")
     );
-}
-
-#[test]
-fn a_re_check_whose_fetch_fails_counts_bound_after_a_check_that_retired_the_session() {
-    let scratch = Scratch::new();
-    let ct = scratch.ct();
-    let next = "coordinator-2026-11-26T0100Z.md";
-    write(
-        &scratch.path().join("successor.md"),
-        &handoff_by("session_01xyz", "none", &format!(" supersedes={OURS}")),
-    );
-    write(&scratch.path().join("picks"), "0\n");
-    script(
-        &scratch.path().join("successor.sh"),
-        &format!(
-            "cd \"$TICK_FIXTURE/other\" && git pull -q --rebase origin main && cp \"$TICK_FIXTURE/successor.md\" {EPOCH}/handoff/{next} && git add -A && git commit -qm successor && git push -q origin main\n"
-        ),
-    );
-    write(
-        &ct.join("tools/cloud-env/handoff-pick.sh"),
-        &format!(
-            "n=$(($(cat \"$TICK_FIXTURE/picks\") + 1))\necho \"$n\" > \"$TICK_FIXTURE/picks\"\ncase $n in\n  2) \"$TICK_FIXTURE/successor.sh\" >/dev/null 2>&1 ;;\n  4) mv \"$TICK_FIXTURE/origin.git\" \"$TICK_FIXTURE/origin.gone\" ;;\nesac\n{HANDOFF_PICK}"
-        ),
-    );
-    script(
-        &scratch.path().join("bin/cm"),
-        "echo \"cm $*\" >> \"$TICK_FIXTURE/cm.log\"\necho '{\"actionable\": []}'\n",
-    );
-    write(&ct.join(EPOCH).join("CARD.md"), "card, synced\n");
-    assert_eq!(scratch.tick_with_logging_cm(), Vec::<String>::new());
-    assert_eq!(scratch.picks(), "4\n");
-    assert_eq!(
-        fs::read_to_string(scratch.path().join("cm.log")).unwrap(),
-        format!("cm --json next -C {EPOCH} --act\n"),
-        "the act loop ran"
-    );
-    let origin = scratch.git(
-        &scratch.path().join("origin.gone"),
-        &["log", "--format=%s", "main"],
-    );
-    assert_eq!(origin, "successor\nstart\n", "nothing of ours was pushed");
-    assert_eq!(
-        scratch.git(&ct, &["log", "--format=%s", "-1"]),
-        "chore(mnemosyne): heartbeat sync\n"
-    );
-    fs::rename(
-        scratch.path().join("origin.gone"),
-        scratch.path().join("origin.git"),
-    )
-    .unwrap();
-    assert_eq!(scratch.tick_with_logging_cm(), Vec::<String>::new());
-    assert_eq!(scratch.picks(), "6\n");
-    assert_eq!(scratch.origin_log(), ["successor", "start"]);
 }
 
 const RELEASED: &str = "cp \"$TICK_FIXTURE/release.tar.gz\" \"$3\"";

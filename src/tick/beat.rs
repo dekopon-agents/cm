@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
@@ -54,12 +55,54 @@ pub struct Beat<'a> {
 }
 
 impl Beat<'_> {
-    fn ctx<'b>(&'b self, epoch: &'b Path, budget: Duration) -> Ctx<'b> {
-        Ctx::new(self.checkout, epoch, self.proc, self.env, self.cm, budget)
-    }
-
     fn elapsed_secs(&self) -> i64 {
         i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Retirement(Cell<bool>);
+
+impl Retirement {
+    fn retired(&self) -> bool {
+        self.0.get()
+    }
+
+    pub(crate) fn check(&self, bound: impl FnOnce() -> bool) -> bool {
+        if self.retired() {
+            return false;
+        }
+        if !bound() {
+            self.0.set(true);
+        }
+        !self.retired()
+    }
+}
+
+struct Frame<'a> {
+    beat: &'a Beat<'a>,
+    epoch: &'a Path,
+    retirement: Retirement,
+}
+
+impl Frame<'_> {
+    fn ctx(&self, budget: Duration) -> Ctx<'_> {
+        let beat = self.beat;
+        Ctx::new(
+            beat.checkout,
+            self.epoch,
+            beat.proc,
+            beat.env,
+            beat.cm,
+            budget,
+        )
+        .with_retirement(&self.retirement)
+    }
+
+    fn still_bound(&self) -> bool {
+        let beat = self.beat;
+        self.retirement
+            .check(|| bound(beat.checkout, self.epoch, beat.proc, beat.env))
     }
 }
 
@@ -135,7 +178,12 @@ pub fn run(beat: &Beat, out: &mut dyn FnMut(String)) {
         ));
         return;
     };
-    if !bound(beat.checkout, epoch, beat.proc, beat.env) {
+    let frame = Frame {
+        beat,
+        epoch,
+        retirement: Retirement::default(),
+    };
+    if !frame.still_bound() {
         return;
     }
     let deadline = deadline(beat.env).unwrap_or_else(|line| {
@@ -143,35 +191,39 @@ pub fn run(beat: &Beat, out: &mut dyn FnMut(String)) {
         DEADLINE_SECS
     });
     let phases = beat.phases;
-    if !sync(beat, epoch, out, gitsync::Mode::Always) {
+    if !sync(&frame, out, gitsync::Mode::Always) {
         return;
     }
-    phase(beat, epoch, out, "pin", pin::BUDGET, phases.pin);
-    phase(
-        beat,
-        epoch,
-        out,
-        "directive",
-        directive::BUDGET,
-        phases.directive,
-    );
-    phase(beat, epoch, out, "collect", collect::BUDGET, phases.collect);
+    if !phase(&frame, out, "pin", pin::BUDGET, phases.pin)
+        || !phase(
+            &frame,
+            out,
+            "directive",
+            directive::BUDGET,
+            phases.directive,
+        )
+        || !phase(&frame, out, "collect", collect::BUDGET, phases.collect)
+    {
+        return;
+    }
     let started = Instant::now();
     let left = u64::try_from(deadline.saturating_sub(beat.elapsed_secs())).unwrap_or(0);
     let budget = Duration::from_secs(left).saturating_add(KILL_AFTER);
     // A failed `cm next` prints only its own line, never the act phase's wall time.
-    let act = act(beat, epoch, deadline, out);
+    let act = act(&frame, deadline, out);
+    if frame.retirement.retired() {
+        return;
+    }
     if !act.failed
         && let Some(line) = wall_line("act", started.elapsed(), budget, false)
     {
         out(line);
     }
-    if act.ran && !sync(beat, epoch, out, gitsync::Mode::IfDirty) {
+    if act.ran && !sync(&frame, out, gitsync::Mode::IfDirty) {
         return;
     }
     phase(
-        beat,
-        epoch,
+        &frame,
         out,
         "claude-md",
         claude_md::BUDGET,
@@ -405,11 +457,15 @@ fn extract_is_origins(succeeded: &dyn Fn(Cmd) -> Option<Ran>, dir: &Path, listin
 
 // heartbeat.sh re-checks after git_sync: a successor's handoff pulled just now retires this
 // session.
-fn sync(beat: &Beat, epoch: &Path, out: &mut dyn FnMut(String), mode: gitsync::Mode) -> bool {
-    let wall = run_phase(beat, epoch, out, "gitsync", gitsync::BUDGET, |ctx| {
-        (beat.phases.gitsync)(ctx, mode)
-    });
-    if !bound(beat.checkout, epoch, beat.proc, beat.env) {
+fn sync(frame: &Frame, out: &mut dyn FnMut(String), mode: gitsync::Mode) -> bool {
+    let wall = phase_in(
+        &frame.ctx(gitsync::BUDGET),
+        out,
+        "gitsync",
+        gitsync::BUDGET,
+        |ctx| (frame.beat.phases.gitsync)(ctx, mode),
+    );
+    if !frame.still_bound() {
         return false;
     }
     if let Some(line) = wall {
@@ -494,27 +550,16 @@ fn deadline(env: &Env) -> Result<i64, String> {
 }
 
 fn phase(
-    beat: &Beat,
-    epoch: &Path,
+    frame: &Frame,
     out: &mut dyn FnMut(String),
     name: &str,
     budget: Duration,
     body: impl FnOnce(&Ctx) -> Report,
-) {
-    if let Some(line) = run_phase(beat, epoch, out, name, budget, body) {
+) -> bool {
+    if let Some(line) = phase_in(&frame.ctx(budget), out, name, budget, body) {
         out(line);
     }
-}
-
-fn run_phase(
-    beat: &Beat,
-    epoch: &Path,
-    out: &mut dyn FnMut(String),
-    name: &str,
-    budget: Duration,
-    body: impl FnOnce(&Ctx) -> Report,
-) -> Option<String> {
-    phase_in(&beat.ctx(epoch, budget), out, name, budget, body)
+    !frame.retirement.retired()
 }
 
 fn phase_in(
@@ -561,12 +606,13 @@ const READ_FAILED: Act = Act {
     failed: true,
 };
 
-fn act(beat: &Beat, epoch: &Path, deadline: i64, out: &mut dyn FnMut(String)) -> Act {
+fn act(frame: &Frame, deadline: i64, out: &mut dyn FnMut(String)) -> Act {
+    let beat = frame.beat;
     // Up to 64 MiB the list stays in memory, as heartbeat.sh held it, so it needs no disk;
     // past that it spills to a file. Either way it is read twice, whole and then line by line.
     let next = Cmd::new(beat.cm)
         .args(["--json", "next", "-C"])
-        .arg(epoch)
+        .arg(frame.epoch)
         .arg("--act")
         .cwd(beat.checkout)
         .timeout(FRAME_CAP)
@@ -626,9 +672,8 @@ fn act(beat: &Beat, epoch: &Path, deadline: i64, out: &mut dyn FnMut(String)) ->
         };
     }
     let lines = Lines {
-        beat,
-        epoch,
-        epoch_dir: beat.checkout.join(epoch),
+        frame,
+        epoch_dir: beat.checkout.join(frame.epoch),
         unread: shape.unread,
         deadline,
     };
@@ -767,8 +812,7 @@ impl<'de> Visitor<'de> for Elements<'_> {
 }
 
 struct Lines<'a> {
-    beat: &'a Beat<'a>,
-    epoch: &'a Path,
+    frame: &'a Frame<'a>,
     epoch_dir: PathBuf,
     unread: usize,
     deadline: i64,
@@ -776,7 +820,10 @@ struct Lines<'a> {
 
 impl Lines<'_> {
     fn act(&self, json: Value, out: &mut dyn FnMut(String)) -> bool {
-        let beat = self.beat;
+        if self.frame.retirement.retired() {
+            return false;
+        }
+        let beat = self.frame.beat;
         let line = ActLine::read(json, &self.epoch_dir);
         let text = line.text();
         let kind = line.kind();
@@ -796,9 +843,12 @@ impl Lines<'_> {
             out(format!("{text} [not run: heartbeat time budget spent]"));
             return false;
         }
-        let ctx = beat.ctx(self.epoch, Duration::from_secs(cap.unsigned_abs()));
+        let ctx = self.frame.ctx(Duration::from_secs(cap.unsigned_abs()));
         let outcome = contained(|| executor.run(&line, &ctx))
             .unwrap_or_else(|panic| Outcome::Failed(format!("panicked: {panic}")));
+        if self.frame.retirement.retired() {
+            return true;
+        }
         if ctx.timed_out() {
             out(format!(
                 "{text} [tick/{name} timed out after {cap} s and was killed; check what it started]"
@@ -904,8 +954,13 @@ mod tests {
         };
         clock.set(started + Duration::from_secs(180));
         let ticking = Ticking(clock.clone());
-        let ctx = beat
-            .ctx(Path::new("store/epochs/e"), gitsync::BUDGET)
+        let frame = Frame {
+            beat: &beat,
+            epoch: Path::new("store/epochs/e"),
+            retirement: Retirement::default(),
+        };
+        let ctx = frame
+            .ctx(gitsync::BUDGET)
             .clocked(&ticking, gitsync::BUDGET);
         let mut lines = Vec::new();
         let wall = phase_in(
@@ -964,8 +1019,13 @@ mod tests {
                 cm: OsStr::new("cm"),
                 started,
             };
-            let ctx = beat
-                .ctx(Path::new("store/epochs/e"), gitsync::BUDGET)
+            let frame = Frame {
+                beat: &beat,
+                epoch: Path::new("store/epochs/e"),
+                retirement: Retirement::default(),
+            };
+            let ctx = frame
+                .ctx(gitsync::BUDGET)
                 .clocked(&ticking, gitsync::BUDGET);
             assert!(ctx.still_bound());
             assert_eq!(
