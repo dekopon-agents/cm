@@ -761,6 +761,62 @@ its own checklist contradicts (an empty `files:` included) as `weight-contradict
 verdict and a FIX REQUIRED head. Plain `cm next` prints the actions it does not already list as
 a next, unblock or watch item.
 
+#### Review qualification
+
+On a `review-owed` action from `cm next --act --json`, match the top-level `pr`, `base`
+and `head` to the PR and both full revisions under review. The action's `qualification.kind`
+is `ordinary`, `release-prep`, or `blocked`. A release prep has a declared release step,
+its recorded PR in the release repository, and the observed `release/<version>` branch in
+that repository. Its qualification gives `repo`, `version`, `tag` and `branch`. A blocked
+qualification gives a machine-readable `reason` for the missing or mismatched prerequisite.
+Run `cm sync` to read the current PR observation before qualifying a range.
+
+Every qualified action reports `rust_comparison`, including a refused disposition with
+`comparison-evidence-unavailable` when its receipt is missing. The comparison reads raw test results
+from `<step>/evidence/rust-comparison-<head>.json` (append `-<part>` before `.json` for a part).
+The file has `schema: 1`, the authoritative `pr`, one `primary` pair and optional `reruns`.
+Each pair contains `base` and `head` runs. Each run includes its full `revision`, `argv`
+(the normalized, locked Cargo test invocation), raw process `exit`, `completed` (whether the
+test results are complete), and `failed_tests` (objects with a unique Cargo test `harness` and
+the exact test `name`). Its `conditions` pin `rustc_commit`, `cargo_commit`, `target` and
+`environment_sha256` (the digest of the equivalent environment, including fixtures).
+
+Receipts refuse unknown fields at every level. Completed Cargo test runs use exit `0`
+with an empty failure list or exit `101` with at least one named failure. The primary
+head must report a failure. A rerun keeps the entire primary `argv` in order and can
+append only positional test-name filters. Cargo allows one appended filter before a
+`--` separator. An existing separator passes appended filters to libtest.
+
+`rust_comparison.status: pre-existing` names every matched head failure and cites the raw
+`evidence` and its `sha256`. A rerun can supply a match if both revisions fail the same
+named test under the preserved invocation and pinned conditions. Consumers match the
+disposition to all raw failures in the Rust test check for the same PR and range.
+
+| Qualification refusal | Meaning |
+| --- | --- |
+| `authoritative-pr`, `authoritative-release-pr` | A valid recorded PR is required. A release takes its step's PR. |
+| `release-repo`, `release-head-repo` | The PR or its head branch belongs to the wrong repository. |
+| `observed-pr`, `observed-head`, `observed-base` | Sync must observe the PR or the named full revision. |
+| `distinct-head-and-base` | The observed revisions are equal. |
+| `observed-head-repo`, `observed-release-branch`, `release-branch` | Sync must observe the head repository and the expected release branch. |
+
+| Comparison refusal | Meaning |
+| --- | --- |
+| `comparison-evidence-unavailable`, `comparison-evidence-unreadable` | The receipt is inaccessible or fails JSON or field validation. |
+| `comparison-schema` | The receipt schema is unsupported. |
+| `comparison-pr`, `comparison-range` | The receipt belongs to another PR or revision range. |
+| `comparison-conditions` | The environment, toolchain, target or paired Cargo invocations fail comparability checks. |
+| `comparison-rerun-argv` | The rerun changed primary arguments or appended something other than test-name filters. |
+| `head-test-passed`, `incomplete-test-results` | The primary head passed or a run lacks complete, consistent test results. |
+| `head-only-failures` | The returned `tests` still lack matching named base failures. |
+
+##### Limits
+
+A prep PR shared by two release steps, as in dekopon#1016, qualifies only the release step
+named by the PR observation. The second step has no qualification from that observation.
+When a release omits `--github`, the existing `ships_from` check matches the repository
+name to the release line. An explicit `--github` declaration matches the full owner and repository.
+
 `earlier-coordinator` lists a live attempt claimed by a session other than the one running cm,
 unless a registered lane driver whose units cover the step holds it ([Lane drivers](#lane-drivers));
 `--act` prints no note for those. CARD.md's `Actionable:` count leaves out caller-relative items
