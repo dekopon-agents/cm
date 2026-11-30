@@ -213,8 +213,9 @@ mod tests {
     fn a_home_that_is_not_utf8_is_read_as_unset() {
         use std::os::unix::ffi::OsStrExt;
         let dir = own_dir();
+        // An invalid environment value does not require an invalid filesystem path.
+        let path = boot_time_file(dir.path());
         let home = dir.path().join(OsStr::from_bytes(b"h\xff"));
-        let path = boot_time_file(&home);
         let env = Env::from_os([("HOME".into(), home.into_os_string())]);
         assert_eq!(claude_md(Path::new("/ct"), &env), None);
         let proc = FakeProc::new(|_| Ok(Ran::code(0, "")));

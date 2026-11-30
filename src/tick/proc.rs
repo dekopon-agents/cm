@@ -817,8 +817,13 @@ mod tests {
 
     #[test]
     fn a_spill_that_cannot_be_stored_stops_the_child_and_keeps_the_error() {
+        #[cfg(target_os = "linux")]
         fn full() -> std::io::Result<File> {
             File::options().write(true).open("/dev/full")
+        }
+        #[cfg(not(target_os = "linux"))]
+        fn full() -> std::io::Result<File> {
+            Err(ErrorKind::StorageFull.into())
         }
         fn missing() -> std::io::Result<File> {
             Err(ErrorKind::NotFound.into())
