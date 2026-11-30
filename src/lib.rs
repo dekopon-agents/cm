@@ -1,3 +1,4 @@
+pub mod api;
 pub mod attempt;
 pub mod attention;
 pub mod cli;

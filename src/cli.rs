@@ -1,11 +1,12 @@
 #![allow(deprecated)]
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::attempt::coordinator_label;
 use crate::commands;
@@ -34,8 +35,34 @@ struct Cli {
     #[arg(short = 'C', long, global = true, value_name = "DIR")]
     root: Option<PathBuf>,
 
+    /// The campaign backend. `api` talks to a Campaign API service and never falls back to Git.
+    #[arg(long, global = true, value_enum, default_value = "git")]
+    mode: Mode,
+
+    /// Campaign API loopback IP and port (API mode).
+    #[arg(long, global = true, value_name = "IP:PORT")]
+    api_endpoint: Option<SocketAddr>,
+
+    /// SHA-256 of the service's handler schema, when pinned independently (API mode). Must equal the schema this build's client was generated from.
+    #[arg(long, global = true, value_name = "HEX")]
+    api_schema_sha256: Option<String>,
+
+    /// File holding the bearer token (API mode).
+    #[arg(long, global = true, value_name = "FILE")]
+    api_token_file: Option<PathBuf>,
+
+    /// The campaign to act on (API mode).
+    #[arg(long, global = true, value_name = "ID")]
+    api_campaign: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Mode {
+    Git,
+    Api,
 }
 
 #[derive(Subcommand)]
@@ -2101,12 +2128,113 @@ fn io_refusal(error: &anyhow::Error, cli: &Cli, host: &dyn Host, command: &str) 
     commands::refuse_moves(format!("cm {command}"), "io", cause, again())
 }
 
+/// API mode, decided before campaign discovery, local moves or any Git access.
+/// `None` means the classic Git backend handles the command.
+fn api_mode(cli: &Cli) -> Option<ExitCode> {
+    use crate::api::{Call, Options, Refusal};
+    let command = name(&cli.command);
+    let api_options = cli.api_endpoint.is_some()
+        || cli.api_schema_sha256.is_some()
+        || cli.api_token_file.is_some()
+        || cli.api_campaign.is_some();
+    let result = match cli.mode {
+        Mode::Git if !api_options => return None,
+        Mode::Git => Err(Refusal::new(
+            "api-mode",
+            "Campaign API options require explicit --mode api",
+            "Add --mode api, or remove the --api-* options.",
+        )),
+        Mode::Api => {
+            let call = match &cli.command {
+                Commands::Init { .. } => Some(Call::Init),
+                Commands::Next {
+                    target,
+                    lane: None,
+                    act,
+                } => Some(Call::Next {
+                    card: target.clone(),
+                    act: *act,
+                }),
+                Commands::Launch {
+                    target,
+                    no_parts: None,
+                    worktree: None,
+                    coordinator: None,
+                    cap_min: None,
+                } => Some(Call::Launch {
+                    card: target.clone(),
+                }),
+                Commands::Attempt {
+                    target,
+                    claim: None,
+                    act: None,
+                } => Some(Call::Attempt {
+                    attempt: target.clone(),
+                }),
+                Commands::Sync { .. } => Some(Call::Sync),
+                _ => None,
+            };
+            match call {
+                Some(call) => crate::api::run(
+                    &Options {
+                        endpoint: cli.api_endpoint,
+                        schema_sha256: cli.api_schema_sha256.as_deref(),
+                        token_file: cli.api_token_file.as_deref(),
+                        campaign: cli.api_campaign.as_deref(),
+                    },
+                    call,
+                ),
+                None => Err(Refusal::new(
+                    "api-unsupported-command",
+                    format!(
+                        "{command} with these options has no Campaign API binding in this build"
+                    ),
+                    "Use init, next, launch, attempt or sync; cm never falls back to Git in API mode.",
+                )),
+            }
+        }
+    };
+    let (outcome, exit) = match result {
+        Ok(output) => (
+            Outcome {
+                violations: Vec::new(),
+                fields: output.fields,
+                lines: output.lines,
+            },
+            output.exit,
+        ),
+        Err(refusal) => (
+            Outcome::refused(vec![Violation::refuse(
+                format!("cm {command}"),
+                refusal.rule,
+                refusal.cause,
+                Next::settled(refusal.next),
+            )]),
+            1,
+        ),
+    };
+    if cli.json {
+        println!("{}", outcome.to_json(command));
+    } else {
+        for line in &outcome.lines {
+            println!("{line}");
+        }
+        for violation in &outcome.violations {
+            eprintln!("{violation}");
+        }
+    }
+    Some(ExitCode::from(exit))
+}
+
 pub fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(error) => return usage(&args, &error),
     };
+    if let Some(exit) = api_mode(&cli) {
+        return exit;
+    }
     if matches!(cli.command, Commands::Tick { .. }) && cli.root.is_some() {
         let cause = "cm tick chooses its own epoch: name the checkout with --checkout, not -C";
         return misused(&args, vec!["tick".to_owned()], cause.to_owned(), None);
