@@ -1063,13 +1063,20 @@ fn context_over(context: &crate::state::ObservedContext, remedy: &str) -> String
     )
 }
 
+fn reads_lane_context(inputs: &ActionInputs) -> bool {
+    inputs.turn_commands.for_lane(Lane::ClaudeCloud).is_some() && !inputs.drivers.drivers.is_empty()
+}
+
+fn lane_contexts(root: &Path) -> Result<BTreeMap<String, crate::state::ObservedContext>> {
+    store::read_json(&crate::sync::lane_context_path(root))
+}
+
 // The registry is caller-relative, so CARD.md, which reads no registry, lists none of these.
 fn drivers_over_cap(root: &Path, inputs: &ActionInputs) -> Vec<Action> {
-    if inputs.turn_commands.for_lane(Lane::ClaudeCloud).is_none() {
+    if !reads_lane_context(inputs) {
         return Vec::new();
     }
-    let contexts: BTreeMap<String, crate::state::ObservedContext> =
-        store::read_json(&crate::sync::lane_context_path(root)).unwrap_or_default();
+    let contexts = lane_contexts(root).unwrap_or_default();
     inputs
         .drivers
         .drivers
@@ -2407,14 +2414,17 @@ fn lane_handoff(root: &Path, paths: &[String], lane: &str) -> Option<(String, Op
     })
 }
 
+// The lanes whose pauses the journal is read for, none while the campaign is paused.
+fn journal_lanes(root: &Path, inputs: &ActionInputs) -> Option<BTreeSet<String>> {
+    (!inputs.paused)
+        .then(|| campaign_lanes(root, &inputs.drivers))
+        .filter(|lanes| !lanes.is_empty())
+}
+
 fn lane_paused(root: &Path, inputs: &ActionInputs) -> Vec<Action> {
-    if inputs.paused {
+    let Some(lanes) = journal_lanes(root, inputs) else {
         return Vec::new();
-    }
-    let lanes = campaign_lanes(root, &inputs.drivers);
-    if lanes.is_empty() {
-        return Vec::new();
-    }
+    };
     let Some(lanes) = lane_journal(root, &lanes) else {
         return Vec::new();
     };
@@ -2526,6 +2536,9 @@ pub(crate) fn next_act(
             actions.extend(lane_paused(root, &inputs));
         }
         if let Some(observer) = &observer {
+            for (source, subject) in unread_inputs(root, &inputs) {
+                observer.issue(source, &subject);
+            }
             observer.verify(&units, &pulls);
             for action in &actions {
                 if action.kind == ActionKind::WorkerPrAmbiguous {
@@ -2540,7 +2553,11 @@ pub(crate) fn next_act(
         outcome.line(format!("{} — `{}`", action.summary(), action.command));
     }
     outcome.field("actionable", json!(actions));
+    let owner_queue = crate::ledger::owner_queue_items(root)?;
     if let Some(observer) = observer {
+        if owner_queue.is_none() {
+            observer.issue("owner-queue-unreadable", crate::templates::QUEUE_FILE);
+        }
         let report = observer.report();
         if let Some(status) = report["status"].as_str() {
             outcome.line(format!("queue observation: {status}"));
@@ -2548,11 +2565,27 @@ pub(crate) fn next_act(
         outcome.field("queue_observation", report);
     }
     // Executors hold `merge-ready` while the owner has unread queue items, as merges refuse then.
-    outcome.field(
-        "owner_queue_unread",
-        json!(crate::ledger::unread_owner_queue(root)?),
-    );
+    outcome.field("owner_queue_unread", json!(owner_queue.unwrap_or_default()));
     Ok((outcome, !actions.is_empty()))
+}
+
+// The local reads the sweep falls back from when they fail, which hides the rows they feed.
+fn unread_inputs(root: &Path, inputs: &ActionInputs) -> Vec<(&'static str, String)> {
+    let mut out: Vec<_> = crate::lint::orphan_units(root)
+        .into_iter()
+        .map(|violation| ("unit-state-missing", violation.path))
+        .collect();
+    if paused(root).is_err() {
+        out.push(("limits-unreadable", "LIMITS.toml".to_owned()));
+    }
+    if reads_lane_context(inputs) && lane_contexts(root).is_err() {
+        let path = crate::sync::lane_context_path(root);
+        out.push(("lane-context-unreadable", relative(root, &path)));
+    }
+    if journal_lanes(root, inputs).is_some_and(|lanes| lane_journal(root, &lanes).is_none()) {
+        out.push(("journal-unreadable", store::JOURNAL.to_owned()));
+    }
+    out
 }
 
 /// What `cm sync` last saw of an open PR, in `.cm/pulls.json`.

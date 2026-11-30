@@ -6,20 +6,16 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::evidence::exact_sha;
 use crate::forge::{
     CheckState, CommitSha, Forge, ForgeError, GithubRepo, Pull, PullState, TagName,
 };
 use crate::plan::{self, Observed, Units};
-use crate::state::{Phase, Track};
+use crate::state::{Phase, Release, Track};
 
 type PullReads = BTreeMap<String, Result<Pull, ForgeError>>;
 type CheckReads = BTreeMap<(GithubRepo, CommitSha), Result<Vec<CheckState>, ForgeError>>;
 type PullRecords = BTreeMap<String, Observed>;
-
-fn full_sha(sha: &CommitSha) -> bool {
-    let text = sha.as_str();
-    text.len() == 40 && crate::state::is_commit(text)
-}
 
 pub(crate) enum PullLedger {
     Read(PullRecords),
@@ -44,8 +40,6 @@ impl PullLedger {
     }
 }
 
-/// Records exactly the forge responses used by the action sweep. Failed reads remain visible
-/// even when the sweep safely drops a row or falls back to a coordinator inspection.
 pub(crate) struct Observer<'a> {
     forge: &'a dyn Forge,
     pulls: RefCell<PullReads>,
@@ -87,17 +81,20 @@ impl<'a> Observer<'a> {
             self.issue("pull-ledger-unreadable", ".cm/pulls.json");
         }
         for (target, step) in plan::steps(units) {
+            let release = Release::of_target(&target).is_some();
             if step.parts.is_empty() {
-                self.verify_track(&target, &step.track, observed);
+                self.verify_track(&target, &step.track, release, observed);
             } else {
                 for (part, track) in &step.parts {
-                    self.verify_track(&format!("{target}#{part}"), track, observed);
+                    self.verify_track(&format!("{target}#{part}"), track, release, observed);
                 }
             }
         }
     }
 
-    fn verify_track(&self, target: &str, track: &Track, observed: &PullLedger) {
+    // `release`: review qualification reads the PR's head branch and repository, so both must be
+    // present rather than equally absent.
+    fn verify_track(&self, target: &str, track: &Track, release: bool, observed: &PullLedger) {
         if track.state != Phase::PrOpen {
             return;
         }
@@ -130,7 +127,11 @@ impl<'a> Observer<'a> {
             self.issue("pull-fields-missing", target);
             return;
         };
-        if !full_sha(head) || !full_sha(base) {
+        if release && (pull.head_ref.is_none() || pull.head_repo.is_none()) {
+            self.issue("pull-fields-missing", target);
+            return;
+        }
+        if !exact_sha(head.as_str()) || !exact_sha(base.as_str()) {
             self.issue("pull-fields-invalid", target);
             return;
         }
@@ -144,6 +145,10 @@ impl<'a> Observer<'a> {
             return;
         }
         if let Ok(checks) = self.checks(&repo, head) {
+            if checks.iter().any(CheckState::conclusion_missing) {
+                self.issue("check-conclusion-missing", target);
+                return;
+            }
             let completed = !checks.is_empty() && checks.iter().all(CheckState::completed);
             let green = completed.then(|| crate::forge::ci_green(&checks));
             if cached.ci_green != green

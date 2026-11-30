@@ -1203,6 +1203,215 @@ fn next_act_verification_keeps_available_rows_when_forge_evidence_is_missing() {
     assert_eq!(fs::read_to_string(cached).unwrap(), snapshot.to_string());
 }
 
+// Each input the verified sweep reads, removed or corrupted in turn, leaves the queue incomplete
+// with that input named, while the rows and exit code stay those of an unverified sweep.
+#[test]
+fn next_act_verification_is_incomplete_whenever_an_observed_input_is_absent_or_malformed() {
+    use cm::state::Phase;
+    use serde_json::json;
+
+    const RELEASE: &str = "00-release/dekopon/0.100.0";
+    const URL: &str = "https://github.com/example/project/pull/7";
+    const NO_CHECKS: &str = r#"{"total_count":0,"check_runs":[]}"#;
+    let head = "a".repeat(40);
+    let base = "b".repeat(40);
+    let live = json!({"state": "open", "merged": false, "merge_commit_sha": null,
+        "head": {"sha": head, "ref": "release/0.100.0", "repo": {"full_name": "example/project"}},
+        "base": {"sha": base}, "mergeable_state": "clean"});
+    let campaign = || {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(cm(root, &["init"]).status.success());
+        for (step, lane) in [("01-a/u/s", "codex"), (RELEASE, "claude-cloud")] {
+            assert!(cm(root, &["init", step, "--lane", lane]).status.success());
+        }
+        let unit = root.join("00-release/dekopon");
+        let mut state = cm::store::load_unit(&unit).unwrap();
+        let track = &mut state.steps.get_mut("0.100.0").unwrap().track;
+        track.state = Phase::PrOpen;
+        track.evidence.pr = Some(URL.to_owned());
+        track.evidence.sha = Some(head.clone());
+        cm::commands::write_unit(&unit, &state).unwrap();
+        let snapshot = json!({URL: {"at": "2026-11-29T21:00Z", "target": RELEASE, "head": head,
+            "base": base, "head_ref": "release/0.100.0", "head_repo": "example/project",
+            "mergeable_state": "clean"}});
+        fs::write(cm::plan::pulls_path(root), snapshot.to_string()).unwrap();
+        let limits = root.join("LIMITS.toml");
+        let original = fs::read_to_string(&limits).unwrap();
+        fs::write(
+            &limits,
+            format!(
+                "{original}\nclaude_cloud_turn_reader = [\"reader\", \"{{thread}}\", \"{{turn}}\"]\nclaude_cloud_turn_logs = [\"logs\", \"{{thread}}\", \"{{turn}}\"]\n"
+            ),
+        )
+        .unwrap();
+        let drivers = json!({"drivers": {"cloud": {"session": "session_driver",
+            "units": ["00-release/dekopon"], "at": "2026-11-29T21:00Z", "by": "session_c"}}});
+        fs::write(root.join(".cm/lane-drivers.json"), drivers.to_string()).unwrap();
+        fs::write(root.join(".cm/lane-context.json"), "{}").unwrap();
+        temp
+    };
+    let run = |root: &Path, verify: bool, pull: &Value, checks: &str| {
+        let fake = support::FakeGh::new(&format!(
+            "case \"$2\" in\n  */pulls/7) printf '%s' '{pull}';;\n  */check-runs*) printf '%s' '{checks}';;\n  */status*) printf '%s' '{{\"total_count\":0,\"statuses\":[]}}';;\n  *) exit 9;;\nesac\n"
+        ));
+        let args: &[&str] = if verify {
+            &["--json", "next", "--act", "--verify"]
+        } else {
+            &["--json", "next", "--act"]
+        };
+        let result = Command::new(env!("CARGO_BIN_EXE_cm"))
+            .current_dir(root)
+            .args(args)
+            .env("PATH", fake.path())
+            .output()
+            .unwrap();
+        (result.status.code(), json(&result))
+    };
+    let observe = |root: &Path, pull: &Value, checks: &str| {
+        let (code, verified) = run(root, true, pull, checks);
+        let (plain_code, plain) = run(root, false, pull, checks);
+        assert_eq!(code, plain_code, "{verified}");
+        assert_eq!(verified["actionable"], plain["actionable"]);
+        assert_eq!(verified["owner_queue_unread"], plain["owner_queue_unread"]);
+        verified["queue_observation"].clone()
+    };
+
+    let control = campaign();
+    let complete = observe(control.path(), &live, NO_CHECKS);
+    assert_eq!(complete, json!({"status": "complete", "issues": []}));
+    let pending = r#"{"total_count":1,"check_runs":[{"id":1,"name":"ci","status":"in_progress","conclusion":null}]}"#;
+    assert_eq!(observe(control.path(), &live, pending), complete);
+
+    let remove = |path: &'static str| move |root: &Path| fs::remove_file(root.join(path)).unwrap();
+    let corrupt = |path: &'static str, text: &'static [u8]| {
+        move |root: &Path| fs::write(root.join(path), text).unwrap()
+    };
+    let unchanged = |_: &Path| {};
+    let uncached = |field: &'static str| {
+        move |root: &Path| {
+            let path = cm::plan::pulls_path(root);
+            let mut ledger: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            ledger[URL].as_object_mut().unwrap().remove(field);
+            fs::write(path, ledger.to_string()).unwrap();
+        }
+    };
+    let mut no_ref = live.clone();
+    no_ref["head"].as_object_mut().unwrap().remove("ref");
+    let mut no_repo = live.clone();
+    no_repo["head"]["repo"] = Value::Null;
+    let unconcluded = r#"{"total_count":1,"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":null}]}"#;
+    type Mutation = Box<dyn Fn(&Path)>;
+    type Case<'a> = (&'a str, Mutation, &'a Value, &'a str, (&'a str, &'a str));
+    let cases: Vec<Case> = vec![
+        (
+            "unit state removed",
+            Box::new(remove("01-a/u/.cm/state.json")),
+            &live,
+            NO_CHECKS,
+            ("unit-state-missing", "01-a/u/.cm/state.json"),
+        ),
+        (
+            "limits removed",
+            Box::new(remove("LIMITS.toml")),
+            &live,
+            NO_CHECKS,
+            ("limits-unreadable", "LIMITS.toml"),
+        ),
+        (
+            "limits malformed",
+            Box::new(corrupt("LIMITS.toml", b"paused = [")),
+            &live,
+            NO_CHECKS,
+            ("limits-unreadable", "LIMITS.toml"),
+        ),
+        (
+            "lane context removed",
+            Box::new(remove(".cm/lane-context.json")),
+            &live,
+            NO_CHECKS,
+            ("lane-context-unreadable", ".cm/lane-context.json"),
+        ),
+        (
+            "lane context malformed",
+            Box::new(corrupt(".cm/lane-context.json", b"{")),
+            &live,
+            NO_CHECKS,
+            ("lane-context-unreadable", ".cm/lane-context.json"),
+        ),
+        (
+            "journal removed",
+            Box::new(remove("JOURNAL.md")),
+            &live,
+            NO_CHECKS,
+            ("journal-unreadable", "JOURNAL.md"),
+        ),
+        (
+            "journal not text",
+            Box::new(corrupt("JOURNAL.md", b"# Journal\n\xff\n")),
+            &live,
+            NO_CHECKS,
+            ("journal-unreadable", "JOURNAL.md"),
+        ),
+        (
+            "owner queue removed",
+            Box::new(remove("OWNER-QUEUE.md")),
+            &live,
+            NO_CHECKS,
+            ("owner-queue-unreadable", "OWNER-QUEUE.md"),
+        ),
+        (
+            "owner queue malformed",
+            Box::new(corrupt("OWNER-QUEUE.md", b"no heading\n")),
+            &live,
+            NO_CHECKS,
+            ("owner-queue-unreadable", "OWNER-QUEUE.md"),
+        ),
+        (
+            "pull ledger malformed",
+            Box::new(corrupt(".cm/pulls.json", b"[")),
+            &live,
+            NO_CHECKS,
+            ("pull-ledger-unreadable", ".cm/pulls.json"),
+        ),
+        (
+            "release head branch absent",
+            Box::new(uncached("head_ref")),
+            &no_ref,
+            NO_CHECKS,
+            ("pull-fields-missing", RELEASE),
+        ),
+        (
+            "release head repository absent",
+            Box::new(uncached("head_repo")),
+            &no_repo,
+            NO_CHECKS,
+            ("pull-fields-missing", RELEASE),
+        ),
+        (
+            "completed check without a conclusion",
+            Box::new(unchanged),
+            &live,
+            unconcluded,
+            ("check-conclusion-missing", RELEASE),
+        ),
+    ];
+    for (case, mutate, pull, checks, (source, subject)) in cases {
+        let temp = campaign();
+        mutate(temp.path());
+        let report = observe(temp.path(), pull, checks);
+        assert_eq!(report["status"], "incomplete", "{case}: {report}");
+        assert!(
+            report["issues"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"source": source, "subject": subject})),
+            "{case}: {report}"
+        );
+    }
+}
+
 fn set_state(root: &Path, step: &str, edit: impl FnOnce(&mut cm::state::Step)) {
     let unit = root.join("09-daemon/chart-termination");
     let mut state = cm::store::load_unit(&unit).unwrap();

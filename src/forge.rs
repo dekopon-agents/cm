@@ -365,6 +365,12 @@ impl CheckState {
         completed_check(self.state.as_str())
     }
 
+    // `read_checks` keeps a completed run's status as its state when GitHub names no conclusion,
+    // and no conclusion or commit status is named `completed`.
+    pub(crate) fn conclusion_missing(&self) -> bool {
+        self.state == "completed"
+    }
+
     pub fn green(&self) -> bool {
         match self.state {
             Conclusion::Success | Conclusion::Neutral | Conclusion::Skipped => true,
