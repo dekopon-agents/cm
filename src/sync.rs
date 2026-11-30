@@ -2212,7 +2212,7 @@ fn run_sync(
         store::write_json(&lane_context, &run.lane_contexts)?;
     }
     let mut campaign = store::load_campaign(root)?;
-    campaign.schema = crate::state::SCHEMA;
+    campaign.schema = campaign.schema.max(crate::state::SCHEMA);
     store::write_json(&store::state_path(root), &campaign)?;
     // The observations before the memo of their validators: a sync stopped between the two
     // leaves PR validators that no longer match, which `LastRead::validates` refuses.
