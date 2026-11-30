@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 # The client generated from the Campaign API service's registered handlers.
-campaign_api_client = { path = "../runtime/campaign-api/client", default-features = false }
+campaign_api_client = { path = "../claude-demo/campaign-api/client", default-features = false }
 clap = { version = "4", features = ["derive"] }
 jiff = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }

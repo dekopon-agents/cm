@@ -27,7 +27,7 @@ const JWT_SCHEMA: &[u8] = include_bytes!("../schemas/auth/jwt-claims.v1.schema.j
 /// SHA-256 of the handler-derived OpenAPI document the linked client was
 /// generated from. A service reporting any other schema is refused.
 pub const BOUND_OPENAPI_SHA256: &str =
-    "d2040d8b5fa0eb9975df9ad48fed35aef94a659c393a8c17c4f597c7df2229ed";
+    "11ccfbf71b5105e4108cfd92986ac2047063c74cbdeda7b2774b14029b13dc73";
 
 const POLLS: u32 = 40;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
