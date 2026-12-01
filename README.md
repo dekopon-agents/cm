@@ -1155,6 +1155,8 @@ answers `resolve-done` only when none is left. Confirm answers record card statu
 round. `cm lint` and `cm review record` refuse unreadable cards, changes to indexed bytes,
 missing rounds, and hand-appended rounds.
 
+**Limits:** Parsing review cards with many distinct reviewed heads can take cubic time in the number of rounds.
+
 ### Rounds
 
 The fourth Claude or Astra review round for a step requires an item in
