@@ -830,8 +830,13 @@ journal and git history rather than the units' facts.
 
 ### CARD guarantees
 
-`cm sync` renders these lines at the top of CARD.md, after its title, each `Label: value` with
-`—` for none, so a watchdog can parse them:
+`cm sync` renders CARD.md. Successful `mac-lane add/partial/done`, `owner-queue add/answer/strike`,
+`advance`, `launch` and `unblock` also refresh an existing card under the same lock from local
+state. A refresh failure emits a warning after the command's write. `cm lint` warns `card-stale`
+when an existing card differs from that state. Clock-only changes to the render do not warn.
+
+CARD.md has these lines after its title, each `Label: value` with `—` for none, so a watchdog
+can parse them:
 
 ```text
 Actionable: <count> (oldest: <stamp>)

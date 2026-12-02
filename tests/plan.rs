@@ -3997,10 +3997,10 @@ fn withdrawing_an_expired_watch_closes_its_hold() {
         plan::next_at(&c.root, None, None, late.now).unwrap().fields["watches"],
         serde_json::json!([])
     );
-    assert_eq!(
-        cm::lint::lint_at(&c.root, late.now).unwrap().fields["warnings"],
-        serde_json::json!([])
-    );
+    let linted = cm::lint::lint_at(&c.root, late.now).unwrap();
+    let warnings = linted.fields["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].as_str().unwrap().starts_with("card-stale:"));
 }
 
 #[test]

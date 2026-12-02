@@ -1,11 +1,19 @@
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use anyhow::Result;
 
 use jiff::Timestamp;
 
-use crate::plan::{Next, Units};
+use crate::outcome::Outcome;
+use crate::plan::{self, Next, Units};
 use crate::state::{
     Lane, Phase, Release, Step, Track, UnitState, Version, Watch, WatchStatus, Work,
 };
+use crate::store;
+use crate::sync::CARD;
 
 // The clock reaches CARD.md only through threshold comparisons like this one.
 const WITHDRAWN_WATCH_SHOWN: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
@@ -382,6 +390,96 @@ pub(crate) fn status_lines(
         epoch.map_or_else(|| "unknown".to_owned(), |status| status.to_string())
     ));
     out
+}
+
+// EPOCH.md's `epoch` slug, else a fixed name: a checkout under another folder name renders the
+// same card.
+fn card_name(root: &Path) -> String {
+    let declared = std::fs::read_to_string(root.join(crate::epoch::EPOCH))
+        .ok()
+        .and_then(|text| {
+            let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+            let front = crate::epoch::front(&lines)?;
+            crate::epoch::value(&lines, &front, "epoch")
+                .filter(|slug| !slug.is_empty())
+                .map(str::to_owned)
+        });
+    declared.unwrap_or_else(|| "campaign".to_owned())
+}
+
+pub(crate) fn write_card(root: &Path, now: Timestamp, units: &Units) -> Result<bool> {
+    let card = card(
+        root,
+        now,
+        &card_name(root),
+        units,
+        &plan::summary(root, units),
+    );
+    store::write_changed(&root.join(CARD), card.as_bytes())
+}
+
+// The caller still holds the campaign lock. The primary write and its journal are already
+// committed, so a failed refresh is a warning and the command still succeeds.
+pub(crate) fn refresh_card(root: &Path, now: Timestamp, outcome: &mut Outcome) {
+    let refreshed = match fs::symlink_metadata(root.join(CARD)) {
+        Ok(_) => plan::load_units(root).and_then(|units| write_card(root, now, &units)),
+        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) => Err(error.into()),
+    };
+    if let Err(error) = refreshed {
+        outcome.line(format!(
+            "warning: card-stale: could not refresh {CARD}: {error:#}"
+        ));
+    }
+}
+
+pub(crate) fn card_differs(root: &Path, now: Timestamp, units: &Units, text: &str) -> bool {
+    let name = card_name(root);
+    let next = plan::summary(root, units);
+    let current = card(root, now, &name, units, &next);
+    if text == current {
+        return false;
+    }
+    // A clock change can only affect these two guarantee lines and the final Watches section.
+    // Skip replay outright if any of the other bytes differ.
+    fn stable(text: &str) -> Option<(&str, &str)> {
+        let (intro, rest) = text.split_once("\nActionable: ")?;
+        let (_, rest) = rest.split_once("\nOldest open code card: ")?;
+        let (body, _) = rest.rsplit_once("\n## Watches\n")?;
+        Some((intro, body))
+    }
+    if stable(text) != stable(&current) {
+        return true;
+    }
+    // Replay the same local render immediately before each elapsed boundary. The card's
+    // bytes can be carried to another checkout, where filesystem times no longer describe it.
+    let mut earlier = plan::card_action_boundaries(root, now, units);
+    for state in units.values() {
+        for moved in &state.history {
+            if matches!(moved.to, Phase::Merged | Phase::Deployed)
+                && let Some(at) = plan::instant(&moved.at)
+                && let Ok(last) = at.checked_add(jiff::SignedDuration::from_hours(24))
+            {
+                earlier.insert(last);
+            }
+        }
+        for step in state
+            .steps
+            .values()
+            .filter(|step| !step.track.state.is_final())
+        {
+            for watch in &step.watches {
+                if let Some(at) = watch.withdrawn.as_deref().and_then(plan::instant) {
+                    earlier.extend(at.checked_sub(jiff::SignedDuration::from_nanos(1)));
+                    earlier.extend(at.checked_add(WITHDRAWN_WATCH_SHOWN));
+                }
+            }
+        }
+    }
+    !earlier
+        .range(..now)
+        .rev()
+        .any(|at| text == card(root, *at, &name, units, &next))
 }
 
 pub fn card(

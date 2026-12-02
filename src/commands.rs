@@ -1890,6 +1890,7 @@ pub fn launch_remote(
     outcome.field("launch", command);
     outcome.field("attempt", serde_json::to_value(&attempt)?);
     outcome.field("journal", heading);
+    render::refresh_card(root, now, &mut outcome);
     Ok(outcome)
 }
 
@@ -3243,6 +3244,10 @@ pub(crate) fn advance_held(
     outcome.field("to", to.to_string());
     outcome.field("evidence", serde_json::to_value(&evidence)?);
     outcome.field("journal", heading);
+    // The blocking owner-queue add refreshes after the item has been written.
+    if held.is_none() {
+        render::refresh_card(root, now, &mut outcome);
+    }
     Ok(outcome)
 }
 
@@ -3449,6 +3454,7 @@ pub fn unblock(
     outcome.field("to", to.to_string());
     outcome.field("waits_on", waits);
     outcome.field("journal", heading);
+    render::refresh_card(root, now, &mut outcome);
     Ok(outcome)
 }
 

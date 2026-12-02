@@ -671,6 +671,10 @@ pub(crate) fn active_attempt(step: &Step) -> Option<&Attempt> {
     })
 }
 
+fn elapsed_hours(now: Timestamp, since: Timestamp) -> f64 {
+    now.duration_since(since).as_secs_f64() / 3600.0
+}
+
 pub(crate) fn stalls(units: &Units, inputs: &ActionInputs) -> Vec<Stall> {
     steps(units)
         .filter_map(|(target, step)| {
@@ -719,7 +723,7 @@ pub(crate) fn stalls(units: &Units, inputs: &ActionInputs) -> Vec<Stall> {
                 }
             }
             let limit = inputs.stall_limits.hours(lane);
-            let age = inputs.now.duration_since(instant(since)?).as_secs_f64() / 3600.0;
+            let age = elapsed_hours(inputs.now, instant(since)?);
             (age > limit).then(|| Stall {
                 target,
                 since: since.to_owned(),
@@ -1323,6 +1327,8 @@ fn merge_ready(
     Some(action)
 }
 
+const STALE_BLOCK_SECONDS: i64 = 24 * 3600;
+
 /// A free-text block older than 24 hours: lint's `block-stale`, without its journal-mention
 /// silencer. An `until:` block names a machine condition and is `unblock-now` once it holds.
 pub(crate) fn stale_block(step: &Step, now: Timestamp) -> Option<&str> {
@@ -1331,7 +1337,7 @@ pub(crate) fn stale_block(step: &Step, now: Timestamp) -> Option<&str> {
     };
     (!reason.starts_with("until:")
         && instant(&step.track.since)
-            .is_some_and(|since| now.duration_since(since).as_secs() > 24 * 3600))
+            .is_some_and(|since| now.duration_since(since).as_secs() > STALE_BLOCK_SECONDS))
     .then_some(reason.as_str())
 }
 
@@ -1483,7 +1489,7 @@ fn deploy_holds(root: &Path, units: &Units, inputs: &ActionInputs) -> Vec<Action
         let Some(since) = instant(&release_step.track.since) else {
             continue;
         };
-        let hours = inputs.now.duration_since(since).as_secs_f64() / 3600.0;
+        let hours = elapsed_hours(inputs.now, since);
         if hours <= limit {
             continue;
         }
@@ -1630,7 +1636,7 @@ fn release_holds(root: &Path, units: &Units, inputs: &ActionInputs) -> Vec<Actio
         else {
             continue;
         };
-        let hours = inputs.now.duration_since(oldest).as_secs_f64() / 3600.0;
+        let hours = elapsed_hours(inputs.now, oldest);
         if hours <= limit {
             continue;
         }
@@ -2182,7 +2188,9 @@ pub(crate) fn card_lines(
         .filter_map(|action| Some((instant(&action.since)?, &action.since)))
         .min()
         .map_or("—", |(_, since)| since.as_str());
-    let day_ago = now - jiff::SignedDuration::from_hours(24);
+    let day_ago = now
+        .checked_sub(jiff::SignedDuration::from_hours(24))
+        .unwrap_or(Timestamp::MIN);
     // A deploy is a deploy step (a rollout, a pin, or a tag-gated PR in a repository no release
     // line ships) reaching merged: the pin ends at its merge. A multipart step counts when the step
     // itself moves, never on one part's move.
@@ -2294,6 +2302,87 @@ pub(crate) fn card_lines(
         ),
         format!("Launchable at sync: {launchable} (oldest: {first_launchable})"),
     ]
+}
+
+// The last instant on the near side of each CARD action threshold. Keep the crossing
+// predicates in sync with stalls, stale_block, dispatch recovery and the release/deploy dials.
+pub(crate) fn card_action_boundaries(
+    root: &Path,
+    now: Timestamp,
+    units: &Units,
+) -> BTreeSet<Timestamp> {
+    use jiff::SignedDuration;
+
+    // The action dials compare fractional hours as f64. Search with the same comparison so
+    // a boundary that falls between nanoseconds still replays the correct side.
+    fn before_limit(since: &str, limit: f64, now: Timestamp) -> Option<Timestamp> {
+        let since = instant(since)?;
+        let past = |at: Timestamp| elapsed_hours(at, since) > limit;
+        if !past(now) {
+            return None;
+        }
+        let mut low = since.as_nanosecond();
+        let mut high = now.as_nanosecond();
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if past(Timestamp::from_nanosecond(mid).ok()?) {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        Timestamp::from_nanosecond(low).ok()
+    }
+
+    let mut earlier = BTreeSet::new();
+    let inputs = ActionInputs::read(root, now);
+    earlier.extend(
+        stalls(units, &inputs)
+            .into_iter()
+            .filter_map(|stall| before_limit(&stall.since, stall.limit, now)),
+    );
+    for (_, step) in steps(units) {
+        if stale_block(step, now).is_some()
+            && let Some(since) = instant(&step.track.since)
+        {
+            // stale_block compares whole seconds, strictly greater than 24 hours.
+            earlier.extend(since.checked_add(
+                SignedDuration::from_secs(STALE_BLOCK_SECONDS + 1) - SignedDuration::from_nanos(1),
+            ));
+        }
+        let deadline = step
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.deadline.as_deref());
+        for deadline in deadline
+            .into_iter()
+            .chain(step.watches.iter().map(|watch| watch.deadline.as_str()))
+        {
+            if let Some(at) = instant(deadline) {
+                earlier.extend(at.checked_sub(SignedDuration::from_nanos(1)));
+            }
+        }
+    }
+    if let Some(limit) = inputs.release_after_hours {
+        let (_, holds) = unreleased_merges(units);
+        for merges in holds.values() {
+            if let Some(since) = merges
+                .values()
+                .filter(|at| instant(at).is_some())
+                .min_by_key(|at| instant(at))
+            {
+                earlier.extend(before_limit(since, limit, now));
+            }
+        }
+    }
+    if let Some(limit) = inputs.deploy_after_hours {
+        earlier.extend(
+            undeployed_releases(units)
+                .into_iter()
+                .filter_map(|held| before_limit(&held.step.track.since, limit, now)),
+        );
+    }
+    earlier
 }
 
 fn campaign_lanes(root: &Path, drivers: &Drivers) -> BTreeSet<String> {
