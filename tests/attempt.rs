@@ -1535,6 +1535,63 @@ fn reported_end_accepts_rfc3339_within_attempt_bounds() {
 }
 
 #[test]
+fn reported_leap_seconds_require_the_final_utc_minute_of_the_month() {
+    let host = at("2026-10-08T07:05:12Z");
+    for (given, reported) in [
+        ("2026-10-08T07:04:60Z", None),
+        ("2026-06-30T23:58:60.125Z", None),
+        ("2026-06-30T22:59:60.123456789001Z", None),
+        ("2024-02-28T23:59:60Z", None),
+        ("2016-12-31T23:59:60-01:00", None),
+        ("2026-10-08T08:04:60.123456789001+01:00", None),
+        ("2016-12-31T23:59:60Z", Some("2016-12-31T23:59:59Z")),
+        (
+            "2017-01-01T00:59:60.999999999999+01:00",
+            Some("2016-12-31T23:59:59Z"),
+        ),
+        (
+            "2017-01-01T05:29:60.125+05:30",
+            Some("2016-12-31T23:59:59Z"),
+        ),
+        ("2024-02-29T23:59:60Z", Some("2024-02-29T23:59:59Z")),
+        ("2026-06-30T23:59:60Z", Some("2026-06-30T23:59:59Z")),
+        ("2026-10-08T07:04:59Z", Some("2026-10-08T07:04:59Z")),
+        (
+            "2026-10-08T08:04:59.123456789001+01:00",
+            Some("2026-10-08T07:04:59Z"),
+        ),
+    ] {
+        let c = campaign(&host);
+        let token = launched(&host, &c, None);
+        let state = store::state_path(&c.root.join("01-a/u"));
+        let journal = c.root.join("JOURNAL.md");
+        let before = (fs::read(&state).unwrap(), fs::read(&journal).unwrap());
+        let result = act(
+            &host,
+            &c.root,
+            &token,
+            Act::End {
+                outcome: AttemptOutcome::Complete,
+                file: None,
+                at: Some(given.to_owned()),
+            },
+        );
+        if let Some(reported) = reported {
+            assert!(result.ok(), "{given}: {:?}", result.violations);
+            let json: Value = store::read_json(&state).unwrap();
+            assert_eq!(
+                json["steps"]["S1"]["attempt"]["ended"]["reported"], reported,
+                "{given}"
+            );
+        } else {
+            assert_eq!(rules(&result), ["attempt-end-at"], "{given}");
+            assert_eq!(fs::read(&state).unwrap(), before.0, "{given}");
+            assert_eq!(fs::read(&journal).unwrap(), before.1, "{given}");
+        }
+    }
+}
+
+#[test]
 fn a_reported_end_survives_a_second_sync_without_changes() {
     let host = at("2026-10-08T07:05:12Z");
     let c = campaign(&host);

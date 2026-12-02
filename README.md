@@ -969,7 +969,9 @@ restarting the cap. The coordinator then wraps each external action:
 
 Pass `cm attempt <step> --claim TOKEN end <outcome> --at <RFC3339>` to record when the runtime finished.
 The caller's time is stored in `ended.reported` in UTC at second precision. `ended.at` records when cm ran `end`.
-An invalid RFC 3339 timestamp, a time earlier than the first action's `began`, or a future time is refused with `attempt-end-at`.
+Malformed timestamps, times earlier than the first action's `began`, and future times are refused with `attempt-end-at`.
+For leap-second notation (`:60`), cm applies the offset and requires the final minute of the last UTC calendar day of the month.
+Leap-second announcements are unchecked. Accepted `:60` values are stored as `:59` in UTC.
 A legacy minute `began` is read as the start of that minute. An attempt without actions has no lower time bound.
 Omit `--at` to leave `ended.reported` absent.
 

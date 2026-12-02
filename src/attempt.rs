@@ -242,6 +242,12 @@ fn reported_end_at(text: &str, attempt: &Attempt, now: Timestamp) -> Result<Stri
         (text.parse(), false)
     };
     let floor: Timestamp = parsed.map_err(|_| FORMAT)?;
+    if datetime.ends_with(":60") {
+        let utc = jiff::tz::Offset::UTC.to_datetime(floor);
+        if utc.hour() != 23 || utc.minute() != 59 || utc.day() != utc.days_in_month() {
+            return Err("--at leap seconds must fall in the final minute of a UTC calendar month");
+        }
+    }
     let ceil = if nonzero_tail {
         floor
             .checked_add(jiff::SignedDuration::from_nanos(1))
