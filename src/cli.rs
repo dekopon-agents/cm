@@ -664,6 +664,19 @@ enum ReviewAct {
         /// The declared part reviewed by this report.
         #[arg(long, value_name = "NAME")]
         part: Option<String>,
+        #[arg(
+            long,
+            value_parser = ["resolution"],
+            help = "The report reviewed only the conflict resolutions of the merge from the base branch at its head; with both families' ACCEPT the merge gate's walk passes that merge"
+        )]
+        kind: Option<String>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "kind",
+            help = "The checkout --kind resolution reads the merge in, with origin/HEAD as the base branch's tip; defaults to the step's worktree"
+        )]
+        repo: Option<PathBuf>,
     },
     #[command(
         about = "Raise this step's 10-pass review cap by 1 to 3 passes, on an owner ruling committed in the campaign"
@@ -1568,18 +1581,33 @@ fn run(cli: &Cli, host: &dyn Host) -> Result<(Outcome, ExitCode)> {
                     report,
                     reviewer,
                     part,
+                    kind,
+                    repo,
                 }),
             ..
         } => {
             let root = root()?;
-            crate::verdict::record(
-                host,
-                &root,
-                &step_target(host, &root, target)?,
-                &under_root(cli, report),
-                Some(reviewer.as_str()),
-                part.as_deref(),
-            )
+            let target = step_target(host, &root, target)?;
+            let report = under_root(cli, report);
+            match kind {
+                Some(_) => crate::verdict::record_resolution(
+                    host,
+                    &root,
+                    &target,
+                    &report,
+                    Some(reviewer.as_str()),
+                    part.as_deref(),
+                    repo.as_deref(),
+                ),
+                None => crate::verdict::record(
+                    host,
+                    &root,
+                    &target,
+                    &report,
+                    Some(reviewer.as_str()),
+                    part.as_deref(),
+                ),
+            }
         }
         Commands::Review {
             act: Some(ReviewAct::CapRaise { target, by, ruling }),
