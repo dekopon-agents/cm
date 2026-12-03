@@ -14,8 +14,9 @@ use crate::commands::{check_release_pr, is_pr_url, shell_word};
 use crate::evidence::{ReviewRange, RustComparison};
 use crate::forge::{Forge, GithubRepo, MergeableState, TagName};
 use crate::limits;
-use crate::lint::unit_dirs;
+use crate::lint::{observed_unit_dirs, unit_dirs};
 use crate::outcome::{Outcome, Violation};
+use crate::queue_observation::{Observer, PullLedger};
 use crate::render::next_item;
 use crate::state::{
     After, Attempt, AttemptOutcome, Finish, Lane, Phase, Priority, RELEASES, Release, Step, Track,
@@ -26,8 +27,11 @@ use crate::store::{self, Target, relative, state_path};
 pub type Units = BTreeMap<String, UnitState>;
 
 pub fn load_units(root: &Path) -> Result<Units> {
-    unit_dirs(root)
-        .into_iter()
+    load_unit_dirs(root, unit_dirs(root))
+}
+
+fn load_unit_dirs(root: &Path, dirs: Vec<PathBuf>) -> Result<Units> {
+    dirs.into_iter()
         .map(|dir| Ok((relative(root, &dir), store::load_unit(&dir)?)))
         .collect()
 }
@@ -656,7 +660,7 @@ pub fn instant(text: &str) -> Option<Timestamp> {
     })
 }
 
-fn steps(units: &Units) -> impl Iterator<Item = (String, &Step)> {
+pub(crate) fn steps(units: &Units) -> impl Iterator<Item = (String, &Step)> {
     units.iter().flat_map(|(unit, state)| {
         state
             .steps
@@ -1062,13 +1066,20 @@ fn context_over(context: &crate::state::ObservedContext, remedy: &str) -> String
     )
 }
 
+fn reads_lane_context(inputs: &ActionInputs) -> bool {
+    inputs.turn_commands.for_lane(Lane::ClaudeCloud).is_some() && !inputs.drivers.drivers.is_empty()
+}
+
+fn lane_contexts(root: &Path) -> Result<BTreeMap<String, crate::state::ObservedContext>> {
+    store::read_json(&crate::sync::lane_context_path(root))
+}
+
 // The registry is caller-relative, so CARD.md, which reads no registry, lists none of these.
 fn drivers_over_cap(root: &Path, inputs: &ActionInputs) -> Vec<Action> {
-    if inputs.turn_commands.for_lane(Lane::ClaudeCloud).is_none() {
+    if !reads_lane_context(inputs) {
         return Vec::new();
     }
-    let contexts: BTreeMap<String, crate::state::ObservedContext> =
-        store::read_json(&crate::sync::lane_context_path(root)).unwrap_or_default();
+    let contexts = lane_contexts(root).unwrap_or_default();
     inputs
         .drivers
         .drivers
@@ -1702,13 +1713,13 @@ fn actionable(
     verdicts: &crate::verdict::Verdicts,
     forge: Option<&dyn Forge>,
     scope: (Option<&Target>, Option<Lane>),
-) -> Vec<Action> {
+) -> (Vec<Action>, PullLedger) {
     let verdict_prs: BTreeSet<_> = verdicts
         .reviews
         .iter()
         .filter_map(|row| row.pr.as_deref())
         .collect();
-    let seen: BTreeMap<String, Observed> = store::read_json(&pulls_path(root)).unwrap_or_default();
+    let seen = PullLedger::read(root);
     let mut actions = Vec::new();
     let releasing = release_holds(root, units, inputs);
     let deploying = deploy_holds(root, units, inputs);
@@ -1861,7 +1872,7 @@ fn actionable(
             // other step, a lane no model writes in included, needs its verdicts.
             let gated = !crate::commands::script_pin(&target, step);
             let name = part.map_or_else(|| target.clone(), |part| format!("{target}#{part}"));
-            let observed = seen.get(pr).filter(|observed| observed.target == name);
+            let observed = seen.stored(pr, &name);
             let head = observed
                 .and_then(|observed| observed.head.as_deref())
                 .or(track.evidence.sha.as_deref());
@@ -2024,7 +2035,7 @@ fn actionable(
             || action.target.clone(),
             |part| format!("{}#{part}", action.target),
         );
-        let observed = seen.get(&pr).filter(|observed| observed.target == name);
+        let observed = seen.stored(&pr, &name);
         action.head = observed
             .and_then(|observed| observed.head.clone())
             .or_else(|| track.and_then(|track| track.evidence.sha.clone()));
@@ -2053,7 +2064,7 @@ fn actionable(
                 b.kind,
             ))
     });
-    actions
+    (actions, seen)
 }
 
 fn action_target_matches(name: &str, target: Option<&Target>) -> bool {
@@ -2155,6 +2166,7 @@ fn card_actions(root: &Path, units: &Units, now: Timestamp) -> Vec<Action> {
         None,
         (None, None),
     )
+    .0
 }
 
 fn oldest<'a>(items: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
@@ -2296,16 +2308,42 @@ pub(crate) fn card_lines(
     ]
 }
 
-fn campaign_lanes(root: &Path, drivers: &Drivers) -> BTreeSet<String> {
-    let briefs = fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.ok()?.file_name().into_string().ok()?;
-            let lane = name.strip_prefix("LANE-")?.strip_suffix(".md")?;
-            (!lane.is_empty()).then(|| lane.to_owned())
-        });
-    briefs.chain(drivers.drivers.keys().cloned()).collect()
+fn campaign_lanes(
+    root: &Path,
+    drivers: &Drivers,
+    observer: Option<&Observer<'_>>,
+) -> BTreeSet<String> {
+    let mut lanes: BTreeSet<_> = drivers.drivers.keys().cloned().collect();
+    let unreadable = || {
+        if let Some(observer) = observer {
+            observer.issue("lane-discovery-unreadable", ".");
+        }
+    };
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(_) => {
+            unreadable();
+            return lanes;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                unreadable();
+                continue;
+            }
+        };
+        let filename = entry.file_name();
+        if let Some(lane) = filename
+            .to_str()
+            .and_then(|name| name.strip_prefix("LANE-")?.strip_suffix(".md"))
+            .filter(|lane| !lane.is_empty())
+        {
+            lanes.insert(lane.to_owned());
+        }
+    }
+    lanes
 }
 
 fn entry_lane<'a>(title: &str, lanes: &'a BTreeSet<String>) -> Option<&'a str> {
@@ -2405,15 +2443,25 @@ fn lane_handoff(root: &Path, paths: &[String], lane: &str) -> Option<(String, Op
     })
 }
 
-fn lane_paused(root: &Path, inputs: &ActionInputs) -> Vec<Action> {
-    if inputs.paused {
+// The lanes whose pauses the journal is read for, none while the campaign is paused.
+fn journal_lanes(
+    root: &Path,
+    inputs: &ActionInputs,
+    observer: Option<&Observer<'_>>,
+) -> Option<BTreeSet<String>> {
+    (!inputs.paused)
+        .then(|| campaign_lanes(root, &inputs.drivers, observer))
+        .filter(|lanes| !lanes.is_empty())
+}
+
+fn lane_paused(root: &Path, inputs: &ActionInputs, observer: Option<&Observer<'_>>) -> Vec<Action> {
+    let Some(lanes) = journal_lanes(root, inputs, observer) else {
         return Vec::new();
-    }
-    let lanes = campaign_lanes(root, &inputs.drivers);
-    if lanes.is_empty() {
-        return Vec::new();
-    }
+    };
     let Some(lanes) = lane_journal(root, &lanes) else {
+        if let Some(observer) = observer {
+            observer.issue("journal-unreadable", store::JOURNAL);
+        }
         return Vec::new();
     };
     if lanes.values().all(|record| record.pause.is_none()) {
@@ -2492,39 +2540,60 @@ pub(crate) fn next_act(
     target: Option<&Target>,
     lane: Option<Lane>,
     now: Timestamp,
-    forge: Option<&dyn crate::forge::Forge>,
+    forge: &dyn Forge,
+    verify: bool,
 ) -> Result<(Outcome, bool)> {
     let mut outcome = Outcome::default();
+    let observer = verify.then(|| Observer::new(forge));
+    let forge: &dyn Forge = observer.as_ref().map_or(forge, |observer| observer);
     let mut actions = if store::load_campaign(root)?.closed.is_some() {
         Vec::new()
     } else {
-        let units = load_units(root)?;
+        let units = match &observer {
+            Some(observer) => load_unit_dirs(
+                root,
+                observed_unit_dirs(root, &mut |path| {
+                    let subject = if path == root {
+                        ".".to_owned()
+                    } else {
+                        relative(root, path)
+                    };
+                    observer.issue("unit-discovery-unreadable", &subject);
+                }),
+            )?,
+            None => load_units(root)?,
+        };
         let inputs = match ActionInputs::load(root, now) {
             Ok(inputs) => inputs,
             Err(violation) => return Ok((Outcome::refused(vec![violation]), true)),
         };
         let stalled = stalls(&units, &inputs);
         let verdicts = crate::verdict::load(root)?;
-        let mut actions = confirm_merge_ready(
-            action_scope(
-                actionable(
-                    root,
-                    &units,
-                    &inputs,
-                    &stalled,
-                    &verdicts,
-                    forge,
-                    (target, lane),
-                ),
-                &units,
-                target,
-                lane,
-            ),
-            forge,
+        let (actions, pulls) = actionable(
+            root,
+            &units,
+            &inputs,
+            &stalled,
+            &verdicts,
+            Some(forge),
+            (target, lane),
         );
+        let mut actions =
+            confirm_merge_ready(action_scope(actions, &units, target, lane), Some(forge));
         // A campaign lane is no step, so a `--target` or `--lane` view leaves the line out.
         if target.is_none() && lane.is_none() {
-            actions.extend(lane_paused(root, &inputs));
+            actions.extend(lane_paused(root, &inputs, observer.as_ref()));
+        }
+        if let Some(observer) = &observer {
+            for (source, subject) in unread_inputs(root, &inputs) {
+                observer.issue(source, &subject);
+            }
+            observer.verify(&units, &pulls);
+            for action in &actions {
+                if action.kind == ActionKind::WorkerPrAmbiguous {
+                    observer.issue("worker-pull-unresolved", &action.target);
+                }
+            }
         }
         actions
     };
@@ -2533,12 +2602,36 @@ pub(crate) fn next_act(
         outcome.line(format!("{} — `{}`", action.summary(), action.command));
     }
     outcome.field("actionable", json!(actions));
+    let owner_queue = crate::ledger::owner_queue_items(root)?;
+    if let Some(observer) = observer {
+        if owner_queue.is_none() {
+            observer.issue("owner-queue-unreadable", crate::templates::QUEUE_FILE);
+        }
+        let report = observer.report();
+        if let Some(status) = report["status"].as_str() {
+            outcome.line(format!("queue observation: {status}"));
+        }
+        outcome.field("queue_observation", report);
+    }
     // Executors hold `merge-ready` while the owner has unread queue items, as merges refuse then.
-    outcome.field(
-        "owner_queue_unread",
-        json!(crate::ledger::unread_owner_queue(root)?),
-    );
+    outcome.field("owner_queue_unread", json!(owner_queue.unwrap_or_default()));
     Ok((outcome, !actions.is_empty()))
+}
+
+// The local reads the sweep falls back from when they fail, which hides the rows they feed.
+fn unread_inputs(root: &Path, inputs: &ActionInputs) -> Vec<(&'static str, String)> {
+    let mut out: Vec<_> = crate::lint::orphan_units(root)
+        .into_iter()
+        .map(|violation| ("unit-state-missing", violation.path))
+        .collect();
+    if paused(root).is_err() {
+        out.push(("limits-unreadable", "LIMITS.toml".to_owned()));
+    }
+    if reads_lane_context(inputs) && lane_contexts(root).is_err() {
+        let path = crate::sync::lane_context_path(root);
+        out.push(("lane-context-unreadable", relative(root, &path)));
+    }
+    out
 }
 
 /// What `cm sync` last saw of an open PR, in `.cm/pulls.json`.
@@ -2892,7 +2985,8 @@ pub fn next_with(
                 &verdicts,
                 forge,
                 (target, lane),
-            ),
+            )
+            .0,
             &units,
             target,
             lane,
@@ -2901,7 +2995,7 @@ pub fn next_with(
     );
     // As in `--act`, so both list the same actions; CARD.md, rendered by sync, leaves it out.
     if target.is_none() && lane.is_none() {
-        actions.extend(lane_paused(root, &inputs));
+        actions.extend(lane_paused(root, &inputs, None));
     }
     let driven = driver_held(&units, &inputs, target, lane);
     let quota = limits::codex_pause();

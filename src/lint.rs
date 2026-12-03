@@ -155,14 +155,38 @@ fn packet_targets(
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+    scan_subdirs(dir, |_| true, &mut |_| {})
+}
+
+fn scan_subdirs(
+    dir: &Path,
+    accepts: impl Fn(&Path) -> bool,
+    unreadable: &mut impl FnMut(&Path),
+) -> Vec<PathBuf> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            unreadable(dir);
+            return Vec::new();
+        }
     };
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(_) => {
+                unreadable(dir);
+                continue;
+            }
+        };
+        if accepts(&path) {
+            match path.metadata() {
+                Ok(metadata) if metadata.is_dir() => dirs.push(path),
+                Ok(_) => {}
+                Err(_) => unreadable(&path),
+            }
+        }
+    }
     dirs.sort();
     dirs
 }
@@ -174,12 +198,23 @@ fn name_of(path: &Path) -> &str {
 }
 
 pub fn unit_dirs(root: &Path) -> Vec<PathBuf> {
-    subdirs(root)
-        .into_iter()
-        .filter(|dir| is_subcampaign_name(name_of(dir)))
-        .flat_map(|dir| subdirs(&dir))
-        .filter(|dir| is_name(name_of(dir)) && state_path(dir).is_file())
-        .collect()
+    observed_unit_dirs(root, &mut |_| {})
+}
+
+pub(crate) fn observed_unit_dirs(root: &Path, unreadable: &mut impl FnMut(&Path)) -> Vec<PathBuf> {
+    let mut units = Vec::new();
+    for area in scan_subdirs(root, |path| is_subcampaign_name(name_of(path)), unreadable) {
+        for dir in scan_subdirs(&area, |path| is_name(name_of(path)), unreadable) {
+            let state = state_path(&dir);
+            match state.metadata() {
+                Ok(metadata) if metadata.is_file() => units.push(dir),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => unreadable(&state),
+            }
+        }
+    }
+    units
 }
 
 /// A unit folder holding STATE.md but no `.cm/state.json` lost its state; lint never counts it as

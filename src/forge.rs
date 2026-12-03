@@ -14,6 +14,7 @@ pub enum ForgeError {
     Exit(Option<i32>),
     Timeout(Duration),
     Json,
+    InvalidCheckField(&'static str),
     UnsupportedFormula,
     ManifestDigest,
     Http(u16),
@@ -38,6 +39,9 @@ impl ForgeError {
                 write!(f, "{program} did not answer within {}s", after.as_secs())
             }
             ForgeError::Json => write!(f, "{program} returned JSON cm cannot read"),
+            ForgeError::InvalidCheckField(field) => {
+                write!(f, "{program} returned an invalid {field}")
+            }
             ForgeError::UnsupportedFormula => {
                 f.write_str("tap formula uses unsupported or invalid publication content")
             }
@@ -299,6 +303,7 @@ pub enum Conclusion {
     Skipped,
     Failure,
     Other(String),
+    OtherCompleted(String),
 }
 
 impl Conclusion {
@@ -308,7 +313,7 @@ impl Conclusion {
             Conclusion::Neutral => "neutral",
             Conclusion::Skipped => "skipped",
             Conclusion::Failure => "failure",
-            Conclusion::Other(state) => state,
+            Conclusion::Other(state) | Conclusion::OtherCompleted(state) => state,
         }
     }
 }
@@ -362,13 +367,19 @@ fn completed_check(state: &str) -> bool {
 
 impl CheckState {
     pub(crate) fn completed(&self) -> bool {
-        completed_check(self.state.as_str())
+        matches!(self.state, Conclusion::OtherCompleted(_)) || completed_check(self.state.as_str())
+    }
+
+    // `read_checks` keeps a completed run's status as its state when GitHub names no conclusion,
+    // and no conclusion or commit status is named `completed`.
+    pub(crate) fn conclusion_missing(&self) -> bool {
+        matches!(&self.state, Conclusion::Other(state) if state == "completed")
     }
 
     pub fn green(&self) -> bool {
         match self.state {
             Conclusion::Success | Conclusion::Neutral | Conclusion::Skipped => true,
-            Conclusion::Failure | Conclusion::Other(_) => false,
+            Conclusion::Failure | Conclusion::Other(_) | Conclusion::OtherCompleted(_) => false,
         }
     }
 }
@@ -527,12 +538,51 @@ impl Gh {
             state: String,
         }
         impl Run {
-            fn state(&self) -> &str {
-                if self.status == "completed" {
-                    self.conclusion.as_deref().unwrap_or(&self.status)
-                } else {
-                    &self.status
+            fn pending(&self) -> bool {
+                self.status != "completed"
+                    || self
+                        .conclusion
+                        .as_ref()
+                        .is_none_or(|value| value.trim().is_empty())
+            }
+
+            fn into_check(self) -> Result<CheckState, ForgeError> {
+                let state = match self.status.to_lowercase().as_str() {
+                    "completed" => match self.conclusion {
+                        None => Conclusion::Other("completed".to_owned()),
+                        Some(value) if value.trim().is_empty() => {
+                            return Err(ForgeError::InvalidCheckField("check run conclusion"));
+                        }
+                        Some(value) => {
+                            let value = value.to_lowercase();
+                            if completed_check(&value) {
+                                value.into()
+                            } else {
+                                Conclusion::OtherCompleted(value)
+                            }
+                        }
+                    },
+                    "queued" | "in_progress" | "requested" | "waiting" | "pending" => {
+                        self.status.to_lowercase().into()
+                    }
+                    _ => return Err(ForgeError::InvalidCheckField("check run status")),
+                };
+                Ok(CheckState {
+                    state,
+                    name: self.name,
+                })
+            }
+        }
+        impl Status {
+            fn into_check(self) -> Result<CheckState, ForgeError> {
+                let state = self.state.to_lowercase();
+                if !matches!(state.as_str(), "error" | "failure" | "pending" | "success") {
+                    return Err(ForgeError::InvalidCheckField("commit status state"));
                 }
+                Ok(CheckState {
+                    state: state.into(),
+                    name: self.context,
+                })
             }
         }
         let Some(mut runs) = self.pages(
@@ -545,7 +595,7 @@ impl Gh {
                 }
             ),
             |page: Runs| (page.total_count, page.check_runs),
-            |run| !completed_check(run.state()),
+            Run::pending,
             etags.as_deref_mut(),
         )?
         else {
@@ -590,15 +640,11 @@ impl Gh {
             let mut names = std::collections::BTreeSet::new();
             statuses.retain(|status| names.insert(status.context.clone()));
         }
-        let runs = runs.into_iter().map(|run| CheckState {
-            state: run.state().to_lowercase().into(),
-            name: run.name,
-        });
-        let statuses = statuses.into_iter().map(|status| CheckState {
-            name: status.context,
-            state: status.state.to_lowercase().into(),
-        });
-        Ok(Some(runs.chain(statuses).collect()))
+        runs.into_iter()
+            .map(Run::into_check)
+            .chain(statuses.into_iter().map(Status::into_check))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
 
     /// Every item of a paginated list endpoint whose pages report `total_count`: page after page

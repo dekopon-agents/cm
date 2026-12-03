@@ -17,6 +17,7 @@ pub mod lint;
 pub mod markdown;
 pub mod outcome;
 pub mod plan;
+mod queue_observation;
 pub mod render;
 pub mod review;
 pub mod source;

@@ -318,11 +318,16 @@ fn queue_items(text: &str) -> Vec<String> {
 }
 
 pub(crate) fn unread_owner_queue(root: &Path) -> Result<Vec<String>> {
+    Ok(owner_queue_items(root)?.unwrap_or_default())
+}
+
+// None when OWNER-QUEUE.md cannot be read or breaks its template, so its items are unknown.
+pub(crate) fn owner_queue_items(root: &Path) -> Result<Option<Vec<String>>> {
     let Ok(text) = fs::read_to_string(root.join(QUEUE_FILE)) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     if !templates::owner_queue(&text).is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let campaign = store::load_campaign(root)?;
     let read: HashSet<&str> = campaign
@@ -331,10 +336,12 @@ pub(crate) fn unread_owner_queue(root: &Path) -> Result<Vec<String>> {
         .into_iter()
         .flat_map(|read| read.items.iter().map(String::as_str))
         .collect();
-    Ok(queue_items(&text)
-        .into_iter()
-        .filter(|heading| !read.contains(heading.as_str()))
-        .collect())
+    Ok(Some(
+        queue_items(&text)
+            .into_iter()
+            .filter(|heading| !read.contains(heading.as_str()))
+            .collect(),
+    ))
 }
 
 pub(crate) fn owner_queue_refusal(root: &Path, target: &str) -> Result<Option<Violation>> {

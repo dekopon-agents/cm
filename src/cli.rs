@@ -93,6 +93,9 @@ enum Commands {
         /// Print only coordinator actions, launchable steps among them. Exit 1 when any remain.
         #[arg(long)]
         act: bool,
+        /// Report whether the full action queue agrees with current forge evidence.
+        #[arg(long, requires = "act", conflicts_with_all = ["target", "lane"])]
+        verify: bool,
     },
     /// Read PR state and release tags from GitHub (read-only `gh`), move steps pr-open → merged → released (→ deployed after their release's receipt), and render CARD.md.
     Sync {
@@ -1020,7 +1023,12 @@ fn run(cli: &Cli, host: &dyn Host) -> Result<(Outcome, ExitCode)> {
             };
             commands::declare(host, &under_root(cli, dir), &declaration)
         }
-        Commands::Next { target, lane, act } => {
+        Commands::Next {
+            target,
+            lane,
+            act,
+            verify,
+        } => {
             let root = root()?;
             let path = target.as_deref().unwrap_or("cm next");
             let lane = lanes(host, path, lane.as_ref())?;
@@ -1030,8 +1038,14 @@ fn run(cli: &Cli, host: &dyn Host) -> Result<(Outcome, ExitCode)> {
                 .transpose()?;
             if *act {
                 let forge = crate::forge::Gh::default();
-                let (outcome, actionable) =
-                    crate::plan::next_act(&root, target.as_ref(), lane, host.now(), Some(&forge))?;
+                let (outcome, actionable) = crate::plan::next_act(
+                    &root,
+                    target.as_ref(),
+                    lane,
+                    host.now(),
+                    &forge,
+                    *verify,
+                )?;
                 return Ok((outcome, ExitCode::from(u8::from(actionable))));
             }
             crate::plan::next_with(
