@@ -1388,6 +1388,7 @@ fn a_restart_clears_the_value() {
         Act::End {
             outcome: AttemptOutcome::Unknown,
             file: None,
+            at: None,
         },
     );
     s.act(
@@ -1453,6 +1454,7 @@ fn a_newer_record_between_a_syncs_read_and_its_write_leaves_that_read_unapplied(
                     Act::End {
                         outcome: AttemptOutcome::Unknown,
                         file: None,
+                        at: None,
                     },
                 );
                 s.act(

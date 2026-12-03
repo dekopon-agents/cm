@@ -576,6 +576,9 @@ enum AttemptAct {
         outcome: crate::state::AttemptOutcome,
         #[arg(long, value_name = "PATH")]
         evidence: Option<PathBuf>,
+        /// The runtime's reported end time.
+        #[arg(long, value_name = "RFC3339")]
+        at: Option<String>,
     },
 }
 
@@ -1245,9 +1248,14 @@ fn run(cli: &Cli, host: &dyn Host) -> Result<(Outcome, ExitCode)> {
                     request: request.clone(),
                     receipt: receipt.clone(),
                 },
-                Some(AttemptAct::End { outcome, evidence }) => Act::End {
+                Some(AttemptAct::End {
+                    outcome,
+                    evidence,
+                    at,
+                }) => Act::End {
                     outcome: *outcome,
                     file: evidence.as_deref().map(|file| under_root(cli, file)),
+                    at: at.clone(),
                 },
             };
             crate::attempt::attempt_with_dispatch(

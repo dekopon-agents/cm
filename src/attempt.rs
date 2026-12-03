@@ -43,6 +43,7 @@ pub enum Act {
     End {
         outcome: AttemptOutcome,
         file: Option<PathBuf>,
+        at: Option<String>,
     },
 }
 
@@ -190,6 +191,81 @@ pub(crate) fn session_label(value: &str) -> String {
 
 fn launch_metadata(kind: &str) -> bool {
     matches!(kind, "branch" | "repo")
+}
+
+fn reported_end_at(text: &str, attempt: &Attempt, now: Timestamp) -> Result<String, &'static str> {
+    const FORMAT: &str = "--at must be an RFC 3339 timestamp";
+    const FUTURE: &str = "--at is later than now";
+    // Check the RFC 3339 shape before giving the date and time to Jiff.
+    let Some((datetime, suffix)) = text.split_at_checked(19) else {
+        return Err(FORMAT);
+    };
+    let bytes = datetime.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return Err(FORMAT);
+    }
+    let (fraction, offset) = if let Some(fraction_and_offset) = suffix.strip_prefix('.') {
+        let digits = fraction_and_offset
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        if digits == 0 {
+            return Err(FORMAT);
+        }
+        fraction_and_offset.split_at(digits)
+    } else {
+        ("", suffix)
+    };
+    match offset.as_bytes() {
+        [b'Z' | b'z'] => {}
+        [b'+' | b'-', tens, ones, b':', b'0'..=b'5', b'0'..=b'9']
+            if matches!(
+                [*tens, *ones],
+                [b'0'..=b'1', b'0'..=b'9'] | [b'2', b'0'..=b'3']
+            ) => {}
+        _ => return Err(FORMAT),
+    }
+
+    // Jiff represents nanoseconds. A nonzero tail puts the instant between adjacent values.
+    let (parsed, nonzero_tail) = if fraction.len() > 9 {
+        let (nanos, tail) = fraction.split_at(9);
+        (
+            format!("{datetime}.{nanos}{offset}").parse(),
+            tail.bytes().any(|digit| digit != b'0'),
+        )
+    } else {
+        (text.parse(), false)
+    };
+    let floor: Timestamp = parsed.map_err(|_| FORMAT)?;
+    if datetime.ends_with(":60") {
+        let utc = jiff::tz::Offset::UTC.to_datetime(floor);
+        if utc.hour() != 23 || utc.minute() != 59 || utc.day() != utc.days_in_month() {
+            return Err("--at leap seconds must fall in the final minute of a UTC calendar month");
+        }
+    }
+    let ceil = if nonzero_tail {
+        floor
+            .checked_add(jiff::SignedDuration::from_nanos(1))
+            .map_err(|_| FUTURE)?
+    } else {
+        floor
+    };
+    if ceil > now {
+        return Err(FUTURE);
+    }
+    if let Some(first) = attempt.actions.first() {
+        let began = crate::plan::instant(&first.began)
+            .ok_or("the attempt's first began time cannot be read")?;
+        if floor < began {
+            return Err("--at is earlier than the attempt's first began time");
+        }
+    }
+    Ok(instant(floor))
 }
 
 /// Read launch metadata from this attempt only. A newer unfinished record must not revive
@@ -746,6 +822,7 @@ pub(crate) fn attempt_with_dispatch(
     let mut turn_at = None;
     let mut request = None;
     let mut rejection = None;
+    let mut reported = None;
     let ended = attempt.ended.is_some();
     let title = match act {
         Act::Status => None,
@@ -1034,7 +1111,17 @@ pub(crate) fn attempt_with_dispatch(
                 .as_ref()
                 .map(|reason| format!("{} {kind} request {request} rejected: {reason}", attempt.id))
         }
-        Act::End { outcome, .. } => {
+        Act::End {
+            outcome,
+            at: reported_at,
+            ..
+        } => {
+            if let Some(text) = reported_at {
+                match reported_end_at(text, &attempt, now) {
+                    Ok(end) => reported = Some(end),
+                    Err(reason) => violations.push(Violation::new(&full, "attempt-end-at", reason)),
+                }
+            }
             if unresolved_dispatch {
                 violations.push(Violation::new(
                     &full,
@@ -1104,6 +1191,7 @@ pub(crate) fn attempt_with_dispatch(
         Act::Restart { lane, .. } => {
             attempt.ended = Some(Ended {
                 at: at.clone(),
+                reported: None,
                 outcome: AttemptOutcome::Relaned,
                 evidence: evidence
                     .clone()
@@ -1168,6 +1256,7 @@ pub(crate) fn attempt_with_dispatch(
         Act::End { outcome, .. } => {
             attempt.ended = Some(Ended {
                 at: at.clone(),
+                reported,
                 outcome: *outcome,
                 evidence: evidence.clone(),
             })
