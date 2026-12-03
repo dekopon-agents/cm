@@ -59,7 +59,11 @@ impl fmt::Display for Uncovered {
 pub fn verify(check: &CheckState, base: Option<&[CheckState]>) -> Result<(), Uncovered> {
     match check.state {
         Conclusion::Failure => {}
-        Conclusion::Success | Conclusion::Neutral | Conclusion::Skipped | Conclusion::Other(_) => {
+        Conclusion::Success
+        | Conclusion::Neutral
+        | Conclusion::Skipped
+        | Conclusion::Other(_)
+        | Conclusion::OtherCompleted(_) => {
             return Err(Uncovered::NotAFailure(check.state.clone()));
         }
     }
@@ -78,7 +82,9 @@ pub fn verify(check: &CheckState, base: Option<&[CheckState]>) -> Result<(), Unc
             Conclusion::Success | Conclusion::Neutral | Conclusion::Skipped => {
                 return Err(Uncovered::GreenAtBase);
             }
-            Conclusion::Other(_) => verdict = Err(Uncovered::BaseUnknown),
+            Conclusion::Other(_) | Conclusion::OtherCompleted(_) => {
+                verdict = Err(Uncovered::BaseUnknown);
+            }
         }
     }
     verdict

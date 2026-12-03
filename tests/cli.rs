@@ -1166,9 +1166,9 @@ fn next_act_verification_keeps_available_rows_when_forge_evidence_is_missing() {
     let live = json!({"state": "open", "merged": false, "merge_commit_sha": null,
         "head": {"sha": head, "ref": "work", "repo": {"full_name": "example/project"}},
         "base": {"sha": base}, "mergeable_state": "clean"});
-    let gh_reply = |body: &Value, checks: &str| {
+    let gh_reply = |body: &Value, checks: &str, statuses: &str| {
         let fake = support::FakeGh::new(&format!(
-            "case \"$2\" in\n  */pulls/7) printf '%s' '{body}';;\n  */check-runs*) {checks};;\n  */status*) printf '%s' '{{\"total_count\":0,\"statuses\":[]}}';;\n  *) exit 9;;\nesac\n"
+            "case \"$2\" in\n  */pulls/7) printf '%s' '{body}';;\n  */check-runs*) {checks};;\n  */status*) printf '%s' '{statuses}';;\n  *) exit 9;;\nesac\n"
         ));
         let result = Command::new(env!("CARGO_BIN_EXE_cm"))
             .current_dir(root)
@@ -1179,7 +1179,8 @@ fn next_act_verification_keeps_available_rows_when_forge_evidence_is_missing() {
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         json(&result)
     };
-    let failed = gh_reply(&live, "printf '%s' '{}' ");
+    let no_statuses = r#"{"total_count":0,"statuses":[]}"#;
+    let failed = gh_reply(&live, "printf '%s' '{}' ", no_statuses);
     assert_eq!(
         failed["queue_observation"]["issues"][0]["source"],
         "forge-checks"
@@ -1187,24 +1188,61 @@ fn next_act_verification_keeps_available_rows_when_forge_evidence_is_missing() {
     assert_eq!(failed["actionable"][0]["kind"], "review-owed");
     let no_checks = "printf '%s' '{\"total_count\":0,\"check_runs\":[]}'";
     assert_eq!(
-        gh_reply(&live, no_checks)["queue_observation"]["status"],
+        gh_reply(&live, no_checks, no_statuses)["queue_observation"]["status"],
         "complete"
     );
     let moved = json!({"state": "merged", "merged": true, "merge_commit_sha": head});
     assert_eq!(
-        sources(&gh_reply(&moved, no_checks)),
+        sources(&gh_reply(&moved, no_checks, no_statuses)),
         ["pull-merged-unreconciled"]
     );
     let closed = json!({"state": "closed", "merged": false, "merge_commit_sha": null});
     assert_eq!(
-        sources(&gh_reply(&closed, no_checks)),
+        sources(&gh_reply(&closed, no_checks, no_statuses)),
         ["pull-closed-unmerged"]
     );
+    let action_rows = failed["actionable"].clone();
+    for (status, conclusion, expected_issue) in [
+        ("completed", r#""""#, Some("forge-checks")),
+        ("completed", r#"" ""#, Some("forge-checks")),
+        ("", "null", Some("forge-checks")),
+        ("unrecognized", "null", Some("forge-checks")),
+        (
+            "completed",
+            r#""new_conclusion""#,
+            Some("check-observation-stale"),
+        ),
+        ("completed", r#""pending""#, Some("check-observation-stale")),
+        ("in_progress", "null", None),
+    ] {
+        let checks = format!(
+            "printf '%s' '{{\"total_count\":1,\"check_runs\":[{{\"name\":\"ci\",\"status\":\"{status}\",\"conclusion\":{conclusion}}}]}}'"
+        );
+        let verified = gh_reply(&live, &checks, no_statuses);
+        assert_eq!(verified["actionable"], action_rows, "{status} {conclusion}");
+        assert_eq!(
+            sources(&verified),
+            expected_issue.into_iter().collect::<Vec<_>>(),
+            "{status} {conclusion}"
+        );
+    }
+    for (state, expected_issue) in [
+        ("", Some("forge-checks")),
+        ("unrecognized", Some("forge-checks")),
+        ("pending", None),
+    ] {
+        let statuses = json!({"total_count":1,"statuses":[{"context":"ci","state":state}]});
+        let verified = gh_reply(&live, no_checks, &statuses.to_string());
+        assert_eq!(verified["actionable"], action_rows, "{state}");
+        assert_eq!(
+            sources(&verified),
+            expected_issue.into_iter().collect::<Vec<_>>(),
+            "{state}"
+        );
+    }
     assert_eq!(fs::read_to_string(cached).unwrap(), snapshot.to_string());
 }
 
-// Each input the verified sweep reads, removed or corrupted in turn, leaves the queue incomplete
-// with that input named, while the rows and exit code stay those of an unverified sweep.
 #[test]
 fn next_act_verification_is_incomplete_whenever_an_observed_input_is_absent_or_malformed() {
     use cm::state::Phase;
@@ -1410,6 +1448,87 @@ fn next_act_verification_is_incomplete_whenever_an_observed_input_is_absent_or_m
             "{case}: {report}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn next_act_verification_reports_unreadable_campaign_discovery() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    assert!(cm(root, &["init"]).status.success());
+    fs::write(
+        root.join("kickoff.md"),
+        "# Build the fixture
+",
+    )
+    .unwrap();
+    for step in ["01-a/u/s", "02-b/v/s"] {
+        let declared = cm(
+            root,
+            &[
+                "init",
+                step,
+                "--lane",
+                "codex",
+                "--kickoff-file",
+                "kickoff.md",
+            ],
+        );
+        assert!(declared.status.success(), "{declared:?}");
+    }
+    let observe = || {
+        let verified = cm(root, &["--json", "next", "--act", "--verify"]);
+        let plain = cm(root, &["--json", "next", "--act"]);
+        assert_eq!(verified.status.code(), plain.status.code());
+        let report = json(&verified);
+        assert_eq!(report["actionable"], json(&plain)["actionable"]);
+        report
+    };
+    let control = observe();
+    assert_eq!(control["queue_observation"]["status"], "complete");
+    assert_eq!(control["actionable"].as_array().unwrap().len(), 2);
+    let issue = |report: &Value, source: &str, subject: &str| {
+        assert_eq!(report["queue_observation"]["status"], "incomplete");
+        assert!(
+            report["queue_observation"]["issues"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!({"source": source, "subject": subject})),
+            "{report}"
+        );
+    };
+    let alias = root.join("01-a/bad");
+    symlink("bad", &alias).unwrap();
+    let with_bad_metadata = observe();
+    fs::remove_file(alias).unwrap();
+    issue(&with_bad_metadata, "unit-discovery-unreadable", "01-a/bad");
+    assert_eq!(with_bad_metadata["actionable"], control["actionable"]);
+
+    for (dir, mode, subject, rows) in [
+        (root.to_path_buf(), 0o100, ".", 0),
+        (root.join("01-a"), 0o100, "01-a", 1),
+        (root.join("01-a/u"), 0o000, "01-a/u/.cm/state.json", 1),
+    ] {
+        let original = fs::metadata(&dir).unwrap().permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        let denied = if mode == 0o000 {
+            fs::metadata(dir.join(".cm/state.json")).is_err()
+        } else {
+            fs::read_dir(&dir).is_err()
+        };
+        let report = denied.then(observe);
+        fs::set_permissions(&dir, original).unwrap();
+        if let Some(report) = report {
+            issue(&report, "unit-discovery-unreadable", subject);
+            if subject == "." {
+                issue(&report, "lane-discovery-unreadable", subject);
+            }
+            assert_eq!(report["actionable"].as_array().unwrap().len(), rows);
+        }
+    }
+    assert_eq!(observe(), control);
 }
 
 fn set_state(root: &Path, step: &str, edit: impl FnOnce(&mut cm::state::Step)) {

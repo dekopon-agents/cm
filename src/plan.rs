@@ -14,7 +14,7 @@ use crate::commands::{check_release_pr, is_pr_url, shell_word};
 use crate::evidence::{ReviewRange, RustComparison};
 use crate::forge::{Forge, GithubRepo, MergeableState, TagName};
 use crate::limits;
-use crate::lint::unit_dirs;
+use crate::lint::{observed_unit_dirs, unit_dirs};
 use crate::outcome::{Outcome, Violation};
 use crate::queue_observation::{Observer, PullLedger};
 use crate::render::next_item;
@@ -27,8 +27,11 @@ use crate::store::{self, Target, relative, state_path};
 pub type Units = BTreeMap<String, UnitState>;
 
 pub fn load_units(root: &Path) -> Result<Units> {
-    unit_dirs(root)
-        .into_iter()
+    load_unit_dirs(root, unit_dirs(root))
+}
+
+fn load_unit_dirs(root: &Path, dirs: Vec<PathBuf>) -> Result<Units> {
+    dirs.into_iter()
         .map(|dir| Ok((relative(root, &dir), store::load_unit(&dir)?)))
         .collect()
 }
@@ -2305,16 +2308,42 @@ pub(crate) fn card_lines(
     ]
 }
 
-fn campaign_lanes(root: &Path, drivers: &Drivers) -> BTreeSet<String> {
-    let briefs = fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.ok()?.file_name().into_string().ok()?;
-            let lane = name.strip_prefix("LANE-")?.strip_suffix(".md")?;
-            (!lane.is_empty()).then(|| lane.to_owned())
-        });
-    briefs.chain(drivers.drivers.keys().cloned()).collect()
+fn campaign_lanes(
+    root: &Path,
+    drivers: &Drivers,
+    observer: Option<&Observer<'_>>,
+) -> BTreeSet<String> {
+    let mut lanes: BTreeSet<_> = drivers.drivers.keys().cloned().collect();
+    let unreadable = || {
+        if let Some(observer) = observer {
+            observer.issue("lane-discovery-unreadable", ".");
+        }
+    };
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(_) => {
+            unreadable();
+            return lanes;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                unreadable();
+                continue;
+            }
+        };
+        let filename = entry.file_name();
+        if let Some(lane) = filename
+            .to_str()
+            .and_then(|name| name.strip_prefix("LANE-")?.strip_suffix(".md"))
+            .filter(|lane| !lane.is_empty())
+        {
+            lanes.insert(lane.to_owned());
+        }
+    }
+    lanes
 }
 
 fn entry_lane<'a>(title: &str, lanes: &'a BTreeSet<String>) -> Option<&'a str> {
@@ -2415,17 +2444,24 @@ fn lane_handoff(root: &Path, paths: &[String], lane: &str) -> Option<(String, Op
 }
 
 // The lanes whose pauses the journal is read for, none while the campaign is paused.
-fn journal_lanes(root: &Path, inputs: &ActionInputs) -> Option<BTreeSet<String>> {
+fn journal_lanes(
+    root: &Path,
+    inputs: &ActionInputs,
+    observer: Option<&Observer<'_>>,
+) -> Option<BTreeSet<String>> {
     (!inputs.paused)
-        .then(|| campaign_lanes(root, &inputs.drivers))
+        .then(|| campaign_lanes(root, &inputs.drivers, observer))
         .filter(|lanes| !lanes.is_empty())
 }
 
-fn lane_paused(root: &Path, inputs: &ActionInputs) -> Vec<Action> {
-    let Some(lanes) = journal_lanes(root, inputs) else {
+fn lane_paused(root: &Path, inputs: &ActionInputs, observer: Option<&Observer<'_>>) -> Vec<Action> {
+    let Some(lanes) = journal_lanes(root, inputs, observer) else {
         return Vec::new();
     };
     let Some(lanes) = lane_journal(root, &lanes) else {
+        if let Some(observer) = observer {
+            observer.issue("journal-unreadable", store::JOURNAL);
+        }
         return Vec::new();
     };
     if lanes.values().all(|record| record.pause.is_none()) {
@@ -2513,7 +2549,20 @@ pub(crate) fn next_act(
     let mut actions = if store::load_campaign(root)?.closed.is_some() {
         Vec::new()
     } else {
-        let units = load_units(root)?;
+        let units = match &observer {
+            Some(observer) => load_unit_dirs(
+                root,
+                observed_unit_dirs(root, &mut |path| {
+                    let subject = if path == root {
+                        ".".to_owned()
+                    } else {
+                        relative(root, path)
+                    };
+                    observer.issue("unit-discovery-unreadable", &subject);
+                }),
+            )?,
+            None => load_units(root)?,
+        };
         let inputs = match ActionInputs::load(root, now) {
             Ok(inputs) => inputs,
             Err(violation) => return Ok((Outcome::refused(vec![violation]), true)),
@@ -2533,7 +2582,7 @@ pub(crate) fn next_act(
             confirm_merge_ready(action_scope(actions, &units, target, lane), Some(forge));
         // A campaign lane is no step, so a `--target` or `--lane` view leaves the line out.
         if target.is_none() && lane.is_none() {
-            actions.extend(lane_paused(root, &inputs));
+            actions.extend(lane_paused(root, &inputs, observer.as_ref()));
         }
         if let Some(observer) = &observer {
             for (source, subject) in unread_inputs(root, &inputs) {
@@ -2581,9 +2630,6 @@ fn unread_inputs(root: &Path, inputs: &ActionInputs) -> Vec<(&'static str, Strin
     if reads_lane_context(inputs) && lane_contexts(root).is_err() {
         let path = crate::sync::lane_context_path(root);
         out.push(("lane-context-unreadable", relative(root, &path)));
-    }
-    if journal_lanes(root, inputs).is_some_and(|lanes| lane_journal(root, &lanes).is_none()) {
-        out.push(("journal-unreadable", store::JOURNAL.to_owned()));
     }
     out
 }
@@ -2949,7 +2995,7 @@ pub fn next_with(
     );
     // As in `--act`, so both list the same actions; CARD.md, rendered by sync, leaves it out.
     if target.is_none() && lane.is_none() {
-        actions.extend(lane_paused(root, &inputs));
+        actions.extend(lane_paused(root, &inputs, None));
     }
     let driven = driver_held(&units, &inputs, target, lane);
     let quota = limits::codex_pause();
