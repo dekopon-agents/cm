@@ -833,6 +833,8 @@ pub fn lint_at(start: &Path, now: jiff::Timestamp) -> Result<Outcome> {
             None
         }
     };
+    let loaded_units = crate::plan::load_units(&root);
+    let can_render_card = state.is_some() && loaded_units.is_ok();
     violations.extend(root_files(&root, state.as_ref()));
     let units = unit_dirs(&root);
     violations.extend(crate::ledger::lint_feedback(&root));
@@ -864,13 +866,17 @@ pub fn lint_at(start: &Path, now: jiff::Timestamp) -> Result<Outcome> {
         packets: 0,
         warnings: ledger_size(&root),
         now,
-        units: crate::plan::load_units(&root).unwrap_or_default(),
+        units: loaded_units.unwrap_or_default(),
         mentions: journal_mentions(&root),
     };
     for dir in &units {
         violations.extend(lint_unit(&root, dir, &mut seen));
     }
     violations.extend(crate::ledger::lint_owner_queue_items(&root, &seen.units));
+    if can_render_card {
+        seen.warnings
+            .extend(crate::ledger::lint_card(&root, now, &seen.units));
+    }
     for item in crate::plan::stale_bases(&root, &seen.units) {
         seen.warnings.push(crate::plan::stale_base_line(&item));
     }

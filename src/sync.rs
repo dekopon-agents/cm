@@ -1947,21 +1947,6 @@ pub(crate) fn lane_context_path(root: &Path) -> std::path::PathBuf {
     root.join(store::CM_DIR).join(LANE_CONTEXT)
 }
 
-// EPOCH.md's `epoch` slug, else a fixed name: a checkout under another folder name renders the
-// same card.
-fn card_name(root: &Path) -> String {
-    let declared = std::fs::read_to_string(root.join(crate::epoch::EPOCH))
-        .ok()
-        .and_then(|text| {
-            let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-            let front = crate::epoch::front(&lines)?;
-            crate::epoch::value(&lines, &front, "epoch")
-                .filter(|slug| !slug.is_empty())
-                .map(str::to_owned)
-        });
-    declared.unwrap_or_else(|| "campaign".to_owned())
-}
-
 fn guard(root: &Path) -> Result<Vec<Violation>> {
     let campaign = store::load_campaign(root)?;
     let mut guard = journal::check(root, &campaign);
@@ -2313,9 +2298,7 @@ fn run_sync(
         store::write_json(&unreadable_path, &standing)?;
     }
     phases.enter("render");
-    let next = plan::summary(root, &run.units);
-    let card = render::card(root, run.now, &card_name(root), &run.units, &next);
-    let wrote_card = store::write_changed(&root.join(CARD), card.as_bytes())?;
+    let wrote_card = render::write_card(root, run.now, &run.units)?;
     render_resume(root, &run.units, false)?;
     phases.enter("report");
     for moved in &run.moves {

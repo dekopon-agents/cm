@@ -12,7 +12,9 @@ use crate::host::{Host, instant, stamp};
 use crate::journal;
 use crate::markdown::headings;
 use crate::outcome::{Outcome, Violation};
+use crate::render;
 use crate::store::{self, Target, is_name, lock, write_atomic};
+use crate::sync::CARD;
 use crate::templates::{self, LOOP_WITHHELD, MAC_LANE, MAC_LANE_FILE, QUEUE_FILE};
 
 pub const FEEDBACK: &str = "FEEDBACK.md";
@@ -652,6 +654,7 @@ pub fn owner_queue_add_blocking(
         outcome.lines.extend(blocked.lines);
         outcome.field("blocked", blocked.fields.get("target").cloned());
     }
+    render::refresh_card(root, host.now(), &mut outcome);
     Ok(outcome)
 }
 
@@ -981,7 +984,8 @@ fn update_queue_item(
         QueueUpdate::Strike => journal_body.push_str(&format!("\nReason: {body}\n")),
         QueueUpdate::Edit => {}
     }
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = stamp(now);
     let failed_write = |path, rule, error: anyhow::Error| {
         Outcome::refused(vec![Violation::new(
             path,
@@ -1030,7 +1034,24 @@ fn update_queue_item(
         outcome.line(next);
         outcome.field("next", next);
     }
+    if !matches!(update, QueueUpdate::Edit) {
+        render::refresh_card(root, now, &mut outcome);
+    }
     Ok(outcome)
+}
+
+pub(crate) fn lint_card(
+    root: &Path,
+    now: jiff::Timestamp,
+    units: &crate::plan::Units,
+) -> Option<String> {
+    match read_existing(&root.join(CARD)) {
+        Ok(Some(text)) if render::card_differs(root, now, units, &text) => Some(format!(
+            "card-stale: {CARD} differs from the render of current state; run `cm sync`"
+        )),
+        Err(error) => Some(format!("card-stale: {error:#}")),
+        Ok(_) => None,
+    }
 }
 
 // MAC-LANE.md
@@ -1374,7 +1395,8 @@ pub(crate) fn mac_lane_add_with_step(
         journal_body.push_str(&format!("- step: `{full}`\n"));
         outcome.field("step", full);
     }
-    let at = stamp(host.now());
+    let now = host.now();
+    let at = stamp(now);
     let journal = journal_line(
         root,
         &at,
@@ -1384,6 +1406,7 @@ pub(crate) fn mac_lane_add_with_step(
     outcome.line(format!("{number}. {title}"));
     outcome.field("item", number);
     outcome.field("journal", journal);
+    render::refresh_card(root, now, &mut outcome);
     Ok(outcome)
 }
 
@@ -1449,7 +1472,8 @@ fn mac_lane_stamp(
     let Some(item) = item.filter(|_| violations.is_empty()) else {
         return Ok(Outcome::refused(violations));
     };
-    let date = host.now().strftime("%Y-%m-%d").to_string();
+    let now = host.now();
+    let date = now.strftime("%Y-%m-%d").to_string();
     let receipt = if state == MacState::Partial {
         receipt
             .trim()
@@ -1479,7 +1503,7 @@ fn mac_lane_stamp(
         format!("{number}. {}", item.title)
     };
     write_atomic(&path, out.as_bytes())?;
-    let at = stamp(host.now());
+    let at = stamp(now);
     let journal = journal_line(
         root,
         &at,
@@ -1490,6 +1514,7 @@ fn mac_lane_stamp(
     outcome.line(format!("{label}: {}", status.trim_end()));
     outcome.field("item", number);
     outcome.field("journal", journal);
+    render::refresh_card(root, now, &mut outcome);
     Ok(outcome)
 }
 
