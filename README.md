@@ -1374,6 +1374,8 @@ does not point at a commit on `main`. It builds `aarch64-apple-darwin`,
 `.sha256`), attests the archives, creates the release (or uploads into one already made for the tag, e.g. from the GitHub release page) and pushes `Formula/cm.rb`, rendered from
 the versioned checksums only, to `dekopon-agents/homebrew-tap`. Merging to `main` runs CI only.
 
+Pull requests merge through a merge queue on `main`: once the check is green, add the pull request to the queue and it lands when the queue's own run passes.
+
 ## License
 
 Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or MIT
