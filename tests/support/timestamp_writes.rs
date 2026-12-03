@@ -279,7 +279,9 @@ pub(super) fn escalation(host: &Fake) {
             "fresh.md",
             "fresh-opus",
             "bbbbbbb2",
-            format!("{finding}\n{second}"),
+            format!(
+                "{finding}\n{second}\nconfirm:\nanswer: R1.F1 | src/lib.rs:40 | fixed at bbbbbbb2"
+            ),
         ),
     ] {
         let report = root.join(name);

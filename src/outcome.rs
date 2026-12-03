@@ -401,6 +401,41 @@ impl Violation {
         }
     }
 
+    pub(crate) fn review_card(
+        path: impl Into<String>,
+        error: &anyhow::Error,
+        remedy: &str,
+    ) -> Self {
+        Self::refuse(
+            path,
+            "review-card-unreadable",
+            format!("cannot use the review card: {error:#}"),
+            Next::settled(remedy),
+        )
+    }
+
+    pub(crate) fn card_open_unanswered(step: &str, id: &str) -> Self {
+        Self::refuse(
+            step,
+            "card-open-unanswered",
+            format!("the report has no answer for owed open finding {id}"),
+            Next::settled(format!(
+                "add an answer for {id} with a file:line and status"
+            )),
+        )
+    }
+
+    pub(crate) fn card_answer_unknown(step: &str, id: &str) -> Self {
+        Self::refuse(
+            step,
+            "card-answer-unknown",
+            format!(
+                "finding {id} is neither owed at the report's head nor open on the review card"
+            ),
+            Next::settled("answer only IDs the head owes or that are open on the review card"),
+        )
+    }
+
     pub(crate) fn review_round_cap(
         prefix: Option<Vec<String>>,
         step: &str,

@@ -1,5 +1,5 @@
 #![allow(deprecated)]
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::card::{self, Answer, Card, Entry, Obligations, Pr, Round, Status};
 use crate::evidence::CampaignFile;
 use crate::forge::GithubRepo;
 use crate::host::{Host, instant, stamp};
@@ -53,7 +54,7 @@ pub enum Origin {
 }
 
 impl FindingType {
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             "contract" => Some(FindingType::Contract),
             "guideline" => Some(FindingType::Guideline),
@@ -62,7 +63,7 @@ impl FindingType {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             FindingType::Contract => "contract",
             FindingType::Guideline => "guideline",
@@ -130,6 +131,7 @@ impl Finding {
 /// A parsed `cm-review` block and the verdict line after it, if the report has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
+    answers: BTreeMap<String, Answer>,
     pub head: String,
     pub findings: Vec<Finding>,
     pub stated: Option<Verdict>,
@@ -145,11 +147,11 @@ impl Block {
     }
 }
 
-fn is_sha(text: &str) -> bool {
+pub(crate) fn is_sha(text: &str) -> bool {
     (7..=40).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_id(text: &str) -> bool {
+pub(crate) fn is_id(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 32
         && text
@@ -157,7 +159,7 @@ fn is_id(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn is_location(text: &str) -> bool {
+pub(crate) fn is_location(text: &str) -> bool {
     if text == "-" {
         return true;
     }
@@ -213,6 +215,10 @@ pub enum BlockError {
     TextAfter {
         line: usize,
     },
+    Confirm {
+        line: usize,
+        message: String,
+    },
     SecondHead {
         line: usize,
     },
@@ -261,6 +267,7 @@ impl BlockError {
             | BlockError::Unclosed { line }
             | BlockError::FenceAfter { line }
             | BlockError::TextAfter { line }
+            | BlockError::Confirm { line, .. }
             | BlockError::SecondHead { line }
             | BlockError::NoHead { line }
             | BlockError::Sha { line, .. }
@@ -295,6 +302,7 @@ impl fmt::Display for BlockError {
                 f,
                 "text follows the ```{BLOCK} block; only the final ACCEPT or FIX REQUIRED line may"
             ),
+            BlockError::Confirm { message, .. } => f.write_str(message),
             BlockError::SecondHead { .. } => f.write_str("a second `head:` line"),
             BlockError::NoHead { .. } => {
                 write!(f, "the ```{BLOCK} block names no `head: <sha>`")
@@ -402,6 +410,8 @@ pub fn parse_report(text: &str) -> Result<Block, Vec<BlockError>> {
     let mut head = None;
     let mut head_line = false;
     let mut findings: Vec<Finding> = Vec::new();
+    let mut confirm = false;
+    let mut answers = BTreeMap::new();
     for (offset, line) in lines[*first..close].iter().enumerate() {
         let number = first + offset + 1;
         let line = line.trim();
@@ -421,6 +431,39 @@ pub fn parse_report(text: &str) -> Result<Block, Vec<BlockError>> {
                 head = Some(sha.to_lowercase());
             }
             head_line = true;
+            continue;
+        }
+        if line == "confirm:" {
+            if std::mem::replace(&mut confirm, true) {
+                errors.push(BlockError::Confirm {
+                    line: number,
+                    message: "a second confirm marker".into(),
+                });
+            }
+            continue;
+        }
+        if let Some(answer) = line.strip_prefix("answer:") {
+            if !confirm {
+                errors.push(BlockError::Confirm {
+                    line: number,
+                    message: "an answer needs a preceding confirm marker".into(),
+                });
+            } else {
+                match Answer::parse(answer) {
+                    Ok((id, answer)) => {
+                        if answers.insert(id.clone(), answer).is_some() {
+                            errors.push(BlockError::Confirm {
+                                line: number,
+                                message: format!("a second answer for {id}"),
+                            });
+                        }
+                    }
+                    Err(error) => errors.push(BlockError::Confirm {
+                        line: number,
+                        message: error.to_string(),
+                    }),
+                }
+            }
             continue;
         }
         let cells: Vec<&str> = line.splitn(5, '|').map(str::trim).collect();
@@ -485,6 +528,7 @@ pub fn parse_report(text: &str) -> Result<Block, Vec<BlockError>> {
     }
     match (head, errors.is_empty()) {
         (Some(head), true) => Ok(Block {
+            answers,
             head,
             findings,
             stated,
@@ -497,6 +541,8 @@ pub fn parse_report(text: &str) -> Result<Block, Vec<BlockError>> {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdicts {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cards: Vec<card::Index>,
     pub reviews: Vec<Recorded>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cap_raises: Vec<CapRaise>,
@@ -589,6 +635,14 @@ impl Recorded {
         format!("R{}", self.number)
     }
 
+    pub fn key(&self, logged: &Logged) -> String {
+        if is_id(&logged.finding.id) {
+            format!("{}.{}", self.id(), logged.finding.id)
+        } else {
+            logged.finding.id.clone()
+        }
+    }
+
     pub fn unresolved(&self) -> Vec<&Logged> {
         self.findings
             .iter()
@@ -664,26 +718,6 @@ fn recorded_text(root: &Path, review: &Recorded) -> Result<String> {
     })
 }
 
-// A report recorded before the step had parts may be recorded again for a part: that copy is the
-// same report, not another review.
-#[derive(Default)]
-struct PartLess<'a> {
-    unread: Vec<&'a Recorded>,
-    digests: HashSet<[u8; 32]>,
-}
-
-impl<'a> PartLess<'a> {
-    fn contains(&mut self, root: &Path, text: &str) -> Result<bool> {
-        for review in std::mem::take(&mut self.unread) {
-            self.digests
-                .insert(Sha256::digest(recorded_text(root, review)?).into());
-        }
-        Ok(self
-            .digests
-            .contains::<[u8; 32]>(&Sha256::digest(text).into()))
-    }
-}
-
 fn history_refusal(full: &str, error: &anyhow::Error) -> Violation {
     let path = format!("{CM_DIR}/{VERDICTS}");
     let remedy = match (
@@ -712,42 +746,6 @@ fn history_refusal(full: &str, error: &anyhow::Error) -> Violation {
         format!("cannot read the review history for {full} from {path}: {error:#}"),
         Next::settled(remedy),
     )
-}
-
-fn load_for_record(root: &Path, target: &Target) -> Result<(Verdicts, usize)> {
-    let path = verdicts_path(root);
-    let present = match fs::symlink_metadata(&path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
-    if present {
-        let verdicts: Verdicts = read_json(&path)?;
-        let step = full_name(target);
-        let mut partless = PartLess::default();
-        let mut rounds = 0;
-        for review in verdicts.reviews.iter().filter(|review| review.step == step) {
-            let capped =
-                capped_reviewer(review.reviewer.as_deref()).map_err(|cause| Unclassified {
-                    id: review.id(),
-                    reviewer: review.reviewer.clone(),
-                    cause: format!("{cause:#}"),
-                })?;
-            if !capped {
-                continue;
-            }
-            if review.part.is_none() {
-                partless.unread.push(review);
-                rounds += 1;
-            } else if !partless.contains(root, &recorded_text(root, review)?)? {
-                rounds += 1;
-            }
-        }
-        return Ok((verdicts, rounds));
-    }
-
-    absent_ledger_is_empty(root, Some(target))?;
-    Ok((Verdicts::default(), 0))
 }
 
 // An absent ledger is an empty history only when no review was ever recorded.
@@ -948,6 +946,313 @@ fn step_pr(root: &Path, target: &Target, part: Option<&str>) -> Result<Option<St
         .and_then(|track| track.evidence.pr.clone()))
 }
 
+type StepCards = BTreeMap<Option<Pr>, Card>;
+
+fn first_pr(verdicts: &Verdicts, step: &str, current: &Option<Pr>) -> Result<Option<Pr>> {
+    match verdicts
+        .reviews
+        .iter()
+        .filter(|row| row.step == step && row.pr.is_some())
+        .min_by_key(|row| row.number)
+    {
+        Some(row) => Pr::of(row.pr.as_deref()),
+        None => Ok(current.clone()),
+    }
+}
+
+fn new_card(root: &Path, step: &str, pr: Option<&Pr>) -> Result<Card, Violation> {
+    let path = card::path(root, step, pr).map_err(|error| {
+        Violation::review_card(
+            step,
+            &error,
+            "correct the step or PR reference that names the card",
+        )
+    })?;
+    card::ensure_missing(root, &path)?;
+    Ok(Card::new(path))
+}
+
+fn entry(id: String, finding: &Finding, status: Status) -> Entry {
+    Entry {
+        id,
+        kind: finding.kind,
+        at: finding.at.clone(),
+        summary: finding.summary.clone(),
+        status,
+    }
+}
+
+fn resolution_status(logged: &Logged) -> Status {
+    match logged.resolution.as_ref().map(|resolution| &resolution.by) {
+        Some(By::Commit(sha)) => Status::Fixed(sha.clone()),
+        Some(By::Ruling(file)) => Status::Disputed(format!("ruling {file}")),
+        None => match &logged.closed {
+            Some(closed) if is_sha(&closed.by) => Status::Fixed(closed.by.clone()),
+            Some(closed) => Status::Disputed(closed.by.clone()),
+            None => Status::Followup,
+        },
+    }
+}
+
+fn same_step_report(
+    root: &Path,
+    cards: &StepCards,
+    reviews: &[Recorded],
+    hash: &str,
+    before: u32,
+) -> Result<bool> {
+    let mut matches = false;
+    for round in cards
+        .values()
+        .flat_map(|card| &card.rounds)
+        .filter(|round| round.number < before)
+    {
+        match round.partless.as_deref() {
+            Some("unavailable") => {
+                let review = reviews
+                    .iter()
+                    .find(|row| row.number == round.number)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "missing verdict row for legacy step report R{}",
+                            round.number
+                        )
+                    })?;
+                matches |= card::digest(recorded_text(root, review)?.as_bytes()) == hash;
+            }
+            Some(sha) => matches |= sha == hash,
+            None => {}
+        }
+    }
+    Ok(matches)
+}
+
+fn load_step_cards(
+    root: &Path,
+    step: &str,
+    pr: Option<&str>,
+    verdicts: &Verdicts,
+) -> Result<(Option<Pr>, StepCards), Violation> {
+    let pr = Pr::of(pr).map_err(|error| {
+        Violation::review_card(
+            step,
+            &error,
+            "correct the step or PR reference that names the card",
+        )
+    })?;
+    let history = |error| {
+        Violation::review_card(
+            step,
+            &error,
+            "repair the PR reference in the step's verdict history in .cm/verdicts.json",
+        )
+    };
+    let first_pr = first_pr(verdicts, step, &pr).map_err(history)?;
+    let bound = |pr: Option<Pr>| pr.or_else(|| first_pr.clone());
+    let mut cards = StepCards::new();
+    let mut paths = HashSet::new();
+    for index in verdicts.cards.iter().filter(|index| index.step == step) {
+        let (indexed, card) = Card::indexed(root, index)?;
+        if !paths.insert(card.path.clone()) || cards.insert(bound(indexed), card).is_some() {
+            return Err(Violation::review_card(
+                index.path(),
+                &anyhow::anyhow!("duplicate card in the index"),
+                "restore unique card entries in .cm/verdicts.json",
+            ));
+        }
+    }
+    let mut legacy = Vec::new();
+    for row in verdicts.reviews.iter().filter(|row| row.step == step) {
+        let key = bound(Pr::of(row.pr.as_deref()).map_err(history)?);
+        if !cards.contains_key(&key) {
+            legacy.push((key, row));
+        }
+    }
+    legacy.sort_by_key(|(_, row)| row.number);
+    for (key, row) in legacy {
+        if !cards.contains_key(&key) {
+            cards.insert(key.clone(), new_card(root, step, key.as_ref())?);
+        }
+        let capped = capped_reviewer(row.reviewer.as_deref()).map_err(|error| {
+            history_refusal(
+                step,
+                &Unclassified {
+                    id: row.id(),
+                    reviewer: row.reviewer.clone(),
+                    cause: format!("{error:#}"),
+                }
+                .into(),
+            )
+        })?;
+        let mut counted = capped;
+        let mut partless = None;
+        if capped {
+            if row.part.is_none() {
+                partless = Some(recorded_text(root, row).map_or_else(
+                    |_| "unavailable".into(),
+                    |text| card::digest(text.as_bytes()),
+                ));
+            } else {
+                let text =
+                    recorded_text(root, row).map_err(|error| history_refusal(step, &error))?;
+                counted = !same_step_report(
+                    root,
+                    &cards,
+                    &verdicts.reviews,
+                    &card::digest(text.as_bytes()),
+                    row.number,
+                )
+                .map_err(|error| history_refusal(step, &error))?;
+            }
+        }
+        let card = cards.get_mut(&key).unwrap();
+        let mut findings = card.open();
+        let unresolved = row.unresolved();
+        for logged in &row.findings {
+            let status = if unresolved.contains(&logged) {
+                Status::Open
+            } else {
+                resolution_status(logged)
+            };
+            let id = row.key(logged);
+            findings.insert(id.clone(), entry(id, &logged.finding, status));
+        }
+        let findings = findings.into_values().collect();
+        card.append(Round {
+            number: row.number,
+            head: row.head.clone(),
+            counted,
+            partless,
+            findings,
+        })
+        .map_err(|error| {
+            Violation::review_card(
+                relative(root, &card.path),
+                &error,
+                "repair the legacy finding or round in .cm/verdicts.json before migrating it",
+            )
+        })?;
+    }
+    if !cards.contains_key(&pr) {
+        cards.insert(pr.clone(), new_card(root, step, pr.as_ref())?);
+    }
+    Ok((pr, cards))
+}
+
+fn card_findings(
+    block: &mut Block,
+    card: &Card,
+    reviews: &[Recorded],
+    step: &str,
+    number: u32,
+) -> Result<Vec<Entry>, Vec<Violation>> {
+    let Obligations {
+        owed,
+        answerable,
+        mut open,
+    } = card.obligations(&block.head);
+    let violations: Vec<_> = owed
+        .iter()
+        .filter(|id| !block.answers.contains_key(*id))
+        .map(|id| Violation::card_open_unanswered(step, id))
+        .chain(
+            block
+                .answers
+                .keys()
+                .filter(|id| !answerable.contains_key(*id))
+                .map(|id| Violation::card_answer_unknown(step, id)),
+        )
+        .collect();
+    if !violations.is_empty() {
+        return Err(violations);
+    }
+    let mut findings: Vec<_> = block
+        .findings
+        .iter()
+        .map(|finding| {
+            let status = if finding.blocks() {
+                Status::Open
+            } else {
+                Status::Followup
+            };
+            entry(format!("R{number}.{}", finding.id), finding, status)
+        })
+        .collect();
+    for (id, answer) in &block.answers {
+        let mut entry = answerable[id].clone();
+        entry.at.clone_from(&answer.at);
+        entry.status.clone_from(&answer.status);
+        open.insert(id.clone(), entry);
+        if answer.status == Status::Open {
+            let (round, finding) = id.split_once('.').unwrap();
+            let origin = reviews
+                .iter()
+                .find(|review| review.step == step && review.id() == round)
+                .and_then(|review| {
+                    review
+                        .findings
+                        .iter()
+                        .find(|logged| logged.finding.id == finding)
+                });
+            let Some(origin) = origin else {
+                return Err(vec![Violation::review_card(
+                    card.path.display().to_string(),
+                    &anyhow::anyhow!("missing verdict finding {id}"),
+                    "restore the original finding in .cm/verdicts.json",
+                )]);
+            };
+            if origin.blocking {
+                let mut finding = origin.finding.clone();
+                finding.id.clone_from(id);
+                finding.at.clone_from(&answer.at);
+                block.findings.push(finding);
+            }
+        }
+    }
+    findings.extend(open.into_values());
+    Ok(findings)
+}
+
+fn save_record(
+    root: &Path,
+    verdicts: &mut Verdicts,
+    step: &str,
+    cards: &StepCards,
+    report: &Path,
+) -> Result<()> {
+    let changed: Vec<_> = cards.iter().filter(|(_, card)| card.changed()).collect();
+    let mut written = Vec::<&Card>::new();
+    let result: Result<()> = (|| {
+        for (pr, card) in changed {
+            card.write()?;
+            written.push(card);
+            let index = card.index(root, step, pr.as_ref());
+            if let Some(row) = verdicts
+                .cards
+                .iter_mut()
+                .find(|row| row.path() == index.path())
+            {
+                *row = index;
+            } else {
+                verdicts.cards.push(index);
+            }
+        }
+        save(root, verdicts)
+    })();
+    if let Err(mut error) = result {
+        for card in written.into_iter().rev() {
+            if let Err(restore) = card.restore() {
+                error = error.context(format!("restoring {}: {restore:#}", card.path.display()));
+            }
+        }
+        if let Err(remove) = fs::remove_file(report) {
+            error = error.context(format!("removing {}: {remove}", report.display()));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn record(
     host: &dyn Host,
     root: &Path,
@@ -996,7 +1301,7 @@ pub fn record(
         ));
     }
     let shown = report.display().to_string();
-    let block = match fs::read_to_string(report) {
+    let mut block = match fs::read_to_string(report) {
         Err(error) => {
             violations.push(Violation::new(
                 &shown,
@@ -1015,7 +1320,7 @@ pub fn record(
             }
         },
     };
-    let (mut verdicts, rounds) = match load_for_record(root, target) {
+    let mut verdicts = match load_for_write(root, Some(target)) {
         Ok(history) => history,
         Err(error) => {
             violations.push(history_refusal(&full, &error));
@@ -1023,17 +1328,6 @@ pub fn record(
         }
     };
     let pr = step_pr(root, target, part)?;
-    let heads = fix_heads(
-        verdicts
-            .reviews
-            .iter()
-            .filter(|review| review.step == full && review.pr == pr),
-    );
-    let new_pass = block.as_ref().is_some_and(|(block, _)| {
-        block.verdict() == Verdict::FixRequired
-            && !heads.iter().any(|head| same_commit(head, &block.head))
-    });
-    let passes = heads.len() + usize::from(new_pass);
     let number = verdicts
         .reviews
         .iter()
@@ -1080,51 +1374,86 @@ pub fn record(
             ),
         ));
     }
-    if block.is_some() && violations.is_empty() {
-        let capped = match capped_reviewer(reviewer) {
-            Ok(capped) => capped,
-            Err(error) => {
-                return Ok(Outcome::refused(vec![Violation::refuse(
-                    &full,
-                    "review-reviewer",
-                    format!("cannot count review rounds: {error}"),
-                    Next::settled(
-                        "supply `--reviewer <astra|claude>` (or the model's own name, such as `fresh-opus`) with the report",
-                    ),
-                )]));
-            }
+    if !violations.is_empty() {
+        if journal_sound {
+            journal_raises(root, &verdicts)?;
+        }
+        return Ok(Outcome::refused(violations));
+    }
+    let (review, report_text) = block.as_mut().unwrap();
+    let (key, mut cards) = match load_step_cards(root, &full, pr.as_deref(), &verdicts) {
+        Ok(loaded) => loaded,
+        Err(violation) => return Ok(Outcome::refused(vec![violation])),
+    };
+    let capped = match capped_reviewer(reviewer) {
+        Ok(capped) => capped,
+        Err(error) => {
+            return Ok(Outcome::refused(vec![Violation::refuse(
+                &full,
+                "review-reviewer",
+                format!("cannot count review rounds: {error}"),
+                Next::settled(
+                    "supply `--reviewer <astra|claude>` (or the model's own name, such as `fresh-opus`) with the report",
+                ),
+            )]));
+        }
+    };
+    let hash = card::digest(report_text.as_bytes());
+    let counted = capped
+        && match part {
+            Some(_) => match same_step_report(root, &cards, &verdicts.reviews, &hash, number) {
+                Ok(rebound) => !rebound,
+                Err(error) => return Ok(Outcome::refused(vec![history_refusal(&full, &error)])),
+            },
+            None => true,
         };
-        let round = rounds + 1;
-        if capped && round > REVIEW_ROUND_CAP {
-            let mut partless = PartLess::default();
-            partless
-                .unread
-                .extend(verdicts.reviews.iter().filter(|review| {
-                    review.step == full
-                        && review.part.is_none()
-                        && capped_reviewer(review.reviewer.as_deref()).is_ok_and(|capped| capped)
-                }));
-            let again = match (part, &block) {
-                (Some(_), Some((_, text))) => match partless.contains(root, text) {
-                    Ok(again) => again,
-                    Err(error) => {
-                        violations.push(history_refusal(&full, &error));
-                        return Ok(Outcome::refused(violations));
-                    }
-                },
-                _ => false,
-            };
-            let queue = queue_names_step(root, &full);
-            if !again && !matches!(queue, Ok(true)) {
-                return Ok(Outcome::refused(vec![Violation::review_round_cap(
-                    host.prefix(),
-                    &full,
-                    round,
-                    queue.err(),
-                )]));
-            }
+    let round = cards
+        .values()
+        .flat_map(|card| &card.rounds)
+        .filter(|round| round.counted)
+        .count()
+        + usize::from(counted);
+    if counted && round > REVIEW_ROUND_CAP {
+        let queue = queue_names_step(root, &full);
+        if !matches!(queue, Ok(true)) {
+            return Ok(Outcome::refused(vec![Violation::review_round_cap(
+                host.prefix(),
+                &full,
+                round,
+                queue.err(),
+            )]));
         }
     }
+    let card = cards.get_mut(&key).unwrap();
+    let card_rows = match card_findings(review, card, &verdicts.reviews, &full, number) {
+        Ok(rows) => rows,
+        Err(violations) => return Ok(Outcome::refused(violations)),
+    };
+    if let Err(error) = card.append(Round {
+        number,
+        head: review.head.clone(),
+        counted,
+        partless: (counted && part.is_none()).then_some(hash),
+        findings: card_rows,
+    }) {
+        return Ok(Outcome::refused(vec![Violation::review_card(
+            relative(root, &card.path),
+            &error,
+            "correct the report finding or round named in the error",
+        )]));
+    }
+    let card_rel = relative(root, &card.path);
+    let heads = fix_heads(
+        verdicts
+            .reviews
+            .iter()
+            .filter(|review| review.step == full && review.pr == pr),
+    );
+    let new_pass = block.as_ref().is_some_and(|(block, _)| {
+        block.verdict() == Verdict::FixRequired
+            && !heads.iter().any(|head| same_commit(head, &block.head))
+    });
+    let passes = heads.len() + usize::from(new_pass);
     if journal_sound {
         journal_raises(root, &verdicts)?;
     }
@@ -1246,16 +1575,16 @@ pub fn record(
         .findings
         .iter()
         .filter(|logged| logged.blocking)
-        .map(|logged| format!("{id}.{}", logged.finding.id))
+        .map(|logged| recorded.key(logged))
         .collect();
     let followups: Vec<String> = recorded
         .findings
         .iter()
         .filter(|logged| !logged.blocking)
-        .map(|logged| format!("{id}.{}", logged.finding.id))
+        .map(|logged| recorded.key(logged))
         .collect();
     verdicts.reviews.push(recorded);
-    save(root, &verdicts)?;
+    save_record(root, &mut verdicts, &full, &cards, &copy)?;
     let mut body = format!(
         "- report: `{copy_rel}` @{}{}\n",
         block.head,
@@ -1327,6 +1656,7 @@ pub fn record(
     outcome.field("verdict", verdict.to_string());
     outcome.field("head", block.head);
     outcome.field("report", copy_rel);
+    outcome.field("card", card_rel);
     outcome.field("blocking", blocking);
     outcome.field("followups", followups);
     outcome.field("part", part.map(str::to_owned));
@@ -1528,30 +1858,52 @@ fn by_of(root: &Path, text: &str, path: &Path) -> Result<By, String> {
     ))
 }
 
-/// `R<n>.<id>` names one review's finding; a bare `<id>` the step's latest review holding it.
-fn find<'a>(
-    verdicts: &'a mut Verdicts,
+fn find(
+    verdicts: &Verdicts,
     step: Option<&str>,
     id: &str,
-) -> Option<(String, &'a mut Logged)> {
-    let (number, bare) = match id.split_once('.') {
-        Some((review, bare)) => (Some(review.strip_prefix('R')?.parse::<u32>().ok()?), bare),
-        None => (None, id),
+) -> Option<(String, Vec<(usize, usize)>)> {
+    let mut id = id;
+    while let Some((round, rest)) = id.split_once('.')
+        && rest.contains('.')
+        && round
+            .strip_prefix('R')
+            .is_some_and(|number| number.parse::<u32>().is_ok())
+    {
+        id = rest;
+    }
+    let in_step = |review: &&Recorded| step.is_none_or(|step| review.step == step);
+    let key = if id.contains('.') {
+        id.to_owned()
+    } else {
+        verdicts
+            .reviews
+            .iter()
+            .rev()
+            .filter(in_step)
+            .find_map(|review| {
+                review
+                    .findings
+                    .iter()
+                    .find(|logged| logged.finding.id == id)
+                    .map(|logged| review.key(logged))
+            })?
     };
-    let review = verdicts.reviews.iter_mut().rev().find(|review| {
-        step.is_none_or(|step| review.step == step)
-            && number.is_none_or(|number| review.number == number)
-            && review
+    let occurrences: Vec<_> = verdicts
+        .reviews
+        .iter()
+        .enumerate()
+        .filter(|(_, review)| in_step(review))
+        .flat_map(|(i, review)| {
+            review
                 .findings
                 .iter()
-                .any(|logged| logged.finding.id == bare)
-    })?;
-    let key = format!("{}.{bare}", review.id());
-    let logged = review
-        .findings
-        .iter_mut()
-        .find(|logged| logged.finding.id == bare)?;
-    Some((key, logged))
+                .enumerate()
+                .filter(|(_, logged)| review.key(logged) == key)
+                .map(move |(j, _)| (i, j))
+        })
+        .collect();
+    (!occurrences.is_empty()).then_some((key, occurrences))
 }
 
 pub fn resolve(
@@ -1579,7 +1931,7 @@ pub fn resolve(
         }
     };
     let now = host.now();
-    let Some((key, logged)) = find(&mut verdicts, Some(&full), id) else {
+    let Some((key, occurrences)) = find(&verdicts, Some(&full), id) else {
         violations.push(Violation::new(
             &full,
             "finding-unknown",
@@ -1587,14 +1939,28 @@ pub fn resolve(
         ));
         return Ok(Outcome::refused(violations));
     };
-    if !logged.blocking {
+    let blocking: Vec<_> = occurrences
+        .into_iter()
+        .filter(|&(i, j)| verdicts.reviews[i].findings[j].blocking)
+        .collect();
+    if blocking.is_empty() {
         violations.push(Violation::new(
             &full,
             "resolve-not-blocking",
             format!("{key} is a follow-up, not a blocking finding; close it with `cm followups close {key} --by …`"),
         ));
     }
-    if let Some(done) = &logged.resolution {
+    let outstanding: Vec<_> = blocking
+        .iter()
+        .copied()
+        .filter(|&(i, j)| verdicts.reviews[i].findings[j].resolution.is_none())
+        .collect();
+    if let Some(done) = blocking
+        .iter()
+        .rev()
+        .find_map(|&(i, j)| verdicts.reviews[i].findings[j].resolution.as_ref())
+        .filter(|_| outstanding.is_empty())
+    {
         violations.push(Violation::new(
             &full,
             "resolve-done",
@@ -1604,10 +1970,13 @@ pub fn resolve(
     let Some(by) = by.filter(|_| violations.is_empty()) else {
         return Ok(Outcome::refused(violations));
     };
-    logged.resolution = Some(Resolution {
+    let resolution = Resolution {
         at: instant(now),
         by: by.clone(),
-    });
+    };
+    for (i, j) in outstanding {
+        verdicts.reviews[i].findings[j].resolution = Some(resolution.clone());
+    }
     save(root, &verdicts)?;
     let journal = journal_line(
         root,
@@ -1627,7 +1996,7 @@ pub fn resolve(
 
 fn followup_json(review: &Recorded, logged: &Logged) -> Value {
     json!({
-        "id": format!("{}.{}", review.id(), logged.finding.id),
+        "id": review.key(logged),
         "step": review.step,
         "pr": review.pr,
         "head": review.head,
@@ -1691,13 +2060,12 @@ pub fn followups(root: &Path, epoch: bool) -> Result<Outcome> {
                     == *repo
             }) {
                 outcome.line(format!(
-                    "- [ ] `{}` ({}, {}): {} — {}.{}, {} {}",
+                    "- [ ] `{}` ({}, {}): {} — {}, {} {}",
                     logged.finding.at,
                     logged.finding.kind.name(),
                     logged.finding.origin.name(),
                     logged.finding.summary,
-                    review.id(),
-                    logged.finding.id,
+                    review.key(logged),
                     review.step,
                     pr_short(review.pr.as_deref()),
                 ));
@@ -1711,9 +2079,8 @@ pub fn followups(root: &Path, epoch: bool) -> Result<Outcome> {
                 |closed| format!("closed ({})", closed.by),
             );
             outcome.line(format!(
-                "{}.{} {status} {} {} {}/{} {} — {}",
-                review.id(),
-                logged.finding.id,
+                "{} {status} {} {} {}/{} {} — {}",
+                review.key(logged),
                 review.step,
                 pr_short(review.pr.as_deref()),
                 logged.finding.kind.name(),
@@ -1750,9 +2117,9 @@ pub fn close_followup(host: &dyn Host, root: &Path, id: &str, by: &str) -> Resul
         }
     };
     let now = host.now();
-    let Some((key, logged)) = id
+    let Some((key, occurrences)) = id
         .contains('.')
-        .then(|| find(&mut verdicts, None, id))
+        .then(|| find(&verdicts, None, id))
         .flatten()
     else {
         violations.push(Violation::new(
@@ -1762,6 +2129,8 @@ pub fn close_followup(host: &dyn Host, root: &Path, id: &str, by: &str) -> Resul
         ));
         return Ok(Outcome::refused(violations));
     };
+    let (i, j) = occurrences[0];
+    let logged = &mut verdicts.reviews[i].findings[j];
     if logged.blocking {
         violations.push(Violation::new(
             VERDICTS,
@@ -1870,9 +2239,46 @@ pub fn brief(root: &Path, target: &Target) -> Result<Outcome> {
             "No rulings are recorded for {full} (`{rel}` does not exist)."
         )),
     }
+    let unit = root.join(&target.unit);
+    let mut cards = Vec::new();
+    if store::is_unit(&unit)
+        && let Some(step) = store::load_unit(&unit)?
+            .steps
+            .get(target.step.as_deref().unwrap_or_default())
+    {
+        let tracks = if step.parts.is_empty() {
+            vec![&step.track]
+        } else {
+            step.parts.values().collect()
+        };
+        let verdicts = load(root)?;
+        for track in tracks {
+            let pr = Pr::of(track.evidence.pr.as_deref())?;
+            let first = first_pr(&verdicts, &full, &pr)?;
+            let key = pr.or_else(|| first.clone());
+            let mut rel = None;
+            for index in verdicts.cards.iter().filter(|index| index.step == full) {
+                if index.pr()?.or_else(|| first.clone()) == key {
+                    rel = Some(index.path().to_owned());
+                    break;
+                }
+            }
+            let rel = match rel {
+                Some(rel) => rel,
+                None => relative(root, &card::path(root, &full, key.as_ref())?),
+            };
+            if !cards.contains(&rel) {
+                cards.push(rel);
+            }
+        }
+    }
     let mut outcome = Outcome::default();
     outcome.line(text.clone());
+    for card in &cards {
+        outcome.line(format!("Review card: {card}"));
+    }
     outcome.field("brief", text);
+    outcome.field("review_cards", cards);
     outcome.field("kickoff", relative(root, &kickoff));
     outcome.field("scope", scope.is_some().then_some(rel));
     Ok(outcome)
@@ -2199,7 +2605,7 @@ fn review_gap(
             review
                 .unresolved()
                 .into_iter()
-                .map(move |logged| format!("{}.{}", review.id(), logged.finding.id))
+                .map(move |logged| review.key(logged))
         })
         .collect();
     if !open.is_empty() {
@@ -2498,30 +2904,6 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-
-    #[test]
-    fn the_part_less_index_keeps_digests_not_reports() {
-        let dir = tempfile::tempdir().unwrap();
-        let big = "report body\n".repeat(100_000);
-        let mut reviews = Vec::new();
-        for (index, text) in [big.as_str(), "short"].into_iter().enumerate() {
-            fs::write(dir.path().join(format!("r{index}.md")), text).unwrap();
-            let mut review = serde_json::from_value::<Recorded>(serde_json::json!({
-                "number": index + 1, "at": "t", "step": "01-a/u/S1", "head": "abcdef0",
-                "verdict": "accept", "report": format!("r{index}.md"),
-            }))
-            .unwrap();
-            review.reviewer = Some("astra".into());
-            reviews.push(review);
-        }
-        let mut index = PartLess::default();
-        index.unread.extend(reviews.iter());
-        assert!(index.contains(dir.path(), &big).unwrap());
-        assert!(index.contains(dir.path(), "short").unwrap());
-        assert!(!index.contains(dir.path(), "other").unwrap());
-        assert_eq!(index.digests.len(), 2);
-        assert!(index.digests.iter().all(|digest| digest.len() == 32));
-    }
 
     thread_local! {
         pub(super) static HASHES: Cell<usize> = const { Cell::new(0) };

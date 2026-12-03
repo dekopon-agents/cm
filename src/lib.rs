@@ -1,5 +1,6 @@
 pub mod attempt;
 pub mod attention;
+mod card;
 pub mod cli;
 pub mod commands;
 pub mod epoch;

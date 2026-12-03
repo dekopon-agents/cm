@@ -338,6 +338,34 @@ impl Campaign {
         )
     }
 
+    fn report_after_fixes(
+        &self,
+        name: &str,
+        head: &str,
+        findings: &[&str],
+        verdict: &str,
+        fixed: &[(usize, usize)],
+    ) -> PathBuf {
+        let answers: Vec<_> = fixed
+            .iter()
+            .flat_map(|&(round, count)| {
+                (1..=count).map(move |id| {
+                    format!("answer: R{round}.F{id} | src/lib.rs:{id} | fixed at {head}")
+                })
+            })
+            .collect();
+        if answers.is_empty() {
+            return self.report(name, head, findings, verdict);
+        }
+        let block: Vec<_> = findings
+            .iter()
+            .copied()
+            .chain(["confirm:"])
+            .chain(answers.iter().map(String::as_str))
+            .collect();
+        self.report(name, head, &block, verdict)
+    }
+
     fn receipt(&self, dir: &str, head: &str, model: &str, effort: &str) {
         self.receipt_with(dir, head, model, effort, |_| {});
     }
@@ -892,11 +920,12 @@ fn three_fix_required_rounds_with_falling_counts_do_not_block_or_queue() {
     let c = campaign(&host, true);
     let queue = sha256(&c.root.join("OWNER-QUEUE.md"));
     for (round, count) in [3, 2, 1].into_iter().enumerate() {
-        let report = c.report(
+        let report = c.report_after_fixes(
             &format!("r{round}"),
             &format!("{round:08x}"),
             &review_fixture::BLOCKING[..count],
             "FIX REQUIRED",
+            &[(round, if round == 0 { 0 } else { count + 1 })],
         );
         let recorded = record(&host, &c, &report, "astra");
         assert!(recorded.ok(), "{:?}", recorded.violations);
@@ -920,11 +949,12 @@ fn rising_counts_request_a_fresh_reader_until_one_is_recorded() {
         "FIX REQUIRED",
     );
     assert!(record(&host, &c, &first, "astra").ok());
-    let rise = c.report(
+    let rise = c.report_after_fixes(
         "rise",
         "bbbbbbb2",
         &review_fixture::BLOCKING[..2],
         "FIX REQUIRED",
+        &[(1, 1)],
     );
     let recorded = record(&host, &c, &rise, "astra");
     assert_eq!(recorded.fields["converging"], false);
@@ -946,11 +976,12 @@ fn rising_counts_request_a_fresh_reader_until_one_is_recorded() {
             == &format!("1. fresh reader {STEP}: independent Opus, high effort — `{command}`")));
     }
     // Another pass by the original reviewer does not substitute for an independent read.
-    let falling = c.report(
+    let falling = c.report_after_fixes(
         "falling",
         "ccccccc3",
         &review_fixture::BLOCKING[..1],
         "FIX REQUIRED",
+        &[(2, 2)],
     );
     assert!(record(&host, &c, &falling, "astra").ok());
     assert_eq!(
@@ -961,7 +992,7 @@ fn rising_counts_request_a_fresh_reader_until_one_is_recorded() {
         1
     );
     file_review_question(&host, &c, STEP);
-    let fresh = c.report("fresh", "ddddddd4", &[], "ACCEPT");
+    let fresh = c.report_after_fixes("fresh", "ddddddd4", &[], "ACCEPT", &[(3, 1)]);
     assert!(record(&host, &c, &fresh, "fresh-opus").ok());
     assert_eq!(
         plan::next(&c.root, None, None).unwrap().fields["fresh_readers"],
@@ -975,11 +1006,12 @@ fn a_pr_open_stale_pin_stays_visible_with_a_pending_fresh_review() {
     let c = campaign(&host, true);
     let stale = review_fixture::stale_pin(&c.root, STEP);
     for count in 1..=2 {
-        let report = c.report(
+        let report = c.report_after_fixes(
             &format!("r{count}"),
             &format!("{count:08x}"),
             &review_fixture::BLOCKING[..count],
             "FIX REQUIRED",
+            &[(1, count - 1)],
         );
         assert!(record(&host, &c, &report, "astra").ok());
     }
@@ -1030,11 +1062,12 @@ fn a_step_without_a_pr_still_requests_a_fresh_reader() {
     let host = at("2026-10-25T06:00:00Z");
     let c = campaign(&host, false);
     for count in 1..=2 {
-        let report = c.report(
+        let report = c.report_after_fixes(
             &format!("r{count}"),
             &format!("{count:08x}"),
             &review_fixture::BLOCKING[..count],
             "FIX REQUIRED",
+            &[(1, count - 1)],
         );
         assert!(record(&host, &c, &report, "astra").ok());
     }
@@ -1058,11 +1091,17 @@ fn a_failing_fresh_read_queues_the_owner_without_replacing_an_unrelated_block() 
     let c = campaign(&host, true);
     for cycle in 0..2 {
         for count in 1..=2 {
-            let report = c.report(
+            let fixed = match (cycle, count) {
+                (0, 1) => vec![],
+                (1, 1) => vec![(2, 2), (3, 3)],
+                _ => vec![(cycle * 3 + 1, 1)],
+            };
+            let report = c.report_after_fixes(
                 &format!("normal{cycle}-{count}"),
                 &format!("{cycle:07x}{count}"),
                 &review_fixture::BLOCKING[..count],
                 "FIX REQUIRED",
+                &fixed,
             );
             assert!(record(&host, &c, &report, "astra").ok());
         }
@@ -1084,11 +1123,12 @@ fn a_failing_fresh_read_queues_the_owner_without_replacing_an_unrelated_block() 
         let before = store::load_unit(&c.root.join("01-a/u")).unwrap().steps["S1"]
             .track
             .clone();
-        let report = c.report(
+        let report = c.report_after_fixes(
             &format!("fresh{cycle}"),
             &format!("{cycle:07x}2"),
             &review_fixture::BLOCKING,
             "FIX REQUIRED",
+            &[(cycle * 3 + 1, 1)],
         );
         let recorded = record(&host, &c, &report, "fresh-opus");
         assert!(recorded.ok(), "{:?}", recorded.violations);
@@ -1145,22 +1185,24 @@ fn a_fresh_read_without_a_pending_request_uses_the_previous_report() {
         plan::next(&c.root, None, None).unwrap().fields["fresh_readers"],
         serde_json::json!([])
     );
-    let fresh = c.report(
+    let fresh = c.report_after_fixes(
         "fresh",
         "bbbbbbb2",
         &review_fixture::BLOCKING[..2],
         "FIX REQUIRED",
+        &[(1, 1)],
     );
     let recorded = record(&host, &c, &fresh, "fresh-opus");
     assert!(recorded.ok(), "{:?}", recorded.violations);
     assert_eq!(recorded.fields["converging"], false);
     assert_eq!(recorded.fields["blocked"], true);
     assert_eq!(recorded.fields["owner_queue"], 1);
-    let again = c.report(
+    let again = c.report_after_fixes(
         "fresh-again",
         "ccccccc3",
         &review_fixture::BLOCKING,
         "FIX REQUIRED",
+        &[(2, 2)],
     );
     let duplicate_escalation = record(&host, &c, &again, "fresh-opus");
     assert!(
@@ -1190,8 +1232,16 @@ fn fresh_read_baselines_use_the_head_maximum_in_either_recording_order() {
                 );
                 assert!(record(&host, &c, &older, "gpt-other").ok());
                 if pending {
-                    for (reviewer, head) in [("sol", "aaaaaaa0"), ("terra", "bbbbbbb0")] {
-                        let report = c.report(&format!("initial-{reviewer}"), head, &[], "ACCEPT");
+                    for (reviewer, head, fixed) in
+                        [("sol", "aaaaaaa0", 3), ("terra", "bbbbbbb0", 0)]
+                    {
+                        let report = c.report_after_fixes(
+                            &format!("initial-{reviewer}"),
+                            head,
+                            &[],
+                            "ACCEPT",
+                            &[(1, fixed)],
+                        );
                         assert!(record(&host, &c, &report, reviewer).ok());
                     }
                 }
@@ -1200,11 +1250,12 @@ fn fresh_read_baselines_use_the_head_maximum_in_either_recording_order() {
                     reports.reverse();
                 }
                 for (reviewer, count) in reports {
-                    let report = c.report(
+                    let report = c.report_after_fixes(
                         reviewer,
                         "ccccccc1",
                         &review_fixture::BLOCKING[..count],
                         "FIX REQUIRED",
+                        &[(1, if pending { 0 } else { 3 })],
                     );
                     assert!(record(&host, &c, &report, reviewer).ok());
                 }
@@ -1215,11 +1266,14 @@ fn fresh_read_baselines_use_the_head_maximum_in_either_recording_order() {
                         .len(),
                     usize::from(pending)
                 );
-                let fresh = c.report(
+                let first = if pending { 4 } else { 2 };
+                let first_count = if reverse { 2 } else { 1 };
+                let fresh = c.report_after_fixes(
                     "fresh",
                     "ddddddd2",
                     &review_fixture::BLOCKING[..fresh_count],
                     "FIX REQUIRED",
+                    &[(first, first_count), (first + 1, 3 - first_count)],
                 );
                 let recorded = record(&host, &c, &fresh, "fresh-opus");
                 assert!(recorded.ok(), "{:?}", recorded.violations);
@@ -1274,19 +1328,26 @@ fn a_fresh_round_compares_with_its_trigger_and_each_block_queues_the_owner() {
     let c = campaign(&host, true);
     for cycle in 0..2 {
         for count in 1..=2 {
-            let report = c.report(
+            let fixed = match (cycle, count) {
+                (0, 1) => vec![],
+                (1, 1) => vec![(2, 2), (3, 3)],
+                _ => vec![(cycle * 3 + 1, 1)],
+            };
+            let report = c.report_after_fixes(
                 &format!("normal{cycle}-{count}"),
                 &format!("{cycle:07x}{count}"),
                 &review_fixture::BLOCKING[..count],
                 "FIX REQUIRED",
+                &fixed,
             );
             assert!(record(&host, &c, &report, "sol").ok());
         }
-        let report = c.report(
+        let report = c.report_after_fixes(
             &format!("fresh{cycle}"),
             &format!("{cycle:07x}2"),
             &review_fixture::BLOCKING,
             "FIX REQUIRED",
+            &[(cycle * 3 + 1, 1)],
         );
         let recorded = record(&host, &c, &report, "fresh-opus");
         assert!(recorded.ok(), "{:?}", recorded.violations);
@@ -1328,20 +1389,22 @@ fn a_refused_owner_queue_escalation_leaves_no_orphan_report() {
         "FIX REQUIRED",
     );
     assert!(record(&host, &c, &first, "astra").ok());
-    let rise = c.report(
+    let rise = c.report_after_fixes(
         "rise",
         "bbbbbbb2",
         &review_fixture::BLOCKING[..2],
         "FIX REQUIRED",
+        &[(1, 1)],
     );
     assert!(record(&host, &c, &rise, "astra").ok());
     let resume = fs::read_to_string(c.root.join("RESUME.md")).unwrap();
     fs::write(c.root.join("RESUME.md"), "Missing banner.\n").unwrap();
-    let report = c.report(
+    let report = c.report_after_fixes(
         "fresh",
         "bbbbbbb2",
         &review_fixture::BLOCKING,
         "FIX REQUIRED",
+        &[(1, 1)],
     );
     let refused = record(&host, &c, &report, "fresh-opus");
     assert_eq!(rules(&refused), vec!["resume-banner"]);
@@ -1368,28 +1431,30 @@ fn counts_compare_the_same_reviewer_and_pr_and_include_accepted_rounds() {
         "FIX REQUIRED",
     );
     assert!(record(&host, &c, &first, "astra").ok());
-    let other = c.report(
+    let other = c.report_after_fixes(
         "other",
         "bbbbbbb2",
         &review_fixture::BLOCKING,
         "FIX REQUIRED",
+        &[(1, 1)],
     );
     assert_eq!(
         record(&host, &c, &other, "claude").fields["converging"],
         true
     );
-    let equal = c.report(
+    let equal = c.report_after_fixes(
         "equal",
         "ccccccc3",
         &review_fixture::BLOCKING[..1],
         "FIX REQUIRED",
+        &[(2, 3)],
     );
     assert_eq!(
         record(&host, &c, &equal, "astra").fields["converging"],
         true
     );
     file_review_question(&host, &c, STEP);
-    let accepted = c.report("accepted", "ddddddd4", &[], "ACCEPT");
+    let accepted = c.report_after_fixes("accepted", "ddddddd4", &[], "ACCEPT", &[(3, 1)]);
     assert!(record(&host, &c, &accepted, "astra").ok());
     let returned = c.report(
         "returned",
@@ -1480,17 +1545,18 @@ fn part_rounds_use_the_parts_pr_and_do_not_mix_counts() {
     assert_eq!(rules(&unknown), vec!["part-unknown"]);
     assert_eq!(sha256(&c.root.join(".cm/verdicts.json")), before);
     file_review_question(&host, &c, STEP);
-    for (part, count, round, converging) in [
-        ("-one", 1, 1, true),
-        ("two", 3, 1, true),
-        ("-one", 2, 2, false),
-        ("two", 2, 2, true),
+    for (part, count, round, converging, fixed) in [
+        ("-one", 1, 1, true, (0, 0)),
+        ("two", 3, 1, true, (0, 0)),
+        ("-one", 2, 2, false, (1, 1)),
+        ("two", 2, 2, true, (2, 3)),
     ] {
-        let report = c.report(
+        let report = c.report_after_fixes(
             &format!("{part}{round}"),
             &format!("{round:07x}{}", if part == "-one" { "a" } else { "b" }),
             &review_fixture::BLOCKING[..count],
             "FIX REQUIRED",
+            &[fixed],
         );
         let recorded = verdict::record(
             &host,
@@ -1528,7 +1594,7 @@ fn part_rounds_use_the_parts_pr_and_do_not_mix_counts() {
     )
     .unwrap();
     assert_eq!(rules(&duplicate), vec!["review-duplicate"]);
-    let report = c.report("cli-part", "ccccccc3", &[], "ACCEPT");
+    let report = c.report_after_fixes("cli-part", "ccccccc3", &[], "ACCEPT", &[(3, 2)]);
     let command = next.fields["fresh_readers"][0]["command"]
         .as_str()
         .unwrap()
@@ -1579,11 +1645,17 @@ fn the_fix_pass_cap_ignores_accepts_second_reviewers_and_earlier_prs() {
     commands::write_unit(&c.root.join("01-a/u"), &unit).unwrap();
     for round in 1..=10 {
         for (kind, count) in [("astra", 1), ("claude", 2)] {
-            let report = c.report(
+            let fixed = if round == 1 {
+                vec![]
+            } else {
+                vec![(2 * round - 2, 1), (2 * round - 1, 2)]
+            };
+            let report = c.report_after_fixes(
                 &format!("{kind}{round}"),
                 &format!("{round:040x}"),
                 &review_fixture::BLOCKING[..count],
                 "FIX REQUIRED",
+                &fixed,
             );
             let recorded = record(&host, &c, &report, kind);
             assert!(recorded.ok(), "{:?}", recorded.violations);
@@ -1591,11 +1663,17 @@ fn the_fix_pass_cap_ignores_accepts_second_reviewers_and_earlier_prs() {
         }
     }
     for round in 1..=11 {
-        let report = c.report(
+        let fixed = if round == 1 {
+            vec![(20, 1), (21, 2)]
+        } else {
+            vec![]
+        };
+        let report = c.report_after_fixes(
             &format!("accept{round}"),
             &format!("{round:039x}a"),
             &[],
             "ACCEPT",
+            &fixed,
         );
         let accepted = record(&host, &c, &report, "astra");
         assert!(accepted.ok(), "{:?}", accepted.violations);
@@ -1635,11 +1713,12 @@ fn fresh_reader_items_stop_when_the_step_is_merged() {
     let host = at("2026-10-25T06:00:00Z");
     let c = campaign(&host, true);
     for count in 1..=2 {
-        let report = c.report(
+        let report = c.report_after_fixes(
             &format!("r{count}"),
             &format!("{count:08x}"),
             &review_fixture::BLOCKING[..count],
             "FIX REQUIRED",
+            &[(1, count - 1)],
         );
         assert!(record(&host, &c, &report, "astra").ok());
     }
@@ -2919,11 +2998,22 @@ fn claude_accept(host: &Fake, c: &Campaign, head: &str) {
 /// The stamp's gate at the head of a Codex-built PR: Astra's receipted ACCEPT and a Claude
 /// reviewer's, the family that did not write it.
 fn accepted(host: &Fake, c: &Campaign) {
+    accepted_after_fixes(host, c, &[]);
+}
+
+fn accepted_after_fixes(host: &Fake, c: &Campaign, fixed: &[(usize, usize)]) {
     let head = c.head();
-    let accept = c.report("astra-review-7", &head, &[], "ACCEPT");
+    let accept = c.report_after_fixes("astra-review-7", &head, &[], "ACCEPT", fixed);
     c.receipt("astra-review-7", &head, "gpt-6-astra", "xhigh");
     assert!(record(host, c, &accept, "astra").ok());
-    claude_accept(host, c, &head);
+    if fixed.is_empty() {
+        claude_accept(host, c, &head);
+    } else {
+        let claude = c.report_after_fixes("new-claude", &head, &[], "ACCEPT", fixed);
+        let text = fs::read_to_string(&claude).unwrap();
+        fs::write(&claude, text.replacen("Prose.", "Claude read in full.", 1)).unwrap();
+        assert!(record(host, c, &claude, "claude").ok());
+    }
     let fix = Declaration {
         lane: Some(Lane::Coordinator),
         work: cm::state::Work::Study,
@@ -4237,7 +4327,7 @@ fn review_owed_and_merge_ready_follow_the_observed_head_and_its_verdicts() {
     let seen: serde_json::Value = store::read_json(&plan::pulls_path(&c.root)).unwrap();
     assert_eq!(seen[PR]["ci_green"], true);
     assert_eq!(owed(&c, Some(&forge)), std::slice::from_ref(&brief));
-    accepted(&host, &c);
+    accepted_after_fixes(&host, &c, &[(1, 1)]);
     let next = plan::next_with(&c.root, None, None, host.now(), Some(&forge)).unwrap();
     let ready = next.fields["actionable"]
         .as_array()
@@ -4940,7 +5030,10 @@ fn reviewer_classification_is_required_for_history_and_incoming_records() {
             if history {
                 let mut verdicts = verdict::load(&c.root).unwrap();
                 verdicts.reviews[2].reviewer = reviewer.map(str::to_owned);
-                store::write_json(&path, &verdicts).unwrap();
+                let mut legacy = serde_json::to_value(&verdicts).unwrap();
+                legacy.as_object_mut().unwrap().remove("cards");
+                store::write_json(&path, &legacy).unwrap();
+                fs::remove_file(c.root.join(STEP).join("evidence/reviews/card-o~r-7.md")).unwrap();
             }
             if capped.is_none() {
                 file_review_question(&host, &c, STEP);
@@ -4972,7 +5065,7 @@ fn reviewer_classification_is_required_for_history_and_incoming_records() {
                     fs::read_dir(c.root.join(STEP).join("evidence/reviews"))
                         .unwrap()
                         .count(),
-                    3
+                    if history { 3 } else { 4 }
                 );
                 if capped == Some(true) {
                     file_review_question(&host, &c, STEP);
@@ -5152,7 +5245,7 @@ fn the_built_cm_refuses_cap_raise_and_a_fourth_review_after_the_ledger_is_delete
 }
 
 #[test]
-fn only_a_report_copy_that_decides_the_count_must_be_readable() {
+fn the_card_count_survives_a_missing_report_copy() {
     let host = at("2026-10-25T06:00:00Z");
     let c = campaign(&host, true);
     let sol = c.report("sol", "00000000", &[], "ACCEPT");
@@ -5205,9 +5298,7 @@ fn only_a_report_copy_that_decides_the_count_must_be_readable() {
         Some("one"),
     )
     .unwrap();
-    assert_eq!(rules(&outcome), ["review-history-unreadable"]);
-    let next = format!("{:?}", outcome.violations[0].next);
-    assert!(next.contains("R1-astra.md"), "{next}");
+    assert_eq!(rules(&outcome), ["review-round-cap"]);
 }
 
 #[test]
@@ -5251,19 +5342,26 @@ fn ten_passes(host: &Fake, c: &Campaign, step: &store::Target) {
     let full = format!("{}/{}", step.unit, step.step.as_deref().unwrap());
     file_review_question(host, c, &full);
     for round in 1..=10 {
-        let report = c.report(
+        let report = c.report_after_fixes(
             &format!("{}-p{round}", step.step.as_deref().unwrap()),
             &format!("{round:040x}"),
             &review_fixture::BLOCKING[..1],
             "FIX REQUIRED",
+            &[(round - 1, usize::from(round > 1))],
         );
         let recorded = verdict::record(host, &c.root, step, &report, Some("astra"), None).unwrap();
         assert!(recorded.ok(), "{:?}", recorded.violations);
     }
 }
 
-fn fix_pass(host: &Fake, c: &Campaign, name: &str, head: &str) -> Outcome {
-    let report = c.report(name, head, &review_fixture::BLOCKING[..1], "FIX REQUIRED");
+fn fix_pass(host: &Fake, c: &Campaign, name: &str, head: &str, previous: usize) -> Outcome {
+    let report = c.report_after_fixes(
+        name,
+        head,
+        &review_fixture::BLOCKING[..1],
+        "FIX REQUIRED",
+        &[(previous, usize::from(previous > 0))],
+    );
     record(host, c, &report, "astra")
 }
 
@@ -5321,7 +5419,7 @@ fn the_cap_of_ten_refuses_the_eleventh_fix_pass_without_a_raise() {
     let host = at("2026-10-25T06:00:00Z");
     let c = campaign(&host, true);
     ten_passes(&host, &c, &target());
-    let refused = fix_pass(&host, &c, "eleventh", "bbbbbbb1");
+    let refused = fix_pass(&host, &c, "eleventh", "bbbbbbb1", 10);
     assert_eq!(rules(&refused), vec!["review-cap"]);
     assert!(
         refused.violations[0]
@@ -5339,10 +5437,10 @@ fn a_raise_of_one_lets_the_eleventh_pass_record_and_refuses_the_twelfth() {
     let raised = verdict::cap_raise(&host, &c.root, &target(), 1, &ruling).unwrap();
     assert!(raised.ok(), "{:?}", raised.violations);
     assert_eq!(raised.fields["cap"], 11);
-    let eleventh = fix_pass(&host, &c, "eleventh", "bbbbbbb1");
+    let eleventh = fix_pass(&host, &c, "eleventh", "bbbbbbb1", 10);
     assert!(eleventh.ok(), "{:?}", eleventh.violations);
     assert_eq!(eleventh.fields["passes"], 11);
-    let twelfth = fix_pass(&host, &c, "twelfth", "bbbbbbb2");
+    let twelfth = fix_pass(&host, &c, "twelfth", "bbbbbbb2", 11);
     assert_eq!(rules(&twelfth), vec!["review-cap"]);
     assert!(twelfth.violations[0].message.contains("session cap of 11"));
 }
@@ -5365,7 +5463,7 @@ fn a_missing_or_uncommitted_ruling_raises_nothing() {
     assert_eq!(rules(&edited), vec!["cap-ruling"]);
     assert!(verdict::load(&c.root).unwrap().cap_raises.is_empty());
     assert_eq!(
-        rules(&fix_pass(&host, &c, "eleventh", "bbbbbbb1")),
+        rules(&fix_pass(&host, &c, "eleventh", "bbbbbbb1", 10)),
         vec!["review-cap"]
     );
 }
@@ -5437,11 +5535,12 @@ fn a_raise_leaves_another_steps_cap_at_ten() {
             .ok()
     );
     ten_passes(&host, &c, &second);
-    let report = c.report(
+    let report = c.report_after_fixes(
         "s2-eleventh",
         "bbbbbbb1",
         &review_fixture::BLOCKING[..1],
         "FIX REQUIRED",
+        &[(10, 1)],
     );
     let refused = verdict::record(&host, &c.root, &second, &report, Some("astra"), None).unwrap();
     assert_eq!(rules(&refused), vec!["review-cap"]);
@@ -5492,11 +5591,11 @@ fn raises_add_up_and_each_is_saved_and_journaled() {
         );
     }
     for (round, head) in [(11, "bbbbbbb1"), (12, "bbbbbbb2"), (13, "bbbbbbb3")] {
-        let recorded = fix_pass(&host, &c, &format!("pass-{round}"), head);
+        let recorded = fix_pass(&host, &c, &format!("pass-{round}"), head, round - 1);
         assert!(recorded.ok(), "{:?}", recorded.violations);
         assert_eq!(recorded.fields["passes"], round);
     }
-    let refused = fix_pass(&host, &c, "pass-14", "bbbbbbb4");
+    let refused = fix_pass(&host, &c, "pass-14", "bbbbbbb4", 13);
     assert_eq!(rules(&refused), vec!["review-cap"]);
     assert!(
         refused.violations[0].message.starts_with(
@@ -5620,7 +5719,7 @@ fn a_ruling_named_with_a_line_break_raises_nothing() {
         assert!(verdict::load(&c.root).unwrap().cap_raises.is_empty());
         assert_eq!(journal(&c), before);
     }
-    let after = fix_pass(&host, &c, "after", "bbbbbbb1");
+    let after = fix_pass(&host, &c, "after", "bbbbbbb1", 0);
     assert!(after.ok(), "{:?}", after.violations);
 }
 
@@ -5636,11 +5735,12 @@ fn a_raise_whose_journal_write_failed_is_journaled_before_it_counts() {
     assert_eq!(verdict::load(&c.root).unwrap().cap_raises.len(), 1);
     assert!(!journal(&c).contains("review cap-raise"));
     assert!(verdict::cap_raise(&host, &c.root, &target(), 1, &first).is_err());
-    let eleventh = c.report(
+    let eleventh = c.report_after_fixes(
         "eleventh",
         "bbbbbbb1",
         &review_fixture::BLOCKING[..1],
         "FIX REQUIRED",
+        &[(10, 1)],
     );
     assert!(verdict::record(&host, &c.root, &target(), &eleventh, Some("astra"), None).is_err());
     assert_eq!(verdict::load(&c.root).unwrap().reviews.len(), 10);
