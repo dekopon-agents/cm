@@ -463,6 +463,8 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
             "review",
             "--launch",
             "launch-1",
+            "--card",
+            "card-1",
             "--worktree",
             w,
             "--reap",
@@ -499,7 +501,11 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
             "accept",
         ],
     );
-    assert!(text(&out).1.contains("stale:"), "{:?}", text(&out));
+    assert!(
+        text(&out).1.lines().any(|l| l.starts_with("stale: ")),
+        "{:?}",
+        text(&out)
+    );
     assert_eq!(api.requests().len(), 1);
     let out = cm(
         &api.url,
@@ -563,4 +569,388 @@ fn a_hand_claim_records_its_start_under_the_work_token_first() {
     let seen = api.requests();
     assert_eq!(seen[0].path, "/v1/epochs/demo/lanes/lane-a/starts");
     assert_eq!(seen[1].json()["launch"], seen[0].json()["launch"]);
+}
+
+#[test]
+fn epoch_apply_sends_the_committed_table_and_never_a_local_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let committed = LANES.replace(
+        "after = []",
+        r#"after = [[{ name = "review", lane = "review" }]]"#,
+    );
+    let work = repository(
+        dir.path(),
+        &[
+            ("epochs/demo.toml", committed.as_str()),
+            ("recipes/frame.md", "{{card}}\n"),
+            ("recipes/rubric.toml", "rows\n"),
+        ],
+    );
+    std::fs::write(work.join("epochs/demo.toml"), LANES).unwrap();
+    let tokens = dir.path().join("tokens");
+    for scope in ["plan", "admin"] {
+        token(&tokens, "demo", scope, None);
+    }
+    let api = StandIn::start(|req, _| {
+        let path = req.path.as_str();
+        if req.method == "PUT" && path.starts_with("/v1/revisions/") {
+            let name = path.trim_start_matches("/v1/revisions/");
+            (200, json!({"reference": format!("cmrn::{name}@x"), "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string())
+        } else {
+            (
+                200,
+                json!({"epoch": "demo", "lanes": ["lane-a"]}).to_string(),
+            )
+        }
+    });
+    let table = work.join("epochs/demo.toml");
+    let out = cm(
+        &api.url,
+        &tokens,
+        &["--epoch", "demo", "epoch", "apply", table.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let applied = api.requests().last().unwrap().json();
+    assert_eq!(
+        applied["lanes"][0]["lane"]["after"][0][0]["lane"], "review",
+        "the table HEAD holds, with its review"
+    );
+}
+
+#[test]
+fn a_worktree_claim_without_its_card_is_refused_before_any_call() {
+    let api = StandIn::start(|_, _| (409, problem("nothing_claimable", "nothing")));
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    for launch in [&["--launch", "l1"][..], &[][..]] {
+        let mut args = vec![
+            "--epoch",
+            "demo",
+            "claim",
+            "--lane",
+            "lane-a",
+            "--worktree",
+            work.to_str().unwrap(),
+        ];
+        args.extend_from_slice(launch);
+        let out = cm(&api.url, &tokens, &args);
+        assert!(!out.status.success());
+        assert!(text(&out).1.contains("--card"), "{:?}", text(&out));
+    }
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn a_gateway_page_or_an_empty_5xx_is_sent_again_like_any_5xx() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("recipes/frame.md", "{{card}}\n")]);
+    let at = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "admin", None);
+    let api = StandIn::start(|req, n| {
+        match n {
+        0 => (502, "<html><body>Bad Gateway</body></html>".to_owned()),
+        1 => (503, String::new()),
+        _ => (200, json!({"reference": "cmrn::template/frame@x", "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string()),
+    }
+    });
+    let file = work.join("recipes/frame.md");
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch",
+            "demo",
+            "revision",
+            "accept",
+            "--kind",
+            "template",
+            "--id",
+            "frame",
+            "--file",
+            file.to_str().unwrap(),
+            "--at",
+            &at,
+            "--first",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let seen = api.requests();
+    assert_eq!(seen.len(), 3);
+    assert!(seen.iter().all(|r| r.body == seen[0].body));
+    assert!(text(&out).1.contains("502"), "{:?}", text(&out));
+}
+
+/// A gate card claimed into a fresh worktree with `--reap target`, and a `target/` there.
+fn gate_claimed(dir: &std::path::Path) -> (StandIn, std::path::PathBuf, std::path::PathBuf) {
+    let work = repository(dir, &[(".gitignore", "/target/\n"), ("src.txt", "a\n")]);
+    let judged = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.join("tokens");
+    token(&tokens, "demo", "work", Some("review"));
+    let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
+        "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review it.\n", "pins": [],
+        "judges": {"kind": "commit", "commit": judged}});
+    let api = StandIn::start(move |req, _| {
+        match req.path.ends_with("/claims") {
+        true => (200, reply.to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept"}}).to_string()),
+    }
+    });
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch",
+            "demo",
+            "claim",
+            "--lane",
+            "review",
+            "--launch",
+            "launch-1",
+            "--card",
+            "card-1",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--reap",
+            "target",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::create_dir_all(work.join("target/debug")).unwrap();
+    (api, work, tokens)
+}
+
+#[test]
+fn cleanup_deletes_nothing_when_it_cannot_tell_whether_a_build_runs() {
+    for (pgrep, lsof) in [("exit 3", "exit 0"), ("echo 1", "exit 1")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens) = gate_claimed(dir.path());
+        let bin = dir.path().join("bin");
+        tool(&bin, "pgrep", pgrep);
+        tool(&bin, "lsof", lsof);
+        let out = cm_with_path(
+            &api.url,
+            &tokens,
+            &bin,
+            &[
+                "verdict",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--verdict",
+                "accept",
+            ],
+        );
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert!(
+            text(&out)
+                .1
+                .lines()
+                .any(|l| l.starts_with("reap-skipped: could not tell")),
+            "{pgrep}: {:?}",
+            text(&out)
+        );
+        assert!(
+            work.join("target/debug").exists(),
+            "{pgrep}: target was deleted"
+        );
+        assert_eq!(api.requests().len(), 2, "the verdict is still sent");
+    }
+}
+
+#[test]
+fn the_runner_releases_a_worktree_claim_with_its_own_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens) = gate_claimed(dir.path());
+    std::fs::remove_file(tokens.join("demo/review.jwt")).unwrap();
+    token(&tokens, "demo", "run", None);
+    let w = work.to_str().unwrap();
+    let release = |launch: &str| {
+        cm(
+            &api.url,
+            &tokens,
+            &[
+                "release",
+                "--worktree",
+                w,
+                "--launch",
+                launch,
+                "--run",
+                "--reason",
+                "the runner gives back what it started",
+            ],
+        )
+    };
+    let out = release("launch-2");
+    assert!(text(&out).1.starts_with("stale:"), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), 1);
+    let out = release("launch-1");
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests()[1].clone();
+    assert_eq!(sent.path, "/v1/epochs/demo/claims/claim-1/release");
+    let run = std::fs::read_to_string(tokens.join("demo/run.jwt")).unwrap();
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {}", run.trim()).as_str())
+    );
+}
+
+/// A stand-in that hands out work card `card-1` at `base` and takes any report.
+fn work_api(base: &str) -> StandIn {
+    let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1",
+        "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Do the work.\n",
+        "pins": [{"reference": format!("cmrn::card/card-1@{base}"), "hash": "00"}]});
+    StandIn::start(move |req, _| {
+        match req.path.ends_with("/claims") {
+        true => (200, reply.to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1", "submission": 1}}).to_string()),
+    }
+    })
+}
+
+fn claim_work(
+    api: &StandIn,
+    tokens: &std::path::Path,
+    work: &std::path::Path,
+    more: &[&str],
+) -> std::process::Output {
+    let mut args = vec![
+        "--epoch",
+        "demo",
+        "claim",
+        "--lane",
+        "lane-a",
+        "--launch",
+        "launch-1",
+        "--card",
+        "card-1",
+        "--worktree",
+        work.to_str().unwrap(),
+    ];
+    args.extend_from_slice(more);
+    cm(&api.url, tokens, &args)
+}
+
+#[test]
+fn a_reused_worktree_keeps_the_card_branch_and_its_unpushed_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["checkout", "-q", "-b", "card/card-1"]);
+    std::fs::write(work.join("src.txt"), "earlier work\n").unwrap();
+    sh(
+        &work,
+        &["commit", "-q", "-am", "earlier work, never pushed"],
+    );
+    let earlier = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["checkout", "-q", "--detach", "main"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&work, &["branch", "--show-current"]), "card/card-1");
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), earlier);
+
+    sh(&work, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(work.join("src.txt"), "someone else's work\n").unwrap();
+    sh(&work, &["commit", "-q", "-am", "pushed elsewhere"]);
+    sh(
+        &work,
+        &["push", "-q", "origin", "HEAD:refs/heads/card/card-1"],
+    );
+    sh(&work, &["checkout", "-q", "--detach", "main"]);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(
+        !out.status.success(),
+        "a branch that cannot fast-forward is not reset"
+    );
+    assert!(
+        text(&out).1.contains("claim claim-1 of launch launch-1"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(sh(&work, &["rev-parse", "card/card-1"]), earlier);
+    assert!(
+        api.requests()
+            .last()
+            .unwrap()
+            .path
+            .ends_with("/claims/claim-1/release")
+    );
+}
+
+#[test]
+fn a_layout_failure_gives_the_claim_back_and_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(work.join(".cm/packet.md")).unwrap();
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains("claim claim-1 of launch launch-1"),
+        "{:?}",
+        text(&out)
+    );
+    let seen = api.requests();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].path, "/v1/epochs/demo/claims/claim-1/release");
+}
+
+#[test]
+fn a_worktree_submits_a_named_commit_only_once_origin_main_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("src.txt"), "local only\n").unwrap();
+    sh(&work, &["commit", "-q", "-am", "local only"]);
+    let local = sh(&work, &["rev-parse", "HEAD"]);
+    let w = work.to_str().unwrap();
+    let submit = |commit: &str| {
+        cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-1",
+                "--commit",
+                commit,
+            ],
+        )
+    };
+    let out = submit(&local);
+    assert!(
+        text(&out).1.contains("not on origin/main"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.requests().len(), 1);
+    let out = submit("origin/main");
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests()[1].json();
+    assert_eq!(sent["revision"]["commit"], base.as_str());
 }

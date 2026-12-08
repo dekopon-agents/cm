@@ -93,7 +93,7 @@ enum Command {
     /// The worker cannot go on: files a bug card the card waits on (work token).
     Ask(work::CloseArgs),
     /// Give the card back (work token, or run for a claim it started).
-    Release(work::CloseArgs),
+    Release(work::ReleaseArgs),
     /// Write a child card under a bug or carding card's claim (work token).
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
@@ -472,8 +472,8 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Submit(args) => work::submit(&ctx, args).await,
         Command::Verdict(args) => work::verdict(&ctx, args).await,
         Command::BugResult(args) => work::bug_result(&ctx, args).await,
-        Command::Ask(args) => work::close(&ctx, args, work::Closing::Ask).await,
-        Command::Release(args) => work::close(&ctx, args, work::Closing::Release).await,
+        Command::Ask(args) => work::close(&ctx, work::Closing::Ask(args)).await,
+        Command::Release(args) => work::close(&ctx, work::Closing::Release(args)).await,
         Command::Child(args) => work::child(&ctx, args).await,
         Command::Demand => plan::demand(&ctx).await,
         Command::Start { lane } => plan::start(&ctx, &lane).await,
@@ -524,6 +524,10 @@ async fn run(cli: Cli) -> Result<(), Error> {
 async fn main() -> ExitCode {
     match run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error @ (Error::Stale(_) | Error::Unsent(_))) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
         Err(error) => {
             eprintln!("cm: {error}");
             ExitCode::FAILURE

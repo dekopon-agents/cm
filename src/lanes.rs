@@ -9,7 +9,6 @@
 //! No key may be left out.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -112,11 +111,10 @@ fn named(row: &LaneRow) -> Vec<String> {
         .collect()
 }
 
-/// Reads a lane table. Every recipe a row names has a file, and every file is named.
-pub fn read(path: &Path) -> Result<Lanes, Error> {
-    let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    let table: Table =
-        toml::from_str(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
+/// Reads a lane table's text; `name` says where it came from. Every recipe a row names
+/// has a file, and every file is named.
+pub fn parse(text: &str, name: &str) -> Result<Lanes, Error> {
+    let table: Table = toml::from_str(text).map_err(|e| Error::Input(format!("{name}: {e}")))?;
     let document: Value =
         serde_json::from_str(DOCUMENT).map_err(|e| Error::Input(e.to_string()))?;
     let lanes = table
@@ -164,7 +162,11 @@ pub fn read(path: &Path) -> Result<Lanes, Error> {
 
 #[cfg(test)]
 pub mod tests {
-    use super::read;
+    use super::{Lanes, parse};
+
+    fn read(text: &str) -> Result<Lanes, crate::error::Error> {
+        parse(text, "lanes.toml")
+    }
 
     pub const TABLE: &str = r#"
 [files]
@@ -183,17 +185,9 @@ kit = false
 lane = { name = "owner", asks = 0, preflight = false, after = [], adopts = false }
 "#;
 
-    fn write(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("lanes.toml");
-        std::fs::write(&path, text).unwrap();
-        (dir, path)
-    }
-
     #[test]
     fn a_table_reads_with_its_nulls_written_false() {
-        let (_dir, path) = write(TABLE);
-        let lanes = read(&path).unwrap();
+        let lanes = read(TABLE).unwrap();
         assert_eq!(lanes.recipes.len(), 2);
         let json = serde_json::to_value(&lanes.body).unwrap();
         assert_eq!(
@@ -205,26 +199,35 @@ lane = { name = "owner", asks = 0, preflight = false, after = [], adopts = false
 
     #[test]
     fn an_unknown_or_missing_key_is_refused() {
-        let (_d, path) = write(&TABLE.replace(
+        let table = TABLE.replace(
             "adopts = false }\n\n[[lanes]]",
             "adopts = false, extra = 1 }\n\n[[lanes]]",
-        ));
-        let error = read(&path).unwrap_err().to_string();
+        );
+        let error = read(&table).unwrap_err().to_string();
         assert!(error.contains("extra"), "{error}");
-        let (_d, path) = write(&TABLE.replace(
+        let table = TABLE.replace(
             "preflight = false, after = [], adopts = false }\n\n[[lanes]]",
             "preflight = false, adopts = false }\n\n[[lanes]]",
-        ));
-        let error = read(&path).unwrap_err().to_string();
+        );
+        let error = read(&table).unwrap_err().to_string();
         assert!(error.contains("after"), "{error}");
     }
 
     #[test]
     fn every_recipe_has_a_file_and_every_file_a_recipe() {
-        let (_d, path) = write(&TABLE.replace("\"rule/rubric\" = \"recipes/rubric.toml\"\n", ""));
-        assert!(read(&path).unwrap_err().to_string().contains("rule/rubric"));
-        let (_d, path) =
-            write(&TABLE.replace("[files]\n", "[files]\n\"skill/spare\" = \"x.md\"\n"));
-        assert!(read(&path).unwrap_err().to_string().contains("skill/spare"));
+        let table = TABLE.replace("\"rule/rubric\" = \"recipes/rubric.toml\"\n", "");
+        assert!(
+            read(&table)
+                .unwrap_err()
+                .to_string()
+                .contains("rule/rubric")
+        );
+        let table = TABLE.replace("[files]\n", "[files]\n\"skill/spare\" = \"x.md\"\n");
+        assert!(
+            read(&table)
+                .unwrap_err()
+                .to_string()
+                .contains("skill/spare")
+        );
     }
 }

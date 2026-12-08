@@ -118,6 +118,27 @@ pub fn cm(url: &str, tokens: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// As `cm`, with `bin` first on `PATH`: stand-in tools found before the real ones.
+pub fn cm_with_path(url: &str, tokens: &Path, bin: &Path, args: &[&str]) -> Output {
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("CM_API", url)
+        .env("CM_TOKEN_DIR", tokens)
+        .env("PATH", path)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Writes an executable shell script `name` into `bin`.
+pub fn tool(bin: &Path, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(bin).unwrap();
+    let path = bin.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 pub fn text(out: &Output) -> (String, String) {
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),

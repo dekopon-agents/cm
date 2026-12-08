@@ -11,7 +11,7 @@ pub enum Error {
     /// The API refused this `cm` as too old.
     Upgrade { min: String, sentence: String },
     /// The API answered 5xx: it may not have seen the call.
-    Unavailable(Problem),
+    Unavailable(String),
     /// No answer at all: the connection failed or was lost.
     Unreachable(String),
     /// An answer with a key the document does not give: `cm` and the API disagree.
@@ -68,7 +68,7 @@ impl fmt::Display for Error {
             Self::Upgrade { min, sentence } => {
                 write!(f, "refused upgrade_required: {sentence}\ncm upgrade {min}")
             }
-            Self::Unavailable(p) => write!(f, "the API failed {}: {}", p.code, p.sentence),
+            Self::Unavailable(why) => write!(f, "the API failed: {why}"),
             Self::Unreachable(why) => write!(f, "the API did not answer: {why}"),
             Self::UnknownKey { operation, key } => write!(
                 f,

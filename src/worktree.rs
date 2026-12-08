@@ -140,6 +140,22 @@ pub fn kind(claimed: &ClaimReplyClaimed) -> Kind {
     }
 }
 
+/// The branch a work card is worked on: `card/` and its id, with `%`, `.` and `~`
+/// written `%25`, `%2E` and `%7E`, so every id the grammar allows makes a valid Git
+/// ref, and the id reads back from it.
+pub fn branch(card: &Id) -> String {
+    let mut name = String::from("card/");
+    for c in card.as_str().chars() {
+        match c {
+            '%' => name.push_str("%25"),
+            '.' => name.push_str("%2E"),
+            '~' => name.push_str("%7E"),
+            c => name.push(c),
+        }
+    }
+    name
+}
+
 fn dirty(dir: &Path) -> Result<bool, Error> {
     Ok(!git(dir, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
 }
@@ -172,10 +188,23 @@ pub fn check_out(
             detach(&head, true)?
         }
         (Kind::Work, _, false) => {
-            let name = format!("card/{}", claimed.card);
-            let current = git(dir, &["branch", "--show-current"])?;
+            let card: Id = claimed.card.parse().map_err(|why| Error::BadReply {
+                operation: "claim",
+                why,
+            })?;
+            let name = branch(&card);
+            let here = git(dir, &["branch", "--show-current"])? == name;
+            let local = holds(
+                dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{name}"),
+                ],
+            )?;
             let remote = !git(dir, &["ls-remote", "--heads", "origin", &name])?.is_empty();
-            match (current == name, dirty(dir)?) {
+            match (here, dirty(dir)?) {
                 (true, true) => {
                     git(dir, &["add", "--all"])?;
                     git(
@@ -196,18 +225,25 @@ pub fn check_out(
                 }
                 (true, false) | (false, false) => {}
             }
-            match (current == name, remote) {
+            match (here || local, remote) {
                 (true, true) => {
+                    if !here {
+                        git(dir, &["checkout", "--quiet", &name])?;
+                    }
                     git(dir, &["fetch", "--quiet", "origin", &name])?;
                     git(dir, &["merge", "--quiet", "--ff-only", "FETCH_HEAD"])?;
                 }
-                (true, false) => {}
+                (true, false) => {
+                    if !here {
+                        git(dir, &["checkout", "--quiet", &name])?;
+                    }
+                }
                 (false, true) => {
                     git(dir, &["fetch", "--quiet", "origin", &name])?;
-                    git(dir, &["checkout", "--quiet", "-B", &name, "FETCH_HEAD"])?;
+                    git(dir, &["checkout", "--quiet", "-b", &name, "FETCH_HEAD"])?;
                 }
                 (false, false) => {
-                    git(dir, &["checkout", "--quiet", "-B", &name, base])?;
+                    git(dir, &["checkout", "--quiet", "-b", &name, base])?;
                 }
             }
             Checkout::Branch {
@@ -314,32 +350,49 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<bool, Error> {
     Ok(true)
 }
 
-/// A change's patch id: `git diff -U0 <merge base>...<head> | git patch-id --verbatim`.
+/// A change's patch id: `git diff -U0 <merge base>...<head> | git patch-id --verbatim`,
+/// the diff's bytes passed through untouched, since white space is part of the change.
 pub fn patch_id(dir: &Path, base: &str, head: &str) -> Result<String, Error> {
-    let diff = git(dir, &["diff", "-U0", &format!("{base}...{head}")])?;
+    let failed = |command: &str, why: String| Error::Tool {
+        command: command.to_owned(),
+        why,
+    };
+    let range = format!("{base}...{head}");
+    let diff = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["diff", "-U0", &range])
+        .output()
+        .map_err(|e| failed("git diff", e.to_string()))?;
+    if !diff.status.success() {
+        return Err(failed(
+            &format!("git diff -U0 {range}"),
+            String::from_utf8_lossy(&diff.stderr).trim().to_owned(),
+        ));
+    }
     let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["patch-id", "--verbatim"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| Error::Tool {
-            command: "git patch-id".to_owned(),
-            why: e.to_string(),
-        })?;
+        .map_err(|e| failed("git patch-id", e.to_string()))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(format!("{diff}\n").as_bytes())
-            .map_err(|e| Error::Tool {
-                command: "git patch-id".to_owned(),
-                why: e.to_string(),
-            })?;
+            .write_all(&diff.stdout)
+            .map_err(|e| failed("git patch-id", e.to_string()))?;
     }
-    let out = child.wait_with_output().map_err(|e| Error::Tool {
-        command: "git patch-id".to_owned(),
-        why: e.to_string(),
-    })?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| failed("git patch-id", e.to_string()))?;
+    if !out.status.success() {
+        return Err(failed(
+            "git patch-id --verbatim",
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
+    }
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .next()
@@ -367,27 +420,48 @@ pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
 }
 
 /// The process ids of every running `cargo` and `rustc` whose working directory is
-/// inside `dir`, or why that could not be told.
+/// inside `dir`, or why that could not be told. A process whose working directory cannot
+/// be read is an unknown, not a no, unless it has exited meanwhile.
 fn builds_inside(dir: &Path) -> Result<Vec<String>, String> {
     let dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|e| format!("{program}: {e}"))
+    };
     let mut inside = Vec::new();
     for name in ["cargo", "rustc"] {
-        let out = Command::new("pgrep")
-            .args(["-x", name])
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = run("pgrep", &["-x", name])?;
+        match out.status.code() {
+            Some(0) | Some(1) => {}
+            _ => {
+                return Err(format!(
+                    "pgrep -x {name} failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
         for pid in String::from_utf8_lossy(&out.stdout).split_whitespace() {
             let cwd = match std::fs::read_link(format!("/proc/{pid}/cwd")) {
                 Ok(cwd) => cwd,
                 Err(_) => {
-                    let out = Command::new("lsof")
-                        .args(["-a", "-p", pid, "-d", "cwd", "-Fn"])
-                        .output()
-                        .map_err(|e| e.to_string())?;
+                    let out = run("lsof", &["-a", "-p", pid, "-d", "cwd", "-Fn"])?;
                     let text = String::from_utf8_lossy(&out.stdout).into_owned();
                     match text.lines().find_map(|l| l.strip_prefix('n')) {
                         Some(path) => PathBuf::from(path),
-                        None => continue,
+                        None => {
+                            let alive = run("ps", &["-p", pid, "-o", "pid="])?;
+                            match alive.status.code() {
+                                Some(1) => continue,
+                                _ => {
+                                    return Err(format!(
+                                        "the working directory of {name} process {pid} cannot be read"
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             };
@@ -400,15 +474,18 @@ fn builds_inside(dir: &Path) -> Result<Vec<String>, String> {
 }
 
 /// Cleanup before a report that ends the claim: deletes each reap path the claim file
-/// recorded, only when every condition holds. Otherwise one `reap-skipped:` line, and
-/// nothing deleted. Neither changes the report.
-pub fn reap(dir: &Path, file: &ClaimFile, now: u64) {
+/// recorded, only when every condition holds, the lease read on `clock` again just
+/// before each delete. Otherwise one `reap-skipped:` line, and nothing deleted. Neither
+/// changes the report.
+pub fn reap(dir: &Path, file: &ClaimFile, clock: impl Fn() -> u64) {
     if file.reap.is_empty() {
         return;
     }
     let skip = |why: String| eprintln!("reap-skipped: {why}");
-    if file.lease_until.is_some_and(|end| end <= now) {
-        return skip("the claim's lease has ended by this machine's clock".to_owned());
+    let lapsed = || file.lease_until.is_some_and(|end| end <= clock());
+    let lapse = "the claim's lease has ended by this machine's clock";
+    if lapsed() {
+        return skip(lapse.to_owned());
     }
     match builds_inside(dir) {
         Ok(pids) if pids.is_empty() => {}
@@ -444,6 +521,9 @@ pub fn reap(dir: &Path, file: &ClaimFile, now: u64) {
         if now != Some(serde_json::to_value(file).ok()) {
             return skip(format!("{CLAIM} changed while cleaning up"));
         }
+        if lapsed() {
+            return skip(lapse.to_owned());
+        }
         if let Err(e) = std::fs::remove_dir_all(&full) {
             eprintln!("reap-failed: {path}: {e}");
         }
@@ -465,6 +545,8 @@ pub fn keep_unsent(
         "launch": file.launch,
         "body": body,
     });
+    let cm = dir.join(".cm");
+    std::fs::create_dir_all(&cm).map_err(|e| Error::io(&cm, e))?;
     let path = dir.join(UNSENT);
     let text = serde_json::to_string_pretty(&unsent).map_err(|e| Error::Input(e.to_string()))?;
     std::fs::write(&path, text).map_err(|e| Error::io(&path, e))
@@ -472,7 +554,7 @@ pub fn keep_unsent(
 
 #[cfg(test)]
 mod tests {
-    use super::{patch_id, reapable};
+    use super::{Checkout, ClaimFile, Kind, branch, patch_id, reap, reapable};
     use crate::git::git;
     use std::process::Command;
 
@@ -530,5 +612,91 @@ mod tests {
         std::fs::write(work.join("a.txt"), "1\n2\n3\n4\n5\n6\nse ven\n8\n").unwrap();
         sh(&work, &["commit", "-q", "-am", "spaced"]);
         assert_ne!(patch_id(&work, &base, "HEAD").unwrap(), first);
+    }
+
+    #[test]
+    fn a_trailing_space_on_the_last_added_line_is_a_new_patch_id() {
+        let (_dir, work) = repository();
+        let base = git(&work, &["rev-parse", "HEAD"]).unwrap();
+        let mut ids = Vec::new();
+        for (branch, last) in [("plain", "eight\n"), ("spaced", "eight \n")] {
+            sh(&work, &["checkout", "-q", "-b", branch, &base]);
+            std::fs::write(work.join("a.txt"), format!("1\n2\n3\n4\n5\n6\n7\n{last}")).unwrap();
+            sh(&work, &["commit", "-q", "-am", branch]);
+            ids.push(patch_id(&work, &base, "HEAD").unwrap());
+        }
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    fn card_of(name: &str) -> Option<String> {
+        let mut rest = name.strip_prefix("card/")?;
+        let mut id = String::new();
+        while let Some(c) = rest.chars().next() {
+            match (c, rest.get(..3)) {
+                ('%', Some("%25")) => id.push('%'),
+                ('%', Some("%2E")) => id.push('.'),
+                ('%', Some("%7E")) => id.push('~'),
+                ('%', _) => return None,
+                (c, _) => id.push(c),
+            }
+            rest = &rest[if c == '%' { 3 } else { c.len_utf8() }..];
+        }
+        Some(id)
+    }
+
+    #[test]
+    fn every_card_id_makes_a_valid_branch_that_reads_back() {
+        for id in ["task~1", "a..b", "x.lock", "y.", "card-1_x", "c~1~review~2"] {
+            let name = branch(&id.parse().unwrap());
+            let valid = Command::new("git")
+                .args(["check-ref-format", "--branch", &name])
+                .output()
+                .unwrap();
+            assert!(valid.status.success(), "{id} made {name}");
+            assert_eq!(card_of(&name).as_deref(), Some(id));
+        }
+    }
+
+    #[test]
+    fn the_lease_is_read_again_just_before_a_delete() {
+        let (_dir, work) = repository();
+        std::fs::create_dir_all(work.join("target/debug")).unwrap();
+        let file = ClaimFile {
+            epoch: "demo".parse().unwrap(),
+            lane: "review".parse().unwrap(),
+            card: "card-1".to_owned(),
+            claim: "claim-1".to_owned(),
+            launch: "launch-1".parse().unwrap(),
+            generation: 1,
+            lease_until: Some(100),
+            kind: Kind::Gate,
+            checkout: Checkout::Detached {
+                commit: git(&work, &["rev-parse", "HEAD"]).unwrap(),
+            },
+            pins: Vec::new(),
+            judges: None,
+            reap: vec!["target".to_owned()],
+        };
+        std::fs::create_dir_all(work.join(".cm")).unwrap();
+        std::fs::write(
+            work.join(".cm/claim.json"),
+            serde_json::to_string(&file).unwrap(),
+        )
+        .unwrap();
+        let calls = std::cell::Cell::new(0u64);
+        reap(&work, &file, || {
+            calls.set(calls.get() + 1);
+            match calls.get() {
+                1 => 50,
+                _ => 150,
+            }
+        });
+        assert!(calls.get() >= 2, "the lease was read once");
+        assert!(
+            work.join("target/debug").exists(),
+            "deleted after the lease ended"
+        );
+        reap(&work, &file, || 50);
+        assert!(!work.join("target").exists(), "a live lease deletes it");
     }
 }

@@ -56,16 +56,18 @@ impl RecipeKind {
     }
 }
 
-/// `epoch apply`: registers every recipe file the table names, at the commit that last
-/// changed it, so a re-run sends a revision the store already holds and adds no row;
+/// `epoch apply`: reads the table as `HEAD` holds it, once `origin/main` holds `HEAD`,
+/// never from the disk; registers every recipe file the table names, at the commit that
+/// last changed it, so a re-run sends a revision the store already holds and adds no row;
 /// accepts the first revision of a name with none accepted, and never moves a mark;
 /// then applies the table.
 pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
-    let lanes = crate::lanes::read(file)?;
-    let (root, _) = git::locate(file)?;
+    let (root, path) = git::locate(file)?;
     let head = git::commit(&root, "HEAD")?;
     git::on_main(&root, &head)?;
+    let table = git::revision(&root, &path, &head)?;
+    let lanes = crate::lanes::parse(&table.text, &format!("{path} at {head}"))?;
     let mut recipes = Vec::new();
     for recipe in &lanes.recipes {
         let changed = git::git(

@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use progenitor_client::{Error as Sent, ResponseValue};
+use progenitor_client::{ClientHooks, ClientInfo, Error as Sent, OperationInfo, ResponseValue};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 
 use crate::error::Error;
@@ -32,6 +32,33 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// How long a report that got no answer is sent again before it is kept as unsent.
 pub const PATIENCE: Duration = Duration::from_secs(30 * 60);
+
+/// A 5xx is the API failing, whatever its body: one that holds no `Problem`, as a
+/// gateway's empty or HTML page, is turned into the status error it is, so the call is
+/// sent again like any 5xx and never read as an answer outside the document.
+impl ClientHooks for Client {
+    async fn exec(
+        &self,
+        request: reqwest::Request,
+        _info: &OperationInfo,
+    ) -> reqwest::Result<reqwest::Response> {
+        let answer = self.client().execute(request).await?;
+        if !answer.status().is_server_error() {
+            return Ok(answer);
+        }
+        let (status, headers) = (answer.status(), answer.headers().clone());
+        let body = answer.bytes().await?.to_vec();
+        let problem = serde_json::from_slice::<types::Problem>(&body).is_ok();
+        let mut kept = http::Response::new(body);
+        *kept.status_mut() = status;
+        *kept.headers_mut() = headers;
+        let kept = reqwest::Response::from(kept);
+        match problem {
+            true => Ok(kept),
+            false => kept.error_for_status(),
+        }
+    }
+}
 
 /// The API's address, `CM_API`.
 pub fn base() -> Result<String, Error> {
@@ -74,7 +101,9 @@ pub async fn call<T>(
                     min,
                     sentence: problem.sentence,
                 },
-                (_, _, true) => Error::Unavailable(problem),
+                (_, _, true) => {
+                    Error::Unavailable(format!("{}: {}", problem.code, problem.sentence))
+                }
                 (_, _, false) => Error::Refused(problem),
             })
         }
@@ -86,6 +115,9 @@ pub async fn call<T>(
                     why: why.to_string(),
                 },
             })
+        }
+        Err(Sent::CommunicationError(why)) if why.status().is_some_and(|s| s.is_server_error()) => {
+            Err(Error::Unavailable(why.without_url().to_string()))
         }
         Err(Sent::CommunicationError(why) | Sent::ResponseBodyError(why)) => {
             Err(Error::Unreachable(why.to_string()))

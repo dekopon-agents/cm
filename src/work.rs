@@ -23,14 +23,15 @@ pub struct ClaimArgs {
     /// launch id, records the start with the work token, and prints the id.
     #[arg(long)]
     launch: Option<Id>,
-    /// Only this card, or a gate, bug or child card under it.
+    /// Only this card, or a gate, bug or child card under it. Needed with --worktree, so
+    /// a worktree is only ever put on the card it was made for.
     #[arg(long)]
     card: Option<Id>,
     /// The commit of the target repository the worker's checkout is at (without --worktree).
     #[arg(long, conflicts_with = "worktree")]
     base: Option<String>,
     /// Put this worktree on the card's commit and lay out `.cm/` there.
-    #[arg(long)]
+    #[arg(long, requires = "card")]
     worktree: Option<PathBuf>,
     /// A folder inside the worktree to delete when the claim ends. Repeatable.
     #[arg(long, requires = "worktree")]
@@ -113,15 +114,27 @@ impl Held {
         }
     }
 
-    fn client(&self) -> Result<Client, Error> {
-        with(self.epoch(), self.lane().as_str())
+    fn client(&self, signer: Signer) -> Result<Client, Error> {
+        match signer {
+            Signer::Lane => with(self.epoch(), self.lane().as_str()),
+            Signer::Run => with(self.epoch(), "run"),
+        }
     }
+}
+
+/// Whose token a report goes with: the lane's worker's, or the runner's, which may give
+/// back a claim whose start it recorded.
+#[derive(Clone, Copy)]
+pub enum Signer {
+    Lane,
+    Run,
 }
 
 /// Sends a report that ends the claim. In a worktree it cleans up first, and a report
 /// that never got an answer is kept in `.cm/unsent.json`.
 async fn send<B, T, F, Fut>(
     held: &Held,
+    signer: Signer,
     route: &'static str,
     body: &B,
     attempt: F,
@@ -132,9 +145,9 @@ where
     Fut: Future<Output = Result<T, Error>>,
 {
     if let Held::Worktree { dir, file } = held {
-        worktree::reap(dir, file, crate::tokens::now());
+        worktree::reap(dir, file, crate::tokens::now);
     }
-    let answer = api::patiently(api::PATIENCE, || Ok(attempt(held.client()?))).await;
+    let answer = api::patiently(api::PATIENCE, || Ok(attempt(held.client(signer)?))).await;
     match (answer, held) {
         (Err(error), Held::Worktree { dir, file }) if error.retried() => {
             worktree::keep_unsent(dir, route, file, body)?;
@@ -148,10 +161,13 @@ where
 }
 
 macro_rules! report {
-    ($held:expr, $op:ident, $body:expr) => {{
+    ($held:expr, $op:ident, $body:expr) => {
+        report!($held, Signer::Lane, $op, $body)
+    };
+    ($held:expr, $signer:expr, $op:ident, $body:expr) => {{
         let body = $body;
         let (epoch, claim) = ($held.epoch().to_string(), $held.claim().to_owned());
-        send($held, stringify!($op), &body, |client| {
+        send($held, $signer, stringify!($op), &body, |client| {
             let (epoch, claim, body) = (epoch.clone(), claim.clone(), body.clone());
             async move { call!(client, $op, &epoch, &claim, &body) }
         })
@@ -248,8 +264,7 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
         }
     };
     if let (Some(dir), Some(base)) = (&args.worktree, &base) {
-        let checkout = worktree::check_out(dir, &claimed, base, args.direct);
-        let file = ClaimFile {
+        let mut file = ClaimFile {
             epoch: epoch.clone(),
             lane: args.lane.clone(),
             card: claimed.card.clone(),
@@ -258,30 +273,33 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
             generation: claimed.generation,
             lease_until: claimed.lease_until,
             kind: worktree::kind(&claimed),
-            checkout: checkout.as_ref().map_or(
-                Checkout::Detached {
-                    commit: base.clone(),
-                },
-                Clone::clone,
-            ),
+            checkout: Checkout::Detached {
+                commit: base.clone(),
+            },
             pins: claimed.pins.clone(),
             judges: claimed.judges.clone(),
             reap: args.reap.clone(),
         };
-        if let Err(error) = checkout {
+        let set_up = worktree::check_out(dir, &claimed, base, args.direct).and_then(|checkout| {
+            file.checkout = checkout;
+            worktree::lay_out(dir, &file, claimed.packet.as_deref().unwrap_or_default())
+        });
+        if let Err(error) = set_up {
+            eprintln!(
+                "cm: claim {} of launch {launch}: the worktree could not be set up, so it is given back: {error}",
+                claimed.claim
+            );
             let held = Held::Worktree {
                 dir: dir.clone(),
                 file: Box::new(file),
             };
-            let reason = format!("the worktree could not be put on the claim's commit: {error}");
             let body = types::Closing {
-                reason,
+                reason: format!("the worktree could not be set up for the claim: {error}"),
                 usage: None,
             };
             report!(&held, release, body)?;
             return Err(error);
         }
-        worktree::lay_out(dir, &file, claimed.packet.as_deref().unwrap_or_default())?;
     }
     ctx.show(
         &serde_json::json!({"claimed": claimed, "launch": launch}),
@@ -302,7 +320,7 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
 pub async fn note(ctx: &Ctx, holder: &Holder, note: String) -> Result<(), Error> {
     let held = Held::new(ctx, holder)?;
     let body = types::NoteBody { note };
-    let client = held.client()?;
+    let client = held.client(Signer::Lane)?;
     ctx.answer(&call!(
         client,
         add_note,
@@ -326,6 +344,7 @@ pub struct SubmitArgs {
     #[arg(long)]
     adopt: Vec<String>,
     /// Submit this commit, already on the target's main, instead of the worktree's work.
+    /// In a worktree it is refused unless origin/main holds it after a fetch.
     #[arg(long)]
     commit: Option<String>,
     /// <input>/<cached input>/<output> tokens the harness reported for the claim.
@@ -474,7 +493,12 @@ fn commit_revision(commit: String) -> types::RevisionBody {
 pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
     let (revision, adopts) = match (&held, &args.commit) {
-        (_, Some(commit)) => (commit_revision(commit.clone()), Vec::new()),
+        (Held::Worktree { dir, .. }, Some(commit)) => {
+            let commit = crate::git::commit(dir, commit)?;
+            crate::git::on_main(dir, &commit)?;
+            (commit_revision(commit), Vec::new())
+        }
+        (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new()),
         (Held::Worktree { dir, file }, None) => match file.kind {
             Kind::Work => worked(dir, file, &args).await?,
             Kind::Gate | Kind::Made => {
@@ -608,20 +632,34 @@ pub struct CloseArgs {
     usage: Option<String>,
 }
 
-pub enum Closing {
-    Ask,
-    Release,
+#[derive(clap::Args)]
+pub struct ReleaseArgs {
+    #[command(flatten)]
+    close: CloseArgs,
+    /// Send it with the run token: the runner giving back a claim whose start it recorded.
+    #[arg(long)]
+    run: bool,
 }
 
-pub async fn close(ctx: &Ctx, args: CloseArgs, closing: Closing) -> Result<(), Error> {
+pub enum Closing {
+    Ask(CloseArgs),
+    Release(ReleaseArgs),
+}
+
+pub async fn close(ctx: &Ctx, closing: Closing) -> Result<(), Error> {
+    let (args, signer) = match closing {
+        Closing::Ask(args) => (args, None),
+        Closing::Release(ReleaseArgs { close, run: false }) => (close, Some(Signer::Lane)),
+        Closing::Release(ReleaseArgs { close, run: true }) => (close, Some(Signer::Run)),
+    };
     let held = Held::new(ctx, &args.holder)?;
     let body = types::Closing {
         reason: args.reason,
         usage: usage(&args.usage)?,
     };
-    let written = match closing {
-        Closing::Ask => report!(&held, ask, body)?,
-        Closing::Release => report!(&held, release, body)?,
+    let written = match signer {
+        None => report!(&held, ask, body)?,
+        Some(signer) => report!(&held, signer, release, body)?,
     };
     ctx.answer(&written)
 }
@@ -653,7 +691,7 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
         front: args.front,
         lane: args.on.to_string(),
     };
-    let client = held.client()?;
+    let client = held.client(Signer::Lane)?;
     ctx.answer(&call!(
         client,
         create_child,
