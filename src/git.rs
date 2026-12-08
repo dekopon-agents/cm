@@ -124,31 +124,35 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_owned()
 }
 
-/// `git push` of `refspec` to `url`, a push URL cm read earlier, and to nowhere else. Git
-/// is given the URL as a remote of this call's own name in its environment, never as an
-/// argument, so no command line holds a credential and a push URL added to origin since is
-/// not pushed to. The remote's `pushurl` is the URL too, so `pushInsteadOf` does not rewrite
-/// it a second time. A failure prints `shown`, the URL without credentials.
+/// `git push origin` of `refspec` to `url`, a push URL cm read earlier, and to nowhere
+/// else. In this call's environment only, origin's push URLs are cleared and replaced by
+/// one random placeholder, and one exact `insteadOf` maps the placeholder to `url`. Git
+/// rewrites by the longest matching prefix, once, so the placeholder, which only a rule
+/// spelling it in full could match, becomes `url` and `url` is not rewritten again. The
+/// remote stays `origin`, so its hooks, `receivepack` and `proxy` apply, and no command line
+/// holds a credential. A failure prints `shown`, the URL without credentials.
 pub fn push_to(dir: &Path, url: &str, shown: &str, refspec: &str) -> Result<(), Error> {
     let name = crate::id::Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
-    let remote = format!("cm-push-{name}");
+    let placeholder = format!("cm-push-{name}");
     let first: usize = std::env::var("GIT_CONFIG_COUNT")
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
+    let entries = [
+        ("remote.origin.pushurl".to_owned(), ""),
+        ("remote.origin.pushurl".to_owned(), placeholder.as_str()),
+        (format!("url.{url}.insteadOf"), placeholder.as_str()),
+    ];
     let mut command = command(dir);
-    command.env("GIT_CONFIG_COUNT", (first + 2).to_string());
-    for (n, key) in ["url", "pushurl"].into_iter().enumerate() {
+    command.env("GIT_CONFIG_COUNT", (first + entries.len()).to_string());
+    for (n, (key, value)) in entries.iter().enumerate() {
         command
-            .env(
-                format!("GIT_CONFIG_KEY_{}", first + n),
-                format!("remote.{remote}.{key}"),
-            )
-            .env(format!("GIT_CONFIG_VALUE_{}", first + n), url);
+            .env(format!("GIT_CONFIG_KEY_{}", first + n), key)
+            .env(format!("GIT_CONFIG_VALUE_{}", first + n), value);
     }
     let said = ["push", "--quiet", "--no-follow-tags", shown, refspec];
     let out = command
-        .args(["push", "--quiet", "--no-follow-tags", &remote, refspec])
+        .args(["push", "--quiet", "--no-follow-tags", "origin", refspec])
         .output()
         .map_err(|e| failed(dir, &said, e.to_string()))?;
     match out.status.success() {

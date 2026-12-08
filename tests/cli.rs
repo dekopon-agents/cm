@@ -1917,6 +1917,196 @@ esac"#
     assert!(!stdout.contains(token_text) && !stderr.contains(token_text));
 }
 
+/// The `gh` stand-in for a pull-request card whose list is empty: it opens one pull request
+/// and reports it open at the worktree's `HEAD`.
+const OPENS_ONE: &str = r#"case "$1 $2" in
+"pr list") echo '[]' ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac"#;
+
+/// R8-1, R8-2 and R8-3: a pull-request card's branch is pushed as `origin`, so origin's
+/// `pre-push` hook sees the name `origin` and origin's `receivepack` runs, and to exactly the
+/// URL read before the list, though a second `insteadOf` rule would rewrite that URL again.
+#[test]
+fn a_pull_request_card_pushes_as_origin_to_the_url_it_read() {
+    let mut failed = vec![];
+    for what in ["hook", "receivepack", "chain"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), OPENS_ONE);
+        let origin = dir.path().join("origin.git");
+        let third = dir.path().join("third.git");
+        let ran = dir.path().join("receivepack.ran");
+        match what {
+            "hook" => {
+                let hooks = dir.path().join("hooks");
+                tool(&hooks, "pre-push", "[ \"$1\" = origin ] || exit 1");
+                sh(
+                    &work,
+                    &["config", "core.hooksPath", hooks.to_str().unwrap()],
+                );
+            }
+            "receivepack" => {
+                tool(
+                    &bin,
+                    "recorded-receive-pack",
+                    &format!("touch '{}'\nexec git-receive-pack \"$@\"", ran.display()),
+                );
+                let pack = bin.join("recorded-receive-pack");
+                sh(
+                    &work,
+                    &[
+                        "config",
+                        "remote.origin.receivepack",
+                        pack.to_str().unwrap(),
+                    ],
+                );
+            }
+            _ => {
+                sh(
+                    dir.path(),
+                    &["init", "-q", "--bare", third.to_str().unwrap()],
+                );
+                let at = |repo: &std::path::Path| format!("file://localhost{}", repo.display());
+                sh(&work, &["remote", "set-url", "origin", "short:"]);
+                // The rule on the placeholder's fixed prefix comes first: Git keeps the first
+                // of two equally long matches, so only a longer match, the whole random
+                // placeholder, beats it.
+                for (to, from) in [
+                    (at(&third), "cm-push-".to_owned()),
+                    (at(&origin), "short:".to_owned()),
+                    (at(&third), at(&origin)),
+                ] {
+                    sh(
+                        &work,
+                        &["config", "--add", &format!("url.{to}.insteadOf"), &from],
+                    );
+                }
+            }
+        }
+        let out = cm_with_path(
+            &api.url,
+            &tokens,
+            &bin,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ],
+        );
+        let held = match what {
+            _ if !out.status.success() => Err(format!("refused: {:?}", text(&out))),
+            "receivepack" if !ran.exists() => Err("origin's receivepack did not run".to_owned()),
+            "chain" if !sh(&third, &["for-each-ref", "refs/heads/"]).is_empty() => {
+                Err("a second insteadOf rewrite sent the branch to a third repository".to_owned())
+            }
+            _ if !git_holds(&origin, "refs/heads/card/card-1") => {
+                Err("origin did not take the card's branch".to_owned())
+            }
+            _ => Ok(()),
+        };
+        if let Err(why) = held {
+            failed.push(format!("{what}: {why}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Whether the bare repository `repo` holds `name`.
+fn git_holds(repo: &std::path::Path, name: &str) -> bool {
+    std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "--verify", "--quiet", name])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// R8-2: a pull-request card's branch is pushed through origin's `remote.origin.proxy`. The
+/// proxy is a listener in the test that answers 502, so the push fails, after the proxy has
+/// been asked for origin's push URL. Origin is fetched from its local URL, without the proxy.
+#[test]
+fn a_pull_request_card_pushes_through_origins_proxy() {
+    use std::io::{BufRead, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), OPENS_ONE);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
+        let _ = (&stream).write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        line
+    });
+    sh(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "http://origin.example.invalid/o/r.git",
+        ],
+    );
+    sh(
+        &work,
+        &[
+            "config",
+            "remote.origin.proxy",
+            &format!("http://127.0.0.1:{port}"),
+        ],
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cm"));
+    for proxy in [
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ] {
+        command.env_remove(proxy);
+    }
+    let out = command
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", &tokens)
+        .env("PATH", path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    // Unblocks the listener when Git never came to it.
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    let line = asked.join().unwrap();
+    assert!(
+        line.contains("origin.example.invalid/o/r.git/info/refs?service=git-receive-pack"),
+        "the push did not go through origin's proxy: {line:?}"
+    );
+}
+
 /// Ds3 and Ds4 (K4): a direct card pushes only to origin's one push URL, which must be the
 /// URL main is read back from.
 #[test]
