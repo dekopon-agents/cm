@@ -47,17 +47,6 @@ pub enum Checkout {
     Detached { commit: Oid },
 }
 
-/// A direct card's push to main, written into the claim file before it is sent, so a
-/// submit cut short after the push picks up from the commit it pushed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "lowercase", deny_unknown_fields)]
-pub enum Pushed {
-    /// `commit`, the card's commits replayed from `found`, is being pushed.
-    Sending { commit: Oid, found: Oid },
-    /// Main held `commit` after its push.
-    Landed { commit: Oid, found: Oid },
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimFile {
@@ -73,7 +62,6 @@ pub struct ClaimFile {
     pub pins: Vec<Pin>,
     pub judges: Option<RevisionBody>,
     pub reap: Vec<String>,
-    pub pushed: Option<Pushed>,
 }
 
 impl ClaimFile {
@@ -96,13 +84,25 @@ impl ClaimFile {
         }
     }
 
-    /// Writes the file again with `pushed`, by one rename, and keeps `self` in step, so the
-    /// cleanup's check that the file has not changed compares it with what cm wrote.
-    pub fn record(&mut self, dir: &Path, pushed: Option<Pushed>) -> Result<(), Error> {
-        self.pushed = pushed;
-        let (path, next) = (dir.join(CLAIM), dir.join(".cm/claim.json.next"));
-        std::fs::write(&next, pretty(self)?).map_err(|e| Error::io(&next, e))?;
-        std::fs::rename(&next, &path).map_err(|e| Error::io(&path, e))
+    /// The folder is still this claim's: the file there, read again, names this launch,
+    /// claim and generation. Asked before each act on the folder after a wait, since a later
+    /// claim may have taken the folder meanwhile.
+    pub fn still_held(&self, dir: &Path) -> Result<(), Error> {
+        match Self::read(dir) {
+            Ok(now)
+                if now.launch == self.launch
+                    && now.claim == self.claim
+                    && now.generation == self.generation =>
+            {
+                Ok(())
+            }
+            Ok(_) | Err(_) => Err(Error::Stale(format!(
+                "{} no longer names claim {} of launch {}: a later claim holds this folder, so cm leaves it as it is; a commit this run pushed may be on main unreported",
+                dir.join(CLAIM).display(),
+                self.claim,
+                self.launch
+            ))),
+        }
     }
 }
 
@@ -1298,7 +1298,6 @@ mod tests {
             pins: Vec::new(),
             judges: None,
             reap: reap.iter().map(|p| (*p).to_owned()).collect(),
-            pushed: None,
         };
         std::fs::create_dir_all(work.join(".cm")).unwrap();
         std::fs::write(

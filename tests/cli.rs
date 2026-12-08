@@ -1900,3 +1900,165 @@ fn a_direct_card_pushes_only_where_main_is_read_back() {
         assert_eq!(api.requests().len(), 1);
     }
 }
+
+/// Ck15, Ck16, Sc2 (case table 7, K8): launch A's submit waits in a fetch or a push while
+/// launch B claims the same folder. When A goes on it touches nothing there: B's claim file
+/// and B's `HEAD` stay B's.
+#[test]
+fn an_earlier_submit_leaves_a_later_claim_on_the_folder_alone() {
+    let wait = r#"touch "$mark/held"; while [ ! -e "$mark/go" ]; do sleep 0.05; done"#;
+    for (what, script) in [
+        (
+            "a fetch",
+            format!(r#"case " $* " in *" fetch "*) [ -e "$mark/held" ] || {{ {wait}; }} ;; esac"#),
+        ),
+        (
+            "a push that lands",
+            format!(r#"case " $* " in *" push "*) {wait} ;; esac"#),
+        ),
+        (
+            "a push that fails",
+            format!(
+                r#"case " $* " in *" push "*) {wait}; echo '! [rejected] (stale info)' >&2; exit 1 ;; esac"#
+            ),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+        let w = work.to_str().unwrap();
+        let mark = dir.path().join("marks");
+        std::fs::create_dir_all(&mark).unwrap();
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+        let bin = dir.path().join("bin");
+        tool(
+            &bin,
+            "git",
+            &format!("mark='{}'\n{script}\nexec '{real}' \"$@\"", mark.display()),
+        );
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let mut a = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", &tokens)
+            .env("PATH", path)
+            .args([
+                "submit",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !mark.join("held").exists() {
+            if std::time::Instant::now() > deadline || a.try_wait().unwrap().is_some() {
+                let _ = a.kill();
+                panic!("{what}: launch A never waited");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let b = cm(
+            &api.url,
+            &tokens,
+            &[
+                "--epoch",
+                "demo",
+                "claim",
+                "--lane",
+                "lane-a",
+                "--launch",
+                "launch-2",
+                "--card",
+                "card-1",
+                "--worktree",
+                w,
+                "--direct",
+            ],
+        );
+        assert!(b.status.success(), "{what}: {:?}", text(&b));
+        let b_head = sh(&work, &["rev-parse", "HEAD"]);
+        std::fs::write(mark.join("go"), "").unwrap();
+        a.wait().unwrap();
+        assert_eq!(
+            sh(&work, &["rev-parse", "HEAD"]),
+            b_head,
+            "{what}: B's HEAD moved"
+        );
+        let note = cm(
+            &api.url,
+            &tokens,
+            &[
+                "note",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-2",
+                "--note",
+                "still mine",
+            ],
+        );
+        assert!(note.status.success(), "{what}: {:?}", text(&note));
+    }
+}
+
+/// Mv8, Mv9 (K9): an adopted file is read at the commit about to be pushed, so one main
+/// renamed or removed since the claim is refused before the push.
+#[test]
+fn an_adopted_file_main_renamed_or_removed_is_refused_before_the_push() {
+    for renamed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let files: &[(&str, &str)] = match renamed {
+            true => &[("rules/r.md", "a rule\nedited by the card\n")],
+            false => &[("src.txt", "work\n")],
+        };
+        let (api, work, tokens, _) = direct_claimed(dir.path(), files);
+        let card = sh(&work, &["rev-parse", "HEAD"]);
+        let origin = dir.path().join("origin.git");
+        sh(
+            dir.path(),
+            &["clone", "-q", origin.to_str().unwrap(), "other"],
+        );
+        let other = dir.path().join("other");
+        sh(&other, &["config", "user.email", "o@example.invalid"]);
+        sh(&other, &["config", "user.name", "o"]);
+        match renamed {
+            true => sh(&other, &["mv", "rules/r.md", "rules/renamed.md"]),
+            false => sh(&other, &["rm", "-q", "rules/r.md"]),
+        };
+        sh(&other, &["commit", "-q", "-m", "main moves the rule"]);
+        sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        let moved = origin_main(&work);
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+                "--adopt",
+                "rule/r=rules/r.md",
+            ],
+        );
+        assert!(!out.status.success(), "renamed {renamed}: {:?}", text(&out));
+        assert!(
+            text(&out).1.contains("renamed or removed"),
+            "renamed {renamed}: {:?}",
+            text(&out)
+        );
+        assert_eq!(origin_main(&work), moved, "renamed {renamed}: main moved");
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), card);
+        assert_eq!(api.requests().len(), 1);
+    }
+}

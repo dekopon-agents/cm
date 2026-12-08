@@ -106,22 +106,30 @@ enum Shape {
     WorkerRebasePaused,
     /// The adopted file's first registration is answered 503 (Su9).
     RegisterFailsOnce,
-    /// The first registration is refused, so the first submit stops after its push (Su3).
+    /// The first registration is refused, so the first submit stops after its push and
+    /// prints the command that reports it (Su3; case table 7, S2).
     RegisterRefusedOnce,
-    /// The same, and main moves on before the second submit (Su4).
+    /// The same, and main moves on before that command runs (Su4).
     RegisterRefusedThenMoved,
-    /// The same, and main is forced back off the pushed commit before the second (Su15).
+    /// The same, and main is forced back off the pushed commit before it runs (Su15).
     RegisterRefusedThenRewound,
-    /// The same, and the worker commits more work before the second (J3).
+    /// The same, and the worker commits more work and submits plainly (J3, Ck9).
     RegisterRefusedThenMoreWork,
-    /// The same, and the card is claimed again in the worktree before new work (J5).
-    SecondClaimAfterPush,
+    /// The same, and the worker amends the pushed commit's message and submits plainly
+    /// (Ck13).
+    RegisterRefusedThenAmended,
     /// Git pushes, then exits 128, as when the reply is lost (Su5).
     PushReplyLost,
     /// Main moves on before the submit; the push's reply is lost and the fetch that asks
-    /// whether it landed fails once (Su5 with Su10): the worktree is put back on the commit
-    /// it was found at, which is not the one pushed, and the second submit resumes.
+    /// whether it landed fails once (Su5 with Su10): the worktree is left on the pushed
+    /// commit, a plain submit prints the command, and that command reports it.
     PushReplyLostThenFetchFails,
+    /// The same; then main takes a commit removing the card's file, and the worker commits
+    /// more and submits plainly (Ck11, R6-5).
+    LostReplyThenRemoved,
+    /// The push's reply is lost, the fetch that asks reads main without it, and it lands a
+    /// moment later (Ck14).
+    PushLandsAfterTheCheck,
     /// The fetch that confirms the push fails once (Su10).
     ConfirmFetchFails,
 }
@@ -298,8 +306,15 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
         G::None,
         Accept,
     ),
-    (P::DirectPush, S::SecondClaimAfterPush, G::None, Accept),
+    (
+        P::DirectPush,
+        S::RegisterRefusedThenAmended,
+        G::None,
+        Accept,
+    ),
     (P::DirectPush, S::PushReplyLost, G::None, Accept),
+    (P::DirectPush, S::LostReplyThenRemoved, G::None, Accept),
+    (P::DirectPush, S::PushLandsAfterTheCheck, G::None, Accept),
     (
         P::DirectPush,
         S::PushReplyLostThenFetchFails,
@@ -777,9 +792,11 @@ impl Scene {
             | S::RegisterRefusedThenMoved
             | S::RegisterRefusedThenRewound
             | S::RegisterRefusedThenMoreWork
-            | S::SecondClaimAfterPush
+            | S::RegisterRefusedThenAmended
             | S::PushReplyLost
             | S::PushReplyLostThenFetchFails
+            | S::LostReplyThenRemoved
+            | S::PushLandsAfterTheCheck
             | S::ConfirmFetchFails => {}
             S::WorkerRebasePaused => {
                 for n in 0..2 {
@@ -1148,9 +1165,11 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                     | S::RegisterRefusedThenMoved
                     | S::RegisterRefusedThenRewound
                     | S::RegisterRefusedThenMoreWork
-                    | S::SecondClaimAfterPush
+                    | S::RegisterRefusedThenAmended
                     | S::PushReplyLost
                     | S::PushReplyLostThenFetchFails
+                    | S::LostReplyThenRemoved
+                    | S::PushLandsAfterTheCheck
                     | S::ConfirmFetchFails
             ) =>
         {
@@ -1324,20 +1343,42 @@ fn git_tool(scene: &Scene, script: &str) -> PathBuf {
     bin
 }
 
-/// Case table 6, G3: a direct submit adopting a file, which stops after its push or loses
-/// the push's reply, run again as the shape says. Accept: the report names the commit main
-/// holds, with the adopted file's pin, and main gained the card's commits once.
+/// The command a refusal printed for reporting a commit already on main, as words.
+fn printed(out: &Output) -> Option<Vec<String>> {
+    let said = text(out).1;
+    let start = said.find("`cm submit ")? + "`cm ".len();
+    let end = start + said[start..].find('`')?;
+    Some(
+        said[start..end]
+            .split_whitespace()
+            .map(|w| w.trim_matches('\'').to_owned())
+            .collect(),
+    )
+}
+
+/// Case tables 6 and 7: a direct submit adopting a file, which stops after its push or
+/// loses the push's reply. After the first run the shape does what it names; each later
+/// run is the command the last refusal printed, or a plain submit when it printed none,
+/// and a third run only follows a printed command. Accept: the report names the commit
+/// main holds, with the adopted file's pin, and main gained the card's commits once.
 fn resumed(scene: &Scene, shape: Shape) -> Want {
     let w = scene.work.to_str().unwrap().to_owned();
     let first = match shape {
         S::RegisterFailsOnce => Some((503, problem("store", "the store failed"))),
-        S::PushReplyLost | S::PushReplyLostThenFetchFails | S::ConfirmFetchFails => None,
+        S::PushReplyLost
+        | S::PushReplyLostThenFetchFails
+        | S::LostReplyThenRemoved
+        | S::PushLandsAfterTheCheck
+        | S::ConfirmFetchFails => None,
         _ => Some((409, problem("stale_call", "not now"))),
     };
     let api = api_failing(work_card(&scene.start), first);
     let out = claim(scene, &api, &["--launch", "launch-1", "--direct"]);
     assert!(out.status.success(), "{:?}", text(&out));
-    if shape == S::PushReplyLostThenFetchFails {
+    if matches!(
+        shape,
+        S::PushReplyLostThenFetchFails | S::LostReplyThenRemoved
+    ) {
         scene.pushed_elsewhere();
     }
     let before = scene.remote_main();
@@ -1350,11 +1391,18 @@ fn resumed(scene: &Scene, shape: Shape) -> Want {
             scene,
             r#"case " $* " in *" push "*) [ -e "$mark/lost" ] || { "$real" "$@"; touch "$mark/lost"; exit 128; } ;; esac"#,
         ),
-        S::PushReplyLostThenFetchFails => git_tool(
+        S::PushReplyLostThenFetchFails | S::LostReplyThenRemoved => git_tool(
             scene,
             r#"case " $* " in
 *" push "*) [ -e "$mark/lost" ] || { "$real" "$@"; touch "$mark/lost"; exit 128; } ;;
 *" fetch "*) [ -e "$mark/lost" ] && [ ! -e "$mark/failed" ] && { touch "$mark/failed"; echo 'fatal: the connection went away' >&2; exit 128; } ;;
+esac"#,
+        ),
+        S::PushLandsAfterTheCheck => git_tool(
+            scene,
+            r#"case " $* " in
+*" push "*) [ -e "$mark/held" ] || { printf '%s\n' "$@" > "$mark/held"; echo 'fatal: the remote end hung up unexpectedly' >&2; exit 128; } ;;
+*" merge-base --is-ancestor "*) [ -e "$mark/held" ] && [ ! -e "$mark/landed" ] && { "$real" $(cat "$mark/held") >/dev/null 2>&1; touch "$mark/landed"; } ;;
 esac"#,
         ),
         S::ConfirmFetchFails => git_tool(
@@ -1367,50 +1415,69 @@ esac"#,
         _ => scene.root.join("no-bin"),
     };
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let submit = |launch: &str| {
-        let args = [
-            "submit",
-            "--worktree",
-            &w,
-            "--launch",
-            launch,
-            "--summary",
-            "s",
-            "--adopt",
-            "rule/r=rules/r.md",
-        ];
+    let run = |args: &[String]| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         cm_env(&api.url, &scene.tokens, &[("PATH", path.as_str())], &args)
     };
-    let mut launch = "launch-1";
-    let mut cards = 1;
-    if !submit(launch).status.success() {
-        match shape {
-            S::RegisterFailsOnce | S::PushReplyLost => return Refuse,
-            S::RegisterRefusedThenMoved => {
+    let plain = |adopt: bool| {
+        let mut args: Vec<String> = ["submit", "--worktree", &w, "--launch", "launch-1"]
+            .iter()
+            .map(|a| (*a).to_owned())
+            .collect();
+        args.extend(["--summary".to_owned(), "s".to_owned()]);
+        if adopt {
+            args.extend(["--adopt".to_owned(), "rule/r=rules/r.md".to_owned()]);
+        }
+        args
+    };
+    let (mut cards, mut adopted, mut parent) = (1, true, before.clone());
+    let mut out = run(&plain(true));
+    for round in 0..2 {
+        if out.status.success() {
+            break;
+        }
+        let said = printed(&out);
+        let next = match (round, shape) {
+            (0, S::RegisterRefusedThenMoved) => {
                 scene.pushed_elsewhere();
+                said
             }
-            S::RegisterRefusedThenRewound => {
+            (0, S::RegisterRefusedThenRewound) => {
                 sh(&scene.origin(), &["update-ref", "refs/heads/main", &before]);
+                said
             }
-            S::RegisterRefusedThenMoreWork | S::SecondClaimAfterPush => {
-                if shape == S::SecondClaimAfterPush {
-                    launch = "launch-2";
-                    let out = claim(scene, &api, &["--launch", launch, "--direct"]);
-                    assert!(out.status.success(), "{:?}", text(&out));
-                }
+            (0, S::RegisterRefusedThenMoreWork) => {
                 std::fs::write(scene.work.join("rules/more.md"), "more\n").unwrap();
                 sh(&scene.work, &["add", "--all"]);
                 sh(&scene.work, &["commit", "-q", "-m", "more work"]);
                 cards = 2;
+                Some(plain(true))
             }
-            _ => {}
-        }
-        if !submit(launch).status.success() {
-            if shape == S::RegisterRefusedThenRewound {
-                assert_eq!(scene.remote_main(), before, "main was pushed to again");
+            (0, S::RegisterRefusedThenAmended) => {
+                sh(&scene.work, &["commit", "-q", "--amend", "-m", "amended"]);
+                Some(plain(true))
             }
-            return Refuse;
+            (0, S::LostReplyThenRemoved) => {
+                parent = scene.elsewhere("rules/r.md", None);
+                std::fs::write(scene.work.join("more.txt"), "more\n").unwrap();
+                sh(&scene.work, &["add", "--all"]);
+                sh(&scene.work, &["commit", "-q", "-m", "more work, unrelated"]);
+                adopted = false;
+                Some(plain(false))
+            }
+            (0, _) => Some(said.unwrap_or_else(|| plain(true))),
+            (_, _) => said,
+        };
+        let Some(next) = next else {
+            break;
+        };
+        out = run(&next);
+    }
+    if !out.status.success() {
+        if shape == S::RegisterRefusedThenRewound {
+            assert_eq!(scene.remote_main(), before, "main was pushed to again");
         }
+        return Refuse;
     }
     let body = api.requests().last().unwrap().json();
     let commit = body["revision"]["commit"].as_str().unwrap().to_owned();
@@ -1421,8 +1488,16 @@ esac"#,
         .status()
         .unwrap()
         .success();
+    if !adopted {
+        let file = sh(&scene.origin(), &["ls-tree", &commit, "rules/r.md"]);
+        let above = sh(&scene.origin(), &["rev-parse", &format!("{commit}~1")]);
+        return match landed && file.is_empty() && above == parent && body["adopts"] == json!([]) {
+            true => Accept,
+            false => Refuse,
+        };
+    }
     let below = format!("{commit}~{cards}");
-    let once = landed && sh(&scene.origin(), &["rev-parse", &below]) == before;
+    let once = landed && sh(&scene.origin(), &["rev-parse", &below]) == parent;
     let pinned = body["adopts"][0]["reference"].as_str() == Some("cmrn::rule/r@x");
     let newest =
         cards == 1 || !sh(&scene.origin(), &["ls-tree", &commit, "rules/more.md"]).is_empty();

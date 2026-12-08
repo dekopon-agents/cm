@@ -13,7 +13,7 @@ use crate::error::Error;
 use crate::git::{Oid, git};
 use crate::id::Id;
 use crate::plan::{RecipeKind, Remedy, Verdict, call, with};
-use crate::worktree::{self, Checkout, ClaimFile, Kind, Pushed, Signer};
+use crate::worktree::{self, Checkout, ClaimFile, Kind, Signer};
 
 #[derive(clap::Args)]
 pub struct ClaimArgs {
@@ -270,7 +270,6 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
             pins: claimed.pins.clone(),
             judges: claimed.judges.clone(),
             reap: args.reap.clone(),
-            pushed: None,
         };
         let set_up = worktree::check_out(dir, &claimed, base, args.direct).and_then(|checkout| {
             file.checkout = checkout;
@@ -426,11 +425,12 @@ async fn register(
 
 /// What a worktree's work card submits: in a repository that takes pull requests, its
 /// pushed branch, the pull request and the change's patch id; otherwise its commit,
-/// pushed to main, with each adopted file registered there. Every refusal comes before the
-/// push; after it, only steps that a second run picks up again.
+/// pushed to main, with each adopted file registered there. Every refusal cm can make
+/// comes before the push. After a direct push, a failure names the one command that
+/// reports the pushed commit; a plain submit never picks up from an earlier one.
 async fn worked(
     dir: &Path,
-    file: &mut ClaimFile,
+    file: &ClaimFile,
     args: &SubmitArgs,
     adopts: &[Adopt],
 ) -> Result<(types::RevisionBody, Vec<types::Pin>), Error> {
@@ -483,70 +483,101 @@ async fn worked(
         Checkout::Detached { commit } => {
             worktree::direct_destination(dir)?;
             worktree::commit_all(dir, summary)?;
-            let head = crate::git::head(dir)?;
-            let pushed = match resumed(dir, file, &head)? {
-                Some(pushed) => pushed,
-                None => {
-                    if head == commit {
-                        return Err(Error::Input(
-                            "the worktree has no commit beyond origin/main to submit".to_owned(),
-                        ));
-                    }
-                    for adopt in adopts {
-                        crate::git::revision(dir, &adopt.path, &head)?;
-                    }
-                    push_to_main(dir, file, &commit)?
-                }
+            if crate::git::head(dir)? == commit {
+                return Err(Error::Input(
+                    "the worktree has no commit beyond origin/main to submit".to_owned(),
+                ));
+            }
+            let pushed = push_to_main(dir, file, &commit, adopts, args)?;
+            let past = |error: Error| match error {
+                Error::Stale(_) | Error::Unsent(_) => error,
+                error => Error::Input(format!(
+                    "{error}. {pushed} is on main: report it with `{}`",
+                    report_command(dir, file, &pushed, args)
+                )),
             };
-            let head = crate::git::published(dir, pushed.as_str())?;
-            let pins = register(dir, file, adopts, &head).await?;
+            let head = crate::git::published(dir, pushed.as_str()).map_err(past)?;
+            let pins = register(dir, file, adopts, &head).await.map_err(past)?;
             Ok((commit_revision(head.to_string()), pins))
         }
     }
 }
 
-/// The commit an earlier run of this claim pushed, when this run picks up from it: main
-/// holds it, and `HEAD` is it or the commit it was replayed from. When the worker has gone
-/// on working since, what is new is pushed instead. A push that never landed is forgotten.
-/// One that landed and that main no longer holds was taken off main by someone, and is not
-/// pushed again.
-fn resumed(dir: &Path, file: &mut ClaimFile, head: &Oid) -> Result<Option<Oid>, Error> {
-    let (commit, found, landed) = match &file.pushed {
-        None => return Ok(None),
-        Some(Pushed::Sending { commit, found }) => (commit.clone(), found.clone(), false),
-        Some(Pushed::Landed { commit, found }) => (commit.clone(), found.clone(), true),
+/// The one command that reports `commit`, already on main, for this claim with what this
+/// submit was given: what a failure past a direct push prints.
+fn report_command(dir: &Path, file: &ClaimFile, commit: &Oid, args: &SubmitArgs) -> String {
+    let quoted = |text: &str| match text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"_-./=:@%+~,".contains(&b))
+    {
+        true => text.to_owned(),
+        false => format!("'{}'", text.replace('\'', r"'\''")),
     };
-    let tip = crate::git::main_tip(dir)?;
-    match (crate::git::ancestor(dir, &commit, &tip)?, landed) {
-        (true, _) if *head == commit || *head == found => Ok(Some(commit)),
-        (false, true) => Err(Error::Input(format!(
-            "main no longer holds {commit}, which this claim pushed: someone took it off main. If that was meant, give the claim back with `cm release --worktree {} --launch {} --reason <why>`; if it should land, push it to main yourself and submit with --commit {commit}",
-            dir.display(),
-            file.launch
-        ))),
-        (true, _) | (false, false) => {
-            file.record(dir, None)?;
-            Ok(None)
-        }
+    let mut words = vec![
+        "cm submit --worktree".to_owned(),
+        quoted(&dir.display().to_string()),
+        format!("--launch {} --commit {commit}", file.launch),
+    ];
+    for adopt in &args.adopt {
+        words.push(format!("--adopt {}", quoted(adopt)));
+    }
+    if let Some(usage) = &args.usage {
+        words.push(format!("--usage {}", quoted(usage)));
+    }
+    words.join(" ")
+}
+
+/// How a try to put the card on main ended without a push main took: with the worktree
+/// put back on the commit it was found at, or left as it is, when a push may have landed or
+/// the folder is no longer this claim's.
+struct Stop {
+    error: Error,
+    put_back: bool,
+}
+
+fn back(error: Error) -> Stop {
+    Stop {
+        error,
+        put_back: true,
+    }
+}
+
+fn stay(error: Error) -> Stop {
+    Stop {
+        error,
+        put_back: false,
     }
 }
 
 /// Puts the card's commits on main as a compare-and-swap: replayed onto the tip a fetch
 /// read, and pushed only as a fast-forward of that tip while main still is it, three
-/// times while main moves. A refusal while main stayed put is its own error. On any
-/// failure the worktree is put back on the commit it was found at, so the next try starts
-/// from the card's own commits. The pushed commit is returned.
-fn push_to_main(dir: &Path, file: &mut ClaimFile, claim_base: &Oid) -> Result<Oid, Error> {
+/// times while main moves. The pushed commit is returned, with `HEAD` on it. On a failure
+/// the worktree is put back on the commit it was found at, so the next try starts from the
+/// card's own commits, unless a push may have landed, or a later claim holds the folder.
+fn push_to_main(
+    dir: &Path,
+    file: &ClaimFile,
+    claim_base: &Oid,
+    adopts: &[Adopt],
+    args: &SubmitArgs,
+) -> Result<Oid, Error> {
     let found = crate::git::head(dir)?;
-    let pushed = replay_and_push(dir, file, claim_base, &found);
-    match pushed {
-        Ok(head) => Ok(head),
-        Err(error) => match put_back(dir, &found) {
-            Ok(()) => Err(error),
-            Err(stuck) => Err(Error::Input(format!(
-                "{error}; and the worktree could not be put back on {found}: {stuck}"
-            ))),
-        },
+    let stop = match replay_and_push(dir, file, claim_base, adopts, args) {
+        Ok(head) => return Ok(head),
+        Err(stop) => stop,
+    };
+    if !stop.put_back {
+        return Err(stop.error);
+    }
+    let error = stop.error;
+    if let Err(Error::Stale(why)) = file.still_held(dir) {
+        return Err(Error::Stale(format!("{error}; and {why}")));
+    }
+    match put_back(dir, &found) {
+        Ok(()) => Err(error),
+        Err(stuck) => Err(Error::Input(format!(
+            "{error}; and the worktree could not be put back on {found}: {stuck}"
+        ))),
     }
 }
 
@@ -563,27 +594,49 @@ fn put_back(dir: &Path, found: &Oid) -> Result<(), Error> {
     git(dir, &["checkout", "--quiet", "--detach", found.as_str()]).map(|_| ())
 }
 
-/// Each push is recorded in the claim file before it is sent, and marked landed once main
-/// holds it. A push Git says failed is asked about with a fetch: one that landed anyway is
-/// the push, and one that did not is forgotten.
+/// The tries of [`push_to_main`]. Before each act on the folder after a wait, the claim
+/// file must still be this claim's. A `HEAD` main already holds is refused at the first
+/// try, naming the command that reports it. Each adopted file is read at the commit about
+/// to be pushed. A push Git says failed is asked about with a fetch, and every later fetch
+/// is asked about every commit tried.
 fn replay_and_push(
     dir: &Path,
-    file: &mut ClaimFile,
+    file: &ClaimFile,
     claim_base: &Oid,
-    found: &Oid,
-) -> Result<Oid, Error> {
+    adopts: &[Adopt],
+    args: &SubmitArgs,
+) -> Result<Oid, Stop> {
     let mut bases = vec![claim_base.clone()];
+    let mut tried: Vec<Oid> = Vec::new();
     let mut refused: Option<(Oid, Error)> = None;
-    for _ in 0..3 {
-        let tip = crate::git::main_tip(dir)?;
+    let landed = |tip: &Oid, tried: &[Oid]| -> Result<Option<Oid>, Stop> {
+        for commit in tried {
+            if crate::git::ancestor(dir, commit, tip).map_err(back)? {
+                return Ok(Some(commit.clone()));
+            }
+        }
+        Ok(None)
+    };
+    for attempt in 0..3 {
+        let tip = crate::git::main_tip(dir).map_err(back)?;
+        if let Some(commit) = landed(&tip, &tried)? {
+            return Ok(commit);
+        }
         if let Some((before, error)) = refused.take()
             && before == tip
         {
-            return Err(error);
+            return Err(back(error));
         }
-        let head = crate::git::head(dir)?;
-        bases.push(crate::git::merge_base(dir, &head, &tip)?);
-        let previous = nearest(dir, &head, &bases)?;
+        file.still_held(dir).map_err(stay)?;
+        let head = crate::git::head(dir).map_err(back)?;
+        if attempt == 0 && crate::git::ancestor(dir, &head, &tip).map_err(back)? {
+            return Err(stay(Error::Input(format!(
+                "main already holds {head}: if it is the card's work, report it with `{}`",
+                report_command(dir, file, &head, args)
+            ))));
+        }
+        bases.push(crate::git::merge_base(dir, &head, &tip).map_err(back)?);
+        let previous = nearest(dir, &head, &bases).map_err(back)?;
         git(
             dir,
             &[
@@ -596,46 +649,59 @@ fn replay_and_push(
                 tip.as_str(),
                 previous.as_str(),
             ],
-        )?;
-        let head = crate::git::head(dir)?;
+        )
+        .map_err(back)?;
+        let head = crate::git::head(dir).map_err(back)?;
         if head == tip {
-            return Err(Error::Input(
-                "nothing of the card's is left to push: main already holds every change".to_owned(),
-            ));
+            return Err(back(Error::Input(format!(
+                "nothing of the card's is left to push: main already holds every change. If main's {tip} holds the card's work, report it with `{}`",
+                report_command(dir, file, &tip, args)
+            ))));
         }
-        if !crate::git::ancestor(dir, &tip, &head)? {
-            return Err(Error::Input(format!(
+        if !crate::git::ancestor(dir, &tip, &head).map_err(back)? {
+            return Err(back(Error::Input(format!(
                 "{head} does not descend from main's tip {tip}"
-            )));
+            ))));
+        }
+        for adopt in adopts {
+            crate::git::revision(dir, &adopt.path, &head).map_err(|error| {
+                back(Error::Input(format!(
+                    "{error}: that is the card's work replayed onto main's {tip}, so main renamed or removed it since the claim; adopt it as main has it"
+                )))
+            })?;
         }
         let lease = format!("--force-with-lease=refs/heads/main:{tip}");
         let to = format!("{head}:refs/heads/main");
-        let push = ["push", "--quiet", "--no-follow-tags", &lease, "origin", &to];
-        let sending = Pushed::Sending {
-            commit: head.clone(),
-            found: found.clone(),
+        tried.push(head.clone());
+        let sent = git(
+            dir,
+            &["push", "--quiet", "--no-follow-tags", &lease, "origin", &to],
+        );
+        let error = match sent {
+            Ok(_) => return Ok(head),
+            Err(error) => error,
         };
-        file.record(dir, Some(sending))?;
-        let sent = git(dir, &push);
-        if sent.is_ok() || crate::git::ancestor(dir, &head, &crate::git::main_tip(dir)?)? {
-            let landed = Pushed::Landed {
-                commit: head.clone(),
-                found: found.clone(),
-            };
-            file.record(dir, Some(landed))?;
-            return Ok(head);
+        match crate::git::main_tip(dir).and_then(|now| crate::git::ancestor(dir, &head, &now)) {
+            Ok(true) => return Ok(head),
+            Ok(false) => {}
+            Err(asked) => {
+                return Err(stay(Error::Input(format!(
+                    "{error}; and whether the push of {head} landed is not known ({asked}), so the worktree is left on it: submit again"
+                ))));
+            }
         }
-        file.record(dir, None)?;
-        if let Err(error) = sent {
-            bases.push(tip.clone());
-            refused = Some((tip, error));
-        }
+        bases.push(tip.clone());
+        refused = Some((tip, error));
+    }
+    let tip = crate::git::main_tip(dir).map_err(back)?;
+    if let Some(commit) = landed(&tip, &tried)? {
+        return Ok(commit);
     }
     match refused {
-        Some((before, error)) if crate::git::main_tip(dir)? == before => Err(error),
-        Some(_) | None => Err(Error::Input(
+        Some((before, error)) if tip == before => Err(back(error)),
+        Some(_) | None => Err(back(Error::Input(
             "main moved on every push: try again".to_owned(),
-        )),
+        ))),
     }
 }
 
@@ -687,8 +753,8 @@ fn beyond(dir: &Path, checkout: &Checkout, at: &Oid) -> Result<(), Error> {
 /// writes anything: a commit, a push, a pull request or a registration.
 pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     let usage = usage(&args.usage)?;
-    let mut held = Held::new(ctx, &args.holder)?;
-    let (revision, adopts) = match (&mut held, &args.commit) {
+    let held = Held::new(ctx, &args.holder)?;
+    let (revision, adopts) = match (&held, &args.commit) {
         (Held::Worktree { file, .. }, _) if file.kind != Kind::Work => {
             return Err(Error::Input(
                 "this claim is not a work card's: post a verdict or a bug card's result".to_owned(),
