@@ -162,6 +162,30 @@ pub fn push_to(dir: &Path, url: &str, shown: &str, refspec: &str) -> Result<(), 
     }
 }
 
+/// How Git answered a push to main that it did not fail outright.
+pub enum Pushed {
+    Landed,
+    /// Git refused it as no fast-forward of main (`[rejected]`): main moved, nothing was sent.
+    Moved,
+}
+
+/// `git push origin <commit>:refs/heads/main`, without force or tags. Any failure but Git's
+/// own `[rejected]` is an error, since the push may have landed.
+pub fn push_main(dir: &Path, commit: &Oid) -> Result<Pushed, Error> {
+    let to = format!("{commit}:refs/heads/main");
+    let args = ["push", "--porcelain", "--no-follow-tags", "origin", &to];
+    let out = run(dir, &args)?;
+    let rejected = String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+        matches!(line.split('\t').collect::<Vec<_>>()[..],
+            ["!", _, said] if said.starts_with("[rejected] "))
+    });
+    match (out.status.success(), rejected) {
+        (true, _) => Ok(Pushed::Landed),
+        (false, true) => Ok(Pushed::Moved),
+        (false, false) => Err(failed(dir, &args, stderr(&out))),
+    }
+}
+
 /// The oldest Git whose empty `remote.<name>.pushurl` clears the list before it, which
 /// [`push_to`] relies on. Git 2.45 and older append it as one more URL, and push to every
 /// earlier one first.

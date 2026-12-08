@@ -25,7 +25,7 @@ fn an_answer_with_one_extra_key_is_an_error_naming_it() {
 
 #[test]
 fn an_extra_key_inside_a_union_is_named_with_its_path() {
-    let reply = json!({"kind": "claimed", "repeated": false, "claim": "c1", "card": "card-1",
+    let reply = json!({"kind": "claimed", "repeated": false, "claim": "c1", "card": "card-1", "card_kind": "work",
         "generation": 1, "pins": [{"reference": "cmrn::card/card-1@0000000000000000000000000000000000000000",
         "hash": "00", "extra": 1}]});
     let api = StandIn::start(move |_, _| (200, reply.to_string()));
@@ -442,6 +442,7 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "work", Some("review"));
     let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
+        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/card-1"}, 
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review the change.\n", "pins": [],
         "judges": {"kind": "commit", "commit": judged}});
     let api = StandIn::start(move |req, _| {
@@ -690,6 +691,7 @@ fn gate_claimed(dir: &std::path::Path) -> (StandIn, std::path::PathBuf, std::pat
     let tokens = dir.join("tokens");
     token(&tokens, "demo", "work", Some("review"));
     let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
+        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/card-1"}, 
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review it.\n", "pins": [],
         "judges": {"kind": "commit", "commit": judged}});
     let api = StandIn::start(move |req, _| {
@@ -800,11 +802,21 @@ fn the_runner_releases_a_worktree_claim_with_its_own_token() {
 
 /// A stand-in that hands out work card `card-1` at `base` and takes any report.
 fn work_api(base: &str) -> StandIn {
+    work_api_answering(base, "card/card-1", None)
+}
+
+/// As `work_api`, with the claim's target branch `branch`, and every registration answered
+/// `refused` when given.
+fn work_api_answering(base: &str, branch: &str, refused: Option<(u16, String)>) -> StandIn {
     let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1",
+        "card_kind": "work", "target": {"repository": "o/r", "branch": branch},
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Do the work.\n",
         "pins": [{"reference": format!("cmrn::card/card-1@{base}"), "hash": "00"}]});
     StandIn::start(move |req, _| {
         if req.path.starts_with("/v1/revisions/") {
+            if let Some((status, body)) = &refused {
+                return (*status, body.clone());
+            }
             let name = req.path.trim_start_matches("/v1/revisions/");
             let name = name.split('?').next().unwrap_or_default();
             let registered =
@@ -975,6 +987,7 @@ fn gate_claim(
     let tokens = dir.join("tokens");
     token(&tokens, "demo", "work", Some("review"));
     let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
+        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/card-1"}, 
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review it.\n", "pins": [],
         "judges": {"kind": "commit", "commit": judged}});
     let api = StandIn::start(move |req, _| match req.path.ends_with("/claims") {
@@ -2378,7 +2391,7 @@ fn an_earlier_submit_leaves_a_later_claim_on_the_folder_alone() {
 }
 
 /// Mv8, Mv9 (K9): an adopted file is read at the commit about to be pushed, so one main
-/// renamed or removed since the claim is refused before the push.
+/// renamed or removed since the claim is refused before the push. `HEAD` is left rebased.
 #[test]
 fn an_adopted_file_main_renamed_or_removed_is_refused_before_the_push() {
     for renamed in [true, false] {
@@ -2426,7 +2439,328 @@ fn an_adopted_file_main_renamed_or_removed_is_refused_before_the_push() {
             "renamed {renamed}: {:?}",
             text(&out)
         );
-        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), card);
+        assert_ne!(sh(&work, &["rev-parse", "HEAD"]), card);
+        assert_eq!(
+            sh(&work, &["rev-parse", "HEAD^"]),
+            moved,
+            "HEAD stays rebased"
+        );
         assert_eq!(api.requests().len(), 1);
     }
+}
+
+/// A work card is checked out on the branch its claim's target names, not one cm derives.
+#[test]
+fn a_pull_request_card_is_worked_on_the_branch_its_target_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api_answering(&base, "feature/adopted", None);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&work, &["branch", "--show-current"]), "feature/adopted");
+}
+
+/// Ruling 165: the help says plainly that cm wraps Git for a card and that Git by hand is
+/// for what cm stops on.
+#[test]
+fn the_help_says_cm_wraps_git_for_a_card() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [&["--help"][..], &["submit", "--help"][..]] {
+        let (said, _) = text(&cm("http://127.0.0.1:9", dir.path(), args));
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.contains("cm wraps Git for"), "{args:?}: {said}");
+        assert!(
+            said.contains("rather than committing, rebasing and pushing by hand"),
+            "{args:?}: {said}"
+        );
+        assert!(
+            said.contains("Git by hand only for what cm stops on"),
+            "{args:?}: {said}"
+        );
+    }
+}
+
+/// The exact command that finishes a direct submit of `commit` adopting `rules/r.md`.
+fn finishing(work: &std::path::Path, commit: &str) -> String {
+    format!(
+        "cm submit --worktree {} --launch launch-1 --commit {commit} --adopt rule/r=rules/r.md",
+        work.display()
+    )
+}
+
+/// Ruling 160: every uncertain outcome of a direct submit stops, leaves `HEAD` where it is,
+/// and prints as its last line the one command that finishes: a push Git failed without a
+/// rejection, a push whose reply was lost, and an API refusal after the push, an upgrade
+/// refusal among them (R7-6), whose own `cm upgrade` line stays whole.
+#[test]
+fn every_uncertain_outcome_of_a_direct_submit_prints_the_one_command_and_leaves_head() {
+    let upgrade = json!({"code": "upgrade_required", "sentence": "this cm is too old",
+        "min_client": "0.20.3"})
+    .to_string();
+    for what in [
+        "push failed",
+        "reply lost",
+        "refused after",
+        "upgrade after",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(
+            dir.path(),
+            &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+        );
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let refused = match what {
+            "refused after" => Some((409, problem("stale_call", "not now"))),
+            "upgrade after" => Some((426, upgrade.clone())),
+            _ => None,
+        };
+        let api = work_api_answering(&base, "card/card-1", refused);
+        let out = claim_work(&api, &tokens, &work, &["--direct"]);
+        assert!(out.status.success(), "{what}: {:?}", text(&out));
+        std::fs::write(work.join("rules/r.md"), "a rule, edited\n").unwrap();
+        sh(&work, &["commit", "-q", "-am", "the card's work"]);
+        let mark = dir.path().join("marks");
+        std::fs::create_dir_all(&mark).unwrap();
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+        let script = match what {
+            "push failed" => {
+                r#"case " $* " in *" push "*) [ -e "$mark/once" ] || { touch "$mark/once"; echo 'error: failed to push some refs' >&2; exit 1; } ;; esac"#
+            }
+            "reply lost" => {
+                r#"case " $* " in *" push "*) [ -e "$mark/once" ] || { touch "$mark/once"; "$real" "$@" >/dev/null 2>&1; echo 'fatal: the remote end hung up unexpectedly' >&2; exit 128; } ;; esac"#
+            }
+            _ => "",
+        };
+        let bin = dir.path().join("bin");
+        tool(
+            &bin,
+            "git",
+            &format!(
+                "real='{real}'\nmark='{}'\n{script}\nexec \"$real\" \"$@\"",
+                mark.display()
+            ),
+        );
+        let before = origin_main(&work);
+        let out = cm_with_path(
+            &api.url,
+            &tokens,
+            &bin,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+                "--adopt",
+                "rule/r=rules/r.md",
+            ],
+        );
+        assert!(!out.status.success(), "{what}: {:?}", text(&out));
+        let head = sh(&work, &["rev-parse", "HEAD"]);
+        let (_, err) = text(&out);
+        let lines: Vec<&str> = err.trim_end().lines().collect();
+        assert_eq!(
+            lines.last().copied(),
+            Some(finishing(&work, &head).as_str()),
+            "{what}: {err}"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("cm submit ")).count(),
+            1,
+            "{what}: {err}"
+        );
+        assert_eq!(
+            sh(&work, &["rev-parse", "HEAD^"]),
+            before,
+            "{what}: HEAD moved back"
+        );
+        match what {
+            "push failed" => assert_eq!(origin_main(&work), before, "{what}"),
+            _ => assert_eq!(origin_main(&work), head, "{what}"),
+        }
+        if what == "upgrade after" {
+            assert!(lines.contains(&"cm upgrade 0.20.3"), "{what}: {err}");
+        }
+    }
+}
+
+/// Ruling 160: a push Git rejects because main moved is the one failure cm tries again, on
+/// main's new tip.
+#[test]
+fn a_direct_push_git_rejects_because_main_moved_is_tried_again_on_the_new_tip() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+    let origin = dir.path().join("origin.git");
+    sh(
+        dir.path(),
+        &["clone", "-q", origin.to_str().unwrap(), "other"],
+    );
+    let other = dir.path().join("other");
+    sh(&other, &["config", "user.email", "o@example.invalid"]);
+    sh(&other, &["config", "user.name", "o"]);
+    commit(
+        &other,
+        &[("first.txt", "1\n")],
+        "main moves before the submit",
+    );
+    sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    std::fs::write(other.join("second.txt"), "2\n").unwrap();
+    sh(&other, &["add", "--all"]);
+    sh(
+        &other,
+        &["commit", "-q", "-m", "main moves during the submit"],
+    );
+    let moved = sh(&other, &["rev-parse", "HEAD"]);
+    let hooks = work.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let mark = dir.path().join("moved");
+    std::fs::write(
+        hooks.join("pre-rebase"),
+        format!(
+            "#!/bin/sh\n[ -e '{m}' ] && exit 0\ntouch '{m}'\ngit -C '{o}' push -q origin HEAD:refs/heads/main\n",
+            m = mark.display(),
+            o = other.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        hooks.join("pre-rebase"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(mark.exists(), "main never moved during the submit");
+    let main = origin_main(&work);
+    assert_eq!(sh(&origin, &["rev-parse", &format!("{main}^")]), moved);
+    assert_eq!(sh(&origin, &["show", &format!("{main}:src.txt")]), "work");
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), main);
+}
+
+/// R7-3 (K8 after every read of `HEAD`): launch B claims the folder and commits while
+/// launch A's submit rebases. A reads `HEAD` again after the rebase, finds the folder B's,
+/// and pushes nothing.
+#[test]
+fn a_claim_taken_during_the_rebase_is_not_pushed_as_this_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+    let origin = dir.path().join("origin.git");
+    sh(
+        dir.path(),
+        &["clone", "-q", origin.to_str().unwrap(), "other"],
+    );
+    let other = dir.path().join("other");
+    sh(&other, &["config", "user.email", "o@example.invalid"]);
+    sh(&other, &["config", "user.name", "o"]);
+    commit(
+        &other,
+        &[("first.txt", "1\n")],
+        "main moves before the submit",
+    );
+    sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let moved = origin_main(&work);
+    let hooks = work.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(
+        hooks.join("post-rewrite"),
+        "#!/bin/sh\nsed 's/\"launch-1\"/\"launch-2\"/' .cm/claim.json > .cm/b.json && mv .cm/b.json .cm/claim.json\necho 'B, not done' > b.txt\ngit add b.txt && git commit -q -m \"B's unfinished work\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        hooks.join("post-rewrite"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        sh(&work, &["log", "-1", "--format=%s"]).starts_with("B's"),
+        "B never committed"
+    );
+    assert_eq!(
+        origin_main(&work),
+        moved,
+        "B's work was pushed as the card's"
+    );
+    assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+}
+
+/// When main already holds every change of the card's, rebased, cm pushes nothing and names
+/// main's tip in the one command that would report it, rather than reporting it itself.
+#[test]
+fn a_card_whose_every_change_main_holds_is_refused_naming_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "same\n")]);
+    let origin = dir.path().join("origin.git");
+    sh(
+        dir.path(),
+        &["clone", "-q", origin.to_str().unwrap(), "other"],
+    );
+    let other = dir.path().join("other");
+    sh(&other, &["config", "user.email", "o@example.invalid"]);
+    sh(&other, &["config", "user.name", "o"]);
+    let tip = commit(
+        &other,
+        &[("src.txt", "same\n")],
+        "the same change, elsewhere",
+    );
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let (_, err) = text(&out);
+    let want = format!(
+        "cm submit --worktree {} --launch launch-1 --commit {tip}",
+        work.display()
+    );
+    assert_eq!(err.trim_end().lines().last(), Some(want.as_str()), "{err}");
+    assert_eq!(origin_main(&work), tip);
+    assert_eq!(api.requests().len(), 1, "only the claim reached the API");
 }

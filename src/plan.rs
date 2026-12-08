@@ -655,7 +655,8 @@ pub struct TaintArgs {
     /// Every packet this cm-api version compiled.
     #[arg(long, group = "selector")]
     api: Option<String>,
-    /// One claim's packet: `<epoch>/<card>/<generation>/<packet sha256>`.
+    /// One claim's packet: `<epoch>/<claim>/<lineage>/<packet sha256>`, the lineage as a view
+    /// of the epoch showed it.
     #[arg(long, group = "selector")]
     claim: Option<String>,
 }
@@ -681,18 +682,14 @@ fn selector(args: &TaintArgs) -> Result<types::SelectorBody, Error> {
         })),
         (None, None, Some(claim)) => {
             let parts: Vec<&str> = claim.split('/').collect();
-            let [epoch, card, generation, packet] = parts.as_slice() else {
-                return Err(bad(
-                    "--claim is <epoch>/<card>/<generation>/<packet sha256>",
-                ));
+            let [epoch, claim, lineage, packet] = parts.as_slice() else {
+                return Err(bad("--claim is <epoch>/<claim>/<lineage>/<packet sha256>"));
             };
             Ok(types::SelectorBody::Claim(types::SelectorBodyByClaim {
                 by: types::SelectorBodyByClaimBy::Claim,
-                card: (*card).to_owned(),
+                claim: (*claim).to_owned(),
                 epoch: (*epoch).to_owned(),
-                generation: generation
-                    .parse()
-                    .map_err(|_| bad("the generation is a number"))?,
+                lineage: (*lineage).to_owned(),
                 packet: (*packet).to_owned(),
             }))
         }
@@ -709,7 +706,7 @@ pub async fn taint(ctx: &Ctx, args: TaintArgs) -> Result<(), Error> {
     ctx.show(&reported, || {
         format!(
             "{}{}: {} claims touched",
-            reported.bug,
+            reported.bugs.join(" "),
             match reported.repeated {
                 true => " (reported before)",
                 false => "",

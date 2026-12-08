@@ -84,20 +84,21 @@ impl ClaimFile {
         }
     }
 
-    /// The folder is still this claim's: the file there, read again, names this launch,
-    /// claim and generation. Asked before each act on the folder after a wait, since a later
+    /// `HEAD`'s commit, while the folder is still this claim's: after each read the claim
+    /// file there, read again, must name this launch, claim and generation, since a later
     /// claim may have taken the folder meanwhile.
-    pub fn still_held(&self, dir: &Path) -> Result<(), Error> {
+    pub fn head(&self, dir: &Path) -> Result<Oid, Error> {
+        let head = crate::git::head(dir)?;
         match Self::read(dir) {
             Ok(now)
                 if now.launch == self.launch
                     && now.claim == self.claim
                     && now.generation == self.generation =>
             {
-                Ok(())
+                Ok(head)
             }
             Ok(_) | Err(_) => Err(Error::Stale(format!(
-                "{} no longer names claim {} of launch {}: a later claim holds this folder, so cm leaves it as it is; a commit this run pushed may be on main unreported",
+                "{} no longer names claim {} of launch {}: a later claim holds this folder, so cm leaves it as it is",
                 dir.join(CLAIM).display(),
                 self.claim,
                 self.launch
@@ -169,22 +170,6 @@ pub fn kind(claimed: &ClaimReplyClaimed) -> Kind {
         (None, true) => Kind::Work,
         (None, false) => Kind::Made,
     }
-}
-
-/// The branch a work card is worked on: `card/` and its id, with `%`, `.` and `~`
-/// written `%25`, `%2E` and `%7E`, so every id the grammar allows makes a valid Git
-/// ref, and the id reads back from it.
-pub fn branch(card: &Id) -> String {
-    let mut name = String::from("card/");
-    for c in card.as_str().chars() {
-        match c {
-            '%' => name.push_str("%25"),
-            '.' => name.push_str("%2E"),
-            '~' => name.push_str("%7E"),
-            c => name.push(c),
-        }
-    }
-    name
 }
 
 /// Whether the worktree differs from `HEAD`. An unresolved conflict is refused, and so is
@@ -334,11 +319,15 @@ pub fn check_out(
             detach(&head, true)?
         }
         (Kind::Work, _, false) => {
-            let card: Id = claimed.card.parse().map_err(|why| Error::BadReply {
-                operation: "claim",
-                why,
-            })?;
-            let name = branch(&card);
+            let name = match &claimed.target {
+                Some(target) => target.branch.clone(),
+                None => {
+                    return Err(Error::BadReply {
+                        operation: "claim",
+                        why: "a work card's claim names no target branch".to_owned(),
+                    });
+                }
+            };
             let here = git(dir, &["branch", "--show-current"])? == name;
             let local = holds(
                 dir,
@@ -1146,8 +1135,8 @@ pub fn keep_unsent(
 #[cfg(test)]
 mod tests {
     use super::{
-        Checkout, ClaimFile, Kind, Signer, UNSENT, below, branch, commit_all, directories,
-        identity, idle, keep_unsent, patch_id, reap, reapable, uncredentialed,
+        Checkout, ClaimFile, Kind, Signer, UNSENT, below, commit_all, directories, identity, idle,
+        keep_unsent, patch_id, reap, reapable, uncredentialed,
     };
     use crate::git::{Oid, git};
     use std::process::Command;
@@ -1264,35 +1253,6 @@ mod tests {
             ids.push(patch_id(&work, &base, &id(&work, "HEAD")).unwrap());
         }
         assert_ne!(ids[0], ids[1]);
-    }
-
-    fn card_of(name: &str) -> Option<String> {
-        let mut rest = name.strip_prefix("card/")?;
-        let mut id = String::new();
-        while let Some(c) = rest.chars().next() {
-            match (c, rest.get(..3)) {
-                ('%', Some("%25")) => id.push('%'),
-                ('%', Some("%2E")) => id.push('.'),
-                ('%', Some("%7E")) => id.push('~'),
-                ('%', _) => return None,
-                (c, _) => id.push(c),
-            }
-            rest = &rest[if c == '%' { 3 } else { c.len_utf8() }..];
-        }
-        Some(id)
-    }
-
-    #[test]
-    fn every_card_id_makes_a_valid_branch_that_reads_back() {
-        for id in ["task~1", "a..b", "x.lock", "y.", "card-1_x", "c~1~review~2"] {
-            let name = branch(&id.parse().unwrap());
-            let valid = Command::new("git")
-                .args(["check-ref-format", "--branch", &name])
-                .output()
-                .unwrap();
-            assert!(valid.status.success(), "{id} made {name}");
-            assert_eq!(card_of(&name).as_deref(), Some(id));
-        }
     }
 
     fn claim_file(work: &std::path::Path, reap: &[&str]) -> ClaimFile {

@@ -45,9 +45,12 @@ pub fn hex(bytes: &[u8]) -> String {
 #[command(
     after_help = "The API's address is CM_API. A token is read, on every call, from \
 <folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
-the lane for a work command and otherwise the scope (plan, run, read, admin). Git runs as you: a \
-commit, checkout, fetch or push cm makes in a worktree runs that repository's hooks and uses your \
-identity, signing, filters and credentials."
+the lane for a work command and otherwise the scope (plan, run, read, admin).\n\n\
+cm wraps Git for a card: `cm claim --worktree` checks the card out, and `cm submit --worktree` \
+commits, rebases onto main, pushes and registers. Run `cm submit` rather than committing, \
+rebasing and pushing by hand. Use Git by hand only for what cm stops on, as the line it prints \
+says. Git runs as you: a commit, checkout, fetch or push cm makes in a worktree runs that \
+repository's hooks and uses your identity, signing, filters and credentials."
 )]
 struct Cli {
     /// The epoch: the API's, and the folder its tokens are read from.
@@ -87,6 +90,14 @@ enum Command {
         note: String,
     },
     /// A work card's submission (work token).
+    ///
+    /// cm wraps Git for the card, so run this rather than committing, rebasing and pushing by
+    /// hand. In a worktree it commits what you left. On a direct card it rebases onto origin's
+    /// main and pushes, and pushes again only when Git refuses because main moved. On a
+    /// pull-request card it pushes the branch and opens the pull request. When cm cannot tell
+    /// whether its push landed, or the API refuses after it, it stops, leaves HEAD where it is
+    /// and prints, as its last line, the one `cm submit ... --commit <sha>` that finishes. Use
+    /// Git by hand only for what cm stops on.
     Submit(work::SubmitArgs),
     /// A gate card's verdict (work token).
     Verdict(work::VerdictArgs),

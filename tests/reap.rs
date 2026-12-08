@@ -478,6 +478,7 @@ fn run(row: &Row) -> Result<(), String> {
     let tokens = root.join("tokens");
     token(&tokens, "demo", "work", Some("review"));
     let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
+        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/card-1"}, 
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review it.\n", "pins": [],
         "judges": {"kind": "commit", "commit": judged}});
     let api = StandIn::start(move |req, _| {

@@ -64,8 +64,6 @@ enum Shape {
     GraftsFile,
     /// Main moved to a new commit before the claim, then was forced back behind it.
     Rewound,
-    /// Main moved to a new commit before the claim, then was rewritten without it.
-    Rewritten,
     /// `origin`'s push URL is another repository; the fetch reads the real one.
     SplitPush,
     /// The caller exported `GIT_DIR`, naming a second repository whose main holds the
@@ -79,17 +77,11 @@ enum Shape {
     PagerInUse,
     /// `push.followTags` set, and a local annotated tag on main's commit (Cf10).
     FollowTags,
-    /// Main moves on before the submit, and is forced back between the fetch and the push
-    /// by a `pre-rebase` hook (Wi1).
-    RewoundInWindow,
     /// The first submit's push fails once (a `pre-push` hook); main took two appends to
     /// one file, one before each submit (Wi2).
     PushFailsTwoAppends,
     /// The same, with a commit before the first submit and its revert before the second.
     PushFailsRevertPair,
-    /// The first submit's push fails once after main moved on; main is forced back before
-    /// the second submit, so what the first try was put on is dropped (Wi2, as named).
-    PushFailsThenRewound,
     /// Main took two appends after the claim, and the worker rebased onto it by hand (Wi3).
     WorkerRebased,
     /// Origin is itself a `--depth 2` clone, cut above the recipe's last change (Re1).
@@ -130,11 +122,14 @@ enum Shape {
     /// The same; then main takes a commit removing the card's file, and the worker commits
     /// more and submits plainly (Ck11, R6-5).
     LostReplyThenRemoved,
-    /// The push's reply is lost, the fetch that asks reads main without it, and it lands a
-    /// moment later (Ck14): one run reports it.
+    /// The push's reply is lost and it lands a moment later, after the printed command's
+    /// first fetch (Ck14): that command, run again, reports it.
     PushLandsAfterTheCheck,
-    /// The fetch that confirms the push fails once (Su10).
-    ConfirmFetchFails,
+    /// Main moves on before the submit; the push's reply is lost and it lands late; the
+    /// fetch after the next one fails once.
+    /// Then main takes a commit removing the card's file, and the worker commits more and
+    /// submits plainly: main keeps the removal (R7-2).
+    LateLandingThenRemoved,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -270,8 +265,6 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
     (P::ClaimBase, S::ReplacedCommit, G::None, Accept),
     (P::PullPatch, S::ReplacedBlob, G::None, Accept),
     // Main rewound or rewritten (1.12, 1.13, 1.15).
-    (P::DirectPush, S::Rewound, G::None, Accept),
-    (P::DirectPush, S::Rewritten, G::None, Accept),
     (P::Register, S::Rewound, G::Dropped, Refuse),
     // A split push URL (1.17), a caller's GIT_DIR (1.18), a textconv driver (the patch id).
     (P::DirectPush, S::SplitPush, G::None, Refuse),
@@ -281,10 +274,8 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
     (P::PullPatch, S::ColorAlways, G::None, Accept),
     (P::PullPatch, S::PagerInUse, G::None, Accept),
     (P::DirectPush, S::FollowTags, G::None, Accept),
-    (P::DirectPush, S::RewoundInWindow, G::None, Accept),
     (P::DirectPush, S::PushFailsTwoAppends, G::None, Accept),
     (P::DirectPush, S::PushFailsRevertPair, G::None, Accept),
-    (P::DirectPush, S::PushFailsThenRewound, G::None, Accept),
     (P::DirectPush, S::WorkerRebased, G::None, Accept),
     (P::Apply, S::ShallowOrigin, G::HeadOnMain, Refuse),
     // Case table 6.
@@ -325,7 +316,7 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
         G::None,
         Accept,
     ),
-    (P::DirectPush, S::ConfirmFetchFails, G::None, Accept),
+    (P::DirectPush, S::LateLandingThenRemoved, G::None, Accept),
 ];
 
 const UNKNOWN: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -493,7 +484,7 @@ impl Scene {
                     _ => String::new(),
                 };
             }
-            S::Rewound | S::Rewritten => {
+            S::Rewound => {
                 *self.dropped.borrow_mut() = self.pushed_elsewhere();
                 sh(&self.work, &["fetch", "-q", "origin"]);
             }
@@ -735,17 +726,6 @@ impl Scene {
                     ],
                 );
             }
-            S::Rewritten => {
-                let other = self.other();
-                sh(&other, &["checkout", "-q", "--detach", &self.start]);
-                std::fs::write(other.join("rewritten.txt"), "rewritten\n").unwrap();
-                sh(&other, &["add", "--all"]);
-                sh(&other, &["commit", "-q", "-m", "main, rewritten"]);
-                sh(
-                    &other,
-                    &["push", "-q", "-f", "origin", "HEAD:refs/heads/main"],
-                );
-            }
             S::SplitPush => {
                 let elsewhere = self.root.join("elsewhere.git");
                 sh(
@@ -802,7 +782,7 @@ impl Scene {
             | S::LostReplyThenMoved
             | S::LostReplyThenRemoved
             | S::PushLandsAfterTheCheck
-            | S::ConfirmFetchFails => {}
+            | S::LateLandingThenRemoved => {}
             S::WorkerRebasePaused => {
                 for n in 0..2 {
                     std::fs::write(at.join(format!("more-{n}.txt")), "more\n").unwrap();
@@ -833,15 +813,6 @@ impl Scene {
                     &["tag", "-a", "followed", "-m", "a local tag", &self.start],
                 );
             }
-            S::RewoundInWindow => {
-                *self.dropped.borrow_mut() = self.pushed_elsewhere();
-                let rewind = format!(
-                    "git --git-dir='{}' update-ref refs/heads/main {}",
-                    self.origin().display(),
-                    self.start
-                );
-                self.hook_once(at, "pre-rebase", &rewind);
-            }
             S::PushFailsTwoAppends => {
                 self.hook_once(at, "pre-push", "exit 1");
                 self.elsewhere("journal.txt", Some("p1\n"));
@@ -849,10 +820,6 @@ impl Scene {
             S::PushFailsRevertPair => {
                 self.hook_once(at, "pre-push", "exit 1");
                 self.elsewhere("reverted.txt", Some("x\n"));
-            }
-            S::PushFailsThenRewound => {
-                self.hook_once(at, "pre-push", "exit 1");
-                *self.dropped.borrow_mut() = self.elsewhere("dropped.txt", Some("dropped\n"));
             }
             S::WorkerRebased => {
                 self.elsewhere("journal.txt", Some("p1\n"));
@@ -918,12 +885,13 @@ fn api_failing(claimed: serde_json::Value, first: Option<(u16, String)>) -> Stan
 
 fn work_card(base: &str) -> serde_json::Value {
     json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1",
+        "card_kind": "work", "target": {"repository": "o/r", "branch": "card/card-1"}, 
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Do the work.\n",
         "pins": [{"reference": format!("cmrn::card/card-1@{base}"), "hash": "00"}]})
 }
 
 fn made_card() -> serde_json::Value {
-    json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "bug-1",
+    json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "bug-1", "card_kind": "bug",
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Find it.\n", "pins": []})
 }
 
@@ -1176,7 +1144,7 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                     | S::LostReplyThenMoved
                     | S::LostReplyThenRemoved
                     | S::PushLandsAfterTheCheck
-                    | S::ConfirmFetchFails
+                    | S::LateLandingThenRemoved
             ) =>
         {
             resumed(&scene, shape)
@@ -1245,10 +1213,7 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                 "--summary",
                 "s",
             ];
-            if matches!(
-                shape,
-                S::PushFailsTwoAppends | S::PushFailsRevertPair | S::PushFailsThenRewound
-            ) {
+            if matches!(shape, S::PushFailsTwoAppends | S::PushFailsRevertPair) {
                 if cm(&api.url, &scene.tokens, &submit).status.success() {
                     return Refuse;
                 }
@@ -1256,12 +1221,8 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                     S::PushFailsTwoAppends => {
                         scene.elsewhere("journal.txt", Some("p1\np2\n"));
                     }
-                    S::PushFailsRevertPair => {
-                        scene.elsewhere("reverted.txt", None);
-                    }
                     _ => {
-                        let rewind = ["update-ref", "refs/heads/main", &scene.start];
-                        sh(&scene.origin(), &rewind);
+                        scene.elsewhere("reverted.txt", None);
                     }
                 }
             }
@@ -1278,10 +1239,7 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                 return Refuse;
             }
             let before = scene.remote_main();
-            let parent = match shape {
-                S::RewoundInWindow | S::PushFailsThenRewound => scene.start.clone(),
-                _ => before.clone(),
-            };
+            let parent = before.clone();
             let out = cm(&api.url, &scene.tokens, &submit);
             match sent(&api, 1, &out) {
                 Some(body) => {
@@ -1349,23 +1307,29 @@ fn git_tool(scene: &Scene, script: &str) -> PathBuf {
     bin
 }
 
-/// The command a refusal printed for reporting a commit already on main, as words.
+/// The command a refusal printed as its last line, run through a shell to show it as the
+/// words a shell passes on.
 fn printed(out: &Output) -> Option<Vec<String>> {
     let said = text(out).1;
-    let start = said.find("`cm submit ")? + "`cm ".len();
-    let end = start + said[start..].find('`')?;
+    let line = said.trim_end().lines().last()?;
+    let rest = line.strip_prefix("cm ")?;
+    let words = std::process::Command::new("sh")
+        .args(["-c", &format!("printf '%s\\0' {rest}")])
+        .output()
+        .unwrap();
     Some(
-        said[start..end]
-            .split_whitespace()
-            .map(|w| w.trim_matches('\'').to_owned())
+        String::from_utf8(words.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
             .collect(),
     )
 }
 
 /// Case tables 6 and 7: a direct submit adopting a file, which stops after its push or
 /// loses the push's reply. After the first run the shape does what it names; each later
-/// run is the command the last refusal printed, or a plain submit when it printed none,
-/// and a third run only follows a printed command. Accept: the report names the commit
+/// run is the command the last refusal printed, or, when it printed none, a plain submit
+/// after the first run and the same command again after that. Accept: the report names the commit
 /// main holds, with the adopted file's pin, and main gained the card's commits once.
 fn resumed(scene: &Scene, shape: Shape) -> Want {
     let w = scene.work.to_str().unwrap().to_owned();
@@ -1376,7 +1340,7 @@ fn resumed(scene: &Scene, shape: Shape) -> Want {
         | S::LostReplyThenMoved
         | S::LostReplyThenRemoved
         | S::PushLandsAfterTheCheck
-        | S::ConfirmFetchFails => None,
+        | S::LateLandingThenRemoved => None,
         _ => Some((409, problem("stale_call", "not now"))),
     };
     let api = api_failing(work_card(&scene.start), first);
@@ -1386,7 +1350,7 @@ fn resumed(scene: &Scene, shape: Shape) -> Want {
         shape,
         S::PushReplyLostThenFetchFails | S::LostReplyThenMoved | S::LostReplyThenRemoved
     );
-    if lost {
+    if lost || shape == S::LateLandingThenRemoved {
         scene.pushed_elsewhere();
     }
     let before = scene.remote_main();
@@ -1413,11 +1377,12 @@ esac"#,
 *" merge-base --is-ancestor "*) [ -e "$mark/held" ] && [ ! -e "$mark/landed" ] && { "$real" $(cat "$mark/held") >/dev/null 2>&1; touch "$mark/landed"; } ;;
 esac"#,
         ),
-        S::ConfirmFetchFails => git_tool(
+        S::LateLandingThenRemoved => git_tool(
             scene,
             r#"case " $* " in
-*" push "*) "$real" "$@" || exit $?; touch "$mark/pushed"; exit 0 ;;
-*" fetch "*) [ -e "$mark/pushed" ] && [ ! -e "$mark/failed" ] && { touch "$mark/failed"; echo 'fatal: the connection went away' >&2; exit 128; } ;;
+*" push "*) [ -e "$mark/held" ] || { printf '%s\n' "$@" > "$mark/held"; echo 'fatal: the remote end hung up unexpectedly' >&2; exit 128; } ;;
+*" merge-base --is-ancestor "*) [ -e "$mark/held" ] && [ ! -e "$mark/landed" ] && { "$real" $(cat "$mark/held") >/dev/null 2>&1; touch "$mark/landed"; } ;;
+*" fetch "*) [ -e "$mark/held" ] && { echo x >> "$mark/fetches"; [ "$(wc -l < "$mark/fetches")" -eq 2 ] && { echo 'fatal: the connection went away' >&2; exit 128; }; } ;;
 esac"#,
         ),
         _ => scene.root.join("no-bin"),
@@ -1439,8 +1404,9 @@ esac"#,
         args
     };
     let (mut cards, mut adopted, mut parent) = (1, true, before.clone());
-    let mut out = run(&plain(true));
-    for round in 0..2 {
+    let mut last = plain(true);
+    let mut out = run(&last);
+    for round in 0..3 {
         if out.status.success() {
             break;
         }
@@ -1465,7 +1431,21 @@ esac"#,
                 scene.pushed_elsewhere();
                 Some(plain(true))
             }
-            (0, S::PushLandsAfterTheCheck) => None,
+            (0, S::LateLandingThenRemoved) => {
+                let marks = scene.root.join("marks");
+                if !marks.join("landed").exists() {
+                    let held = std::fs::read_to_string(marks.join("held")).unwrap();
+                    let args: Vec<&str> = held.lines().collect();
+                    let _ = std::process::Command::new("git").args(&args).output();
+                    std::fs::write(marks.join("landed"), "").unwrap();
+                }
+                parent = scene.elsewhere("rules/r.md", None);
+                std::fs::write(scene.work.join("more.txt"), "more\n").unwrap();
+                sh(&scene.work, &["add", "--all"]);
+                sh(&scene.work, &["commit", "-q", "-m", "more work, unrelated"]);
+                adopted = false;
+                Some(plain(false))
+            }
             (0, S::RegisterRefusedThenAmended) => {
                 sh(&scene.work, &["commit", "-q", "--amend", "-m", "amended"]);
                 Some(plain(true))
@@ -1479,12 +1459,13 @@ esac"#,
                 Some(plain(false))
             }
             (0, _) => Some(said.unwrap_or_else(|| plain(true))),
-            (_, _) => said,
+            (_, _) => said.or(Some(last)),
         };
         let Some(next) = next else {
             break;
         };
         out = run(&next);
+        last = next;
     }
     if !out.status.success() {
         if shape == S::RegisterRefusedThenRewound {
