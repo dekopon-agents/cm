@@ -125,12 +125,17 @@ fn stderr(out: &Output) -> String {
 }
 
 /// `git push origin` of `refspec` to `url`, a push URL cm read earlier, and to nowhere
-/// else. In this call's environment only, origin's push URLs are cleared and replaced by
-/// one random placeholder, and one exact `insteadOf` maps the placeholder to `url`. Git
-/// rewrites by the longest matching prefix, once, so the placeholder, which only a rule
-/// spelling it in full could match, becomes `url` and `url` is not rewritten again. The
-/// remote stays `origin`, so its hooks, `receivepack` and `proxy` apply, and no command line
-/// holds a credential. A failure prints `shown`, the URL without credentials.
+/// else. For this push only, origin's push URLs are cleared and replaced by one random
+/// placeholder, and one exact `insteadOf` maps the placeholder to `url`. Git rewrites by
+/// the longest matching prefix, once, so the placeholder, which only a rule spelling it in
+/// full could match, becomes `url` and `url` is not rewritten again. The remote stays
+/// `origin`, so its hooks, `receivepack` and `proxy` apply.
+///
+/// The reset and the placeholder are the command's last `-c` options: Git applies those
+/// after the caller's `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` (a `git -c` above cm),
+/// so no inherited `pushurl` comes after them. The placeholder is random and no secret.
+/// The rule that names `url`, which may carry a credential, is in the environment and on no
+/// command line. A failure prints `shown`, the URL without credentials.
 pub fn push_to(dir: &Path, url: &str, shown: &str, refspec: &str) -> Result<(), Error> {
     let name = crate::id::Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     let placeholder = format!("cm-push-{name}");
@@ -138,26 +143,54 @@ pub fn push_to(dir: &Path, url: &str, shown: &str, refspec: &str) -> Result<(), 
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
-    let entries = [
-        ("remote.origin.pushurl".to_owned(), ""),
-        ("remote.origin.pushurl".to_owned(), placeholder.as_str()),
-        (format!("url.{url}.insteadOf"), placeholder.as_str()),
-    ];
-    let mut command = command(dir);
-    command.env("GIT_CONFIG_COUNT", (first + entries.len()).to_string());
-    for (n, (key, value)) in entries.iter().enumerate() {
-        command
-            .env(format!("GIT_CONFIG_KEY_{}", first + n), key)
-            .env(format!("GIT_CONFIG_VALUE_{}", first + n), value);
-    }
     let said = ["push", "--quiet", "--no-follow-tags", shown, refspec];
-    let out = command
+    let out = command(dir)
+        .env("GIT_CONFIG_COUNT", (first + 1).to_string())
+        .env(
+            format!("GIT_CONFIG_KEY_{first}"),
+            format!("url.{url}.insteadOf"),
+        )
+        .env(format!("GIT_CONFIG_VALUE_{first}"), &placeholder)
+        .args(["-c", "remote.origin.pushurl=", "-c"])
+        .arg(format!("remote.origin.pushurl={placeholder}"))
         .args(["push", "--quiet", "--no-follow-tags", "origin", refspec])
         .output()
         .map_err(|e| failed(dir, &said, e.to_string()))?;
     match out.status.success() {
         true => Ok(()),
         false => Err(failed(dir, &said, stderr(&out))),
+    }
+}
+
+/// The oldest Git whose empty `remote.<name>.pushurl` clears the list before it, which
+/// [`push_to`] relies on. Git 2.45 and older append it as one more URL, and push to every
+/// earlier one first.
+const RESETS_PUSH_URLS: (u32, u32) = (2, 46);
+
+/// `major.minor` of `git --version`'s answer (`git version 2.46.0`, `git version 2.39.5
+/// (Apple Git-154)`, `git version 2.46.0.windows.1`).
+fn version(said: &str) -> Option<(u32, u32)> {
+    let mut parts = said.strip_prefix("git version ")?.split(['.', ' ']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Refuses, before anything is written or pushed, when this Git is too old for
+/// [`push_to`]'s reset.
+pub fn resets_push_urls(dir: &Path) -> Result<(), Error> {
+    new_enough(&git(dir, &["--version"])?)
+}
+
+/// Whether `said`, `git --version`'s answer, names a Git that [`push_to`] can use.
+fn new_enough(said: &str) -> Result<(), Error> {
+    let (major, minor) = RESETS_PUSH_URLS;
+    match version(said) {
+        Some(found) if found >= RESETS_PUSH_URLS => Ok(()),
+        Some(_) => Err(Error::Input(format!(
+            "a pull-request card's push needs Git {major}.{minor} or newer, and this is {said:?}: older Git keeps origin's other push URLs and pushes to them too"
+        ))),
+        None => Err(Error::Input(format!(
+            "{said:?} names no Git version: a pull-request card's push needs Git {major}.{minor} or newer"
+        ))),
     }
 }
 
@@ -421,7 +454,7 @@ pub mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{Oid, commit, git, last_change, registered, revision};
+    use super::{Oid, commit, git, last_change, new_enough, registered, revision, version};
 
     /// A repository with a bare `origin`, one file committed and pushed, and one commit
     /// that is not pushed. Returns the checkout and the two commits.
@@ -546,5 +579,31 @@ pub mod tests {
         }
         assert!(Oid::parse("0123456789abcdef0123456789abcdef01234567").is_ok());
         assert!(Oid::parse(&"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn git_versions_read_as_major_and_minor() {
+        for (said, want) in [
+            ("git version 2.46.0", Some((2, 46))),
+            ("git version 2.45.2", Some((2, 45))),
+            ("git version 2.39.5 (Apple Git-154)", Some((2, 39))),
+            ("git version 2.46.0.windows.1", Some((2, 46))),
+            ("git version 3.0", Some((3, 0))),
+            ("git version 2", None),
+            ("hub version 2.46.0", None),
+        ] {
+            assert_eq!(version(said), want, "{said}");
+        }
+        for (said, ok) in [
+            ("git version 2.46.0", true),
+            ("git version 2.56.1", true),
+            ("git version 3.0.0", true),
+            ("git version 2.45.2", false),
+            ("git version 2.39.5 (Apple Git-154)", false),
+            ("git version 1.99.0", false),
+            ("not git", false),
+        ] {
+            assert_eq!(new_enough(said).is_ok(), ok, "{said}");
+        }
     }
 }

@@ -448,6 +448,7 @@ async fn worked(
     worktree::idle(dir, &file.checkout)?;
     match file.checkout.clone() {
         Checkout::Branch { name, base } => {
+            crate::git::resets_push_urls(dir)?;
             let repo = worktree::forge_repo(dir)?;
             worktree::commit_all(dir, summary)?;
             let head = crate::git::head(dir)?;

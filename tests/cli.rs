@@ -2107,6 +2107,97 @@ fn a_pull_request_card_pushes_through_origins_proxy() {
     );
 }
 
+/// R9-1: a `git -c remote.origin.pushurl=` above cm (a Git alias that runs it), which Git
+/// passes on in `GIT_CONFIG_PARAMETERS`, does not clear the push's placeholder: the branch
+/// goes to the URL read before `gh pr list`, though origin's URL changes while it is asked.
+#[test]
+fn a_pull_request_card_pushes_to_the_url_it_read_under_an_inherited_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin.git");
+    let second = dir.path().join("second.git");
+    let script = OPENS_ONE.replace(
+        "\"pr list\") echo '[]' ;;",
+        &format!(
+            "\"pr list\") git config remote.origin.url '{}'; echo '[]' ;;",
+            second.display()
+        ),
+    );
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+    sh(
+        dir.path(),
+        &["init", "-q", "--bare", second.to_str().unwrap()],
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", &tokens)
+        .env("PATH", path)
+        .env("GIT_CONFIG_PARAMETERS", "'remote.origin.pushurl='")
+        .args([
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        sh(&second, &["for-each-ref", "refs/heads/"]),
+        "",
+        "the URL set during the list took the card's branch"
+    );
+    assert!(
+        git_holds(&origin, "refs/heads/card/card-1"),
+        "origin did not take the card's branch"
+    );
+}
+
+/// R9-2: on Git older than 2.46, whose empty `pushurl` does not clear the list, a
+/// pull-request card's submit is refused, naming the Git it needs, before it commits, asks
+/// the forge or pushes.
+#[test]
+fn a_pull_request_card_is_refused_on_git_older_than_2_46() {
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), OPENS_ONE);
+    let before = sh(&work, &["rev-parse", "HEAD"]);
+    tool(
+        &bin,
+        "git",
+        &format!(
+            "for last; do :; done\n[ \"$last\" = --version ] && {{ echo 'git version 2.45.2'; exit 0; }}\nexec '{real}' \"$@\""
+        ),
+    );
+    let out = cm_with_path(
+        &api.url,
+        &tokens,
+        &bin,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("needs Git 2.46"), "{:?}", text(&out));
+    assert_eq!(card_branches(dir.path()), "", "the branch was pushed");
+    assert!(!dir.path().join("gh.log").exists(), "gh was asked");
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), before, "it committed");
+    assert_eq!(api.requests().len(), 1);
+}
+
 /// Ds3 and Ds4 (K4): a direct card pushes only to origin's one push URL, which must be the
 /// URL main is read back from.
 #[test]
