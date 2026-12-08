@@ -1461,13 +1461,17 @@ fn every_forge_call_names_origin_and_only_an_open_pull_request_is_reported() {
 esac
 case "$1 $2" in
 "pr list")
-  case " $* " in *" --limit 1000 "*) echo '[]' ;; *) exit 1 ;; esac ;;
+  case " $* " in *" --limit 1000 "*) ;; *) exit 1 ;; esac
+  if [ -e '{listed}' ]; then
+    printf '[{{"url":"https://forge.example.invalid/o/r/pull/2","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}]\n' "$(git rev-parse HEAD)"
+  else echo '[]'; fi ;;
 "pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
 "pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s"}}\n' "$3" "$(git rev-parse HEAD)" "$(cat '{state}')" ;;
 *) exit 1 ;;
 esac"#,
             origin = origin.display(),
             state = dir.path().join("state").display(),
+            listed = dir.path().join("listed").display(),
         ),
     );
     let w = work.to_str().unwrap();
@@ -1501,6 +1505,14 @@ esac"#,
         assert!(!out.status.success(), "{state}: {:?}", text(&out));
         assert!(text(&out).1.contains(said), "{state}: {:?}", text(&out));
     }
+    std::fs::write(dir.path().join("listed"), "").unwrap();
+    let out = submit("CLOSED");
+    assert!(
+        !out.status.success(),
+        "listed, then closed: {:?}",
+        text(&out)
+    );
+    std::fs::remove_file(dir.path().join("listed")).unwrap();
     let second = dir.path().join("second.git");
     sh(
         dir.path(),

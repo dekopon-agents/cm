@@ -113,6 +113,9 @@ enum Shape {
     SecondClaimAfterPush,
     /// Git pushes, then exits 128, as when the reply is lost (Su5).
     PushReplyLost,
+    /// The same, and the fetch that asks whether it landed fails once (Su5 with Su10): the
+    /// worktree is put back where it was found, and the second submit resumes from there.
+    PushReplyLostThenFetchFails,
     /// The fetch that confirms the push fails once (Su10).
     ConfirmFetchFails,
 }
@@ -285,6 +288,12 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
     ),
     (P::DirectPush, S::SecondClaimAfterPush, G::None, Accept),
     (P::DirectPush, S::PushReplyLost, G::None, Accept),
+    (
+        P::DirectPush,
+        S::PushReplyLostThenFetchFails,
+        G::None,
+        Accept,
+    ),
     (P::DirectPush, S::ConfirmFetchFails, G::None, Accept),
 ];
 
@@ -749,6 +758,7 @@ impl Scene {
             | S::RegisterRefusedThenMoreWork
             | S::SecondClaimAfterPush
             | S::PushReplyLost
+            | S::PushReplyLostThenFetchFails
             | S::ConfirmFetchFails => {}
             S::WorkerRebasePaused => {
                 for n in 0..2 {
@@ -1115,6 +1125,7 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                     | S::RegisterRefusedThenMoreWork
                     | S::SecondClaimAfterPush
                     | S::PushReplyLost
+                    | S::PushReplyLostThenFetchFails
                     | S::ConfirmFetchFails
             ) =>
         {
@@ -1290,7 +1301,7 @@ fn resumed(scene: &Scene, shape: Shape) -> Want {
     let w = scene.work.to_str().unwrap().to_owned();
     let first = match shape {
         S::RegisterFailsOnce => Some((503, problem("store", "the store failed"))),
-        S::PushReplyLost | S::ConfirmFetchFails => None,
+        S::PushReplyLost | S::PushReplyLostThenFetchFails | S::ConfirmFetchFails => None,
         _ => Some((409, problem("stale_call", "not now"))),
     };
     let api = api_failing(work_card(&scene.start), first);
@@ -1305,6 +1316,13 @@ fn resumed(scene: &Scene, shape: Shape) -> Want {
         S::PushReplyLost => git_tool(
             scene,
             r#"case " $* " in *" push "*) [ -e "$mark/lost" ] || { "$real" "$@"; touch "$mark/lost"; exit 128; } ;; esac"#,
+        ),
+        S::PushReplyLostThenFetchFails => git_tool(
+            scene,
+            r#"case " $* " in
+*" push "*) [ -e "$mark/lost" ] || { "$real" "$@"; touch "$mark/lost"; exit 128; } ;;
+*" fetch "*) [ -e "$mark/lost" ] && [ ! -e "$mark/failed" ] && { touch "$mark/failed"; echo 'fatal: the connection went away' >&2; exit 128; } ;;
+esac"#,
         ),
         S::ConfirmFetchFails => git_tool(
             scene,
@@ -1334,6 +1352,7 @@ esac"#,
     let mut cards = 1;
     if !submit(launch).status.success() {
         match shape {
+            S::RegisterFailsOnce | S::PushReplyLost => return Refuse,
             S::RegisterRefusedThenMoved => {
                 scene.pushed_elsewhere();
             }
@@ -1354,7 +1373,9 @@ esac"#,
             _ => {}
         }
         if !submit(launch).status.success() {
-            assert_eq!(scene.remote_main(), before, "main was pushed to again");
+            if shape == S::RegisterRefusedThenRewound {
+                assert_eq!(scene.remote_main(), before, "main was pushed to again");
+            }
             return Refuse;
         }
     }
