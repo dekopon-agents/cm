@@ -1,0 +1,125 @@
+//! The client generated from `openapi/cm-api.json`, and the one way every command calls
+//! it: with `cm-version` on every request, a token read from its file for that call
+//! only, and any answer outside the document turned into an error that names it.
+
+use std::future::Future;
+use std::time::Duration;
+
+use progenitor_client::{Error as Sent, ResponseValue};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+
+use crate::error::Error;
+use crate::tokens::Token;
+
+#[allow(
+    clippy::all,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    dead_code,
+    unused_imports
+)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/api.rs"));
+}
+
+pub use generated::{Client, types};
+
+/// The document the client was generated from.
+pub const DOCUMENT: &str = include_str!("../openapi/cm-api.json");
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// How long a report that got no answer is sent again before it is kept as unsent.
+pub const PATIENCE: Duration = Duration::from_secs(30 * 60);
+
+/// The API's address, `CM_API`.
+pub fn base() -> Result<String, Error> {
+    let base = std::env::var("CM_API")
+        .map_err(|_| Error::Input("CM_API is not set: the API's address".to_owned()))?;
+    Ok(base.trim_end_matches('/').to_owned())
+}
+
+/// A client that sends `cm-version`, and the token's bearer header when given one.
+pub fn client(token: Option<&Token>) -> Result<Client, Error> {
+    let mut headers = HeaderMap::new();
+    headers.insert("cm-version", HeaderValue::from_static(VERSION));
+    if let Some(token) = token {
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", token.secret()))
+            .map_err(|_| Error::Input(format!("{} is not a token", token.path().display())))?;
+        value.set_sensitive(true);
+        headers.insert(AUTHORIZATION, value);
+    }
+    let http = reqwest::Client::builder()
+        .default_headers(headers)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| Error::Unreachable(e.to_string()))?;
+    Ok(Client::new_with_client(&base()?, http))
+}
+
+/// One call's answer, or the error it comes to.
+pub async fn call<T>(
+    operation: &'static str,
+    sent: impl Future<Output = Result<ResponseValue<T>, Sent<types::Problem>>>,
+) -> Result<T, Error> {
+    match sent.await {
+        Ok(value) => Ok(value.into_inner()),
+        Err(Sent::ErrorResponse(answer)) => {
+            let failed = answer.status().is_server_error();
+            let problem = answer.into_inner();
+            Err(match (problem.code, problem.min_client.clone(), failed) {
+                (types::Code::UpgradeRequired, Some(min), _) => Error::Upgrade {
+                    min,
+                    sentence: problem.sentence,
+                },
+                (_, _, true) => Error::Unavailable(problem),
+                (_, _, false) => Error::Refused(problem),
+            })
+        }
+        Err(Sent::InvalidResponsePayload(bytes, why)) => {
+            Err(match crate::strict::unknown_key(operation, &bytes) {
+                Some(key) => Error::UnknownKey { operation, key },
+                None => Error::BadReply {
+                    operation,
+                    why: why.to_string(),
+                },
+            })
+        }
+        Err(Sent::CommunicationError(why) | Sent::ResponseBodyError(why)) => {
+            Err(Error::Unreachable(why.to_string()))
+        }
+        Err(Sent::UnexpectedResponse(answer)) => Err(Error::BadReply {
+            operation,
+            why: format!("status {}", answer.status()),
+        }),
+        Err(Sent::InvalidRequest(why) | Sent::Custom(why)) => Err(Error::Input(why)),
+        Err(Sent::InvalidUpgrade(why)) => Err(Error::BadReply {
+            operation,
+            why: why.to_string(),
+        }),
+    }
+}
+
+/// Sends the same call again while the API gives no answer or a 5xx, for up to
+/// `patience`. `attempt` builds the call afresh each time, so a token renewed meanwhile
+/// is the one sent.
+pub async fn patiently<T, F, Fut>(patience: Duration, mut attempt: F) -> Result<T, Error>
+where
+    F: FnMut() -> Result<Fut, Error>,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    let start = tokio::time::Instant::now();
+    let mut wait = Duration::from_secs(1);
+    loop {
+        match attempt()?.await {
+            Err(error) if error.retried() && start.elapsed() + wait < patience => {
+                eprintln!("{error}; sending again in {}s", wait.as_secs());
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+            }
+            answer => return answer,
+        }
+    }
+}

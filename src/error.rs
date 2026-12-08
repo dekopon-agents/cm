@@ -1,0 +1,88 @@
+//! Every way a command fails. A token never appears in one.
+
+use std::fmt;
+
+use crate::api::types::Problem;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The API refused the call; nothing was written.
+    Refused(Problem),
+    /// The API refused this `cm` as too old.
+    Upgrade { min: String, sentence: String },
+    /// The API answered 5xx: it may not have seen the call.
+    Unavailable(Problem),
+    /// No answer at all: the connection failed or was lost.
+    Unreachable(String),
+    /// An answer with a key the document does not give: `cm` and the API disagree.
+    UnknownKey {
+        operation: &'static str,
+        key: String,
+    },
+    /// An answer that does not read as the document says.
+    BadReply {
+        operation: &'static str,
+        why: String,
+    },
+    /// A Git or `gh` command failed.
+    Tool { command: String, why: String },
+    /// A file could not be read or written.
+    Io { path: String, why: std::io::Error },
+    /// What the command was given does not hold.
+    Input(String),
+    /// `.cm/claim.json` was written for another launch.
+    Stale(String),
+    /// A report never reached the API and was kept in `.cm/unsent.json`.
+    Unsent(String),
+}
+
+impl Error {
+    pub fn io(path: &std::path::Path, why: std::io::Error) -> Self {
+        Self::Io {
+            path: path.display().to_string(),
+            why,
+        }
+    }
+
+    /// A failure after which the same call is sent again: the API may not have seen it.
+    pub fn retried(&self) -> bool {
+        match self {
+            Self::Unavailable(_) | Self::Unreachable(_) => true,
+            Self::Refused(_)
+            | Self::Upgrade { .. }
+            | Self::UnknownKey { .. }
+            | Self::BadReply { .. }
+            | Self::Tool { .. }
+            | Self::Io { .. }
+            | Self::Input(_)
+            | Self::Stale(_)
+            | Self::Unsent(_) => false,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(p) => write!(f, "refused {}: {}", p.code, p.sentence),
+            Self::Upgrade { min, sentence } => {
+                write!(f, "refused upgrade_required: {sentence}\ncm upgrade {min}")
+            }
+            Self::Unavailable(p) => write!(f, "the API failed {}: {}", p.code, p.sentence),
+            Self::Unreachable(why) => write!(f, "the API did not answer: {why}"),
+            Self::UnknownKey { operation, key } => write!(
+                f,
+                "{operation} answered with a key the document does not give: {key}. \
+                 cm and the API disagree: upgrade cm, or report the bug"
+            ),
+            Self::BadReply { operation, why } => {
+                write!(f, "{operation} answered outside the document: {why}")
+            }
+            Self::Tool { command, why } => write!(f, "{command}: {why}"),
+            Self::Io { path, why } => write!(f, "{path}: {why}"),
+            Self::Input(why) => f.write_str(why),
+            Self::Stale(why) => write!(f, "stale: {why}"),
+            Self::Unsent(why) => write!(f, "unsent: {why}"),
+        }
+    }
+}
