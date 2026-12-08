@@ -234,21 +234,24 @@ pub fn fetch(dir: &Path, what: &str) -> Result<(), Error> {
     }
 }
 
-/// A branch of `origin`, fetched now by its full name into its remote-tracking ref, and
-/// that ref's commit. The fetch names both ends, so neither the clone's own refspec nor a
-/// local branch or tag of a like name changes what is read. The fetch's own word,
-/// `FETCH_HEAD`, must name the same commit: a fetch can exit 0 and leave the ref where it
-/// was, as when a complete clone may not take a shallow origin's history.
+/// A branch of `origin`, fetched now by its full name into a ref of this call's own, which
+/// nothing else writes, and that ref's commit, read by its exact name; then the ref is
+/// removed. Neither the clone's own refspec, a local branch or tag of a like name, another
+/// fetch in this worktree nor one in a linked worktree changes what is read. A fetch that
+/// cannot bring the branch, as when a complete clone may not take a shallow origin's
+/// history, makes no ref and is refused.
 pub fn remote_tip(dir: &Path, branch: &str) -> Result<Oid, Error> {
-    let tracking = format!("refs/remotes/origin/{branch}");
-    fetch(dir, &format!("+refs/heads/{branch}:{tracking}"))?;
-    let tip = commit(dir, &tracking)?;
-    match commit(dir, "FETCH_HEAD") {
-        Ok(fetched) if fetched == tip => Ok(tip),
-        Ok(_) | Err(_) => Err(Error::Input(format!(
-            "the fetch of origin's {branch} did not bring {tracking} to what it fetched: origin may be a shallow repository this complete clone cannot take history from, or another fetch ran here meanwhile; fetch again, or clone origin afresh"
-        ))),
-    }
+    let name = crate::id::Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
+    let own = format!("refs/cm/tip/{name}");
+    fetch(dir, &format!("+refs/heads/{branch}:{own}"))?;
+    let read = git(dir, &["show-ref", "--verify", "--hash", &own]);
+    let _ = git(dir, &["update-ref", "-d", &own]);
+    let none = || {
+        Error::Input(format!(
+            "the fetch of origin's {branch} brought no commit: origin may be a shallow repository this complete clone cannot take history from; clone origin afresh"
+        ))
+    };
+    Oid::parse(&read.map_err(|_| none())?).map_err(|_| none())
 }
 
 /// The remote main's tip, by object id, fetched now. The only way cm learns it.

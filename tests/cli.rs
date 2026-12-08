@@ -956,10 +956,11 @@ fn a_worktree_submits_a_named_commit_only_once_origin_main_holds_it() {
         text(&out)
     );
     assert_eq!(api.requests().len(), 1);
-    let out = submit("origin/main");
+    sh(&work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let out = submit(&local);
     assert!(out.status.success(), "{:?}", text(&out));
     let sent = api.requests()[1].json();
-    assert_eq!(sent["revision"]["commit"], base.as_str());
+    assert_eq!(sent["revision"]["commit"], local.as_str());
 }
 
 /// A gate claim of `card-1` that judges `judged`, into `worktree`, with `env` added and
@@ -1230,6 +1231,8 @@ fn a_bad_adopt_is_refused_before_anything_is_pushed() {
 fn a_named_commit_registers_what_it_adopts() {
     let dir = tempfile::tempdir().unwrap();
     let (api, work, tokens, base) = direct_claimed(dir.path(), &[]);
+    sh(&work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let pushed = sh(&work, &["rev-parse", "HEAD"]);
     let out = cm(
         &api.url,
         &tokens,
@@ -1240,14 +1243,14 @@ fn a_named_commit_registers_what_it_adopts() {
             "--launch",
             "launch-1",
             "--commit",
-            &base,
+            &pushed,
             "--adopt",
             "rule/r=rules/r.md",
         ],
     );
     assert!(out.status.success(), "{:?}", text(&out));
     let sent = api.requests().last().unwrap().json();
-    assert_eq!(sent["revision"]["commit"], base.as_str());
+    assert_eq!(sent["revision"]["commit"], pushed.as_str());
     assert_eq!(sent["adopts"][0]["reference"], "cmrn::rule/r@x");
     let seen = api.requests().len();
     let out = cm(
@@ -1526,12 +1529,374 @@ esac"#,
             &["remote", "set-url", "--add", "--push", "origin", url],
         );
     }
+    std::fs::write(work.join("src.txt"), "more of the card's work\n").unwrap();
+    let branch = sh(&origin, &["rev-parse", "refs/heads/card/card-1"]);
     let out = submit("OPEN");
     assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("2 push URLs"), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), seen);
+    assert_eq!(
+        sh(&origin, &["rev-parse", "refs/heads/card/card-1"]),
+        branch,
+        "origin's card branch moved before the refusal"
+    );
+    assert_eq!(
+        sh(&second, &["for-each-ref", "refs/heads/"]),
+        "",
+        "the second repository took the card's branch"
+    );
+}
+
+/// Case table 7, In1 to In6, In9, Hd11 (K1, K3): everything a submit is given is read, and
+/// every adopted file read, before anything is pushed or registered.
+#[test]
+fn everything_a_submit_is_given_is_read_before_anything_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, base) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+    let w = work.to_str().unwrap();
+    let submit = |more: &[&str]| {
+        let mut args = vec!["submit", "--worktree", w, "--launch", "launch-1"];
+        args.extend_from_slice(more);
+        cm(&api.url, &tokens, &args)
+    };
+    let good = "rule/r=rules/r.md";
+    let plain: [&[&str]; 5] = [
+        &["--summary", "s", "--adopt", good, "--usage", "1/2"],
+        &[
+            "--summary",
+            "s",
+            "--adopt",
+            good,
+            "--adopt",
+            "idea/r=rules/r.md",
+        ],
+        &[
+            "--summary",
+            "s",
+            "--adopt",
+            good,
+            "--adopt",
+            "rule/=rules/r.md",
+        ],
+        &["--summary", "s", "--adopt", "rule/a b=rules/r.md"],
+        &[
+            "--summary",
+            "s",
+            "--adopt",
+            good,
+            "--adopt",
+            "rule/r=src.txt",
+        ],
+    ];
+    for args in plain {
+        let out = submit(args);
+        assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
+        assert_eq!(origin_main(&work), base, "{args:?}: main moved");
+    }
+    assert_eq!(api.requests().len(), 1, "a request was sent");
+    sh(&work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let pushed = sh(&work, &["rev-parse", "HEAD"]);
+    let named: [&[&str]; 3] = [
+        &["--commit", &pushed, "--adopt", good, "--usage", "x"],
+        &[
+            "--commit",
+            &pushed,
+            "--adopt",
+            good,
+            "--adopt",
+            "rule/s=rules/nope.md",
+        ],
+        &["--commit", &base, "--adopt", good],
+    ];
+    for args in named {
+        let out = submit(args);
+        assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
+        assert_eq!(api.requests().len(), 1, "{args:?}: a request was sent");
+    }
+}
+
+/// In11 (K2): a gate claim's `--commit --adopt` is refused before any registration.
+#[test]
+fn a_gate_claim_submits_nothing_even_with_a_named_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let judged = sh(&work, &["rev-parse", "HEAD"]);
+    let (api, out) = gate_claim(dir.path(), &judged, &work, &[], false);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let out = cm(
+        &api.url,
+        &dir.path().join("tokens"),
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--commit",
+            &judged,
+            "--adopt",
+            "rule/r=src.txt",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
     assert!(
-        text(&out).1.contains("more than one push URL"),
+        text(&out).1.contains("not a work card's"),
         "{:?}",
         text(&out)
     );
-    assert_eq!(api.requests().len(), seen);
+    assert_eq!(api.requests().len(), 1);
+}
+
+/// A pull-request card claimed into a fresh worktree, with work left uncommitted, and a
+/// `gh` stand-in that logs every call to `gh.log` and runs `script`.
+fn pull_claimed(
+    dir: &std::path::Path,
+    script: &str,
+) -> (
+    StandIn,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let work = repository(dir, &[(".gitignore", "/target/\n"), ("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("src.txt"), "the card's work\n").unwrap();
+    let bin = dir.join("bin");
+    let log = dir.join("gh.log");
+    tool(
+        &bin,
+        "gh",
+        &format!("echo \"$*\" >> '{}'\n{script}", log.display()),
+    );
+    (api, work, tokens, bin)
+}
+
+fn card_branches(dir: &std::path::Path) -> String {
+    sh(
+        &dir.join("origin.git"),
+        &["for-each-ref", "refs/heads/card/"],
+    )
+}
+
+/// In2, Fg6, Fg11 (K1, K5): a pull-request card's submit reads `--usage`, asks the forge's
+/// list, fetches main and takes the patch id, all before the card's branch is pushed.
+#[test]
+fn a_pull_request_card_pushes_nothing_before_the_list_and_the_patch_id() {
+    for (what, gh_script, git_fails) in [
+        ("--usage x", "exit 1", false),
+        (
+            "gh pr list",
+            "echo 'HTTP 401: Bad credentials' >&2; exit 1",
+            false,
+        ),
+        ("the connection went away", "echo '[]'", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), gh_script);
+        if git_fails {
+            let real = std::process::Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap();
+            let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+            tool(
+                &bin,
+                "git",
+                &format!(
+                    "case \" $* \" in *\" fetch \"*\"refs/heads/main\"*) echo 'fatal: the connection went away' >&2; exit 128 ;; esac\nexec '{real}' \"$@\""
+                ),
+            );
+        }
+        let mut args = vec![
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ];
+        if what.contains("usage") {
+            args.extend(["--usage", "x"]);
+        }
+        let out = cm_with_path(&api.url, &tokens, &bin, &args);
+        assert!(!out.status.success(), "{what}: {:?}", text(&out));
+        assert!(text(&out).1.contains(what), "{what}: {:?}", text(&out));
+        assert_eq!(
+            card_branches(dir.path()),
+            "",
+            "{what}: the branch was pushed"
+        );
+        assert_eq!(api.requests().len(), 1, "{what}");
+        if what.contains("usage") {
+            assert!(!dir.path().join("gh.log").exists(), "{what}: gh was asked");
+        }
+    }
+}
+
+/// Sx1 to Sx6 (K4): a token in origin's push URL is in nothing cm prints and in no argument
+/// it gives `gh`, and neither is the summary.
+#[test]
+fn a_token_in_the_push_url_is_never_printed_or_passed_on() {
+    let token_text = "MADEUPTOKEN";
+    let refuse = format!(
+        "case \"$*\" in *{token_text}*) echo 'a secret in my arguments' >&2; exit 3 ;; esac"
+    );
+    let view = |cross: &str| {
+        format!(
+            r#"printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":{cross},"state":"OPEN"}}\n' "$3" "$(git rev-parse HEAD)""#
+        )
+    };
+    let states = [
+        (
+            "gh pr list -R file://localhost/",
+            "\"pr list\") echo 'HTTP 401: Bad credentials' >&2; exit 1 ;;".to_owned(),
+        ),
+        (
+            "gh pr create -R file://localhost/",
+            "\"pr list\") echo '[]' ;;\n\"pr create\") echo 'HTTP 422' >&2; exit 1 ;;".to_owned(),
+        ),
+        (
+            "from another repository than file://localhost/",
+            format!(
+                "\"pr list\") echo '[]' ;;\n\"pr create\") echo https://forge.example.invalid/o/r/pull/1 ;;\n\"pr view\") {} ;;",
+                view("true")
+            ),
+        ),
+        ("2 push URLs", "*) exit 1 ;;".to_owned()),
+        ("no gh at all", String::new()),
+    ];
+    for (what, cases) in states {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!("{refuse}\ncase \"$1 $2\" in\n{cases}\n*) exit 1 ;;\nesac");
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+        let origin = dir.path().join("origin.git");
+        let url = format!("file://someuser:{token_text}@localhost{}", origin.display());
+        sh(&work, &["remote", "set-url", "origin", &url]);
+        if what == "2 push URLs" {
+            for push in [
+                url.as_str(),
+                &format!("file://other:{token_text}@localhost/x.git"),
+            ] {
+                sh(
+                    &work,
+                    &["remote", "set-url", "--add", "--push", "origin", push],
+                );
+            }
+        }
+        let path = match what {
+            "no gh at all" => {
+                let only = dir.path().join("only-git");
+                std::fs::create_dir_all(&only).unwrap();
+                let real = std::process::Command::new("sh")
+                    .args(["-c", "command -v git"])
+                    .output()
+                    .unwrap();
+                let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+                std::os::unix::fs::symlink(real, only.join("git")).unwrap();
+                only.into_os_string()
+            }
+            _ => format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()).into(),
+        };
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", &tokens)
+            .env("PATH", &path)
+            .args([
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s\n\nthe whole summary body",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{what}: {:?}", text(&out));
+        let (stdout, stderr) = text(&out);
+        for said in [&stdout, &stderr] {
+            assert!(!said.contains(token_text), "{what}: printed the token");
+            assert!(
+                !said.contains("summary body"),
+                "{what}: printed the summary"
+            );
+            assert!(
+                !said.contains("a secret in my arguments"),
+                "{what}: gh was given the token"
+            );
+        }
+        let want = match what {
+            "no gh at all" => "gh pr list -R file://localhost/",
+            what => what,
+        };
+        assert!(stderr.contains(want), "{what}: {stderr}");
+    }
+}
+
+/// Ds3 and Ds4 (K4): a direct card pushes only to origin's one push URL, which must be the
+/// URL main is read back from.
+#[test]
+fn a_direct_card_pushes_only_where_main_is_read_back() {
+    for split in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens, base) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+        let origin = dir.path().join("origin.git");
+        let second = dir.path().join("second.git");
+        sh(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                origin.to_str().unwrap(),
+                second.to_str().unwrap(),
+            ],
+        );
+        match split {
+            false => {
+                for url in [&origin, &second] {
+                    let url = url.to_str().unwrap();
+                    sh(
+                        &work,
+                        &["remote", "set-url", "--add", "--push", "origin", url],
+                    );
+                }
+            }
+            true => {
+                let url = second.to_str().unwrap();
+                sh(&work, &["remote", "set-url", "--push", "origin", url]);
+            }
+        }
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ],
+        );
+        assert!(!out.status.success(), "split {split}: {:?}", text(&out));
+        assert_eq!(
+            origin_main(&work),
+            base,
+            "split {split}: origin's main moved"
+        );
+        assert_eq!(
+            sh(&second, &["rev-parse", "refs/heads/main"]),
+            base,
+            "split {split}: the second repository's main moved"
+        );
+        assert_eq!(api.requests().len(), 1);
+    }
 }

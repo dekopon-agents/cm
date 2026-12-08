@@ -228,33 +228,53 @@ fn dirty(dir: &Path) -> Result<bool, Error> {
     Ok(!crate::git::bytes(dir, &status)?.is_empty())
 }
 
-/// What a Git operation in progress leaves in the Git folder, and how it is ended.
-const IN_PROGRESS: &[(&str, &str)] = &[
-    ("rebase-merge", "git rebase --continue or --abort"),
+/// What a Git operation in progress leaves, and how it is ended: a path in the Git folder,
+/// or a ref (`true`), which a reftable repository keeps in no file.
+const IN_PROGRESS: &[(&str, &str, bool)] = &[
+    ("rebase-merge", "git rebase --continue or --abort", false),
     (
         "rebase-apply",
         "git rebase (or git am) --continue or --abort",
+        false,
     ),
-    ("MERGE_HEAD", "git merge --continue or --abort"),
-    ("CHERRY_PICK_HEAD", "git cherry-pick --continue or --abort"),
-    ("REVERT_HEAD", "git revert --continue or --abort"),
-    ("sequencer", "git cherry-pick --quit or git revert --quit"),
-    ("BISECT_LOG", "git bisect reset"),
+    ("MERGE_HEAD", "git merge --continue or --abort", false),
+    (
+        "CHERRY_PICK_HEAD",
+        "git cherry-pick --continue or --abort",
+        true,
+    ),
+    ("REVERT_HEAD", "git revert --continue or --abort", true),
+    (
+        "sequencer",
+        "git cherry-pick --quit or git revert --quit",
+        false,
+    ),
+    ("BISECT_LOG", "git bisect reset", false),
 ];
 
 /// Before a submit commits or pushes anything: no Git operation is in progress in the
 /// worktree, whoever started it, since `HEAD` is then not the worker's result; and `HEAD`
-/// is where the claim put it, detached for a direct card and on its branch otherwise.
+/// is where the claim put it, detached for a direct card and on its branch otherwise. Each
+/// mark is asked the way Git keeps it: a path, one a call and read whole, or a revision.
 pub fn idle(dir: &Path, checkout: &Checkout) -> Result<(), Error> {
-    let mut args = vec!["rev-parse", "--path-format=absolute"];
-    for (state, _) in IN_PROGRESS {
-        args.extend(["--git-path", state]);
-    }
-    let paths = git(dir, &args)?;
-    for (path, (_, ends)) in paths.lines().zip(IN_PROGRESS) {
-        if Path::new(path).exists() {
+    for (mark, ends, is_ref) in IN_PROGRESS {
+        let (what, there) = match is_ref {
+            true => (
+                (*mark).to_owned(),
+                holds(dir, &["rev-parse", "--verify", "--quiet", mark])?,
+            ),
+            false => {
+                let path = git(
+                    dir,
+                    &["rev-parse", "--path-format=absolute", "--git-path", mark],
+                )?;
+                let there = Path::new(&path).exists();
+                (path, there)
+            }
+        };
+        if there {
             return Err(Error::Input(format!(
-                "{path} says a Git operation is in progress: end it with {ends}, then submit again"
+                "{what} says a Git operation is in progress: end it with {ends}, then submit again"
             )));
         }
     }
@@ -540,8 +560,18 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
 
 /// `gh` run in the worktree, with none of the variables that pick another repository or
 /// decorate what it prints. Each call names its repository, by `-R` or a pull request's
-/// address.
+/// address. A failure names the subcommand and that repository, never every argument.
 pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
+    let mut command = format!(
+        "gh {}",
+        args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
+    );
+    if let Some(at) = args.iter().position(|a| *a == "-R") {
+        command = format!(
+            "{command} -R {}",
+            args.get(at + 1).copied().unwrap_or_default()
+        );
+    }
     let out = Command::new("gh")
         .current_dir(dir)
         .env_remove("GH_REPO")
@@ -550,13 +580,13 @@ pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
         .args(args)
         .output()
         .map_err(|e| Error::Tool {
-            command: format!("gh {}", args.join(" ")),
+            command: command.clone(),
             why: e.to_string(),
         })?;
     match out.status.success() {
         true => Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
         false => Err(Error::Tool {
-            command: format!("gh {}", args.join(" ")),
+            command,
             why: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         }),
     }
@@ -580,38 +610,70 @@ fn pulls<T: serde::de::DeserializeOwned>(text: &str, args: &str) -> Result<T, Er
     })
 }
 
-/// Where `origin` pushes, the repository every forge call names. Two push URLs name no
-/// one repository.
-fn pushed_to(dir: &Path) -> Result<String, Error> {
+/// `url` without the credentials an `http`, `https` or `file` URL may carry before its host
+/// (`user:token@`); an `ssh` URL keeps its login name and loses any password. Any other
+/// form is as Git gave it: an scp-like address carries a login name and no secret.
+pub fn uncredentialed(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let Some((user, host)) = authority.rsplit_once('@') else {
+        return url.to_owned();
+    };
+    let kept = match scheme.to_ascii_lowercase().contains("ssh") {
+        true => format!("{}@", user.split(':').next().unwrap_or_default()),
+        false => String::new(),
+    };
+    format!("{scheme}://{kept}{host}{path}")
+}
+
+/// Where `origin` pushes: its one push URL as Git prints it, `insteadOf` applied, and that
+/// URL without credentials, the only form cm prints or hands to another program. Asked
+/// before anything is pushed; two push URLs name no one repository.
+fn destination(dir: &Path) -> Result<(String, String), Error> {
     let urls = git(dir, &["remote", "get-url", "--push", "--all", "origin"])?;
     match urls.lines().collect::<Vec<_>>()[..] {
-        [url] => Ok(url.to_owned()),
-        _ => Err(Error::Input(format!(
-            "origin has more than one push URL ({}): cm names one repository to the forge",
-            urls.replace('\n', ", ")
+        [url] => Ok((url.to_owned(), uncredentialed(url))),
+        ref urls => Err(Error::Input(format!(
+            "origin has {} push URLs ({}): cm pushes to one repository",
+            urls.len(),
+            urls.iter()
+                .map(|u| uncredentialed(u))
+                .collect::<Vec<_>>()
+                .join(", ")
         ))),
     }
 }
 
-/// The open pull request of the card's branch `name` whose head is `head`, the commit cm
-/// pushed, in the repository it was pushed to: found, or opened. The list only proposes
-/// one; it is accepted from one read of it alone, which must say it is open, from that
-/// repository and at `head`. The forge may take a moment to move a pull request's head
-/// after a push, so that read is made again for a few seconds before cm says the head is
-/// another.
-pub fn pull_request(
-    dir: &Path,
-    name: &str,
-    head: &Oid,
-    title: &str,
-    body: &str,
-) -> Result<String, Error> {
-    let repo = pushed_to(dir)?;
+/// The repository a card branch is pushed to and every forge call names.
+pub fn forge_repo(dir: &Path) -> Result<String, Error> {
+    destination(dir).map(|(_, shown)| shown)
+}
+
+/// A direct card's push goes where cm reads main back from: origin's one push URL is its
+/// fetch URL.
+pub fn direct_destination(dir: &Path) -> Result<(), Error> {
+    let (push, shown) = destination(dir)?;
+    let fetch = git(dir, &["remote", "get-url", "origin"])?;
+    match push == fetch {
+        true => Ok(()),
+        false => Err(Error::Input(format!(
+            "origin pushes to {shown} and fetches from {}: a direct card's commit is read back from where it was pushed, so give origin one URL",
+            uncredentialed(&fetch)
+        ))),
+    }
+}
+
+/// Before the card's branch is pushed: the open pull request of the branch `name` in
+/// `repo` that the list proposes, the one at `head` if any. The list failing stops the
+/// submit while nothing is published.
+pub fn proposed(dir: &Path, repo: &str, name: &str, head: &Oid) -> Result<Option<String>, Error> {
     let list = [
         "pr",
         "list",
         "-R",
-        &repo,
+        repo,
         "--head",
         name,
         "--state",
@@ -623,17 +685,33 @@ pub fn pull_request(
     ];
     let open: Vec<Pull> = pulls(&gh(dir, &list)?, "pr list")?;
     let here: Vec<&Pull> = open.iter().filter(|p| !p.is_cross_repository).collect();
-    let proposed = here
+    Ok(here
         .iter()
         .find(|p| p.head_ref_oid == head.as_str())
-        .or(here.first());
+        .or(here.first())
+        .map(|pull| pull.url.clone()))
+}
+
+/// After the push: the pull request the list proposed, or one opened now, accepted from one
+/// read of it alone, which must say it is open, from `repo` and at `head`, the commit cm
+/// pushed. The forge may take a moment to move a pull request's head after a push, so that
+/// read is made again for a few seconds before cm says the head is another.
+pub fn opened(
+    dir: &Path,
+    repo: &str,
+    name: &str,
+    head: &Oid,
+    proposed: Option<String>,
+    title: &str,
+    body: &str,
+) -> Result<String, Error> {
     let url = match proposed {
-        Some(pull) => pull.url.clone(),
+        Some(url) => url,
         None => {
             let made = gh(
                 dir,
                 &[
-                    "pr", "create", "-R", &repo, "--head", name, "--title", title, "--body", body,
+                    "pr", "create", "-R", repo, "--head", name, "--title", title, "--body", body,
                 ],
             )?;
             made.lines().last().unwrap_or_default().to_owned()
@@ -1056,7 +1134,7 @@ pub fn keep_unsent(
 mod tests {
     use super::{
         Checkout, ClaimFile, Kind, Signer, UNSENT, below, branch, commit_all, directories,
-        identity, keep_unsent, patch_id, reap, reapable,
+        identity, idle, keep_unsent, patch_id, reap, reapable, uncredentialed,
     };
     use crate::git::{Oid, git};
     use std::process::Command;
@@ -1474,5 +1552,82 @@ mod tests {
         assert!(!found.contains(&identity(&later).unwrap()));
         assert!(below(&later, top).unwrap());
         assert!(!below(&std::fs::canonicalize(&beside).unwrap(), top).unwrap());
+    }
+
+    /// Case table 7, K4: credentials are cut from what cm prints or gives `gh`.
+    #[test]
+    fn a_url_loses_its_credentials_and_nothing_else() {
+        for (url, want) in [
+            ("https://host/o/r.git", "https://host/o/r.git"),
+            ("https://user:token@host/o/r.git", "https://host/o/r.git"),
+            ("https://token@host/o/r.git", "https://host/o/r.git"),
+            ("https://u:t@k@host/o/r.git", "https://host/o/r.git"),
+            ("git@host:o/r.git", "git@host:o/r.git"),
+            ("ssh://git@host:2222/o/r.git", "ssh://git@host:2222/o/r.git"),
+            ("ssh://git:secret@host/o/r.git", "ssh://git@host/o/r.git"),
+            ("https://host/o/r@v2.git", "https://host/o/r@v2.git"),
+            ("file://u:t@localhost/x/o.git", "file://localhost/x/o.git"),
+            ("/x/o.git", "/x/o.git"),
+        ] {
+            assert_eq!(uncredentialed(url), want, "{url}");
+        }
+    }
+
+    /// Op7, Op12, Op13 (K7): every operation is seen in a Git folder whose path holds a
+    /// newline, and a stopped cherry-pick or revert on a reftable repository.
+    #[test]
+    fn every_operation_in_progress_is_seen_whatever_the_path_or_ref_backend() {
+        let detached = |work: &std::path::Path| Checkout::Detached {
+            commit: id(work, "HEAD"),
+        };
+        let starts: [(&str, &[&[&str]]); 5] = [
+            ("a merge", &[&["merge", "-q", "side"]]),
+            ("a cherry-pick", &[&["cherry-pick", "side"]]),
+            ("a revert", &[&["revert", "--no-edit", "HEAD~1"]]),
+            ("a bisect", &[&["bisect", "start"]]),
+            ("a rebase paused", &[&["rebase", "-q", "side"]]),
+        ];
+        for (format, lined) in [("files", true), ("reftable", false)] {
+            for (what, commands) in starts {
+                let dir = tempfile::tempdir().unwrap();
+                let work = match lined {
+                    true => dir.path().join("a\nb"),
+                    false => dir.path().join("work"),
+                };
+                std::fs::create_dir_all(&work).unwrap();
+                let init = format!("--ref-format={format}");
+                sh(&work, &["init", "-q", &init, "-b", "main"]);
+                sh(&work, &["config", "user.email", "t@example.invalid"]);
+                sh(&work, &["config", "user.name", "t"]);
+                std::fs::write(work.join("a.txt"), "1\n").unwrap();
+                sh(&work, &["add", "."]);
+                sh(&work, &["commit", "-q", "-m", "base"]);
+                sh(&work, &["checkout", "-q", "-b", "side"]);
+                std::fs::write(work.join("a.txt"), "side\n").unwrap();
+                sh(&work, &["commit", "-q", "-am", "side"]);
+                sh(&work, &["checkout", "-q", "main"]);
+                std::fs::write(work.join("a.txt"), "main\n").unwrap();
+                sh(&work, &["commit", "-q", "-am", "main"]);
+                if what == "a revert" {
+                    std::fs::write(work.join("a.txt"), "after\n").unwrap();
+                    sh(&work, &["commit", "-q", "-am", "after"]);
+                    std::fs::write(work.join("a.txt"), "later\n").unwrap();
+                    sh(&work, &["commit", "-q", "-am", "later"]);
+                }
+                sh(&work, &["checkout", "-q", "--detach"]);
+                for command in commands {
+                    let _ = Command::new("git")
+                        .current_dir(&work)
+                        .args(*command)
+                        .output();
+                }
+                if what != "a bisect" {
+                    std::fs::write(work.join("a.txt"), "resolved\n").unwrap();
+                    sh(&work, &["add", "a.txt"]);
+                }
+                let said = idle(&work, &detached(&work)).unwrap_err().to_string();
+                assert!(said.contains("in progress"), "{format} {what}: {said}");
+            }
+        }
     }
 }

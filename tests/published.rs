@@ -97,6 +97,11 @@ enum Shape {
     /// Origin is swapped for a `--depth 2` clone of a rewritten main; this clone is
     /// complete, and its fetch may not take the shallow root (case table 6, Fe4).
     ShallowOriginComplete,
+    /// `ShallowOriginComplete`, and a local branch named `FETCH_HEAD` at main's old tip
+    /// (case table 7, Ft5).
+    FetchHeadBranch,
+    /// The same with a tag of that name (Ft6).
+    FetchHeadTag,
     /// The worker's own `rebase -i` of the card's commits is paused at an `edit` (Rb3, Rb11).
     WorkerRebasePaused,
     /// The adopted file's first registration is answered 503 (Su9).
@@ -143,6 +148,8 @@ enum Given {
     Dropped,
     /// The commit at the head of the second repository (`CallerGitDir`).
     Second,
+    /// The claim's own base: nothing of the card's (case table 7, Hd11).
+    ClaimsBase,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,6 +200,7 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
     (P::SubmitCommit, S::BranchShadow, G::BranchOnly, Refuse),
     (P::SubmitCommit, S::TagShadow, G::BranchOnly, Refuse),
     (P::SubmitCommit, S::RemoteTagShadow, G::BranchOnly, Refuse),
+    (P::SubmitCommit, S::Fresh, G::ClaimsBase, Refuse),
     // P4: `bug-result --worktree`.
     (P::BugResult, S::Fresh, G::OnMain, Accept),
     (P::BugResult, S::Fresh, G::BranchOnly, Refuse),
@@ -270,6 +278,9 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
     (P::Apply, S::ShallowOrigin, G::HeadOnMain, Refuse),
     // Case table 6.
     (P::Register, S::ShallowOriginComplete, G::OnMain, Refuse),
+    // Case table 7.
+    (P::Register, S::FetchHeadBranch, G::OnMain, Refuse),
+    (P::Register, S::FetchHeadTag, G::OnMain, Refuse),
     (P::DirectPush, S::WorkerRebasePaused, G::None, Refuse),
     (P::PullPatch, S::WorkerRebasePaused, G::None, Refuse),
     (P::DirectPush, S::RegisterFailsOnce, G::None, Accept),
@@ -437,7 +448,7 @@ impl Scene {
                     "true"
                 );
             }
-            S::ShallowOriginComplete => {
+            S::ShallowOriginComplete | S::FetchHeadBranch | S::FetchHeadTag => {
                 let other = self.other();
                 sh(&other, &["checkout", "-q", "--orphan", "rewritten"]);
                 for n in 0..3 {
@@ -457,6 +468,11 @@ impl Scene {
                     &["clone", "-q", "--bare", "--depth", "2", &url, to],
                 );
                 sh(&self.work, &["remote", "set-url", "origin", to]);
+                match shape {
+                    S::FetchHeadBranch => sh(&self.work, &["branch", "FETCH_HEAD", &self.start]),
+                    S::FetchHeadTag => sh(&self.work, &["tag", "FETCH_HEAD", &self.start]),
+                    _ => String::new(),
+                };
             }
             S::Rewound | S::Rewritten => {
                 *self.dropped.borrow_mut() = self.pushed_elsewhere();
@@ -751,7 +767,11 @@ impl Scene {
             S::ColorAlways => {
                 sh(at, &["config", "color.ui", "always"]);
             }
-            S::PagerInUse | S::ShallowOrigin | S::ShallowOriginComplete => {}
+            S::PagerInUse
+            | S::ShallowOrigin
+            | S::ShallowOriginComplete
+            | S::FetchHeadBranch
+            | S::FetchHeadTag => {}
             S::RegisterFailsOnce
             | S::RegisterRefusedOnce
             | S::RegisterRefusedThenMoved
@@ -903,7 +923,7 @@ fn claim(scene: &Scene, api: &StandIn, more: &[&str]) -> Output {
 
 fn given(scene: &Scene, given: Given, local: &str) -> Option<(String, String)> {
     match given {
-        G::OnMain => Some((scene.start.clone(), scene.start.clone())),
+        G::OnMain | G::ClaimsBase => Some((scene.start.clone(), scene.start.clone())),
         G::BranchOnly => Some((local.to_owned(), local.to_owned())),
         G::UnknownNotOnMain => Some((UNKNOWN.to_owned(), UNKNOWN.to_owned())),
         G::JustPushed => {
@@ -1066,6 +1086,10 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
             let local = scene.shape(&scene.work, shape, &local);
             let picked = match (shape, g) {
                 (S::StaleBehind, G::OnMain) => Some((on_main.clone(), on_main.clone())),
+                (_, G::OnMain) if place == P::SubmitCommit => {
+                    let beyond = scene.pushed_elsewhere();
+                    Some((beyond.clone(), beyond))
+                }
                 _ => given(&scene, g, &local),
             };
             let head = sh(&scene.work, &["rev-parse", "HEAD"]);
@@ -1249,6 +1273,11 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                 }
                 None => {
                     assert_eq!(scene.remote_main(), before);
+                    if shape == S::SplitPush {
+                        let elsewhere = scene.root.join("elsewhere.git");
+                        let main = sh(&elsewhere, &["rev-parse", "refs/heads/main"]);
+                        assert_eq!(main, before, "the push URL's main took the commit");
+                    }
                     Refuse
                 }
             }

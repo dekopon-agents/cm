@@ -47,7 +47,7 @@ pub enum RecipeKind {
 }
 
 impl RecipeKind {
-    fn word(self) -> &'static str {
+    pub fn word(self) -> &'static str {
         match self {
             Self::Template => "template",
             Self::Rule => "rule",
