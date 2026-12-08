@@ -1533,8 +1533,6 @@ esac"#,
     let branch = sh(&origin, &["rev-parse", "refs/heads/card/card-1"]);
     let out = submit("OPEN");
     assert!(!out.status.success(), "{:?}", text(&out));
-    assert!(text(&out).1.contains("2 push URLs"), "{:?}", text(&out));
-    assert_eq!(api.requests().len(), seen);
     assert_eq!(
         sh(&origin, &["rev-parse", "refs/heads/card/card-1"]),
         branch,
@@ -1545,6 +1543,8 @@ esac"#,
         "",
         "the second repository took the card's branch"
     );
+    assert!(text(&out).1.contains("2 push URLs"), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), seen);
 }
 
 /// Case table 7, In1 to In6, In9, Hd11 (K1, K3): everything a submit is given is read, and
@@ -1568,7 +1568,7 @@ fn everything_a_submit_is_given_is_read_before_anything_is_written() {
             "--adopt",
             good,
             "--adopt",
-            "idea/r=rules/r.md",
+            "idea/s=rules/r.md",
         ],
         &[
             "--summary",
@@ -1984,7 +1984,13 @@ fn an_earlier_submit_leaves_a_later_claim_on_the_folder_alone() {
             ],
         );
         assert!(b.status.success(), "{what}: {:?}", text(&b));
+        if what == "a fetch" {
+            std::fs::write(work.join("b.txt"), "B's worker, not done\n").unwrap();
+            sh(&work, &["add", "--all"]);
+            sh(&work, &["commit", "-q", "-m", "B's unfinished work"]);
+        }
         let b_head = sh(&work, &["rev-parse", "HEAD"]);
+        let main = origin_main(&work);
         std::fs::write(mark.join("go"), "").unwrap();
         a.wait().unwrap();
         assert_eq!(
@@ -1992,6 +1998,9 @@ fn an_earlier_submit_leaves_a_later_claim_on_the_folder_alone() {
             b_head,
             "{what}: B's HEAD moved"
         );
+        if what == "a fetch" {
+            assert_eq!(origin_main(&work), main, "{what}: B's work was pushed");
+        }
         let note = cm(
             &api.url,
             &tokens,
@@ -2052,12 +2061,12 @@ fn an_adopted_file_main_renamed_or_removed_is_refused_before_the_push() {
             ],
         );
         assert!(!out.status.success(), "renamed {renamed}: {:?}", text(&out));
+        assert_eq!(origin_main(&work), moved, "renamed {renamed}: main moved");
         assert!(
             text(&out).1.contains("renamed or removed"),
             "renamed {renamed}: {:?}",
             text(&out)
         );
-        assert_eq!(origin_main(&work), moved, "renamed {renamed}: main moved");
         assert_eq!(sh(&work, &["rev-parse", "HEAD"]), card);
         assert_eq!(api.requests().len(), 1);
     }

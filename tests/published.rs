@@ -124,11 +124,14 @@ enum Shape {
     /// whether it landed fails once (Su5 with Su10): the worktree is left on the pushed
     /// commit, a plain submit prints the command, and that command reports it.
     PushReplyLostThenFetchFails,
+    /// The same, and main moves on before the plain submit, which must name the pushed
+    /// commit and not main's tip (S2's entry rule).
+    LostReplyThenMoved,
     /// The same; then main takes a commit removing the card's file, and the worker commits
     /// more and submits plainly (Ck11, R6-5).
     LostReplyThenRemoved,
     /// The push's reply is lost, the fetch that asks reads main without it, and it lands a
-    /// moment later (Ck14).
+    /// moment later (Ck14): one run reports it.
     PushLandsAfterTheCheck,
     /// The fetch that confirms the push fails once (Su10).
     ConfirmFetchFails,
@@ -313,6 +316,7 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
         Accept,
     ),
     (P::DirectPush, S::PushReplyLost, G::None, Accept),
+    (P::DirectPush, S::LostReplyThenMoved, G::None, Accept),
     (P::DirectPush, S::LostReplyThenRemoved, G::None, Accept),
     (P::DirectPush, S::PushLandsAfterTheCheck, G::None, Accept),
     (
@@ -795,6 +799,7 @@ impl Scene {
             | S::RegisterRefusedThenAmended
             | S::PushReplyLost
             | S::PushReplyLostThenFetchFails
+            | S::LostReplyThenMoved
             | S::LostReplyThenRemoved
             | S::PushLandsAfterTheCheck
             | S::ConfirmFetchFails => {}
@@ -1168,6 +1173,7 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                     | S::RegisterRefusedThenAmended
                     | S::PushReplyLost
                     | S::PushReplyLostThenFetchFails
+                    | S::LostReplyThenMoved
                     | S::LostReplyThenRemoved
                     | S::PushLandsAfterTheCheck
                     | S::ConfirmFetchFails
@@ -1367,6 +1373,7 @@ fn resumed(scene: &Scene, shape: Shape) -> Want {
         S::RegisterFailsOnce => Some((503, problem("store", "the store failed"))),
         S::PushReplyLost
         | S::PushReplyLostThenFetchFails
+        | S::LostReplyThenMoved
         | S::LostReplyThenRemoved
         | S::PushLandsAfterTheCheck
         | S::ConfirmFetchFails => None,
@@ -1375,10 +1382,11 @@ fn resumed(scene: &Scene, shape: Shape) -> Want {
     let api = api_failing(work_card(&scene.start), first);
     let out = claim(scene, &api, &["--launch", "launch-1", "--direct"]);
     assert!(out.status.success(), "{:?}", text(&out));
-    if matches!(
+    let lost = matches!(
         shape,
-        S::PushReplyLostThenFetchFails | S::LostReplyThenRemoved
-    ) {
+        S::PushReplyLostThenFetchFails | S::LostReplyThenMoved | S::LostReplyThenRemoved
+    );
+    if lost {
         scene.pushed_elsewhere();
     }
     let before = scene.remote_main();
@@ -1391,7 +1399,7 @@ fn resumed(scene: &Scene, shape: Shape) -> Want {
             scene,
             r#"case " $* " in *" push "*) [ -e "$mark/lost" ] || { "$real" "$@"; touch "$mark/lost"; exit 128; } ;; esac"#,
         ),
-        S::PushReplyLostThenFetchFails | S::LostReplyThenRemoved => git_tool(
+        _ if lost => git_tool(
             scene,
             r#"case " $* " in
 *" push "*) [ -e "$mark/lost" ] || { "$real" "$@"; touch "$mark/lost"; exit 128; } ;;
@@ -1453,6 +1461,11 @@ esac"#,
                 cards = 2;
                 Some(plain(true))
             }
+            (0, S::LostReplyThenMoved) => {
+                scene.pushed_elsewhere();
+                Some(plain(true))
+            }
+            (0, S::PushLandsAfterTheCheck) => None,
             (0, S::RegisterRefusedThenAmended) => {
                 sh(&scene.work, &["commit", "-q", "--amend", "-m", "amended"]);
                 Some(plain(true))
