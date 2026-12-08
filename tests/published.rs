@@ -94,6 +94,27 @@ enum Shape {
     WorkerRebased,
     /// Origin is itself a `--depth 2` clone, cut above the recipe's last change (Re1).
     ShallowOrigin,
+    /// Origin is swapped for a `--depth 2` clone of a rewritten main; this clone is
+    /// complete, and its fetch may not take the shallow root (case table 6, Fe4).
+    ShallowOriginComplete,
+    /// The worker's own `rebase -i` of the card's commits is paused at an `edit` (Rb3, Rb11).
+    WorkerRebasePaused,
+    /// The adopted file's first registration is answered 503 (Su9).
+    RegisterFailsOnce,
+    /// The first registration is refused, so the first submit stops after its push (Su3).
+    RegisterRefusedOnce,
+    /// The same, and main moves on before the second submit (Su4).
+    RegisterRefusedThenMoved,
+    /// The same, and main is forced back off the pushed commit before the second (Su15).
+    RegisterRefusedThenRewound,
+    /// The same, and the worker commits more work before the second (J3).
+    RegisterRefusedThenMoreWork,
+    /// The same, and the card is claimed again in the worktree before new work (J5).
+    SecondClaimAfterPush,
+    /// Git pushes, then exits 128, as when the reply is lost (Su5).
+    PushReplyLost,
+    /// The fetch that confirms the push fails once (Su10).
+    ConfirmFetchFails,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -243,6 +264,28 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
     (P::DirectPush, S::PushFailsThenRewound, G::None, Accept),
     (P::DirectPush, S::WorkerRebased, G::None, Accept),
     (P::Apply, S::ShallowOrigin, G::HeadOnMain, Refuse),
+    // Case table 6.
+    (P::Register, S::ShallowOriginComplete, G::OnMain, Refuse),
+    (P::DirectPush, S::WorkerRebasePaused, G::None, Refuse),
+    (P::PullPatch, S::WorkerRebasePaused, G::None, Refuse),
+    (P::DirectPush, S::RegisterFailsOnce, G::None, Accept),
+    (P::DirectPush, S::RegisterRefusedOnce, G::None, Accept),
+    (P::DirectPush, S::RegisterRefusedThenMoved, G::None, Accept),
+    (
+        P::DirectPush,
+        S::RegisterRefusedThenRewound,
+        G::None,
+        Refuse,
+    ),
+    (
+        P::DirectPush,
+        S::RegisterRefusedThenMoreWork,
+        G::None,
+        Accept,
+    ),
+    (P::DirectPush, S::SecondClaimAfterPush, G::None, Accept),
+    (P::DirectPush, S::PushReplyLost, G::None, Accept),
+    (P::DirectPush, S::ConfirmFetchFails, G::None, Accept),
 ];
 
 const UNKNOWN: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -384,6 +427,27 @@ impl Scene {
                     "true"
                 );
             }
+            S::ShallowOriginComplete => {
+                let other = self.other();
+                sh(&other, &["checkout", "-q", "--orphan", "rewritten"]);
+                for n in 0..3 {
+                    std::fs::write(other.join(format!("rewritten-{n}.txt")), "r\n").unwrap();
+                    sh(&other, &["add", "--all"]);
+                    sh(&other, &["commit", "-q", "-m", "main, rewritten"]);
+                }
+                sh(
+                    &other,
+                    &["push", "-q", "-f", "origin", "HEAD:refs/heads/main"],
+                );
+                let cut = self.root.join("cut.git");
+                let url = format!("file://{}", self.origin().display());
+                let to = cut.to_str().unwrap();
+                sh(
+                    &self.root,
+                    &["clone", "-q", "--bare", "--depth", "2", &url, to],
+                );
+                sh(&self.work, &["remote", "set-url", "origin", to]);
+            }
             S::Rewound | S::Rewritten => {
                 *self.dropped.borrow_mut() = self.pushed_elsewhere();
                 sh(&self.work, &["fetch", "-q", "origin"]);
@@ -426,6 +490,13 @@ impl Scene {
 
     fn origin(&self) -> PathBuf {
         self.root.join("origin.git")
+    }
+
+    fn git_path(&self, at: &Path, name: &str) -> String {
+        sh(
+            at,
+            &["rev-parse", "--path-format=absolute", "--git-path", name],
+        )
     }
 
     fn remote_main(&self) -> String {
@@ -670,7 +741,38 @@ impl Scene {
             S::ColorAlways => {
                 sh(at, &["config", "color.ui", "always"]);
             }
-            S::PagerInUse | S::ShallowOrigin => {}
+            S::PagerInUse | S::ShallowOrigin | S::ShallowOriginComplete => {}
+            S::RegisterFailsOnce
+            | S::RegisterRefusedOnce
+            | S::RegisterRefusedThenMoved
+            | S::RegisterRefusedThenRewound
+            | S::RegisterRefusedThenMoreWork
+            | S::SecondClaimAfterPush
+            | S::PushReplyLost
+            | S::ConfirmFetchFails => {}
+            S::WorkerRebasePaused => {
+                for n in 0..2 {
+                    std::fs::write(at.join(format!("more-{n}.txt")), "more\n").unwrap();
+                    sh(at, &["add", "--all"]);
+                    sh(at, &["commit", "-q", "-m", "more of the card"]);
+                }
+                let edit = self.root.join("edit-first");
+                std::fs::write(
+                    &edit,
+                    "#!/bin/sh\nsed '1s/^pick/edit/' \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+                )
+                .unwrap();
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&edit, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let paused = std::process::Command::new("git")
+                    .current_dir(at)
+                    .env("GIT_SEQUENCE_EDITOR", &edit)
+                    .args(["rebase", "-q", "-i", &self.start])
+                    .output()
+                    .unwrap();
+                assert!(paused.status.success(), "{:?}", text(&paused));
+                assert!(Path::new(&self.git_path(at, "rebase-merge")).exists());
+            }
             S::FollowTags => {
                 sh(at, &["config", "push.followTags", "true"]);
                 sh(
@@ -720,14 +822,29 @@ impl Scene {
 
 /// The stand-in: a claim answers as `claimed` gives, and every other route takes the call.
 fn api(claimed: serde_json::Value) -> StandIn {
+    api_failing(claimed, None)
+}
+
+/// As `api`, with the first registration of a revision answered `first`.
+fn api_failing(claimed: serde_json::Value, first: Option<(u16, String)>) -> StandIn {
+    let failed = std::sync::atomic::AtomicBool::new(false);
     StandIn::start(move |req, _| {
         let path = req.path.as_str();
+        let registration = path.starts_with("/v1/revisions/") && !path.ends_with("/accept");
+        if let (true, Some((status, body))) = (registration, &first)
+            && !failed.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return (*status, body.clone());
+        }
         let answer = if path.ends_with("/starts") {
             json!({"lane": "lane-a", "launch": req.json()["launch"]})
         } else if path.ends_with("/claims") {
             claimed.clone()
         } else if path.starts_with("/v1/revisions/") {
             let name = path
+                .split('?')
+                .next()
+                .unwrap_or_default()
                 .trim_start_matches("/v1/revisions/")
                 .trim_end_matches("/accept");
             let mark = match path.ends_with("/accept") {
@@ -988,6 +1105,21 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                 }
             }
         }
+        P::DirectPush
+            if matches!(
+                shape,
+                S::RegisterFailsOnce
+                    | S::RegisterRefusedOnce
+                    | S::RegisterRefusedThenMoved
+                    | S::RegisterRefusedThenRewound
+                    | S::RegisterRefusedThenMoreWork
+                    | S::SecondClaimAfterPush
+                    | S::PushReplyLost
+                    | S::ConfirmFetchFails
+            ) =>
+        {
+            resumed(&scene, shape)
+        }
         P::PullPatch => {
             let api = api(work_card(&scene.start));
             let out = claim(&scene, &api, &["--launch", "launch-1"]);
@@ -1016,6 +1148,11 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                     "s",
                 ],
             );
+            if shape == S::WorkerRebasePaused {
+                let pushed = sh(&scene.origin(), &["branch", "--list", "card/*"]);
+                assert!(pushed.is_empty(), "the card's branch was pushed: {pushed}");
+                assert!(Path::new(&scene.git_path(&scene.work, "rebase-merge")).exists());
+            }
             match sent(&api, 1, &out) {
                 Some(body) => {
                     let want = expected_patch(&scene.work, &scene.start);
@@ -1067,6 +1204,18 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                     }
                 }
             }
+            if shape == S::WorkerRebasePaused {
+                let (head, before) = (sh(&scene.work, &["rev-parse", "HEAD"]), scene.remote_main());
+                for _ in 0..2 {
+                    if cm(&api.url, &scene.tokens, &submit).status.success() {
+                        return Accept;
+                    }
+                    assert_eq!(sh(&scene.work, &["rev-parse", "HEAD"]), head);
+                    assert!(Path::new(&scene.git_path(&scene.work, "rebase-merge")).exists());
+                    assert_eq!(scene.remote_main(), before);
+                }
+                return Refuse;
+            }
             let before = scene.remote_main();
             let parent = match shape {
                 S::RewoundInWindow | S::PushFailsThenRewound => scene.start.clone(),
@@ -1115,6 +1264,120 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
     }
 }
 
+/// A `git` stand-in for `cm` alone: `script` runs first, with `$real` the real Git and
+/// `$mark` a folder for its marks, then the real Git runs.
+fn git_tool(scene: &Scene, script: &str) -> PathBuf {
+    let bin = scene.root.join("git-bin");
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+    let mark = scene.root.join("marks");
+    std::fs::create_dir_all(&mark).unwrap();
+    let body = format!(
+        "real='{real}'\nmark='{}'\n{script}\nexec \"$real\" \"$@\"",
+        mark.display()
+    );
+    tool(&bin, "git", &body);
+    bin
+}
+
+/// Case table 6, G3: a direct submit adopting a file, which stops after its push or loses
+/// the push's reply, run again as the shape says. Accept: the report names the commit main
+/// holds, with the adopted file's pin, and main gained the card's commits once.
+fn resumed(scene: &Scene, shape: Shape) -> Want {
+    let w = scene.work.to_str().unwrap().to_owned();
+    let first = match shape {
+        S::RegisterFailsOnce => Some((503, problem("store", "the store failed"))),
+        S::PushReplyLost | S::ConfirmFetchFails => None,
+        _ => Some((409, problem("stale_call", "not now"))),
+    };
+    let api = api_failing(work_card(&scene.start), first);
+    let out = claim(scene, &api, &["--launch", "launch-1", "--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let before = scene.remote_main();
+    std::fs::create_dir_all(scene.work.join("rules")).unwrap();
+    std::fs::write(scene.work.join("rules/r.md"), "a rule\n").unwrap();
+    sh(&scene.work, &["add", "--all"]);
+    sh(&scene.work, &["commit", "-q", "-m", "the card's work"]);
+    let bin = match shape {
+        S::PushReplyLost => git_tool(
+            scene,
+            r#"case " $* " in *" push "*) [ -e "$mark/lost" ] || { "$real" "$@"; touch "$mark/lost"; exit 128; } ;; esac"#,
+        ),
+        S::ConfirmFetchFails => git_tool(
+            scene,
+            r#"case " $* " in
+*" push "*) "$real" "$@" || exit $?; touch "$mark/pushed"; exit 0 ;;
+*" fetch "*) [ -e "$mark/pushed" ] && [ ! -e "$mark/failed" ] && { touch "$mark/failed"; echo 'fatal: the connection went away' >&2; exit 128; } ;;
+esac"#,
+        ),
+        _ => scene.root.join("no-bin"),
+    };
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let submit = |launch: &str| {
+        let args = [
+            "submit",
+            "--worktree",
+            &w,
+            "--launch",
+            launch,
+            "--summary",
+            "s",
+            "--adopt",
+            "rule/r=rules/r.md",
+        ];
+        cm_env(&api.url, &scene.tokens, &[("PATH", path.as_str())], &args)
+    };
+    let mut launch = "launch-1";
+    let mut cards = 1;
+    if !submit(launch).status.success() {
+        match shape {
+            S::RegisterRefusedThenMoved => {
+                scene.pushed_elsewhere();
+            }
+            S::RegisterRefusedThenRewound => {
+                sh(&scene.origin(), &["update-ref", "refs/heads/main", &before]);
+            }
+            S::RegisterRefusedThenMoreWork | S::SecondClaimAfterPush => {
+                if shape == S::SecondClaimAfterPush {
+                    launch = "launch-2";
+                    let out = claim(scene, &api, &["--launch", launch, "--direct"]);
+                    assert!(out.status.success(), "{:?}", text(&out));
+                }
+                std::fs::write(scene.work.join("rules/more.md"), "more\n").unwrap();
+                sh(&scene.work, &["add", "--all"]);
+                sh(&scene.work, &["commit", "-q", "-m", "more work"]);
+                cards = 2;
+            }
+            _ => {}
+        }
+        if !submit(launch).status.success() {
+            assert_eq!(scene.remote_main(), before, "main was pushed to again");
+            return Refuse;
+        }
+    }
+    let body = api.requests().last().unwrap().json();
+    let commit = body["revision"]["commit"].as_str().unwrap().to_owned();
+    let tip = scene.remote_main();
+    let landed = std::process::Command::new("git")
+        .current_dir(scene.origin())
+        .args(["merge-base", "--is-ancestor", &commit, &tip])
+        .status()
+        .unwrap()
+        .success();
+    let below = format!("{commit}~{cards}");
+    let once = landed && sh(&scene.origin(), &["rev-parse", &below]) == before;
+    let pinned = body["adopts"][0]["reference"].as_str() == Some("cmrn::rule/r@x");
+    let newest =
+        cards == 1 || !sh(&scene.origin(), &["ls-tree", &commit, "rules/more.md"]).is_empty();
+    match once && pinned && newest {
+        true => Accept,
+        false => Refuse,
+    }
+}
+
 /// As `cm`, with `env` added to its environment.
 fn cm_env(url: &str, tokens: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
@@ -1130,7 +1393,7 @@ fn cm_env(url: &str, tokens: &Path, env: &[(&str, &str)], args: &[&str]) -> Outp
 const GH: &str = r#"case "$1 $2" in
 "pr list") echo '[]' ;;
 "pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
-"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false}\n' "$3" "$(git rev-parse HEAD)" ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
 *) exit 1 ;;
 esac"#;
 

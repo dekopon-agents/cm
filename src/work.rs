@@ -13,7 +13,7 @@ use crate::error::Error;
 use crate::git::{Oid, git};
 use crate::id::Id;
 use crate::plan::{Remedy, Verdict, call, with};
-use crate::worktree::{self, Checkout, ClaimFile, Kind, Signer};
+use crate::worktree::{self, Checkout, ClaimFile, Kind, Pushed, Signer};
 
 #[derive(clap::Args)]
 pub struct ClaimArgs {
@@ -270,6 +270,7 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
             pins: claimed.pins.clone(),
             judges: claimed.judges.clone(),
             reap: args.reap.clone(),
+            pushed: None,
         };
         let set_up = worktree::check_out(dir, &claimed, base, args.direct).and_then(|checkout| {
             file.checkout = checkout;
@@ -332,7 +333,7 @@ pub struct SubmitArgs {
     summary: Option<String>,
     /// A template, rule or skill file the result makes the accepted one, as
     /// `<kind>/<id>=<path>` (a worktree of a repository that takes no pull requests).
-    #[arg(long)]
+    #[arg(long, requires = "worktree")]
     adopt: Vec<String>,
     /// Submit this commit, already on the target's main, instead of the worktree's work.
     /// In a worktree it is refused unless origin/main holds it after a fetch.
@@ -343,25 +344,97 @@ pub struct SubmitArgs {
     usage: Option<String>,
 }
 
-/// What a worktree's work card submits: in a repository that takes pull requests, its
-/// pushed branch, the pull request and the change's patch id; otherwise its commit,
-/// pushed to main, with each adopted file registered there.
-async fn worked(
+/// A file `--adopt` names: the revision of `kind`/`id` the result makes the accepted one.
+struct Adopt {
+    kind: String,
+    id: String,
+    path: String,
+}
+
+/// Every `--adopt`, split before anything is committed or pushed.
+fn adoptions(checkout: &Checkout, given: &[String]) -> Result<Vec<Adopt>, Error> {
+    if !given.is_empty() && matches!(checkout, Checkout::Branch { .. }) {
+        return Err(Error::Input(
+            "--adopt needs a repository that takes no pull requests".to_owned(),
+        ));
+    }
+    given
+        .iter()
+        .map(|adopt| {
+            let bad = || Error::Input(format!("--adopt {adopt}: <kind>/<id>=<path>"));
+            let (name, path) = adopt.split_once('=').ok_or_else(bad)?;
+            let (kind, id) = name.split_once('/').ok_or_else(bad)?;
+            Ok(Adopt {
+                kind: kind.to_owned(),
+                id: id.to_owned(),
+                path: path.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Registers each adopted file as `at`, a commit main holds, holds it, sending each again
+/// while the API gives no answer: a registration of a revision the store holds is repeated.
+async fn register(
     dir: &Path,
     file: &ClaimFile,
+    adopts: &[Adopt],
+    at: &Oid,
+) -> Result<Vec<types::Pin>, Error> {
+    let mut pins = Vec::new();
+    for adopt in adopts {
+        let body = crate::git::revision(dir, &adopt.path, at)?;
+        let registered = api::patiently(api::PATIENCE, || {
+            let work = with(&file.epoch, file.lane.as_str())?;
+            let (kind, id, claim, body) = (
+                adopt.kind.clone(),
+                adopt.id.clone(),
+                file.claim.clone(),
+                body.clone(),
+            );
+            Ok(async move {
+                call!(
+                    work,
+                    register_revision,
+                    &kind,
+                    &id,
+                    Some(claim.as_str()),
+                    &body
+                )
+            })
+        })
+        .await?;
+        pins.push(types::Pin {
+            hash: registered.hash,
+            reference: registered.reference,
+        });
+    }
+    Ok(pins)
+}
+
+/// What a worktree's work card submits: in a repository that takes pull requests, its
+/// pushed branch, the pull request and the change's patch id; otherwise its commit,
+/// pushed to main, with each adopted file registered there. Every refusal comes before the
+/// push; after it, only steps that a second run picks up again.
+async fn worked(
+    dir: &Path,
+    file: &mut ClaimFile,
     args: &SubmitArgs,
 ) -> Result<(types::RevisionBody, Vec<types::Pin>), Error> {
     let summary = args.summary.as_deref().ok_or(Error::Input(
         "a work card's submission needs --summary".to_owned(),
     ))?;
     let title = summary.lines().next().unwrap_or_default();
-    match &file.checkout {
+    if title.trim().is_empty() {
+        return Err(Error::Input(
+            "--summary needs a first line: it is the commit's and the pull request's title"
+                .to_owned(),
+        ));
+    }
+    worktree::idle(dir, &file.checkout)?;
+    let adopts = adoptions(&file.checkout, &args.adopt)?;
+    match file.checkout.clone() {
         Checkout::Branch { name, base } => {
-            if !args.adopt.is_empty() {
-                return Err(Error::Input(
-                    "--adopt needs a repository that takes no pull requests".to_owned(),
-                ));
-            }
             worktree::commit_all(dir, summary)?;
             let head = crate::git::head(dir)?;
             if git(dir, &["rev-list", "--count", &format!("{base}..{head}")])? == "0" {
@@ -379,7 +452,7 @@ async fn worked(
                     &format!("{head}:refs/heads/{name}"),
                 ],
             )?;
-            let pull = worktree::pull_request(dir, name, &head, title, summary)?;
+            let pull = worktree::pull_request(dir, &name, &head, title, summary)?;
             let tip = crate::git::main_tip(dir)?;
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
             let patch = worktree::patch_id(dir, &merge_base, &head)?;
@@ -395,43 +468,50 @@ async fn worked(
         }
         Checkout::Detached { commit } => {
             worktree::commit_all(dir, summary)?;
-            if crate::git::head(dir)? == *commit {
-                return Err(Error::Input(
-                    "the worktree has no commit beyond origin/main to submit".to_owned(),
-                ));
-            }
-            let pushed = push_to_main(dir, commit)?;
+            let head = crate::git::head(dir)?;
+            let pushed = match resumed(dir, file, &head)? {
+                Some(pushed) => pushed,
+                None => {
+                    if head == commit {
+                        return Err(Error::Input(
+                            "the worktree has no commit beyond origin/main to submit".to_owned(),
+                        ));
+                    }
+                    for adopt in &adopts {
+                        crate::git::revision(dir, &adopt.path, &head)?;
+                    }
+                    push_to_main(dir, file, &commit)?
+                }
+            };
             let head = crate::git::published(dir, pushed.as_str())?;
-            let mut adopts = Vec::new();
-            for adopt in &args.adopt {
-                let (name, path) = adopt
-                    .split_once('=')
-                    .ok_or(Error::Input(format!("--adopt {adopt}: <kind>/<id>=<path>")))?;
-                let (kind, id) = name
-                    .split_once('/')
-                    .ok_or(Error::Input(format!("--adopt {adopt}: <kind>/<id>=<path>")))?;
-                let body = crate::git::revision(dir, path, &head)?;
-                let work = with(&file.epoch, file.lane.as_str())?;
-                let registered = call!(
-                    work,
-                    register_revision,
-                    kind,
-                    id,
-                    Some(file.claim.as_str()),
-                    &body
-                )?;
-                adopts.push(types::Pin {
-                    hash: registered.hash,
-                    reference: registered.reference,
-                });
-            }
-            Ok((
-                types::RevisionBody::CommitBody(types::RevisionBodyCommitBody {
-                    commit: head.to_string(),
-                    kind: types::RevisionBodyCommitBodyKind::Commit,
-                }),
-                adopts,
-            ))
+            let pins = register(dir, file, &adopts, &head).await?;
+            Ok((commit_revision(head.to_string()), pins))
+        }
+    }
+}
+
+/// The commit an earlier run of this claim pushed, when this run picks up from it: main
+/// holds it, and `HEAD` is it or the commit it was replayed from. When the worker has gone
+/// on working since, what is new is pushed instead. A push that never landed is forgotten.
+/// One that landed and that main no longer holds was taken off main by someone, and is not
+/// pushed again.
+fn resumed(dir: &Path, file: &mut ClaimFile, head: &Oid) -> Result<Option<Oid>, Error> {
+    let (commit, found, landed) = match &file.pushed {
+        None => return Ok(None),
+        Some(Pushed::Sending { commit, found }) => (commit.clone(), found.clone(), false),
+        Some(Pushed::Landed { commit, found }) => (commit.clone(), found.clone(), true),
+    };
+    let tip = crate::git::main_tip(dir)?;
+    match (crate::git::ancestor(dir, &commit, &tip)?, landed) {
+        (true, _) if *head == commit || *head == found => Ok(Some(commit)),
+        (false, true) => Err(Error::Input(format!(
+            "main no longer holds {commit}, which this claim pushed: someone took it off main. If that was meant, give the claim back with `cm release --worktree {} --launch {} --reason <why>`; if it should land, push it to main yourself and submit with --commit {commit}",
+            dir.display(),
+            file.launch
+        ))),
+        (true, _) | (false, false) => {
+            file.record(dir, None)?;
+            Ok(None)
         }
     }
 }
@@ -441,9 +521,9 @@ async fn worked(
 /// times while main moves. A refusal while main stayed put is its own error. On any
 /// failure the worktree is put back on the commit it was found at, so the next try starts
 /// from the card's own commits. The pushed commit is returned.
-fn push_to_main(dir: &Path, claim_base: &Oid) -> Result<Oid, Error> {
+fn push_to_main(dir: &Path, file: &mut ClaimFile, claim_base: &Oid) -> Result<Oid, Error> {
     let found = crate::git::head(dir)?;
-    let pushed = replay_and_push(dir, claim_base);
+    let pushed = replay_and_push(dir, file, claim_base, &found);
     match pushed {
         Ok(head) => Ok(head),
         Err(error) => match put_back(dir, &found) {
@@ -468,7 +548,15 @@ fn put_back(dir: &Path, found: &Oid) -> Result<(), Error> {
     git(dir, &["checkout", "--quiet", "--detach", found.as_str()]).map(|_| ())
 }
 
-fn replay_and_push(dir: &Path, claim_base: &Oid) -> Result<Oid, Error> {
+/// Each push is recorded in the claim file before it is sent, and marked landed once main
+/// holds it. A push Git says failed is asked about with a fetch: one that landed anyway is
+/// the push, and one that did not is forgotten.
+fn replay_and_push(
+    dir: &Path,
+    file: &mut ClaimFile,
+    claim_base: &Oid,
+    found: &Oid,
+) -> Result<Oid, Error> {
     let mut bases = vec![claim_base.clone()];
     let mut refused: Option<(Oid, Error)> = None;
     for _ in 0..3 {
@@ -508,12 +596,24 @@ fn replay_and_push(dir: &Path, claim_base: &Oid) -> Result<Oid, Error> {
         let lease = format!("--force-with-lease=refs/heads/main:{tip}");
         let to = format!("{head}:refs/heads/main");
         let push = ["push", "--quiet", "--no-follow-tags", &lease, "origin", &to];
-        match git(dir, &push) {
-            Ok(_) => return Ok(head),
-            Err(error) => {
-                bases.push(tip.clone());
-                refused = Some((tip, error));
-            }
+        let sending = Pushed::Sending {
+            commit: head.clone(),
+            found: found.clone(),
+        };
+        file.record(dir, Some(sending))?;
+        let sent = git(dir, &push);
+        if sent.is_ok() || crate::git::ancestor(dir, &head, &crate::git::main_tip(dir)?)? {
+            let landed = Pushed::Landed {
+                commit: head.clone(),
+                found: found.clone(),
+            };
+            file.record(dir, Some(landed))?;
+            return Ok(head);
+        }
+        file.record(dir, None)?;
+        if let Err(error) = sent {
+            bases.push(tip.clone());
+            refused = Some((tip, error));
         }
     }
     match refused {
@@ -554,12 +654,14 @@ fn commit_revision(commit: String) -> types::RevisionBody {
 }
 
 pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
-    let held = Held::new(ctx, &args.holder)?;
-    let (revision, adopts) = match (&held, &args.commit) {
-        (Held::Worktree { dir, .. }, Some(commit)) => (
-            commit_revision(crate::git::published(dir, commit)?.to_string()),
-            Vec::new(),
-        ),
+    let mut held = Held::new(ctx, &args.holder)?;
+    let (revision, adopts) = match (&mut held, &args.commit) {
+        (Held::Worktree { dir, file }, Some(commit)) => {
+            let adopts = adoptions(&file.checkout, &args.adopt)?;
+            let at = crate::git::published(dir, commit)?;
+            let pins = register(dir, file, &adopts, &at).await?;
+            (commit_revision(at.to_string()), pins)
+        }
         (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new()),
         (Held::Worktree { dir, file }, None) => match file.kind {
             Kind::Work => worked(dir, file, &args).await?,

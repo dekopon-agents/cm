@@ -804,6 +804,13 @@ fn work_api(base: &str) -> StandIn {
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Do the work.\n",
         "pins": [{"reference": format!("cmrn::card/card-1@{base}"), "hash": "00"}]});
     StandIn::start(move |req, _| {
+        if req.path.starts_with("/v1/revisions/") {
+            let name = req.path.trim_start_matches("/v1/revisions/");
+            let name = name.split('?').next().unwrap_or_default();
+            let registered =
+                json!({"reference": format!("cmrn::{name}@x"), "hash": req.json()["hash"]});
+            return (200, registered.to_string());
+        }
         match req.path.ends_with("/claims") {
         true => (200, reply.to_string()),
         false => (200, json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1", "submission": 1}}).to_string()),
@@ -1098,9 +1105,12 @@ case "$1 $2" in
 "pr list")
   case "$*" in *--jq*) echo "$fork"; exit 0 ;; esac
   h=$(git rev-parse HEAD)
-  printf '[{"url":"%s","headRefOid":"%s","isCrossRepository":true},' "$fork" "$h"
-  printf '{"url":"https://forge.example.invalid/o/r/pull/8","headRefOid":"%s","isCrossRepository":false},' 0123456789abcdef0123456789abcdef01234567
-  printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false}]\n' "$ours" "$h" ;;
+  printf '[{"url":"%s","headRefOid":"%s","isCrossRepository":true,"state":"OPEN"},' "$fork" "$h"
+  printf '{"url":"https://forge.example.invalid/o/r/pull/8","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"},' 0123456789abcdef0123456789abcdef01234567
+  printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}]\n' "$ours" "$h" ;;
+"pr view")
+  [ "$3" = "$ours" ] || exit 1
+  printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$ours" "$(git rev-parse HEAD)" ;;
 *) exit 1 ;;
 esac"#,
     );
@@ -1124,4 +1134,391 @@ esac"#,
         sent["revision"]["pull"],
         "https://forge.example.invalid/o/r/pull/1"
     );
+}
+
+/// A direct card claimed into a fresh worktree whose main holds `rules/r.md`, the card's
+/// work committed on it with `files`. Returns the stand-in, the worktree, the tokens and
+/// main's tip.
+fn direct_claimed(
+    dir: &std::path::Path,
+    files: &[(&str, &str)],
+) -> (StandIn, std::path::PathBuf, std::path::PathBuf, String) {
+    let work = repository(
+        dir,
+        &[
+            (".gitignore", "/target/\n"),
+            ("src.txt", "a\n"),
+            ("rules/r.md", "a rule\n"),
+        ],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    for (path, body) in files {
+        std::fs::write(work.join(path), body).unwrap();
+    }
+    sh(&work, &["add", "--all"]);
+    sh(
+        &work,
+        &["commit", "-q", "--allow-empty", "-m", "the card's work"],
+    );
+    (api, work, tokens, base)
+}
+
+fn origin_main(work: &std::path::Path) -> String {
+    sh(
+        &work.join("../origin.git"),
+        &["rev-parse", "refs/heads/main"],
+    )
+}
+
+/// Case table 6, Su7 and Su8 (G2): every `--adopt` is split, and its file read, before the
+/// push, so a typo leaves main as it was.
+#[test]
+fn a_bad_adopt_is_refused_before_anything_is_pushed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, base) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+    let w = work.to_str().unwrap();
+    for bad in [
+        "rule/r",
+        "rr=rules/r.md",
+        "rule/r=rules/nope.md",
+        "rule/r=rules",
+    ] {
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+                "--adopt",
+                bad,
+            ],
+        );
+        assert!(!out.status.success(), "{bad}: {:?}", text(&out));
+        assert_eq!(origin_main(&work), base, "{bad}: main moved");
+    }
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            w,
+            "--launch",
+            "launch-1",
+            "--summary",
+            "\nbody",
+        ],
+    );
+    assert!(!out.status.success(), "an empty title: {:?}", text(&out));
+    assert_eq!(origin_main(&work), base, "an empty title: main moved");
+    assert_eq!(api.requests().len(), 1);
+}
+
+/// Su6 (G4): `--commit` with `--adopt` registers the file at that commit and names it,
+/// and `--adopt` without a worktree is refused.
+#[test]
+fn a_named_commit_registers_what_it_adopts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, base) = direct_claimed(dir.path(), &[]);
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--commit",
+            &base,
+            "--adopt",
+            "rule/r=rules/r.md",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests().last().unwrap().json();
+    assert_eq!(sent["revision"]["commit"], base.as_str());
+    assert_eq!(sent["adopts"][0]["reference"], "cmrn::rule/r@x");
+    let seen = api.requests().len();
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch",
+            "demo",
+            "submit",
+            "--lane",
+            "lane-a",
+            "--claim",
+            "claim-1",
+            "--commit",
+            &base,
+            "--adopt",
+            "rule/r=rules/r.md",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), seen);
+}
+
+/// Rb7, Rb8, Rb10 (G1): a submit refuses while a Git operation is in progress, or while a
+/// direct card's HEAD is on a branch, and publishes nothing.
+#[test]
+fn a_submit_refuses_while_a_git_operation_is_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, base) = direct_claimed(dir.path(), &[("src.txt", "card\n")]);
+    let card = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["checkout", "-q", "-b", "side", &base]);
+    std::fs::write(work.join("src.txt"), "side\n").unwrap();
+    sh(&work, &["commit", "-q", "-am", "side, not the card's"]);
+    std::fs::write(work.join("other.txt"), "side two\n").unwrap();
+    sh(&work, &["add", "--all"]);
+    sh(&work, &["commit", "-q", "-m", "side two"]);
+    sh(&work, &["checkout", "-q", "--detach", &card]);
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let resolve = || {
+        std::fs::write(work.join("src.txt"), "resolved\n").unwrap();
+        sh(&work, &["add", "src.txt"]);
+    };
+    let w = work.to_str().unwrap();
+    let submit = || {
+        cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ],
+        )
+    };
+    type State<'a> = (&'a str, &'a dyn Fn(), &'a [&'a str]);
+    let states: [State; 4] = [
+        (
+            "a merge, resolved and staged",
+            &|| {
+                git(&["merge", "-q", "side~1"]);
+                resolve();
+            },
+            &["merge", "--abort"],
+        ),
+        (
+            "a cherry-pick of two, resolved and staged",
+            &|| {
+                git(&["cherry-pick", "side~1", "side"]);
+                resolve();
+            },
+            &["cherry-pick", "--abort"],
+        ),
+        (
+            "a bisect",
+            &|| {
+                git(&["bisect", "start"]);
+            },
+            &["bisect", "reset", "--quiet"],
+        ),
+        (
+            "a direct card on a branch",
+            &|| {
+                git(&["checkout", "-q", "-b", "mine"]);
+            },
+            &["checkout", "-q", "--detach"],
+        ),
+    ];
+    for (what, start, end) in states {
+        start();
+        let out = submit();
+        assert!(!out.status.success(), "{what}: {:?}", text(&out));
+        let said = text(&out).1;
+        assert!(
+            said.contains("in progress") || said.contains("branch"),
+            "{what}: {said}"
+        );
+        assert_eq!(origin_main(&work), base, "{what}: main moved");
+        git(end);
+        sh(&work, &["checkout", "-q", "--force", "--detach", &card]);
+    }
+    assert_eq!(api.requests().len(), 1);
+}
+
+/// To10 and To14 (G6): a Git folder is in no work tree, so it is refused before the claim,
+/// and a submodule's checkout, which its Git folder names, keeps its edit.
+#[test]
+fn a_git_folder_given_as_the_worktree_is_refused_before_the_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let judged = sh(&work, &["rev-parse", "HEAD"]);
+    let (api, out) = gate_claim(dir.path(), &judged, &work.join(".git"), &[], false);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("no work tree"), "{:?}", text(&out));
+    assert!(api.requests().is_empty());
+
+    let module = dir.path().join("module");
+    std::fs::create_dir_all(&module).unwrap();
+    let module = repository(&module, &[("m.txt", "m\n")]);
+    let url = module.to_str().unwrap();
+    sh(
+        &work,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            url,
+            "sub",
+        ],
+    );
+    sh(&work, &["commit", "-q", "-m", "a submodule"]);
+    std::fs::write(work.join("sub/m.txt"), "uncommitted\n").unwrap();
+    std::fs::write(work.join("sub/untracked.txt"), "mine\n").unwrap();
+    let judged = sh(&work.join("sub"), &["rev-parse", "HEAD"]);
+    let modules = work.join(".git/modules/sub");
+    let (api, out) = gate_claim(dir.path(), &judged, &modules, &[], false);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(api.requests().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(work.join("sub/m.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    assert!(work.join("sub/untracked.txt").exists());
+}
+
+/// Oi2 (G8): a judged id that is a tag object's is refused before the forced checkout, so
+/// the worktree's edit and untracked file survive.
+#[test]
+fn a_judged_tag_is_refused_before_the_worktree_is_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    sh(&work, &["tag", "-a", "judged", "-m", "a tag"]);
+    sh(&work, &["push", "-q", "origin", "judged"]);
+    let tag = sh(&work, &["rev-parse", "judged"]);
+    assert_ne!(tag, sh(&work, &["rev-parse", "HEAD"]));
+    std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
+    std::fs::write(work.join("untracked.txt"), "mine\n").unwrap();
+    let (_api, out) = gate_claim(dir.path(), &tag, &work, &[], false);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("not a commit"), "{:?}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(work.join("src.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    assert!(work.join("untracked.txt").exists());
+}
+
+/// Pu2, Pu3, Pu7, Pu10 and V4 to V6 (G5): the list and the create name origin's repository
+/// and take up to 1000; the pull request is accepted only from a read that says it is open;
+/// and two push URLs name no one repository.
+#[test]
+fn every_forge_call_names_origin_and_only_an_open_pull_request_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let upstream = dir.path().join("upstream.git");
+    sh(
+        dir.path(),
+        &["init", "-q", "--bare", upstream.to_str().unwrap()],
+    );
+    sh(
+        &work,
+        &["remote", "add", "upstream", upstream.to_str().unwrap()],
+    );
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("src.txt"), "the card's work\n").unwrap();
+    let origin = dir.path().join("origin.git");
+    let bin = dir.path().join("bin");
+    tool(
+        &bin,
+        "gh",
+        &format!(
+            r#"case "$1 $2" in
+"pr list"|"pr create")
+  case " $* " in *" -R {origin} "*) ;; *) echo "no -R origin: $*" >&2; exit 1 ;; esac ;;
+esac
+case "$1 $2" in
+"pr list")
+  case " $* " in *" --limit 1000 "*) echo '[]' ;; *) exit 1 ;; esac ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s"}}\n' "$3" "$(git rev-parse HEAD)" "$(cat '{state}')" ;;
+*) exit 1 ;;
+esac"#,
+            origin = origin.display(),
+            state = dir.path().join("state").display(),
+        ),
+    );
+    let w = work.to_str().unwrap();
+    let submit = |state: &str| {
+        std::fs::write(dir.path().join("state"), state).unwrap();
+        cm_with_path(
+            &api.url,
+            &tokens,
+            &bin,
+            &[
+                "submit",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ],
+        )
+    };
+    let out = submit("OPEN");
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests().last().unwrap().json();
+    assert_eq!(
+        sent["revision"]["pull"],
+        "https://forge.example.invalid/o/r/pull/1"
+    );
+    let seen = api.requests().len();
+    for (state, said) in [("CLOSED", "CLOSED, not open"), ("MERGED", "--commit")] {
+        let out = submit(state);
+        assert!(!out.status.success(), "{state}: {:?}", text(&out));
+        assert!(text(&out).1.contains(said), "{state}: {:?}", text(&out));
+    }
+    let second = dir.path().join("second.git");
+    sh(
+        dir.path(),
+        &["init", "-q", "--bare", second.to_str().unwrap()],
+    );
+    for url in [&origin, &second] {
+        let url = url.to_str().unwrap();
+        sh(
+            &work,
+            &["remote", "set-url", "--add", "--push", "origin", url],
+        );
+    }
+    let out = submit("OPEN");
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("more than one push URL"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.requests().len(), seen);
 }

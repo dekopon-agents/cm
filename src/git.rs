@@ -168,13 +168,22 @@ pub fn ignored(dir: &Path, path: &str) -> Result<bool, Error> {
     holds(dir, &["check-ignore", "-q", "--", &format!("./{path}/")])
 }
 
-/// `dir` is a checkout's top, its own or a linked worktree's, and not a folder inside one,
-/// where Git would act on the checkout above.
+/// `dir` is a checkout's top, its own or a linked worktree's: inside a work tree, and not a
+/// folder inside one, where Git would act on the checkout above. A Git folder or a bare
+/// repository is in no work tree, though its prefix is empty too.
 pub fn top(dir: &Path) -> Result<(), Error> {
-    match git(dir, &["rev-parse", "--show-prefix"])?.as_str() {
-        "" => Ok(()),
-        prefix => Err(Error::Input(format!(
+    let said = git(
+        dir,
+        &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
+    )?;
+    match said.split_once('\n') {
+        Some(("true", "")) => Ok(()),
+        Some(("true", prefix)) => Err(Error::Input(format!(
             "{} is the folder {prefix} inside a checkout: give a checkout's top",
+            dir.display()
+        ))),
+        Some(_) | None => Err(Error::Input(format!(
+            "{} is in no work tree (a Git folder or a bare repository): give a checkout's top",
             dir.display()
         ))),
     }
@@ -227,11 +236,19 @@ pub fn fetch(dir: &Path, what: &str) -> Result<(), Error> {
 
 /// A branch of `origin`, fetched now by its full name into its remote-tracking ref, and
 /// that ref's commit. The fetch names both ends, so neither the clone's own refspec nor a
-/// local branch or tag of a like name changes what is read.
+/// local branch or tag of a like name changes what is read. The fetch's own word,
+/// `FETCH_HEAD`, must name the same commit: a fetch can exit 0 and leave the ref where it
+/// was, as when a complete clone may not take a shallow origin's history.
 pub fn remote_tip(dir: &Path, branch: &str) -> Result<Oid, Error> {
     let tracking = format!("refs/remotes/origin/{branch}");
     fetch(dir, &format!("+refs/heads/{branch}:{tracking}"))?;
-    commit(dir, &tracking)
+    let tip = commit(dir, &tracking)?;
+    match commit(dir, "FETCH_HEAD") {
+        Ok(fetched) if fetched == tip => Ok(tip),
+        Ok(_) | Err(_) => Err(Error::Input(format!(
+            "the fetch of origin's {branch} did not bring {tracking} to what it fetched: origin may be a shallow repository this complete clone cannot take history from, or another fetch ran here meanwhile; fetch again, or clone origin afresh"
+        ))),
+    }
 }
 
 /// The remote main's tip, by object id, fetched now. The only way cm learns it.

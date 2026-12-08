@@ -47,6 +47,17 @@ pub enum Checkout {
     Detached { commit: Oid },
 }
 
+/// A direct card's push to main, written into the claim file before it is sent, so a
+/// submit cut short after the push picks up from the commit it pushed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Pushed {
+    /// `commit`, the card's commits replayed from `found`, is being pushed.
+    Sending { commit: Oid, found: Oid },
+    /// Main held `commit` after its push.
+    Landed { commit: Oid, found: Oid },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimFile {
@@ -62,6 +73,7 @@ pub struct ClaimFile {
     pub pins: Vec<Pin>,
     pub judges: Option<RevisionBody>,
     pub reap: Vec<String>,
+    pub pushed: Option<Pushed>,
 }
 
 impl ClaimFile {
@@ -82,6 +94,15 @@ impl ClaimFile {
                 file.launch
             ))),
         }
+    }
+
+    /// Writes the file again with `pushed`, by one rename, and keeps `self` in step, so the
+    /// cleanup's check that the file has not changed compares it with what cm wrote.
+    pub fn record(&mut self, dir: &Path, pushed: Option<Pushed>) -> Result<(), Error> {
+        self.pushed = pushed;
+        let (path, next) = (dir.join(CLAIM), dir.join(".cm/claim.json.next"));
+        std::fs::write(&next, pretty(self)?).map_err(|e| Error::io(&next, e))?;
+        std::fs::rename(&next, &path).map_err(|e| Error::io(&path, e))
     }
 }
 
@@ -207,6 +228,49 @@ fn dirty(dir: &Path) -> Result<bool, Error> {
     Ok(!crate::git::bytes(dir, &status)?.is_empty())
 }
 
+/// What a Git operation in progress leaves in the Git folder, and how it is ended.
+const IN_PROGRESS: &[(&str, &str)] = &[
+    ("rebase-merge", "git rebase --continue or --abort"),
+    (
+        "rebase-apply",
+        "git rebase (or git am) --continue or --abort",
+    ),
+    ("MERGE_HEAD", "git merge --continue or --abort"),
+    ("CHERRY_PICK_HEAD", "git cherry-pick --continue or --abort"),
+    ("REVERT_HEAD", "git revert --continue or --abort"),
+    ("sequencer", "git cherry-pick --quit or git revert --quit"),
+    ("BISECT_LOG", "git bisect reset"),
+];
+
+/// Before a submit commits or pushes anything: no Git operation is in progress in the
+/// worktree, whoever started it, since `HEAD` is then not the worker's result; and `HEAD`
+/// is where the claim put it, detached for a direct card and on its branch otherwise.
+pub fn idle(dir: &Path, checkout: &Checkout) -> Result<(), Error> {
+    let mut args = vec!["rev-parse", "--path-format=absolute"];
+    for (state, _) in IN_PROGRESS {
+        args.extend(["--git-path", state]);
+    }
+    let paths = git(dir, &args)?;
+    for (path, (_, ends)) in paths.lines().zip(IN_PROGRESS) {
+        if Path::new(path).exists() {
+            return Err(Error::Input(format!(
+                "{path} says a Git operation is in progress: end it with {ends}, then submit again"
+            )));
+        }
+    }
+    let current = git(dir, &["branch", "--show-current"])?;
+    match (checkout, current.as_str()) {
+        (Checkout::Detached { .. }, "") => Ok(()),
+        (Checkout::Branch { name, .. }, current) if current == name => Ok(()),
+        (Checkout::Detached { .. }, branch) => Err(Error::Input(format!(
+            "HEAD is on the branch {branch}, and a direct card works detached: `git checkout --detach`, then submit again"
+        ))),
+        (Checkout::Branch { name, .. }, _) => Err(Error::Input(format!(
+            "HEAD is not on the card's branch {name}: check it out, then submit again"
+        ))),
+    }
+}
+
 /// Step 3: puts the worktree on the commit the claim names and checks it.
 pub fn check_out(
     dir: &Path,
@@ -241,6 +305,12 @@ pub fn check_out(
         (Kind::Gate, Some(judges), _) => {
             let head = judged(judges)?;
             crate::git::fetch(dir, head.as_str())?;
+            let peeled = crate::git::commit(dir, head.as_str())?;
+            if peeled != head {
+                return Err(Error::Input(format!(
+                    "the judged {head} is not a commit: Git reads it as {peeled}"
+                )));
+            }
             detach(&head, true)?
         }
         (Kind::Work, _, false) => {
@@ -468,8 +538,9 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
     })
 }
 
-/// `gh` run in the worktree, so it reads the repository from the worktree's remote, with
-/// none of the variables that pick another repository or decorate what it prints.
+/// `gh` run in the worktree, with none of the variables that pick another repository or
+/// decorate what it prints. Each call names its repository, by `-R` or a pull request's
+/// address.
 pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
     let out = Command::new("gh")
         .current_dir(dir)
@@ -497,9 +568,10 @@ struct Pull {
     url: String,
     head_ref_oid: String,
     is_cross_repository: bool,
+    state: String,
 }
 
-const PULL_FIELDS: &str = "url,headRefOid,isCrossRepository";
+const PULL_FIELDS: &str = "url,headRefOid,isCrossRepository,state";
 
 fn pulls<T: serde::de::DeserializeOwned>(text: &str, args: &str) -> Result<T, Error> {
     serde_json::from_str(text).map_err(|e| Error::Tool {
@@ -508,11 +580,25 @@ fn pulls<T: serde::de::DeserializeOwned>(text: &str, args: &str) -> Result<T, Er
     })
 }
 
+/// Where `origin` pushes, the repository every forge call names. Two push URLs name no
+/// one repository.
+fn pushed_to(dir: &Path) -> Result<String, Error> {
+    let urls = git(dir, &["remote", "get-url", "--push", "--all", "origin"])?;
+    match urls.lines().collect::<Vec<_>>()[..] {
+        [url] => Ok(url.to_owned()),
+        _ => Err(Error::Input(format!(
+            "origin has more than one push URL ({}): cm names one repository to the forge",
+            urls.replace('\n', ", ")
+        ))),
+    }
+}
+
 /// The open pull request of the card's branch `name` whose head is `head`, the commit cm
-/// pushed, in the repository it was pushed to: found, or opened. One from a fork, or whose
-/// head is any other commit, is never the card's. The forge may take a moment to move a
-/// pull request's head after a push, so it is read again for a few seconds before cm says
-/// the head is another.
+/// pushed, in the repository it was pushed to: found, or opened. The list only proposes
+/// one; it is accepted from one read of it alone, which must say it is open, from that
+/// repository and at `head`. The forge may take a moment to move a pull request's head
+/// after a push, so that read is made again for a few seconds before cm says the head is
+/// another.
 pub fn pull_request(
     dir: &Path,
     name: &str,
@@ -520,28 +606,34 @@ pub fn pull_request(
     title: &str,
     body: &str,
 ) -> Result<String, Error> {
-    let ours = |pull: &Pull| pull.head_ref_oid == head.as_str() && !pull.is_cross_repository;
+    let repo = pushed_to(dir)?;
     let list = [
         "pr",
         "list",
+        "-R",
+        &repo,
         "--head",
         name,
         "--state",
         "open",
+        "--limit",
+        "1000",
         "--json",
         PULL_FIELDS,
     ];
     let open: Vec<Pull> = pulls(&gh(dir, &list)?, "pr list")?;
-    if let Some(pull) = open.iter().find(|p| ours(p)) {
-        return Ok(pull.url.clone());
-    }
-    let url = match open.iter().find(|p| !p.is_cross_repository) {
+    let here: Vec<&Pull> = open.iter().filter(|p| !p.is_cross_repository).collect();
+    let proposed = here
+        .iter()
+        .find(|p| p.head_ref_oid == head.as_str())
+        .or(here.first());
+    let url = match proposed {
         Some(pull) => pull.url.clone(),
         None => {
             let made = gh(
                 dir,
                 &[
-                    "pr", "create", "--head", name, "--title", title, "--body", body,
+                    "pr", "create", "-R", &repo, "--head", name, "--title", title, "--body", body,
                 ],
             )?;
             made.lines().last().unwrap_or_default().to_owned()
@@ -553,17 +645,30 @@ pub fn pull_request(
             &gh(dir, &["pr", "view", &url, "--json", PULL_FIELDS])?,
             "pr view",
         )?;
-        if ours(&view) {
-            return Ok(view.url);
+        let at = view.head_ref_oid == head.as_str();
+        match (view.state.as_str(), view.is_cross_repository, at) {
+            ("OPEN", false, true) => return Ok(view.url),
+            ("OPEN", false, false) => seen = format!("at {}", view.head_ref_oid),
+            ("OPEN", true, _) => {
+                return Err(Error::Input(format!(
+                    "the pull request {url} for {name} is from another repository than {repo}"
+                )));
+            }
+            ("MERGED", _, _) => {
+                return Err(Error::Input(format!(
+                    "the pull request {url} for {name} is merged: if the work is already merged, submit with --commit"
+                )));
+            }
+            (state, _, _) => {
+                return Err(Error::Input(format!(
+                    "the pull request {url} for {name} is {state}, not open"
+                )));
+            }
         }
-        seen = match view.is_cross_repository {
-            true => "from another repository".to_owned(),
-            false => format!("at {}", view.head_ref_oid),
-        };
         std::thread::sleep(Duration::from_secs(1));
     }
     Err(Error::Input(format!(
-        "the pull request {url} for {name} is {seen}, not at the pushed {head} in this repository"
+        "the pull request {url} for {name} is {seen}, not at the pushed {head}"
     )))
 }
 
@@ -647,12 +752,18 @@ fn probe(program: &str, args: &[&str]) -> Result<Output, String> {
 /// anything else is unknown, and unknown skips the delete.
 #[derive(Debug, PartialEq, Eq)]
 enum Cwd {
-    /// The directory's device and inode as the kernel gives them, and whether a path the
-    /// process table names is that live directory.
-    At { id: (u64, u64), named: bool },
+    /// The directory's device and inode as the kernel gives them, and the canonical path
+    /// of the one the process table names, when that path is this live directory.
+    At {
+        id: (u64, u64),
+        path: Option<PathBuf>,
+    },
     /// Proof that the process no longer exists.
     Gone,
 }
+
+/// A directory's device and inode.
+type Inode = (u64, u64);
 
 /// A directory by what it is, not by what it is called: its device and inode.
 fn identity(path: &Path) -> Option<(u64, u64)> {
@@ -663,21 +774,22 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
         .map(|m| (m.dev(), m.ino()))
 }
 
-/// Whether `path` names the live directory `id`.
-fn names(path: &Path, id: (u64, u64)) -> bool {
-    std::fs::canonicalize(path)
-        .ok()
-        .and_then(|p| identity(&p))
-        .is_some_and(|found| found == id)
+/// The canonical path of `path`, when it names the live directory `id`.
+fn named(path: &Path, id: (u64, u64)) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(path).ok()?;
+    (identity(&real) == Some(id)).then_some(real)
 }
 
-/// Every directory of the tree at `dir`, by device and inode, found by one walk that
-/// follows no link below `dir`. A directory gone during the walk is left out; one that
-/// cannot be listed is an error.
-fn directories(dir: &Path) -> Result<HashSet<(u64, u64)>, String> {
-    let root = identity(dir).ok_or(format!("{} is not a directory", dir.display()))?;
+/// The tree at `dir`: its top's device and inode, and every directory in it by the same,
+/// found by one walk from its canonical path that follows no link below it. Each entry is
+/// read once, without following it. A directory gone during the walk is left out; any
+/// other failure to read one is an error.
+fn directories(dir: &Path) -> Result<(Inode, HashSet<Inode>), String> {
+    use std::os::unix::fs::MetadataExt;
+    let start = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let root = identity(&start).ok_or(format!("{} is not a directory", dir.display()))?;
     let mut found = HashSet::from([root]);
-    let mut todo = vec![dir.to_path_buf()];
+    let mut todo = vec![start];
     while let Some(next) = todo.pop() {
         let listed = match std::fs::read_dir(&next) {
             Ok(listed) => listed,
@@ -686,14 +798,32 @@ fn directories(dir: &Path) -> Result<HashSet<(u64, u64)>, String> {
         };
         for entry in listed {
             let entry = entry.map_err(|e| format!("{} cannot be listed: {e}", next.display()))?;
-            let real_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            if let (true, Some(id)) = (real_dir, identity(&entry.path())) {
-                found.insert(id);
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{} cannot be read: {e}", entry.path().display())),
+            };
+            if meta.is_dir() {
+                found.insert((meta.dev(), meta.ino()));
                 todo.push(entry.path());
             }
         }
     }
-    Ok(found)
+    Ok((root, found))
+}
+
+/// Whether an ancestor of `path`, a canonical path, is the directory `top`: the second proof
+/// of inside, for a directory the walk missed because it moved while the walk ran. An
+/// ancestor that cannot be read is no answer.
+fn below(path: &Path, top: (u64, u64)) -> Result<bool, String> {
+    for ancestor in path.ancestors() {
+        match identity(ancestor) {
+            Some(id) if id == top => return Ok(true),
+            Some(_) => {}
+            None => return Err(format!("{} cannot be read", ancestor.display())),
+        }
+    }
+    Ok(false)
 }
 
 fn unreadable(name: &str, pid: &str) -> String {
@@ -710,7 +840,7 @@ fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
     match (std::fs::read_link(&link), identity(&link)) {
         (Ok(text), Some(id)) => Ok(Cwd::At {
             id,
-            named: names(&text, id),
+            path: named(&text, id),
         }),
         (Ok(_), None) => Err(unreadable(name, pid)),
         (Err(_), _) => match std::fs::symlink_metadata(&proc) {
@@ -740,8 +870,8 @@ fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
                 text(device).and_then(|d| u64::from_str_radix(d.strip_prefix("0x")?, 16).ok());
             let inode = text(inode).and_then(|i| i.parse::<u64>().ok());
             if let Some(id) = device.zip(inode) {
-                let named = text(path).is_some_and(|p| names(Path::new(&p), id));
-                return Ok(Cwd::At { id, named });
+                let path = text(path).and_then(|p| named(Path::new(&p), id));
+                return Ok(Cwd::At { id, path });
             }
         }
     }
@@ -792,17 +922,24 @@ fn listed(name: &str) -> Result<Vec<String>, String> {
 
 /// Every running `cargo` and `rustc` whose working directory is inside `dir`: by device
 /// and inode, it is one of the tree's directories, whatever it is called and wherever it
-/// is mounted. Outside must be proven: a path that names that live directory. Err: could
-/// not tell.
+/// is mounted. Outside must be proven twice: a path names that live directory, and no
+/// ancestor of that path is the tree's top. Err: could not tell.
 fn builds_inside(dir: &Path) -> Result<Vec<String>, String> {
-    let tree = directories(dir)?;
+    let (top, tree) = directories(dir)?;
     let mut inside = Vec::new();
     for name in ["cargo", "rustc"] {
         for pid in listed(name)? {
             match cwd_of(name, &pid)? {
                 Cwd::At { id, .. } if tree.contains(&id) => inside.push(pid),
-                Cwd::At { named: true, .. } | Cwd::Gone => {}
-                Cwd::At { named: false, .. } => return Err(unreadable(name, &pid)),
+                Cwd::At {
+                    path: Some(path), ..
+                } => {
+                    if below(&path, top)? {
+                        inside.push(pid);
+                    }
+                }
+                Cwd::Gone => {}
+                Cwd::At { path: None, .. } => return Err(unreadable(name, &pid)),
             }
         }
     }
@@ -918,8 +1055,8 @@ pub fn keep_unsent(
 #[cfg(test)]
 mod tests {
     use super::{
-        Checkout, ClaimFile, Kind, Signer, UNSENT, branch, commit_all, directories, identity,
-        keep_unsent, patch_id, reap, reapable,
+        Checkout, ClaimFile, Kind, Signer, UNSENT, below, branch, commit_all, directories,
+        identity, keep_unsent, patch_id, reap, reapable,
     };
     use crate::git::{Oid, git};
     use std::process::Command;
@@ -1083,6 +1220,7 @@ mod tests {
             pins: Vec::new(),
             judges: None,
             reap: reap.iter().map(|p| (*p).to_owned()).collect(),
+            pushed: None,
         };
         std::fs::create_dir_all(work.join(".cm")).unwrap();
         std::fs::write(
@@ -1268,7 +1406,7 @@ mod tests {
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(tree.join("target/debug"), &alias).unwrap();
         std::os::unix::fs::symlink(&sibling, tree.join("out")).unwrap();
-        let inside = directories(&tree).unwrap();
+        let (_, inside) = directories(&tree).unwrap();
         assert!(inside.contains(&identity(&alias).unwrap()), "another name");
         assert!(inside.contains(&identity(&deep).unwrap()), "a nested one");
         assert!(
@@ -1281,5 +1419,60 @@ mod tests {
         let unread = directories(&tree);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(unread.is_err());
+    }
+
+    /// Case table 6, Id5: a tree named by a path so long that its entries' paths pass the
+    /// system's limit is walked whole, from its canonical path.
+    #[test]
+    fn a_tree_named_by_a_long_path_is_walked_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        let child = tree.join("c".repeat(40));
+        std::fs::create_dir_all(&child).unwrap();
+        let limit = match cfg!(target_os = "linux") {
+            true => 4096,
+            false => 1024,
+        };
+        let mut padded = tree.clone().into_os_string();
+        while padded.len() < limit - 20 {
+            padded.push("/.");
+        }
+        let (_, found) = directories(std::path::Path::new(&padded)).unwrap();
+        assert!(
+            found.contains(&identity(&child).unwrap()),
+            "a folder left out"
+        );
+    }
+
+    /// Id3: a folder that can be listed and not searched leaves its entries unread, which
+    /// is no answer, not a smaller tree.
+    #[test]
+    fn a_folder_that_cannot_be_searched_is_no_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shut = dir.path().join("tree/shut");
+        std::fs::create_dir_all(shut.join("inner")).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let walked = directories(&dir.path().join("tree"));
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(walked.is_err(), "{walked:?}");
+    }
+
+    /// Id8: a directory the walk did not see, under the top, is inside by its ancestors; one
+    /// beside the tree is not.
+    #[test]
+    fn a_directory_the_walk_missed_is_inside_by_its_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let (top, found) = directories(&tree).unwrap();
+        let later = tree.join("later/deep");
+        let beside = dir.path().join("beside");
+        std::fs::create_dir_all(&later).unwrap();
+        std::fs::create_dir_all(&beside).unwrap();
+        let later = std::fs::canonicalize(&later).unwrap();
+        assert!(!found.contains(&identity(&later).unwrap()));
+        assert!(below(&later, top).unwrap());
+        assert!(!below(&std::fs::canonicalize(&beside).unwrap(), top).unwrap());
     }
 }
