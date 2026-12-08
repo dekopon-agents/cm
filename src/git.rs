@@ -2,6 +2,7 @@
 //! <commit>:<path>`, and only a commit the remote's main holds, fetched by its full name
 //! and compared by id, is read.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -10,10 +11,53 @@ use sha2::{Digest, Sha256};
 use crate::api::types::FileBody;
 use crate::error::Error;
 
+/// A full object id, 40 or 64 lowercase hex digits. Only parsing makes one, so no commit
+/// cm hands to Git can be read as an option, a range or a name.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Oid(String);
+
+impl Oid {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let hex = text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        match hex && matches!(text.len(), 40 | 64) {
+            true => Ok(Self(text.to_owned())),
+            false => Err(format!("{text:?} is not a full object id")),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Oid {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        Self::parse(&text)
+    }
+}
+
+impl From<Oid> for String {
+    fn from(oid: Oid) -> Self {
+        oid.0
+    }
+}
+
+impl fmt::Display for Oid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// The variables that point Git at another repository, index, object store or history
 /// than the one `-C` names (`git rev-parse --local-env-vars`, less the configuration
-/// ones), and the pathspec modes that `--literal-pathspecs` cannot be combined with.
-const REDIRECTS: &[&str] = &[
+/// ones); the pathspec modes, which would change how a path is read; and those that
+/// change the patch id's diff.
+const REMOVED: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_IMPLICIT_WORK_TREE",
@@ -28,41 +72,76 @@ const REDIRECTS: &[&str] = &[
     "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_PAGER_IN_USE",
+    "GIT_DIFF_OPTS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_ATTR_SOURCE",
 ];
 
+/// A grafts file that cannot exist, since `/dev/null` is not a folder: Git reads no
+/// grafts and prints no hint about them.
+const NO_GRAFTS: &str = "/dev/null/grafts";
+
 /// Every Git cm starts: it reads the repository `-C` names, with its objects as stored
-/// (no replacement refs, no grafts file), and never waits on a prompt nobody can answer.
+/// (no replacement refs, no grafts), looks at the disk itself (no file-system monitor or
+/// untracked cache), and never waits on a prompt nobody can answer.
 pub fn command(dir: &Path) -> Command {
     let mut command = Command::new("git");
-    for name in REDIRECTS {
+    for name in REMOVED {
         command.env_remove(name);
     }
     command
         .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_GRAFT_FILE", "/dev/null")
+        .env("GIT_GRAFT_FILE", NO_GRAFTS)
         .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
-        .arg(dir);
+        .arg(dir)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ]);
     command
 }
 
-fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
-    command(dir).args(args).output().map_err(|e| Error::Tool {
-        command: format!("git {}", args.join(" ")),
-        why: e.to_string(),
-    })
+fn failed(dir: &Path, args: &[&str], why: String) -> Error {
+    Error::Tool {
+        command: format!("git -C {} {}", dir.display(), args.join(" ")),
+        why,
+    }
 }
 
-/// `git -C <dir> <args>`, its standard output when it exits 0.
-pub fn git(dir: &Path, args: &[&str]) -> Result<String, Error> {
+fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
+    command(dir)
+        .args(args)
+        .output()
+        .map_err(|e| failed(dir, args, e.to_string()))
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).trim().to_owned()
+}
+
+/// `git -C <dir> <args>`, its standard output's bytes when it exits 0.
+pub fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
     let out = run(dir, args)?;
     match out.status.success() {
-        true => Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned()),
-        false => Err(Error::Tool {
-            command: format!("git -C {} {}", dir.display(), args.join(" ")),
-            why: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        }),
+        true => Ok(out.stdout),
+        false => Err(failed(dir, args, stderr(&out))),
     }
+}
+
+/// `git -C <dir> <args>`, its standard output when it exits 0: UTF-8, or an error that
+/// says it is not, and one final newline taken off.
+pub fn git(dir: &Path, args: &[&str]) -> Result<String, Error> {
+    let mut text = String::from_utf8(bytes(dir, args)?)
+        .map_err(|_| failed(dir, args, "its output is not UTF-8".to_owned()))?;
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    Ok(text)
 }
 
 /// Whether `git -C <dir> <args>` exits 0; 1 is no; anything else is an error.
@@ -71,53 +150,92 @@ pub fn holds(dir: &Path, args: &[&str]) -> Result<bool, Error> {
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(Error::Tool {
-            command: format!("git -C {} {}", dir.display(), args.join(" ")),
-            why: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        }),
+        _ => Err(failed(dir, args, stderr(&out))),
     }
 }
 
-/// A full commit id, 40 hex characters, that `at` names in `dir`.
-pub fn commit(dir: &Path, at: &str) -> Result<String, Error> {
-    git(
+/// The one way a path is given to a command that reads a pathspec: as written, with no
+/// magic and no glob.
+pub fn literal(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
+    let mut all = vec!["--literal-pathspecs"];
+    all.extend_from_slice(args);
+    bytes(dir, &all)
+}
+
+/// The one way cm asks whether Git ignores `path` as a folder. `check-ignore` takes no
+/// literal pathspecs, so the path starts with `./`, which no magic does.
+pub fn ignored(dir: &Path, path: &str) -> Result<bool, Error> {
+    holds(dir, &["check-ignore", "-q", "--", &format!("./{path}/")])
+}
+
+/// `dir` is a checkout's top, its own or a linked worktree's, and not a folder inside one,
+/// where Git would act on the checkout above.
+pub fn top(dir: &Path) -> Result<(), Error> {
+    match git(dir, &["rev-parse", "--show-prefix"])?.as_str() {
+        "" => Ok(()),
+        prefix => Err(Error::Input(format!(
+            "{} is the folder {prefix} inside a checkout: give a checkout's top",
+            dir.display()
+        ))),
+    }
+}
+
+/// The commit `at` names in `dir`, by its full id.
+pub fn commit(dir: &Path, at: &str) -> Result<Oid, Error> {
+    let none = || Error::Input(format!("{at} names no commit in {}", dir.display()));
+    let resolved = git(
         dir,
         &[
             "rev-parse",
             "--verify",
             "--quiet",
+            "--end-of-options",
             &format!("{at}^{{commit}}"),
         ],
     )
-    .map_err(|_| Error::Input(format!("{at} names no commit in {}", dir.display())))
+    .map_err(|_| none())?;
+    Oid::parse(&resolved).map_err(|_| none())
+}
+
+/// `HEAD`'s commit.
+pub fn head(dir: &Path) -> Result<Oid, Error> {
+    commit(dir, "HEAD")
+}
+
+fn shallow(dir: &Path) -> Result<bool, Error> {
+    Ok(git(dir, &["rev-parse", "--is-shallow-repository"])? == "true")
+}
+
+/// The one fetch cm makes: `what` from `origin`, with no tags and no submodules, a shallow
+/// clone made whole. A clone still shallow after it is refused: its origin's history is
+/// cut too, and every history answer must come from a complete clone.
+pub fn fetch(dir: &Path, what: &str) -> Result<(), Error> {
+    let mut args = vec!["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"];
+    if shallow(dir)? {
+        args.push("--unshallow");
+    }
+    args.extend(["origin", what]);
+    git(dir, &args)?;
+    match shallow(dir)? {
+        false => Ok(()),
+        true => Err(Error::Input(format!(
+            "{} is still shallow after fetching from origin, whose own history is cut: cm reads history only from a complete clone",
+            dir.display()
+        ))),
+    }
 }
 
 /// A branch of `origin`, fetched now by its full name into its remote-tracking ref, and
-/// that ref's commit id. The fetch names both ends, so neither the clone's own refspec nor
-/// a local branch or tag of a like name changes what is read; a shallow clone is made
-/// whole, so every published commit is in it with its history.
-pub fn remote_tip(dir: &Path, branch: &str) -> Result<String, Error> {
+/// that ref's commit. The fetch names both ends, so neither the clone's own refspec nor a
+/// local branch or tag of a like name changes what is read.
+pub fn remote_tip(dir: &Path, branch: &str) -> Result<Oid, Error> {
     let tracking = format!("refs/remotes/origin/{branch}");
-    let refspec = format!("+refs/heads/{branch}:{tracking}");
-    let mut fetch = vec!["fetch", "--quiet", "--no-tags"];
-    if git(dir, &["rev-parse", "--is-shallow-repository"])? == "true" {
-        fetch.push("--unshallow");
-    }
-    fetch.extend(["origin", refspec.as_str()]);
-    git(dir, &fetch)?;
-    git(
-        dir,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{tracking}^{{commit}}"),
-        ],
-    )
+    fetch(dir, &format!("+refs/heads/{branch}:{tracking}"))?;
+    commit(dir, &tracking)
 }
 
 /// The remote main's tip, by object id, fetched now. The only way cm learns it.
-pub fn main_tip(dir: &Path) -> Result<String, Error> {
+pub fn main_tip(dir: &Path) -> Result<Oid, Error> {
     remote_tip(dir, "main")
 }
 
@@ -130,12 +248,31 @@ pub fn remote_has(dir: &Path, branch: &str) -> Result<bool, Error> {
         .any(|line| line.split_once('\t').is_some_and(|(_, name)| name == full)))
 }
 
+/// Whether `older` is `newer` or one of its ancestors.
+pub fn ancestor(dir: &Path, older: &Oid, newer: &Oid) -> Result<bool, Error> {
+    holds(
+        dir,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            older.as_str(),
+            newer.as_str(),
+        ],
+    )
+}
+
+/// The best common ancestor of two commits.
+pub fn merge_base(dir: &Path, one: &Oid, other: &Oid) -> Result<Oid, Error> {
+    let base = git(dir, &["merge-base", one.as_str(), other.as_str()])?;
+    Oid::parse(&base).map_err(|why| failed(dir, &["merge-base"], why))
+}
+
 /// The commit `at` names, once the remote's main holds it: fetched first, then resolved,
 /// then judged by two ids. The only way cm says "published".
-pub fn published(dir: &Path, at: &str) -> Result<String, Error> {
+pub fn published(dir: &Path, at: &str) -> Result<Oid, Error> {
     let tip = main_tip(dir)?;
     let commit = commit(dir, at)?;
-    match holds(dir, &["merge-base", "--is-ancestor", &commit, &tip])? {
+    match ancestor(dir, &commit, &tip)? {
         true => Ok(commit),
         false => Err(Error::Input(format!(
             "{commit} is not on origin/main: push it first, and register only what main holds"
@@ -148,7 +285,10 @@ pub fn locate(file: &Path) -> Result<(PathBuf, String), Error> {
     let name = file
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or(Error::Input(format!("{} names no file", file.display())))?;
+        .ok_or(Error::Input(format!(
+            "{} names no UTF-8 file",
+            file.display()
+        )))?;
     let parent = match file.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         Some(_) | None => PathBuf::from("."),
@@ -166,14 +306,14 @@ pub fn sha256(bytes: &[u8]) -> String {
 /// The revision of `path` that `commit` holds in the checkout at `root`, as the API
 /// registers it: one tree entry, a regular file, read by its id. A folder, a symlink or a
 /// submodule there is refused. The caller has checked the commit is on `origin/main`.
-pub fn revision(root: &Path, path: &str, commit: &str) -> Result<FileBody, Error> {
+pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error> {
     let missing = || Error::Input(format!("{commit} holds no file {path}"));
-    let listed = run(root, &["ls-tree", "-z", "--full-tree", commit, "--", path])?;
-    if !listed.status.success() {
-        return Err(missing());
-    }
+    let listed = literal(
+        root,
+        &["ls-tree", "-z", "--full-tree", commit.as_str(), "--", path],
+    )
+    .map_err(|_| missing())?;
     let entries: Vec<&[u8]> = listed
-        .stdout
         .split(|b| *b == 0)
         .filter(|e| !e.is_empty())
         .collect();
@@ -190,14 +330,11 @@ pub fn revision(root: &Path, path: &str, commit: &str) -> Result<FileBody, Error
         },
         _ => return Err(missing()),
     };
-    let out = run(root, &["cat-file", "blob", &id])?;
-    if !out.status.success() {
-        return Err(missing());
-    }
-    let text = String::from_utf8(out.stdout)
+    let blob = bytes(root, &["cat-file", "blob", &id]).map_err(|_| missing())?;
+    let text = String::from_utf8(blob)
         .map_err(|_| Error::Input(format!("{path} at {commit} is not UTF-8")))?;
     Ok(FileBody {
-        commit: commit.to_owned(),
+        commit: commit.to_string(),
         hash: sha256(text.as_bytes()),
         path: path.to_owned(),
         text,
@@ -206,14 +343,12 @@ pub fn revision(root: &Path, path: &str, commit: &str) -> Result<FileBody, Error
 
 /// The commit of `head`'s history that last changed `path`, by plumbing that reads no
 /// `log.*` setting. The only way cm names it.
-pub fn last_change(root: &Path, head: &str, path: &str) -> Result<String, Error> {
-    let changed = git(
-        root,
-        &["--literal-pathspecs", "rev-list", "-1", head, "--", path],
-    )?;
-    match changed.is_empty() {
-        true => Err(Error::Input(format!("{path} was never committed"))),
-        false => Ok(changed),
+pub fn last_change(root: &Path, head: &Oid, path: &str) -> Result<Oid, Error> {
+    let changed = literal(root, &["rev-list", "-1", head.as_str(), "--", path])?;
+    let changed = String::from_utf8_lossy(&changed);
+    match changed.trim_end_matches('\n') {
+        "" => Err(Error::Input(format!("{path} was never committed"))),
+        id => Oid::parse(id).map_err(|why| failed(root, &["rev-list"], why)),
     }
 }
 
@@ -229,7 +364,7 @@ pub mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{git, last_change, registered, revision};
+    use super::{Oid, commit, git, last_change, registered, revision};
 
     /// A repository with a bare `origin`, one file committed and pushed, and one commit
     /// that is not pushed. Returns the checkout and the two commits.
@@ -281,9 +416,9 @@ pub mod tests {
         std::fs::write(work.join("rules/a.md"), "plain\n").unwrap();
         sh(&["add", "--all"]);
         sh(&["commit", "-q", "-m", "plain"]);
-        let head = sh(&["rev-parse", "HEAD"]);
+        let head = Oid::parse(&sh(&["rev-parse", "HEAD"])).unwrap();
         assert_eq!(
-            last_change(&work, &head, "rules/[a].md").unwrap(),
+            last_change(&work, &head, "rules/[a].md").unwrap().as_str(),
             bracketed
         );
         for path in ["cards/sub", "cards/link", "cards", "cards/sub/"] {
@@ -305,6 +440,8 @@ pub mod tests {
             ("cards/card-1.md", "one\n")
         );
         assert_eq!(body.commit, pushed);
+        let refused = registered(&work.join("cards/card-1.md"), "--all").unwrap_err();
+        assert!(refused.to_string().contains("names no commit"), "{refused}");
         assert_eq!(body.hash, super::sha256(b"one\n"));
         let refused = registered(&work.join("cards/card-1.md"), &local).unwrap_err();
         assert!(
@@ -312,5 +449,45 @@ pub mod tests {
             "{refused}"
         );
         assert!(registered(&work.join("cards/card-1.md"), "no-such-ref").is_err());
+    }
+
+    /// Cell Ar3: a path that starts with `:` is a file's name, not pathspec magic.
+    #[test]
+    fn a_registered_path_that_starts_with_a_colon_is_that_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, _, _) = repository(dir.path());
+        std::fs::write(work.join("Cargo.toml"), "plain\n").unwrap();
+        std::fs::write(work.join(":Cargo.toml"), "colon\n").unwrap();
+        git(&work, &["add", "--all"]).unwrap();
+        git(&work, &["commit", "-q", "-m", "colon"]).unwrap();
+        let head = Oid::parse(&git(&work, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        assert_eq!(
+            revision(&work, ":Cargo.toml", &head).unwrap().text,
+            "colon\n"
+        );
+    }
+
+    /// Cell Ar6: revision syntax that is not one commit names none.
+    #[test]
+    fn a_negated_revision_names_no_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, _, _) = repository(dir.path());
+        let refused = commit(&work, "^HEAD").unwrap_err().to_string();
+        assert!(refused.contains("names no commit"), "{refused}");
+    }
+
+    #[test]
+    fn only_a_full_lowercase_id_is_an_oid() {
+        for bad in [
+            "",
+            "-x",
+            "^0123456789abcdef0123456789abcdef01234567",
+            "ABCDEF0123456789abcdef0123456789abcdef01",
+            "0123456789abcdef",
+        ] {
+            assert!(Oid::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Oid::parse("0123456789abcdef0123456789abcdef01234567").is_ok());
+        assert!(Oid::parse(&"a".repeat(64)).is_ok());
     }
 }

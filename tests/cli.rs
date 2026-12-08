@@ -954,3 +954,174 @@ fn a_worktree_submits_a_named_commit_only_once_origin_main_holds_it() {
     let sent = api.requests()[1].json();
     assert_eq!(sent["revision"]["commit"], base.as_str());
 }
+
+/// A gate claim of `card-1` that judges `judged`, into `worktree`, with `env` added and
+/// `target` to reap when `reap`.
+fn gate_claim(
+    dir: &std::path::Path,
+    judged: &str,
+    worktree: &std::path::Path,
+    env: &[(&str, &str)],
+    reap: bool,
+) -> (StandIn, std::process::Output) {
+    let tokens = dir.join("tokens");
+    token(&tokens, "demo", "work", Some("review"));
+    let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
+        "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review it.\n", "pins": [],
+        "judges": {"kind": "commit", "commit": judged}});
+    let api = StandIn::start(move |req, _| match req.path.ends_with("/claims") {
+        true => (200, reply.to_string()),
+        false => (
+            200,
+            json!({"repeated": false, "receipt": {"kind": "released", "card": "card-1~review~1"}})
+                .to_string(),
+        ),
+    });
+    let reaps: &[&str] = match reap {
+        true => &["--reap", "target"],
+        false => &[],
+    };
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", &tokens)
+        .envs(env.iter().copied())
+        .args([
+            "--epoch",
+            "demo",
+            "claim",
+            "--lane",
+            "review",
+            "--launch",
+            "launch-1",
+            "--card",
+            "card-1",
+            "--worktree",
+            worktree.to_str().unwrap(),
+        ])
+        .args(reaps)
+        .output()
+        .unwrap();
+    (api, out)
+}
+
+/// Case table 5, Ar7: a judged commit from the reply is an object id before Git sees it,
+/// so text chosen by a submitter never reaches `git fetch` as an option.
+#[test]
+fn a_judged_commit_that_is_not_an_object_id_runs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let head = sh(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
+    let made = dir.path().join("made");
+    let judged = format!("--upload-pack=touch {};", made.display());
+    let (_api, out) = gate_claim(dir.path(), &judged, &work, &[], true);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(!made.exists(), "the reply's text ran as a command");
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        std::fs::read_to_string(work.join("src.txt")).unwrap(),
+        "uncommitted\n"
+    );
+}
+
+/// Ar10: a worktree is a checkout's top, so a folder inside another checkout is refused
+/// before the claim is sent, and that checkout's uncommitted work survives.
+#[test]
+fn a_worktree_inside_another_checkout_is_refused_before_the_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let judged = sh(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
+    let inside = work.join("scratch/wt");
+    std::fs::create_dir_all(&inside).unwrap();
+    let (api, out) = gate_claim(dir.path(), &judged, &inside, &[], false);
+    assert_eq!(
+        std::fs::read_to_string(work.join("src.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("checkout's top"), "{:?}", text(&out));
+    assert!(api.requests().is_empty());
+}
+
+/// En2: a caller's `GIT_LITERAL_PATHSPECS` changes no Git cm starts, so a worktree claim
+/// with a reap path still lays out.
+#[test]
+fn a_callers_literal_pathspecs_does_not_refuse_a_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let judged = sh(&work, &["rev-parse", "HEAD"]);
+    let (api, out) = gate_claim(
+        dir.path(),
+        &judged,
+        &work,
+        &[("GIT_LITERAL_PATHSPECS", "1")],
+        true,
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(work.join(".cm/claim.json").exists());
+    assert_eq!(api.requests().len(), 1);
+}
+
+/// Re9: the pull request reported is the one whose head is the commit cm pushed, in the
+/// repository it pushed to; a fork's of the same branch name is never the card's.
+#[test]
+fn the_pull_request_reported_is_the_one_whose_head_was_pushed_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("src.txt"), "the card's work\n").unwrap();
+    let bin = dir.path().join("bin");
+    tool(
+        &bin,
+        "gh",
+        r#"fork=https://forge.example.invalid/fork/r/pull/9
+ours=https://forge.example.invalid/o/r/pull/1
+case "$1 $2" in
+"pr list")
+  case "$*" in *--jq*) echo "$fork"; exit 0 ;; esac
+  h=$(git rev-parse HEAD)
+  printf '[{"url":"%s","headRefOid":"%s","isCrossRepository":true},' "$fork" "$h"
+  printf '{"url":"https://forge.example.invalid/o/r/pull/8","headRefOid":"%s","isCrossRepository":false},' 0123456789abcdef0123456789abcdef01234567
+  printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false}]\n' "$ours" "$h" ;;
+*) exit 1 ;;
+esac"#,
+    );
+    let out = cm_with_path(
+        &api.url,
+        &tokens,
+        &bin,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "the card's work",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests().last().unwrap().json();
+    assert_eq!(
+        sent["revision"]["pull"],
+        "https://forge.example.invalid/o/r/pull/1"
+    );
+}

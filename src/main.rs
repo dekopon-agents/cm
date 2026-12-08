@@ -45,7 +45,9 @@ pub fn hex(bytes: &[u8]) -> String {
 #[command(
     after_help = "The API's address is CM_API. A token is read, on every call, from \
 <folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
-the lane for a work command and otherwise the scope (plan, run, read, admin)."
+the lane for a work command and otherwise the scope (plan, run, read, admin). Git runs as you: a \
+commit, checkout, fetch or push cm makes in a worktree runs that repository's hooks and uses your \
+identity, signing, filters and credentials."
 )]
 struct Cli {
     /// The epoch: the API's, and the folder its tokens are read from.

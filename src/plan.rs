@@ -84,7 +84,7 @@ pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
             Some(_) => false,
             None => {
                 let accept = types::AcceptBody {
-                    commit: changed.clone(),
+                    commit: changed.to_string(),
                     hash: body.hash.clone(),
                     replaces: None,
                 };

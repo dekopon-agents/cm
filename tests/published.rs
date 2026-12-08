@@ -73,6 +73,24 @@ enum Shape {
     CallerGitDir,
     /// A `textconv` driver for the files the card changes.
     Textconv,
+    /// `color.ui=always` in the clone's configuration (case table 5, Cf1).
+    ColorAlways,
+    /// `GIT_PAGER_IN_USE` exported, with a terminal named (En3).
+    PagerInUse,
+    /// `push.followTags` set, and a local annotated tag on main's commit (Cf10).
+    FollowTags,
+    /// Main moves on before the submit, and is forced back between the fetch and the push
+    /// by a `pre-rebase` hook (Wi1).
+    RewoundInWindow,
+    /// The first submit's push fails once (a `pre-push` hook); main took two appends to
+    /// one file, one before each submit (Wi2).
+    PushFailsTwoAppends,
+    /// The same, with a commit before the first submit and its revert before the second.
+    PushFailsRevertPair,
+    /// Main took two appends after the claim, and the worker rebased onto it by hand (Wi3).
+    WorkerRebased,
+    /// Origin is itself a `--depth 2` clone, cut above the recipe's last change (Re1).
+    ShallowOrigin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -212,6 +230,15 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
     (P::DirectPush, S::SplitPush, G::None, Refuse),
     (P::Register, S::CallerGitDir, G::Second, Refuse),
     (P::PullPatch, S::Textconv, G::None, Accept),
+    // Case table 5.
+    (P::PullPatch, S::ColorAlways, G::None, Accept),
+    (P::PullPatch, S::PagerInUse, G::None, Accept),
+    (P::DirectPush, S::FollowTags, G::None, Accept),
+    (P::DirectPush, S::RewoundInWindow, G::None, Accept),
+    (P::DirectPush, S::PushFailsTwoAppends, G::None, Accept),
+    (P::DirectPush, S::PushFailsRevertPair, G::None, Accept),
+    (P::DirectPush, S::WorkerRebased, G::None, Accept),
+    (P::Apply, S::ShallowOrigin, G::HeadOnMain, Refuse),
 ];
 
 const UNKNOWN: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -325,6 +352,34 @@ impl Scene {
                     sh(&self.work, &["fetch", "-q", "origin", &self.start]);
                 }
             }
+            S::ShallowOrigin => {
+                self.pushed_elsewhere();
+                self.pushed_elsewhere();
+                let cut = self.root.join("cut.git");
+                let url = format!("file://{}", self.origin().display());
+                sh(
+                    &self.root,
+                    &[
+                        "clone",
+                        "-q",
+                        "--bare",
+                        "--depth",
+                        "2",
+                        &url,
+                        cut.to_str().unwrap(),
+                    ],
+                );
+                std::fs::remove_dir_all(&self.work).unwrap();
+                let url = format!("file://{}", cut.display());
+                sh(
+                    &self.root,
+                    &["clone", "-q", &url, self.work.to_str().unwrap()],
+                );
+                assert_eq!(
+                    sh(&self.work, &["rev-parse", "--is-shallow-repository"]),
+                    "true"
+                );
+            }
             S::Rewound | S::Rewritten => {
                 *self.dropped.borrow_mut() = self.pushed_elsewhere();
                 sh(&self.work, &["fetch", "-q", "origin"]);
@@ -391,6 +446,42 @@ impl Scene {
         let id = sh(&other, &["rev-parse", "HEAD"]);
         sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
         id
+    }
+
+    /// A second clone writes `path` (or removes it, given `None`) and pushes to main.
+    fn elsewhere(&self, path: &str, text: Option<&str>) -> String {
+        let other = self.other();
+        sh(&other, &["checkout", "-q", "main"]);
+        sh(&other, &["pull", "-q", "--ff-only", "origin", "main"]);
+        match text {
+            Some(text) => std::fs::write(other.join(path), text).unwrap(),
+            None => std::fs::remove_file(other.join(path)).unwrap(),
+        }
+        sh(&other, &["add", "--all"]);
+        sh(
+            &other,
+            &["commit", "-q", "-m", &format!("{path}, elsewhere")],
+        );
+        sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        sh(&other, &["rev-parse", "HEAD"])
+    }
+
+    /// A hook in `at` that runs `body` the first time only.
+    fn hook_once(&self, at: &Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let hooks = PathBuf::from(sh(
+            at,
+            &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+        ));
+        std::fs::create_dir_all(&hooks).unwrap();
+        let mark = self.root.join(format!("{name}.ran"));
+        let script = format!(
+            "#!/bin/sh\n[ -e '{}' ] && exit 0\ntouch '{}'\n{body}\n",
+            mark.display(),
+            mark.display()
+        );
+        std::fs::write(hooks.join(name), script).unwrap();
+        std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// Makes the shape in `at`, a checkout of this scene. `local` is the commit only
@@ -571,6 +662,48 @@ impl Scene {
                 std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
                 std::fs::write(attributes, "*.md diff=upper\n").unwrap();
                 sh(at, &["config", "diff.upper.textconv", "sed s/a/A/g"]);
+            }
+            S::ColorAlways => {
+                sh(at, &["config", "color.ui", "always"]);
+            }
+            S::PagerInUse | S::ShallowOrigin => {}
+            S::FollowTags => {
+                sh(at, &["config", "push.followTags", "true"]);
+                sh(
+                    at,
+                    &["tag", "-a", "followed", "-m", "a local tag", &self.start],
+                );
+            }
+            S::RewoundInWindow => {
+                *self.dropped.borrow_mut() = self.pushed_elsewhere();
+                let rewind = format!(
+                    "git --git-dir='{}' update-ref refs/heads/main {}",
+                    self.origin().display(),
+                    self.start
+                );
+                self.hook_once(at, "pre-rebase", &rewind);
+            }
+            S::PushFailsTwoAppends => {
+                self.hook_once(at, "pre-push", "exit 1");
+                self.elsewhere("journal.txt", Some("p1\n"));
+            }
+            S::PushFailsRevertPair => {
+                self.hook_once(at, "pre-push", "exit 1");
+                self.elsewhere("reverted.txt", Some("x\n"));
+            }
+            S::WorkerRebased => {
+                self.elsewhere("journal.txt", Some("p1\n"));
+                self.elsewhere("journal.txt", Some("p1\np2\n"));
+                sh(
+                    at,
+                    &[
+                        "fetch",
+                        "-q",
+                        "origin",
+                        "+refs/heads/main:refs/remotes/origin/main",
+                    ],
+                );
+                sh(at, &["rebase", "-q", "refs/remotes/origin/main"]);
             }
         }
         local.to_owned()
@@ -855,11 +988,16 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
             scene.local_commit(&scene.work, "card, second");
             scene.shape(&scene.work, shape, &first);
             let bin = scene.root.join("bin");
-            tool(&bin, "gh", "echo https://forge.example.invalid/o/r/pull/1");
-            let out = cm_with_path(
+            tool(&bin, "gh", GH);
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            let mut env = vec![("PATH", path.as_str())];
+            if shape == S::PagerInUse {
+                env.extend([("GIT_PAGER_IN_USE", "1"), ("TERM", "xterm-256color")]);
+            }
+            let out = cm_env(
                 &api.url,
                 &scene.tokens,
-                &bin,
+                &env,
                 &[
                     "submit",
                     "--worktree",
@@ -892,29 +1030,41 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                 scene.pushed_elsewhere();
             }
             scene.shape(&scene.work, shape, &local);
+            let submit = [
+                "submit",
+                "--worktree",
+                &w,
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ];
+            if matches!(shape, S::PushFailsTwoAppends | S::PushFailsRevertPair) {
+                if cm(&api.url, &scene.tokens, &submit).status.success() {
+                    return Refuse;
+                }
+                match shape {
+                    S::PushFailsTwoAppends => scene.elsewhere("journal.txt", Some("p1\np2\n")),
+                    _ => scene.elsewhere("reverted.txt", None),
+                };
+            }
             let before = scene.remote_main();
-            let out = cm(
-                &api.url,
-                &scene.tokens,
-                &[
-                    "submit",
-                    "--worktree",
-                    &w,
-                    "--launch",
-                    "launch-1",
-                    "--summary",
-                    "s",
-                ],
-            );
+            let parent = match shape {
+                S::RewoundInWindow => scene.start.clone(),
+                _ => before.clone(),
+            };
+            let out = cm(&api.url, &scene.tokens, &submit);
             match sent(&api, 1, &out) {
                 Some(body) => {
                     let after = scene.remote_main();
                     assert_eq!(body["revision"]["commit"], after.as_str());
-                    assert_eq!(
-                        sh(&scene.origin(), &["rev-parse", &format!("{after}^")]),
-                        before,
-                        "main gained more than the card's commit"
-                    );
+                    if sh(&scene.origin(), &["rev-parse", &format!("{after}^")]) != parent {
+                        return Refuse;
+                    }
+                    if shape == S::FollowTags {
+                        let tags = sh(&scene.origin(), &["tag", "--list"]);
+                        assert!(tags.is_empty(), "the push sent the tags {tags}");
+                    }
                     Accept
                 }
                 None => {
@@ -957,15 +1107,27 @@ fn cm_env(url: &str, tokens: &Path, env: &[(&str, &str)], args: &[&str]) -> Outp
         .unwrap()
 }
 
-/// `git diff -U0 <base>...HEAD | git patch-id --verbatim`, by the shell, of the stored
-/// objects: no replacement, no `textconv`.
+/// A pull request stand-in: none open, one opened, and that one's head is the worktree's.
+const GH: &str = r#"case "$1 $2" in
+"pr list") echo '[]' ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false}\n' "$3" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac"#;
+
+/// The pinned plumbing diff from the merge base to `HEAD`, through `git patch-id
+/// --verbatim`, by the shell, of the stored objects: no replacement, no `textconv`, no
+/// display setting.
 fn expected_patch(work: &Path, base: &str) -> String {
     let out = std::process::Command::new("sh")
         .current_dir(work)
         .arg("-c")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env_remove("GIT_PAGER_IN_USE")
         .arg(format!(
-            "git diff --no-textconv --no-ext-diff -U0 {base}...HEAD | git patch-id --verbatim"
+            "git -c core.quotePath=false diff-tree -p -U0 --no-color --full-index \
+             --ignore-submodules=none --diff-algorithm=myers --indent-heuristic --no-textconv \
+             --no-ext-diff $(git merge-base {base} HEAD) HEAD | git patch-id --verbatim"
         ))
         .output()
         .unwrap();

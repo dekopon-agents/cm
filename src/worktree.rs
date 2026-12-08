@@ -5,7 +5,10 @@
 //! One folder holds one lane's newest claim, in `.cm/claim.json`. A report given a
 //! `--launch` that file was not written for does nothing.
 
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -14,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{ClaimReplyClaimed, Pin, RevisionBody};
 use crate::error::Error;
-use crate::git::{git, holds};
+use crate::git::{Oid, git, holds};
 use crate::id::Id;
 
 pub const CLAIM: &str = ".cm/claim.json";
@@ -39,9 +42,9 @@ pub enum Kind {
 #[serde(tag = "checkout", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Checkout {
     /// A work card in a repository that takes pull requests: its branch, from `base`.
-    Branch { name: String, base: String },
+    Branch { name: String, base: Oid },
     /// Everything else: `HEAD` detached at this commit.
-    Detached { commit: String },
+    Detached { commit: Oid },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,18 +101,19 @@ pub fn reapable(dir: &Path, path: &str) -> Result<(), Error> {
     {
         return bad("it may not be inside .git or .cm");
     }
-    if !git(dir, &["--literal-pathspecs", "ls-files", "--", path])?.is_empty() {
+    if !crate::git::literal(dir, &["ls-files", "-z", "--", path])?.is_empty() {
         return bad("it holds a tracked file");
     }
-    if !holds(dir, &["check-ignore", "-q", "--", &format!("{path}/")])? {
+    if !crate::git::ignored(dir, path)? {
         return bad("Git does not ignore it as a folder");
     }
     Ok(())
 }
 
-/// Before anything is claimed: no report is waiting to be sent, and every reap path
-/// meets the rules.
+/// Before anything is claimed: the worktree is a checkout's top, no report is waiting to
+/// be sent, and every reap path meets the rules.
 pub fn ready(dir: &Path, reap: &[String]) -> Result<(), Error> {
+    crate::git::top(dir)?;
     let unsent = dir.join(UNSENT);
     if unsent.exists() {
         return Err(Error::Input(format!(
@@ -121,12 +125,17 @@ pub fn ready(dir: &Path, reap: &[String]) -> Result<(), Error> {
     reap.iter().try_for_each(|path| reapable(dir, path))
 }
 
-/// The commit a gate card's worktree is put on: the head of what it judges.
-fn judged(judges: &RevisionBody) -> &str {
-    match judges {
+/// The commit a gate card's worktree is put on: the head of what it judges, which must
+/// read as a full object id before Git sees it.
+fn judged(judges: &RevisionBody) -> Result<Oid, Error> {
+    let text = match judges {
         RevisionBody::PullBody(pull) => &pull.head,
         RevisionBody::CommitBody(commit) => &commit.commit,
-    }
+    };
+    Oid::parse(text).map_err(|why| Error::BadReply {
+        operation: "claim",
+        why: format!("the judged commit: {why}"),
+    })
 }
 
 pub fn kind(claimed: &ClaimReplyClaimed) -> Kind {
@@ -157,60 +166,81 @@ pub fn branch(card: &Id) -> String {
     name
 }
 
-/// Whether the worktree differs from `HEAD`. A tracked file on disk whose index entry
-/// tells Git not to look at it (assume-unchanged or skip-worktree) is refused, since
-/// neither `status` nor `add` would see an edit to it; one not on disk is a sparse
-/// checkout's and is left alone.
+/// Whether the worktree differs from `HEAD`. An unresolved conflict is refused, and so is
+/// a tracked file on disk whose index entry tells Git not to look at it (assume-unchanged
+/// or skip-worktree), since neither `status` nor `add` would see an edit to it; one not on
+/// disk is a sparse checkout's and is left alone. Paths are read as bytes.
 fn dirty(dir: &Path) -> Result<bool, Error> {
-    let entries = git(dir, &["ls-files", "-v", "-z"])?;
-    let hidden: Vec<&str> = entries
-        .split('\0')
-        .filter_map(|e| e.split_once(' '))
-        .filter(|(tag, _)| *tag == "S" || tag.chars().all(|c| c.is_ascii_lowercase()))
-        .filter(|(_, path)| dir.join(path).symlink_metadata().is_ok())
-        .map(|(_, path)| path)
+    let entries = crate::git::bytes(dir, &["ls-files", "-v", "-z"])?;
+    let tagged: Vec<(&[u8], &OsStr)> = entries
+        .split(|b| *b == 0)
+        .filter_map(|e| {
+            let space = e.iter().position(|b| *b == b' ')?;
+            Some((&e[..space], OsStr::from_bytes(&e[space + 1..])))
+        })
         .collect();
+    let named = |pick: &dyn Fn(&[u8], &OsStr) -> bool| -> Vec<String> {
+        tagged
+            .iter()
+            .filter(|(tag, path)| pick(tag, path))
+            .map(|(_, path)| path.to_string_lossy().into_owned())
+            .collect()
+    };
+    let conflicted = named(&|tag, _| tag == b"M");
+    if !conflicted.is_empty() {
+        return Err(Error::Input(format!(
+            "a conflict is not resolved in {}: finish or abort it first",
+            conflicted.join(", ")
+        )));
+    }
+    let hidden = named(&|tag, path| {
+        (tag == b"S" || tag.iter().all(u8::is_ascii_lowercase))
+            && dir.join(path).symlink_metadata().is_ok()
+    });
     if !hidden.is_empty() {
         return Err(Error::Input(format!(
             "Git is told not to look at {}: clear it with `git update-index --no-assume-unchanged --no-skip-worktree -- <path>`",
             hidden.join(", ")
         )));
     }
-    let status = [
-        "-c",
-        "core.fsmonitor=false",
-        "status",
-        "--porcelain",
-        "--untracked-files=all",
-    ];
-    Ok(!git(dir, &status)?.is_empty())
+    let status = ["status", "--porcelain", "-z", "--untracked-files=all"];
+    Ok(!crate::git::bytes(dir, &status)?.is_empty())
 }
 
 /// Step 3: puts the worktree on the commit the claim names and checks it.
 pub fn check_out(
     dir: &Path,
     claimed: &ClaimReplyClaimed,
-    base: &str,
+    base: &Oid,
     direct: bool,
 ) -> Result<Checkout, Error> {
-    let detach = |commit: &str, scratch: bool| -> Result<Checkout, Error> {
+    let detach = |commit: &Oid, scratch: bool| -> Result<Checkout, Error> {
         match scratch {
             true => {
-                git(dir, &["checkout", "--quiet", "--detach", "--force", commit])?;
+                git(
+                    dir,
+                    &[
+                        "checkout",
+                        "--quiet",
+                        "--detach",
+                        "--force",
+                        commit.as_str(),
+                    ],
+                )?;
                 git(dir, &["clean", "-fdq"])?;
             }
             false => {
-                git(dir, &["checkout", "--quiet", "--detach", commit])?;
+                git(dir, &["checkout", "--quiet", "--detach", commit.as_str()])?;
             }
         }
         Ok(Checkout::Detached {
-            commit: commit.to_owned(),
+            commit: commit.clone(),
         })
     };
     let checkout = match (kind(claimed), &claimed.judges, direct) {
         (Kind::Gate, Some(judges), _) => {
-            let head = judged(judges).to_owned();
-            git(dir, &["fetch", "--quiet", "origin", &head])?;
+            let head = judged(judges)?;
+            crate::git::fetch(dir, head.as_str())?;
             detach(&head, true)?
         }
         (Kind::Work, _, false) => {
@@ -257,7 +287,7 @@ pub fn check_out(
                         git(dir, &["checkout", "--quiet", &name])?;
                     }
                     let tip = crate::git::remote_tip(dir, &name)?;
-                    git(dir, &["merge", "--quiet", "--ff-only", &tip])?;
+                    git(dir, &["merge", "--quiet", "--ff-only", tip.as_str()])?;
                 }
                 (true, false) => {
                     if !here {
@@ -266,21 +296,21 @@ pub fn check_out(
                 }
                 (false, true) => {
                     let tip = crate::git::remote_tip(dir, &name)?;
-                    git(dir, &["checkout", "--quiet", "-b", &name, &tip])?;
+                    git(dir, &["checkout", "--quiet", "-b", &name, tip.as_str()])?;
                 }
                 (false, false) => {
-                    git(dir, &["checkout", "--quiet", "-b", &name, base])?;
+                    git(dir, &["checkout", "--quiet", "-b", &name, base.as_str()])?;
                 }
             }
             Checkout::Branch {
                 name,
-                base: base.to_owned(),
+                base: base.clone(),
             }
         }
         (Kind::Work, _, true) | (Kind::Made, _, _) | (Kind::Gate, None, _) => detach(base, false)?,
     };
     if let Checkout::Detached { commit } = &checkout {
-        let head = git(dir, &["rev-parse", "HEAD"])?;
+        let head = crate::git::head(dir)?;
         if head != *commit {
             return Err(Error::Input(format!(
                 "HEAD is {head}, not the claim's {commit}"
@@ -338,7 +368,7 @@ pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> 
         };
         writeln!(out, "{lead}.cm/").map_err(|e| Error::io(&exclude, e))?;
     }
-    if !holds(dir, &["check-ignore", "-q", ".cm/"])? {
+    if !crate::git::ignored(dir, ".cm")? {
         return Err(Error::Input(
             "Git does not ignore .cm/ after info/exclude names it".to_owned(),
         ));
@@ -376,24 +406,36 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<bool, Error> {
     Ok(true)
 }
 
-/// A change's patch id: `git diff -U0 <merge base>...<head> | git patch-id --verbatim`,
-/// the diff's bytes passed through untouched, since white space is part of the change,
-/// and the stored bytes diffed, never a `textconv` or external driver's view of them.
-pub fn patch_id(dir: &Path, base: &str, head: &str) -> Result<String, Error> {
+/// The one form of the diff a patch id is taken of: plumbing, so no `diff.*` display key,
+/// colour or rename detection applies; full blob ids; every submodule pointer; the stored
+/// bytes, never a `textconv` or external driver's view of them; the algorithm pinned.
+const PATCH_DIFF: &[&str] = &[
+    "-c",
+    "core.quotePath=false",
+    "diff-tree",
+    "-p",
+    "-U0",
+    "--no-color",
+    "--full-index",
+    "--ignore-submodules=none",
+    "--diff-algorithm=myers",
+    "--indent-heuristic",
+    "--no-textconv",
+    "--no-ext-diff",
+];
+
+/// A change's patch id: the pinned diff from `base`, its merge base, to `head`, through
+/// `git patch-id --verbatim`, since white space is part of the change.
+pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
     let failed = |command: &str, why: String| Error::Tool {
         command: command.to_owned(),
         why,
     };
-    let range = format!("{base}...{head}");
-    let diff = crate::git::command(dir)
-        .args(["diff", "--no-textconv", "--no-ext-diff", "-U0", &range])
-        .output()
-        .map_err(|e| failed("git diff", e.to_string()))?;
-    if !diff.status.success() {
-        return Err(failed(
-            &format!("git diff -U0 {range}"),
-            String::from_utf8_lossy(&diff.stderr).trim().to_owned(),
-        ));
+    let mut args = PATCH_DIFF.to_vec();
+    args.extend([base.as_str(), head.as_str()]);
+    let diff = crate::git::bytes(dir, &args)?;
+    if diff.is_empty() {
+        return Err(Error::Input(format!("no change between {base} and {head}")));
     }
     let mut child = crate::git::command(dir)
         .args(["patch-id", "--verbatim"])
@@ -404,7 +446,7 @@ pub fn patch_id(dir: &Path, base: &str, head: &str) -> Result<String, Error> {
         .map_err(|e| failed("git patch-id", e.to_string()))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(&diff.stdout)
+            .write_all(&diff)
             .map_err(|e| failed("git patch-id", e.to_string()))?;
     }
     let out = child
@@ -416,17 +458,24 @@ pub fn patch_id(dir: &Path, base: &str, head: &str) -> Result<String, Error> {
             String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         ));
     }
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_owned)
-        .ok_or(Error::Input(format!("no change between {base} and {head}")))
+    let printed = String::from_utf8_lossy(&out.stdout);
+    let id = printed.split_whitespace().next().unwrap_or_default();
+    Oid::parse(id).map_err(|_| {
+        failed(
+            "git patch-id --verbatim",
+            format!("no patch id for a diff of {} bytes", diff.len()),
+        )
+    })
 }
 
-/// `gh` run in the worktree, so it reads the repository from the worktree's remote.
+/// `gh` run in the worktree, so it reads the repository from the worktree's remote, with
+/// none of the variables that pick another repository or decorate what it prints.
 pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
     let out = Command::new("gh")
         .current_dir(dir)
+        .env_remove("GH_REPO")
+        .env_remove("GH_FORCE_TTY")
+        .env_remove("CLICOLOR_FORCE")
         .args(args)
         .output()
         .map_err(|e| Error::Tool {
@@ -440,6 +489,82 @@ pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
             why: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         }),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pull {
+    url: String,
+    head_ref_oid: String,
+    is_cross_repository: bool,
+}
+
+const PULL_FIELDS: &str = "url,headRefOid,isCrossRepository";
+
+fn pulls<T: serde::de::DeserializeOwned>(text: &str, args: &str) -> Result<T, Error> {
+    serde_json::from_str(text).map_err(|e| Error::Tool {
+        command: format!("gh {args}"),
+        why: format!("its answer does not read: {e}"),
+    })
+}
+
+/// The open pull request of the card's branch `name` whose head is `head`, the commit cm
+/// pushed, in the repository it was pushed to: found, or opened. One from a fork, or whose
+/// head is any other commit, is never the card's. The forge may take a moment to move a
+/// pull request's head after a push, so it is read again for a few seconds before cm says
+/// the head is another.
+pub fn pull_request(
+    dir: &Path,
+    name: &str,
+    head: &Oid,
+    title: &str,
+    body: &str,
+) -> Result<String, Error> {
+    let ours = |pull: &Pull| pull.head_ref_oid == head.as_str() && !pull.is_cross_repository;
+    let list = [
+        "pr",
+        "list",
+        "--head",
+        name,
+        "--state",
+        "open",
+        "--json",
+        PULL_FIELDS,
+    ];
+    let open: Vec<Pull> = pulls(&gh(dir, &list)?, "pr list")?;
+    if let Some(pull) = open.iter().find(|p| ours(p)) {
+        return Ok(pull.url.clone());
+    }
+    let url = match open.iter().find(|p| !p.is_cross_repository) {
+        Some(pull) => pull.url.clone(),
+        None => {
+            let made = gh(
+                dir,
+                &[
+                    "pr", "create", "--head", name, "--title", title, "--body", body,
+                ],
+            )?;
+            made.lines().last().unwrap_or_default().to_owned()
+        }
+    };
+    let mut seen = String::new();
+    for _ in 0..10 {
+        let view: Pull = pulls(
+            &gh(dir, &["pr", "view", &url, "--json", PULL_FIELDS])?,
+            "pr view",
+        )?;
+        if ours(&view) {
+            return Ok(view.url);
+        }
+        seen = match view.is_cross_repository {
+            true => "from another repository".to_owned(),
+            false => format!("at {}", view.head_ref_oid),
+        };
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Err(Error::Input(format!(
+        "the pull request {url} for {name} is {seen}, not at the pushed {head} in this repository"
+    )))
 }
 
 /// How long one probe of the process table may take before its answer counts as unknown.
@@ -522,8 +647,9 @@ fn probe(program: &str, args: &[&str]) -> Result<Output, String> {
 /// anything else is unknown, and unknown skips the delete.
 #[derive(Debug, PartialEq, Eq)]
 enum Cwd {
-    /// Canonical, an existing directory, and by device and inode the process's own.
-    At(PathBuf),
+    /// The directory's device and inode as the kernel gives them, and whether a path the
+    /// process table names is that live directory.
+    At { id: (u64, u64), named: bool },
     /// Proof that the process no longer exists.
     Gone,
 }
@@ -537,10 +663,37 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
         .map(|m| (m.dev(), m.ino()))
 }
 
-/// `path`, canonical, when it is the directory `truth` names.
-fn verified(path: &Path, truth: Option<(u64, u64)>) -> Option<PathBuf> {
-    let cwd = std::fs::canonicalize(path).ok()?;
-    (truth.is_some() && identity(&cwd) == truth).then_some(cwd)
+/// Whether `path` names the live directory `id`.
+fn names(path: &Path, id: (u64, u64)) -> bool {
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|p| identity(&p))
+        .is_some_and(|found| found == id)
+}
+
+/// Every directory of the tree at `dir`, by device and inode, found by one walk that
+/// follows no link below `dir`. A directory gone during the walk is left out; one that
+/// cannot be listed is an error.
+fn directories(dir: &Path) -> Result<HashSet<(u64, u64)>, String> {
+    let root = identity(dir).ok_or(format!("{} is not a directory", dir.display()))?;
+    let mut found = HashSet::from([root]);
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(next) = todo.pop() {
+        let listed = match std::fs::read_dir(&next) {
+            Ok(listed) => listed,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{} cannot be listed: {e}", next.display())),
+        };
+        for entry in listed {
+            let entry = entry.map_err(|e| format!("{} cannot be listed: {e}", next.display()))?;
+            let real_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if let (true, Some(id)) = (real_dir, identity(&entry.path())) {
+                found.insert(id);
+                todo.push(entry.path());
+            }
+        }
+    }
+    Ok(found)
 }
 
 fn unreadable(name: &str, pid: &str) -> String {
@@ -554,11 +707,13 @@ fn unreadable(name: &str, pid: &str) -> String {
 fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
     let proc = PathBuf::from(format!("/proc/{pid}"));
     let link = proc.join("cwd");
-    match std::fs::read_link(&link) {
-        Ok(text) => verified(&text, identity(&link))
-            .map(Cwd::At)
-            .ok_or_else(|| unreadable(name, pid)),
-        Err(_) => match std::fs::symlink_metadata(&proc) {
+    match (std::fs::read_link(&link), identity(&link)) {
+        (Ok(text), Some(id)) => Ok(Cwd::At {
+            id,
+            named: names(&text, id),
+        }),
+        (Ok(_), None) => Err(unreadable(name, pid)),
+        (Err(_), _) => match std::fs::symlink_metadata(&proc) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Cwd::Gone),
             Ok(_) | Err(_) => Err(unreadable(name, pid)),
         },
@@ -584,9 +739,9 @@ fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
             let device =
                 text(device).and_then(|d| u64::from_str_radix(d.strip_prefix("0x")?, 16).ok());
             let inode = text(inode).and_then(|i| i.parse::<u64>().ok());
-            let truth = device.zip(inode);
-            if let Some(cwd) = text(path).and_then(|p| verified(Path::new(&p), truth)) {
-                return Ok(Cwd::At(cwd));
+            if let Some(id) = device.zip(inode) {
+                let named = text(path).is_some_and(|p| names(Path::new(&p), id));
+                return Ok(Cwd::At { id, named });
             }
         }
     }
@@ -635,19 +790,19 @@ fn listed(name: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// Every running `cargo` and `rustc` whose working directory is inside `dir`: `dir`, by
-/// device and inode, is that directory or one of its ancestors, whatever either is called.
-/// Err: could not tell.
+/// Every running `cargo` and `rustc` whose working directory is inside `dir`: by device
+/// and inode, it is one of the tree's directories, whatever it is called and wherever it
+/// is mounted. Outside must be proven: a path that names that live directory. Err: could
+/// not tell.
 fn builds_inside(dir: &Path) -> Result<Vec<String>, String> {
-    let dir = identity(dir).ok_or(format!("{} is not a directory", dir.display()))?;
+    let tree = directories(dir)?;
     let mut inside = Vec::new();
     for name in ["cargo", "rustc"] {
         for pid in listed(name)? {
             match cwd_of(name, &pid)? {
-                Cwd::At(cwd) if cwd.ancestors().any(|a| identity(a) == Some(dir)) => {
-                    inside.push(pid);
-                }
-                Cwd::At(_) | Cwd::Gone => {}
+                Cwd::At { id, .. } if tree.contains(&id) => inside.push(pid),
+                Cwd::At { named: true, .. } | Cwd::Gone => {}
+                Cwd::At { named: false, .. } => return Err(unreadable(name, &pid)),
             }
         }
     }
@@ -763,10 +918,10 @@ pub fn keep_unsent(
 #[cfg(test)]
 mod tests {
     use super::{
-        Checkout, ClaimFile, Kind, Signer, UNSENT, branch, commit_all, keep_unsent, patch_id, reap,
-        reapable,
+        Checkout, ClaimFile, Kind, Signer, UNSENT, branch, commit_all, directories, identity,
+        keep_unsent, patch_id, reap, reapable,
     };
-    use crate::git::git;
+    use crate::git::{Oid, git};
     use std::process::Command;
 
     fn sh(cwd: &std::path::Path, args: &[&str]) {
@@ -778,6 +933,10 @@ mod tests {
                 .unwrap()
                 .success()
         );
+    }
+
+    fn id(work: &std::path::Path, at: &str) -> Oid {
+        Oid::parse(&git(work, &["rev-parse", at]).unwrap()).unwrap()
     }
 
     fn repository() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -807,34 +966,37 @@ mod tests {
     #[test]
     fn the_patch_id_ignores_a_neighbouring_base_change_and_sees_a_space() {
         let (_dir, work) = repository();
-        let base = git(&work, &["rev-parse", "HEAD"]).unwrap();
+        let base = id(&work, "HEAD");
         sh(&work, &["checkout", "-q", "-b", "card"]);
         std::fs::write(work.join("a.txt"), "1\n2\n3\n4\n5\n6\nseven\n8\n").unwrap();
         sh(&work, &["commit", "-q", "-am", "card"]);
-        let first = patch_id(&work, &base, "HEAD").unwrap();
+        let first = patch_id(&work, &base, &id(&work, "HEAD")).unwrap();
         sh(&work, &["checkout", "-q", "main"]);
         std::fs::write(work.join("a.txt"), "1\n2\n3\n4\nfive\n6\n7\n8\n").unwrap();
         sh(&work, &["commit", "-q", "-am", "beside"]);
         sh(&work, &["checkout", "-q", "card"]);
         sh(&work, &["merge", "-q", "--no-edit", "main"]);
-        let merged_base = git(&work, &["rev-parse", "main"]).unwrap();
-        assert_eq!(patch_id(&work, &merged_base, "HEAD").unwrap(), first);
-        sh(&work, &["checkout", "-q", "-b", "spaced", &base]);
+        let merged_base = id(&work, "main");
+        assert_eq!(
+            patch_id(&work, &merged_base, &id(&work, "HEAD")).unwrap(),
+            first
+        );
+        sh(&work, &["checkout", "-q", "-b", "spaced", base.as_str()]);
         std::fs::write(work.join("a.txt"), "1\n2\n3\n4\n5\n6\nse ven\n8\n").unwrap();
         sh(&work, &["commit", "-q", "-am", "spaced"]);
-        assert_ne!(patch_id(&work, &base, "HEAD").unwrap(), first);
+        assert_ne!(patch_id(&work, &base, &id(&work, "HEAD")).unwrap(), first);
     }
 
     #[test]
     fn a_trailing_space_on_the_last_added_line_is_a_new_patch_id() {
         let (_dir, work) = repository();
-        let base = git(&work, &["rev-parse", "HEAD"]).unwrap();
+        let base = id(&work, "HEAD");
         let mut ids = Vec::new();
         for (branch, last) in [("plain", "eight\n"), ("spaced", "eight \n")] {
-            sh(&work, &["checkout", "-q", "-b", branch, &base]);
+            sh(&work, &["checkout", "-q", "-b", branch, base.as_str()]);
             std::fs::write(work.join("a.txt"), format!("1\n2\n3\n4\n5\n6\n7\n{last}")).unwrap();
             sh(&work, &["commit", "-q", "-am", branch]);
-            ids.push(patch_id(&work, &base, "HEAD").unwrap());
+            ids.push(patch_id(&work, &base, &id(&work, "HEAD")).unwrap());
         }
         assert_ne!(ids[0], ids[1]);
     }
@@ -860,7 +1022,7 @@ mod tests {
     #[test]
     fn the_patch_id_reads_no_textconv_driver() {
         let (_dir, work) = repository();
-        let base = git(&work, &["rev-parse", "HEAD"]).unwrap();
+        let base = id(&work, "HEAD");
         std::fs::write(work.join(".git/info/attributes"), "*.txt diff=one\n").unwrap();
         sh(
             &work,
@@ -868,10 +1030,10 @@ mod tests {
         );
         let mut ids = Vec::new();
         for (branch, line) in [("a", "seven"), ("b", "eleven")] {
-            sh(&work, &["checkout", "-q", "-b", branch, &base]);
+            sh(&work, &["checkout", "-q", "-b", branch, base.as_str()]);
             std::fs::write(work.join("a.txt"), format!("1\n2\n3\n4\n5\n6\n{line}\n8\n")).unwrap();
             sh(&work, &["commit", "-q", "-am", branch]);
-            ids.push(patch_id(&work, &base, "HEAD").unwrap());
+            ids.push(patch_id(&work, &base, &id(&work, "HEAD")).unwrap());
         }
         assert_ne!(ids[0], ids[1]);
     }
@@ -916,7 +1078,7 @@ mod tests {
             lease_until: Some(100),
             kind: Kind::Gate,
             checkout: Checkout::Detached {
-                commit: git(work, &["rev-parse", "HEAD"]).unwrap(),
+                commit: id(work, "HEAD"),
             },
             pins: Vec::new(),
             judges: None,
@@ -971,5 +1133,153 @@ mod tests {
         assert_eq!(kept[0]["signer"], "run");
         assert_eq!(kept[1]["signer"], "lane");
         assert_eq!(kept[0]["body"], kept[1]["body"]);
+    }
+
+    /// Two changes, the same but for one file's bytes, under a branch per change.
+    fn two_ids(work: &std::path::Path, change: &dyn Fn(&std::path::Path, &str)) -> (Oid, Oid) {
+        let base = id(work, "HEAD");
+        let mut ids = Vec::new();
+        for which in ["a", "b"] {
+            sh(work, &["checkout", "-q", "-b", which, base.as_str()]);
+            change(work, which);
+            sh(work, &["commit", "-q", "-m", which]);
+            ids.push(patch_id(work, &base, &id(work, "HEAD")).unwrap());
+        }
+        (ids.remove(0), ids.remove(0))
+    }
+
+    /// Cell Cf2: a submodule pointer is part of the change, whatever `.gitmodules` says.
+    #[test]
+    fn two_submodule_pointers_are_two_patch_ids() {
+        let (_dir, work) = repository();
+        std::fs::write(
+            work.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+        )
+        .unwrap();
+        sh(&work, &["add", ".gitmodules"]);
+        sh(&work, &["commit", "-q", "-m", "modules"]);
+        let (a, b) = two_ids(&work, &|work, which| {
+            let pointer = match which {
+                "a" => "1111111111111111111111111111111111111111",
+                _ => "2222222222222222222222222222222222222222",
+            };
+            std::fs::write(work.join("a.txt"), "1\n2\n3\n4\n5\n6\nseven\n8\n").unwrap();
+            sh(work, &["add", "a.txt"]);
+            let entry = format!("160000,{pointer},sub");
+            sh(work, &["update-index", "--add", "--cacheinfo", &entry]);
+        });
+        assert_ne!(a, b);
+    }
+
+    /// Cell Cf3: the user's and the repository's display settings do not move the id.
+    #[test]
+    fn display_settings_do_not_move_the_patch_id() {
+        let change = |work: &std::path::Path, _: &str| {
+            std::fs::write(work.join("a.txt"), "1\n2\n3\n4\n5\n6\nseven\n8\n").unwrap();
+            std::fs::write(work.join("caf\u{e9}.txt"), "new\n").unwrap();
+            std::fs::write(work.join("blob.bin"), b"\x00\x01\x02").unwrap();
+            sh(work, &["add", "--all"]);
+        };
+        let (_plain_dir, plain) = repository();
+        let (want, _) = two_ids(&plain, &change);
+        let (_dir, work) = repository();
+        for (key, value) in [
+            ("diff.noprefix", "true"),
+            ("diff.srcPrefix", "x/"),
+            ("diff.renames", "false"),
+            ("diff.renameLimit", "1"),
+            ("diff.interHunkContext", "9"),
+            ("core.quotePath", "true"),
+            ("core.abbrev", "12"),
+            ("color.ui", "always"),
+            ("diff.algorithm", "patience"),
+            ("diff.indentHeuristic", "false"),
+        ] {
+            sh(&work, &["config", key, value]);
+        }
+        let (got, _) = two_ids(&work, &change);
+        assert_eq!(got, want);
+    }
+
+    /// Cell Wi4: conflict markers are never committed as the card's work.
+    #[test]
+    fn an_unresolved_conflict_is_refused_not_committed() {
+        let (_dir, work) = repository();
+        sh(&work, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(work.join("a.txt"), "side\n").unwrap();
+        sh(&work, &["commit", "-q", "-am", "side"]);
+        sh(&work, &["checkout", "-q", "main"]);
+        std::fs::write(work.join("a.txt"), "main\n").unwrap();
+        sh(&work, &["commit", "-q", "-am", "main"]);
+        let merged = Command::new("git")
+            .current_dir(&work)
+            .args(["merge", "-q", "side"])
+            .output()
+            .unwrap();
+        assert!(!merged.status.success(), "the fixture must conflict");
+        let refused = commit_all(&work, "work").unwrap_err().to_string();
+        assert!(refused.contains("conflict"), "{refused}");
+    }
+
+    /// Cell By1: a tracked name that is not UTF-8 is looked up by its bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hidden_edit_to_a_name_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_dir, work) = repository();
+        let name = std::ffi::OsStr::from_bytes(b"caf\xff.txt");
+        std::fs::write(work.join(name), "one\n").unwrap();
+        sh(&work, &["add", "--all"]);
+        sh(&work, &["commit", "-q", "-m", "bytes"]);
+        let listed = Command::new("git")
+            .current_dir(&work)
+            .args(["ls-files", "-z"])
+            .output()
+            .unwrap();
+        let path = listed
+            .stdout
+            .split(|b| *b == 0)
+            .find(|p| p.starts_with(b"caf"))
+            .unwrap()
+            .to_vec();
+        let status = Command::new("git")
+            .current_dir(&work)
+            .args(["update-index", "--assume-unchanged", "--"])
+            .arg(std::ffi::OsStr::from_bytes(&path))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(work.join(name), "edited\n").unwrap();
+        assert!(commit_all(&work, "work").is_err());
+    }
+
+    /// Cells Pr1 and Pr6: inside is by device and inode, whatever names the directory, and
+    /// a tree that cannot be read whole is no answer.
+    #[test]
+    fn a_directory_is_inside_by_what_it_is_not_by_its_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        let deep = tree.join("target/debug/deps");
+        let sibling = dir.path().join("sibling");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(tree.join("target/debug"), &alias).unwrap();
+        std::os::unix::fs::symlink(&sibling, tree.join("out")).unwrap();
+        let inside = directories(&tree).unwrap();
+        assert!(inside.contains(&identity(&alias).unwrap()), "another name");
+        assert!(inside.contains(&identity(&deep).unwrap()), "a nested one");
+        assert!(
+            !inside.contains(&identity(&sibling).unwrap()),
+            "a sibling, by a link"
+        );
+        let locked = tree.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unread = directories(&tree);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unread.is_err());
     }
 }

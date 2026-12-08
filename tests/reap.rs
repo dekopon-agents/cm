@@ -58,6 +58,9 @@ enum Before {
     /// `target` holds a tracked file, and the report runs with `GIT_INDEX_FILE` naming
     /// an index that has none.
     OtherIndex,
+    /// The reap path is `:target`, a folder Git does not ignore, beside the ignored
+    /// `target` (case table 5, Ar1).
+    ColonPath,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -72,6 +75,8 @@ enum Want {
     Stale,
     /// The first path deleted, the second kept with a line that starts so.
     FirstOnly(&'static str),
+    /// The claim refused with a message that holds this, nothing sent and nothing deleted.
+    NotClaimed(&'static str),
 }
 
 struct Row {
@@ -399,6 +404,12 @@ fn rows() -> Vec<Row> {
             Before::TwoPaths,
             FirstOnly(INSIDE),
         ),
+        before(
+            "Ar1 a reap path that starts with a colon",
+            NONE,
+            Before::ColonPath,
+            NotClaimed("--reap :target: Git does not ignore it as a folder"),
+        ),
         before("E1 missing", NONE, Before::Missing, Silent),
         before(
             "E2 a symlink",
@@ -456,6 +467,7 @@ fn run(row: &Row) -> Result<(), String> {
     let reap: &[&str] = match row.before {
         Before::TwoPaths => &["target", "out"],
         Before::ParentLink => &["target/debug"],
+        Before::ColonPath => &[":target"],
         _ => &["target"],
     };
     let work = repository(
@@ -490,7 +502,22 @@ fn run(row: &Row) -> Result<(), String> {
     for path in reap {
         args.extend(["--reap", path]);
     }
+    let colon = work.join(":target/data");
+    if row.before == Before::ColonPath {
+        std::fs::create_dir_all(&colon).unwrap();
+    }
     let out = cm(&api.url, &tokens, &args);
+    if let Want::NotClaimed(says) = row.want {
+        let (_, err) = text(&out);
+        return match (
+            out.status.success(),
+            err.contains(says),
+            api.requests().is_empty() && colon.exists(),
+        ) {
+            (false, true, true) => Ok(()),
+            _ => Err(format!("claimed or sent: stderr {err:?}")),
+        };
+    }
     assert!(out.status.success(), "{}: {:?}", row.cell, text(&out));
 
     let outside = root.join("work-2");
@@ -666,6 +693,7 @@ fn run(row: &Row) -> Result<(), String> {
             is(target.exists(), "deleted")?;
             is(sent == 2, "no report")
         }
+        Want::NotClaimed(_) => Err("a refused claim reached its report".to_owned()),
         Want::FirstOnly(prefix) => {
             is(out.status.success(), "the report failed")?;
             is(!target.exists(), "the first path was kept")?;

@@ -3,14 +3,14 @@
 //! work the report needs, clean up, and send it, again while the API gives no answer.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::Ctx;
 use crate::api::{self, Client, types};
 use crate::error::Error;
-use crate::git::git;
+use crate::git::{Oid, git};
 use crate::id::Id;
 use crate::plan::{Remedy, Verdict, call, with};
 use crate::worktree::{self, Checkout, ClaimFile, Kind, Signer};
@@ -70,6 +70,7 @@ impl Held {
             &holder.claim,
         ) {
             (Some(dir), Some(launch), None, None) => {
+                crate::git::top(dir)?;
                 let file = ClaimFile::held(dir, launch)?;
                 if ctx.epoch().is_ok_and(|e| *e != file.epoch) {
                     return Err(Error::Input(format!(
@@ -195,10 +196,11 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
     if let Some(dir) = &args.worktree {
         worktree::ready(dir, &args.reap)?;
     }
-    let base = match (&args.worktree, &args.base) {
-        (Some(dir), _) => Some(crate::git::main_tip(dir)?),
-        (None, base) => base.clone(),
+    let tip = match &args.worktree {
+        Some(dir) => Some(crate::git::main_tip(dir)?),
+        None => None,
     };
+    let base = tip.as_ref().map(Oid::to_string).or(args.base.clone());
     let work = with(epoch, args.lane.as_str())?;
     let launch = match args.launch {
         Some(launch) => launch,
@@ -252,7 +254,7 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
             });
         }
     };
-    if let (Some(dir), Some(base)) = (&args.worktree, &base) {
+    if let (Some(dir), Some(base)) = (&args.worktree, &tip) {
         let mut file = ClaimFile {
             epoch: epoch.clone(),
             lane: args.lane.clone(),
@@ -345,7 +347,7 @@ pub struct SubmitArgs {
 /// pushed branch, the pull request and the change's patch id; otherwise its commit,
 /// pushed to main, with each adopted file registered there.
 async fn worked(
-    dir: &std::path::Path,
+    dir: &Path,
     file: &ClaimFile,
     args: &SubmitArgs,
 ) -> Result<(types::RevisionBody, Vec<types::Pin>), Error> {
@@ -361,7 +363,8 @@ async fn worked(
                 ));
             }
             worktree::commit_all(dir, summary)?;
-            if git(dir, &["rev-list", "--count", &format!("{base}..HEAD")])? == "0" {
+            let head = crate::git::head(dir)?;
+            if git(dir, &["rev-list", "--count", &format!("{base}..{head}")])? == "0" {
                 return Err(Error::Input(format!(
                     "{name} has no commit beyond its base: if the work is already merged, submit with --commit"
                 )));
@@ -371,46 +374,20 @@ async fn worked(
                 &[
                     "push",
                     "--quiet",
+                    "--no-follow-tags",
                     "origin",
-                    &format!("HEAD:refs/heads/{name}"),
+                    &format!("{head}:refs/heads/{name}"),
                 ],
             )?;
-            let open = worktree::gh(
-                dir,
-                &[
-                    "pr",
-                    "list",
-                    "--head",
-                    name,
-                    "--state",
-                    "open",
-                    "--json",
-                    "url",
-                    "--jq",
-                    ".[0].url // \"\"",
-                ],
-            )?;
-            let pull = match open.is_empty() {
-                false => open,
-                true => {
-                    let made = worktree::gh(
-                        dir,
-                        &[
-                            "pr", "create", "--head", name, "--title", title, "--body", summary,
-                        ],
-                    )?;
-                    made.lines().last().unwrap_or_default().to_owned()
-                }
-            };
+            let pull = worktree::pull_request(dir, name, &head, title, summary)?;
             let tip = crate::git::main_tip(dir)?;
-            let head = git(dir, &["rev-parse", "HEAD"])?;
-            let merge_base = git(dir, &["merge-base", &tip, &head])?;
+            let merge_base = crate::git::merge_base(dir, &tip, &head)?;
             let patch = worktree::patch_id(dir, &merge_base, &head)?;
             Ok((
                 types::RevisionBody::PullBody(types::RevisionBodyPullBody {
-                    head,
+                    head: head.to_string(),
                     kind: types::RevisionBodyPullBodyKind::Pull,
-                    patch,
+                    patch: patch.to_string(),
                     pull,
                 }),
                 Vec::new(),
@@ -418,13 +395,13 @@ async fn worked(
         }
         Checkout::Detached { commit } => {
             worktree::commit_all(dir, summary)?;
-            if git(dir, &["rev-parse", "HEAD"])? == *commit {
+            if crate::git::head(dir)? == *commit {
                 return Err(Error::Input(
                     "the worktree has no commit beyond origin/main to submit".to_owned(),
                 ));
             }
-            push_to_main(dir, commit)?;
-            let head = crate::git::published(dir, "HEAD")?;
+            let pushed = push_to_main(dir, commit)?;
+            let head = crate::git::published(dir, pushed.as_str())?;
             let mut adopts = Vec::new();
             for adopt in &args.adopt {
                 let (name, path) = adopt
@@ -450,7 +427,7 @@ async fn worked(
             }
             Ok((
                 types::RevisionBody::CommitBody(types::RevisionBodyCommitBody {
-                    commit: head,
+                    commit: head.to_string(),
                     kind: types::RevisionBodyCommitBodyKind::Commit,
                 }),
                 adopts,
@@ -459,13 +436,41 @@ async fn worked(
     }
 }
 
-/// Replays the card's commits, those after `base`, onto main's tip and pushes to main by
-/// its full name, three times while main moves under the push; each retry replays from
-/// the tip the last try was put on. What main dropped stays dropped. A push refused while
-/// main stayed where it was is its own error.
-fn push_to_main(dir: &std::path::Path, base: &str) -> Result<(), Error> {
-    let mut previous = base.to_owned();
-    let mut refused: Option<(String, Error)> = None;
+/// Puts the card's commits on main as a compare-and-swap: replayed onto the tip a fetch
+/// read, and pushed only as a fast-forward of that tip while main still is it, three
+/// times while main moves. A refusal while main stayed put is its own error. On any
+/// failure the worktree is put back on the commit it was found at, so the next try starts
+/// from the card's own commits. The pushed commit is returned.
+fn push_to_main(dir: &Path, claim_base: &Oid) -> Result<Oid, Error> {
+    let found = crate::git::head(dir)?;
+    let pushed = replay_and_push(dir, claim_base);
+    match pushed {
+        Ok(head) => Ok(head),
+        Err(error) => match put_back(dir, &found) {
+            Ok(()) => Err(error),
+            Err(stuck) => Err(Error::Input(format!(
+                "{error}; and the worktree could not be put back on {found}: {stuck}"
+            ))),
+        },
+    }
+}
+
+fn put_back(dir: &Path, found: &Oid) -> Result<(), Error> {
+    for state in ["rebase-merge", "rebase-apply"] {
+        let path = git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-path", state],
+        )?;
+        if Path::new(&path).exists() {
+            git(dir, &["rebase", "--abort"])?;
+        }
+    }
+    git(dir, &["checkout", "--quiet", "--detach", found.as_str()]).map(|_| ())
+}
+
+fn replay_and_push(dir: &Path, claim_base: &Oid) -> Result<Oid, Error> {
+    let mut bases = vec![claim_base.clone()];
+    let mut refused: Option<(Oid, Error)> = None;
     for _ in 0..3 {
         let tip = crate::git::main_tip(dir)?;
         if let Some((before, error)) = refused.take()
@@ -473,11 +478,40 @@ fn push_to_main(dir: &std::path::Path, base: &str) -> Result<(), Error> {
         {
             return Err(error);
         }
-        git(dir, &["rebase", "--quiet", "--onto", &tip, &previous])?;
-        match git(dir, &["push", "--quiet", "origin", "HEAD:refs/heads/main"]) {
-            Ok(_) => return Ok(()),
+        let head = crate::git::head(dir)?;
+        bases.push(crate::git::merge_base(dir, &head, &tip)?);
+        let previous = nearest(dir, &head, &bases)?;
+        git(
+            dir,
+            &[
+                "rebase",
+                "--quiet",
+                "--no-rebase-merges",
+                "--no-update-refs",
+                "--no-autostash",
+                "--onto",
+                tip.as_str(),
+                previous.as_str(),
+            ],
+        )?;
+        let head = crate::git::head(dir)?;
+        if head == tip {
+            return Err(Error::Input(
+                "nothing of the card's is left to push: main already holds every change".to_owned(),
+            ));
+        }
+        if !crate::git::ancestor(dir, &tip, &head)? {
+            return Err(Error::Input(format!(
+                "{head} does not descend from main's tip {tip}"
+            )));
+        }
+        let lease = format!("--force-with-lease=refs/heads/main:{tip}");
+        let to = format!("{head}:refs/heads/main");
+        let push = ["push", "--quiet", "--no-follow-tags", &lease, "origin", &to];
+        match git(dir, &push) {
+            Ok(_) => return Ok(head),
             Err(error) => {
-                previous.clone_from(&tip);
+                bases.push(tip.clone());
                 refused = Some((tip, error));
             }
         }
@@ -487,6 +521,28 @@ fn push_to_main(dir: &std::path::Path, base: &str) -> Result<(), Error> {
         Some(_) | None => Err(Error::Input(
             "main moved on every push: try again".to_owned(),
         )),
+    }
+}
+
+/// Of the candidate bases below `head`, the one every other is below: the claim's base, a
+/// tip an earlier try was put on, or the merge base Git derives. Commits after it are the
+/// card's.
+fn nearest(dir: &Path, head: &Oid, bases: &[Oid]) -> Result<Oid, Error> {
+    let mut below = Vec::new();
+    for base in bases {
+        if crate::git::ancestor(dir, base, head)? {
+            below.push(base.as_str());
+        }
+    }
+    let mut args = vec!["merge-base", "--independent"];
+    args.extend(below);
+    let printed = git(dir, &args)?;
+    match printed.lines().collect::<Vec<_>>()[..] {
+        [one] => Oid::parse(one).map_err(Error::Input),
+        _ => Err(Error::Input(format!(
+            "the card's commits under {head} have no one base: {}",
+            printed.replace('\n', " ")
+        ))),
     }
 }
 
@@ -501,7 +557,7 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
     let (revision, adopts) = match (&held, &args.commit) {
         (Held::Worktree { dir, .. }, Some(commit)) => (
-            commit_revision(crate::git::published(dir, commit)?),
+            commit_revision(crate::git::published(dir, commit)?.to_string()),
             Vec::new(),
         ),
         (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new()),
@@ -549,13 +605,13 @@ pub struct VerdictArgs {
 }
 
 /// A gate's verdict holds only while the worktree is still on the commit it judged.
-fn still_on(dir: &std::path::Path, file: &ClaimFile) -> Result<(), Error> {
+fn still_on(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
     let Checkout::Detached { commit } = &file.checkout else {
         return Err(Error::Input(
             "this claim is a work card's: submit it".to_owned(),
         ));
     };
-    let head = git(dir, &["rev-parse", "HEAD"])?;
+    let head = crate::git::head(dir)?;
     match head == *commit {
         true => Ok(()),
         false => Err(Error::Input(format!(
@@ -612,7 +668,7 @@ pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
     let commit = match (&held, args.commit) {
         (Held::Worktree { dir, .. }, commit) => {
-            crate::git::published(dir, commit.as_deref().unwrap_or("HEAD"))?
+            crate::git::published(dir, commit.as_deref().unwrap_or("HEAD"))?.to_string()
         }
         (Held::Bare { .. }, Some(commit)) => commit,
         (Held::Bare { .. }, None) => {
