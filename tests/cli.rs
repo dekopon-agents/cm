@@ -1312,7 +1312,7 @@ fn a_submit_refuses_while_a_git_operation_is_in_progress() {
             ],
         )
     };
-    type State<'a> = (&'a str, &'a dyn Fn(), &'a [&'a str]);
+    type State<'a> = (&'a str, &'a dyn Fn(), &'a [&'a str], &'a str);
     let states: [State; 4] = [
         (
             "a merge, resolved and staged",
@@ -1321,6 +1321,7 @@ fn a_submit_refuses_while_a_git_operation_is_in_progress() {
                 resolve();
             },
             &["merge", "--abort"],
+            "MERGE_HEAD",
         ),
         (
             "a cherry-pick of two, resolved and staged",
@@ -1329,13 +1330,15 @@ fn a_submit_refuses_while_a_git_operation_is_in_progress() {
                 resolve();
             },
             &["cherry-pick", "--abort"],
+            "CHERRY_PICK_HEAD",
         ),
         (
             "a bisect",
             &|| {
                 git(&["bisect", "start"]);
             },
-            &["bisect", "reset", "--quiet"],
+            &["bisect", "reset"],
+            "BISECT_LOG",
         ),
         (
             "a direct card on a branch",
@@ -1343,17 +1346,15 @@ fn a_submit_refuses_while_a_git_operation_is_in_progress() {
                 git(&["checkout", "-q", "-b", "mine"]);
             },
             &["checkout", "-q", "--detach"],
+            "on the branch mine",
         ),
     ];
-    for (what, start, end) in states {
+    for (what, start, end, want) in states {
         start();
         let out = submit();
         assert!(!out.status.success(), "{what}: {:?}", text(&out));
         let said = text(&out).1;
-        assert!(
-            said.contains("in progress") || said.contains("branch"),
-            "{what}: {said}"
-        );
+        assert!(said.contains(want), "{what}: {said}");
         assert_eq!(origin_main(&work), base, "{what}: main moved");
         git(end);
         sh(&work, &["checkout", "-q", "--force", "--detach", &card]);

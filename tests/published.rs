@@ -113,8 +113,9 @@ enum Shape {
     SecondClaimAfterPush,
     /// Git pushes, then exits 128, as when the reply is lost (Su5).
     PushReplyLost,
-    /// The same, and the fetch that asks whether it landed fails once (Su5 with Su10): the
-    /// worktree is put back where it was found, and the second submit resumes from there.
+    /// Main moves on before the submit; the push's reply is lost and the fetch that asks
+    /// whether it landed fails once (Su5 with Su10): the worktree is put back on the commit
+    /// it was found at, which is not the one pushed, and the second submit resumes.
     PushReplyLostThenFetchFails,
     /// The fetch that confirms the push fails once (Su10).
     ConfirmFetchFails,
@@ -1307,6 +1308,9 @@ fn resumed(scene: &Scene, shape: Shape) -> Want {
     let api = api_failing(work_card(&scene.start), first);
     let out = claim(scene, &api, &["--launch", "launch-1", "--direct"]);
     assert!(out.status.success(), "{:?}", text(&out));
+    if shape == S::PushReplyLostThenFetchFails {
+        scene.pushed_elsewhere();
+    }
     let before = scene.remote_main();
     std::fs::create_dir_all(scene.work.join("rules")).unwrap();
     std::fs::write(scene.work.join("rules/r.md"), "a rule\n").unwrap();
