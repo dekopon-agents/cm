@@ -69,7 +69,7 @@ enum Shape {
     /// `origin`'s push URL is another repository; the fetch reads the real one.
     SplitPush,
     /// The caller exported `GIT_DIR`, naming a second repository whose main holds the
-    /// commit given.
+    /// commit given, and `GIT_WORK_TREE`, naming the checkout, as a hook would.
     CallerGitDir,
     /// A `textconv` driver for the files the card changes.
     Textconv,
@@ -717,7 +717,8 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                     let out = match shape {
                         S::CallerGitDir => {
                             let dir = scene.second.borrow().1.clone();
-                            cm_env(&api.url, &scene.tokens, &[("GIT_DIR", &dir)], &args)
+                            let env = [("GIT_DIR", dir.as_str()), ("GIT_WORK_TREE", w.as_str())];
+                            cm_env(&api.url, &scene.tokens, &env, &args)
                         }
                         _ => cm(&api.url, &scene.tokens, &args),
                     };
