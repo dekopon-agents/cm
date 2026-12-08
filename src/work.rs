@@ -633,8 +633,9 @@ pub struct ChildArgs {
     /// The child's id; the file's name without its extension by default.
     #[arg(long)]
     card: Option<Id>,
-    #[arg(long = "on")]
-    lane: Id,
+    /// The child's lane.
+    #[arg(long)]
+    on: Id,
     #[arg(long)]
     file: PathBuf,
     #[arg(long)]
@@ -650,7 +651,7 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     let body = types::ChildBody {
         file: crate::git::registered(&args.file, &args.at)?,
         front: args.front,
-        lane: args.lane.to_string(),
+        lane: args.on.to_string(),
     };
     let client = held.client()?;
     ctx.answer(&call!(
