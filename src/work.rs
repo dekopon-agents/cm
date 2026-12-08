@@ -423,8 +423,8 @@ async fn worked(
                     "the worktree has no commit beyond origin/main to submit".to_owned(),
                 ));
             }
-            push_to_main(dir)?;
-            let head = git(dir, &["rev-parse", "HEAD"])?;
+            push_to_main(dir, commit)?;
+            let head = crate::git::published(dir, "HEAD")?;
             let mut adopts = Vec::new();
             for adopt in &args.adopt {
                 let (name, path) = adopt
@@ -459,9 +459,12 @@ async fn worked(
     }
 }
 
-/// Rebases onto main's tip and pushes to main by its full name, three times while main
-/// moves under the push. A push refused while main stayed where it was is its own error.
-fn push_to_main(dir: &std::path::Path) -> Result<(), Error> {
+/// Replays the card's commits, those after `base`, onto main's tip and pushes to main by
+/// its full name, three times while main moves under the push; each retry replays from
+/// the tip the last try was put on. What main dropped stays dropped. A push refused while
+/// main stayed where it was is its own error.
+fn push_to_main(dir: &std::path::Path, base: &str) -> Result<(), Error> {
+    let mut previous = base.to_owned();
     let mut refused: Option<(String, Error)> = None;
     for _ in 0..3 {
         let tip = crate::git::main_tip(dir)?;
@@ -470,10 +473,13 @@ fn push_to_main(dir: &std::path::Path) -> Result<(), Error> {
         {
             return Err(error);
         }
-        git(dir, &["rebase", "--quiet", &tip])?;
+        git(dir, &["rebase", "--quiet", "--onto", &tip, &previous])?;
         match git(dir, &["push", "--quiet", "origin", "HEAD:refs/heads/main"]) {
             Ok(_) => return Ok(()),
-            Err(error) => refused = Some((tip, error)),
+            Err(error) => {
+                previous.clone_from(&tip);
+                refused = Some((tip, error));
+            }
         }
     }
     match refused {

@@ -69,13 +69,7 @@ pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
     let lanes = crate::lanes::parse(&table.text, &format!("{path} at {head}"))?;
     let mut recipes = Vec::new();
     for recipe in &lanes.recipes {
-        let changed = git::git(
-            &root,
-            &["log", "-1", "--format=%H", &head, "--", &recipe.path],
-        )?;
-        if changed.is_empty() {
-            return Err(Error::Input(format!("{} was never committed", recipe.path)));
-        }
+        let changed = git::last_change(&root, &head, &recipe.path)?;
         let body = git::revision(&root, &recipe.path, &changed)?;
         let plan = with(epoch, "plan")?;
         let registered = call!(

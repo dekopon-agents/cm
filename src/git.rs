@@ -10,21 +10,52 @@ use sha2::{Digest, Sha256};
 use crate::api::types::FileBody;
 use crate::error::Error;
 
-fn run(dir: &Path, program: &str, args: &[&str]) -> Result<Output, Error> {
-    Command::new(program)
+/// The variables that point Git at another repository, index, object store or history
+/// than the one `-C` names (`git rev-parse --local-env-vars`, less the configuration
+/// ones), and the pathspec modes that `--literal-pathspecs` cannot be combined with.
+const REDIRECTS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_NAMESPACE",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
+
+/// Every Git cm starts: it reads the repository `-C` names, with its objects as stored
+/// (no replacement refs, no grafts file), and never waits on a prompt nobody can answer.
+pub fn command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    for name in REDIRECTS {
+        command.env_remove(name);
+    }
+    command
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|e| Error::Tool {
-            command: format!("{program} {}", args.join(" ")),
-            why: e.to_string(),
-        })
+        .arg(dir);
+    command
+}
+
+fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
+    command(dir).args(args).output().map_err(|e| Error::Tool {
+        command: format!("git {}", args.join(" ")),
+        why: e.to_string(),
+    })
 }
 
 /// `git -C <dir> <args>`, its standard output when it exits 0.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, Error> {
-    let out = run(dir, "git", args)?;
+    let out = run(dir, args)?;
     match out.status.success() {
         true => Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned()),
         false => Err(Error::Tool {
@@ -36,7 +67,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, Error> {
 
 /// Whether `git -C <dir> <args>` exits 0; 1 is no; anything else is an error.
 pub fn holds(dir: &Path, args: &[&str]) -> Result<bool, Error> {
-    let out = run(dir, "git", args)?;
+    let out = run(dir, args)?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -63,19 +94,17 @@ pub fn commit(dir: &Path, at: &str) -> Result<String, Error> {
 
 /// A branch of `origin`, fetched now by its full name into its remote-tracking ref, and
 /// that ref's commit id. The fetch names both ends, so neither the clone's own refspec nor
-/// a local branch or tag of a like name changes what is read.
+/// a local branch or tag of a like name changes what is read; a shallow clone is made
+/// whole, so every published commit is in it with its history.
 pub fn remote_tip(dir: &Path, branch: &str) -> Result<String, Error> {
     let tracking = format!("refs/remotes/origin/{branch}");
-    git(
-        dir,
-        &[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "origin",
-            &format!("+refs/heads/{branch}:{tracking}"),
-        ],
-    )?;
+    let refspec = format!("+refs/heads/{branch}:{tracking}");
+    let mut fetch = vec!["fetch", "--quiet", "--no-tags"];
+    if git(dir, &["rev-parse", "--is-shallow-repository"])? == "true" {
+        fetch.push("--unshallow");
+    }
+    fetch.extend(["origin", refspec.as_str()]);
+    git(dir, &fetch)?;
     git(
         dir,
         &[
@@ -135,11 +164,35 @@ pub fn sha256(bytes: &[u8]) -> String {
 }
 
 /// The revision of `path` that `commit` holds in the checkout at `root`, as the API
-/// registers it. The caller has checked the commit is on `origin/main`.
+/// registers it: one tree entry, a regular file, read by its id. A folder, a symlink or a
+/// submodule there is refused. The caller has checked the commit is on `origin/main`.
 pub fn revision(root: &Path, path: &str, commit: &str) -> Result<FileBody, Error> {
-    let out = run(root, "git", &["show", &format!("{commit}:{path}")])?;
+    let missing = || Error::Input(format!("{commit} holds no file {path}"));
+    let listed = run(root, &["ls-tree", "-z", "--full-tree", commit, "--", path])?;
+    if !listed.status.success() {
+        return Err(missing());
+    }
+    let entries: Vec<&[u8]> = listed
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .collect();
+    let id = match entries.as_slice() {
+        [entry] => match std::str::from_utf8(entry)
+            .ok()
+            .and_then(|e| e.split_once('\t'))
+        {
+            Some((meta, name)) if name == path => match meta.split(' ').collect::<Vec<_>>()[..] {
+                ["100644" | "100755", "blob", id] => id.to_owned(),
+                _ => return Err(missing()),
+            },
+            Some(_) | None => return Err(missing()),
+        },
+        _ => return Err(missing()),
+    };
+    let out = run(root, &["cat-file", "blob", &id])?;
     if !out.status.success() {
-        return Err(Error::Input(format!("{commit} holds no file {path}")));
+        return Err(missing());
     }
     let text = String::from_utf8(out.stdout)
         .map_err(|_| Error::Input(format!("{path} at {commit} is not UTF-8")))?;
@@ -149,6 +202,19 @@ pub fn revision(root: &Path, path: &str, commit: &str) -> Result<FileBody, Error
         path: path.to_owned(),
         text,
     })
+}
+
+/// The commit of `head`'s history that last changed `path`, by plumbing that reads no
+/// `log.*` setting. The only way cm names it.
+pub fn last_change(root: &Path, head: &str, path: &str) -> Result<String, Error> {
+    let changed = git(
+        root,
+        &["--literal-pathspecs", "rev-list", "-1", head, "--", path],
+    )?;
+    match changed.is_empty() {
+        true => Err(Error::Input(format!("{path} was never committed"))),
+        false => Ok(changed),
+    }
 }
 
 /// A file named on the command line, read at `at` once `origin/main` holds that commit.
@@ -163,7 +229,7 @@ pub mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{git, registered};
+    use super::{git, last_change, registered, revision};
 
     /// A repository with a bare `origin`, one file committed and pushed, and one commit
     /// that is not pushed. Returns the checkout and the two commits.
@@ -197,6 +263,36 @@ pub mod tests {
         sh(&work, &["commit", "-q", "-am", "two"]);
         let local = git(&work, &["rev-parse", "HEAD"]).unwrap();
         (work, pushed, local)
+    }
+
+    #[test]
+    fn only_a_regular_file_is_read_and_the_last_change_is_of_the_path_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, _, _) = repository(dir.path());
+        let sh = |args: &[&str]| git(&work, args).unwrap();
+        std::fs::create_dir_all(work.join("rules")).unwrap();
+        std::fs::write(work.join("rules/[a].md"), "bracketed\n").unwrap();
+        std::os::unix::fs::symlink("card-1.md", work.join("cards/link")).unwrap();
+        std::fs::create_dir_all(work.join("cards/sub")).unwrap();
+        std::fs::write(work.join("cards/sub/x.md"), "x\n").unwrap();
+        sh(&["add", "--all"]);
+        sh(&["commit", "-q", "-m", "bracketed"]);
+        let bracketed = sh(&["rev-parse", "HEAD"]);
+        std::fs::write(work.join("rules/a.md"), "plain\n").unwrap();
+        sh(&["add", "--all"]);
+        sh(&["commit", "-q", "-m", "plain"]);
+        let head = sh(&["rev-parse", "HEAD"]);
+        assert_eq!(
+            last_change(&work, &head, "rules/[a].md").unwrap(),
+            bracketed
+        );
+        for path in ["cards/sub", "cards/link", "cards", "cards/sub/"] {
+            assert!(revision(&work, path, &head).is_err(), "{path}");
+        }
+        assert_eq!(
+            revision(&work, "cards/sub/x.md", &head).unwrap().text,
+            "x\n"
+        );
     }
 
     #[test]

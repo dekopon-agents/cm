@@ -98,7 +98,7 @@ pub fn reapable(dir: &Path, path: &str) -> Result<(), Error> {
     {
         return bad("it may not be inside .git or .cm");
     }
-    if !git(dir, &["ls-files", "--", path])?.is_empty() {
+    if !git(dir, &["--literal-pathspecs", "ls-files", "--", path])?.is_empty() {
         return bad("it holds a tracked file");
     }
     if !holds(dir, &["check-ignore", "-q", "--", &format!("{path}/")])? {
@@ -157,8 +157,33 @@ pub fn branch(card: &Id) -> String {
     name
 }
 
+/// Whether the worktree differs from `HEAD`. A tracked file on disk whose index entry
+/// tells Git not to look at it (assume-unchanged or skip-worktree) is refused, since
+/// neither `status` nor `add` would see an edit to it; one not on disk is a sparse
+/// checkout's and is left alone.
 fn dirty(dir: &Path) -> Result<bool, Error> {
-    Ok(!git(dir, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
+    let entries = git(dir, &["ls-files", "-v", "-z"])?;
+    let hidden: Vec<&str> = entries
+        .split('\0')
+        .filter_map(|e| e.split_once(' '))
+        .filter(|(tag, _)| *tag == "S" || tag.chars().all(|c| c.is_ascii_lowercase()))
+        .filter(|(_, path)| dir.join(path).symlink_metadata().is_ok())
+        .map(|(_, path)| path)
+        .collect();
+    if !hidden.is_empty() {
+        return Err(Error::Input(format!(
+            "Git is told not to look at {}: clear it with `git update-index --no-assume-unchanged --no-skip-worktree -- <path>`",
+            hidden.join(", ")
+        )));
+    }
+    let status = [
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+    ];
+    Ok(!git(dir, &status)?.is_empty())
 }
 
 /// Step 3: puts the worktree on the commit the claim names and checks it.
@@ -352,17 +377,16 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<bool, Error> {
 }
 
 /// A change's patch id: `git diff -U0 <merge base>...<head> | git patch-id --verbatim`,
-/// the diff's bytes passed through untouched, since white space is part of the change.
+/// the diff's bytes passed through untouched, since white space is part of the change,
+/// and the stored bytes diffed, never a `textconv` or external driver's view of them.
 pub fn patch_id(dir: &Path, base: &str, head: &str) -> Result<String, Error> {
     let failed = |command: &str, why: String| Error::Tool {
         command: command.to_owned(),
         why,
     };
     let range = format!("{base}...{head}");
-    let diff = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["diff", "-U0", &range])
+    let diff = crate::git::command(dir)
+        .args(["diff", "--no-textconv", "--no-ext-diff", "-U0", &range])
         .output()
         .map_err(|e| failed("git diff", e.to_string()))?;
     if !diff.status.success() {
@@ -371,9 +395,7 @@ pub fn patch_id(dir: &Path, base: &str, head: &str) -> Result<String, Error> {
             String::from_utf8_lossy(&diff.stderr).trim().to_owned(),
         ));
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let mut child = crate::git::command(dir)
         .args(["patch-id", "--verbatim"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -423,8 +445,9 @@ pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
 /// How long one probe of the process table may take before its answer counts as unknown.
 const PROBE_PATIENCE: Duration = Duration::from_secs(10);
 
-/// One run of a probe of the process table, given at most [`PROBE_PATIENCE`]. Err is the
-/// reason cleanup could not tell, ready to follow `could not tell whether a build runs
+/// One run of a probe of the process table. One deadline, [`PROBE_PATIENCE`], covers its
+/// exit and the end of both its pipes; a probe killed for lateness is not waited on. Err is
+/// the reason cleanup could not tell, ready to follow `could not tell whether a build runs
 /// there: `.
 fn probe(program: &str, args: &[&str]) -> Result<Output, String> {
     let mut child = Command::new(program)
@@ -434,51 +457,64 @@ fn probe(program: &str, args: &[&str]) -> Result<Output, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{program}: {e}"))?;
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+    let (sender, read) = std::sync::mpsc::channel();
+    let drain = |which: usize, pipe: Option<Box<dyn Read + Send>>| {
+        let sender = sender.clone();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            bytes
-        })
+            let done = match pipe {
+                Some(mut pipe) => pipe.read_to_end(&mut bytes).map(|_| bytes),
+                None => Ok(bytes),
+            };
+            let _ = sender.send((which, done));
+        });
     };
-    let out = drain(
+    drain(
+        0,
         child
             .stdout
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
-    let err = drain(
+    drain(
+        1,
         child
             .stderr
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
-    let start = Instant::now();
+    let deadline = Instant::now() + PROBE_PATIENCE;
+    let late = |mut child: std::process::Child| {
+        let _ = child.kill();
+        let _ = child.try_wait();
+        format!(
+            "{program} gave no answer in {} seconds",
+            PROBE_PATIENCE.as_secs()
+        )
+    };
     let status = loop {
         match child.try_wait().map_err(|e| format!("{program}: {e}"))? {
             Some(status) => break status,
-            None if start.elapsed() >= PROBE_PATIENCE => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{program} gave no answer in {} seconds",
-                    PROBE_PATIENCE.as_secs()
-                ));
-            }
+            None if Instant::now() >= deadline => return Err(late(child)),
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
-    let joined = |reader: std::thread::JoinHandle<Vec<u8>>| {
-        reader
-            .join()
-            .map_err(|_| format!("{program}: its output could not be read"))
+    let mut pipes: [Option<Vec<u8>>; 2] = [None, None];
+    while pipes.iter().any(Option::is_none) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match read.recv_timeout(left) {
+            Ok((which, Ok(bytes))) => pipes[which] = Some(bytes),
+            Ok((_, Err(e))) => return Err(format!("{program}: its output could not be read: {e}")),
+            Err(_) => return Err(late(child)),
+        }
+    }
+    let [Some(stdout), Some(stderr)] = pipes else {
+        return Err(format!("{program}: its output could not be read"));
     };
     Ok(Output {
         status,
-        stdout: joined(out)?,
-        stderr: joined(err)?,
+        stdout,
+        stderr,
     })
 }
 
@@ -486,10 +522,25 @@ fn probe(program: &str, args: &[&str]) -> Result<Output, String> {
 /// anything else is unknown, and unknown skips the delete.
 #[derive(Debug, PartialEq, Eq)]
 enum Cwd {
-    /// Canonical, and an existing directory.
+    /// Canonical, an existing directory, and by device and inode the process's own.
     At(PathBuf),
     /// Proof that the process no longer exists.
     Gone,
+}
+
+/// A directory by what it is, not by what it is called: its device and inode.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)
+        .map(|m| (m.dev(), m.ino()))
+}
+
+/// `path`, canonical, when it is the directory `truth` names.
+fn verified(path: &Path, truth: Option<(u64, u64)>) -> Option<PathBuf> {
+    let cwd = std::fs::canonicalize(path).ok()?;
+    (truth.is_some() && identity(&cwd) == truth).then_some(cwd)
 }
 
 fn unreadable(name: &str, pid: &str) -> String {
@@ -497,15 +548,16 @@ fn unreadable(name: &str, pid: &str) -> String {
 }
 
 /// The one way cm reads a process's working directory. Where `/proc` is the process
-/// table, its link alone answers.
+/// table, the link's text names a path, and the kernel's link, followed, says whether that
+/// path is the process's directory.
 #[cfg(target_os = "linux")]
 fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
     let proc = PathBuf::from(format!("/proc/{pid}"));
-    match std::fs::read_link(proc.join("cwd")) {
-        Ok(link) => match std::fs::canonicalize(&link) {
-            Ok(cwd) if cwd.is_dir() => Ok(Cwd::At(cwd)),
-            Ok(_) | Err(_) => Err(unreadable(name, pid)),
-        },
+    let link = proc.join("cwd");
+    match std::fs::read_link(&link) {
+        Ok(text) => verified(&text, identity(&link))
+            .map(Cwd::At)
+            .ok_or_else(|| unreadable(name, pid)),
         Err(_) => match std::fs::symlink_metadata(&proc) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Cwd::Gone),
             Ok(_) | Err(_) => Err(unreadable(name, pid)),
@@ -514,21 +566,26 @@ fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
 }
 
 /// The one way cm reads a process's working directory. Elsewhere `lsof` must answer in
-/// full with an existing directory; otherwise `ps` may prove the process gone.
+/// full with one path, and the device and inode it gives beside it must be that path's;
+/// otherwise `ps` may prove the process gone.
 #[cfg(not(target_os = "linux"))]
 fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
-    let out = probe("lsof", &["-a", "-p", pid, "-d", "cwd", "-Fn"])?;
+    let out = probe("lsof", &["-a", "-p", pid, "-d", "cwd", "-FDin"])?;
     if out.status.success() {
-        let named: Vec<&[u8]> = out
-            .stdout
-            .split(|b| *b == b'\n')
-            .filter_map(|line| line.strip_prefix(b"n"))
-            .collect();
-        if let [path] = named.as_slice() {
-            let path = std::str::from_utf8(path).map_err(|_| unreadable(name, pid))?;
-            if let Ok(cwd) = std::fs::canonicalize(path)
-                && cwd.is_dir()
-            {
+        let field = |tag: u8| -> Vec<&[u8]> {
+            out.stdout
+                .split(|b| *b == b'\n')
+                .filter_map(|line| line.strip_prefix(&[tag]))
+                .collect()
+        };
+        let text = |v: &[u8]| std::str::from_utf8(v).ok().map(str::to_owned);
+        if let ([path], [device], [inode]) = (&field(b'n')[..], &field(b'D')[..], &field(b'i')[..])
+        {
+            let device =
+                text(device).and_then(|d| u64::from_str_radix(d.strip_prefix("0x")?, 16).ok());
+            let inode = text(inode).and_then(|i| i.parse::<u64>().ok());
+            let truth = device.zip(inode);
+            if let Some(cwd) = text(path).and_then(|p| verified(Path::new(&p), truth)) {
                 return Ok(Cwd::At(cwd));
             }
         }
@@ -550,8 +607,9 @@ const PGREP: &[&str] = &["-x"];
 #[cfg(not(target_os = "linux"))]
 const PGREP: &[&str] = &["-a", "-x"];
 
-/// The process ids `pgrep` gives for `name`: exit 1 with nothing printed is none; exit 0
-/// with only process ids is those. Anything else is unknown.
+/// The process ids `pgrep` gives for `name`: exit 1 with nothing printed on either stream
+/// is none; exit 0 with only process ids, and nothing on standard error, is those.
+/// Anything else is unknown.
 fn listed(name: &str) -> Result<Vec<String>, String> {
     let mut args = PGREP.to_vec();
     args.push(name);
@@ -561,11 +619,13 @@ fn listed(name: &str) -> Result<Vec<String>, String> {
     let ids = pids
         .iter()
         .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    match (out.status.code(), pids.is_empty(), ids) {
-        (Some(1), true, _) => Ok(pids),
+    let quiet = out.stderr.is_empty();
+    match (out.status.code(), pids.is_empty(), ids && quiet) {
+        (Some(1), true, true) => Ok(pids),
         (Some(0), false, true) => Ok(pids),
         (Some(0 | 1), _, _) => Err(format!(
-            "pgrep -x {name} gave an answer that cannot be read"
+            "pgrep -x {name} gave an answer that cannot be read: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         )),
         _ => Err(format!(
             "pgrep -x {name} failed ({}): {}",
@@ -575,15 +635,18 @@ fn listed(name: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// Every running `cargo` and `rustc` whose working directory is inside `dir`. Err: could
-/// not tell.
+/// Every running `cargo` and `rustc` whose working directory is inside `dir`: `dir`, by
+/// device and inode, is that directory or one of its ancestors, whatever either is called.
+/// Err: could not tell.
 fn builds_inside(dir: &Path) -> Result<Vec<String>, String> {
-    let dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let dir = identity(dir).ok_or(format!("{} is not a directory", dir.display()))?;
     let mut inside = Vec::new();
     for name in ["cargo", "rustc"] {
         for pid in listed(name)? {
             match cwd_of(name, &pid)? {
-                Cwd::At(cwd) if cwd.starts_with(&dir) => inside.push(pid),
+                Cwd::At(cwd) if cwd.ancestors().any(|a| identity(a) == Some(dir)) => {
+                    inside.push(pid);
+                }
                 Cwd::At(_) | Cwd::Gone => {}
             }
         }
@@ -700,7 +763,8 @@ pub fn keep_unsent(
 #[cfg(test)]
 mod tests {
     use super::{
-        Checkout, ClaimFile, Kind, Signer, UNSENT, branch, keep_unsent, patch_id, reap, reapable,
+        Checkout, ClaimFile, Kind, Signer, UNSENT, branch, commit_all, keep_unsent, patch_id, reap,
+        reapable,
     };
     use crate::git::git;
     use std::process::Command;
@@ -769,6 +833,43 @@ mod tests {
         for (branch, last) in [("plain", "eight\n"), ("spaced", "eight \n")] {
             sh(&work, &["checkout", "-q", "-b", branch, &base]);
             std::fs::write(work.join("a.txt"), format!("1\n2\n3\n4\n5\n6\n7\n{last}")).unwrap();
+            sh(&work, &["commit", "-q", "-am", branch]);
+            ids.push(patch_id(&work, &base, "HEAD").unwrap());
+        }
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn an_edit_git_is_told_not_to_look_at_is_refused_not_left_out() {
+        for bit in ["--assume-unchanged", "--skip-worktree"] {
+            let (_dir, work) = repository();
+            sh(&work, &["update-index", bit, "a.txt"]);
+            std::fs::write(work.join("a.txt"), "edited\n").unwrap();
+            let refused = commit_all(&work, "work").unwrap_err().to_string();
+            assert!(refused.contains("a.txt"), "{bit}: {refused}");
+        }
+        let (_dir, work) = repository();
+        sh(&work, &["update-index", "--skip-worktree", "a.txt"]);
+        std::fs::remove_file(work.join("a.txt")).unwrap();
+        assert!(
+            !commit_all(&work, "work").unwrap(),
+            "a sparse entry is left alone"
+        );
+    }
+
+    #[test]
+    fn the_patch_id_reads_no_textconv_driver() {
+        let (_dir, work) = repository();
+        let base = git(&work, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(work.join(".git/info/attributes"), "*.txt diff=one\n").unwrap();
+        sh(
+            &work,
+            &["config", "diff.one.textconv", "sed s/[0-9a-z]*/x/"],
+        );
+        let mut ids = Vec::new();
+        for (branch, line) in [("a", "seven"), ("b", "eleven")] {
+            sh(&work, &["checkout", "-q", "-b", branch, &base]);
+            std::fs::write(work.join("a.txt"), format!("1\n2\n3\n4\n5\n6\n{line}\n8\n")).unwrap();
             sh(&work, &["commit", "-q", "-am", branch]);
             ids.push(patch_id(&work, &base, "HEAD").unwrap());
         }

@@ -53,6 +53,11 @@ enum Before {
     Tracked,
     /// The report runs under a `cargo` whose working directory is inside the worktree.
     AncestorCargo,
+    /// The worktree is named through `/System/Volumes/Data`, macOS's second name for it.
+    DataVolume,
+    /// `target` holds a tracked file, and the report runs with `GIT_INDEX_FILE` naming
+    /// an index that has none.
+    OtherIndex,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -295,6 +300,55 @@ fn rows() -> Vec<Row> {
                 "reap-skipped: could not tell whether a build runs there: pgrep gave no answer in 10 seconds",
             ),
         ),
+        row(
+            "2.1 pgrep exits 1, nothing, and writes on stderr",
+            Any,
+            Script("echo warn >&2; exit 1"),
+            Real,
+            Real,
+            Kept(UNREAD),
+        ),
+        row(
+            "2.2 pgrep exits 0 with an id, and writes on stderr",
+            Any,
+            Script(r#"case "$*" in *cargo) echo "$OUT"; echo warn >&2;; *) exit 1;; esac"#),
+            Real,
+            Real,
+            Kept(UNREAD),
+        ),
+        row(
+            "2.5 pgrep exits, a helper holds its pipes",
+            Any,
+            Script(r#"/bin/sleep 30 & echo $! >> "$HELPERS"; exit 1"#),
+            Real,
+            Real,
+            Kept(
+                "reap-skipped: could not tell whether a build runs there: pgrep gave no answer in 10 seconds",
+            ),
+        ),
+        row(
+            "2.8 its directory deleted and made again outside",
+            Any,
+            Script(r#"case "$*" in *cargo) echo "$REMADE";; *) exit 1;; esac"#),
+            Real,
+            Real,
+            Kept(CWD),
+        ),
+        Row {
+            cell: "2.11 the worktree named through /System/Volumes/Data",
+            os: Os::Lsof,
+            pgrep: IN,
+            lsof: Real,
+            ps: Real,
+            before: Before::DataVolume,
+            want: Kept(INSIDE),
+        },
+        before(
+            "2.14 a caller's GIT_INDEX_FILE hides a tracked file",
+            NONE,
+            Before::OtherIndex,
+            Kept("reap-skipped: --reap target: "),
+        ),
         before(
             "A6 cm's own ancestor is the build",
             Real,
@@ -325,7 +379,7 @@ fn rows() -> Vec<Row> {
         ),
         before(
             "D6 the claim file gone meanwhile",
-            Script(r#"/bin/rm "$WT/.cm/claim.json"; exit 1"#),
+            Script(r#"/bin/rm -f "$WT/.cm/claim.json"; exit 1"#),
             Before::Nothing,
             Kept(CLAIM),
         ),
@@ -463,7 +517,7 @@ fn run(row: &Row) -> Result<(), String> {
         Before::LeaseEnded => edit(&|f| f["lease_until"] = json!(1)),
         Before::NoLease => edit(&|f| f["lease_until"] = json!(null)),
         Before::TwoPaths => std::fs::create_dir_all(work.join("out/x")).unwrap(),
-        Before::Tracked => {
+        Before::Tracked | Before::OtherIndex => {
             std::fs::write(work.join("target/kept.txt"), "tracked\n").unwrap();
             sh(&work, &["add", "-f", "target/kept.txt"]);
         }
@@ -474,8 +528,17 @@ fn run(row: &Row) -> Result<(), String> {
     std::fs::create_dir_all(&deep).unwrap();
     let doomed = root.join("doomed");
     std::fs::create_dir_all(&doomed).unwrap();
-    let mut sleepers = Sleepers(vec![sleeper(&deep), sleeper(&outside), sleeper(&doomed)]);
+    let remade = root.join("remade");
+    std::fs::create_dir_all(&remade).unwrap();
+    let mut sleepers = Sleepers(vec![
+        sleeper(&deep),
+        sleeper(&outside),
+        sleeper(&doomed),
+        sleeper(&remade),
+    ]);
     std::fs::remove_dir(&doomed).unwrap();
+    std::fs::remove_dir(&remade).unwrap();
+    std::fs::create_dir(&remade).unwrap();
     let mut gone = Command::new("true").spawn().unwrap();
     let gone_pid = gone.id();
     gone.wait().unwrap();
@@ -500,6 +563,10 @@ fn run(row: &Row) -> Result<(), String> {
             let link = root.join("link");
             std::os::unix::fs::symlink(&work, &link).unwrap();
             link
+        }
+        Before::DataVolume => {
+            let real = std::fs::canonicalize(&work).unwrap();
+            Path::new("/System/Volumes/Data").join(real.strip_prefix("/").unwrap())
         }
         _ => work.clone(),
     };
@@ -535,7 +602,7 @@ fn run(row: &Row) -> Result<(), String> {
             c
         }
     };
-    let out: Output = command
+    command
         .env("CM_API", &api.url)
         .env("CM_TOKEN_DIR", &tokens)
         .env("PATH", &bin)
@@ -545,11 +612,21 @@ fn run(row: &Row) -> Result<(), String> {
         .env("GONE", gone_pid.to_string())
         .env("WT", &work)
         .env("COUNT", root.join("count"))
-        .output()
-        .unwrap();
+        .env("REMADE", &pids[3])
+        .env("HELPERS", root.join("helpers"));
+    if row.before == Before::OtherIndex {
+        command.env("GIT_INDEX_FILE", root.join("no-such-index"));
+    }
+    let out: Output = command.output().unwrap();
     sleepers.0.iter_mut().for_each(|c| {
         let _ = c.kill();
     });
+    for helper in std::fs::read_to_string(root.join("helpers"))
+        .unwrap_or_default()
+        .lines()
+    {
+        let _ = Command::new("kill").arg(helper).status();
+    }
 
     let (_, err) = text(&out);
     let lines: Vec<&str> = err.lines().filter(|l| l.starts_with("reap-")).collect();

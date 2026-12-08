@@ -50,6 +50,29 @@ enum Shape {
     MainTag,
     /// `HEAD` detached at the same commit.
     Detached,
+    /// A `--depth 1` clone, made after main moved past the commit the scene started at.
+    Shallow,
+    /// The same, and that first commit fetched alone by its id.
+    ShallowCut,
+    /// A local replacement ref for the blob the place reads.
+    ReplacedBlob,
+    /// A local replacement ref for the commit the place reads, whose file differs.
+    ReplacedCommit,
+    /// `git replace --graft <main's new tip> <the commit only this clone has>`.
+    ReplaceGraft,
+    /// The same parent given by a line in `.git/info/grafts`.
+    GraftsFile,
+    /// Main moved to a new commit before the claim, then was forced back behind it.
+    Rewound,
+    /// Main moved to a new commit before the claim, then was rewritten without it.
+    Rewritten,
+    /// `origin`'s push URL is another repository; the fetch reads the real one.
+    SplitPush,
+    /// The caller exported `GIT_DIR`, naming a second repository whose main holds the
+    /// commit given.
+    CallerGitDir,
+    /// A `textconv` driver for the files the card changes.
+    Textconv,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +93,10 @@ enum Given {
     HeadBehind,
     /// The place takes no commit.
     None,
+    /// The commit main held before it was rewound (`Rewound`).
+    Dropped,
+    /// The commit at the head of the second repository (`CallerGitDir`).
+    Second,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -154,6 +181,37 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
     (P::DirectPush, S::MainTag, G::None, Accept),
     // P8: no checkout, so the caller's word is sent as given.
     (P::Bare, S::Fresh, G::UnknownNotOnMain, Accept),
+    // Case table 4, class 1: shallow clones (1.1 to 1.5).
+    (P::Register, S::Shallow, G::OnMain, Accept),
+    (P::SubmitCommit, S::Shallow, G::OnMain, Accept),
+    (P::BugResult, S::Shallow, G::OnMain, Accept),
+    (P::Register, S::ShallowCut, G::OnMain, Accept),
+    (P::Apply, S::Shallow, G::HeadOnMain, Accept),
+    (P::PullPatch, S::Shallow, G::None, Accept),
+    (P::ClaimBase, S::Shallow, G::None, Accept),
+    (P::DirectPush, S::Shallow, G::None, Accept),
+    // Replacement objects and grafts (1.6 to 1.11).
+    (P::Register, S::ReplacedBlob, G::OnMain, Accept),
+    (P::Register, S::ReplacedCommit, G::OnMain, Accept),
+    (P::Register, S::ReplaceGraft, G::BranchOnly, Refuse),
+    (P::Apply, S::ReplaceGraft, G::HeadLocal, Refuse),
+    (P::SubmitCommit, S::ReplaceGraft, G::BranchOnly, Refuse),
+    (P::BugResult, S::ReplaceGraft, G::HeadLocal, Refuse),
+    (P::Register, S::GraftsFile, G::BranchOnly, Refuse),
+    (P::Apply, S::GraftsFile, G::HeadLocal, Refuse),
+    (P::SubmitCommit, S::GraftsFile, G::BranchOnly, Refuse),
+    (P::BugResult, S::GraftsFile, G::HeadLocal, Refuse),
+    (P::Apply, S::ReplacedCommit, G::HeadOnMain, Accept),
+    (P::ClaimBase, S::ReplacedCommit, G::None, Accept),
+    (P::PullPatch, S::ReplacedBlob, G::None, Accept),
+    // Main rewound or rewritten (1.12, 1.13, 1.15).
+    (P::DirectPush, S::Rewound, G::None, Accept),
+    (P::DirectPush, S::Rewritten, G::None, Accept),
+    (P::Register, S::Rewound, G::Dropped, Refuse),
+    // A split push URL (1.17), a caller's GIT_DIR (1.18), a textconv driver (the patch id).
+    (P::DirectPush, S::SplitPush, G::None, Refuse),
+    (P::Register, S::CallerGitDir, G::Second, Refuse),
+    (P::PullPatch, S::Textconv, G::None, Accept),
 ];
 
 const UNKNOWN: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -176,6 +234,10 @@ struct Scene {
     tokens: PathBuf,
     /// The commit pushed to main when the scene was made.
     start: String,
+    /// The commit `Rewound` takes off main.
+    dropped: std::cell::RefCell<String>,
+    /// The second repository's head, and its `.git`, for `CallerGitDir`.
+    second: std::cell::RefCell<(String, String)>,
 }
 
 impl Scene {
@@ -203,7 +265,104 @@ impl Scene {
             work,
             tokens,
             start,
+            dropped: Default::default(),
+            second: Default::default(),
         }
+    }
+
+    /// The second clone of `origin`, made on first use.
+    fn other(&self) -> PathBuf {
+        let other = self.root.join("other");
+        if !other.exists() {
+            sh(
+                &self.root,
+                &["clone", "-q", self.origin().to_str().unwrap(), "other"],
+            );
+            sh(&other, &["config", "user.email", "o@example.invalid"]);
+            sh(&other, &["config", "user.name", "o"]);
+        }
+        other
+    }
+
+    /// What must exist before the row's place starts: a shallow clone in place of the
+    /// checkout, main moved on before the claim, a second repository.
+    fn prepare(&self, place: Place, shape: Shape) {
+        match shape {
+            S::Shallow | S::ShallowCut => {
+                if place == P::PullPatch {
+                    let other = self.other();
+                    sh(&other, &["checkout", "-q", "-b", "card-elsewhere"]);
+                    std::fs::write(other.join("cards/elsewhere.md"), "card\n").unwrap();
+                    sh(&other, &["add", "--all"]);
+                    sh(&other, &["commit", "-q", "-m", "the card, begun elsewhere"]);
+                    sh(
+                        &other,
+                        &["push", "-q", "origin", "HEAD:refs/heads/card/card-1"],
+                    );
+                    sh(&other, &["checkout", "-q", "main"]);
+                }
+                self.pushed_elsewhere();
+                std::fs::remove_dir_all(&self.work).unwrap();
+                let url = format!("file://{}", self.origin().display());
+                sh(
+                    &self.root,
+                    &[
+                        "clone",
+                        "-q",
+                        "--depth",
+                        "1",
+                        &url,
+                        self.work.to_str().unwrap(),
+                    ],
+                );
+                sh(&self.work, &["config", "user.email", "t@example.invalid"]);
+                sh(&self.work, &["config", "user.name", "t"]);
+                assert_eq!(
+                    sh(&self.work, &["rev-parse", "--is-shallow-repository"]),
+                    "true"
+                );
+                if shape == S::ShallowCut {
+                    sh(&self.work, &["fetch", "-q", "origin", &self.start]);
+                }
+            }
+            S::Rewound | S::Rewritten => {
+                *self.dropped.borrow_mut() = self.pushed_elsewhere();
+                sh(&self.work, &["fetch", "-q", "origin"]);
+            }
+            S::ReplacedCommit if place == P::Apply => {
+                self.pushed_elsewhere();
+                sh(&self.work, &["pull", "-q", "--ff-only", "origin", "main"]);
+            }
+            S::CallerGitDir => {
+                let second = repository(
+                    &self.root.join("second"),
+                    &[("cards/card-1.md", "second\n")],
+                );
+                let head = sh(&second, &["rev-parse", "HEAD"]);
+                let dir = second.join(".git").to_str().unwrap().to_owned();
+                *self.second.borrow_mut() = (head, dir);
+            }
+            _ => {}
+        }
+    }
+
+    /// A commit object whose tree is `at`'s `HEAD` with the card and the recipe changed,
+    /// with `HEAD`'s parent, if any. `at` is left where it was.
+    fn fake(&self, at: &Path) -> String {
+        let target = sh(at, &["rev-parse", "HEAD"]);
+        let parent = sh(at, &["rev-list", "--parents", "-1", "HEAD"]);
+        let parent = parent.split_whitespace().nth(1).map(str::to_owned);
+        std::fs::write(at.join("cards/card-1.md"), "replaced\n").unwrap();
+        std::fs::write(at.join("recipes/frame.md"), "replaced\n").unwrap();
+        sh(at, &["commit", "-q", "-am", "fake"]);
+        let tree = sh(at, &["rev-parse", "HEAD^{tree}"]);
+        let mut args = vec!["commit-tree", tree.as_str(), "-m", "fake"];
+        if let Some(parent) = &parent {
+            args.extend(["-p", parent.as_str()]);
+        }
+        let fake = sh(at, &args);
+        sh(at, &["checkout", "-q", "--detach", &target]);
+        fake
     }
 
     fn origin(&self) -> PathBuf {
@@ -223,15 +382,7 @@ impl Scene {
 
     /// A second clone pushes a commit to main. Returns its id.
     fn pushed_elsewhere(&self) -> String {
-        let other = self.root.join("other");
-        if !other.exists() {
-            sh(
-                &self.root,
-                &["clone", "-q", self.origin().to_str().unwrap(), "other"],
-            );
-            sh(&other, &["config", "user.email", "o@example.invalid"]);
-            sh(&other, &["config", "user.name", "o"]);
-        }
+        let other = self.other();
         sh(&other, &["pull", "-q", "--ff-only", "origin", "main"]);
         let n = std::fs::read_dir(&other).unwrap().count();
         std::fs::write(other.join(format!("elsewhere-{n}.txt")), "elsewhere\n").unwrap();
@@ -318,6 +469,109 @@ impl Scene {
             S::Detached => {
                 sh(at, &["checkout", "-q", "--detach"]);
             }
+            S::Shallow | S::ShallowCut | S::CallerGitDir => {}
+            S::ReplacedBlob => {
+                let blob = sh(at, &["rev-parse", "HEAD:cards/card-1.md"]);
+                let other = self.root.join("replacement.txt");
+                std::fs::write(&other, "replaced\n").unwrap();
+                let new = sh(at, &["hash-object", "-w", other.to_str().unwrap()]);
+                sh(at, &["replace", &blob, &new]);
+            }
+            S::ReplacedCommit => {
+                let target = sh(at, &["rev-parse", "HEAD"]);
+                let fake = self.fake(at);
+                sh(at, &["replace", &target, &fake]);
+            }
+            S::ReplaceGraft | S::GraftsFile => {
+                let tip = self.pushed_elsewhere();
+                sh(
+                    at,
+                    &[
+                        "fetch",
+                        "-q",
+                        "origin",
+                        "+refs/heads/main:refs/remotes/origin/main",
+                    ],
+                );
+                match shape {
+                    S::ReplaceGraft => {
+                        sh(at, &["replace", "--graft", &tip, local]);
+                    }
+                    _ => {
+                        let grafts = PathBuf::from(sh(
+                            at,
+                            &[
+                                "rev-parse",
+                                "--path-format=absolute",
+                                "--git-path",
+                                "info/grafts",
+                            ],
+                        ));
+                        std::fs::create_dir_all(grafts.parent().unwrap()).unwrap();
+                        std::fs::write(grafts, format!("{tip} {local}\n")).unwrap();
+                    }
+                }
+            }
+            S::Rewound => {
+                sh(
+                    &self.other(),
+                    &[
+                        "push",
+                        "-q",
+                        "-f",
+                        "origin",
+                        &format!("{}:refs/heads/main", self.start),
+                    ],
+                );
+            }
+            S::Rewritten => {
+                let other = self.other();
+                sh(&other, &["checkout", "-q", "--detach", &self.start]);
+                std::fs::write(other.join("rewritten.txt"), "rewritten\n").unwrap();
+                sh(&other, &["add", "--all"]);
+                sh(&other, &["commit", "-q", "-m", "main, rewritten"]);
+                sh(
+                    &other,
+                    &["push", "-q", "-f", "origin", "HEAD:refs/heads/main"],
+                );
+            }
+            S::SplitPush => {
+                let elsewhere = self.root.join("elsewhere.git");
+                sh(
+                    &self.root,
+                    &[
+                        "clone",
+                        "-q",
+                        "--bare",
+                        self.origin().to_str().unwrap(),
+                        elsewhere.to_str().unwrap(),
+                    ],
+                );
+                sh(
+                    at,
+                    &[
+                        "remote",
+                        "set-url",
+                        "--push",
+                        "origin",
+                        elsewhere.to_str().unwrap(),
+                    ],
+                );
+            }
+            S::Textconv => {
+                let attributes = PathBuf::from(sh(
+                    at,
+                    &[
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-path",
+                        "info/attributes",
+                    ],
+                ));
+                std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+                std::fs::write(attributes, "*.md diff=upper\n").unwrap();
+                sh(at, &["config", "diff.upper.textconv", "sed s/a/A/g"]);
+            }
         }
         local.to_owned()
     }
@@ -332,8 +586,14 @@ fn api(claimed: serde_json::Value) -> StandIn {
         } else if path.ends_with("/claims") {
             claimed.clone()
         } else if path.starts_with("/v1/revisions/") {
-            let name = path.trim_start_matches("/v1/revisions/");
-            json!({"reference": format!("cmrn::{name}@x"), "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"})
+            let name = path
+                .trim_start_matches("/v1/revisions/")
+                .trim_end_matches("/accept");
+            let mark = match path.ends_with("/accept") {
+                true => json!("0123456789abcdef0123456789abcdef"),
+                false => json!(null),
+            };
+            json!({"reference": format!("cmrn::{name}@x"), "hash": req.json()["hash"], "mark": mark})
         } else if path == "/v1/epochs/demo" {
             json!({"epoch": "demo", "lanes": ["lane-a"]})
         } else if path.contains("/cards/") {
@@ -381,6 +641,14 @@ fn given(scene: &Scene, given: Given, local: &str) -> Option<(String, String)> {
             let id = scene.pushed_elsewhere();
             Some((id[..12].to_owned(), id))
         }
+        G::Dropped => {
+            let id = scene.dropped.borrow().clone();
+            Some((id.clone(), id))
+        }
+        G::Second => {
+            let id = scene.second.borrow().0.clone();
+            Some((id.clone(), id))
+        }
         G::HeadOnMain | G::HeadLocal | G::HeadBehind | G::None => None,
     }
 }
@@ -398,6 +666,7 @@ fn sent(api: &StandIn, before: usize, out: &Output) -> Option<serde_json::Value>
 /// Runs one row and says what was observed: `Accept` with the right commit, or `Refuse`.
 fn observe(place: Place, shape: Shape, g: Given) -> Want {
     let scene = Scene::new();
+    scene.prepare(place, shape);
     let w = scene.work.to_str().unwrap().to_owned();
     match place {
         P::Register | P::Apply => {
@@ -440,25 +709,24 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                         (S::StaleBehind, G::OnMain) => (on_main.clone(), on_main.clone()),
                         _ => given(&scene, g, &local).unwrap(),
                     };
-                    let out = cm(
-                        &api.url,
-                        &scene.tokens,
-                        &[
-                            "--epoch",
-                            "demo",
-                            "card",
-                            "create",
-                            "--lane",
-                            "lane-a",
-                            "--file",
-                            &format!("{w}/cards/card-1.md"),
-                            "--at",
-                            &at,
-                        ],
-                    );
+                    let file = format!("{w}/cards/card-1.md");
+                    let args = [
+                        "--epoch", "demo", "card", "create", "--lane", "lane-a", "--file", &file,
+                        "--at", &at,
+                    ];
+                    let out = match shape {
+                        S::CallerGitDir => {
+                            let dir = scene.second.borrow().1.clone();
+                            cm_env(&api.url, &scene.tokens, &[("GIT_DIR", &dir)], &args)
+                        }
+                        _ => cm(&api.url, &scene.tokens, &args),
+                    };
                     return match sent(&api, 0, &out) {
                         Some(body) => {
                             assert_eq!(body["file"]["commit"], full.as_str());
+                            let stored = format!("{full}:cards/card-1.md");
+                            let want = sh(&scene.origin(), &["cat-file", "blob", &stored]);
+                            assert_eq!(body["file"]["text"].as_str().unwrap().trim_end(), want);
                             Accept
                         }
                         None => Refuse,
@@ -479,6 +747,19 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
             match sent(&api, 0, &out) {
                 Some(body) => {
                     assert_eq!(body["lanes"][0]["lane"]["name"], "lane-a");
+                    let recipe: Vec<_> = api
+                        .requests()
+                        .into_iter()
+                        .filter(|r| r.path.starts_with("/v1/revisions/"))
+                        .collect();
+                    assert_eq!(recipe.len(), 2, "a registration and an accept");
+                    for r in recipe {
+                        let body = r.json();
+                        assert_eq!(body["commit"], scene.start.as_str(), "{}", r.path);
+                        if let Some(text) = body.get("text") {
+                            assert_eq!(text, "{{card}}\n");
+                        }
+                    }
                     Accept
                 }
                 None => Refuse,
@@ -537,8 +818,9 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
             }
         }
         P::ClaimBase => {
+            let here = sh(&scene.work, &["rev-parse", "HEAD"]);
             let local = scene.local_commit(&scene.work, "local");
-            sh(&scene.work, &["checkout", "-q", "--detach", &scene.start]);
+            sh(&scene.work, &["checkout", "-q", "--detach", &here]);
             if shape == S::StaleBehind {
                 scene.pushed_elsewhere();
             }
@@ -552,6 +834,10 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                     let body = seen.iter().find(|r| r.path.ends_with("/claims")).unwrap();
                     assert_eq!(body.json()["base"], tip.as_str());
                     assert_eq!(sh(&scene.work, &["rev-parse", "HEAD"]), tip);
+                    let stored = format!("{tip}:cards/card-1.md");
+                    let want = sh(&scene.origin(), &["cat-file", "blob", &stored]);
+                    let disk = std::fs::read_to_string(scene.work.join("cards/card-1.md")).unwrap();
+                    assert_eq!(disk.trim_end(), want, "the disk holds another tree");
                     Accept
                 }
                 false => {
@@ -596,8 +882,9 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
             let api = api(work_card(&scene.start));
             let out = claim(&scene, &api, &["--launch", "launch-1", "--direct"]);
             assert!(out.status.success(), "{:?}", text(&out));
+            let base = sh(&scene.work, &["rev-parse", "HEAD"]);
             let card = scene.local_commit(&scene.work, "the card's work");
-            sh(&scene.work, &["checkout", "-q", "--detach", &scene.start]);
+            sh(&scene.work, &["checkout", "-q", "--detach", &base]);
             let local = scene.local_commit(&scene.work, "only here");
             sh(&scene.work, &["checkout", "-q", "--detach", &card]);
             if shape == S::StaleBehind {
@@ -658,13 +945,26 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
     }
 }
 
-/// `git diff -U0 <base>...HEAD | git patch-id --verbatim`, by the shell.
+/// As `cm`, with `env` added to its environment.
+fn cm_env(url: &str, tokens: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("CM_API", url)
+        .env("CM_TOKEN_DIR", tokens)
+        .envs(env.iter().copied())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// `git diff -U0 <base>...HEAD | git patch-id --verbatim`, by the shell, of the stored
+/// objects: no replacement, no `textconv`.
 fn expected_patch(work: &Path, base: &str) -> String {
     let out = std::process::Command::new("sh")
         .current_dir(work)
         .arg("-c")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .arg(format!(
-            "git diff -U0 {base}...HEAD | git patch-id --verbatim"
+            "git diff --no-textconv --no-ext-diff -U0 {base}...HEAD | git patch-id --verbatim"
         ))
         .output()
         .unwrap();
