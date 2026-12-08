@@ -87,6 +87,9 @@ enum Shape {
     PushFailsTwoAppends,
     /// The same, with a commit before the first submit and its revert before the second.
     PushFailsRevertPair,
+    /// The first submit's push fails once after main moved on; main is forced back before
+    /// the second submit, so what the first try was put on is dropped (Wi2, as named).
+    PushFailsThenRewound,
     /// Main took two appends after the claim, and the worker rebased onto it by hand (Wi3).
     WorkerRebased,
     /// Origin is itself a `--depth 2` clone, cut above the recipe's last change (Re1).
@@ -237,6 +240,7 @@ const ROWS: &[(Place, Shape, Given, Want)] = &[
     (P::DirectPush, S::RewoundInWindow, G::None, Accept),
     (P::DirectPush, S::PushFailsTwoAppends, G::None, Accept),
     (P::DirectPush, S::PushFailsRevertPair, G::None, Accept),
+    (P::DirectPush, S::PushFailsThenRewound, G::None, Accept),
     (P::DirectPush, S::WorkerRebased, G::None, Accept),
     (P::Apply, S::ShallowOrigin, G::HeadOnMain, Refuse),
 ];
@@ -691,6 +695,10 @@ impl Scene {
                 self.hook_once(at, "pre-push", "exit 1");
                 self.elsewhere("reverted.txt", Some("x\n"));
             }
+            S::PushFailsThenRewound => {
+                self.hook_once(at, "pre-push", "exit 1");
+                *self.dropped.borrow_mut() = self.elsewhere("dropped.txt", Some("dropped\n"));
+            }
             S::WorkerRebased => {
                 self.elsewhere("journal.txt", Some("p1\n"));
                 self.elsewhere("journal.txt", Some("p1\np2\n"));
@@ -1039,18 +1047,29 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                 "--summary",
                 "s",
             ];
-            if matches!(shape, S::PushFailsTwoAppends | S::PushFailsRevertPair) {
+            if matches!(
+                shape,
+                S::PushFailsTwoAppends | S::PushFailsRevertPair | S::PushFailsThenRewound
+            ) {
                 if cm(&api.url, &scene.tokens, &submit).status.success() {
                     return Refuse;
                 }
                 match shape {
-                    S::PushFailsTwoAppends => scene.elsewhere("journal.txt", Some("p1\np2\n")),
-                    _ => scene.elsewhere("reverted.txt", None),
-                };
+                    S::PushFailsTwoAppends => {
+                        scene.elsewhere("journal.txt", Some("p1\np2\n"));
+                    }
+                    S::PushFailsRevertPair => {
+                        scene.elsewhere("reverted.txt", None);
+                    }
+                    _ => {
+                        let rewind = ["update-ref", "refs/heads/main", &scene.start];
+                        sh(&scene.origin(), &rewind);
+                    }
+                }
             }
             let before = scene.remote_main();
             let parent = match shape {
-                S::RewoundInWindow => scene.start.clone(),
+                S::RewoundInWindow | S::PushFailsThenRewound => scene.start.clone(),
                 _ => before.clone(),
             };
             let out = cm(&api.url, &scene.tokens, &submit);
