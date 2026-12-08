@@ -885,9 +885,9 @@ fn api_failing(claimed: serde_json::Value, first: Option<(u16, String)>) -> Stan
 
 fn work_card(base: &str) -> serde_json::Value {
     json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1",
-        "card_kind": "work", "target": {"repository": "o/r", "branch": "card/card-1"}, 
+        "card_kind": "work", "target": {"repository": "o/r", "branch": "card/card-1", "base": base},
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Do the work.\n",
-        "pins": [{"reference": format!("cmrn::card/card-1@{base}"), "hash": "00"}]})
+        "pins": [{"reference": format!("cmrn:demo:card/card-1@{base}"), "hash": "00"}]})
 }
 
 fn made_card() -> serde_json::Value {

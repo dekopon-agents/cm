@@ -13,7 +13,8 @@ use crate::error::Error;
 use crate::git::{Oid, git};
 use crate::id::Id;
 use crate::plan::{RecipeKind, Remedy, Verdict, call, with};
-use crate::worktree::{self, Checkout, ClaimFile, Kind, Signer};
+use crate::worktree::{self, ClaimFile, Place, Signer};
+use types::CardKind;
 
 #[derive(clap::Args)]
 pub struct ClaimArgs {
@@ -254,27 +255,30 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
             });
         }
     };
-    if let (Some(dir), Some(base)) = (&args.worktree, &tip) {
-        let mut file = ClaimFile {
+    if let (Some(dir), Some(tip)) = (&args.worktree, tip) {
+        let laid = ClaimFile::read(dir).is_ok_and(|file| file.claim == claimed.claim);
+        let file = ClaimFile {
             epoch: epoch.clone(),
             lane: args.lane.clone(),
+            launch: launch.clone(),
+            reap: args.reap.clone(),
+            tip,
+            direct: args.direct,
             card: claimed.card.clone(),
             claim: claimed.claim.clone(),
-            launch: launch.clone(),
+            card_kind: claimed.card_kind,
             generation: claimed.generation,
             lease_until: claimed.lease_until,
-            kind: worktree::kind(&claimed),
-            checkout: Checkout::Detached {
-                commit: base.clone(),
-            },
-            pins: claimed.pins.clone(),
+            target: claimed.target.clone(),
             judges: claimed.judges.clone(),
-            reap: args.reap.clone(),
+            pins: claimed.pins.clone(),
         };
-        let set_up = worktree::check_out(dir, &claimed, base, args.direct).and_then(|checkout| {
-            file.checkout = checkout;
-            worktree::lay_out(dir, &file, claimed.packet.as_deref().unwrap_or_default())
-        });
+        let set_up = match claimed.repeated && laid {
+            true => Ok(()),
+            false => worktree::check_out(dir, &file).and_then(|()| {
+                worktree::lay_out(dir, &file, claimed.packet.as_deref().unwrap_or_default())
+            }),
+        };
         if let Err(error) = set_up {
             eprintln!(
                 "cm: claim {} of launch {launch}: the worktree could not be set up, so it is given back: {error}",
@@ -352,8 +356,8 @@ struct Adopt {
 
 /// Every `--adopt`, read whole before anything is written: its kind a recipe kind, its id
 /// an id, and no name given twice, ids compared regardless of ASCII case as the API does.
-fn adoptions(checkout: &Checkout, given: &[String]) -> Result<Vec<Adopt>, Error> {
-    if !given.is_empty() && matches!(checkout, Checkout::Branch { .. }) {
+fn adoptions(file: &ClaimFile, given: &[String]) -> Result<Vec<Adopt>, Error> {
+    if !given.is_empty() && !file.direct {
         return Err(Error::Input(
             "--adopt needs a repository that takes no pull requests".to_owned(),
         ));
@@ -434,7 +438,7 @@ async fn worked(
     file: &ClaimFile,
     args: &SubmitArgs,
     adopts: &[Adopt],
-) -> Result<(types::RevisionBody, Vec<types::Pin>), Error> {
+) -> Result<(types::RevisionBody, Vec<types::Pin>, Option<Oid>), Error> {
     let summary = args.summary.as_deref().ok_or(Error::Input(
         "a work card's submission needs --summary".to_owned(),
     ))?;
@@ -445,24 +449,28 @@ async fn worked(
                 .to_owned(),
         ));
     }
-    worktree::idle(dir, &file.checkout)?;
-    match file.checkout.clone() {
-        Checkout::Branch { name, base } => {
+    let place = file.place()?;
+    let branch = match &place {
+        Place::Branch(target) => Some(target.branch.as_str()),
+        Place::Detached { .. } => None,
+    };
+    worktree::idle(dir, branch)?;
+    match place {
+        Place::Branch(target) => {
+            let name = target.branch.as_str();
             crate::git::resets_push_urls(dir)?;
             let repo = worktree::forge_repo(dir)?;
             worktree::commit_all(dir, summary)?;
             let head = file.head(dir)?;
-            if git(dir, &["rev-list", "--count", &format!("{base}..{head}")])? == "0" {
-                return Err(Error::Input(format!(
-                    "{name} has no commit beyond its base: if the work is already merged, submit with --commit"
-                )));
-            }
             let tip = crate::git::main_tip(dir)?;
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
             let patch = worktree::patch_id(dir, &merge_base, &head)?;
-            let listed = worktree::proposed(dir, &repo.shown, &name, &head)?;
+            let listed = match target.pull {
+                Some(number) => Some(worktree::adopted(dir, &repo.shown, number, name)?),
+                None => worktree::proposed(dir, &repo.shown, name, &head)?,
+            };
             worktree::push_to(dir, &repo, &format!("{head}:refs/heads/{name}"))?;
-            let pull = worktree::opened(dir, &repo.shown, &name, &head, listed, title, summary)?;
+            let pull = worktree::opened(dir, &repo.shown, name, &head, listed, title, summary)?;
             Ok((
                 types::RevisionBody::PullBody(types::RevisionBodyPullBody {
                     head: head.to_string(),
@@ -471,9 +479,10 @@ async fn worked(
                     pull,
                 }),
                 Vec::new(),
+                None,
             ))
         }
-        Checkout::Detached { commit } => {
+        Place::Detached { commit, .. } => {
             worktree::direct_destination(dir)?;
             worktree::commit_all(dir, summary)?;
             if file.head(dir)? == commit {
@@ -484,15 +493,19 @@ async fn worked(
             let pushed = push_to_main(dir, file, adopts, args)?;
             let pins = register(dir, file, adopts, &pushed)
                 .await
-                .map_err(|error| {
-                    Error::Input(format!(
-                        "{error}\n{pushed} is on main; this finishes the submit:\n{}",
-                        finishing(dir, file, &pushed, args)
-                    ))
-                })?;
-            Ok((commit_revision(pushed.to_string()), pins))
+                .map_err(|error| on_main(error, dir, file, &pushed, args))?;
+            Ok((commit_revision(pushed.to_string()), pins, Some(pushed)))
         }
     }
+}
+
+/// A refusal after a direct push put `pushed` on main, ending with the one command that
+/// finishes the submit.
+fn on_main(error: Error, dir: &Path, file: &ClaimFile, pushed: &Oid, args: &SubmitArgs) -> Error {
+    Error::Input(format!(
+        "{error}\n{pushed} is on main; this finishes the submit:\n{}",
+        finishing(dir, file, pushed, args)
+    ))
 }
 
 /// The one command that reports `commit`, on main, for this claim with what this submit
@@ -543,6 +556,7 @@ fn push_to_main(
             &[
                 "rebase",
                 "--quiet",
+                "--reapply-cherry-picks",
                 "--no-rebase-merges",
                 "--no-update-refs",
                 "--no-autostash",
@@ -591,17 +605,13 @@ fn commit_revision(commit: String) -> types::RevisionBody {
     })
 }
 
-/// A named commit submits a work card's work: beyond the claim's base, not the base itself
-/// or a commit main held before the claim.
-fn beyond(dir: &Path, checkout: &Checkout, at: &Oid) -> Result<(), Error> {
-    let base = match checkout {
-        Checkout::Branch { base, .. } => base,
-        Checkout::Detached { commit } => commit,
-    };
-    match at != base && crate::git::ancestor(dir, base, at)? {
+/// A named commit submits a work card's work: beyond main's tip when the claim was made, not
+/// that tip itself or a commit main held before the claim.
+fn beyond(dir: &Path, tip: &Oid, at: &Oid) -> Result<(), Error> {
+    match at != tip && crate::git::ancestor(dir, tip, at)? {
         true => Ok(()),
         false => Err(Error::Input(format!(
-            "{at} is not beyond the claim's base {base}: name the commit on main that holds the card's work"
+            "{at} is not beyond main's {tip} when the claim was made: name the commit on main that holds the card's work"
         ))),
     }
 }
@@ -611,24 +621,24 @@ fn beyond(dir: &Path, checkout: &Checkout, at: &Oid) -> Result<(), Error> {
 pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
-    let (revision, adopts) = match (&held, &args.commit) {
-        (Held::Worktree { file, .. }, _) if file.kind != Kind::Work => {
+    let (revision, adopts, pushed) = match (&held, &args.commit) {
+        (Held::Worktree { file, .. }, _) if file.card_kind != CardKind::Work => {
             return Err(Error::Input(
                 "this claim is not a work card's: post a verdict or a bug card's result".to_owned(),
             ));
         }
         (Held::Worktree { dir, file }, Some(commit)) => {
-            let adopts = adoptions(&file.checkout, &args.adopt)?;
+            let adopts = adoptions(file, &args.adopt)?;
             let at = crate::git::published(dir, commit)?;
-            beyond(dir, &file.checkout, &at)?;
+            beyond(dir, &file.tip, &at)?;
             let pins = register(dir, file, &adopts, &at).await?;
-            (commit_revision(at.to_string()), pins)
+            (commit_revision(at.to_string()), pins, None)
         }
         (Held::Worktree { dir, file }, None) => {
-            let adopts = adoptions(&file.checkout, &args.adopt)?;
+            let adopts = adoptions(file, &args.adopt)?;
             worked(dir, file, &args, &adopts).await?
         }
-        (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new()),
+        (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new(), None),
         (Held::Bare { .. }, None) => {
             return Err(Error::Input(
                 "without --worktree, name the submission with --commit".to_owned(),
@@ -641,7 +651,14 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
         revision,
         usage,
     });
-    ctx.answer(&report!(&held, submit_result, body)?)
+    match (report!(&held, submit_result, body), &held, pushed) {
+        (Err(error), Held::Worktree { dir, file }, Some(pushed))
+            if !matches!(error, Error::Unsent(_)) =>
+        {
+            Err(on_main(error, dir, file, &pushed, &args))
+        }
+        (sent, _, _) => ctx.answer(&sent?),
+    }
 }
 
 #[derive(clap::Args)]
@@ -656,23 +673,26 @@ pub struct VerdictArgs {
     /// For a ship gate: the merge commit the forge reports.
     #[arg(long)]
     merge_commit: Option<String>,
-    /// For a ship gate: the target it merged into.
-    #[arg(long)]
+    /// Without --worktree, for a preflight: the commit of the target repository it read. In a
+    /// worktree a preflight sends the commit the claim put it on.
+    #[arg(long, conflicts_with = "worktree")]
     target: Option<String>,
     #[arg(long)]
     usage: Option<String>,
 }
 
-/// A gate's verdict holds only while the worktree is still on the commit it judged.
-fn still_on(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
-    let Checkout::Detached { commit } = &file.checkout else {
+/// A gate's verdict holds only while the worktree is still on the commit it judged, which
+/// it returns.
+fn still_on(dir: &Path, file: &ClaimFile) -> Result<Oid, Error> {
+    let (false, Place::Detached { commit, .. }) = (file.card_kind == CardKind::Work, file.place()?)
+    else {
         return Err(Error::Input(
             "this claim is a work card's: submit it".to_owned(),
         ));
     };
     let head = crate::git::head(dir)?;
-    match head == *commit {
-        true => Ok(()),
+    match head == commit {
+        true => Ok(commit),
         false => Err(Error::Input(format!(
             "HEAD moved to {head} from the judged {commit}"
         ))),
@@ -681,9 +701,13 @@ fn still_on(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
 
 pub async fn verdict(ctx: &Ctx, args: VerdictArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
-    if let Held::Worktree { dir, file } = &held {
-        still_on(dir, file)?;
-    }
+    let target = match &held {
+        Held::Worktree { dir, file } => {
+            let on = still_on(dir, file)?;
+            (file.card_kind == CardKind::Preflight).then(|| on.to_string())
+        }
+        Held::Bare { .. } => args.target,
+    };
     let findings = args
         .finding
         .iter()
@@ -701,7 +725,7 @@ pub async fn verdict(ctx: &Ctx, args: VerdictArgs) -> Result<(), Error> {
         findings,
         kind: types::ResultBodyVerdictBodyKind::Verdict,
         merge_commit: args.merge_commit,
-        target: args.target,
+        target,
         usage: usage(&args.usage)?,
         verdict: args.verdict.into(),
     });

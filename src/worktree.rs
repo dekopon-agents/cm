@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::types::{ClaimReplyClaimed, Pin, RevisionBody};
+use crate::api::types::{CardKind, Pin, RevisionBody, Target};
 use crate::error::Error;
 use crate::git::{Oid, git, holds};
 use crate::id::Id;
@@ -26,42 +26,37 @@ const PACKET: &str = ".cm/packet.md";
 const SCHEMA: &str = ".cm/result.schema.json";
 const RESULT: &str = ".cm/result.json";
 
-/// What kind of card the claim is, as far as its answer tells: a work card holds its
-/// own file; a gate card names the submission it judges; a preflight or bug card is
-/// one the store made, and the answer does not tell those two apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Work,
-    Gate,
-    Made,
-}
-
-/// Where the worktree was put for the claim.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "checkout", rename_all = "lowercase", deny_unknown_fields)]
-pub enum Checkout {
-    /// A work card in a repository that takes pull requests: its branch, from `base`.
-    Branch { name: String, base: Oid },
-    /// Everything else: `HEAD` detached at this commit.
-    Detached { commit: Oid },
-}
-
+/// The claim a worktree holds: what cm itself knows (the epoch, lane and launch, the reap
+/// paths, main's tip when it claimed, and the caller's word that the repository takes no
+/// pull requests), and the reply's own fields in the document's types. Where the worktree
+/// is put, and what a report may send, is read from these alone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimFile {
     pub epoch: Id,
     pub lane: Id,
+    pub launch: Id,
+    pub reap: Vec<String>,
+    /// Main's tip as cm fetched it for the claim: where a direct work card and a bug card are
+    /// put, and what a commit named for a work card must be beyond. Never the target's base.
+    pub tip: Oid,
+    pub direct: bool,
     pub card: String,
     pub claim: String,
-    pub launch: Id,
+    pub card_kind: CardKind,
     pub generation: u64,
     pub lease_until: Option<u64>,
-    pub kind: Kind,
-    pub checkout: Checkout,
-    pub pins: Vec<Pin>,
+    pub target: Option<Target>,
     pub judges: Option<RevisionBody>,
-    pub reap: Vec<String>,
+    pub pins: Vec<Pin>,
+}
+
+/// Where a claim puts the worktree.
+pub enum Place<'a> {
+    /// A work card in a repository that takes pull requests: on the target's branch.
+    Branch(&'a Target),
+    /// `HEAD` detached at this commit; a scratch worktree is reset there.
+    Detached { commit: Oid, scratch: bool },
 }
 
 impl ClaimFile {
@@ -105,6 +100,53 @@ impl ClaimFile {
             ))),
         }
     }
+
+    /// Where the card's kind puts the worktree: a work card on its target's branch, or at
+    /// main's tip with `--direct`; a preflight at the target's base; a review or ship card at
+    /// the head it judges; a bug card at main's tip.
+    pub fn place(&self) -> Result<Place<'_>, Error> {
+        let lacks = |what: &str| Error::BadReply {
+            operation: "claim",
+            why: format!("a {} card's claim names no {what}", self.card_kind),
+        };
+        let target = || self.target.as_ref().ok_or_else(|| lacks("target"));
+        match (self.card_kind, self.direct) {
+            (CardKind::Work, false) => Ok(Place::Branch(target()?)),
+            (CardKind::Work, true) | (CardKind::Bug, _) => Ok(Place::Detached {
+                commit: self.tip.clone(),
+                scratch: false,
+            }),
+            (CardKind::Preflight, _) => Ok(Place::Detached {
+                commit: replied(
+                    target()?.base.as_deref().ok_or_else(|| lacks("base"))?,
+                    "base",
+                )?,
+                scratch: true,
+            }),
+            (CardKind::Review | CardKind::Ship, _) => {
+                let text = match self
+                    .judges
+                    .as_ref()
+                    .ok_or_else(|| lacks("judged revision"))?
+                {
+                    RevisionBody::PullBody(pull) => &pull.head,
+                    RevisionBody::CommitBody(commit) => &commit.commit,
+                };
+                Ok(Place::Detached {
+                    commit: replied(text, "judged commit")?,
+                    scratch: true,
+                })
+            }
+        }
+    }
+}
+
+/// A commit the reply names, which must read as a full object id before Git sees it.
+fn replied(text: &str, what: &str) -> Result<Oid, Error> {
+    Oid::parse(text).map_err(|why| Error::BadReply {
+        operation: "claim",
+        why: format!("the {what}: {why}"),
+    })
 }
 
 /// Step 1's rules for a path to reap: relative, no `..`, outside `.git` and `.cm`,
@@ -145,31 +187,6 @@ pub fn ready(dir: &Path, reap: &[String]) -> Result<(), Error> {
         )));
     }
     reap.iter().try_for_each(|path| reapable(dir, path))
-}
-
-/// The commit a gate card's worktree is put on: the head of what it judges, which must
-/// read as a full object id before Git sees it.
-fn judged(judges: &RevisionBody) -> Result<Oid, Error> {
-    let text = match judges {
-        RevisionBody::PullBody(pull) => &pull.head,
-        RevisionBody::CommitBody(commit) => &commit.commit,
-    };
-    Oid::parse(text).map_err(|why| Error::BadReply {
-        operation: "claim",
-        why: format!("the judged commit: {why}"),
-    })
-}
-
-pub fn kind(claimed: &ClaimReplyClaimed) -> Kind {
-    let own = format!("cmrn::card/{}@", claimed.card);
-    match (
-        &claimed.judges,
-        claimed.pins.iter().any(|p| p.reference.starts_with(&own)),
-    ) {
-        (Some(_), _) => Kind::Gate,
-        (None, true) => Kind::Work,
-        (None, false) => Kind::Made,
-    }
 }
 
 /// Whether the worktree differs from `HEAD`. An unresolved conflict is refused, and so is
@@ -241,7 +258,7 @@ const IN_PROGRESS: &[(&str, &str, bool)] = &[
 /// worktree, whoever started it, since `HEAD` is then not the worker's result; and `HEAD`
 /// is where the claim put it, detached for a direct card and on its branch otherwise. Each
 /// mark is asked the way Git keeps it: a path, one a call and read whole, or a revision.
-pub fn idle(dir: &Path, checkout: &Checkout) -> Result<(), Error> {
+pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
     for (mark, ends, is_ref) in IN_PROGRESS {
         let (what, there) = match is_ref {
             true => (
@@ -264,143 +281,136 @@ pub fn idle(dir: &Path, checkout: &Checkout) -> Result<(), Error> {
         }
     }
     let current = git(dir, &["branch", "--show-current"])?;
-    match (checkout, current.as_str()) {
-        (Checkout::Detached { .. }, "") => Ok(()),
-        (Checkout::Branch { name, .. }, current) if current == name => Ok(()),
-        (Checkout::Detached { .. }, branch) => Err(Error::Input(format!(
+    match (branch, current.as_str()) {
+        (None, "") => Ok(()),
+        (Some(name), current) if current == name => Ok(()),
+        (None, branch) => Err(Error::Input(format!(
             "HEAD is on the branch {branch}, and a direct card works detached: `git checkout --detach`, then submit again"
         ))),
-        (Checkout::Branch { name, .. }, _) => Err(Error::Input(format!(
+        (Some(name), _) => Err(Error::Input(format!(
             "HEAD is not on the card's branch {name}: check it out, then submit again"
         ))),
     }
 }
 
-/// Step 3: puts the worktree on the commit the claim names and checks it.
-pub fn check_out(
-    dir: &Path,
-    claimed: &ClaimReplyClaimed,
-    base: &Oid,
-    direct: bool,
-) -> Result<Checkout, Error> {
-    let detach = |commit: &Oid, scratch: bool| -> Result<Checkout, Error> {
-        match scratch {
-            true => {
-                git(
-                    dir,
-                    &[
-                        "checkout",
-                        "--quiet",
-                        "--detach",
-                        "--force",
-                        commit.as_str(),
-                    ],
-                )?;
-                git(dir, &["clean", "-fdq"])?;
-            }
-            false => {
-                git(dir, &["checkout", "--quiet", "--detach", commit.as_str()])?;
-            }
-        }
-        Ok(Checkout::Detached {
-            commit: commit.clone(),
-        })
+/// Step 3: puts the worktree where the claim's card kind says, and checks it.
+pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
+    let target = match file.place()? {
+        Place::Detached { commit, scratch } => return detach(dir, &commit, scratch),
+        Place::Branch(target) => target,
     };
-    let checkout = match (kind(claimed), &claimed.judges, direct) {
-        (Kind::Gate, Some(judges), _) => {
-            let head = judged(judges)?;
-            crate::git::fetch(dir, head.as_str())?;
-            let peeled = crate::git::commit(dir, head.as_str())?;
-            if peeled != head {
-                return Err(Error::Input(format!(
-                    "the judged {head} is not a commit: Git reads it as {peeled}"
-                )));
-            }
-            detach(&head, true)?
-        }
-        (Kind::Work, _, false) => {
-            let name = match &claimed.target {
-                Some(target) => target.branch.clone(),
-                None => {
-                    return Err(Error::BadReply {
-                        operation: "claim",
-                        why: "a work card's claim names no target branch".to_owned(),
-                    });
-                }
-            };
-            let here = git(dir, &["branch", "--show-current"])? == name;
-            let local = holds(
+    let name = target.branch.as_str();
+    let remote = crate::git::remote_has(dir, name)?;
+    if let (Some(pull), false) = (target.pull, remote) {
+        return Err(Error::Input(format!(
+            "origin has no branch {name} of the pull request #{pull} the card adopts: cm makes no branch for it"
+        )));
+    }
+    let here = git(dir, &["branch", "--show-current"])? == name;
+    let local = holds(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{name}"),
+        ],
+    )?;
+    match (here, dirty(dir)?) {
+        (true, true) => {
+            git(dir, &["add", "--all"])?;
+            git(
                 dir,
                 &[
-                    "rev-parse",
-                    "--verify",
+                    "commit",
                     "--quiet",
-                    &format!("refs/heads/{name}"),
+                    "-m",
+                    "An earlier attempt was cut short; its changes, kept",
                 ],
             )?;
-            let remote = crate::git::remote_has(dir, &name)?;
-            match (here, dirty(dir)?) {
-                (true, true) => {
-                    git(dir, &["add", "--all"])?;
-                    git(
-                        dir,
-                        &[
-                            "commit",
-                            "--quiet",
-                            "-m",
-                            "An earlier attempt was cut short; its changes, kept",
-                        ],
-                    )?;
-                }
-                (false, true) => {
-                    return Err(Error::Input(format!(
-                        "{} has uncommitted changes and is not on {name}",
-                        dir.display()
-                    )));
-                }
-                (true, false) | (false, false) => {}
-            }
-            match (here || local, remote) {
-                (true, true) => {
-                    if !here {
-                        git(dir, &["checkout", "--quiet", &name])?;
-                    }
-                    let tip = crate::git::remote_tip(dir, &name)?;
-                    git(dir, &["merge", "--quiet", "--ff-only", tip.as_str()])?;
-                }
-                (true, false) => {
-                    if !here {
-                        git(dir, &["checkout", "--quiet", &name])?;
-                    }
-                }
-                (false, true) => {
-                    let tip = crate::git::remote_tip(dir, &name)?;
-                    git(dir, &["checkout", "--quiet", "-b", &name, tip.as_str()])?;
-                }
-                (false, false) => {
-                    git(dir, &["checkout", "--quiet", "-b", &name, base.as_str()])?;
-                }
-            }
-            Checkout::Branch {
-                name,
-                base: base.clone(),
-            }
         }
-        (Kind::Work, _, true) | (Kind::Made, _, _) | (Kind::Gate, None, _) => detach(base, false)?,
-    };
-    if let Checkout::Detached { commit } = &checkout {
-        let head = crate::git::head(dir)?;
-        if head != *commit {
+        (false, true) => {
             return Err(Error::Input(format!(
-                "HEAD is {head}, not the claim's {commit}"
+                "{} has uncommitted changes and is not on {name}",
+                dir.display()
             )));
         }
+        (true, false) | (false, false) => {}
     }
-    Ok(checkout)
+    match (here || local, remote) {
+        (true, true) => {
+            if !here {
+                git(dir, &["checkout", "--quiet", name])?;
+            }
+            let tip = crate::git::remote_tip(dir, name)?;
+            git(dir, &["merge", "--quiet", "--ff-only", tip.as_str()])?;
+        }
+        (true, false) => {
+            if !here {
+                git(dir, &["checkout", "--quiet", name])?;
+            }
+        }
+        (false, true) => {
+            let tip = crate::git::remote_tip(dir, name)?;
+            git(dir, &["checkout", "--quiet", "-b", name, tip.as_str()])?;
+        }
+        (false, false) => {
+            let base = target.base.as_deref().ok_or_else(|| Error::BadReply {
+                operation: "claim",
+                why: format!("the claim names no base to start the new branch {name} from"),
+            })?;
+            let base = fetched(dir, &replied(base, "base")?)?;
+            git(dir, &["checkout", "--quiet", "-b", name, base.as_str()])?;
+        }
+    }
+    Ok(())
+}
+
+/// `commit`, fetched from origin by its id, and read back as that commit.
+fn fetched(dir: &Path, commit: &Oid) -> Result<Oid, Error> {
+    crate::git::fetch(dir, commit.as_str())?;
+    let peeled = crate::git::commit(dir, commit.as_str())?;
+    match peeled == *commit {
+        true => Ok(peeled),
+        false => Err(Error::Input(format!(
+            "{commit} is not a commit: Git reads it as {peeled}"
+        ))),
+    }
+}
+
+/// `HEAD` detached at `commit`, which must then be `HEAD`. A scratch worktree is fetched to
+/// it and reset: what a killed worker left there goes.
+fn detach(dir: &Path, commit: &Oid, scratch: bool) -> Result<(), Error> {
+    match scratch {
+        true => {
+            fetched(dir, commit)?;
+            git(
+                dir,
+                &[
+                    "checkout",
+                    "--quiet",
+                    "--detach",
+                    "--force",
+                    commit.as_str(),
+                ],
+            )?;
+            git(dir, &["clean", "-fdq"])?;
+        }
+        false => {
+            git(dir, &["checkout", "--quiet", "--detach", commit.as_str()])?;
+        }
+    }
+    let head = crate::git::head(dir)?;
+    match head == *commit {
+        true => Ok(()),
+        false => Err(Error::Input(format!(
+            "HEAD is {head}, not the claim's {commit}"
+        ))),
+    }
 }
 
 /// The JSON Schema of the result a kind of card reports.
-fn schema(kind: Kind) -> serde_json::Value {
+fn schema(kind: CardKind) -> serde_json::Value {
     let summary = serde_json::json!({"type": "object", "additionalProperties": false,
         "required": ["summary"], "properties": {"summary": {"type": "string"}}});
     let ask = serde_json::json!({"type": "object", "additionalProperties": false,
@@ -413,9 +423,9 @@ fn schema(kind: Kind) -> serde_json::Value {
     let result = serde_json::json!({"type": "object", "additionalProperties": false,
         "required": ["result"], "properties": {"result": {"enum": ["resume", "replace", "none"]}}});
     match kind {
-        Kind::Work => serde_json::json!({"oneOf": [summary, ask]}),
-        Kind::Gate => verdict,
-        Kind::Made => serde_json::json!({"oneOf": [verdict, result, ask]}),
+        CardKind::Work => serde_json::json!({"oneOf": [summary, ask]}),
+        CardKind::Preflight | CardKind::Review | CardKind::Ship => verdict,
+        CardKind::Bug => serde_json::json!({"oneOf": [result, ask]}),
     }
 }
 
@@ -460,7 +470,7 @@ pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> 
     };
     put(PACKET, packet.to_owned())?;
     put(CLAIM, pretty(file)?)?;
-    put(SCHEMA, pretty(&schema(file.kind))?)?;
+    put(SCHEMA, pretty(&schema(file.card_kind))?)?;
     let result = dir.join(RESULT);
     match std::fs::remove_file(&result) {
         Ok(()) => Ok(()),
@@ -692,6 +702,37 @@ pub fn proposed(dir: &Path, repo: &str, name: &str, head: &Oid) -> Result<Option
         .find(|p| p.head_ref_oid == head.as_str())
         .or(here.first())
         .map(|pull| pull.url.clone()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Named {
+    #[serde(flatten)]
+    pull: Pull,
+    head_ref_name: String,
+}
+
+/// Before the card's branch is pushed: the pull request the card adopts, read by its number,
+/// which must be open, from `repo` and from the branch `name`. cm opens no other for the card,
+/// so anything else stops the submit while nothing is published.
+pub fn adopted(dir: &Path, repo: &str, number: u64, name: &str) -> Result<String, Error> {
+    let number = number.to_string();
+    let fields = format!("{PULL_FIELDS},headRefName");
+    let view: Named = pulls(
+        &gh(dir, &["pr", "view", &number, "-R", repo, "--json", &fields])?,
+        "pr view",
+    )?;
+    match (
+        view.pull.state.as_str(),
+        view.pull.is_cross_repository,
+        view.head_ref_name == name,
+    ) {
+        ("OPEN", false, true) => Ok(view.pull.url),
+        (state, cross, _) => Err(Error::Input(format!(
+            "the pull request #{number} the card adopts is {state} from {} (from another repository: {cross}), not open from {name} in {repo}: cm opens no other for the card, so ask with `cm ask`",
+            view.head_ref_name
+        ))),
+    }
 }
 
 /// After the push: the pull request the list proposed, or one opened now, accepted from one
@@ -1135,8 +1176,8 @@ pub fn keep_unsent(
 #[cfg(test)]
 mod tests {
     use super::{
-        Checkout, ClaimFile, Kind, Signer, UNSENT, below, commit_all, directories, identity, idle,
-        keep_unsent, patch_id, reap, reapable, uncredentialed,
+        ClaimFile, Signer, UNSENT, below, commit_all, directories, identity, idle, keep_unsent,
+        patch_id, reap, reapable, uncredentialed,
     };
     use crate::git::{Oid, git};
     use std::process::Command;
@@ -1259,18 +1300,18 @@ mod tests {
         let file = ClaimFile {
             epoch: "demo".parse().unwrap(),
             lane: "review".parse().unwrap(),
+            launch: "launch-1".parse().unwrap(),
+            reap: reap.iter().map(|p| (*p).to_owned()).collect(),
+            tip: id(work, "HEAD"),
+            direct: false,
             card: "card-1".to_owned(),
             claim: "claim-1".to_owned(),
-            launch: "launch-1".parse().unwrap(),
+            card_kind: crate::api::types::CardKind::Bug,
             generation: 1,
             lease_until: Some(100),
-            kind: Kind::Gate,
-            checkout: Checkout::Detached {
-                commit: id(work, "HEAD"),
-            },
-            pins: Vec::new(),
+            target: None,
             judges: None,
-            reap: reap.iter().map(|p| (*p).to_owned()).collect(),
+            pins: Vec::new(),
         };
         std::fs::create_dir_all(work.join(".cm")).unwrap();
         std::fs::write(
@@ -1549,9 +1590,6 @@ mod tests {
     /// newline, and a stopped cherry-pick or revert on a reftable repository.
     #[test]
     fn every_operation_in_progress_is_seen_whatever_the_path_or_ref_backend() {
-        let detached = |work: &std::path::Path| Checkout::Detached {
-            commit: id(work, "HEAD"),
-        };
         let starts: [(&str, &[&[&str]]); 5] = [
             ("a merge", &[&["merge", "-q", "side"]]),
             ("a cherry-pick", &[&["cherry-pick", "side"]]),
@@ -1597,7 +1635,7 @@ mod tests {
                     std::fs::write(work.join("a.txt"), "resolved\n").unwrap();
                     sh(&work, &["add", "a.txt"]);
                 }
-                let said = idle(&work, &detached(&work)).unwrap_err().to_string();
+                let said = idle(&work, None).unwrap_err().to_string();
                 assert!(said.contains("in progress"), "{format} {what}: {said}");
             }
         }
