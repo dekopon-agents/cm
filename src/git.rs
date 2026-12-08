@@ -1,5 +1,6 @@
 //! The Git checks every registration makes: a file's bytes come from `git show
-//! <commit>:<path>`, and only a commit already on `origin/main` after a fetch is read.
+//! <commit>:<path>`, and only a commit the remote's main holds, fetched by its full name
+//! and compared by id, is read.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -60,11 +61,53 @@ pub fn commit(dir: &Path, at: &str) -> Result<String, Error> {
     .map_err(|_| Error::Input(format!("{at} names no commit in {}", dir.display())))
 }
 
-/// Fetches `origin`, and refuses `commit` unless `origin/main` holds it.
-pub fn on_main(dir: &Path, commit: &str) -> Result<(), Error> {
-    git(dir, &["fetch", "--quiet", "origin"])?;
-    match holds(dir, &["merge-base", "--is-ancestor", commit, "origin/main"])? {
-        true => Ok(()),
+/// A branch of `origin`, fetched now by its full name into its remote-tracking ref, and
+/// that ref's commit id. The fetch names both ends, so neither the clone's own refspec nor
+/// a local branch or tag of a like name changes what is read.
+pub fn remote_tip(dir: &Path, branch: &str) -> Result<String, Error> {
+    let tracking = format!("refs/remotes/origin/{branch}");
+    git(
+        dir,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "origin",
+            &format!("+refs/heads/{branch}:{tracking}"),
+        ],
+    )?;
+    git(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{tracking}^{{commit}}"),
+        ],
+    )
+}
+
+/// The remote main's tip, by object id, fetched now. The only way cm learns it.
+pub fn main_tip(dir: &Path) -> Result<String, Error> {
+    remote_tip(dir, "main")
+}
+
+/// Whether `origin` has the branch: `ls-remote` read for that full name exactly.
+pub fn remote_has(dir: &Path, branch: &str) -> Result<bool, Error> {
+    let full = format!("refs/heads/{branch}");
+    let listed = git(dir, &["ls-remote", "origin", &full])?;
+    Ok(listed
+        .lines()
+        .any(|line| line.split_once('\t').is_some_and(|(_, name)| name == full)))
+}
+
+/// The commit `at` names, once the remote's main holds it: fetched first, then resolved,
+/// then judged by two ids. The only way cm says "published".
+pub fn published(dir: &Path, at: &str) -> Result<String, Error> {
+    let tip = main_tip(dir)?;
+    let commit = commit(dir, at)?;
+    match holds(dir, &["merge-base", "--is-ancestor", &commit, &tip])? {
+        true => Ok(commit),
         false => Err(Error::Input(format!(
             "{commit} is not on origin/main: push it first, and register only what main holds"
         ))),
@@ -111,8 +154,7 @@ pub fn revision(root: &Path, path: &str, commit: &str) -> Result<FileBody, Error
 /// A file named on the command line, read at `at` once `origin/main` holds that commit.
 pub fn registered(file: &Path, at: &str) -> Result<FileBody, Error> {
     let (root, path) = locate(file)?;
-    let commit = commit(&root, at)?;
-    on_main(&root, &commit)?;
+    let commit = published(&root, at)?;
     revision(&root, &path, &commit)
 }
 

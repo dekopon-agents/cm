@@ -5,9 +5,10 @@
 //! One folder holds one lane's newest claim, in `.cm/claim.json`. A report given a
 //! `--launch` that file was not written for does nothing.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -203,7 +204,7 @@ pub fn check_out(
                     &format!("refs/heads/{name}"),
                 ],
             )?;
-            let remote = !git(dir, &["ls-remote", "--heads", "origin", &name])?.is_empty();
+            let remote = crate::git::remote_has(dir, &name)?;
             match (here, dirty(dir)?) {
                 (true, true) => {
                     git(dir, &["add", "--all"])?;
@@ -230,8 +231,8 @@ pub fn check_out(
                     if !here {
                         git(dir, &["checkout", "--quiet", &name])?;
                     }
-                    git(dir, &["fetch", "--quiet", "origin", &name])?;
-                    git(dir, &["merge", "--quiet", "--ff-only", "FETCH_HEAD"])?;
+                    let tip = crate::git::remote_tip(dir, &name)?;
+                    git(dir, &["merge", "--quiet", "--ff-only", &tip])?;
                 }
                 (true, false) => {
                     if !here {
@@ -239,8 +240,8 @@ pub fn check_out(
                     }
                 }
                 (false, true) => {
-                    git(dir, &["fetch", "--quiet", "origin", &name])?;
-                    git(dir, &["checkout", "--quiet", "-b", &name, "FETCH_HEAD"])?;
+                    let tip = crate::git::remote_tip(dir, &name)?;
+                    git(dir, &["checkout", "--quiet", "-b", &name, &tip])?;
                 }
                 (false, false) => {
                     git(dir, &["checkout", "--quiet", "-b", &name, base])?;
@@ -419,126 +420,270 @@ pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
     }
 }
 
-/// The process ids of every running `cargo` and `rustc` whose working directory is
-/// inside `dir`, or why that could not be told. A process whose working directory cannot
-/// be read is an unknown, not a no, unless it has exited meanwhile.
-fn builds_inside(dir: &Path) -> Result<Vec<String>, String> {
-    let dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|e| format!("{program}: {e}"))
+/// How long one probe of the process table may take before its answer counts as unknown.
+const PROBE_PATIENCE: Duration = Duration::from_secs(10);
+
+/// One run of a probe of the process table, given at most [`PROBE_PATIENCE`]. Err is the
+/// reason cleanup could not tell, ready to follow `could not tell whether a build runs
+/// there: `.
+fn probe(program: &str, args: &[&str]) -> Result<Output, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
     };
-    let mut inside = Vec::new();
-    for name in ["cargo", "rustc"] {
-        let out = run("pgrep", &["-x", name])?;
-        match out.status.code() {
-            Some(0) | Some(1) => {}
-            _ => {
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("{program}: {e}"))? {
+            Some(status) => break status,
+            None if start.elapsed() >= PROBE_PATIENCE => {
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(format!(
-                    "pgrep -x {name} failed ({}): {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    "{program} gave no answer in {} seconds",
+                    PROBE_PATIENCE.as_secs()
                 ));
             }
+            None => std::thread::sleep(Duration::from_millis(20)),
         }
-        for pid in String::from_utf8_lossy(&out.stdout).split_whitespace() {
-            let cwd = match std::fs::read_link(format!("/proc/{pid}/cwd")) {
-                Ok(cwd) => cwd,
-                Err(_) => {
-                    let out = run("lsof", &["-a", "-p", pid, "-d", "cwd", "-Fn"])?;
-                    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                    match text.lines().find_map(|l| l.strip_prefix('n')) {
-                        Some(path) => PathBuf::from(path),
-                        None => {
-                            let alive = run("ps", &["-p", pid, "-o", "pid="])?;
-                            match alive.status.code() {
-                                Some(1) => continue,
-                                _ => {
-                                    return Err(format!(
-                                        "the working directory of {name} process {pid} cannot be read"
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            if cwd.starts_with(&dir) {
-                inside.push(pid.to_owned());
+    };
+    let joined = |reader: std::thread::JoinHandle<Vec<u8>>| {
+        reader
+            .join()
+            .map_err(|_| format!("{program}: its output could not be read"))
+    };
+    Ok(Output {
+        status,
+        stdout: joined(out)?,
+        stderr: joined(err)?,
+    })
+}
+
+/// What cm can know about one process's working directory. There is no third answer:
+/// anything else is unknown, and unknown skips the delete.
+#[derive(Debug, PartialEq, Eq)]
+enum Cwd {
+    /// Canonical, and an existing directory.
+    At(PathBuf),
+    /// Proof that the process no longer exists.
+    Gone,
+}
+
+fn unreadable(name: &str, pid: &str) -> String {
+    format!("the working directory of {name} process {pid} cannot be read")
+}
+
+/// The one way cm reads a process's working directory. Where `/proc` is the process
+/// table, its link alone answers.
+#[cfg(target_os = "linux")]
+fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    match std::fs::read_link(proc.join("cwd")) {
+        Ok(link) => match std::fs::canonicalize(&link) {
+            Ok(cwd) if cwd.is_dir() => Ok(Cwd::At(cwd)),
+            Ok(_) | Err(_) => Err(unreadable(name, pid)),
+        },
+        Err(_) => match std::fs::symlink_metadata(&proc) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Cwd::Gone),
+            Ok(_) | Err(_) => Err(unreadable(name, pid)),
+        },
+    }
+}
+
+/// The one way cm reads a process's working directory. Elsewhere `lsof` must answer in
+/// full with an existing directory; otherwise `ps` may prove the process gone.
+#[cfg(not(target_os = "linux"))]
+fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
+    let out = probe("lsof", &["-a", "-p", pid, "-d", "cwd", "-Fn"])?;
+    if out.status.success() {
+        let named: Vec<&[u8]> = out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter_map(|line| line.strip_prefix(b"n"))
+            .collect();
+        if let [path] = named.as_slice() {
+            let path = std::str::from_utf8(path).map_err(|_| unreadable(name, pid))?;
+            if let Ok(cwd) = std::fs::canonicalize(path)
+                && cwd.is_dir()
+            {
+                return Ok(Cwd::At(cwd));
+            }
+        }
+    }
+    let alive = probe("ps", &["-p", pid, "-o", "pid="])?;
+    match (
+        alive.status.code(),
+        alive.stdout.is_empty() && alive.stderr.is_empty(),
+    ) {
+        (Some(1), true) => Ok(Cwd::Gone),
+        _ => Err(unreadable(name, pid)),
+    }
+}
+
+/// `pgrep` leaves out its own ancestors on the BSDs unless it is given `-a`; procps gives
+/// `-a` another meaning and leaves out only itself.
+#[cfg(target_os = "linux")]
+const PGREP: &[&str] = &["-x"];
+#[cfg(not(target_os = "linux"))]
+const PGREP: &[&str] = &["-a", "-x"];
+
+/// The process ids `pgrep` gives for `name`: exit 1 with nothing printed is none; exit 0
+/// with only process ids is those. Anything else is unknown.
+fn listed(name: &str) -> Result<Vec<String>, String> {
+    let mut args = PGREP.to_vec();
+    args.push(name);
+    let out = probe("pgrep", &args)?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let pids: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+    let ids = pids
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    match (out.status.code(), pids.is_empty(), ids) {
+        (Some(1), true, _) => Ok(pids),
+        (Some(0), false, true) => Ok(pids),
+        (Some(0 | 1), _, _) => Err(format!(
+            "pgrep -x {name} gave an answer that cannot be read"
+        )),
+        _ => Err(format!(
+            "pgrep -x {name} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+/// Every running `cargo` and `rustc` whose working directory is inside `dir`. Err: could
+/// not tell.
+fn builds_inside(dir: &Path) -> Result<Vec<String>, String> {
+    let dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let mut inside = Vec::new();
+    for name in ["cargo", "rustc"] {
+        for pid in listed(name)? {
+            match cwd_of(name, &pid)? {
+                Cwd::At(cwd) if cwd.starts_with(&dir) => inside.push(pid),
+                Cwd::At(_) | Cwd::Gone => {}
             }
         }
     }
     Ok(inside)
 }
 
-/// Cleanup before a report that ends the claim: deletes each reap path the claim file
-/// recorded, only when every condition holds, the lease read on `clock` again just
-/// before each delete. Otherwise one `reap-skipped:` line, and nothing deleted. Neither
-/// changes the report.
-pub fn reap(dir: &Path, file: &ClaimFile, clock: impl Fn() -> u64) {
-    if file.reap.is_empty() {
-        return;
+/// What the gate before one path's delete answers.
+#[derive(Debug, PartialEq, Eq)]
+enum Reap {
+    Delete,
+    /// The path is not there: nothing to do, and nothing to say.
+    Missing,
+    /// This path is skipped, with the reason; the next is still tried.
+    Skip(String),
+    /// A reason that holds for the whole folder: nothing more is deleted.
+    Stop(String),
+}
+
+/// The one gate before each delete: the path's own rules, read without following it;
+/// no build inside; the lease on `clock`; and `.cm/claim.json` still the one read.
+fn may_reap(dir: &Path, file: &ClaimFile, path: &str, clock: &impl Fn() -> u64) -> Reap {
+    let full = dir.join(path);
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Reap::Missing,
+        Err(e) => return Reap::Skip(format!("{path}: {e}")),
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Reap::Skip(format!("{path} is not a real directory"));
     }
-    let skip = |why: String| eprintln!("reap-skipped: {why}");
-    let lapsed = || file.lease_until.is_some_and(|end| end <= clock());
-    let lapse = "the claim's lease has ended by this machine's clock";
-    if lapsed() {
-        return skip(lapse.to_owned());
+    if let Err(why) = reapable(dir, path) {
+        return Reap::Skip(why.to_string());
     }
     match builds_inside(dir) {
         Ok(pids) if pids.is_empty() => {}
         Ok(pids) => {
-            return skip(format!(
+            return Reap::Stop(format!(
                 "cargo or rustc runs inside the worktree: {}",
                 pids.join(" ")
             ));
         }
-        Err(why) => return skip(format!("could not tell whether a build runs there: {why}")),
+        Err(why) => {
+            return Reap::Stop(format!("could not tell whether a build runs there: {why}"));
+        }
+    }
+    if file.lease_until.is_some_and(|end| end <= clock()) {
+        return Reap::Stop("the claim's lease has ended by this machine's clock".to_owned());
+    }
+    let now = ClaimFile::read(dir)
+        .ok()
+        .and_then(|f| serde_json::to_value(f).ok());
+    match now.is_some() && now == serde_json::to_value(file).ok() {
+        true => Reap::Delete,
+        false => Reap::Stop(format!("{CLAIM} changed while cleaning up")),
+    }
+}
+
+/// Cleanup before a report that ends the claim: each reap path the claim file recorded
+/// is deleted only when [`may_reap`] says so, asked again for every path. Each refusal
+/// prints one `reap-skipped:` line. Neither changes the report.
+pub fn reap(dir: &Path, file: &ClaimFile, clock: impl Fn() -> u64) {
+    if file.reap.is_empty() {
+        return;
     }
     for path in &file.reap {
-        let full = dir.join(path);
-        let meta = match std::fs::symlink_metadata(&full) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                skip(format!("{path}: {e}"));
-                continue;
+        match may_reap(dir, file, path, &clock) {
+            Reap::Delete => {
+                if let Err(e) = std::fs::remove_dir_all(dir.join(path)) {
+                    eprintln!("reap-failed: {path}: {e}");
+                }
             }
-        };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            skip(format!("{path} is not a real directory"));
-            continue;
-        }
-        if let Err(why) = reapable(dir, path) {
-            skip(why.to_string());
-            continue;
-        }
-        let now = ClaimFile::read(dir)
-            .ok()
-            .map(|f| serde_json::to_value(f).ok());
-        if now != Some(serde_json::to_value(file).ok()) {
-            return skip(format!("{CLAIM} changed while cleaning up"));
-        }
-        if lapsed() {
-            return skip(lapse.to_owned());
-        }
-        if let Err(e) = std::fs::remove_dir_all(&full) {
-            eprintln!("reap-failed: {path}: {e}");
+            Reap::Missing => {}
+            Reap::Skip(why) => eprintln!("reap-skipped: {why}"),
+            Reap::Stop(why) => return eprintln!("reap-skipped: {why}"),
         }
     }
 }
 
-/// Keeps a report that never reached the API, and leaves `.cm/result.json` in place.
+/// Whose token a report goes with: the lane's worker's, or the runner's, which may give
+/// back a claim whose start it recorded. An unsent report keeps it, so it is sent again
+/// with the same token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Signer {
+    Lane,
+    Run,
+}
+
+/// Keeps a report that never reached the API, with whose token it goes, and leaves `.cm/result.json` in place.
 pub fn keep_unsent(
     dir: &Path,
     route: &str,
+    signer: Signer,
     file: &ClaimFile,
     body: &impl Serialize,
 ) -> Result<(), Error> {
     let unsent = serde_json::json!({
         "route": route,
+        "signer": signer,
         "epoch": file.epoch,
         "lane": file.lane,
         "claim": file.claim,
@@ -554,7 +699,9 @@ pub fn keep_unsent(
 
 #[cfg(test)]
 mod tests {
-    use super::{Checkout, ClaimFile, Kind, branch, patch_id, reap, reapable};
+    use super::{
+        Checkout, ClaimFile, Kind, Signer, UNSENT, branch, keep_unsent, patch_id, reap, reapable,
+    };
     use crate::git::git;
     use std::process::Command;
 
@@ -657,10 +804,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_lease_is_read_again_just_before_a_delete() {
-        let (_dir, work) = repository();
-        std::fs::create_dir_all(work.join("target/debug")).unwrap();
+    fn claim_file(work: &std::path::Path, reap: &[&str]) -> ClaimFile {
         let file = ClaimFile {
             epoch: "demo".parse().unwrap(),
             lane: "review".parse().unwrap(),
@@ -671,11 +815,11 @@ mod tests {
             lease_until: Some(100),
             kind: Kind::Gate,
             checkout: Checkout::Detached {
-                commit: git(&work, &["rev-parse", "HEAD"]).unwrap(),
+                commit: git(work, &["rev-parse", "HEAD"]).unwrap(),
             },
             pins: Vec::new(),
             judges: None,
-            reap: vec!["target".to_owned()],
+            reap: reap.iter().map(|p| (*p).to_owned()).collect(),
         };
         std::fs::create_dir_all(work.join(".cm")).unwrap();
         std::fs::write(
@@ -683,6 +827,17 @@ mod tests {
             serde_json::to_string(&file).unwrap(),
         )
         .unwrap();
+        file
+    }
+
+    #[test]
+    fn the_lease_is_read_again_before_each_delete() {
+        let (_dir, work) = repository();
+        std::fs::write(work.join(".gitignore"), "/target/\n/out/\n").unwrap();
+        for path in ["target/debug", "out/x"] {
+            std::fs::create_dir_all(work.join(path)).unwrap();
+        }
+        let file = claim_file(&work, &["target", "out"]);
         let calls = std::cell::Cell::new(0u64);
         reap(&work, &file, || {
             calls.set(calls.get() + 1);
@@ -691,12 +846,29 @@ mod tests {
                 _ => 150,
             }
         });
-        assert!(calls.get() >= 2, "the lease was read once");
-        assert!(
-            work.join("target/debug").exists(),
-            "deleted after the lease ended"
-        );
-        reap(&work, &file, || 50);
         assert!(!work.join("target").exists(), "a live lease deletes it");
+        assert!(work.join("out/x").exists(), "deleted after the lease ended");
+    }
+
+    #[test]
+    fn an_unsent_report_keeps_whose_token_it_goes_with() {
+        let (_dir, work) = repository();
+        let file = claim_file(&work, &[]);
+        let mut kept = Vec::new();
+        for signer in [Signer::Run, Signer::Lane] {
+            keep_unsent(
+                &work,
+                "release",
+                signer,
+                &file,
+                &serde_json::json!({"reason": "r"}),
+            )
+            .unwrap();
+            let text = std::fs::read_to_string(work.join(UNSENT)).unwrap();
+            kept.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+        }
+        assert_eq!(kept[0]["signer"], "run");
+        assert_eq!(kept[1]["signer"], "lane");
+        assert_eq!(kept[0]["body"], kept[1]["body"]);
     }
 }

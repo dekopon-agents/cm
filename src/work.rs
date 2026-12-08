@@ -13,7 +13,7 @@ use crate::error::Error;
 use crate::git::git;
 use crate::id::Id;
 use crate::plan::{Remedy, Verdict, call, with};
-use crate::worktree::{self, Checkout, ClaimFile, Kind};
+use crate::worktree::{self, Checkout, ClaimFile, Kind, Signer};
 
 #[derive(clap::Args)]
 pub struct ClaimArgs {
@@ -122,14 +122,6 @@ impl Held {
     }
 }
 
-/// Whose token a report goes with: the lane's worker's, or the runner's, which may give
-/// back a claim whose start it recorded.
-#[derive(Clone, Copy)]
-pub enum Signer {
-    Lane,
-    Run,
-}
-
 /// Sends a report that ends the claim. In a worktree it cleans up first, and a report
 /// that never got an answer is kept in `.cm/unsent.json`.
 async fn send<B, T, F, Fut>(
@@ -150,7 +142,7 @@ where
     let answer = api::patiently(api::PATIENCE, || Ok(attempt(held.client(signer)?))).await;
     match (answer, held) {
         (Err(error), Held::Worktree { dir, file }) if error.retried() => {
-            worktree::keep_unsent(dir, route, file, body)?;
+            worktree::keep_unsent(dir, route, signer, file, body)?;
             Err(Error::Unsent(format!(
                 "{route} got no answer ({error}); kept in {}",
                 dir.join(worktree::UNSENT).display()
@@ -203,6 +195,10 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
     if let Some(dir) = &args.worktree {
         worktree::ready(dir, &args.reap)?;
     }
+    let base = match (&args.worktree, &args.base) {
+        (Some(dir), _) => Some(crate::git::main_tip(dir)?),
+        (None, base) => base.clone(),
+    };
     let work = with(epoch, args.lane.as_str())?;
     let launch = match args.launch {
         Some(launch) => launch,
@@ -220,13 +216,6 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
             )?;
             launch
         }
-    };
-    let base = match (&args.worktree, &args.base) {
-        (Some(dir), _) => {
-            git(dir, &["fetch", "--quiet", "origin"])?;
-            Some(git(dir, &["rev-parse", "origin/main"])?)
-        }
-        (None, base) => base.clone(),
     };
     let body = types::ClaimBody {
         base: base.clone(),
@@ -413,9 +402,9 @@ async fn worked(
                     made.lines().last().unwrap_or_default().to_owned()
                 }
             };
-            git(dir, &["fetch", "--quiet", "origin"])?;
-            let merge_base = git(dir, &["merge-base", "origin/main", "HEAD"])?;
+            let tip = crate::git::main_tip(dir)?;
             let head = git(dir, &["rev-parse", "HEAD"])?;
+            let merge_base = git(dir, &["merge-base", &tip, &head])?;
             let patch = worktree::patch_id(dir, &merge_base, &head)?;
             Ok((
                 types::RevisionBody::PullBody(types::RevisionBodyPullBody {
@@ -434,20 +423,7 @@ async fn worked(
                     "the worktree has no commit beyond origin/main to submit".to_owned(),
                 ));
             }
-            let mut pushed = false;
-            for _ in 0..3 {
-                git(dir, &["fetch", "--quiet", "origin"])?;
-                git(dir, &["rebase", "--quiet", "origin/main"])?;
-                if git(dir, &["push", "--quiet", "origin", "HEAD:main"]).is_ok() {
-                    pushed = true;
-                    break;
-                }
-            }
-            if !pushed {
-                return Err(Error::Input(
-                    "main moved on every push: try again".to_owned(),
-                ));
-            }
+            push_to_main(dir)?;
             let head = git(dir, &["rev-parse", "HEAD"])?;
             let mut adopts = Vec::new();
             for adopt in &args.adopt {
@@ -483,6 +459,31 @@ async fn worked(
     }
 }
 
+/// Rebases onto main's tip and pushes to main by its full name, three times while main
+/// moves under the push. A push refused while main stayed where it was is its own error.
+fn push_to_main(dir: &std::path::Path) -> Result<(), Error> {
+    let mut refused: Option<(String, Error)> = None;
+    for _ in 0..3 {
+        let tip = crate::git::main_tip(dir)?;
+        if let Some((before, error)) = refused.take()
+            && before == tip
+        {
+            return Err(error);
+        }
+        git(dir, &["rebase", "--quiet", &tip])?;
+        match git(dir, &["push", "--quiet", "origin", "HEAD:refs/heads/main"]) {
+            Ok(_) => return Ok(()),
+            Err(error) => refused = Some((tip, error)),
+        }
+    }
+    match refused {
+        Some((before, error)) if crate::git::main_tip(dir)? == before => Err(error),
+        Some(_) | None => Err(Error::Input(
+            "main moved on every push: try again".to_owned(),
+        )),
+    }
+}
+
 fn commit_revision(commit: String) -> types::RevisionBody {
     types::RevisionBody::CommitBody(types::RevisionBodyCommitBody {
         commit,
@@ -493,11 +494,10 @@ fn commit_revision(commit: String) -> types::RevisionBody {
 pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
     let (revision, adopts) = match (&held, &args.commit) {
-        (Held::Worktree { dir, .. }, Some(commit)) => {
-            let commit = crate::git::commit(dir, commit)?;
-            crate::git::on_main(dir, &commit)?;
-            (commit_revision(commit), Vec::new())
-        }
+        (Held::Worktree { dir, .. }, Some(commit)) => (
+            commit_revision(crate::git::published(dir, commit)?),
+            Vec::new(),
+        ),
         (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new()),
         (Held::Worktree { dir, file }, None) => match file.kind {
             Kind::Work => worked(dir, file, &args).await?,
@@ -594,7 +594,8 @@ pub struct BugResultArgs {
     /// `resume` or `replace`; neither for a lane's bug card.
     #[arg(value_enum)]
     result: Option<Remedy>,
-    /// The commit the result was made at; in a worktree, its HEAD.
+    /// The commit the result was made at; in a worktree, its HEAD by default, and refused
+    /// unless origin/main holds it after a fetch, since the gate that judges it fetches it.
     #[arg(long)]
     commit: Option<String>,
     #[arg(long)]
@@ -604,8 +605,10 @@ pub struct BugResultArgs {
 pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
     let commit = match (&held, args.commit) {
-        (_, Some(commit)) => commit,
-        (Held::Worktree { dir, .. }, None) => git(dir, &["rev-parse", "HEAD"])?,
+        (Held::Worktree { dir, .. }, commit) => {
+            crate::git::published(dir, commit.as_deref().unwrap_or("HEAD"))?
+        }
+        (Held::Bare { .. }, Some(commit)) => commit,
         (Held::Bare { .. }, None) => {
             return Err(Error::Input(
                 "without --worktree, name the commit with --commit".to_owned(),

@@ -64,8 +64,7 @@ impl RecipeKind {
 pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let (root, path) = git::locate(file)?;
-    let head = git::commit(&root, "HEAD")?;
-    git::on_main(&root, &head)?;
+    let head = git::published(&root, "HEAD")?;
     let table = git::revision(&root, &path, &head)?;
     let lanes = crate::lanes::parse(&table.text, &format!("{path} at {head}"))?;
     let mut recipes = Vec::new();
