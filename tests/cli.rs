@@ -1548,7 +1548,8 @@ esac"#,
 }
 
 /// Case table 7, In1 to In6, In9, Hd11 (K1, K3): everything a submit is given is read, and
-/// every adopted file read, before anything is pushed or registered.
+/// every adopted file read, before anything is pushed or registered. R7-5: two adoptions
+/// whose ids differ only in ASCII case are one name to the API, so the pair is refused here.
 #[test]
 fn everything_a_submit_is_given_is_read_before_anything_is_written() {
     let dir = tempfile::tempdir().unwrap();
@@ -1560,8 +1561,16 @@ fn everything_a_submit_is_given_is_read_before_anything_is_written() {
         cm(&api.url, &tokens, &args)
     };
     let good = "rule/r=rules/r.md";
-    let plain: [&[&str]; 5] = [
+    let plain: [&[&str]; 6] = [
         &["--summary", "s", "--adopt", good, "--usage", "1/2"],
+        &[
+            "--summary",
+            "s",
+            "--adopt",
+            "rule/R=rules/r.md",
+            "--adopt",
+            good,
+        ],
         &[
             "--summary",
             "s",

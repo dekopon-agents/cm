@@ -351,7 +351,7 @@ struct Adopt {
 }
 
 /// Every `--adopt`, read whole before anything is written: its kind a recipe kind, its id
-/// an id, and no name given twice.
+/// an id, and no name given twice, ids compared regardless of ASCII case as the API does.
 fn adoptions(checkout: &Checkout, given: &[String]) -> Result<Vec<Adopt>, Error> {
     if !given.is_empty() && matches!(checkout, Checkout::Branch { .. }) {
         return Err(Error::Input(
@@ -368,7 +368,8 @@ fn adoptions(checkout: &Checkout, given: &[String]) -> Result<Vec<Adopt>, Error>
             .map_err(|_| bad("the kind is template, rule or skill"))?
             .word();
         let id: Id = id.parse().map_err(|why: String| bad(&why))?;
-        if adopts.iter().any(|a| a.kind == kind && a.id == id) {
+        let same = |a: &Adopt| a.kind == kind && a.id.as_str().eq_ignore_ascii_case(id.as_str());
+        if adopts.iter().any(same) {
             return Err(bad("that name is adopted twice"));
         }
         adopts.push(Adopt {
