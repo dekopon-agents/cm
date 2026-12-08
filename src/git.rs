@@ -124,6 +124,39 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_owned()
 }
 
+/// `git push` of `refspec` to `url`, a push URL cm read earlier, and to nowhere else. Git
+/// is given the URL as a remote of this call's own name in its environment, never as an
+/// argument, so no command line holds a credential and a push URL added to origin since is
+/// not pushed to. The remote's `pushurl` is the URL too, so `pushInsteadOf` does not rewrite
+/// it a second time. A failure prints `shown`, the URL without credentials.
+pub fn push_to(dir: &Path, url: &str, shown: &str, refspec: &str) -> Result<(), Error> {
+    let name = crate::id::Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
+    let remote = format!("cm-push-{name}");
+    let first: usize = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let mut command = command(dir);
+    command.env("GIT_CONFIG_COUNT", (first + 2).to_string());
+    for (n, key) in ["url", "pushurl"].into_iter().enumerate() {
+        command
+            .env(
+                format!("GIT_CONFIG_KEY_{}", first + n),
+                format!("remote.{remote}.{key}"),
+            )
+            .env(format!("GIT_CONFIG_VALUE_{}", first + n), url);
+    }
+    let said = ["push", "--quiet", "--no-follow-tags", shown, refspec];
+    let out = command
+        .args(["push", "--quiet", "--no-follow-tags", &remote, refspec])
+        .output()
+        .map_err(|e| failed(dir, &said, e.to_string()))?;
+    match out.status.success() {
+        true => Ok(()),
+        false => Err(failed(dir, &said, stderr(&out))),
+    }
+}
+
 /// `git -C <dir> <args>`, its standard output's bytes when it exits 0.
 pub fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
     let out = run(dir, args)?;

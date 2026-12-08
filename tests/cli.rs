@@ -1848,6 +1848,75 @@ fn a_token_in_the_push_url_is_never_printed_or_passed_on() {
     }
 }
 
+/// R7-1: a pull-request card's branch goes to the one push URL read before `gh pr list`,
+/// though a second push URL is added to origin while the list is asked, and that URL's
+/// credentials are in no argument cm gives Git.
+#[test]
+fn a_pull_request_card_pushes_only_to_the_url_it_read_before_the_list() {
+    let token_text = "MADEUPTOKEN";
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin.git");
+    let second = dir.path().join("second.git");
+    let url = format!("file://someuser:{token_text}@localhost{}", origin.display());
+    let other = format!("file://other:{token_text}@localhost{}", second.display());
+    let script = format!(
+        r#"case "$1 $2" in
+"pr list")
+  '{real}' config --add remote.origin.pushurl '{url}'
+  '{real}' config --add remote.origin.pushurl '{other}'
+  echo '[]' ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}\n' "$3" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac"#
+    );
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+    sh(
+        dir.path(),
+        &["init", "-q", "--bare", second.to_str().unwrap()],
+    );
+    sh(&work, &["remote", "set-url", "origin", &url]);
+    tool(
+        &bin,
+        "git",
+        &format!(
+            "case \"$*\" in *{token_text}*) echo 'a secret in my arguments' >&2; exit 3 ;; esac\nexec '{real}' \"$@\""
+        ),
+    );
+    let out = cm_with_path(
+        &api.url,
+        &tokens,
+        &bin,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        sh(&origin, &["rev-parse", "refs/heads/card/card-1"]),
+        sh(&work, &["rev-parse", "HEAD"]),
+        "origin did not take the card's branch"
+    );
+    assert_eq!(
+        sh(&second, &["for-each-ref", "refs/heads/"]),
+        "",
+        "the URL added during the list took the card's branch"
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(!stdout.contains(token_text) && !stderr.contains(token_text));
+}
+
 /// Ds3 and Ds4 (K4): a direct card pushes only to origin's one push URL, which must be the
 /// URL main is read back from.
 #[test]

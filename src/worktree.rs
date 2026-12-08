@@ -646,9 +646,22 @@ fn destination(dir: &Path) -> Result<(String, String), Error> {
     }
 }
 
+/// Origin's one push URL, read once: `url` as Git gave it, which cm hands only to Git and
+/// only in its environment, and `shown`, the same URL without credentials.
+pub struct Destination {
+    url: String,
+    pub shown: String,
+}
+
 /// The repository a card branch is pushed to and every forge call names.
-pub fn forge_repo(dir: &Path) -> Result<String, Error> {
-    destination(dir).map(|(_, shown)| shown)
+pub fn forge_repo(dir: &Path) -> Result<Destination, Error> {
+    destination(dir).map(|(url, shown)| Destination { url, shown })
+}
+
+/// Pushes `refspec` to `to` and nowhere else, however origin's push URLs have changed since
+/// `to` was read.
+pub fn push_to(dir: &Path, to: &Destination, refspec: &str) -> Result<(), Error> {
+    crate::git::push_to(dir, &to.url, &to.shown, refspec)
 }
 
 /// A direct card's push goes where cm reads main back from: origin's one push URL is its

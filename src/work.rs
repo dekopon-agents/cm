@@ -459,18 +459,9 @@ async fn worked(
             let tip = crate::git::main_tip(dir)?;
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
             let patch = worktree::patch_id(dir, &merge_base, &head)?;
-            let listed = worktree::proposed(dir, &repo, &name, &head)?;
-            git(
-                dir,
-                &[
-                    "push",
-                    "--quiet",
-                    "--no-follow-tags",
-                    "origin",
-                    &format!("{head}:refs/heads/{name}"),
-                ],
-            )?;
-            let pull = worktree::opened(dir, &repo, &name, &head, listed, title, summary)?;
+            let listed = worktree::proposed(dir, &repo.shown, &name, &head)?;
+            worktree::push_to(dir, &repo, &format!("{head}:refs/heads/{name}"))?;
+            let pull = worktree::opened(dir, &repo.shown, &name, &head, listed, title, summary)?;
             Ok((
                 types::RevisionBody::PullBody(types::RevisionBodyPullBody {
                     head: head.to_string(),
