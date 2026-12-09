@@ -8,6 +8,8 @@ use crate::api::types::Problem;
 pub enum Error {
     /// The API refused the call; nothing was written.
     Refused(Problem),
+    /// The API refused the call's token: a renewed token may be answered otherwise.
+    Token(Problem),
     /// The API refused this `cm` as too old.
     Upgrade { min: String, sentence: String },
     /// The API answered 5xx: it may not have seen the call.
@@ -49,6 +51,7 @@ impl Error {
         match self {
             Self::Unavailable(_) | Self::Unreachable(_) => true,
             Self::Refused(_)
+            | Self::Token(_)
             | Self::Upgrade { .. }
             | Self::UnknownKey { .. }
             | Self::BadReply { .. }
@@ -64,7 +67,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused(p) => write!(f, "refused {p}"),
+            Self::Refused(p) | Self::Token(p) => write!(f, "refused {p}"),
             Self::Upgrade { min, sentence } => {
                 write!(f, "refused upgrade_required: {sentence}\ncm upgrade {min}")
             }

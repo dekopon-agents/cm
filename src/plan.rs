@@ -633,6 +633,8 @@ pub async fn force(ctx: &Ctx, args: ForceArgs) -> Result<(), Error> {
     )?)
 }
 
+/// Sent once, never again by cm itself: a restore sent again after work resumed would roll
+/// that work back again.
 pub async fn restore(ctx: &Ctx, copy: String) -> Result<(), Error> {
     let body = types::RestoreBody { copy };
     ctx.answer(&call!(with(ctx.epoch()?, "admin")?, restore, &body)?)

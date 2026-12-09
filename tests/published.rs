@@ -98,8 +98,8 @@ enum Shape {
     WorkerRebasePaused,
     /// The adopted file's first registration is answered 503 (Su9).
     RegisterFailsOnce,
-    /// The first registration is refused, so the first submit stops after its push and
-    /// prints the command that reports it (Su3; case table 7, S2).
+    /// The first registration is refused for its token, so the first submit stops after its
+    /// push and prints the command that reports it (Su3; case table 7, S2; case table 23, P3).
     RegisterRefusedOnce,
     /// The same, and main moves on before that command runs (Su4).
     RegisterRefusedThenMoved,
@@ -842,19 +842,34 @@ impl Scene {
 
 /// The stand-in: a claim answers as `claimed` gives, and every other route takes the call.
 fn api(claimed: serde_json::Value) -> StandIn {
-    api_failing(claimed, None)
+    api_failing(claimed, None, false)
 }
 
-/// As `api`, with the first registration of a revision answered `first`.
-fn api_failing(claimed: serde_json::Value, first: Option<(u16, String)>) -> StandIn {
+/// As `api`, with the first registration of a revision answered `first`, and registrations
+/// and reports answered as the service does. With `lose`, the first report the service takes
+/// loses its reply, and the call sent again is refused for its token.
+fn api_failing(claimed: serde_json::Value, first: Option<(u16, String)>, lose: bool) -> StandIn {
     let failed = std::sync::atomic::AtomicBool::new(false);
+    let store = std::sync::Mutex::new(Store::default());
+    let lost = std::sync::atomic::AtomicUsize::new(usize::from(!lose) * 2);
     StandIn::start(move |req, _| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let result = req.path.ends_with("/result");
+        if result && lost.compare_exchange(1, 2, SeqCst, SeqCst).is_ok() {
+            return (401, problem("token_expired", "the token has expired"));
+        }
         let path = req.path.as_str();
         let registration = path.starts_with("/v1/revisions/") && !path.ends_with("/accept");
         if let (true, Some((status, body))) = (registration, &first)
             && !failed.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             return (*status, body.clone());
+        }
+        if let Some((status, body)) = store.lock().unwrap().answer(req) {
+            if result && status == 200 && lost.compare_exchange(0, 1, SeqCst, SeqCst).is_ok() {
+                return (503, problem("store", "the reply was lost"));
+            }
+            return (status, body);
         }
         let answer = if path.ends_with("/starts") {
             json!({"lane": "lane-a", "launch": req.json()["launch"]})
@@ -1269,14 +1284,15 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
         P::Bare => {
             let api = api(json!({}));
             let mut results = Vec::new();
-            for route in ["submit", "bug-result"] {
+            // Two claims, since a claim reports once.
+            for (route, claim) in [("submit", "claim-1"), ("bug-result", "claim-2")] {
                 let before = api.requests().len();
                 let out = cm(
                     &api.url,
                     &scene.tokens,
                     &[
-                        "--epoch", "demo", route, "--lane", "lane-a", "--claim", "claim-1",
-                        "--commit", UNKNOWN,
+                        "--epoch", "demo", route, "--lane", "lane-a", "--claim", claim, "--commit",
+                        UNKNOWN,
                     ],
                 );
                 results.push(sent(&api, before, &out).map(|b| b["revision"]["commit"].clone()));
@@ -1342,9 +1358,9 @@ fn resumed(scene: &Scene, shape: Shape) -> Want {
         | S::LostReplyThenRemoved
         | S::PushLandsAfterTheCheck
         | S::LateLandingThenRemoved => None,
-        _ => Some((409, problem("stale_call", "not now"))),
+        _ => Some((401, problem("token_expired", "the token has expired"))),
     };
-    let api = api_failing(work_card(&scene.start), first);
+    let api = api_failing(work_card(&scene.start), first, false);
     let out = claim(scene, &api, &["--launch", "launch-1", "--direct"]);
     assert!(out.status.success(), "{:?}", text(&out));
     let lost = matches!(
@@ -1573,4 +1589,70 @@ fn a_commit_is_published_only_when_the_remote_main_holds_it_by_id() {
         ROWS.len(),
         wrong.join("\n")
     );
+}
+
+/// Case table 23, W16 (R22c-1), W7, W9 and W21 (design P): the service takes a direct submit's
+/// report, its reply is lost, and the call sent again is refused for its token. The command
+/// printed then (W16), the one a plain submit prints (W7), the one a plain submit prints from
+/// the card's commit before its rebase, which main holds every change of (W9), and a hand
+/// `--commit` run again (W21) each send that exact report again, and the service answers it
+/// with the first receipt, though the claim has closed and no registration is taken under it.
+#[test]
+fn a_report_whose_reply_was_lost_is_finished_by_sending_it_again() {
+    for row in ["W16", "W7", "W9", "W21"] {
+        let scene = Scene::new();
+        let api = api_failing(work_card(&scene.start), None, true);
+        let out = claim(&scene, &api, &["--launch", "launch-1", "--direct"]);
+        assert!(out.status.success(), "{row}: {:?}", text(&out));
+        if row == "W9" {
+            scene.pushed_elsewhere();
+        }
+        std::fs::create_dir_all(scene.work.join("rules")).unwrap();
+        std::fs::write(scene.work.join("rules/r.md"), "a rule\n").unwrap();
+        sh(&scene.work, &["add", "--all"]);
+        sh(&scene.work, &["commit", "-q", "-m", "the card's work"]);
+        let card = sh(&scene.work, &["rev-parse", "HEAD"]);
+        let w = scene.work.to_str().unwrap();
+        let adopting = ["submit", "--worktree", w, "--launch", "launch-1"];
+        let adopting = [&adopting[..], &["--adopt", "rule/r=rules/r.md"]].concat();
+        let plain = [&adopting[..], &["--summary", "s"]].concat();
+        let hand = [&adopting[..], &["--commit", &card]].concat();
+        let run = |args: &[&str]| cm(&api.url, &scene.tokens, args);
+        let first = match row {
+            "W21" => {
+                sh(
+                    &scene.work,
+                    &["push", "-q", "origin", "HEAD:refs/heads/main"],
+                );
+                run(&hand)
+            }
+            _ => run(&plain),
+        };
+        assert!(!first.status.success(), "{row}: {:?}", text(&first));
+        let lost = api.requests().last().unwrap().json();
+        let next = match row {
+            "W16" => printed(&first).unwrap(),
+            "W21" => hand.iter().map(|a| (*a).to_owned()).collect(),
+            _ => {
+                if row == "W9" {
+                    sh(&scene.work, &["checkout", "-q", "--detach", &card]);
+                }
+                let out = run(&plain);
+                let said = match row {
+                    "W9" => "nothing of the card's is left to push",
+                    _ => "main already holds",
+                };
+                assert!(text(&out).1.contains(said), "{row}: {:?}", text(&out));
+                printed(&out).unwrap()
+            }
+        };
+        let next: Vec<&str> = next.iter().map(String::as_str).collect();
+        let out = run(&next);
+        assert!(out.status.success(), "{row}: {:?}", text(&out));
+        let seen = api.requests();
+        let last = seen.last().unwrap();
+        assert!(last.path.ends_with("/result"), "{row}: {}", last.path);
+        assert_eq!(last.json(), lost, "{row}");
+        assert!(lost["adopts"][0]["reference"].is_string(), "{row}");
+    }
 }

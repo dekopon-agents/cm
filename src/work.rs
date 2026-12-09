@@ -217,6 +217,9 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
                 args.lane.as_str(),
                 &body
             )?;
+            eprintln!(
+                "cm: claiming as launch {launch}: if this stops before it says what it claimed, claim again with --launch {launch}"
+            );
             launch
         }
     };
@@ -268,7 +271,7 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
             }
             _ => tip,
         };
-        let file = ClaimFile {
+        let mut file = ClaimFile {
             epoch: epoch.clone(),
             lane: args.lane.clone(),
             launch: launch.clone(),
@@ -296,6 +299,8 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
                 "cm: claim {} of launch {launch}: the worktree could not be set up, so it is given back: {error}",
                 claimed.claim
             );
+            // Nothing to reap: the claim file is written last, so it never named this claim.
+            file.reap.clear();
             let held = Held::Worktree {
                 dir: dir.clone(),
                 file: Box::new(file),
@@ -397,60 +402,80 @@ fn adoptions(file: &ClaimFile, given: &[String]) -> Result<Vec<Adopt>, Error> {
     Ok(adopts)
 }
 
-/// Registers each adopted file as `at`, a commit main holds, holds it, sending each again
-/// while the API gives no answer: a registration of a revision the store holds is repeated.
-/// Every file is read before the first is sent.
-async fn register(
-    dir: &Path,
-    file: &ClaimFile,
-    adopts: &[Adopt],
-    at: &Oid,
-) -> Result<Vec<types::Pin>, Error> {
-    let bodies = adopts
-        .iter()
-        .map(|adopt| crate::git::revision(dir, &adopt.path, at))
-        .collect::<Result<Vec<_>, Error>>()?;
-    let mut pins = Vec::new();
-    for (adopt, body) in adopts.iter().zip(bodies) {
-        let registered = api::patiently(api::PATIENCE, || {
-            let work = with(&file.epoch, file.lane.as_str())?;
-            let (kind, id, claim, body) = (
-                adopt.kind,
-                adopt.id.clone(),
-                file.claim.clone(),
-                body.clone(),
-            );
-            Ok(async move {
-                call!(
-                    work,
-                    register_revision,
-                    kind,
-                    id.as_str(),
-                    Some(claim.as_str()),
-                    &body
-                )
-            })
+/// An adopted file, and its revision as the commit submitted holds it.
+type Adopted = (Adopt, types::FileBody);
+
+/// Each adopted file as `at`, a commit main holds, holds it, read before anything is sent.
+fn read(dir: &Path, adopts: Vec<Adopt>, at: &Oid) -> Result<Vec<Adopted>, Error> {
+    adopts
+        .into_iter()
+        .map(|adopt| {
+            let body = crate::git::revision(dir, &adopt.path, at)?;
+            Ok((adopt, body))
         })
-        .await?;
-        pins.push(types::Pin {
-            hash: registered.hash,
-            reference: registered.reference,
-        });
+        .collect()
+}
+
+/// The pin a report names for an adopted file: the API's reference for that revision and the
+/// file's hash, both from the commit itself, so a report sent again is the same body.
+fn pin((adopt, body): &Adopted) -> types::Pin {
+    types::Pin {
+        hash: body.hash.clone(),
+        reference: format!("cmrn::{}/{}@{}", adopt.kind, adopt.id, body.commit),
     }
-    Ok(pins)
+}
+
+/// Sends the submission. The API answers `unregistered` only to the card's open claim, and
+/// writes nothing then: each adopted file is registered under the claim, sending each again
+/// while the API gives no answer, and the same body is sent again.
+async fn reported(
+    held: &Held,
+    files: &[Adopted],
+    body: types::ResultBody,
+) -> Result<types::Written, Error> {
+    match report!(held, submit_result, body.clone()) {
+        Err(Error::Refused(types::Problem::Plain(problem)))
+            if problem.code == types::ProblemPlainCode::Unregistered && !files.is_empty() =>
+        {
+            for (adopt, file) in files {
+                api::patiently(api::PATIENCE, || {
+                    let work = held.client(Signer::Lane)?;
+                    let (kind, id, claim, file) = (
+                        adopt.kind,
+                        adopt.id.clone(),
+                        held.claim().to_owned(),
+                        file.clone(),
+                    );
+                    Ok(async move {
+                        call!(
+                            work,
+                            register_revision,
+                            kind,
+                            id.as_str(),
+                            Some(claim.as_str()),
+                            &file
+                        )
+                    })
+                })
+                .await?;
+            }
+            report!(held, submit_result, body)
+        }
+        sent => sent,
+    }
 }
 
 /// What a worktree's work card submits: in a repository that takes pull requests, its
 /// pushed branch, the pull request and the change's patch id; otherwise its commit,
-/// pushed to main, with each adopted file registered there. Every refusal cm can make
+/// pushed to main, and each adopted file as that commit holds it. Every refusal cm can make
 /// comes before the push. Once a direct push may have landed, a failure ends with the one
 /// command that finishes; a plain submit never picks up from an earlier one.
-async fn worked(
+fn worked(
     dir: &Path,
     file: &ClaimFile,
     args: &SubmitArgs,
-    adopts: &[Adopt],
-) -> Result<(types::RevisionBody, Vec<types::Pin>, Option<Oid>), Error> {
+    adopts: Vec<Adopt>,
+) -> Result<(types::RevisionBody, Vec<Adopted>, Option<Oid>), Error> {
     let summary = args.summary.as_deref().ok_or(Error::Input(
         "a work card's submission needs --summary".to_owned(),
     ))?;
@@ -502,22 +527,28 @@ async fn worked(
                     "the worktree has no commit beyond origin/main to submit".to_owned(),
                 ));
             }
-            let pushed = push_to_main(dir, file, adopts, args)?;
-            let pins = register(dir, file, adopts, &pushed)
-                .await
-                .map_err(|error| on_main(error, dir, file, &pushed, args))?;
-            Ok((commit_revision(pushed.to_string()), pins, Some(pushed)))
+            let pushed = push_to_main(dir, file, &adopts, args)?;
+            let files =
+                read(dir, adopts, &pushed).map_err(|e| on_main(e, dir, file, &pushed, args))?;
+            Ok((commit_revision(pushed.to_string()), files, Some(pushed)))
         }
     }
 }
 
-/// A refusal after a direct push put `pushed` on main, ending with the one command that
-/// finishes the submit.
+/// A failure after a direct push put `pushed` on main. Where the same call sent again may be
+/// answered otherwise (no answer, a token or an upgrade refusal), it ends with the one command
+/// that finishes the submit; after a final refusal it says what is true and names none.
 fn on_main(error: Error, dir: &Path, file: &ClaimFile, pushed: &Oid, args: &SubmitArgs) -> Error {
-    Error::Input(format!(
-        "{error}\n{pushed} is on main; this finishes the submit:\n{}",
-        finishing(dir, file, pushed, args)
-    ))
+    let then = match error {
+        Error::Refused(_) => format!(
+            "{pushed} is on main, and this claim has not reported it: the refusal is final, so sending the same report again cannot change it"
+        ),
+        _ => format!(
+            "{pushed} is on main; this finishes the submit:\n{}",
+            finishing(dir, file, pushed, args)
+        ),
+    };
+    Error::Input(format!("{error}\n{then}"))
 }
 
 /// The one command that reports `commit`, on main, for this claim with what this submit
@@ -623,17 +654,17 @@ fn beyond(dir: &Path, tip: &Oid, at: &Oid) -> Result<(), Error> {
     match at != tip && crate::git::ancestor(dir, tip, at)? {
         true => Ok(()),
         false => Err(Error::Input(format!(
-            "{at} is not beyond main's {tip} when the claim was made: name the commit on main that holds the card's work"
+            "{at} is not beyond main's {tip} when the claim was made, so this claim cannot report it: what it holds is on main already. If that is the card's work, say so with `cm ask`"
         ))),
     }
 }
 
 /// Everything the command is given is read, and the claim's kind checked, before either arm
-/// writes anything: a commit, a push, a pull request or a registration.
+/// writes anything: a commit, a push, a pull request or a report.
 pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
-    let (revision, adopts, pushed) = match (&held, &args.commit) {
+    let (revision, files, pushed) = match (&held, &args.commit) {
         (Held::Worktree { file, .. }, _) if file.card_kind != CardKind::Work => {
             return Err(Error::Input(
                 "this claim is not a work card's: post a verdict or a bug card's result".to_owned(),
@@ -643,12 +674,15 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
             let adopts = adoptions(file, &args.adopt)?;
             let at = crate::git::published(dir, commit)?;
             beyond(dir, &file.tip, &at)?;
-            let pins = register(dir, file, &adopts, &at).await?;
-            (commit_revision(at.to_string()), pins, None)
+            (
+                commit_revision(at.to_string()),
+                read(dir, adopts, &at)?,
+                None,
+            )
         }
         (Held::Worktree { dir, file }, None) => {
             let adopts = adoptions(file, &args.adopt)?;
-            worked(dir, file, &args, &adopts).await?
+            worked(dir, file, &args, adopts)?
         }
         (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new(), None),
         (Held::Bare { .. }, None) => {
@@ -658,12 +692,12 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
         }
     };
     let body = types::ResultBody::Submission(types::ResultBodySubmission {
-        adopts,
+        adopts: files.iter().map(pin).collect(),
         kind: types::ResultBodySubmissionKind::Submission,
         revision,
         usage,
     });
-    match (report!(&held, submit_result, body), &held, pushed) {
+    match (reported(&held, &files, body).await, &held, pushed) {
         (Err(error), Held::Worktree { dir, file }, Some(pushed))
             if !matches!(error, Error::Unsent(_)) =>
         {

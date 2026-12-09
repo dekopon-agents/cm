@@ -105,14 +105,15 @@ pub async fn call<T>(
     match sent.await {
         Ok(value) => Ok(value.into_inner()),
         Err(Sent::ErrorResponse(answer)) => {
-            let failed = answer.status().is_server_error();
-            Err(match (answer.into_inner(), failed) {
-                (types::Problem::UpgradeRequired(p), _) => Error::Upgrade {
+            let status = answer.status();
+            Err(match answer.into_inner() {
+                types::Problem::UpgradeRequired(p) => Error::Upgrade {
                     min: p.min_client,
                     sentence: p.sentence,
                 },
-                (problem, true) => Error::Unavailable(problem.to_string()),
-                (problem, false) => Error::Refused(problem),
+                problem if status.is_server_error() => Error::Unavailable(problem.to_string()),
+                problem if status == reqwest::StatusCode::UNAUTHORIZED => Error::Token(problem),
+                problem => Error::Refused(problem),
             })
         }
         Err(Sent::InvalidResponsePayload(bytes, why)) => {

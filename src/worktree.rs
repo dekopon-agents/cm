@@ -240,51 +240,75 @@ fn dirty(dir: &Path) -> Result<bool, Error> {
     Ok(!crate::git::bytes(dir, &status)?.is_empty())
 }
 
-/// What a Git operation in progress leaves, and how it is ended: a path in the Git folder,
-/// or a ref (`true`), which a reftable repository keeps in no file.
-const IN_PROGRESS: &[(&str, &str, bool)] = &[
-    ("rebase-merge", "git rebase --continue or --abort", false),
+/// What a Git operation in progress leaves: a path in the Git folder, or a ref (`true`),
+/// which a reftable repository keeps in no file. Then how its worker ends it, and how setup
+/// ends one an ended claim left: each command tried in turn until one does.
+const IN_PROGRESS: &[(&str, bool, &str, &[&str])] = &[
+    (
+        "rebase-merge",
+        false,
+        "git rebase --continue or --abort",
+        &["rebase --abort"],
+    ),
     (
         "rebase-apply",
-        "git rebase (or git am) --continue or --abort",
         false,
+        "git rebase (or git am) --continue or --abort",
+        &["rebase --abort", "am --abort"],
     ),
-    ("MERGE_HEAD", "git merge --continue or --abort", false),
+    (
+        "MERGE_HEAD",
+        false,
+        "git merge --continue or --abort",
+        &["merge --abort"],
+    ),
     (
         "CHERRY_PICK_HEAD",
-        "git cherry-pick --continue or --abort",
         true,
+        "git cherry-pick --continue or --abort",
+        &["cherry-pick --abort"],
     ),
-    ("REVERT_HEAD", "git revert --continue or --abort", true),
+    (
+        "REVERT_HEAD",
+        true,
+        "git revert --continue or --abort",
+        &["revert --abort"],
+    ),
     (
         "sequencer",
-        "git cherry-pick --quit or git revert --quit",
         false,
+        "git cherry-pick --quit or git revert --quit",
+        &["cherry-pick --quit"],
     ),
-    ("BISECT_LOG", "git bisect reset", false),
+    ("BISECT_LOG", false, "git bisect reset", &["bisect reset"]),
 ];
+
+/// Where Git keeps an operation's mark, when it is there. Each mark is asked the way Git
+/// keeps it: a path, one a call and read whole, or a revision.
+fn marked(dir: &Path, mark: &str, is_ref: bool) -> Result<Option<String>, Error> {
+    let (what, there) = match is_ref {
+        true => (
+            mark.to_owned(),
+            holds(dir, &["rev-parse", "--verify", "--quiet", mark])?,
+        ),
+        false => {
+            let path = git(
+                dir,
+                &["rev-parse", "--path-format=absolute", "--git-path", mark],
+            )?;
+            let there = Path::new(&path).exists();
+            (path, there)
+        }
+    };
+    Ok(there.then_some(what))
+}
 
 /// Before a submit commits or pushes anything: no Git operation is in progress in the
 /// worktree, whoever started it, since `HEAD` is then not the worker's result; and `HEAD`
-/// is where the claim put it, detached for a direct card and on its branch otherwise. Each
-/// mark is asked the way Git keeps it: a path, one a call and read whole, or a revision.
+/// is where the claim put it, detached for a direct card and on its branch otherwise.
 pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
-    for (mark, ends, is_ref) in IN_PROGRESS {
-        let (what, there) = match is_ref {
-            true => (
-                (*mark).to_owned(),
-                holds(dir, &["rev-parse", "--verify", "--quiet", mark])?,
-            ),
-            false => {
-                let path = git(
-                    dir,
-                    &["rev-parse", "--path-format=absolute", "--git-path", mark],
-                )?;
-                let there = Path::new(&path).exists();
-                (path, there)
-            }
-        };
-        if there {
+    for (mark, is_ref, ends, _) in IN_PROGRESS {
+        if let Some(what) = marked(dir, mark, *is_ref)? {
             return Err(Error::Input(format!(
                 "{what} says a Git operation is in progress: end it with {ends}, then submit again"
             )));
@@ -303,9 +327,37 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
     }
 }
 
-/// Step 3: puts the worktree where the claim's card kind says, and checks it.
+/// Step 3: puts the worktree where the claim's card kind says, and checks it. It runs only
+/// for a claim the folder's file does not name, so what the folder holds is an ended claim's:
+/// first any Git operation left in progress is ended, and changes not on the card's branch
+/// are stashed under a name holding the ended claim's card, so none is carried into this
+/// card's commit and none blocks the checkout. A scratch worktree is reset instead.
 pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
-    let target = match file.place()? {
+    let place = file.place()?;
+    for (mark, is_ref, _, ends) in IN_PROGRESS {
+        if marked(dir, mark, *is_ref)?.is_some() {
+            let mut ended = Ok(String::new());
+            for end in *ends {
+                ended = git(dir, &end.split(' ').collect::<Vec<_>>());
+                if ended.is_ok() {
+                    break;
+                }
+            }
+            ended?;
+        }
+    }
+    let here = match &place {
+        Place::Branch(target) => git(dir, &["branch", "--show-current"])? == target.branch,
+        Place::Detached { scratch, .. } => *scratch,
+    };
+    if !here && dirty(dir)? {
+        let ended = ClaimFile::read(dir).map_or("no claim cm recorded".to_owned(), |f| {
+            format!("card {}", f.card)
+        });
+        let name = format!("cm: left by {ended}, put aside for claim {}", file.claim);
+        git(dir, &["stash", "push", "--include-untracked", "-m", &name])?;
+    }
+    let target = match place {
         Place::Detached { commit, scratch } => return detach(dir, &commit, scratch),
         Place::Branch(target) => target,
     };
@@ -316,7 +368,6 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
             "origin has no branch {name} of the pull request #{pull} the card adopts: cm makes no branch for it"
         )));
     }
-    let here = git(dir, &["branch", "--show-current"])? == name;
     let local = holds(
         dir,
         &[
@@ -326,26 +377,8 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
             &format!("refs/heads/{name}"),
         ],
     )?;
-    match (here, dirty(dir)?) {
-        (true, true) => {
-            git(dir, &["add", "--all"])?;
-            git(
-                dir,
-                &[
-                    "commit",
-                    "--quiet",
-                    "-m",
-                    "An earlier attempt was cut short; its changes, kept",
-                ],
-            )?;
-        }
-        (false, true) => {
-            return Err(Error::Input(format!(
-                "{} has uncommitted changes and is not on {name}",
-                dir.display()
-            )));
-        }
-        (true, false) | (false, false) => {}
+    if here {
+        commit_all(dir, "An earlier attempt was cut short; its changes, kept")?;
     }
     match (here || local, remote) {
         (true, true) => {

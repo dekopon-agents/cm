@@ -222,3 +222,67 @@ pub fn token(tokens: &Path, epoch: &str, scope: &str, lane: Option<&str>) {
     let out = cm("http://127.0.0.1:1", tokens, &args);
     assert!(out.status.success(), "{:?}", text(&out));
 }
+
+/// The service's rules for a claim's adopted files and its one report: a report naming a
+/// revision the store was not given is refused `unregistered` and writes nothing; the first
+/// report closes the claim, so a registration under it is then refused `not_holder`; the
+/// same report again answers the first receipt, and another is refused `key_reused`.
+#[derive(Default)]
+pub struct Store {
+    registered: Vec<(String, String)>,
+    reports: Vec<(String, serde_json::Value)>,
+}
+
+impl Store {
+    /// The answer to a registration or a report, or `None` for any other call.
+    pub fn answer(&mut self, req: &Request) -> Option<(u16, String)> {
+        let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
+        let first = |claim: &str, reports: &[(String, serde_json::Value)]| {
+            let first = reports.iter().find(|(c, _)| c == claim);
+            first.map(|(_, body)| body.clone())
+        };
+        if let Some(name) = path.strip_prefix("/v1/revisions/") {
+            if name.ends_with("/accept") {
+                return None;
+            }
+            let claim = query.strip_prefix("claim=").unwrap_or_default();
+            if first(claim, &self.reports).is_some() {
+                return Some((403, problem("not_holder", "the claim is closed")));
+            }
+            let body = req.json();
+            let commit = body["commit"].as_str().unwrap_or_default();
+            let reference = format!("cmrn::{name}@{commit}");
+            let hash = body["hash"].as_str().unwrap_or_default().to_owned();
+            self.registered.push((reference.clone(), hash.clone()));
+            let registered = serde_json::json!({"reference": reference, "hash": hash});
+            return Some((200, registered.to_string()));
+        }
+        let claim = path.strip_suffix("/result")?.rsplit('/').next()?;
+        let body = req.json();
+        let receipt = serde_json::json!({"kind": "submitted", "card": "card-1", "submission": 1});
+        let written = |repeated: bool| {
+            let written =
+                serde_json::json!({"repeated": repeated, "receipt": receipt, "opened": []});
+            Some((200, written.to_string()))
+        };
+        match first(claim, &self.reports) {
+            Some(first) if first == body => return written(true),
+            Some(_) => return Some((409, problem("key_reused", "the claim reported otherwise"))),
+            None => {}
+        }
+        let pins = body["adopts"].as_array().cloned().unwrap_or_default();
+        let unregistered = pins.iter().any(|pin| {
+            !self.registered.iter().any(|(reference, hash)| {
+                pin["reference"] == reference.as_str() && pin["hash"] == hash.as_str()
+            })
+        });
+        if unregistered {
+            return Some((
+                409,
+                problem("unregistered", "a revision the store was not given"),
+            ));
+        }
+        self.reports.push((claim.to_owned(), body));
+        written(false)
+    }
+}
