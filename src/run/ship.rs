@@ -1,13 +1,15 @@
 //! The ship script, the only code that merges. It ships `R`, the head of the submission both
 //! reviews accepted, through the merge queue, and accepts only a merge whose tree is `R` put on
-//! the base it landed on. Each minute of the pass it reads the pull request and its own notes
-//! and takes the one step they call for, so a pass that takes over from a killed one carries
-//! on from what the killed one wrote.
+//! the base it landed on. Each minute of the pass, one function decides from its own notes in
+//! order and one read of the pull request: a takeover, the read after a forge write that failed
+//! or went unanswered, and the deadline's last read all go through it. Before each forge write
+//! that is not harmless to repeat, a note names the forge's own ids, and a step goes forward
+//! only on evidence under those ids. Ownership comes from those ids, never from a clock.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::forge::{self, Entry, Failed, Forge, Mergeable, Pull, State};
+use super::forge::{self, Entry, Failed, Forge, Mergeable, Pull, Removal, State};
 use crate::api::{self, types};
 use crate::error::Error;
 use crate::git::{self, Oid};
@@ -51,6 +53,9 @@ impl From<Failed> for Halt {
 const CONFLICTS: &str = "conflicts with the base";
 const MOVED: &str = "the branch changed after review";
 const CLOSED: &str = "the pull request was closed without a merge";
+
+/// The actor the merge queue removes an entry as.
+const QUEUE: &str = "github-merge-queue";
 
 /// What the claim names: the repository, the pull request's number and `R`.
 pub struct Named {
@@ -99,36 +104,54 @@ fn repository_of(url: &str) -> String {
     format!("{}/{name}", parts.next().unwrap_or_default())
 }
 
-/// One note the script writes, read back.
+/// One note the script writes, read back. Each names the forge's own ids.
 enum Note<'a> {
-    Arming { head: &'a str, at: u64 },
-    Armed { head: &'a str, entry: &'a str },
-    Retry { head: &'a str },
+    /// Before the enqueue: the newest removal the read before it showed, so only another
+    /// removal is this entry's.
+    Arming {
+        head: &'a str,
+        after: &'a str,
+    },
+    Armed {
+        head: &'a str,
+        entry: &'a str,
+    },
+    /// The one retry for a head, before the forge write it buys: a re-run naming its jobs, or
+    /// a new entry naming the removal it answers.
+    Retry {
+        head: &'a str,
+        what: &'a str,
+    },
+    /// Before a dequeue.
+    Taking,
+    /// Before every ask, so the next claim of the gate starts with nothing open.
+    Closed,
     Other,
 }
 
 const ARMING: &str = "arming the merge queue for ";
+const AFTER: &str = " after removal ";
 const ARMED: &str = "armed the merge queue for ";
 const RETRY: &str = "retry used for ";
+const RERAN: &str = "rerun of runs ";
+const TAKING: &str = "taking entry ";
+const CLOSING: &str = "closed: ";
 
 fn note(text: &str) -> Note<'_> {
-    if let Some(rest) = text.strip_prefix(ARMING) {
-        let at = rest
-            .split_once(" at ")
-            .and_then(|(h, at)| Some((h, forge::seconds(at)?)));
-        if let Some((head, at)) = at {
-            return Note::Arming { head, at };
-        }
+    let split = |prefix: &str, by: &str| text.strip_prefix(prefix)?.split_once(by);
+    if let Some((head, after)) = split(ARMING, AFTER) {
+        return Note::Arming { head, after };
     }
-    if let Some((head, entry)) = text
-        .strip_prefix(ARMED)
-        .and_then(|r| r.split_once(", entry "))
-    {
+    if let Some((head, entry)) = split(ARMED, ", entry ") {
         return Note::Armed { head, entry };
     }
-    match text.strip_prefix(RETRY) {
-        Some(head) => Note::Retry { head },
-        None => Note::Other,
+    if let Some((head, what)) = split(RETRY, ": ") {
+        return Note::Retry { head, what };
+    }
+    match () {
+        () if text.starts_with(TAKING) => Note::Taking,
+        () if text.starts_with(CLOSING) => Note::Closed,
+        () => Note::Other,
     }
 }
 
@@ -148,17 +171,46 @@ fn minute() -> Duration {
 enum Checks {
     Passed,
     Pending,
-    /// Timed out or cancelled, with the runs to re-run.
-    Late(String, Vec<String>),
+    /// Timed out or cancelled: the first one's name, and each one's run and job, when every
+    /// link names them.
+    Late(String, Option<Vec<(String, String)>>),
     Failed(String),
 }
 
-/// Whether the entry the queue holds is this script's: named by an "armed" note, or made
-/// after the newest note, an "arming" for `R`, by the account `gh` is signed in as.
+/// Whether the entry the queue holds is this script's: named by an "armed" note, or made by
+/// the account `gh` is signed in as while the newest note is an "arming" for `R`, which the
+/// script writes only after a read that showed no entry.
 enum Whose {
     Noted,
     Unnoted,
     Other,
+}
+
+/// What the notes and one read of the pull request call for.
+enum Next {
+    End(End),
+    Accept,
+    Wait,
+    /// Write the "armed" note a killed pass left out.
+    Adopt(String),
+    /// Take this script's entry out of the queue: the head moved.
+    TakeOut(String),
+    /// The queue removed the entry for its checks: read the jobs of the group at this commit.
+    Group {
+        removal: String,
+        commit: String,
+    },
+    /// Read the required checks on `R`, then arm or re-run.
+    Checks,
+}
+
+/// How a minute ended: the report, a wait, a forge write that failed or got no reply, or a
+/// fresh read to decide on at once.
+enum Flow {
+    End(End),
+    Wait,
+    Failed(String),
+    Decide(Box<Pull>),
 }
 
 pub struct Pass<'a> {
@@ -169,6 +221,9 @@ pub struct Pass<'a> {
     notes: Vec<String>,
     deadline: Instant,
     minute: Duration,
+    /// Set for the read after a failed forge write: a decision that calls for another forge
+    /// write then goes to step 8 with this.
+    failed: Option<String>,
 }
 
 impl<'a> Pass<'a> {
@@ -196,6 +251,7 @@ impl<'a> Pass<'a> {
             notes: view.detail.notes.into_iter().map(|n| n.note).collect(),
             deadline,
             minute,
+            failed: None,
         })
     }
 
@@ -203,45 +259,62 @@ impl<'a> Pass<'a> {
         let origin = git::git(self.forge.dir, &["remote", "get-url", "origin"])?;
         let origin = repository_of(&origin);
         if !origin.eq_ignore_ascii_case(&self.forge.repo) {
-            return Ok(End::Release(format!(
-                "the checkout's origin is {origin}, not the claim's repository {}: the caller named the wrong folder",
-                self.forge.repo
-            )));
+            return Ok(End::Release(
+                format!(
+                    "the checkout's origin is {origin}, not the claim's repository {}",
+                    self.forge.repo
+                ) + ": the caller named the wrong folder",
+            ));
         }
-        match self.steps().await {
-            Ok(end) => Ok(end),
-            Err(Halt::Auth(why)) => Ok(End::Release(format!(
-                "the forge refused gh's login, so the ship script stopped: {why}"
-            ))),
+        let end = match self.steps().await {
             Err(Halt::Out(why)) => self.out(why).await,
-            Err(Halt::Api(error)) => Err(error),
+            end => end,
+        };
+        let end = match end {
+            Ok(end) => end,
+            Err(Halt::Auth(why)) => End::Release(format!(
+                "the forge refused gh's login, so the ship script stopped: {why}"
+            )),
+            Err(Halt::Out(why)) => End::Ask(why),
+            Err(Halt::Api(error)) => return Err(error),
+        };
+        if let End::Ask(why) = &end {
+            self.note(format!("{CLOSING}{why}")).await?;
         }
+        Ok(end)
     }
 
     fn head(&self) -> &str {
         self.reviewed.as_str()
     }
 
-    /// The time of the newest "arming" note for `R`.
-    fn arming(&self) -> Option<u64> {
-        self.notes.iter().rev().find_map(|n| match note(n) {
-            Note::Arming { head, at } if head == self.head() => Some(at),
-            _ => None,
-        })
+    /// The notes since the newest closing note: what is still open for this claim of the gate.
+    fn open(&self) -> &[String] {
+        let closed = self
+            .notes
+            .iter()
+            .rposition(|n| matches!(note(n), Note::Closed));
+        &self.notes[closed.map_or(0, |at| at + 1)..]
     }
 
-    /// The entry the newest "armed" note for `R` names.
-    fn armed(&self) -> Option<&str> {
-        self.notes.iter().rev().find_map(|n| match note(n) {
-            Note::Armed { head, entry } if head == self.head() => Some(entry),
-            _ => None,
-        })
+    /// The newest open "arming" note for `R`: the removal it names, and the notes from it on.
+    fn arming(&self) -> Option<(&str, &[String])> {
+        let open = self.open();
+        open.iter()
+            .enumerate()
+            .rev()
+            .find_map(|(at, n)| match note(n) {
+                Note::Arming { head, after } if head == self.head() => Some((after, &open[at..])),
+                _ => None,
+            })
     }
 
-    fn retried(&self) -> bool {
-        let head = self.head();
-        let used = |n: &String| matches!(note(n), Note::Retry { head: h } if h == head);
-        self.notes.iter().any(used)
+    /// What the open retry for `R` bought, if one is open.
+    fn retry(&self) -> Option<&str> {
+        self.open().iter().find_map(|n| match note(n) {
+            Note::Retry { head, what } if head == self.head() => Some(what),
+            _ => None,
+        })
     }
 
     async fn note(&mut self, text: String) -> Result<(), Error> {
@@ -276,257 +349,425 @@ impl<'a> Pass<'a> {
         }
     }
 
+    /// A forge write that is not harmless to repeat, made once. On the read after a failed
+    /// write the script makes none: it goes to step 8.
+    fn write<T>(
+        &self,
+        call: impl Fn(&Forge<'a>) -> Result<T, Failed>,
+    ) -> Result<Result<T, String>, Halt> {
+        if let Some(why) = &self.failed {
+            return Err(Halt::Out(why.clone()));
+        }
+        match call(&self.forge) {
+            Ok(answer) => Ok(Ok(answer)),
+            Err(Failed::Other(why)) => Ok(Err(why)),
+            Err(auth @ Failed::Auth(_)) => Err(auth.into()),
+        }
+    }
+
     async fn steps(&mut self) -> Result<End, Halt> {
+        let mut pull = self.patient(Forge::pull).await?;
         loop {
-            let pull = self.patient(Forge::pull).await?;
-            if let Some(end) = self.step(&pull).await? {
-                return Ok(end);
+            match self.step(pull).await? {
+                Flow::End(end) => return Ok(end),
+                Flow::Decide(read) => {
+                    pull = *read;
+                    continue;
+                }
+                Flow::Failed(why) => {
+                    self.failed = Some(why);
+                    pull = self.patient(Forge::pull).await?;
+                    continue;
+                }
+                Flow::Wait => self.failed = None,
             }
             if !self.wait().await {
                 return Err(Halt::Out("two hours ran out".to_owned()));
             }
+            pull = self.patient(Forge::pull).await?;
         }
     }
 
-    /// The step the pull request and the notes call for this minute, and the report if it
-    /// ends the pass.
-    async fn step(&mut self, pull: &Pull) -> Result<Option<End>, Halt> {
+    /// Takes the step the notes and this read call for.
+    async fn step(&mut self, pull: Pull) -> Result<Flow, Halt> {
+        Ok(match self.decide(&pull) {
+            Next::End(end) => Flow::End(end),
+            Next::Accept => match self.accept(&pull) {
+                Ok(end) => Flow::End(end),
+                Err(why) => {
+                    eprintln!("cm run: ship: the merge cannot be read yet: {why}");
+                    Flow::Wait
+                }
+            },
+            Next::Wait => Flow::Wait,
+            Next::Adopt(entry) => {
+                self.note(format!("{ARMED}{}, entry {entry}", self.reviewed))
+                    .await?;
+                Flow::Wait
+            }
+            Next::TakeOut(entry) => match self.take_out(&pull, &entry).await? {
+                Ok(()) => Flow::End(End::Fix(format!(
+                    "{MOVED}; took its entry {entry} out of the queue"
+                ))),
+                Err(why) => Flow::Failed(why),
+            },
+            Next::Group { removal, commit } => self.group(&removal, &commit).await?,
+            Next::Checks => self.checks().await?,
+        })
+    }
+
+    /// The one decision, from the notes in order and one read of the pull request.
+    fn decide(&self, pull: &Pull) -> Next {
         match pull.state {
-            State::Merged => return Ok(Some(self.accept(pull))),
-            State::Closed => return Ok(Some(End::Fix(CLOSED.to_owned()))),
+            State::Merged => return Next::Accept,
+            State::Closed => return Next::End(End::Fix(CLOSED.to_owned())),
             State::Open => {}
         }
-        if pull.head_ref_oid != self.head() {
-            let took = self.take_out(pull);
-            return Ok(Some(End::Fix(format!("{MOVED}{took}"))));
-        }
+        let moved = pull.head_ref_oid != self.head();
         if let Some(entry) = &pull.merge_queue_entry {
-            return match self.whose(entry, &pull.viewer) {
-                Whose::Noted => Ok(None),
-                Whose::Unnoted => {
-                    let armed = format!("{ARMED}{}, entry {}", self.reviewed, entry.id);
-                    self.note(armed).await?;
-                    Ok(None)
-                }
-                Whose::Other => Ok(Some(End::Ask(format!(
+            return match (self.whose(entry, &pull.viewer), moved) {
+                (Whose::Other, true) => Next::End(End::Fix(MOVED.to_owned())),
+                (_, true) => Next::TakeOut(entry.id.clone()),
+                (Whose::Noted, false) => Next::Wait,
+                (Whose::Unnoted, false) => Next::Adopt(entry.id.clone()),
+                (Whose::Other, false) => Next::End(End::Ask(format!(
                     "the pull request is in the merge queue as entry {} by {}, which this script did not make, so it touched nothing",
                     entry.id, entry.enqueuer.login
-                )))),
+                ))),
             };
         }
-        let drop = self
-            .arming()
-            .and_then(|since| Some((since, pull.removed_after(since)?)));
-        if let Some((since, removed)) = drop {
-            let reason = removed.reason.as_deref().unwrap_or("no reason given");
-            if pull.mergeable == Mergeable::Conflicting {
-                return Ok(Some(End::Fix(CONFLICTS.to_owned())));
-            }
-            let required = self.patient(Forge::checks).await?;
-            let required: Vec<String> = required.into_iter().map(|c| c.name).collect();
-            let base = &pull.base_ref_name;
-            let jobs = self.patient(|f| f.queue_jobs(base, since)).await?;
-            let jobs: Vec<_> = jobs
-                .iter()
-                .filter(|j| required.is_empty() || required.contains(&j.name))
-                .collect();
-            let ended = |how: &[&str]| {
-                jobs.iter()
-                    .find(|j| how.contains(&j.conclusion.as_deref().unwrap_or_default()))
-            };
-            match (ended(&["failure"]), ended(&["timed_out", "cancelled"])) {
-                (None, Some(_)) if !self.retried() => {
-                    self.note(format!("{RETRY}{}", self.reviewed)).await?;
-                }
-                (failed, late) => {
-                    let check = failed.or(late).map_or(
-                        "no required check of its run ended so".to_owned(),
-                        |j| {
-                            format!(
-                                "{} {}",
-                                j.name,
-                                j.conclusion.as_deref().unwrap_or("unknown")
-                            )
-                        },
-                    );
-                    return Ok(Some(End::Ask(format!(
-                        "the merge queue dropped the pull request ({reason}): {check}{}",
-                        if self.retried() {
-                            "; the retry for this head is used"
-                        } else {
-                            ""
-                        }
-                    ))));
-                }
-            }
-        } else if pull.mergeable == Mergeable::Conflicting {
-            return Ok(Some(End::Fix(CONFLICTS.to_owned())));
+        if moved {
+            return Next::End(End::Fix(MOVED.to_owned()));
         }
-        match classify(&self.patient(Forge::checks).await?) {
-            Checks::Passed => self.arm(pull).await,
-            Checks::Pending => Ok(None),
-            Checks::Late(_, runs) if !self.retried() && !runs.is_empty() => {
-                for run in &runs {
-                    self.forge.rerun(run)?;
-                }
-                self.note(format!("{RETRY}{}", self.reviewed)).await?;
-                Ok(None)
-            }
-            Checks::Late(name, _) => Ok(Some(End::Ask(format!(
-                "the required check {name} on {} timed out or was cancelled, and the retry for this head is used or cannot be made",
-                self.reviewed
-            )))),
-            Checks::Failed(name) => Ok(Some(End::Ask(format!(
-                "the required check {name} on {} failed",
-                self.reviewed
-            )))),
+        if !pull.is_merge_queue_enabled {
+            return Next::End(End::NoQueue(format!(
+                "the base branch {} has no merge queue, and 0.1.0 ships only through one",
+                pull.base_ref_name
+            )));
         }
+        if let Some((after, since)) = self.arming() {
+            let armed =
+                |n: &String| matches!(note(n), Note::Armed { head, .. } if head == self.head());
+            match pull.removal().filter(|r| r.id != after) {
+                Some(removal) => return self.dropped(pull, removal, since),
+                // An entry an "armed" note names that is gone with no removal and no merge:
+                // the forge has not caught up. Never a reason to arm.
+                None if since.iter().any(armed) => return Next::Wait,
+                None => {}
+            }
+        }
+        if pull.mergeable == Mergeable::Conflicting {
+            return Next::End(End::Fix(CONFLICTS.to_owned()));
+        }
+        Next::Checks
     }
 
     fn whose(&self, entry: &Entry, viewer: &str) -> Whose {
-        if self.armed() == Some(entry.id.as_str()) {
+        let named = |n: &String| matches!(note(n), Note::Armed { head, entry: e } if head == self.head() && e == entry.id);
+        if self.notes.iter().any(named) {
             return Whose::Noted;
         }
-        let newest = self.notes.last().map(|n| note(n));
-        let after = |at: u64| forge::seconds(&entry.enqueued_at).is_some_and(|e| e > at);
-        match newest {
-            Some(Note::Arming { head, at })
-                if head == self.head() && after(at) && entry.enqueuer.login == viewer =>
+        match self.open().last().map(|n| note(n)) {
+            Some(Note::Arming { head, .. })
+                if head == self.head() && entry.enqueuer.login == viewer =>
             {
                 Whose::Unnoted
             }
             _ => Whose::Other,
         }
     }
-    /// Step 5: a note first, then `cm/ship` on `R`, then the one call that enqueues only
-    /// while the head is `R`, then a note naming the entry.
-    async fn arm(&mut self, pull: &Pull) -> Result<Option<End>, Halt> {
-        let at = forge::stamp(crate::tokens::now());
-        self.note(format!("{ARMING}{} at {at}", self.reviewed))
+
+    /// A removal after the open arming note: why the entry is gone, from the forge's words.
+    fn dropped(&self, pull: &Pull, removal: &Removal, since: &[String]) -> Next {
+        let reason = removal.reason.as_deref().unwrap_or("no reason given");
+        let actor = removal
+            .actor
+            .as_ref()
+            .map_or("no actor", |a| a.login.as_str());
+        if since.iter().any(|n| matches!(note(n), Note::Taking)) {
+            return Next::End(End::Ask(format!(
+                "this script took its entry out of the merge queue ({reason}, by {actor})"
+            )));
+        }
+        // The queue merged it: the merged state follows.
+        if reason == "merged" {
+            return Next::Wait;
+        }
+        if pull.mergeable == Mergeable::Conflicting || reason == "merge_conflict" {
+            return Next::End(End::Fix(CONFLICTS.to_owned()));
+        }
+        let paid = format!("removal {}", removal.id);
+        if self.retry().is_some_and(|what| what.ends_with(&paid)) {
+            return Next::Checks;
+        }
+        match (reason, actor, &removal.before_commit) {
+            ("failed_checks", QUEUE, Some(commit)) => Next::Group {
+                removal: removal.id.clone(),
+                commit: commit.oid.clone(),
+            },
+            _ => Next::End(End::Ask(format!(
+                "the merge queue dropped the pull request ({reason}, by {actor}), which is not a removal this script reads as a check's"
+            ))),
+        }
+    }
+
+    /// Step 6: the queue removed the entry for its checks. A required job of its group that
+    /// timed out or was cancelled, with none failed, buys the head's one retry: a new entry.
+    async fn group(&mut self, removal: &str, commit: &str) -> Result<Flow, Halt> {
+        let required = self.patient(Forge::checks).await?;
+        let required: Vec<String> = required.into_iter().map(|c| c.name).collect();
+        let jobs = self.patient(|f| f.group_jobs(commit)).await?;
+        let jobs: Vec<_> = jobs
+            .iter()
+            .filter(|j| required.is_empty() || required.contains(&j.name))
+            .collect();
+        let ended = |how: &[&str]| {
+            jobs.iter()
+                .find(|j| how.contains(&j.conclusion.as_deref().unwrap_or_default()))
+        };
+        let (failed, late) = (ended(&["failure"]), ended(&["timed_out", "cancelled"]));
+        if let (None, Some(_), None) = (failed, late, self.retry()) {
+            let entry = self.arming().and_then(|(_, since)| {
+                since.iter().rev().find_map(|n| match note(n) {
+                    Note::Armed { entry, .. } => Some(entry.to_owned()),
+                    _ => None,
+                })
+            });
+            let entry = entry.unwrap_or_else(|| "unnamed".to_owned());
+            let what = format!("entry {entry} dropped, removal {removal}");
+            self.note(format!("{RETRY}{}: {what}", self.reviewed))
+                .await?;
+            return self.checks().await;
+        }
+        let check =
+            failed
+                .or(late)
+                .map_or("no required check of its group ended so".to_owned(), |j| {
+                    format!(
+                        "{} {}",
+                        j.name,
+                        j.conclusion.as_deref().unwrap_or("unknown")
+                    )
+                });
+        let used = if self.retry().is_some() {
+            "; the retry for this head is used"
+        } else {
+            ""
+        };
+        Ok(Flow::End(End::Ask(format!(
+            "the merge queue dropped the pull request (failed_checks): {check}{used}"
+        ))))
+    }
+
+    /// Step 4, then step 5: the required checks on `R`, read again with the pull request so
+    /// they are `R`'s, then the arm, the one re-run, or an ask.
+    async fn checks(&mut self) -> Result<Flow, Halt> {
+        let checks = classify(&self.patient(Forge::checks).await?);
+        let ran = self.retry().and_then(|what| what.strip_prefix(RERAN));
+        let ran = ran
+            .and_then(|r| r.split_once(", jobs "))
+            .map(|(_, jobs)| jobs);
+        match &checks {
+            Checks::Pending => return Ok(Flow::Wait),
+            // The forge still shows the attempt the retry re-ran: the same jobs, the same failure.
+            Checks::Late(_, Some(ids))
+                if ran.is_some_and(|jobs| {
+                    ids.iter().all(|(_, job)| jobs.split(' ').any(|j| j == job))
+                }) =>
+            {
+                return Ok(Flow::Wait);
+            }
+            _ => {}
+        }
+        let pull = self.patient(Forge::pull).await?;
+        let open = pull.state == State::Open && pull.merge_queue_entry.is_none();
+        if !open || pull.head_ref_oid != self.head() {
+            return Ok(Flow::Decide(Box::new(pull)));
+        }
+        let ask = |why: String| Ok(Flow::End(End::Ask(why)));
+        match checks {
+            Checks::Passed => self.arm(&pull).await,
+            Checks::Late(_, Some(ids)) if self.retry().is_none() => {
+                let (mut runs, jobs): (Vec<&str>, Vec<&str>) =
+                    ids.iter().map(|(r, j)| (r.as_str(), j.as_str())).unzip();
+                runs.sort_unstable();
+                runs.dedup();
+                let what = format!("{RERAN}{}, jobs {}", runs.join(" "), jobs.join(" "));
+                // After a failed write, no retry is spent on a re-run that will not be made.
+                if let Some(why) = &self.failed {
+                    return Err(Halt::Out(why.clone()));
+                }
+                self.note(format!("{RETRY}{}: {what}", self.reviewed))
+                    .await?;
+                for run in runs {
+                    if let Err(why) = self.write(|f| f.rerun(run))? {
+                        return Ok(Flow::Failed(format!(
+                            "the re-run of run {run} failed: {why}"
+                        )));
+                    }
+                }
+                Ok(Flow::Wait)
+            }
+            Checks::Late(name, _) => ask(format!(
+                "the required check {name} on {} timed out or was cancelled, and the retry for this head is used or cannot be made",
+                self.reviewed
+            )),
+            Checks::Failed(name) => ask(format!(
+                "the required check {name} on {} failed",
+                self.reviewed
+            )),
+            Checks::Pending => Ok(Flow::Wait),
+        }
+    }
+
+    /// Step 5: a note first, naming the newest removal, then `cm/ship` on `R`, then the one
+    /// call that enqueues only while the head is `R`, then a note naming the entry.
+    async fn arm(&mut self, pull: &Pull) -> Result<Flow, Halt> {
+        let after = pull.removal().map_or("none", |r| r.id.as_str());
+        self.note(format!("{ARMING}{}{AFTER}{after}", self.reviewed))
             .await?;
         let reviewed = &self.reviewed;
         self.patient(|f| f.status(reviewed)).await?;
-        match self.forge.enqueue(&pull.id, &self.reviewed) {
+        match self.write(|f| f.enqueue(&pull.id, reviewed))? {
             Ok(entry) => {
                 self.note(format!("{ARMED}{}, entry {entry}", self.reviewed))
                     .await?;
-                Ok(None)
+                Ok(Flow::Wait)
             }
-            Err(Failed::Other(why)) => match self.forge.pull()? {
-                now if !now.is_merge_queue_enabled => Ok(Some(End::NoQueue(format!(
-                    "the base branch {} has no merge queue, and 0.1.0 ships only through one: {why}",
-                    now.base_ref_name
-                )))),
-                _ => Err(Halt::Out(format!("the enqueue failed: {why}"))),
-            },
-            Err(auth @ Failed::Auth(_)) => Err(auth.into()),
+            Err(why) => Ok(Flow::Failed(format!("the enqueue failed: {why}"))),
         }
     }
 
-    /// Takes out the queue's entry only when it is the one this script's "armed" note names,
-    /// and says what it did.
-    fn take_out(&self, pull: &Pull) -> String {
-        let (Some(entry), Some(mine)) = (&pull.merge_queue_entry, self.armed()) else {
-            return String::new();
-        };
-        if entry.id != mine {
-            return String::new();
-        }
-        match self.forge.dequeue(&pull.id) {
-            Ok(()) => format!("; took its entry {mine} out of the queue"),
-            Err(why) => format!("; could not take its entry {mine} out of the queue: {why}"),
-        }
+    /// Takes this script's entry out of the queue, after a note naming it.
+    async fn take_out(&mut self, pull: &Pull, entry: &str) -> Result<Result<(), String>, Halt> {
+        self.note(format!("{TAKING}{entry} out of the merge queue"))
+            .await?;
+        Ok(self
+            .write(|f| f.dequeue(&pull.id))?
+            .map_err(|why| format!("the dequeue of entry {entry} failed: {why}")))
     }
 
     /// Step 7: the merge is accepted only when the newest arming note names `R`, its first
-    /// parent is on the base branch, and its tree is `R` put on that parent.
-    fn accept(&self, pull: &Pull) -> End {
+    /// parent is on the base branch, and its tree is `R` put on that parent. A Git command
+    /// that fails is a merge that cannot be read yet, not one that differs.
+    fn accept(&self, pull: &Pull) -> Result<End, String> {
         let merge = pull.merge_commit.as_ref().map(|c| c.oid.as_str());
-        match self.reviewed_merge(pull, merge) {
-            Ok(merge) => End::Accept(merge),
-            Err(why) => End::Ask(format!(
+        let ask = |why: &str| {
+            End::Ask(format!(
                 "merged as {}, reviewed at {}: {why}",
                 merge.unwrap_or("no merge commit"),
                 self.reviewed
+            ))
+        };
+        let newest = self.notes.iter().rev().find_map(|n| match note(n) {
+            Note::Arming { head, .. } | Note::Armed { head, .. } => Some(head),
+            _ => None,
+        });
+        if newest != Some(self.head()) {
+            return Ok(ask("no arming note of this script names the reviewed head"));
+        }
+        let Some(merge) = merge.map(Oid::parse).and_then(Result::ok) else {
+            return Ok(ask("the forge names no merge commit"));
+        };
+        let (dir, read) = (self.forge.dir, |e: Error| e.to_string());
+        let base = git::remote_tip(dir, &pull.base_ref_name).map_err(read)?;
+        git::fetch(dir, &format!("refs/pull/{}/head", self.forge.number)).map_err(read)?;
+        let object = format!("{}^{{commit}}", self.reviewed);
+        if !git::holds(dir, &["cat-file", "-e", &object]).map_err(read)? {
+            git::fetch(dir, self.head()).map_err(read)?;
+        }
+        let parent = git::commit(dir, &format!("{merge}^")).map_err(read)?;
+        if !git::ancestor(dir, &parent, &base).map_err(read)? {
+            return Ok(ask(&format!(
+                "its first parent is not on {}",
+                pull.base_ref_name
+            )));
+        }
+        let tree = git::git(dir, &["rev-parse", &format!("{merge}^{{tree}}")]).map_err(read)?;
+        let put = ["merge-tree", "--write-tree", parent.as_str(), self.head()];
+        let put = git::command(dir).args(put).output();
+        let put = put.map_err(|e| format!("git merge-tree: {e}"))?;
+        let first = String::from_utf8_lossy(&put.stdout)
+            .lines()
+            .next()
+            .map(str::to_owned);
+        match put.status.code() {
+            Some(0) if first.as_deref() == Some(tree.as_str()) => Ok(End::Accept(merge)),
+            // 1 is a conflict: `R` does not go onto that parent cleanly.
+            Some(0 | 1) => Ok(ask(
+                "its tree is not the reviewed head put on its first parent",
+            )),
+            _ => Err(format!(
+                "git merge-tree: {}",
+                String::from_utf8_lossy(&put.stderr).trim()
             )),
         }
     }
 
-    fn reviewed_merge(&self, pull: &Pull, merge: Option<&str>) -> Result<Oid, String> {
-        let newest = self.notes.iter().rev().find_map(|n| match note(n) {
-            Note::Arming { head, .. } | Note::Armed { head, .. } => Some(head),
-            Note::Retry { .. } | Note::Other => None,
-        });
-        if newest != Some(self.head()) {
-            return Err("no arming note of this script names the reviewed head".to_owned());
-        }
-        let merge = Oid::parse(merge.ok_or("the forge names no merge commit")?)?;
-        let dir = self.forge.dir;
-        let base = git::remote_tip(dir, &pull.base_ref_name).map_err(|e| e.to_string())?;
-        git::fetch(dir, &format!("refs/pull/{}/head", self.forge.number))
-            .map_err(|e| e.to_string())?;
-        let object = format!("{}^{{commit}}", self.reviewed);
-        if !git::holds(dir, &["cat-file", "-e", &object]).map_err(|e| e.to_string())? {
-            git::fetch(dir, self.head()).map_err(|e| e.to_string())?;
-        }
-        let parent = git::commit(dir, &format!("{merge}^")).map_err(|e| e.to_string())?;
-        if !git::ancestor(dir, &parent, &base).map_err(|e| e.to_string())? {
-            return Err(format!("its first parent is not on {}", pull.base_ref_name));
-        }
-        let tree = git::git(dir, &["rev-parse", &format!("{merge}^{{tree}}")]);
-        let put = git::git(
-            dir,
-            &["merge-tree", "--write-tree", parent.as_str(), self.head()],
-        );
-        match (tree, put) {
-            (Ok(tree), Ok(put)) if put.lines().next() == Some(tree.as_str()) => Ok(merge),
-            (Ok(_), Ok(_)) => {
-                Err("its tree is not the reviewed head put on its first parent".to_owned())
+    /// Step 8, reached when time runs out or a failed write leaves nothing decisive. The last
+    /// read decides like any other; then it takes out only this script's own entry, reads the
+    /// pull request back and asks. The closing note is written by `run`.
+    async fn out(&mut self, why: String) -> Result<End, Halt> {
+        self.failed = None;
+        let pull = match self.forge.pull() {
+            Ok(pull) => pull,
+            Err(Failed::Other(read)) => {
+                return Ok(End::Ask(format!(
+                    "{why}; the pull request could not be read: {read}"
+                )));
             }
-            (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
-        }
-    }
-
-    /// Step 8: takes out only this script's own entry, reads the pull request and the queue
-    /// back, writes a note and asks.
-    async fn out(&mut self, why: String) -> Result<End, Error> {
-        let mut said = vec![why];
-        match self.forge.pull() {
-            Ok(pull) => {
-                said.push(self.take_out(&pull).trim_start_matches("; ").to_owned());
-                said.push(match self.forge.pull() {
-                    Ok(back) => back.described(),
-                    Err(why) => format!("the pull request could not be read back: {why}"),
-                });
+            Err(auth) => return Err(auth.into()),
+        };
+        match self.decide(&pull) {
+            Next::End(end) => return Ok(end),
+            Next::Accept => {
+                return Ok(self.accept(&pull).unwrap_or_else(|read| {
+                    End::Ask(format!("{why}; the merge could not be read: {read}"))
+                }));
             }
-            Err(why) => said.push(format!("the pull request could not be read: {why}")),
+            _ => {}
         }
-        said.retain(|s| !s.is_empty());
-        let text = said.join("; ");
-        self.note(text.clone()).await?;
-        Ok(End::Ask(text))
+        let mine = pull
+            .merge_queue_entry
+            .as_ref()
+            .map(|e| (e.id.clone(), self.whose(e, &pull.viewer)));
+        let Some((entry, Whose::Noted | Whose::Unnoted)) = mine else {
+            return Ok(End::Ask(format!("{why}; {}", pull.described())));
+        };
+        let took = match self.take_out(&pull, &entry).await? {
+            Ok(()) => format!("took its entry {entry} out of the queue"),
+            Err(failed) => format!("could not take its entry {entry} out of the queue: {failed}"),
+        };
+        let back = match self.forge.pull() {
+            Ok(back) => back,
+            Err(Failed::Other(read)) => {
+                return Ok(End::Ask(format!(
+                    "{why}; {took}; the pull request could not be read back: {read}"
+                )));
+            }
+            Err(auth) => return Err(auth.into()),
+        };
+        if let Next::End(End::Fix(fix)) = self.decide(&back) {
+            return Ok(End::Fix(format!("{fix}; {took}")));
+        }
+        Ok(End::Ask(format!("{why}; {took}; {}", back.described())))
     }
 }
 
 /// Step 4's reading of the required checks: a failure first, then one that timed out or was
 /// cancelled, then one still running.
 fn classify(checks: &[forge::Check]) -> Checks {
-    let named = |c: &forge::Check| c.name.clone();
     let late = |c: &&forge::Check| c.bucket == "cancel" || c.state == "TIMED_OUT";
     if let Some(failed) = checks.iter().find(|c| c.bucket == "fail" && !late(c)) {
-        return Checks::Failed(named(failed));
+        return Checks::Failed(failed.name.clone());
     }
     let lates: Vec<&forge::Check> = checks.iter().filter(late).collect();
     if let Some(first) = lates.first() {
-        let mut runs: Vec<String> = Vec::new();
-        for run in lates.iter().map(|c| c.run()) {
-            match run {
-                Some(run) if !runs.iter().any(|r| r == run) => runs.push(run.to_owned()),
-                Some(_) => {}
-                None => return Checks::Late(named(first), Vec::new()),
-            }
-        }
-        return Checks::Late(named(first), runs);
+        let ids = lates
+            .iter()
+            .map(|c| c.ids().map(|(r, j)| (r.to_owned(), j.to_owned())))
+            .collect();
+        return Checks::Late(first.name.clone(), ids);
     }
     match checks.iter().any(|c| c.bucket == "pending") {
         true => Checks::Pending,

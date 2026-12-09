@@ -12,15 +12,21 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use serde_json::{Value, json};
 
-/// The stand-in `gh`. A GraphQL query is named by its operation, so a call reads as
-/// `api graphql -f query=Pull -f owner=o ...`; each call's answers are given in turn, the
-/// last again. Every call goes to `log`, and one no rule names to `refused` as well.
+/// The stand-in `gh`. A GraphQL document is named by its operation and the fields its input
+/// sets, so a call reads as `api graphql -f query=Enqueue(pullRequestId,expectedHeadOid) -f
+/// id=PR_7 ...` and an enqueue that drops `expectedHeadOid` is a call no rule names. Each
+/// call's answers are given in turn, the last again. Every call goes to `log`, and one no rule
+/// names to `refused` as well.
 const GH: &str = r#"#!/usr/bin/env python3
 import json, os, re, sys
 d = os.environ["GH_STANDIN"]
 def named(a):
     m = re.match(r"query=\s*(?:query|mutation)\s+(\w+)", a, re.S)
-    return "query=" + m.group(1) if m else a
+    if not m:
+        return a
+    i = re.search(r"input:\s*\{([^}]*)\}", a)
+    fields = "(" + ",".join(re.findall(r"(\w+)\s*:", i.group(1))) + ")" if i else ""
+    return "query=" + m.group(1) + fields
 key = " ".join(named(a) for a in sys.argv[1:])
 open(os.path.join(d, "log"), "a").write(key + "\n")
 for i, rule in enumerate(json.load(open(os.path.join(d, "calls.json")))):
@@ -39,23 +45,36 @@ sys.exit(1)
 
 const READ: &str = "api graphql -f query=Pull -f owner=o -f name=r -F number=7";
 const CHECKS: &str = "pr checks 7 -R o/r --required --json name,state,bucket,link";
-const DEQUEUE: &str = "api graphql -f query=Dequeue -f id=PR_7";
-const RUNS: &str =
-    "run list -R o/r --event merge_group --json databaseId,conclusion,name,headBranch,createdAt";
+const DEQUEUE: &str = "api graphql -f query=Dequeue(id) -f id=PR_7";
 const QUEUE_RUN: &str = "run view 555 -R o/r --json jobs";
 const RERUN: &str = "run rerun 123 -R o/r --failed";
 const CARD: &str = "card-1~ship~1";
-/// A time after any the pass writes: a drop the forge reports once the pass armed.
-const LATER: &str = "2099-01-01T00:00:00Z";
+/// The actor the merge queue removes an entry as, and the commit of the group it built.
+const QUEUE: &str = "github-merge-queue";
+const GROUP: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn enqueue(r: &str) -> String {
-    format!("api graphql -f query=Enqueue -f id=PR_7 -f head={r}")
+    format!("api graphql -f query=Enqueue(pullRequestId,expectedHeadOid) -f id=PR_7 -f head={r}")
 }
 
 fn status(r: &str) -> String {
     format!(
         "api -X POST repos/o/r/statuses/{r} -f state=success -f context=cm/ship -f description=The head both reviews accepted, put in the merge queue"
     )
+}
+
+/// The runs of the group the queue built at `GROUP`.
+fn group_runs() -> String {
+    format!("run list -R o/r -c {GROUP} --event merge_group --json databaseId")
+}
+
+/// The notes the script writes before and after its enqueue.
+fn arming(r: &str, after: &str) -> String {
+    format!("arming the merge queue for {r} after removal {after}")
+}
+
+fn armed(r: &str, entry: &str) -> String {
+    format!("armed the merge queue for {r}, entry {entry}")
 }
 
 /// One answer of the stand-in `gh`.
@@ -80,17 +99,12 @@ fn set(mut pull: Value, key: &str, value: Value) -> Value {
     pull
 }
 
-fn entry(id: &str, at: &str, by: &str, head: &str) -> Value {
-    json!({"id": id, "state": "QUEUED", "enqueuedAt": at, "headCommit": {"oid": head},
-        "enqueuer": {"login": by}})
+fn entry(id: &str, by: &str, head: &str) -> Value {
+    json!({"id": id, "state": "QUEUED", "headCommit": {"oid": head}, "enqueuer": {"login": by}})
 }
 
 fn queued(head: &str, id: &str) -> Value {
-    set(
-        pr(head),
-        "mergeQueueEntry",
-        entry(id, LATER, "shipper", head),
-    )
+    set(pr(head), "mergeQueueEntry", entry(id, "shipper", head))
 }
 
 fn merged(head: &str, merge: &str) -> Value {
@@ -98,29 +112,47 @@ fn merged(head: &str, merge: &str) -> Value {
     set(pull, "mergeCommit", json!({"oid": merge}))
 }
 
-fn dropped(head: &str, reason: &str) -> Value {
-    let removed = json!({"nodes": [{"createdAt": LATER, "reason": reason}]});
-    set(pr(head), "timelineItems", removed)
+/// The pull request open with no entry, its newest removal `id` in the forge's words.
+fn removed(head: &str, id: &str, reason: Option<&str>, actor: &str) -> Value {
+    let before = (reason == Some("failed_checks")).then(|| json!({"oid": GROUP}));
+    let removal = json!({"id": id, "reason": reason, "actor": {"login": actor},
+        "beforeCommit": before, "createdAt": "2099-01-01T00:00:00Z"});
+    set(pr(head), "timelineItems", json!({"nodes": [removal]}))
 }
 
-fn checks(state: &str, bucket: &str) -> Value {
-    json!([{"name": "test", "state": state, "bucket": bucket,
-        "link": "https://forge.example.invalid/o/r/actions/runs/123/job/9"}])
+/// The queue removed the entry for its group's checks.
+fn dropped(head: &str, id: &str) -> Value {
+    removed(head, id, Some("failed_checks"), QUEUE)
+}
+
+/// One required check, `test`, as job `job` of run 123.
+fn check(state: &str, bucket: &str, job: u32) -> Value {
+    ok(json!([{"name": "test", "state": state, "bucket": bucket,
+        "link": format!("https://forge.example.invalid/o/r/actions/runs/123/job/{job}")}]))
 }
 
 fn passed() -> Value {
-    ok(checks("SUCCESS", "pass"))
+    check("SUCCESS", "pass", 9)
 }
 
-fn queue_runs() -> Value {
-    ok(
-        json!([{"databaseId": 555, "conclusion": "failure", "name": "CI",
-        "headBranch": "gh-readonly-queue/main/pr-7-abc", "createdAt": LATER}]),
-    )
+fn timed_out(job: u32) -> Value {
+    check("TIMED_OUT", "fail", job)
 }
 
-fn queue_jobs(conclusion: &str) -> Value {
-    ok(json!({"jobs": [{"name": "test", "conclusion": conclusion}]}))
+fn group_jobs(conclusion: &str) -> [(String, Vec<Value>); 2] {
+    [
+        (group_runs(), vec![ok(json!([{"databaseId": 555}]))]),
+        (
+            QUEUE_RUN.to_owned(),
+            vec![ok(
+                json!({"jobs": [{"name": "test", "conclusion": conclusion}]}),
+            )],
+        ),
+    ]
+}
+
+fn entered(id: &str) -> Value {
+    ok(json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": id}}}}))
 }
 
 /// A checkout of `o/r` holding the reviewed head `r` at `refs/pull/7/head`, its squash merge
@@ -245,6 +277,10 @@ struct Api {
     events: Vec<Value>,
     histories: Vec<(String, Value)>,
     claim: Value,
+    /// Every note is answered 503.
+    notes_fail: bool,
+    /// A stall on this card is refused: it is not claimable.
+    unstallable: Option<String>,
 }
 
 fn now() -> u64 {
@@ -297,13 +333,16 @@ impl Api {
             demand: json!({"lanes": [lane("ship", &[CARD], Some(1), 0, 0)]}),
             notes: notes.to_vec(),
             copy_age: Some(0),
-            events: Vec::new(),
+            // A write a minute back: an epoch at work, where no card is a stall.
+            events: vec![write(1, 60, "create")],
             histories: Vec::new(),
             claim: json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": CARD,
                 "card_kind": "ship", "generation": 1, "lease_until": 4_000_000_000u64, "pins": [],
                 "target": {"repository": "o/r", "branch": "card/demo/card-1"},
                 "judges": {"kind": "pull", "patch": "0".repeat(40), "head": r,
                     "pull": "https://forge.example.invalid/o/r/pull/7"}}),
+            notes_fail: false,
+            unstallable: None,
         }
     }
 
@@ -350,6 +389,9 @@ impl Api {
                 json!({"lane": "ship", "launch": req.json()["launch"]}).to_string(),
             ),
             ("POST", "/v1/epochs/demo/lanes/ship/claims") => (200, self.claim.to_string()),
+            ("POST", p) if p.ends_with("/notes") && self.notes_fail => {
+                (503, problem("unavailable", "down"))
+            }
             ("POST", p) if p.ends_with("/notes") => {
                 self.notes
                     .push(req.json()["note"].as_str().unwrap().to_owned());
@@ -377,6 +419,12 @@ impl Api {
                         "filing": {"kind": "fault", "lane": lane}}}),
                 );
                 (200, written(json!({"kind": "filed", "bug": "bug-fault"})))
+            }
+            ("POST", p)
+                if p.ends_with("/stalls")
+                    && self.unstallable.as_deref() == req.json()["card"].as_str() =>
+            {
+                (409, problem("not_claimable", "the card is not claimable"))
             }
             ("POST", p) if p.ends_with("/stalls") => {
                 (200, written(json!({"kind": "filed", "bug": "bug-stall"})))
@@ -519,21 +567,17 @@ impl Shipped {
     }
 }
 
-/// The checks pass, the head is armed, and the forge reports `queued` reads before the merge.
+/// The checks pass, the read after them still shows `R`, the head is armed as `E1`, and the
+/// forge reports `queued` reads before the merge.
 fn arms(w: &World, queued_reads: usize) -> Vec<(String, Vec<Value>)> {
-    let mut reads = vec![ok(pr(&w.r))];
+    let mut reads = vec![ok(pr(&w.r)), ok(pr(&w.r))];
     reads.extend(std::iter::repeat_n(ok(queued(&w.r, "E1")), queued_reads));
     reads.push(ok(merged(&w.r, &w.merge)));
     vec![
         (READ.to_owned(), reads),
         (CHECKS.to_owned(), vec![passed()]),
         (status(&w.r), vec![ok(json!({}))]),
-        (
-            enqueue(&w.r),
-            vec![ok(
-                json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "E1"}}}}),
-            )],
-        ),
+        (enqueue(&w.r), vec![entered("E1")]),
     ]
 }
 
@@ -541,25 +585,22 @@ fn calls(owned: &[(String, Vec<Value>)]) -> Vec<(&str, Vec<Value>)> {
     owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect()
 }
 
+fn writes(w: &World) -> Vec<String> {
+    let reads = [READ.to_owned(), CHECKS.to_owned()];
+    w.log("log")
+        .into_iter()
+        .filter(|l| !reads.contains(l))
+        .collect()
+}
+
 #[test]
 fn a_squash_merge_of_the_reviewed_head_is_accepted() {
     let w = world();
     let s = ship(&w, &[], &calls(&arms(&w, 2)));
     s.accepted(&w.merge);
-    assert_eq!(w.count(&enqueue(&w.r)), 1);
-    assert_eq!(w.count(&status(&w.r)), 1);
-    assert!(s.notes[0].starts_with(&format!("arming the merge queue for {}", w.r)));
+    assert_eq!(s.notes, [arming(&w.r, "none"), armed(&w.r, "E1")]);
     assert_eq!(
-        s.notes[1],
-        format!("armed the merge queue for {}, entry E1", w.r)
-    );
-    let writes: Vec<String> = w
-        .log("log")
-        .into_iter()
-        .filter(|l| l != READ && l != CHECKS)
-        .collect();
-    assert_eq!(
-        writes,
+        writes(&w),
         [status(&w.r), enqueue(&w.r)],
         "cm/ship is posted on R before the enqueue"
     );
@@ -585,17 +626,8 @@ fn a_checkout_of_another_repository_gives_the_claim_back() {
 #[test]
 fn a_login_the_forge_refuses_gives_the_claim_back_before_anything_is_written() {
     let w = world();
-    let s = ship(
-        &w,
-        &[],
-        &[(
-            READ,
-            vec![refused(
-                4,
-                "To get started with GitHub CLI, please run:  gh auth login",
-            )],
-        )],
-    );
+    let login = "To get started with GitHub CLI, please run:  gh auth login";
+    let s = ship(&w, &[], &[(READ, vec![refused(4, login)])]);
     s.released("refused gh's login");
     assert!(s.notes.is_empty(), "a note was written: {:?}", s.notes);
     assert_eq!(w.log("log"), [READ], "a forge call after the refusal");
@@ -661,6 +693,7 @@ fn a_head_moved_during_the_wait_takes_out_its_own_entry() {
     let mut c = arms(&w, 1);
     c[0].1 = vec![
         ok(pr(&w.r)),
+        ok(pr(&w.r)),
         ok(queued(&w.r, "E1")),
         ok(queued(&w.merge, "E1")),
     ];
@@ -668,6 +701,54 @@ fn a_head_moved_during_the_wait_takes_out_its_own_entry() {
     let s = ship(&w, &[], &calls(&c));
     s.fixed("the branch changed after review");
     assert_eq!(w.count(DEQUEUE), 1);
+    assert_eq!(
+        s.notes.last().unwrap(),
+        "taking entry E1 out of the merge queue",
+        "the dequeue's note goes first"
+    );
+}
+
+/// S3.5: killed between the enqueue and the "armed" note, then a push before the takeover.
+#[test]
+fn a_moved_head_takes_out_the_entry_a_killed_pass_made_before_its_note() {
+    let w = world();
+    let mine = set(
+        pr(&w.merge),
+        "mergeQueueEntry",
+        entry("E1", "shipper", &w.r),
+    );
+    let c = [(READ, vec![ok(mine)]), (DEQUEUE, vec![ok(json!({}))])];
+    let s = ship(&w, &[arming(&w.r, "none")], &c);
+    s.fixed("the branch changed after review");
+    assert_eq!(w.count(DEQUEUE), 1);
+}
+
+/// S3.6 and S3.7: the dequeue for a moved head refused for the login, or failing otherwise.
+#[test]
+fn a_dequeue_for_a_moved_head_that_fails_is_never_a_fix() {
+    for (answer, refused_login) in [
+        (refused(1, "HTTP 401: Bad credentials"), true),
+        (refused(1, "HTTP 502: Bad Gateway"), false),
+    ] {
+        let w = world();
+        let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
+        let moved = set(
+            pr(&w.merge),
+            "mergeQueueEntry",
+            entry("E1", "shipper", &w.merge),
+        );
+        let c = [(READ, vec![ok(moved)]), (DEQUEUE, vec![answer])];
+        let s = ship(&w, &notes, &c);
+        if refused_login {
+            s.released("refused gh's login");
+            assert_eq!(w.count(DEQUEUE), 1, "a forge write after the refusal");
+            assert_eq!(writes(&w), [DEQUEUE]);
+        } else {
+            s.asked("could not take its entry E1 out of the queue");
+            let reason = s.report.1["reason"].as_str().unwrap().to_owned();
+            assert!(reason.contains("queue entry E1"), "{reason}");
+        }
+    }
 }
 
 #[test]
@@ -676,9 +757,9 @@ fn a_head_moved_under_another_accounts_entry_takes_nothing_out() {
     let theirs = set(
         pr(&w.merge),
         "mergeQueueEntry",
-        entry("E9", LATER, "someone", &w.merge),
+        entry("E9", "someone", &w.merge),
     );
-    let notes = [format!("armed the merge queue for {}, entry E1", w.r)];
+    let notes = [armed(&w.r, "E1")];
     let s = ship(&w, &notes, &[(READ, vec![ok(theirs)])]);
     s.fixed("the branch changed after review");
     assert_eq!(w.count(DEQUEUE), 0);
@@ -688,21 +769,28 @@ fn a_head_moved_under_another_accounts_entry_takes_nothing_out() {
 fn a_required_check_that_timed_out_is_run_again_once() {
     let w = world();
     let mut c = arms(&w, 1);
-    c[0].1.insert(1, ok(pr(&w.r)));
-    c[1].1 = vec![ok(checks("TIMED_OUT", "fail")), passed()];
+    c[0].1.splice(0..0, [ok(pr(&w.r)), ok(pr(&w.r))]);
+    c[1].1 = vec![timed_out(9), passed()];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
     let s = ship(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(w.count(RERUN), 1);
-    assert_eq!(s.notes[0], format!("retry used for {}", w.r));
+    assert_eq!(
+        s.notes[0],
+        format!("retry used for {}: rerun of runs 123, jobs 9", w.r)
+    );
+    let log = w.log("log");
+    let noted = s.requests.iter().position(|r| r.path.ends_with("/notes"));
+    assert!(noted.is_some() && log.contains(&RERUN.to_owned()));
 }
 
+/// S4.7: after the retry, a new job of the run times out.
 #[test]
 fn a_required_check_that_times_out_twice_is_an_ask() {
     let w = world();
     let c = [
         (READ, vec![ok(pr(&w.r))]),
-        (CHECKS, vec![ok(checks("TIMED_OUT", "fail"))]),
+        (CHECKS, vec![timed_out(9), timed_out(10)]),
         (RERUN, vec![ok(json!({}))]),
     ];
     let s = ship(&w, &[], &c);
@@ -711,125 +799,218 @@ fn a_required_check_that_times_out_twice_is_an_ask() {
     assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
 
+/// S4.6, R2's P2: after the re-run the forge still shows the first attempt's job.
+#[test]
+fn the_first_attempts_timeout_still_shown_after_the_rerun_is_waited_out() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1
+        .splice(0..0, [ok(pr(&w.r)), ok(pr(&w.r)), ok(pr(&w.r))]);
+    c[1].1 = vec![timed_out(9), timed_out(9), passed()];
+    c.push((RERUN.to_owned(), vec![ok(json!({}))]));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(RERUN), 1);
+}
+
+/// S4.4: the retry's note cannot be written, so no re-run reaches the forge.
+#[test]
+fn no_rerun_reaches_the_forge_before_its_note() {
+    let w = world();
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![timed_out(9)]),
+        (RERUN, vec![ok(json!({}))]),
+    ];
+    let s = ship_with(&w, &[], &c, |api| api.notes_fail = true);
+    s.released("the ship script failed");
+    assert_eq!(w.count(RERUN), 0);
+}
+
+/// S4.5: the re-run's reply is lost; the retry is noted, so no second re-run follows.
+#[test]
+fn a_rerun_whose_reply_is_lost_is_noted_as_the_retry() {
+    let w = world();
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![timed_out(9)]),
+        (RERUN, vec![refused(1, "HTTP 502: Bad Gateway")]),
+    ];
+    let s = ship(&w, &[], &c);
+    s.asked("two hours ran out");
+    assert_eq!(w.count(RERUN), 1);
+    assert!(
+        s.notes[0].starts_with(&format!("retry used for {}", w.r)),
+        "{:?}",
+        s.notes
+    );
+}
+
+/// S4.9: the head moves between the read and the checks, and the moved head's check was
+/// cancelled.
+#[test]
+fn a_check_of_a_head_that_moved_meanwhile_is_not_rerun() {
+    let w = world();
+    let c = [
+        (READ, vec![ok(pr(&w.r)), ok(pr(&w.merge))]),
+        (CHECKS, vec![check("CANCELLED", "cancel", 9)]),
+        (RERUN, vec![ok(json!({}))]),
+    ];
+    let s = ship(&w, &[], &c);
+    s.fixed("the branch changed after review");
+    assert_eq!(w.count(RERUN), 0);
+}
+
 #[test]
 fn a_failed_required_check_is_an_ask() {
     let w = world();
     let c = [
         (READ, vec![ok(pr(&w.r))]),
-        (CHECKS, vec![ok(checks("FAILURE", "fail"))]),
-    ];
-    ship(&w, &[], &c).asked("the required check test");
-}
-
-#[test]
-fn an_enqueue_refused_for_want_of_a_queue_gives_back_and_files_a_fault() {
-    let w = world();
-    let no_queue = set(pr(&w.r), "isMergeQueueEnabled", json!(false));
-    let (posted, enqueued) = (status(&w.r), enqueue(&w.r));
-    let c = [
-        (READ, vec![ok(pr(&w.r)), ok(no_queue)]),
-        (CHECKS, vec![passed()]),
-        (posted.as_str(), vec![ok(json!({}))]),
-        (
-            enqueued.as_str(),
-            vec![refused(
-                1,
-                "GraphQL: the merge queue is not enabled for this branch",
-            )],
-        ),
+        (CHECKS, vec![check("FAILURE", "fail", 9)]),
     ];
     let s = ship(&w, &[], &c);
+    s.asked("the required check test");
+    assert!(
+        s.notes.last().unwrap().starts_with("closed: "),
+        "{:?}",
+        s.notes
+    );
+}
+
+/// S2.7 and R2's P4: no queue is read at the first read, before any note or forge write, and
+/// the fault is filed before the release.
+#[test]
+fn a_base_with_no_merge_queue_gives_back_and_files_a_fault_first() {
+    let w = world();
+    let no_queue = set(pr(&w.r), "isMergeQueueEnabled", json!(false));
+    let s = ship(&w, &[], &[(READ, vec![ok(no_queue)])]);
     s.released("has no merge queue");
-    let faults: Vec<&Request> = s
-        .requests
-        .iter()
-        .filter(|r| r.path.ends_with("/lanes/ship/faults"))
-        .collect();
-    assert_eq!(faults.len(), 1, "no fault on the ship lane");
+    assert_eq!(w.log("log"), [READ]);
+    assert!(s.notes.is_empty());
+    let at = |end: &str| s.requests.iter().position(|r| r.path.ends_with(end));
+    let (fault, release) = (at("/lanes/ship/faults"), at("/release"));
+    assert!(fault.is_some() && fault < release, "{fault:?} {release:?}");
 }
 
 #[test]
 fn a_pass_killed_between_the_enqueue_and_its_note_adopts_the_entry() {
     let w = world();
-    let notes = [format!(
-        "arming the merge queue for {} at 2026-01-01T00:00:00Z",
-        w.r
-    )];
-    let mine = set(
-        pr(&w.r),
-        "mergeQueueEntry",
-        entry("E1", "2026-01-01T00:00:05Z", "shipper", &w.r),
-    );
-    let c = [
-        (READ, vec![ok(mine), ok(merged(&w.r, &w.merge))]),
-        (CHECKS, vec![passed()]),
-    ];
-    let s = ship(&w, &notes, &c);
+    let mine = set(pr(&w.r), "mergeQueueEntry", entry("E1", "shipper", &w.r));
+    let c = [(READ, vec![ok(mine), ok(merged(&w.r, &w.merge))])];
+    let s = ship(&w, &[arming(&w.r, "none")], &c);
     s.accepted(&w.merge);
     assert_eq!(w.count(&enqueue(&w.r)), 0, "enqueued twice");
-    assert_eq!(
-        s.notes,
-        [format!("armed the merge queue for {}, entry E1", w.r)]
-    );
+    assert_eq!(s.notes, [armed(&w.r, "E1")]);
 }
 
 #[test]
 fn an_arming_note_whose_call_never_landed_arms_again() {
     let w = world();
-    let notes = [format!(
-        "arming the merge queue for {} at 2026-01-01T00:00:00Z",
-        w.r
-    )];
-    let s = ship(&w, &notes, &calls(&arms(&w, 1)));
+    let s = ship(&w, &[arming(&w.r, "none")], &calls(&arms(&w, 1)));
     s.accepted(&w.merge);
     assert_eq!(w.count(&enqueue(&w.r)), 1);
+}
+
+/// S5.7: the entry an "armed" note names is gone with no removal yet: wait, never arm.
+#[test]
+fn a_known_entry_gone_with_no_removal_is_waited_for() {
+    let w = world();
+    let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
+    let c = [(READ, vec![ok(pr(&w.r)), ok(merged(&w.r, &w.merge))])];
+    let s = ship(&w, &notes, &c);
+    s.accepted(&w.merge);
+    assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
 
 #[test]
 fn an_entry_another_account_made_is_left_alone() {
     let w = world();
-    let theirs = set(
-        pr(&w.r),
-        "mergeQueueEntry",
-        entry("E9", LATER, "someone", &w.r),
-    );
-    let c = [(READ, vec![ok(theirs)]), (CHECKS, vec![passed()])];
-    let s = ship(&w, &[], &c);
+    let theirs = set(pr(&w.r), "mergeQueueEntry", entry("E9", "someone", &w.r));
+    let s = ship(&w, &[], &[(READ, vec![ok(theirs)])]);
     s.asked("which this script did not make");
     assert_eq!(w.count(DEQUEUE) + w.count(&enqueue(&w.r)), 0);
 }
 
 #[test]
-fn an_entry_made_after_an_arming_note_by_another_account_is_left_alone() {
+fn an_entry_made_under_an_arming_note_by_another_account_is_left_alone() {
     let w = world();
-    let notes = [format!(
-        "arming the merge queue for {} at 2026-01-01T00:00:00Z",
-        w.r
-    )];
-    let theirs = set(
-        pr(&w.r),
-        "mergeQueueEntry",
-        entry("E1", "2026-01-01T00:00:05Z", "someone", &w.r),
-    );
-    let s = ship(&w, &notes, &[(READ, vec![ok(theirs)])]);
+    let theirs = set(pr(&w.r), "mergeQueueEntry", entry("E1", "someone", &w.r));
+    let s = ship(&w, &[arming(&w.r, "none")], &[(READ, vec![ok(theirs)])]);
     s.asked("which this script did not make");
-    assert!(s.notes.is_empty());
+    assert_eq!(s.notes.len(), 1, "only the closing note: {:?}", s.notes);
 }
 
+/// S5.12: the enqueue's reply is lost and it landed; the read after it decides, and adopts.
 #[test]
-fn an_entry_made_before_the_arming_note_is_not_this_scripts() {
+fn an_enqueue_whose_reply_is_lost_adopts_the_entry_it_made() {
     let w = world();
-    let notes = [format!(
-        "arming the merge queue for {} at 2026-01-01T00:00:10Z",
-        w.r
-    )];
-    let early = set(
-        pr(&w.r),
-        "mergeQueueEntry",
-        entry("E1", "2026-01-01T00:00:05Z", "shipper", &w.r),
-    );
-    let s = ship(&w, &notes, &[(READ, vec![ok(early)])]);
-    s.asked("which this script did not make");
+    let mut c = arms(&w, 2);
+    c[0].1 = vec![
+        ok(pr(&w.r)),
+        ok(pr(&w.r)),
+        ok(queued(&w.r, "E1")),
+        ok(queued(&w.r, "E1")),
+        ok(merged(&w.r, &w.merge)),
+    ];
+    c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert!(s.notes.contains(&armed(&w.r, "E1")), "{:?}", s.notes);
+    assert_eq!(w.count(&enqueue(&w.r)), 1);
+}
+
+/// S5.13 and S5.14: the enqueue is refused because the head moved, the pull request merged,
+/// or it closed meanwhile: the read after it gives step 3's or step 7's ending.
+#[test]
+fn an_enqueue_refused_by_what_happened_meanwhile_ends_as_the_read_says() {
+    let refusal = refused(1, "GraphQL: Head sha didn't match expected head sha");
+    for (after, end) in [("moved", "fix"), ("merged", "accept"), ("closed", "fix")] {
+        let w = world();
+        let then = match after {
+            "moved" => pr(&w.merge),
+            "merged" => merged(&w.r, &w.merge),
+            _ => set(pr(&w.r), "state", json!("CLOSED")),
+        };
+        let mut c = arms(&w, 0);
+        c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(then)];
+        c[3].1 = vec![refusal.clone()];
+        let s = ship(&w, &[], &calls(&c));
+        match end {
+            "accept" => s.accepted(&w.merge),
+            _ => s.fixed(if after == "moved" {
+                "the branch changed after review"
+            } else {
+                "closed without a merge"
+            }),
+        }
+    }
+}
+
+/// S8.4: a read after a failed enqueue is refused for the login.
+#[test]
+fn a_401_on_the_read_after_a_failed_enqueue_gives_the_claim_back() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    c[0].1 = vec![
+        ok(pr(&w.r)),
+        ok(pr(&w.r)),
+        refused(1, "HTTP 401: Bad credentials"),
+    ];
+    c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
+    let s = ship(&w, &[], &calls(&c));
+    s.released("refused gh's login");
+    assert_eq!(w.count(&enqueue(&w.r)), 1);
+}
+
+/// The brief's step 5 ownership, turned around by case table 1r's A2: no clock decides it.
+/// An entry gh's account made while the newest note is an arming for `R` is the script's.
+#[test]
+fn an_entry_gh_s_account_made_under_an_open_arming_note_is_the_scripts() {
+    let w = world();
+    let mine = set(pr(&w.r), "mergeQueueEntry", entry("E1", "shipper", &w.r));
+    let c = [(READ, vec![ok(mine), ok(merged(&w.r, &w.merge))])];
+    let s = ship(&w, &[arming(&w.r, "none")], &c);
+    s.accepted(&w.merge);
 }
 
 #[test]
@@ -857,30 +1038,81 @@ fn a_merge_this_script_never_armed_is_an_ask() {
     ship(&w, &[], &c).asked("no arming note");
 }
 
+/// S7.4: a fetch that fails is a merge that cannot be read yet, not one that differs.
+#[test]
+fn a_fetch_that_fails_once_is_read_again() {
+    let w = world();
+    let git = sh(&w.checkout, &["--exec-path"]);
+    let flaky = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = fetch ] && f=1; done\nif [ -n \"$f\" ] && [ ! -e \"{0}\" ]; then : > \"{0}\"; echo 'fatal: unable to access origin' >&2; exit 128; fi\nexec \"{1}/git\" \"$@\"\n",
+        w.path("fetched-once").display(),
+        git
+    );
+    std::fs::create_dir_all(w.path("bin")).unwrap();
+    executable(&w.path("bin/git"), &flaky);
+    let mut c = arms(&w, 0);
+    c[0].1.push(ok(merged(&w.r, &w.merge)));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert!(w.path("fetched-once").exists(), "no fetch failed");
+}
+
 #[test]
 fn a_drop_for_a_timed_out_check_buys_one_new_entry() {
     let w = world();
     let mut c = arms(&w, 1);
     c[0].1 = vec![
         ok(pr(&w.r)),
-        ok(dropped(&w.r, "CI timed out")),
+        ok(pr(&w.r)),
+        ok(dropped(&w.r, "M1")),
+        ok(dropped(&w.r, "M1")),
         ok(queued(&w.r, "E2")),
         ok(merged(&w.r, &w.merge)),
     ];
-    c[3].1 = vec![
-        ok(json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "E1"}}}})),
-        ok(json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "E2"}}}})),
-    ];
-    c.push((RUNS.to_owned(), vec![queue_runs()]));
-    c.push((QUEUE_RUN.to_owned(), vec![queue_jobs("timed_out")]));
+    c[3].1 = vec![entered("E1"), entered("E2")];
+    c.extend(group_jobs("timed_out"));
     let s = ship(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(w.count(&enqueue(&w.r)), 2);
-    assert!(
-        s.notes.contains(&format!("retry used for {}", w.r)),
-        "{:?}",
-        s.notes
+    let retry = format!("retry used for {}: entry E1 dropped, removal M1", w.r);
+    assert_eq!(
+        s.notes,
+        [
+            arming(&w.r, "none"),
+            armed(&w.r, "E1"),
+            retry,
+            arming(&w.r, "M1"),
+            armed(&w.r, "E2")
+        ]
     );
+}
+
+/// S6.3: the retry is noted, then the head's checks are pending that minute: the next
+/// minute arms again, and the drop is not read as a second one.
+#[test]
+fn a_retry_noted_before_its_entry_is_spent_on_that_entry() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1 = vec![
+        ok(pr(&w.r)),
+        ok(pr(&w.r)),
+        ok(dropped(&w.r, "M1")),
+        ok(dropped(&w.r, "M1")),
+        ok(dropped(&w.r, "M1")),
+        ok(queued(&w.r, "E2")),
+        ok(merged(&w.r, &w.merge)),
+    ];
+    c[1].1 = vec![
+        passed(),
+        passed(),
+        check("IN_PROGRESS", "pending", 9),
+        passed(),
+    ];
+    c[3].1 = vec![entered("E1"), entered("E2")];
+    c.extend(group_jobs("timed_out"));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(&enqueue(&w.r)), 2);
 }
 
 #[test]
@@ -890,12 +1122,13 @@ fn a_drop_for_a_timed_out_check_after_the_retry_is_used_is_an_ask() {
     c[0].1 = vec![
         ok(pr(&w.r)),
         ok(pr(&w.r)),
-        ok(dropped(&w.r, "CI timed out")),
+        ok(pr(&w.r)),
+        ok(pr(&w.r)),
+        ok(dropped(&w.r, "M1")),
     ];
-    c[1].1 = vec![ok(checks("TIMED_OUT", "fail")), passed()];
+    c[1].1 = vec![timed_out(9), passed()];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
-    c.push((RUNS.to_owned(), vec![queue_runs()]));
-    c.push((QUEUE_RUN.to_owned(), vec![queue_jobs("timed_out")]));
+    c.extend(group_jobs("timed_out"));
     let s = ship(&w, &[], &calls(&c));
     s.asked("the retry for this head is used");
     assert_eq!(w.count(&enqueue(&w.r)), 1);
@@ -907,13 +1140,15 @@ fn a_second_drop_files_the_bug_card() {
     let mut c = arms(&w, 1);
     c[0].1 = vec![
         ok(pr(&w.r)),
-        ok(dropped(&w.r, "CI timed out")),
-        ok(dropped(&w.r, "CI timed out")),
+        ok(pr(&w.r)),
+        ok(dropped(&w.r, "M1")),
+        ok(dropped(&w.r, "M1")),
+        ok(dropped(&w.r, "M2")),
     ];
-    c.push((RUNS.to_owned(), vec![queue_runs()]));
-    c.push((QUEUE_RUN.to_owned(), vec![queue_jobs("timed_out")]));
+    c[3].1 = vec![entered("E1"), entered("E2")];
+    c.extend(group_jobs("timed_out"));
     let s = ship(&w, &[], &calls(&c));
-    s.asked("dropped the pull request (CI timed out)");
+    s.asked("dropped the pull request (failed_checks): test timed_out");
     assert_eq!(w.count(&enqueue(&w.r)), 2);
 }
 
@@ -921,33 +1156,113 @@ fn a_second_drop_files_the_bug_card() {
 fn a_drop_for_a_failed_check_files_the_bug_card() {
     let w = world();
     let mut c = arms(&w, 0);
-    c[0].1 = vec![ok(pr(&w.r)), ok(dropped(&w.r, "a check failed"))];
-    c.push((RUNS.to_owned(), vec![queue_runs()]));
-    c.push((QUEUE_RUN.to_owned(), vec![queue_jobs("failure")]));
+    c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(dropped(&w.r, "M1"))];
+    c.extend(group_jobs("failure"));
     let s = ship(&w, &[], &calls(&c));
     s.asked("test failure");
     assert!(!s.notes.iter().any(|n| n.starts_with("retry")));
 }
 
+/// S6.9: the forge's `merge_conflict` is a `fix` whatever `mergeable` reads yet.
 #[test]
 fn a_drop_for_a_conflict_is_a_fix() {
     let w = world();
-    let mut c = arms(&w, 0);
-    let conflicting = set(dropped(&w.r, "conflict"), "mergeable", json!("CONFLICTING"));
-    c[0].1 = vec![ok(pr(&w.r)), ok(conflicting)];
-    ship(&w, &[], &calls(&c)).fixed("conflicts with the base");
+    for mergeable in ["CONFLICTING", "UNKNOWN"] {
+        let w2 = world();
+        let w = if mergeable == "UNKNOWN" { &w2 } else { &w };
+        let conflict = removed(&w.r, "M1", Some("merge_conflict"), QUEUE);
+        let conflict = set(conflict, "mergeable", json!(mergeable));
+        let mut c = arms(w, 0);
+        c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(conflict)];
+        ship(w, &[], &calls(&c)).fixed("conflicts with the base");
+    }
+}
+
+/// S6.4: the queue removes a merged entry with the reason `merged` while the pull request can
+/// still read open.
+#[test]
+fn a_removal_for_the_merge_waits_for_the_merged_state() {
+    let w = world();
+    let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
+    let removal = removed(&w.r, "M1", Some("merged"), QUEUE);
+    let mut c = vec![(READ, vec![ok(removal), ok(merged(&w.r, &w.merge))])];
+    let jobs = group_jobs("success");
+    c.extend(jobs.iter().map(|(k, v)| (k.as_str(), v.clone())));
+    let s = ship(&w, &notes, &c);
+    s.accepted(&w.merge);
+}
+
+/// S6.5: a removal the queue did not make, whatever its words, is never a late check.
+#[test]
+fn a_removal_by_a_person_is_an_ask_and_never_a_retry() {
+    for reason in [None, Some("failed_checks")] {
+        let w = world();
+        let mut c = arms(&w, 0);
+        c[0].1 = vec![
+            ok(pr(&w.r)),
+            ok(pr(&w.r)),
+            ok(removed(&w.r, "M1", reason, "someone")),
+        ];
+        c.extend(group_jobs("cancelled"));
+        let s = ship(&w, &[], &calls(&c));
+        s.asked("by someone");
+        assert_eq!(w.count(&enqueue(&w.r)), 1, "{reason:?}");
+    }
+}
+
+/// S6.6: a successor reads the script's own dequeue, made before a kill, as its own.
+#[test]
+fn the_scripts_own_dequeue_is_never_read_as_a_cancellation() {
+    let w = world();
+    let notes = [
+        arming(&w.r, "none"),
+        armed(&w.r, "E1"),
+        "taking entry E1 out of the merge queue".to_owned(),
+    ];
+    let jobs = group_jobs("cancelled");
+    let mut c = calls(&jobs);
+    let read = ok(removed(&w.r, "M1", None, "shipper"));
+    c.push((READ, vec![read]));
+    let s = ship(&w, &notes, &c);
+    s.asked("this script took its entry out");
+    assert_eq!(w.count(&enqueue(&w.r)), 0);
+}
+
+/// S9.3: a gate resumed after an ask does not ask again for the drop it already reported.
+#[test]
+fn a_gate_resumed_after_an_ask_arms_afresh() {
+    let w = world();
+    let notes = [
+        arming(&w.r, "none"),
+        armed(&w.r, "E1"),
+        "closed: the merge queue dropped the pull request (failed_checks): test failure".to_owned(),
+    ];
+    let mut c = arms(&w, 1);
+    c[0].1 = vec![
+        ok(dropped(&w.r, "M1")),
+        ok(dropped(&w.r, "M1")),
+        ok(queued(&w.r, "E2")),
+        ok(merged(&w.r, &w.merge)),
+    ];
+    c[3].1 = vec![entered("E2")];
+    c.extend(group_jobs("failure"));
+    let s = ship(&w, &notes, &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(s.notes[0], arming(&w.r, "M1"));
+    assert_eq!(
+        w.count(&group_runs()),
+        0,
+        "the reported drop was read again"
+    );
 }
 
 #[test]
 fn a_pass_after_a_killed_one_has_two_hours_of_its_own() {
     let w = world();
-    let notes = [
-        format!("arming the merge queue for {} at 2020-01-01T00:00:00Z", w.r),
-        format!("armed the merge queue for {}, entry E1", w.r),
-    ];
+    let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
     let mut reads = vec![ok(queued(&w.r, "E1")); 3];
     reads.push(ok(merged(&w.r, &w.merge)));
-    let s = ship(&w, &notes, &[(READ, reads), (CHECKS, vec![passed()])]);
+    let s = ship(&w, &notes, &[(READ, reads)]);
     s.accepted(&w.merge);
     assert_eq!(w.count(READ), 4);
 }
@@ -961,11 +1276,31 @@ fn time_running_out_takes_out_its_own_entry_and_asks() {
     let s = ship(&w, &[], &calls(&c));
     s.asked("two hours ran out");
     assert_eq!(w.count(DEQUEUE), 1);
+    let last = s.notes.last().unwrap();
+    assert!(last.starts_with("closed: two hours ran out"), "{last}");
     assert!(
-        s.notes
-            .last()
-            .unwrap()
-            .contains("took its entry E1 out of the queue")
+        last.contains("took its entry E1 out of the queue"),
+        "{last}"
+    );
+}
+
+/// S8.5: step 8's dequeue refused for the login.
+#[test]
+fn a_401_on_the_dequeue_when_time_runs_out_gives_the_claim_back() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1.pop();
+    c.push((
+        DEQUEUE.to_owned(),
+        vec![refused(1, "HTTP 401: Bad credentials")],
+    ));
+    let s = ship(&w, &[], &calls(&c));
+    s.released("refused gh's login");
+    let log = w.log("log");
+    assert_eq!(
+        log.last().map(String::as_str),
+        Some(DEQUEUE),
+        "a forge call after the refusal"
     );
 }
 
@@ -974,14 +1309,38 @@ fn checks_still_running_when_time_runs_out_end_in_an_ask() {
     let w = world();
     let c = [
         (READ, vec![ok(pr(&w.r))]),
-        (CHECKS, vec![ok(checks("IN_PROGRESS", "pending"))]),
+        (CHECKS, vec![check("IN_PROGRESS", "pending", 9)]),
     ];
     let s = ship(&w, &[], &c);
     s.asked("two hours ran out");
     assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
 
-/// Three starts on `build` that made no claim: a lane that will not start.
+/// A start on `lane` `ago` seconds back, with its launch.
+fn start(seq: u64, lane: &str, ago: u64, launch: &str) -> Value {
+    json!({"seq": seq, "at": now() - ago, "actor": "run", "verb": "start", "lane": lane,
+        "launch": launch})
+}
+
+/// A claim from `launch`, of `card`.
+fn claim(seq: u64, ago: u64, launch: &str, card: &str) -> Value {
+    json!({"seq": seq, "at": now() - ago, "actor": "w", "verb": "claim",
+        "event": {"verb": "claim", "lane": "build", "launch": launch},
+        "receipt": {"kind": "claimed", "card": card, "generation": 1}})
+}
+
+fn fault(seq: u64, at: u64, lane: &str) -> Value {
+    json!({"seq": seq, "at": at, "actor": "run", "verb": "file",
+        "event": {"verb": "file", "reason": "r", "filing": {"kind": "fault", "lane": lane}}})
+}
+
+/// A write with no more to it than its verb, `ago` seconds back.
+fn write(seq: u64, ago: u64, verb: &str) -> Value {
+    json!({"seq": seq, "at": now() - ago, "actor": "w", "verb": verb})
+}
+
+/// Three starts on `build` long past their ten minutes that made no claim: a lane that will
+/// not start.
 fn dead_lane() -> Api {
     let mut api = Api::plain(json!({"lanes": [lane("build", &[], Some(1), 0, 3)]}));
     api.copy_age = None;
@@ -989,6 +1348,16 @@ fn dead_lane() -> Api {
         .map(|n| json!({"seq": n, "at": 1, "actor": "run", "verb": "start", "lane": "build", "launch": format!("l{n}")}))
         .collect();
     api
+}
+
+fn posted(standin: &StandIn, end: &str) -> Vec<Value> {
+    let requests = standin.requests();
+    let posts = requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with(end));
+    posts
+        .map(|r| serde_json::from_str(&r.body).unwrap_or(Value::Null))
+        .collect()
 }
 
 #[test]
@@ -1004,41 +1373,67 @@ fn a_second_pass_makes_no_second_copy_and_files_no_second_fault() {
             "{stdout}"
         );
     }
-    let posts = |end: &str| {
-        let r = standin.requests();
-        r.iter()
-            .filter(|r| r.method == "POST" && r.path.ends_with(end))
-            .count()
-    };
-    assert_eq!((posts("/v1/copies"), posts("/faults")), (1, 1));
+    let counts = (
+        posted(&standin, "/v1/copies").len(),
+        posted(&standin, "/faults").len(),
+    );
+    assert_eq!(counts, (1, 1));
 }
 
 #[test]
 fn a_fault_after_its_bug_card_shipped_waits_for_three_new_starts() {
     let w = world();
     let mut api = dead_lane();
-    let fault = json!({"seq": 4, "at": 2, "actor": "run", "verb": "file",
-        "event": {"verb": "file", "reason": "r", "filing": {"kind": "fault", "lane": "build"}}});
-    api.events.push(fault);
+    api.events.push(fault(4, 2, "build"));
     api.events.push(json!({"seq": 5, "at": 3, "actor": "run", "verb": "start", "lane": "build", "launch": "l5"}));
     let (standin, _) = serve(api, &w.path("tokens"));
     let out = run(&w, &standin.url, &["--no-ship"]);
     assert!(out.status.success(), "{:?}", text(&out));
-    assert!(
-        !standin
-            .requests()
-            .iter()
-            .any(|r| r.path.ends_with("/faults"))
-    );
+    assert!(posted(&standin, "/faults").is_empty());
+}
+
+/// Ft4, Ft5, Ft6 and Ft7: after the fault, only starts that had their ten minutes, in a row
+/// back to the newest start that claimed, count.
+#[test]
+fn a_repaired_lane_is_faulted_only_by_three_new_starts_that_had_their_ten_minutes() {
+    let cases: [(&[(u64, bool)], bool); 4] = [
+        (&[(60, false), (60, false), (60, false)], false),
+        (&[(1200, false), (60, false), (60, false)], false),
+        (&[(1200, false), (1200, false), (1200, false)], true),
+        (
+            &[(1500, false), (1400, true), (1300, false), (1200, false)],
+            false,
+        ),
+    ];
+    for (starts, faulted) in cases {
+        let w = world();
+        let mut api = dead_lane();
+        api.events.push(fault(4, 2, "build"));
+        for (n, (ago, claimed)) in starts.iter().enumerate() {
+            let launch = format!("n{n}");
+            api.events
+                .push(start(10 + n as u64, "build", *ago, &launch));
+            if *claimed {
+                api.events
+                    .push(claim(20 + n as u64, ago - 5, &launch, "c9"));
+            }
+        }
+        let (standin, _) = serve(api, &w.path("tokens"));
+        assert!(run(&w, &standin.url, &["--no-ship"]).status.success());
+        assert_eq!(
+            posted(&standin, "/faults").len(),
+            usize::from(faulted),
+            "{starts:?}"
+        );
+    }
 }
 
 #[test]
 fn with_no_ship_every_other_duty_runs_and_no_script_card_is_claimed() {
     let w = world();
     let mut api = dead_lane();
-    api.demand = json!({"lanes": [lane("build", &["card-2"], Some(2), 0, 3), lane("ship", &[CARD], Some(1), 0, 0)]});
-    let old = view("card-2", "build", work_role(&[]), &[], 1);
-    api.histories.push(("card-2".to_owned(), old));
+    api.demand = json!({"lanes": [lane("build", &["card-2"], Some(2), 0, 3),
+        lane("review", &["card-3"], Some(1), 0, 0), lane("ship", &[CARD], Some(1), 0, 0)]});
     let (standin, _) = serve(api, &w.path("tokens"));
     let checkout = w.checkout.to_str().unwrap();
     let out = run(&w, &standin.url, &["--no-ship", "--checkout", checkout]);
@@ -1054,15 +1449,15 @@ fn with_no_ship_every_other_duty_runs_and_no_script_card_is_claimed() {
         "GET /v1/epochs/demo/demand",
         "POST /v1/copies",
         "POST /v1/epochs/demo/lanes/build/faults",
-        "POST /v1/epochs/demo/lanes/build/stalls",
+        "POST /v1/epochs/demo/lanes/review/stalls",
     ] {
         assert!(seen.iter().any(|s| s == want), "no {want}: {seen:?}");
     }
     assert!(
-        !seen
-            .iter()
-            .any(|s| s.contains("/lanes/ship/starts") || s.contains("/lanes/ship/claims")),
-        "{seen:?}"
+        !seen.iter().any(|s| s.contains("/lanes/ship/starts")
+            || s.contains("/lanes/ship/claims")
+            || s.contains("/lanes/build/stalls")),
+        "a script claim, or a stall on the lane this pass faulted: {seen:?}"
     );
 }
 
@@ -1081,15 +1476,38 @@ fn with_no_checkout_no_script_card_is_claimed() {
     );
 }
 
+/// Ln2: a claimable ship gate on a lane with no room left records no start.
+#[test]
+fn a_ship_gate_on_a_full_lane_records_no_start() {
+    let w = world();
+    let mut api = Api::ship(&w.r, &[]);
+    api.demand = json!({"lanes": [lane("ship", &[CARD], Some(0), 0, 0)]});
+    let (standin, _) = serve(api, &w.path("tokens"));
+    let out = run(
+        &w,
+        &standin.url,
+        &["--checkout", w.checkout.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(posted(&standin, "/lanes/ship/starts").is_empty());
+}
+
+/// Dm6: with no events read, demand recommends no start and is named failed.
 #[test]
 fn one_failing_duty_does_not_stop_the_others() {
     let w = world();
-    let (standin, _) = serve(dead_lane(), &w.path("tokens"));
+    let mut api = dead_lane();
+    api.demand = json!({"lanes": [lane("build", &["c1"], Some(1), 0, 3)]});
+    let (standin, _) = serve(api, &w.path("tokens"));
     std::fs::remove_file(w.path("tokens/demo/read.jwt")).unwrap();
     let out = run(&w, &standin.url, &[]);
-    let (_, err) = text(&out);
+    let (stdout, err) = text(&out);
     assert!(!out.status.success());
-    assert!(err.contains("these failed: faults"), "{err}");
+    assert!(
+        err.contains("these failed: demand, faults, stalls"),
+        "{err}"
+    );
+    assert!(stdout.contains("build: start 0"), "{stdout}");
     assert!(
         standin.requests().iter().any(|r| r.path == "/v1/copies"),
         "the copy did not run"
@@ -1111,42 +1529,119 @@ fn demand_names_each_model_lanes_starts_less_those_not_yet_claimed() {
     assert_eq!(starts, ["build: start 1 for c2"]);
 }
 
+/// Dm2, Dm3 and Dm4: never past six starts a lane in the last hour.
 #[test]
-fn a_stall_is_a_card_untouched_a_day_whose_dependencies_did_not_move() {
-    let w = world();
-    let mut api =
-        Api::plain(json!({"lanes": [lane("build", &["old", "recent", "freed"], Some(3), 0, 0)]}));
-    api.histories = vec![
+fn demand_stays_under_the_hourly_ceiling() {
+    let cases: [(&[u64], &[&str], u32, &str); 3] = [
         (
-            "old".to_owned(),
-            view("old", "build", work_role(&[]), &[], 1),
+            &[3000, 2500, 2000, 1500, 1000, 60],
+            &["c1"],
+            1,
+            "build: start 0 for ",
         ),
         (
-            "recent".to_owned(),
-            view("recent", "build", work_role(&[]), &[], now() - 3600),
+            &[3000, 2500, 2000, 1500, 1000],
+            &["c1", "c2", "c3"],
+            3,
+            "build: start 1 for c1",
         ),
         (
-            "freed".to_owned(),
-            view("freed", "build", work_role(&["dep"]), &[], 1),
-        ),
-        (
-            "dep".to_owned(),
-            view("dep", "build", work_role(&[]), &[], now()),
+            &[3660, 2500, 2000, 1500, 1000, 60],
+            &["c1"],
+            1,
+            "build: start 1 for c1",
         ),
     ];
+    for (agos, claimable, left, want) in cases {
+        let w = world();
+        let mut api = Api::plain(json!({"lanes": [lane("build", claimable, Some(left), 0, 0)]}));
+        api.events = agos
+            .iter()
+            .enumerate()
+            .map(|(n, ago)| start(n as u64, "build", *ago, &format!("l{n}")))
+            .collect();
+        let (standin, _) = serve(api, &w.path("tokens"));
+        let out = run(&w, &standin.url, &["--no-ship"]);
+        let (stdout, err) = text(&out);
+        assert!(out.status.success(), "{err}");
+        assert!(
+            stdout.lines().any(|l| l == want.trim_end() || l == want),
+            "{agos:?}: {stdout}"
+        );
+    }
+}
+
+/// A day and more back.
+const OLD: u64 = 2 * 24 * 60 * 60;
+
+#[test]
+fn a_stall_is_a_card_claimable_in_an_epoch_with_no_write_for_a_day() {
+    let w = world();
+    let mut api = Api::plain(json!({"lanes": [lane("build", &["old"], Some(3), 0, 0)]}));
+    api.events = vec![write(1, OLD, "create"), start(2, "build", 60, "l1")];
     let (standin, _) = serve(api, &w.path("tokens"));
     for _ in 0..2 {
         assert!(run(&w, &standin.url, &["--no-ship"]).status.success());
     }
-    let stalls: Vec<Value> = standin
-        .requests()
-        .iter()
-        .filter(|r| r.path.ends_with("/stalls"))
-        .map(|r| r.json())
-        .collect();
+    let stalls = posted(&standin, "/stalls");
     assert_eq!(stalls.len(), 2, "{stalls:?}");
     assert_eq!(stalls[0], stalls[1], "a second pass sends another stall");
     assert_eq!(stalls[0]["card"], "old");
+}
+
+/// St3 to St7: a card freed today by a write that names neither it nor what it relies on (a
+/// fault's card shipping, a bug card on it, a child in front, a card it relies on shipping
+/// through its gate, a `fix` verdict) is no stall.
+#[test]
+fn a_card_freed_by_any_write_today_is_no_stall() {
+    for verb in ["submit", "verdict", "file", "edit", "release"] {
+        let w = world();
+        let mut api = Api::plain(json!({"lanes": [lane("build", &["old"], Some(1), 0, 0)]}));
+        let history = view("old", "build", work_role(&[]), &[], 1);
+        api.histories.push(("old".to_owned(), history));
+        api.events = vec![fault(1, 2, "build"), write(2, 60, verb)];
+        let (standin, _) = serve(api, &w.path("tokens"));
+        assert!(run(&w, &standin.url, &["--no-ship"]).status.success());
+        assert!(posted(&standin, "/stalls").is_empty(), "{verb}");
+    }
+}
+
+/// St8: a card held under a lease that ran out has been claimable since the lease's end.
+#[test]
+fn a_lapsed_lease_starts_the_stall_clock_at_its_end() {
+    for (lease_ago, stalled) in [(3 * 60 * 60, false), (OLD, true)] {
+        let w = world();
+        let mut api = Api::plain(json!({"lanes": [lane("build", &["held"], Some(1), 0, 0)]}));
+        let mut held = view("held", "build", work_role(&[]), &[], 1);
+        held["detail"]["standing"] = json!({"kind": "working", "generation": 1, "cut": false,
+            "launch": "l1", "lease_until": now() - lease_ago});
+        api.histories.push(("held".to_owned(), held));
+        api.events = vec![claim(1, OLD + 60, "l1", "held")];
+        let (standin, _) = serve(api, &w.path("tokens"));
+        assert!(run(&w, &standin.url, &["--no-ship"]).status.success());
+        assert_eq!(
+            posted(&standin, "/stalls").len(),
+            usize::from(stalled),
+            "{lease_ago}"
+        );
+    }
+}
+
+/// St9: one card's refused stall does not hide the next.
+#[test]
+fn a_refused_stall_does_not_stop_the_next() {
+    let w = world();
+    let mut api = Api::plain(json!({"lanes": [lane("build", &["a", "b"], Some(2), 0, 0)]}));
+    api.events = vec![write(1, OLD, "create")];
+    api.unstallable = Some("a".to_owned());
+    let (standin, _) = serve(api, &w.path("tokens"));
+    let out = run(&w, &standin.url, &["--no-ship"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let cards: Vec<Value> = posted(&standin, "/stalls")
+        .iter()
+        .map(|s| s["card"].clone())
+        .collect();
+    assert_eq!(cards, [json!("a"), json!("b")]);
 }
 
 #[test]

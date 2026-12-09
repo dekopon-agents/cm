@@ -30,8 +30,9 @@ impl std::fmt::Display for Failed {
 const PULL: &str = "query Pull($owner: String!, $name: String!, $number: Int!) { viewer { login } \
 repository(owner: $owner, name: $name) { pullRequest(number: $number) { id state mergeable \
 baseRefName headRefOid isMergeQueueEnabled mergeCommit { oid } mergeQueueEntry { id state \
-enqueuedAt headCommit { oid } enqueuer { login } } timelineItems(last: 20, itemTypes: \
-[REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { createdAt reason } } } } } }";
+headCommit { oid } enqueuer { login } } timelineItems(last: 1, itemTypes: \
+[REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { id reason actor { login } \
+beforeCommit { oid } } } } } } }";
 
 const ENQUEUE: &str = "mutation Enqueue($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: \
 {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { id } } }";
@@ -73,16 +74,20 @@ pub struct Commit {
 pub struct Entry {
     pub id: String,
     pub state: String,
-    pub enqueued_at: String,
     pub head_commit: Option<Commit>,
     pub enqueuer: Login,
 }
 
+/// The newest removal of the pull request from the queue: the forge's id for it, its reason
+/// in the forge's words (`merged`, `failed_checks`, `merge_conflict`), who removed it, and the
+/// commit of the group the queue built, whose runs hold the checks.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Removal {
-    pub created_at: String,
+    pub id: String,
     pub reason: Option<String>,
+    pub actor: Option<Login>,
+    pub before_commit: Option<Commit>,
 }
 
 #[derive(Deserialize)]
@@ -108,10 +113,9 @@ pub struct Pull {
 }
 
 impl Pull {
-    /// The newest removal from the queue after `since`, in seconds since 1970.
-    pub fn removed_after(&self, since: u64) -> Option<&Removal> {
-        let after = |r: &&Removal| seconds(&r.created_at).is_some_and(|at| at > since);
-        self.timeline_items.nodes.iter().rfind(after)
+    /// The newest removal from the queue, if the pull request has one.
+    pub fn removal(&self) -> Option<&Removal> {
+        self.timeline_items.nodes.last()
     }
 
     /// The pull request and its queue entry, as a note and an ask give them.
@@ -180,15 +184,17 @@ pub struct Check {
 }
 
 impl Check {
-    /// The id of the run the check belongs to, from its link.
-    pub fn run(&self) -> Option<&str> {
-        let id = self
+    /// The ids of the run and the job the check is, from its link, `…/actions/runs/<run>/job/<job>`.
+    /// A re-run gives each job a new id under the same run.
+    pub fn ids(&self) -> Option<(&str, &str)> {
+        let number = |id: &'_ str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+        let (run, job) = self
             .link
             .split("/actions/runs/")
             .nth(1)?
-            .split('/')
-            .next()?;
-        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+            .split_once("/job/")?;
+        let job = job.split(['/', '?', '#']).next()?;
+        (number(run) && number(job)).then_some((run, job))
     }
 }
 
@@ -196,8 +202,6 @@ impl Check {
 #[serde(rename_all = "camelCase")]
 struct Run {
     database_id: u64,
-    head_branch: String,
-    created_at: String,
 }
 
 #[derive(Deserialize)]
@@ -332,86 +336,27 @@ impl Forge<'_> {
         self.graphql(DEQUEUE, &[("id", pull)]).map(drop)
     }
 
-    /// The jobs of the queue's runs for this pull request into `base` made after `since`.
-    pub fn queue_jobs(&self, base: &str, since: u64) -> Result<Vec<Job>, Failed> {
+    /// The jobs of the group the queue built at `commit`, a removal's `beforeCommit`: its runs,
+    /// each as its newest attempt.
+    pub fn group_jobs(&self, commit: &str) -> Result<Vec<Job>, Failed> {
         let list = self.gh(&[
             "run",
             "list",
             "-R",
             &self.repo,
+            "-c",
+            commit,
             "--event",
             "merge_group",
             "--json",
-            "databaseId,conclusion,name,headBranch,createdAt",
+            "databaseId",
         ])?;
-        let runs: Vec<Run> = read(&list, "gh run list")?;
-        let branch = format!("gh-readonly-queue/{base}/pr-{}-", self.number);
         let mut jobs = Vec::new();
-        for run in runs.iter().filter(|r| {
-            r.head_branch.starts_with(&branch)
-                && seconds(&r.created_at).is_some_and(|at| at > since)
-        }) {
+        for run in read::<Vec<Run>>(&list, "gh run list")? {
             let id = run.database_id.to_string();
             let view = self.gh(&["run", "view", &id, "-R", &self.repo, "--json", "jobs"])?;
             jobs.extend(read::<Jobs>(&view, "gh run view")?.jobs);
         }
         Ok(jobs)
-    }
-}
-
-/// Days since 1970 of a civil date.
-fn days(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-}
-
-/// Seconds since 1970 of a time as the forge writes one, `2026-12-09T10:00:00Z`.
-pub fn seconds(text: &str) -> Option<u64> {
-    let part = |at: usize, len: usize| text.get(at..at + len)?.parse::<i64>().ok();
-    let shape = text.len() >= 20 && text.ends_with('Z') && text.get(10..11) == Some("T");
-    if !shape {
-        return None;
-    }
-    let date = days(part(0, 4)?, part(5, 2)?, part(8, 2)?);
-    let time = part(11, 2)? * 3600 + part(14, 2)? * 60 + part(17, 2)?;
-    u64::try_from(date * 86_400 + time).ok()
-}
-
-/// A time in seconds since 1970, as the forge writes one.
-pub fn stamp(at: u64) -> String {
-    let (day, rest) = (i64::try_from(at / 86_400).unwrap_or(0), at % 86_400);
-    let z = day + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_forge_time_reads_back_as_written() {
-        for at in [0, 951_782_400, 1_765_274_400, 4_102_444_799] {
-            assert_eq!(super::seconds(&super::stamp(at)), Some(at));
-        }
-        assert_eq!(super::seconds("2026-12-09T10:00:00Z"), Some(1_796_810_400));
-        assert_eq!(
-            super::seconds("2026-12-09T10:00:00.5Z"),
-            Some(1_796_810_400)
-        );
-        assert_eq!(super::seconds("2026-12-09 10:00:00Z"), None);
     }
 }
