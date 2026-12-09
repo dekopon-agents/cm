@@ -478,13 +478,13 @@ fn run(row: &Row) -> Result<(), String> {
     let tokens = root.join("tokens");
     token(&tokens, "demo", "work", Some("review"));
     let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
-        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/card-1"}, 
+        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/demo/card-1"},
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review it.\n", "pins": [],
         "judges": {"kind": "commit", "commit": judged}});
     let api = StandIn::start(move |req, _| {
         match req.path.ends_with("/claims") {
         true => (200, reply.to_string()),
-        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept"}}).to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept", "gates": []}}).to_string()),
     }
     });
     let mut args = vec![

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::types::{CardKind, Pin, RevisionBody, Target};
+use crate::api::types::{CardKind, Pin, RevisionBody, Target, TargetBase};
 use crate::error::Error;
 use crate::git::{Oid, git, holds};
 use crate::id::Id;
@@ -117,10 +117,7 @@ impl ClaimFile {
                 scratch: false,
             }),
             (CardKind::Preflight, _) => Ok(Place::Detached {
-                commit: replied(
-                    target()?.base.as_deref().ok_or_else(|| lacks("base"))?,
-                    "base",
-                )?,
+                commit: based(target()?)?,
                 scratch: true,
             }),
             (CardKind::Review | CardKind::Ship, _) => {
@@ -139,6 +136,18 @@ impl ClaimFile {
             }
         }
     }
+}
+
+/// The commit the target's work starts from, whether a preflight read it or a client gave it.
+fn based(target: &Target) -> Result<Oid, Error> {
+    let commit = match target.base.as_ref().ok_or(Error::BadReply {
+        operation: "claim",
+        why: "the claim's target names no base".to_owned(),
+    })? {
+        TargetBase::PreflightBase(base) => &base.commit,
+        TargetBase::ClientBase(base) => &base.commit,
+    };
+    replied(commit, "base")
 }
 
 /// A commit the reply names, which must read as a full object id before Git sees it.
@@ -355,11 +364,7 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
             git(dir, &["checkout", "--quiet", "-b", name, tip.as_str()])?;
         }
         (false, false) => {
-            let base = target.base.as_deref().ok_or_else(|| Error::BadReply {
-                operation: "claim",
-                why: format!("the claim names no base to start the new branch {name} from"),
-            })?;
-            let base = fetched(dir, &replied(base, "base")?)?;
+            let base = fetched(dir, &based(target)?)?;
             git(dir, &["checkout", "--quiet", "-b", name, base.as_str()])?;
         }
     }
@@ -678,8 +683,9 @@ pub fn direct_destination(dir: &Path) -> Result<(), Error> {
 }
 
 /// Before the card's branch is pushed: the open pull request of the branch `name` in
-/// `repo` that the list proposes, the one at `head` if any. The list failing stops the
-/// submit while nothing is published.
+/// `repo` that the list proposes, the one at `head` if any. With none open, a closed one
+/// that was not merged is a person's close, which stands: the submit stops there and opens
+/// no other. The list failing stops the submit while nothing is published.
 pub fn proposed(dir: &Path, repo: &str, name: &str, head: &Oid) -> Result<Option<String>, Error> {
     let list = [
         "pr",
@@ -689,19 +695,27 @@ pub fn proposed(dir: &Path, repo: &str, name: &str, head: &Oid) -> Result<Option
         "--head",
         name,
         "--state",
-        "open",
+        "all",
         "--limit",
         "1000",
         "--json",
         PULL_FIELDS,
     ];
-    let open: Vec<Pull> = pulls(&gh(dir, &list)?, "pr list")?;
-    let here: Vec<&Pull> = open.iter().filter(|p| !p.is_cross_repository).collect();
-    Ok(here
+    let listed: Vec<Pull> = pulls(&gh(dir, &list)?, "pr list")?;
+    let here: Vec<&Pull> = listed.iter().filter(|p| !p.is_cross_repository).collect();
+    let open: Vec<&Pull> = here.iter().copied().filter(|p| p.state == "OPEN").collect();
+    let chosen = open
         .iter()
         .find(|p| p.head_ref_oid == head.as_str())
-        .or(here.first())
-        .map(|pull| pull.url.clone()))
+        .or(open.first());
+    match (chosen, here.iter().find(|p| p.state == "CLOSED")) {
+        (Some(pull), _) => Ok(Some(pull.url.clone())),
+        (None, Some(closed)) => Err(Error::Input(format!(
+            "the pull request {} of {name} was closed without a merge, and a close stands: cm opens no other for the card, so ask with `cm ask`",
+            closed.url
+        ))),
+        (None, None) => Ok(None),
+    }
 }
 
 #[derive(Deserialize)]

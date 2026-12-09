@@ -64,7 +64,10 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused(p) => write!(f, "refused {}: {}", p.code, p.sentence),
+            Self::Refused(p) => match &p.card {
+                Some(card) => write!(f, "refused {}: {} (card {card})", p.code, p.sentence),
+                None => write!(f, "refused {}: {}", p.code, p.sentence),
+            },
             Self::Upgrade { min, sentence } => {
                 write!(f, "refused upgrade_required: {sentence}\ncm upgrade {min}")
             }

@@ -32,6 +32,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let spec: openapiv3::OpenAPI = serde_json::from_value(document)?;
     let mut settings = progenitor::GenerationSettings::default();
     settings.with_interface(progenitor::InterfaceStyle::Positional);
+    settings.with_patch(
+        "RecipeKind",
+        progenitor::TypePatch::default().with_derive("clap::ValueEnum"),
+    );
     let generator = progenitor::Generator::build(&settings, &spec)?;
     let code = prettyplease::unparse(&syn::parse2(generator.generate_sdk().into_stream())?);
     let out = PathBuf::from(std::env::var("OUT_DIR")?).join("api.rs");

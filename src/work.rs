@@ -12,9 +12,9 @@ use crate::api::{self, Client, types};
 use crate::error::Error;
 use crate::git::{Oid, git};
 use crate::id::Id;
-use crate::plan::{RecipeKind, Remedy, Verdict, call, with};
+use crate::plan::{Remedy, Verdict, call, with};
 use crate::worktree::{self, ClaimFile, Place, Signer};
-use types::CardKind;
+use types::{CardKind, RecipeKind};
 
 #[derive(clap::Args)]
 pub struct ClaimArgs {
@@ -349,7 +349,7 @@ pub struct SubmitArgs {
 
 /// A file `--adopt` names: the revision of `kind`/`id` the result makes the accepted one.
 struct Adopt {
-    kind: &'static str,
+    kind: RecipeKind,
     id: Id,
     path: String,
 }
@@ -368,9 +368,9 @@ fn adoptions(file: &ClaimFile, given: &[String]) -> Result<Vec<Adopt>, Error> {
         let form = "<kind>/<id>=<path>";
         let (name, path) = adopt.split_once('=').ok_or_else(|| bad(form))?;
         let (kind, id) = name.split_once('/').ok_or_else(|| bad(form))?;
-        let kind = <RecipeKind as clap::ValueEnum>::from_str(kind, false)
-            .map_err(|_| bad("the kind is template, rule or skill"))?
-            .word();
+        let kind: RecipeKind = kind
+            .parse()
+            .map_err(|_| bad("the kind is template, rule or skill"))?;
         let id: Id = id.parse().map_err(|why: String| bad(&why))?;
         let same = |a: &Adopt| a.kind == kind && a.id.as_str().eq_ignore_ascii_case(id.as_str());
         if adopts.iter().any(same) {
@@ -809,6 +809,32 @@ pub async fn close(ctx: &Ctx, closing: Closing) -> Result<(), Error> {
         None => report!(&held, ask, body)?,
         Some(signer) => report!(&held, signer, release, body)?,
     };
+    ctx.answer(&written)
+}
+
+#[derive(clap::Args)]
+pub struct LapseArgs {
+    #[command(flatten)]
+    holder: Holder,
+    /// Send it with the run token: the runner cutting a claim whose start it recorded.
+    #[arg(long)]
+    run: bool,
+}
+
+/// A lapse ends no claim, so a worktree is left as it is. Sent again while the API gives no
+/// answer: a second lapse of the same lease is repeated.
+pub async fn lapse(ctx: &Ctx, args: LapseArgs) -> Result<(), Error> {
+    let held = Held::new(ctx, &args.holder)?;
+    let signer = match args.run {
+        true => Signer::Run,
+        false => Signer::Lane,
+    };
+    let (epoch, claim) = (held.epoch().to_string(), held.claim().to_owned());
+    let written = api::patiently(api::PATIENCE, || {
+        let (client, epoch, claim) = (held.client(signer)?, epoch.clone(), claim.clone());
+        Ok(async move { call!(client, lapse, &epoch, &claim) })
+    })
+    .await?;
     ctx.answer(&written)
 }
 

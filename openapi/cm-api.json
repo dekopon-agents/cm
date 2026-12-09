@@ -31,8 +31,27 @@
         ],
         "type": "string"
       },
+      "Behind": {
+        "additionalProperties": false,
+        "description": "A reference behind: the revision the card holds, and the newest the store was given.",
+        "properties": {
+          "held": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "newest": {
+            "$ref": "#/components/schemas/Pin"
+          }
+        },
+        "required": [
+          "held",
+          "newest"
+        ],
+        "title": "Behind",
+        "type": "object"
+      },
       "Board": {
         "additionalProperties": false,
+        "description": "`cards` holds the live cards on `owner` first, those holding up the most cards ahead,\nthen the other live cards by name.",
         "properties": {
           "cards": {
             "items": {
@@ -119,7 +138,7 @@
       },
       "CardLine": {
         "additionalProperties": false,
-        "description": "A card as the board shows it. A gate card's subject and a card's bug card's subject\nare in `subject`; a lane's bug card's lane is in `subject_lane`.",
+        "description": "A card as the board shows it. A gate card's subject and a card's bug card's subject\nare in `subject`; a lane's bug card's lane is in `subject_lane`. `stale` is every\nreference a work card holds that points behind the newest revision the store was\ngiven, `[]` for none: it is shown, and stops nothing.",
         "properties": {
           "card": {
             "type": "string"
@@ -129,6 +148,12 @@
           },
           "parent": {
             "type": "string"
+          },
+          "stale": {
+            "items": {
+              "$ref": "#/components/schemas/Behind"
+            },
+            "type": "array"
           },
           "state": {
             "$ref": "#/components/schemas/StateWord"
@@ -150,7 +175,8 @@
           "card",
           "state",
           "lane",
-          "waits_on"
+          "waits_on",
+          "stale"
         ],
         "title": "CardLine",
         "type": "object"
@@ -397,36 +423,6 @@
         "title": "ClaimReply_Claimed",
         "type": "object"
       },
-      "ClaimView": {
-        "additionalProperties": false,
-        "description": "A card's open claim, by its launch: its generation, the end of its lease (none on a\nlane a person works), whether a lapse cut it short, and the card the claim named.",
-        "properties": {
-          "cut": {
-            "type": "boolean"
-          },
-          "generation": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "launch": {
-            "type": "string"
-          },
-          "lease_until": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "named": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "generation",
-          "cut",
-          "launch"
-        ],
-        "title": "ClaimView",
-        "type": "object"
-      },
       "Closed": {
         "additionalProperties": false,
         "description": "An epoch closed, and when.",
@@ -474,7 +470,6 @@
           "header_pinned",
           "name_mismatch",
           "key_reused",
-          "claim_id_taken",
           "nothing_claimable",
           "card_exists",
           "hash_mismatch",
@@ -558,6 +553,8 @@
           "wrong_epoch",
           "not_holder",
           "no_open_epoch",
+          "no_receiving_epoch",
+          "claim_closed",
           "other_packet",
           "triaging"
         ],
@@ -705,11 +702,8 @@
       },
       "Detail": {
         "additionalProperties": false,
-        "description": "A card's state, role and counters, with what a caller reads lifted out: `edits`, its\ncount of edits that an edit sends back with the view's lineage, and `claim`, its open\nclaim.",
+        "description": "A card's state, role and counters, with what a caller reads lifted out: `edits`, its\ncount of edits that an edit sends back with the view's lineage. A working card's open\nclaim is its `standing`.",
         "properties": {
-          "claim": {
-            "$ref": "#/components/schemas/ClaimView"
-          },
           "counters": {
             "$ref": "#/components/schemas/Counts"
           },
@@ -902,7 +896,7 @@
             "$ref": "#/components/schemas/EventView_Nothing"
           }
         ],
-        "description": "A write as it was sent, a variant for each verb.",
+        "description": "A write as `step` applied it, a variant for each verb.",
         "discriminator": {
           "mapping": {
             "ask": "#/components/schemas/EventView_AskView",
@@ -1997,15 +1991,6 @@
         "title": "Health",
         "type": "object"
       },
-      "HeldWord": {
-        "description": "Where a touched claim stands now: `open` while it works, `closed` when it closed with\nno report, and `reported` with its report's verb.",
-        "enum": [
-          "open",
-          "closed",
-          "reported"
-        ],
-        "type": "string"
-      },
       "KitRow": {
         "additionalProperties": false,
         "description": "What a lane's workers run on, and the recipe their packets are compiled from.",
@@ -2319,7 +2304,7 @@
       },
       "Logged": {
         "additionalProperties": false,
-        "description": "One event. A write has its verb, the event as sent and the receipt; a start has the\nverb `start`, its lane and its launch id; an epoch's close has the verb `close`; the\nrow that took the place of a pruned epoch's events has the verb `prune`. `actor` is the\n`sub` of the token that wrote it.",
+        "description": "One event. A write has its verb, the event as `step` applied it, without a card file's\nbytes and with no claim id, and the receipt; a start has the verb `start`, its lane and\nits launch id; an epoch's close has the verb `close`; the\nrow that took the place of a pruned epoch's events has the verb `prune`. `actor` is the\n`sub` of the token that wrote it.",
         "properties": {
           "actor": {
             "type": "string"
@@ -2411,7 +2396,7 @@
       },
       "Packet": {
         "additionalProperties": false,
-        "description": "The packet a claim was handed, compiled again from what the claim recorded, and the\nrevisions of the card files it holds. None on a lane with no recipe.",
+        "description": "The packet a claim was handed, the bytes kept when it was compiled, and the revisions\nof the card files it holds. None on a lane with no recipe.",
         "properties": {
           "packet": {
             "type": "string"
@@ -2431,9 +2416,12 @@
       },
       "PacketFaultBody": {
         "additionalProperties": false,
-        "description": "A packet fault: what is wrong, and which packets it touched.",
+        "description": "A packet fault: what is wrong, which packets it touched, and `receiving_epoch`, the\nopen epoch whose fault card takes each touched claim of a closed epoch. It may be left\nout when no touched claim is of a closed epoch; a report that needs it and leaves it\nout, or names an epoch that is not open, is refused `no_receiving_epoch`, naming the\nopen epochs.",
         "properties": {
           "reason": {
+            "type": "string"
+          },
+          "receiving_epoch": {
             "type": "string"
           },
           "selector": {
@@ -2497,8 +2485,11 @@
       },
       "Problem": {
         "additionalProperties": false,
-        "description": "A refusal. `code` is what a client matches on; `sentence` is for a person.\n`min_client`, given with `upgrade_required` and only with it, is the oldest `cm` the\nAPI accepts, `major.minor.patch`, and the sentence gives the command that installs it.",
+        "description": "A refusal. `code` is what a client matches on; `sentence` is for a person.\n`min_client`, given with `upgrade_required` and only with it, is the oldest `cm` the\nAPI accepts, `major.minor.patch`, and the sentence gives the command that installs it.\n`card`, given with `claim_closed` and only with it, is the card of the closed claim the\nlaunch held, where the runner records the orphan's work.",
         "properties": {
+          "card": {
+            "type": "string"
+          },
           "code": {
             "$ref": "#/components/schemas/Code"
           },
@@ -2936,9 +2927,16 @@
       },
       "Receipt_Judged": {
         "additionalProperties": false,
+        "description": "The gate card, its verdict, and the gate cards of the next stage the verdict opened,\n`[]` for none.",
         "properties": {
           "card": {
             "type": "string"
+          },
+          "gates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "kind": {
             "enum": [
@@ -2954,7 +2952,8 @@
         "required": [
           "kind",
           "card",
-          "verdict"
+          "verdict",
+          "gates"
         ],
         "title": "Receipt_Judged",
         "type": "object"
@@ -3068,10 +3067,16 @@
       },
       "Receipt_Submitted": {
         "additionalProperties": false,
-        "description": "The card and the number of its submission.",
+        "description": "The card, the number of its submission, and the review and ship gate cards the submit\nopened, `[]` for none.",
         "properties": {
           "card": {
             "type": "string"
+          },
+          "gates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "kind": {
             "enum": [
@@ -3088,10 +3093,20 @@
         "required": [
           "kind",
           "card",
-          "submission"
+          "submission",
+          "gates"
         ],
         "title": "Receipt_Submitted",
         "type": "object"
+      },
+      "RecipeKind": {
+        "description": "The kind of a template, rule or skill, as its revision's route names it.",
+        "enum": [
+          "template",
+          "rule",
+          "skill"
+        ],
+        "type": "string"
       },
       "RecipeRow": {
         "additionalProperties": false,
@@ -3166,6 +3181,16 @@
         ],
         "title": "RepinBody",
         "type": "object"
+      },
+      "ReportWord": {
+        "description": "A claim's one report, by its verb.",
+        "enum": [
+          "release",
+          "ask",
+          "submit",
+          "verdict"
+        ],
+        "type": "string"
       },
       "RestoreBody": {
         "additionalProperties": false,
@@ -3407,7 +3432,7 @@
       },
       "RoleView_AfterView": {
         "additionalProperties": false,
-        "description": "A review or ship gate card: its subject, the gate it judges for, the stage and\nsubmission it is of, what it reads, and its subject's counts of re-pins and moves\nwhen it was made.",
+        "description": "A review or ship gate card: the gate it judges for, the stage and submission it is\nof, what it reads, and its subject's counts of re-pins and moves when it was made.\nIts subject is the line's `subject`.",
         "properties": {
           "gate": {
             "type": "string"
@@ -3434,9 +3459,6 @@
             "format": "uint32",
             "type": "integer"
           },
-          "subject": {
-            "type": "string"
-          },
           "submission": {
             "format": "uint32",
             "type": "integer"
@@ -3444,7 +3466,6 @@
         },
         "required": [
           "kind",
-          "subject",
           "gate",
           "stage",
           "submission",
@@ -3457,7 +3478,7 @@
       },
       "RoleView_BugView": {
         "additionalProperties": false,
-        "description": "A bug card: the card it was filed on, or the lane, why it was filed, the request that\nfiled it and what is wrong in the words of whoever filed it.",
+        "description": "A bug card, filed on the line's `subject` or `subject_lane`: why it was filed, the\nrequest that filed it and what is wrong in the words of whoever filed it.",
         "properties": {
           "filed": {
             "$ref": "#/components/schemas/FiledView"
@@ -3470,12 +3491,6 @@
             "type": "string"
           },
           "reason": {
-            "type": "string"
-          },
-          "subject": {
-            "type": "string"
-          },
-          "subject_lane": {
             "type": "string"
           },
           "why": {
@@ -3491,7 +3506,7 @@
       },
       "RoleView_PreflightView": {
         "additionalProperties": false,
-        "description": "A preflight card: its subject, and the count of re-pins of the subject it reads.",
+        "description": "A preflight card: the count of re-pins of the subject it reads. Its subject is the\nline's `subject`.",
         "properties": {
           "kind": {
             "enum": [
@@ -3503,14 +3518,10 @@
           "pin": {
             "format": "uint32",
             "type": "integer"
-          },
-          "subject": {
-            "type": "string"
           }
         },
         "required": [
           "kind",
-          "subject",
           "pin"
         ],
         "title": "RoleView_PreflightView",
@@ -4003,8 +4014,31 @@
         "type": "object"
       },
       "TaintedClaim": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/TaintedClaim_OpenClaim"
+          },
+          {
+            "$ref": "#/components/schemas/TaintedClaim_ClosedClaim"
+          },
+          {
+            "$ref": "#/components/schemas/TaintedClaim_ReportedClaim"
+          }
+        ],
+        "description": "A claim a packet fault touched, a variant for where it stands now in `held`: `bug`,\nthe CMRN of the fault card that records it; the claim's epoch, card and generation;\nthe SHA-256 of the packet it was handed; and its triage card under that fault, in\nwhichever epoch it is: the one filed on that fault card, or the live one the claim had\nwhen the fault was reported.",
+        "discriminator": {
+          "mapping": {
+            "closed": "#/components/schemas/TaintedClaim_ClosedClaim",
+            "open": "#/components/schemas/TaintedClaim_OpenClaim",
+            "reported": "#/components/schemas/TaintedClaim_ReportedClaim"
+          },
+          "propertyName": "held"
+        },
+        "type": "object"
+      },
+      "TaintedClaim_ClosedClaim": {
         "additionalProperties": false,
-        "description": "A claim a packet fault touched: `bug`, the CMRN of the fault card that records it; the\nclaim's epoch, card and generation; the SHA-256 of the packet it was handed; where it\nstands, with its report's verb and, for a submission, its number; and its triage card\nunder that fault, in whichever epoch it is: the one filed on that fault card, or the\nlive one the claim had when the fault was reported.",
+        "description": "A touched claim that closed with no report: lapsed, released by force or closed\nby a restore.",
         "properties": {
           "bug": {
             "type": "string"
@@ -4020,7 +4054,97 @@
             "type": "integer"
           },
           "held": {
-            "$ref": "#/components/schemas/HeldWord"
+            "enum": [
+              "closed"
+            ],
+            "example": "closed",
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "triage": {
+            "$ref": "#/components/schemas/TriageCard"
+          }
+        },
+        "required": [
+          "held",
+          "bug",
+          "epoch",
+          "card",
+          "generation",
+          "packet",
+          "triage"
+        ],
+        "title": "TaintedClaim_ClosedClaim",
+        "type": "object"
+      },
+      "TaintedClaim_OpenClaim": {
+        "additionalProperties": false,
+        "description": "A touched claim that is still open.",
+        "properties": {
+          "bug": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "held": {
+            "enum": [
+              "open"
+            ],
+            "example": "open",
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "triage": {
+            "$ref": "#/components/schemas/TriageCard"
+          }
+        },
+        "required": [
+          "held",
+          "bug",
+          "epoch",
+          "card",
+          "generation",
+          "packet",
+          "triage"
+        ],
+        "title": "TaintedClaim_OpenClaim",
+        "type": "object"
+      },
+      "TaintedClaim_ReportedClaim": {
+        "additionalProperties": false,
+        "description": "A touched claim and its one report: its verb, and for a submission, and only for\none, its number.",
+        "properties": {
+          "bug": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "held": {
+            "enum": [
+              "reported"
+            ],
+            "example": "reported",
+            "type": "string"
           },
           "packet": {
             "type": "string"
@@ -4033,32 +4157,30 @@
             "$ref": "#/components/schemas/TriageCard"
           },
           "verb": {
-            "$ref": "#/components/schemas/VerbWord"
+            "$ref": "#/components/schemas/ReportWord"
           }
         },
         "required": [
+          "held",
           "bug",
           "epoch",
           "card",
           "generation",
           "packet",
-          "held",
+          "verb",
           "triage"
         ],
-        "title": "TaintedClaim",
+        "title": "TaintedClaim_ReportedClaim",
         "type": "object"
       },
       "Target": {
         "additionalProperties": false,
-        "description": "Where a claim's work goes, from its work card at the pin it was handed: the target\nrepository, `<owner>/<name>`; `base`, the commit the work starts from, none when no\npreflight read one and the claim gave none; `branch`, the branch of the pull request\nthe card adopts, or else `card/<epoch>/<id>`, the work card's epoch's name and its id,\neach in lower case with `%`, `.` and `~` written `%25`, `%2E` and `%7E`, or, when that\nis over 32 bytes for the epoch or 200 for the id, the same escape of its first 4 or 60\ncharacters, then `%-` and the first sixteen hex digits of the SHA-256 of the whole in\nlower case; `preflight`, the commit the card's preflight read,\nwhen one did, which is then the base; and `pull`, the number of the pull request the\ncard adopts, when it adopts one.",
+        "description": "Where a claim's work goes, from its work card at the pin it was handed: the target\nrepository, `<owner>/<name>`; `base`, the commit the work starts from, none when no\npreflight read one and the claim gave none; `branch`, the branch of the pull request\nthe card adopts, or else `card/<epoch>/<id>`, the work card's epoch's name and its id,\neach in lower case with `%`, `.` and `~` written `%25`, `%2E` and `%7E`: the epoch's\nname whole, and the id whole while the ref `refs/heads/card/<epoch>/<id>` is at most\n255 bytes, else the same escape of as many of its first characters as leave room for\n`%-` and the first sixteen hex digits of the SHA-256 of the whole id in lower case; and\n`pull`, the number of the pull request the card adopts, when it adopts one.",
         "properties": {
           "base": {
-            "type": "string"
+            "$ref": "#/components/schemas/TargetBase"
           },
           "branch": {
-            "type": "string"
-          },
-          "preflight": {
             "type": "string"
           },
           "pull": {
@@ -4074,6 +4196,69 @@
           "branch"
         ],
         "title": "Target",
+        "type": "object"
+      },
+      "TargetBase": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/TargetBase_PreflightBase"
+          },
+          {
+            "$ref": "#/components/schemas/TargetBase_ClientBase"
+          }
+        ],
+        "description": "The commit a claim's work starts from, by where it came from.",
+        "discriminator": {
+          "mapping": {
+            "client": "#/components/schemas/TargetBase_ClientBase",
+            "preflight": "#/components/schemas/TargetBase_PreflightBase"
+          },
+          "propertyName": "from"
+        },
+        "type": "object"
+      },
+      "TargetBase_ClientBase": {
+        "additionalProperties": false,
+        "description": "A commit a claim's client gave, the one its checkout of the target was at: this\nclaim's, or for a gate or bug card the newest claim's of its work card at its pin.",
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "from": {
+            "enum": [
+              "client"
+            ],
+            "example": "client",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "commit"
+        ],
+        "title": "TargetBase_ClientBase",
+        "type": "object"
+      },
+      "TargetBase_PreflightBase": {
+        "additionalProperties": false,
+        "description": "A commit the card's accepted preflight read.",
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "from": {
+            "enum": [
+              "preflight"
+            ],
+            "example": "preflight",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "commit"
+        ],
+        "title": "TargetBase_PreflightBase",
         "type": "object"
       },
       "TriageCard": {
@@ -5004,6 +5189,59 @@
         ]
       }
     },
+    "/v1/epochs/{epoch}/claims/{claim}/lapse": {
+      "post": {
+        "operationId": "lapse",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "claim",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Cut the claim's lease short: its card is claimable as if the lease had run out,\nand the holder's report still counts until another claim takes the card. For a\ncaller that wants the card handed on but cannot rule out a report still on its\nway; one that can gives the card back instead.",
+        "tags": [
+          "Work"
+        ]
+      }
+    },
     "/v1/epochs/{epoch}/claims/{claim}/notes": {
       "post": {
         "operationId": "add_note",
@@ -5632,7 +5870,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Prune a closed epoch's events. A packet replayed after says `pruned` in its\n`before` and `after`. Pruned again, nothing changes.",
+        "summary": "Prune a closed epoch's events. A packet read after is the bytes its claim stored,\nas before. Pruned again, nothing changes.",
         "tags": [
           "Admin"
         ]
@@ -5726,7 +5964,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Report a packet fault: a reason, and which packets it touched. In one write, in\neach open epoch with a claim whose stored packet it touched, it files a fault card\non `owner` and a triage card on it for each such claim with no live triage card\nalready, in any epoch; a claim with one keeps it. A touched claim of a closed or\npruned epoch goes with the first open epoch by name. The same reason and selector\nagain files nothing and is answered as the first report was, even one that\ntouched nothing.",
+        "summary": "Report a packet fault: a reason, and which packets it touched. In one write, in\neach open epoch with a claim whose stored packet it touched, it files a fault card\non `owner` and a triage card on it for each such claim with no live triage card\nalready, in any epoch; a claim with one keeps it. A touched claim of a closed or\npruned epoch goes with the open epoch the report names in `receiving_epoch`. The\nsame reason and selector again files nothing and is answered as the first report\nwas, even one that touched nothing.",
         "tags": [
           "Admin"
         ]
@@ -5784,7 +6022,7 @@
             "name": "kind",
             "required": true,
             "schema": {
-              "type": "string"
+              "$ref": "#/components/schemas/RecipeKind"
             }
           },
           {
@@ -5857,7 +6095,7 @@
             "name": "kind",
             "required": true,
             "schema": {
-              "type": "string"
+              "$ref": "#/components/schemas/RecipeKind"
             }
           },
           {

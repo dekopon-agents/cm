@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::api::DOCUMENT;
 use crate::api::types::{
-    LaneRow, LaneRowModelLane, LaneRowPersonLane, LaneRowScriptLane, LanesBody,
+    LaneRow, LaneRowModelLane, LaneRowPersonLane, LaneRowScriptLane, LanesBody, RecipeKind,
 };
 use crate::error::Error;
 use crate::strict::{resolve, variant};
@@ -30,7 +30,7 @@ struct Table {
 /// A recipe file: its kind (`template`, `rule` or `skill`), its id and its path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipe {
-    pub kind: &'static str,
+    pub kind: RecipeKind,
     pub id: String,
     pub path: String,
 }
@@ -137,16 +137,9 @@ pub fn parse(text: &str, name: &str) -> Result<Lanes, Error> {
             )));
         }
         let (kind, id) = name.split_once('/').unwrap_or_default();
-        let kind = match kind {
-            "template" => "template",
-            "rule" => "rule",
-            "skill" => "skill",
-            _ => {
-                return Err(Error::Input(format!(
-                    "{name}: the kind is template, rule or skill"
-                )));
-            }
-        };
+        let kind: RecipeKind = kind
+            .parse()
+            .map_err(|_| Error::Input(format!("{name}: the kind is template, rule or skill")))?;
         id.parse::<crate::id::Id>().map_err(Error::Input)?;
         recipes.push(Recipe {
             kind,

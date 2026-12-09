@@ -107,6 +107,10 @@ enum Command {
     Ask(work::CloseArgs),
     /// Give the card back (work token, or run for a claim it started).
     Release(work::ReleaseArgs),
+    /// Cut the claim's lease short: the card is claimable again, and the holder's report
+    /// still counts until another claim takes it. For a report that may still be on its way;
+    /// otherwise give the card back (work token, or run for a claim it started).
+    Lapse(work::LapseArgs),
     /// Write a child card under a bug or carding card's claim (work token).
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
@@ -300,7 +304,7 @@ enum RevisionCommand {
     /// (plan; or work, with --lane and --claim, on a lane that adopts).
     Register {
         #[arg(long, value_enum)]
-        kind: plan::RecipeKind,
+        kind: api::types::RecipeKind,
         #[arg(long)]
         id: Id,
         #[arg(long)]
@@ -316,7 +320,7 @@ enum RevisionCommand {
     /// replaces, as `revision register` printed it, or --first when the name has none.
     Accept {
         #[arg(long, value_enum)]
-        kind: plan::RecipeKind,
+        kind: api::types::RecipeKind,
         #[arg(long)]
         id: Id,
         #[arg(long)]
@@ -381,7 +385,8 @@ impl Ctx {
     }
 }
 
-/// An answer's scalar fields as `key=value`, nested ones with their path, lists by count.
+/// An answer's scalar fields as `key=value`, nested ones with their path, lists of names by
+/// their names and other lists by count.
 fn line(value: &Value, at: &str) -> String {
     let Value::Object(map) = value else {
         return scalar(value);
@@ -393,6 +398,10 @@ fn line(value: &Value, at: &str) -> String {
     map.iter()
         .map(|(key, inner)| match inner {
             Value::Object(_) => line(inner, &path(key)),
+            Value::Array(items) if items.iter().all(Value::is_string) => {
+                let items: Vec<String> = items.iter().map(scalar).collect();
+                format!("{}=[{}]", path(key), items.join(","))
+            }
             Value::Array(items) => format!("{}=[{}]", path(key), items.len()),
             _ => format!("{}={}", path(key), scalar(inner)),
         })
@@ -487,6 +496,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::BugResult(args) => work::bug_result(&ctx, args).await,
         Command::Ask(args) => work::close(&ctx, work::Closing::Ask(args)).await,
         Command::Release(args) => work::close(&ctx, work::Closing::Release(args)).await,
+        Command::Lapse(args) => work::lapse(&ctx, args).await,
         Command::Child(args) => work::child(&ctx, args).await,
         Command::Demand => plan::demand(&ctx).await,
         Command::Start { lane } => plan::start(&ctx, &lane).await,

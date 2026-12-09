@@ -39,23 +39,6 @@ impl From<Dependents> for types::DependentsWord {
     }
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub enum RecipeKind {
-    Template,
-    Rule,
-    Skill,
-}
-
-impl RecipeKind {
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Template => "template",
-            Self::Rule => "rule",
-            Self::Skill => "skill",
-        }
-    }
-}
-
 /// `epoch apply`: reads the table as `HEAD` holds it, once `origin/main` holds `HEAD`,
 /// never from the disk; registers every recipe file the table names, at the commit that
 /// last changed it, so a re-run sends a revision the store already holds and adds no row;
@@ -117,14 +100,14 @@ pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
 /// repeats an accept only for the same body resent, so the mark is never read afresh.
 async fn resend_accept(
     epoch: &Id,
-    kind: &str,
+    kind: types::RecipeKind,
     id: &str,
     body: types::AcceptBody,
 ) -> Result<types::Registered, Error> {
     api::patiently(api::PATIENCE, || {
         let admin = with(epoch, "admin")?;
-        let (kind, id, body) = (kind.to_owned(), id.to_owned(), body.clone());
-        Ok(async move { call!(admin, accept_revision, &kind, &id, &body) })
+        let (id, body) = (id.to_owned(), body.clone());
+        Ok(async move { call!(admin, accept_revision, kind, &id, &body) })
     })
     .await
 }
@@ -285,8 +268,22 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
         if !waits.is_empty() {
             text.push_str(&format!(", waits on {}", waits.join(", ")));
         }
+        text.push_str(&behind(&line.stale));
         format!("{text}\n{} events in its history", seen.history.len())
     })
+}
+
+/// A card's references behind the newest revision the store was given, as its plain line
+/// ends: empty for none.
+fn behind(stale: &[types::Behind]) -> String {
+    let refs: Vec<String> = stale
+        .iter()
+        .map(|b| format!("{} (newest {})", b.held.reference, b.newest.reference))
+        .collect();
+    match refs.is_empty() {
+        true => String::new(),
+        false => format!(", behind on {}", refs.join(", ")),
+    }
 }
 
 pub async fn demand(ctx: &Ctx) -> Result<(), Error> {
@@ -372,16 +369,12 @@ pub async fn board(ctx: &Ctx) -> Result<(), Error> {
             .iter()
             .map(|c| {
                 let waits: Vec<&str> = c.waits_on.iter().map(|w| w.card.as_str()).collect();
-                match waits.is_empty() {
-                    true => format!("{} {} {}", c.card, c.lane, c.state),
-                    false => format!(
-                        "{} {} {} waits on {}",
-                        c.card,
-                        c.lane,
-                        c.state,
-                        waits.join(" ")
-                    ),
+                let mut text = format!("{} {} {}", c.card, c.lane, c.state);
+                if !waits.is_empty() {
+                    text.push_str(&format!(" waits on {}", waits.join(" ")));
                 }
+                text.push_str(&behind(&c.stale));
+                text
             })
             .collect();
         let paused: Vec<&str> = board
@@ -465,7 +458,7 @@ pub async fn health(ctx: &Ctx) -> Result<(), Error> {
 
 pub async fn register_revision(
     ctx: &Ctx,
-    kind: RecipeKind,
+    kind: types::RecipeKind,
     id: &Id,
     file: &Path,
     at: &str,
@@ -480,7 +473,7 @@ pub async fn register_revision(
     ctx.answer(&call!(
         client,
         register_revision,
-        kind.word(),
+        kind,
         id.as_str(),
         claim,
         &body
@@ -489,7 +482,7 @@ pub async fn register_revision(
 
 pub async fn accept_revision(
     ctx: &Ctx,
-    kind: RecipeKind,
+    kind: types::RecipeKind,
     id: &Id,
     file: &Path,
     at: &str,
@@ -501,7 +494,7 @@ pub async fn accept_revision(
         hash: body.hash,
         replaces,
     };
-    ctx.answer(&resend_accept(ctx.epoch()?, kind.word(), id.as_str(), accept).await?)
+    ctx.answer(&resend_accept(ctx.epoch()?, kind, id.as_str(), accept).await?)
 }
 
 #[derive(clap::Args)]
@@ -659,6 +652,10 @@ pub struct TaintArgs {
     /// of the epoch showed it.
     #[arg(long, group = "selector")]
     claim: Option<String>,
+    /// The open epoch whose fault card takes each touched claim of a closed epoch; needed
+    /// when the fault touched one.
+    #[arg(long)]
+    receiving_epoch: Option<Id>,
 }
 
 fn selector(args: &TaintArgs) -> Result<types::SelectorBody, Error> {
@@ -701,6 +698,7 @@ pub async fn taint(ctx: &Ctx, args: TaintArgs) -> Result<(), Error> {
     let body = types::PacketFaultBody {
         selector: selector(&args)?,
         reason: args.reason,
+        receiving_epoch: args.receiving_epoch.map(|e| e.to_string()),
     };
     let reported = call!(with(ctx.epoch()?, "admin")?, report_packet_fault, &body)?;
     ctx.show(&reported, || {
@@ -729,10 +727,25 @@ pub async fn tainted(ctx: &Ctx, bug: Option<String>, of: Option<Id>) -> Result<(
             .claims
             .iter()
             .map(|c| {
-                format!(
-                    "{}/{}/{} {} (bug {})",
-                    c.epoch, c.card, c.generation, c.held, c.bug
-                )
+                let (epoch, card, generation, bug, held) = match c {
+                    types::TaintedClaim::OpenClaim(c) => {
+                        (&c.epoch, &c.card, c.generation, &c.bug, "open".to_owned())
+                    }
+                    types::TaintedClaim::ClosedClaim(c) => {
+                        (&c.epoch, &c.card, c.generation, &c.bug, "closed".to_owned())
+                    }
+                    types::TaintedClaim::ReportedClaim(c) => (
+                        &c.epoch,
+                        &c.card,
+                        c.generation,
+                        &c.bug,
+                        match c.submission {
+                            Some(n) => format!("reported {} {n}", c.verb),
+                            None => format!("reported {}", c.verb),
+                        },
+                    ),
+                };
+                format!("{epoch}/{card}/{generation} {held} (bug {bug})")
             })
             .collect();
         match rows.is_empty() {

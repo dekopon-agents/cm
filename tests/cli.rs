@@ -331,7 +331,7 @@ fn an_accept_after_a_lost_reply_resends_the_body_it_first_sent() {
     let api = StandIn::start(|req, n| {
         match n {
         0 => (503, problem("store", "the store is busy")),
-        _ => (200, json!({"reference": "cmrn::template/frame@x", "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string()),
+        _ => (200, json!({"reference": format!("cmrn::template/frame@{}", req.json()["commit"].as_str().unwrap_or_default()), "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string()),
     }
     });
     let file = work.join("recipes/frame.md");
@@ -442,13 +442,13 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "work", Some("review"));
     let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
-        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/card-1"}, 
+        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/demo/card-1"},
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review the change.\n", "pins": [],
         "judges": {"kind": "commit", "commit": judged}});
     let api = StandIn::start(move |req, _| {
         match req.path.ends_with("/claims") {
         true => (200, reply.to_string()),
-        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept"}}).to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept", "gates": []}}).to_string()),
     }
     });
     std::fs::create_dir_all(work.join("target/debug")).unwrap();
@@ -596,7 +596,7 @@ fn epoch_apply_sends_the_committed_table_and_never_a_local_edit() {
         let path = req.path.as_str();
         if req.method == "PUT" && path.starts_with("/v1/revisions/") {
             let name = path.trim_start_matches("/v1/revisions/");
-            (200, json!({"reference": format!("cmrn::{name}@x"), "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string())
+            (200, json!({"reference": format!("cmrn::{name}@{}", req.json()["commit"].as_str().unwrap_or_default()), "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string())
         } else {
             (
                 200,
@@ -654,7 +654,7 @@ fn a_gateway_page_or_an_empty_5xx_is_sent_again_like_any_5xx() {
         match n {
         0 => (502, "<html><body>Bad Gateway</body></html>".to_owned()),
         1 => (503, String::new()),
-        _ => (200, json!({"reference": "cmrn::template/frame@x", "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string()),
+        _ => (200, json!({"reference": format!("cmrn::template/frame@{}", req.json()["commit"].as_str().unwrap_or_default()), "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string()),
     }
     });
     let file = work.join("recipes/frame.md");
@@ -691,13 +691,13 @@ fn gate_claimed(dir: &std::path::Path) -> (StandIn, std::path::PathBuf, std::pat
     let tokens = dir.join("tokens");
     token(&tokens, "demo", "work", Some("review"));
     let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
-        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/card-1"}, 
+        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/demo/card-1"},
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review it.\n", "pins": [],
         "judges": {"kind": "commit", "commit": judged}});
     let api = StandIn::start(move |req, _| {
         match req.path.ends_with("/claims") {
         true => (200, reply.to_string()),
-        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept"}}).to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept", "gates": []}}).to_string()),
     }
     });
     let out = cm(
@@ -802,14 +802,15 @@ fn the_runner_releases_a_worktree_claim_with_its_own_token() {
 
 /// A stand-in that hands out work card `card-1` at `base` and takes any report.
 fn work_api(base: &str) -> StandIn {
-    work_api_answering(base, "card/card-1", None)
+    work_api_answering(base, "card/demo/card-1", None)
 }
 
 /// A claim reply for work card `card-1` of epoch `demo`, spelt as the server spells it: its
 /// pin `cmrn:demo:card/card-1@<base>`, and its target `o/r` on `branch` from `base`.
 fn work_reply(base: &str, branch: &str) -> serde_json::Value {
     json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1",
-        "card_kind": "work", "target": {"repository": "o/r", "branch": branch, "base": base},
+        "card_kind": "work", "target": {"repository": "o/r", "branch": branch,
+            "base": {"from": "client", "commit": base}},
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Do the work.\n",
         "pins": [{"reference": format!("cmrn:demo:card/card-1@{base}"), "hash": "00"}]})
 }
@@ -830,13 +831,12 @@ fn work_api_replying(reply: serde_json::Value, refused: Option<(u16, String)>) -
             }
             let name = req.path.trim_start_matches("/v1/revisions/");
             let name = name.split('?').next().unwrap_or_default();
-            let registered =
-                json!({"reference": format!("cmrn::{name}@x"), "hash": req.json()["hash"]});
+            let registered = json!({"reference": format!("cmrn::{name}@{}", req.json()["commit"].as_str().unwrap_or_default()), "hash": req.json()["hash"]});
             return (200, registered.to_string());
         }
         match req.path.ends_with("/claims") {
         true => (200, reply.to_string()),
-        false => (200, json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1", "submission": 1}}).to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1", "submission": 1, "gates": []}}).to_string()),
     }
     })
 }
@@ -872,7 +872,7 @@ fn a_reused_worktree_keeps_the_card_branch_and_its_unpushed_commits() {
         &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
     );
     let base = sh(&work, &["rev-parse", "HEAD"]);
-    sh(&work, &["checkout", "-q", "-b", "card/card-1"]);
+    sh(&work, &["checkout", "-q", "-b", "card/demo/card-1"]);
     std::fs::write(work.join("src.txt"), "earlier work\n").unwrap();
     sh(
         &work,
@@ -885,7 +885,7 @@ fn a_reused_worktree_keeps_the_card_branch_and_its_unpushed_commits() {
     let api = work_api(&base);
     let out = claim_work(&api, &tokens, &work, &[]);
     assert!(out.status.success(), "{:?}", text(&out));
-    assert_eq!(sh(&work, &["branch", "--show-current"]), "card/card-1");
+    assert_eq!(sh(&work, &["branch", "--show-current"]), "card/demo/card-1");
     assert_eq!(sh(&work, &["rev-parse", "HEAD"]), earlier);
 
     sh(&work, &["checkout", "-q", "--detach", &base]);
@@ -893,7 +893,7 @@ fn a_reused_worktree_keeps_the_card_branch_and_its_unpushed_commits() {
     sh(&work, &["commit", "-q", "-am", "pushed elsewhere"]);
     sh(
         &work,
-        &["push", "-q", "origin", "HEAD:refs/heads/card/card-1"],
+        &["push", "-q", "origin", "HEAD:refs/heads/card/demo/card-1"],
     );
     sh(&work, &["checkout", "-q", "--detach", "main"]);
     let out = claim_work(&api, &tokens, &work, &[]);
@@ -906,7 +906,7 @@ fn a_reused_worktree_keeps_the_card_branch_and_its_unpushed_commits() {
         "{:?}",
         text(&out)
     );
-    assert_eq!(sh(&work, &["rev-parse", "card/card-1"]), earlier);
+    assert_eq!(sh(&work, &["rev-parse", "card/demo/card-1"]), earlier);
     assert!(
         api.requests()
             .last()
@@ -998,7 +998,7 @@ fn gate_claim(
     let tokens = dir.join("tokens");
     token(&tokens, "demo", "work", Some("review"));
     let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
-        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/card-1"}, 
+        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/demo/card-1"},
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review it.\n", "pins": [],
         "judges": {"kind": "commit", "commit": judged}});
     let api = StandIn::start(move |req, _| match req.path.ends_with("/claims") {
@@ -1275,7 +1275,10 @@ fn a_named_commit_registers_what_it_adopts() {
     assert!(out.status.success(), "{:?}", text(&out));
     let sent = api.requests().last().unwrap().json();
     assert_eq!(sent["revision"]["commit"], pushed.as_str());
-    assert_eq!(sent["adopts"][0]["reference"], "cmrn::rule/r@x");
+    assert_eq!(
+        sent["adopts"][0]["reference"],
+        format!("cmrn::rule/r@{pushed}")
+    );
     let seen = api.requests().len();
     let out = cm(
         &api.url,
@@ -1554,11 +1557,11 @@ esac"#,
         );
     }
     std::fs::write(work.join("src.txt"), "more of the card's work\n").unwrap();
-    let branch = sh(&origin, &["rev-parse", "refs/heads/card/card-1"]);
+    let branch = sh(&origin, &["rev-parse", "refs/heads/card/demo/card-1"]);
     let out = submit("OPEN");
     assert!(!out.status.success(), "{:?}", text(&out));
     assert_eq!(
-        sh(&origin, &["rev-parse", "refs/heads/card/card-1"]),
+        sh(&origin, &["rev-parse", "refs/heads/card/demo/card-1"]),
         branch,
         "origin's card branch moved before the refusal"
     );
@@ -1928,7 +1931,7 @@ esac"#
     );
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(
-        sh(&origin, &["rev-parse", "refs/heads/card/card-1"]),
+        sh(&origin, &["rev-parse", "refs/heads/card/demo/card-1"]),
         sh(&work, &["rev-parse", "HEAD"]),
         "origin did not take the card's branch"
     );
@@ -2029,7 +2032,7 @@ fn a_pull_request_card_pushes_as_origin_to_the_url_it_read() {
             "chain" if !sh(&third, &["for-each-ref", "refs/heads/"]).is_empty() => {
                 Err("a second insteadOf rewrite sent the branch to a third repository".to_owned())
             }
-            _ if !git_holds(&origin, "refs/heads/card/card-1") => {
+            _ if !git_holds(&origin, "refs/heads/card/demo/card-1") => {
                 Err("origin did not take the card's branch".to_owned())
             }
             _ => Ok(()),
@@ -2175,7 +2178,7 @@ fn a_pull_request_card_pushes_to_the_url_it_read_under_an_inherited_reset() {
         "the URL set during the list took the card's branch"
     );
     assert!(
-        git_holds(&origin, "refs/heads/card/card-1"),
+        git_holds(&origin, "refs/heads/card/demo/card-1"),
         "origin did not take the card's branch"
     );
 }
@@ -2530,7 +2533,7 @@ fn every_uncertain_outcome_of_a_direct_submit_prints_the_one_command_and_leaves_
             "upgrade after" => Some((426, upgrade.clone())),
             _ => None,
         };
-        let api = work_api_answering(&base, "card/card-1", refused);
+        let api = work_api_answering(&base, "card/demo/card-1", refused);
         let out = claim_work(&api, &tokens, &work, &["--direct"]);
         assert!(out.status.success(), "{what}: {:?}", text(&out));
         std::fs::write(work.join("rules/r.md"), "a rule, edited\n").unwrap();
@@ -2785,13 +2788,14 @@ fn local(work: &std::path::Path, files: &[(&str, &str)], message: &str) -> Strin
     sh(work, &["rev-parse", "HEAD"])
 }
 
-/// Case table 13, Bs1 and Bs3: a new branch starts at the claim's `target.base`, the commit
-/// the card's preflight read, and not at main's tip, also when the answer is a repeated one
-/// whose first the folder never laid out. Main's tip keeps its own name: a named commit that
-/// main held when the claim was made is still refused, though it is beyond the target's base.
+/// Case table 13, Bs1 and Bs3, and ruling 181: a new branch starts at the commit of the
+/// claim's `target.base`, whether the card's preflight read it or a client gave it, and not
+/// at main's tip, also when the answer is a repeated one whose first the folder never laid
+/// out. Main's tip keeps its own name: a named commit that main held when the claim was made
+/// is still refused, though it is beyond the target's base.
 #[test]
 fn a_new_branch_starts_at_the_target_base_and_main_tip_stays_the_floor() {
-    for repeated in [false, true] {
+    for (repeated, from) in [(false, "preflight"), (true, "preflight"), (false, "client")] {
         let dir = tempfile::tempdir().unwrap();
         let work = repository(dir.path(), &[("src.txt", "a\n")]);
         let read = sh(&work, &["rev-parse", "HEAD"]);
@@ -2801,9 +2805,10 @@ fn a_new_branch_starts_at_the_target_base_and_main_tip_stays_the_floor() {
         token(&tokens, "demo", "work", Some("lane-a"));
         let mut reply = work_reply(&read, "card/demo/card-1");
         reply["repeated"] = json!(repeated);
+        reply["target"]["base"]["from"] = json!(from);
         let api = work_api_replying(reply, None);
         let out = claim_work(&api, &tokens, &work, &[]);
-        assert!(out.status.success(), "{repeated}: {:?}", text(&out));
+        assert!(out.status.success(), "{repeated} {from}: {:?}", text(&out));
         assert_eq!(sh(&work, &["branch", "--show-current"]), "card/demo/card-1");
         assert_eq!(sh(&work, &["rev-parse", "HEAD"]), read, "{repeated}");
         let out = cm(
@@ -2988,7 +2993,8 @@ fn a_preflight_is_reset_at_its_base_and_its_verdict_sends_that_commit() {
     token(&tokens, "demo", "work", Some("lane-a"));
     let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1",
         "card": "card-1~preflight", "card_kind": "preflight",
-        "target": {"repository": "o/r", "branch": "card/demo/card-1", "base": read},
+        "target": {"repository": "o/r", "branch": "card/demo/card-1",
+            "base": {"from": "client", "commit": read}},
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Read it.\n", "pins": []});
     let api = work_api_replying(reply, None);
     let out = claim_work(&api, &tokens, &work, &[]);
@@ -3085,8 +3091,7 @@ fn a_refused_report_after_a_direct_push_prints_the_one_finishing_line() {
         if req.path.starts_with("/v1/revisions/") {
             let name = req.path.trim_start_matches("/v1/revisions/");
             let name = name.split('?').next().unwrap_or_default();
-            let registered =
-                json!({"reference": format!("cmrn::{name}@x"), "hash": req.json()["hash"]});
+            let registered = json!({"reference": format!("cmrn::{name}@{}", req.json()["commit"].as_str().unwrap_or_default()), "hash": req.json()["hash"]});
             return (200, registered.to_string());
         }
         match req.path.ends_with("/claims") {
@@ -3126,4 +3131,267 @@ fn a_refused_report_after_a_direct_push_prints_the_one_finishing_line() {
         Some(finishing(&work, pushed).as_str()),
         "{said}"
     );
+}
+
+/// Ruling 184: a card that adopts no pull request, whose branch has a closed pull request that
+/// was not merged and none open, stops before the push and names that pull request: a person's
+/// close stands, and cm opens no other. One open beside it is the card's, as before.
+#[test]
+fn a_pull_request_a_person_closed_stops_the_submit_before_the_push() {
+    let closed = "https://forge.example.invalid/o/r/pull/3";
+    let open = "https://forge.example.invalid/o/r/pull/4";
+    for with_open in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let pull = |url: &str, state: &str| {
+            format!(
+                r#"{{"url":"{url}","headRefOid":"HEADOID","isCrossRepository":false,"state":"{state}"}}"#
+            )
+        };
+        let (all, open_only) = match with_open {
+            false => (format!("[{}]", pull(closed, "CLOSED")), "[]".to_owned()),
+            true => (
+                format!("[{},{}]", pull(closed, "CLOSED"), pull(open, "OPEN")),
+                format!("[{}]", pull(open, "OPEN")),
+            ),
+        };
+        let script = format!(
+            r#"h=$(git rev-parse HEAD)
+case "$1 $2" in
+"pr list")
+  case " $* " in *" --state open "*) l='{open_only}' ;; *) l='{all}' ;; esac
+  printf '%s\n' "$l" | sed "s/HEADOID/$h/g" ;;
+"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}\n' "$3" "$h" ;;
+*) exit 1 ;;
+esac"#
+        );
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+        let out = cm_with_path(
+            &api.url,
+            &tokens,
+            &bin,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ],
+        );
+        let calls = std::fs::read_to_string(dir.path().join("gh.log")).unwrap();
+        assert!(!calls.contains("pr create"), "{with_open}: {calls}");
+        match with_open {
+            false => {
+                assert!(!out.status.success(), "{:?}", text(&out));
+                assert!(text(&out).1.contains(closed), "{:?}", text(&out));
+                assert_eq!(card_branches(dir.path()), "", "the branch was pushed");
+                assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+            }
+            true => {
+                assert!(out.status.success(), "{:?}", text(&out));
+                let sent = api.requests().last().unwrap().json();
+                assert_eq!(sent["revision"]["pull"], open);
+            }
+        }
+    }
+}
+
+/// Ruling 176: a claim whose launch held a claim that has since closed is refused
+/// `claim_closed`, and cm says which card it was on; the worktree is left as it was and
+/// nothing is given back.
+#[test]
+fn a_closed_claim_s_refusal_names_its_card_and_touches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let refusal = json!({"code": "claim_closed",
+        "sentence": "the claim this launch held has closed: its worker stops", "card": "card-1"});
+    let api = StandIn::start(move |_, _| (409, refusal.to_string()));
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("refused claim_closed") && text(&out).1.contains("(card card-1)"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.requests().len(), 1, "nothing was given back");
+    assert!(!work.join(".cm").exists(), "the worktree was laid out");
+}
+
+/// Ruling 177: each touched claim is listed by where it stands, a report with its verb and,
+/// for a submission, its number.
+#[test]
+fn a_touched_claim_is_listed_by_where_it_stands() {
+    let claim = |held: &str, card: &str| {
+        json!({"held": held, "bug": "cmrn:demo:card/fault-1", "epoch": "demo", "card": card,
+            "generation": 1, "packet": "00", "triage": {"card": format!("cmrn:demo:card/t-{card}"), "state": "planned"}})
+    };
+    let mut submitted = claim("reported", "c");
+    submitted["verb"] = json!("submit");
+    submitted["submission"] = json!(2);
+    let mut released = claim("reported", "d");
+    released["verb"] = json!("release");
+    let listed = json!({"claims": [claim("open", "a"), claim("closed", "b"), submitted, released]});
+    let api = StandIn::start(move |_, _| (200, listed.to_string()));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &["--epoch", "demo", "taint", "list", "--of", "demo"],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let lines: Vec<String> = text(&out).0.lines().map(str::to_owned).collect();
+    assert_eq!(
+        lines,
+        [
+            "demo/a/1 open (bug cmrn:demo:card/fault-1)",
+            "demo/b/1 closed (bug cmrn:demo:card/fault-1)",
+            "demo/c/1 reported submit 2 (bug cmrn:demo:card/fault-1)",
+            "demo/d/1 reported release (bug cmrn:demo:card/fault-1)",
+        ]
+    );
+}
+
+/// Ruling 183: a packet fault names its receiving epoch when given one, and leaves it out
+/// otherwise; a refusal for want of one says the open epochs.
+#[test]
+fn a_packet_fault_sends_its_receiving_epoch_only_when_given() {
+    let api = StandIn::start(|req, _| match req.json().get("receiving_epoch") {
+        Some(_) => (
+            200,
+            json!({"repeated": false, "bugs": [], "claims": []}).to_string(),
+        ),
+        None => (
+            422,
+            problem(
+                "no_receiving_epoch",
+                "a touched claim's epoch is closed: the open epochs are next, later",
+            ),
+        ),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "admin", None);
+    let report = |more: &[&str]| {
+        let mut args = vec![
+            "--epoch", "demo", "taint", "report", "--reason", "r", "--api", "0.1.0",
+        ];
+        args.extend_from_slice(more);
+        cm(&api.url, dir.path(), &args)
+    };
+    let out = report(&[]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains("the open epochs are next, later"),
+        "{:?}",
+        text(&out)
+    );
+    let out = report(&["--receiving-epoch", "next"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent: Vec<serde_json::Value> = api.requests().iter().map(|r| r.json()).collect();
+    assert_eq!(sent[0].get("receiving_epoch"), None);
+    assert_eq!(sent[1]["receiving_epoch"], "next");
+}
+
+/// R4 and R3: the board and a card's view end a card's line with the references it holds
+/// behind the newest revision, and a receipt's plain line names the gate cards it opened.
+#[test]
+fn stale_references_and_opened_gates_are_shown() {
+    let behind = json!([{"held": {"reference": "cmrn::idea/i@r7", "hash": "00"},
+        "newest": {"reference": "cmrn::idea/i@r8", "hash": "01"}}]);
+    let line = json!({"card": "card-1", "state": "planned", "lane": "lane-a", "waits_on": [], "stale": behind});
+    let board = json!({"cards": [line], "lanes": [], "costs": cost_lines(), "forces": 0, "preflight_rejections": 0});
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/v1/epochs/demo/board" => (200, board.to_string()),
+        _ => (
+            200,
+            json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1",
+            "submission": 1, "gates": ["card-1~review~1", "card-1~review~2"]}})
+            .to_string(),
+        ),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    token(dir.path(), "demo", "work", Some("lane-a"));
+    let out = cm(&api.url, dir.path(), &["--epoch", "demo", "board"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).0.starts_with(
+            "card-1 lane-a planned, behind on cmrn::idea/i@r7 (newest cmrn::idea/i@r8)\n"
+        ),
+        "{:?}",
+        text(&out)
+    );
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &[
+            "--epoch",
+            "demo",
+            "submit",
+            "--lane",
+            "lane-a",
+            "--claim",
+            "claim-1",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out)
+            .0
+            .contains("receipt.gates=[card-1~review~1,card-1~review~2]"),
+        "{:?}",
+        text(&out)
+    );
+}
+
+/// Ruling 180: a lapse is sent by the holder with its lane's token, or by the runner with its
+/// own; in a worktree it ends no claim, so nothing there is deleted.
+#[test]
+fn a_lapse_cuts_the_lease_and_leaves_the_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens) = gate_claimed(dir.path());
+    token(&tokens, "demo", "run", None);
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch", "demo", "lapse", "--lane", "review", "--claim", "claim-1",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "lapse",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--run",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests();
+    let bearer = |name: &str| {
+        let token = std::fs::read_to_string(tokens.join(format!("demo/{name}.jwt"))).unwrap();
+        format!("Bearer {}", token.trim())
+    };
+    for (request, name) in sent[1..].iter().zip(["review", "run"]) {
+        assert_eq!(request.path, "/v1/epochs/demo/claims/claim-1/lapse");
+        assert_eq!(request.header("authorization"), Some(bearer(name).as_str()));
+    }
+    assert!(
+        work.join("target/debug").exists(),
+        "the lapse deleted target/"
+    );
+    assert!(work.join(".cm/claim.json").exists());
 }

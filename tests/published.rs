@@ -402,7 +402,7 @@ impl Scene {
                     sh(&other, &["commit", "-q", "-m", "the card, begun elsewhere"]);
                     sh(
                         &other,
-                        &["push", "-q", "origin", "HEAD:refs/heads/card/card-1"],
+                        &["push", "-q", "origin", "HEAD:refs/heads/card/demo/card-1"],
                     );
                     sh(&other, &["checkout", "-q", "main"]);
                 }
@@ -871,13 +871,13 @@ fn api_failing(claimed: serde_json::Value, first: Option<(u16, String)>) -> Stan
                 true => json!("0123456789abcdef0123456789abcdef"),
                 false => json!(null),
             };
-            json!({"reference": format!("cmrn::{name}@x"), "hash": req.json()["hash"], "mark": mark})
+            json!({"reference": format!("cmrn::{name}@{}", req.json()["commit"].as_str().unwrap_or_default()), "hash": req.json()["hash"], "mark": mark})
         } else if path == "/v1/epochs/demo" {
             json!({"epoch": "demo", "lanes": ["lane-a"]})
         } else if path.contains("/cards/") {
             json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"}})
         } else {
-            json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1", "submission": 1}})
+            json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1", "submission": 1, "gates": []}})
         };
         (200, answer.to_string())
     })
@@ -885,7 +885,8 @@ fn api_failing(claimed: serde_json::Value, first: Option<(u16, String)>) -> Stan
 
 fn work_card(base: &str) -> serde_json::Value {
     json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1",
-        "card_kind": "work", "target": {"repository": "o/r", "branch": "card/card-1", "base": base},
+        "card_kind": "work", "target": {"repository": "o/r", "branch": "card/demo/card-1",
+            "base": {"from": "client", "commit": base}},
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Do the work.\n",
         "pins": [{"reference": format!("cmrn:demo:card/card-1@{base}"), "hash": "00"}]})
 }
@@ -1492,7 +1493,8 @@ esac"#,
     }
     let below = format!("{commit}~{cards}");
     let once = landed && sh(&scene.origin(), &["rev-parse", &below]) == parent;
-    let pinned = body["adopts"][0]["reference"].as_str() == Some("cmrn::rule/r@x");
+    let pinned =
+        body["adopts"][0]["reference"].as_str() == Some(format!("cmrn::rule/r@{commit}").as_str());
     let newest =
         cards == 1 || !sh(&scene.origin(), &["ls-tree", &commit, "rules/more.md"]).is_empty();
     match once && pinned && newest {
