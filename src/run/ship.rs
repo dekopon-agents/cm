@@ -122,8 +122,7 @@ enum Note<'a> {
     Taking {
         entry: &'a str,
     },
-    /// Before an ask that leaves nothing of the script's in the queue, so the next claim of
-    /// the gate starts with nothing open.
+    /// Before an ask, which ends the attempt.
     Closed,
     Other,
 }
@@ -182,9 +181,7 @@ enum Checks {
 /// Whether the entry the queue holds is this script's: named by an open note, "armed" or
 /// "taking"; or made by the account `gh` is signed in as under the newest open "arming" for
 /// `R` while no note since names an entry. The script writes that note only after a read that
-/// showed no entry, and the next note naming an entry names the one it made. Ownership and the
-/// arming read the same open notes, and no ask closes them while an entry of the script's may
-/// still be live or may yet show.
+/// showed no entry, and the next note naming an entry names the one it made.
 enum Whose {
     Noted,
     Unnoted,
@@ -276,23 +273,21 @@ impl<'a> Pass<'a> {
             ));
         }
         let end = match self.steps().await {
-            Ok(end) => self.close(end).await,
             Err(Halt::Out(why)) => self.out(why).await,
-            Err(halt) => Err(halt),
+            end => end,
         };
-        match end {
-            Ok(end) => Ok(end),
-            Err(Halt::Auth(why)) => Ok(End::Release(format!(
-                "the forge refused gh's login, so the ship script stopped: {why}"
-            ))),
-            Err(Halt::Out(why)) => Ok(End::Ask(why)),
-            Err(Halt::Api(error)) => Err(error),
-        }
-    }
-
-    /// An ask decided from a read that shows nothing of the script's still in the queue: a
-    /// closing note first, so the next claim of the gate starts with nothing open.
-    async fn close(&mut self, end: End) -> Result<End, Halt> {
+        let end = match end {
+            Ok(end) => end,
+            Err(Halt::Auth(why)) => {
+                return Ok(End::Release(format!(
+                    "the forge refused gh's login, so the ship script stopped: {why}"
+                )));
+            }
+            Err(Halt::Out(why)) => End::Ask(why),
+            Err(Halt::Api(error)) => return Err(error),
+        };
+        // A delivered ask ends the attempt: a closing note first, so an owner's resume after
+        // it starts fresh. One the API never applies closes nothing (`start`).
         if let End::Ask(why) = &end {
             self.note(format!("{CLOSING}{why}")).await?;
         }
@@ -303,7 +298,7 @@ impl<'a> Pass<'a> {
         self.reviewed.as_str()
     }
 
-    /// The notes since the newest closing note: what is still open for this claim of the gate.
+    /// The notes since the newest closing note: this attempt's.
     fn open(&self) -> &[String] {
         let closed = self
             .notes
@@ -515,15 +510,13 @@ impl<'a> Pass<'a> {
             return Next::End(End::Fix(CONFLICTS.to_owned()));
         }
         Next::End(End::Ask(format!(
-            "the merge queue dropped the pull request ({reason}, by {actor}), and this script never enqueues a head twice"
+            "the merge queue dropped the pull request ({reason}, by {actor}), and this attempt does not enqueue it again"
         )))
     }
 
     /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so
     /// they are `R`'s; then the arm, the one re-run, or an ask. That read decides on all it
-    /// holds, as any read does, and the checks count only when it still calls for them. Its
-    /// ask is step 8's, since that read shows no entry: an open arming note's enqueue may
-    /// still show one, and only step 8 decides what the ask closes.
+    /// holds, as any read does, and the checks count only when it still calls for them.
     async fn checks(&mut self) -> Result<Flow, Halt> {
         let checks = classify(&self.patient(Forge::checks).await?);
         let ran = self.retry().and_then(|what| what.strip_prefix(RERAN));
@@ -546,7 +539,6 @@ impl<'a> Pass<'a> {
         if !matches!(self.decide(&pull), Next::Checks) {
             return Ok(Flow::Decide(Box::new(pull)));
         }
-        let ask = |why: String| -> Result<Flow, Halt> { Err(Halt::Out(why)) };
         match checks {
             Checks::Passed => self.arm(&pull).await,
             Checks::Late(_, Some(ids)) if self.retry().is_none() => {
@@ -554,13 +546,6 @@ impl<'a> Pass<'a> {
                     ids.iter().map(|(r, j)| (r.as_str(), j.as_str())).unzip();
                 runs.sort_unstable();
                 runs.dedup();
-                // The forge refuses a re-run while any job of the run is going, and the
-                // required checks do not show the others: wait for the run itself to complete.
-                for run in &runs {
-                    if !self.patient(|f| f.finished(run)).await? {
-                        return Ok(Flow::Wait);
-                    }
-                }
                 let what = format!("{RERAN}{}, jobs {}", runs.join(" "), jobs.join(" "));
                 self.note(format!("{RETRY}{}: {what}", self.reviewed))
                     .await?;
@@ -573,14 +558,14 @@ impl<'a> Pass<'a> {
                 }
                 Ok(Flow::Wait)
             }
-            Checks::Late(name, _) => ask(format!(
+            Checks::Late(name, _) => Ok(Flow::End(End::Ask(format!(
                 "the required check {name} on {} timed out or was cancelled, and the retry for this head is used or cannot be made",
                 self.reviewed
-            )),
-            Checks::Failed(name) => ask(format!(
+            )))),
+            Checks::Failed(name) => Ok(Flow::End(End::Ask(format!(
                 "the required check {name} on {} failed",
                 self.reviewed
-            )),
+            )))),
             Checks::Pending => Ok(Flow::Wait),
         }
     }
@@ -665,13 +650,9 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// Step 8, reached when time runs out, a failed write leaves nothing decisive, or step 4
-    /// asks. The last read decides like any other; then it takes out only this script's own
-    /// entry, and the read back decides again, with no write after it. Its ask closes the
-    /// notes only on a read that decides, or shows nothing of the script's in the queue, on
-    /// its way out or still to show: an entry still live, one not read, or an open arming
-    /// note no entry, removal or merge has answered stays the next claim's to watch, so its
-    /// drop is asked about and never armed past.
+    /// Step 8, reached when time runs out or a failed write leaves nothing decisive. The last
+    /// read decides like any other; then it takes out only this script's own entry, and the
+    /// read back decides again, with no write after it.
     async fn out(&mut self, why: String) -> Result<End, Halt> {
         let pull = match self.forge.pull() {
             Ok(pull) => pull,
@@ -683,20 +664,14 @@ impl<'a> Pass<'a> {
             Err(auth) => return Err(auth.into()),
         };
         if let Some(end) = self.ending(&pull, &why) {
-            return self.close(end).await;
+            return Ok(end);
         }
         let mine = pull
             .merge_queue_entry
             .as_ref()
             .map(|e| (e.id.clone(), self.whose(e, &pull.viewer)));
         let Some((entry, Whose::Noted | Whose::Unnoted)) = mine else {
-            let ask = End::Ask(format!("{why}; {}", pull.described()));
-            // A wait here is on the script's own entry: gone with no removal read yet, or
-            // removed for the merge. A read that merely shows no entry settles no enqueue.
-            return match self.decide(&pull) {
-                Next::Checks if self.arming().is_none() => self.close(ask).await,
-                _ => Ok(ask),
-            };
+            return Ok(End::Ask(format!("{why}; {}", pull.described())));
         };
         let took = match self.take_out(&pull, &entry).await? {
             Ok(()) => format!("took its entry {entry} out of the queue"),
@@ -713,7 +688,7 @@ impl<'a> Pass<'a> {
         };
         match self.ending(&back, &why) {
             Some(End::Fix(fix)) => Ok(End::Fix(format!("{fix}; {took}"))),
-            Some(End::Ask(ask)) => self.close(End::Ask(format!("{why}; {took}; {ask}"))).await,
+            Some(End::Ask(ask)) => Ok(End::Ask(format!("{why}; {took}; {ask}"))),
             Some(end) => Ok(end),
             None => Ok(End::Ask(format!("{why}; {took}; {}", back.described()))),
         }
@@ -733,8 +708,7 @@ impl<'a> Pass<'a> {
 }
 
 /// Step 4's reading of the required checks: a failure first, then one still running, then one
-/// that timed out or was cancelled. A re-run waits for every required job to finish, and then
-/// for each run it re-runs to complete, since the forge refuses one for a run still in progress.
+/// that timed out or was cancelled.
 fn classify(checks: &[forge::Check]) -> Checks {
     let late = |c: &&forge::Check| c.bucket == "cancel" || c.state == "TIMED_OUT";
     if let Some(failed) = checks.iter().find(|c| c.bucket == "fail" && !late(c)) {

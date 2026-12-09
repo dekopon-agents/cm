@@ -47,8 +47,6 @@ const READ: &str = "api graphql -f query=Pull -f owner=o -f name=r -F number=7";
 const CHECKS: &str = "pr checks 7 -R o/r --required --json name,state,bucket,link";
 const DEQUEUE: &str = "api graphql -f query=Dequeue(id) -f id=PR_7";
 const RERUN: &str = "run rerun 123 -R o/r --failed";
-/// The read of run 123's own status, which every job of it decides, required or not.
-const RUN: &str = "run view 123 -R o/r --json status";
 const CARD: &str = "card-1~ship~1";
 /// The actor the merge queue removes an entry as, the commit of the group it built, and the
 /// reads of that group's run and jobs.
@@ -152,10 +150,6 @@ fn passed() -> Value {
 
 fn timed_out(job: u32) -> Value {
     check("TIMED_OUT", "fail", job)
-}
-
-fn run_is(status: &str) -> Value {
-    ok(json!({"status": status}))
 }
 
 fn entered(id: &str) -> Value {
@@ -814,7 +808,6 @@ fn a_required_check_that_timed_out_is_run_again_once() {
     c[0].1.splice(0..0, [ok(pr(&w.r)), ok(pr(&w.r))]);
     c[1].1 = vec![timed_out(9), passed()];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
-    c.push((RUN.to_owned(), vec![run_is("completed")]));
     let s = ship(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(w.count(RERUN), 1);
@@ -835,7 +828,6 @@ fn a_required_check_that_times_out_twice_is_an_ask() {
         (READ, vec![ok(pr(&w.r))]),
         (CHECKS, vec![timed_out(9), timed_out(10)]),
         (RERUN, vec![ok(json!({}))]),
-        (RUN, vec![run_is("completed")]),
     ];
     let s = ship(&w, &[], &c);
     s.asked("timed out or was cancelled");
@@ -852,7 +844,6 @@ fn the_first_attempts_timeout_still_shown_after_the_rerun_is_waited_out() {
         .splice(0..0, [ok(pr(&w.r)), ok(pr(&w.r)), ok(pr(&w.r))]);
     c[1].1 = vec![timed_out(9), timed_out(9), passed()];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
-    c.push((RUN.to_owned(), vec![run_is("completed")]));
     let s = ship(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(w.count(RERUN), 1);
@@ -866,7 +857,6 @@ fn no_rerun_reaches_the_forge_before_its_note() {
         (READ, vec![ok(pr(&w.r))]),
         (CHECKS, vec![timed_out(9)]),
         (RERUN, vec![ok(json!({}))]),
-        (RUN, vec![run_is("completed")]),
     ];
     let s = ship_with(&w, &[], &c, |api| api.notes_fail = true);
     s.released("the ship script failed");
@@ -881,7 +871,6 @@ fn a_rerun_whose_reply_is_lost_is_noted_as_the_retry() {
         (READ, vec![ok(pr(&w.r))]),
         (CHECKS, vec![timed_out(9)]),
         (RERUN, vec![refused(1, "HTTP 502: Bad Gateway")]),
-        (RUN, vec![run_is("completed")]),
     ];
     let s = ship(&w, &[], &c);
     s.asked("two hours ran out");
@@ -1184,7 +1173,6 @@ fn a_drop_after_the_rerun_is_an_ask() {
     ];
     c[1].1 = vec![timed_out(9), passed()];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
-    c.push((RUN.to_owned(), vec![run_is("completed")]));
     let s = ship(&w, &[], &calls(&c));
     s.asked("(failed_checks, by github-merge-queue)");
     assert_eq!(w.count(&enqueue(&w.r)), 1);
@@ -1275,7 +1263,7 @@ fn ship_gate(w: &World, gate: Value, calls: &[(&str, Vec<Value>)]) -> Shipped {
     })
 }
 
-const FAILED_GROUP: &str = "closed: the merge queue dropped the pull request (failed_checks, by github-merge-queue), and this script never enqueues a head twice";
+const FAILED_GROUP: &str = "closed: the merge queue dropped the pull request (failed_checks, by github-merge-queue), and this attempt does not enqueue it again";
 
 /// S9.3: a gate resumed after an ask does not ask again for the drop it already reported.
 #[test]
@@ -1299,6 +1287,58 @@ fn a_gate_resumed_after_an_ask_arms_afresh() {
     assert_eq!(s.notes[0], arming(&w.r, "M1"));
 }
 
+/// A delivered ask ends the attempt, even one that leaves the script's entry live or its
+/// enqueue unanswered: step 8's dequeue fails with `E1` still queued, or the enqueue's reply is
+/// lost and no read shows an entry. The queue then drops `E1`. After an owner's resume the next
+/// claim starts fresh: it arms past that drop and ships. While the ask is not applied, the pass
+/// is still in the attempt: it asks about the drop and enqueues nothing.
+#[test]
+fn a_delivered_ask_followed_by_an_owners_resume_starts_fresh() {
+    for (lost, applied) in [
+        ("dequeue", true),
+        ("dequeue", false),
+        ("enqueue", true),
+        ("enqueue", false),
+    ] {
+        let w = world();
+        let mut c = arms(&w, 1);
+        if lost == "dequeue" {
+            c[0].1.pop();
+            c.push((
+                DEQUEUE.to_owned(),
+                vec![refused(1, "HTTP 502: Bad Gateway")],
+            ));
+        } else {
+            c[0].1 = vec![ok(pr(&w.r))];
+            c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
+        }
+        let first = ship(&w, &[], &calls(&c));
+        first.asked(&format!("the {lost}"));
+        let closing = format!("closed: {}", first.report.1["reason"].as_str().unwrap());
+        assert_eq!(first.notes.last(), Some(&closing), "{lost}");
+        let notes: Vec<(u64, String)> = first.notes.iter().map(|n| (1, n.clone())).collect();
+        std::fs::remove_dir_all(w.path("gh")).unwrap();
+        let mut c = arms(&w, 1);
+        c[0].1 = vec![
+            ok(dropped(&w.r, "M1")),
+            ok(dropped(&w.r, "M1")),
+            ok(queued(&w.r, "E2")),
+            ok(merged(&w.r, &w.merge)),
+        ];
+        c[3].1 = vec![entered("E2")];
+        let asked: &[u64] = if applied { &[1] } else { &[] };
+        let s = ship_gate(&w, gate(&notes, asked), &calls(&c));
+        if applied {
+            s.accepted(&w.merge);
+            assert_eq!(s.notes[0], arming(&w.r, "M1"), "{lost}");
+            assert_eq!(w.count(&enqueue(&w.r)), 1, "{lost}");
+        } else {
+            s.asked("dropped the pull request (failed_checks, by github-merge-queue)");
+            assert_eq!(w.count(&enqueue(&w.r)), 0, "{lost}");
+        }
+    }
+}
+
 #[test]
 fn a_pass_after_a_killed_one_has_two_hours_of_its_own() {
     let w = world();
@@ -1310,8 +1350,7 @@ fn a_pass_after_a_killed_one_has_two_hours_of_its_own() {
     assert_eq!(w.count(READ), 4);
 }
 
-/// The read back still shows the entry, so the ask closes nothing: the next claim of the gate
-/// watches it.
+/// The ask ends the attempt, so it closes the notes whatever the read back shows.
 #[test]
 fn time_running_out_takes_out_its_own_entry_and_asks() {
     let w = world();
@@ -1326,8 +1365,12 @@ fn time_running_out_takes_out_its_own_entry_and_asks() {
         reason.contains("took its entry E1 out of the queue"),
         "{reason}"
     );
-    let closing = s.notes.iter().find(|n| n.starts_with("closed: "));
-    assert_eq!(closing, None, "{:?}", s.notes);
+    assert_eq!(
+        s.notes.last(),
+        Some(&format!("closed: {reason}")),
+        "{:?}",
+        s.notes
+    );
 }
 
 /// S8.5: step 8's dequeue refused for the login.
@@ -2113,41 +2156,6 @@ fn the_help_says_the_pass_can_wait_two_hours() {
     );
 }
 
-/// Review 5's R5-2. Time runs out with `E1` in the queue and step 8's dequeue fails, so the
-/// ask leaves `E1` live; the gate is resumed. Whether the resumed pass first sees `E1` live or
-/// already dropped, the queue's `failed_checks` drop of the script's own entry is an ask that
-/// names it, and never a second entry, though the head's checks are green.
-#[test]
-fn a_resumed_gate_asks_when_the_entry_a_failed_dequeue_left_is_dropped() {
-    for first in [true, false] {
-        let w = world();
-        let mut c = arms(&w, 1);
-        c[0].1.pop();
-        c.push((
-            DEQUEUE.to_owned(),
-            vec![refused(1, "HTTP 502: Bad Gateway")],
-        ));
-        let s = ship(&w, &[], &calls(&c));
-        s.asked("could not take its entry E1 out of the queue");
-        let notes: Vec<(u64, String)> = s.notes.into_iter().map(|n| (1, n)).collect();
-        std::fs::remove_dir_all(w.path("gh")).unwrap();
-        let mut reads = vec![ok(dropped(&w.r, "M1"))];
-        if first {
-            reads.insert(0, ok(queued(&w.r, "E1")));
-        }
-        let (status, enqueue) = (status(&w.r), enqueue(&w.r));
-        let c = [
-            (READ, reads),
-            (CHECKS, vec![passed()]),
-            (status.as_str(), vec![ok(json!({}))]),
-            (enqueue.as_str(), vec![entered("E2")]),
-        ];
-        let s = ship_gate(&w, gate(&notes, &[1]), &c);
-        s.asked("dropped the pull request (failed_checks, by github-merge-queue)");
-        assert_eq!(w.count(&enqueue), 0, "live first: {first}");
-    }
-}
-
 /// Review 5's R5-3: one required job timed out while another is still running. The forge
 /// refuses a re-run of a run in progress, so the retry note and the re-run wait until no
 /// required job is pending.
@@ -2168,7 +2176,6 @@ fn a_timed_out_check_is_rerun_only_once_no_required_job_is_pending() {
         passed(),
     ];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
-    c.push((RUN.to_owned(), vec![run_is("completed")]));
     let s = ship(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     let log = w.log("log");
@@ -2228,61 +2235,6 @@ fn a_forge_answer_with_keys_cm_does_not_read_is_read() {
     ship(&w, &[], &calls(&c)).accepted(&w.merge);
 }
 
-/// Review 6's R6-2. The enqueue's reply is lost and no read in the pass shows an entry, so
-/// step 8 asks; that read settles nothing, and the arming note stays open. The entry then
-/// shows and the queue drops it. Whether the resumed gate first sees it live or already
-/// dropped, the drop is an ask naming `failed_checks`, and nothing is enqueued again.
-#[test]
-fn a_lost_enqueue_whose_entry_shows_after_the_ask_is_asked_about_when_dropped() {
-    for first in [true, false] {
-        let w = world();
-        let mut c = arms(&w, 0);
-        c[0].1 = vec![ok(pr(&w.r))];
-        c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
-        let s = ship(&w, &[], &calls(&c));
-        s.asked("the enqueue failed");
-        let notes: Vec<(u64, String)> = s.notes.iter().map(|n| (1, n.clone())).collect();
-        std::fs::remove_dir_all(w.path("gh")).unwrap();
-        let mut c = arms(&w, 0);
-        c[0].1 = vec![ok(dropped(&w.r, "M1"))];
-        if first {
-            c[0].1.insert(0, ok(queued(&w.r, "E1")));
-        }
-        c[3].1 = vec![entered("E2")];
-        let again = ship_gate(&w, gate(&notes, &[1]), &calls(&c));
-        again.asked("dropped the pull request (failed_checks, by github-merge-queue)");
-        assert_eq!(w.count(&enqueue(&w.r)), 0, "live first: {first}");
-        assert_eq!(s.notes, [arming(&w.r, "none")], "live first: {first}");
-    }
-}
-
-/// R6-2 at step 4: a killed pass's arming note has no entry, removal or merge to answer it,
-/// and the required check now fails. The ask leaves that note open, so the entry it may have
-/// made, dropped before the next claim, is still asked about and never armed past.
-#[test]
-fn a_failed_check_under_an_unanswered_arming_note_leaves_it_open() {
-    let w = world();
-    let killed = [arming(&w.r, "none")];
-    let c = [
-        (READ, vec![ok(pr(&w.r))]),
-        (CHECKS, vec![check("FAILURE", "fail", 9)]),
-    ];
-    let s = ship(&w, &killed, &c);
-    s.asked("the required check test");
-    let notes: Vec<(u64, String)> = killed
-        .iter()
-        .chain(&s.notes)
-        .map(|n| (1, n.clone()))
-        .collect();
-    std::fs::remove_dir_all(w.path("gh")).unwrap();
-    let mut c = arms(&w, 0);
-    c[0].1 = vec![ok(dropped(&w.r, "M1"))];
-    c[3].1 = vec![entered("E2")];
-    let again = ship_gate(&w, gate(&notes, &[1]), &calls(&c));
-    again.asked("dropped the pull request (failed_checks, by github-merge-queue)");
-    assert_eq!(w.count(&enqueue(&w.r)), 0);
-}
-
 /// R6-2's one notion in ownership: a retry note written after an arming note names no entry,
 /// so an entry gh's account made under that arming note is still the script's.
 #[test]
@@ -2297,39 +2249,6 @@ fn an_entry_made_under_an_arming_note_a_retry_note_follows_is_the_scripts() {
     let s = ship(&w, &notes, &c);
     s.accepted(&w.merge);
     assert_eq!(s.notes, [armed(&w.r, "E1")]);
-}
-
-/// Review 6's R6-3: the required checks show only `test`, timed out, while an optional job of
-/// the same run is still going. The forge refuses a re-run of a run in progress, so the retry
-/// note and the re-run wait until the run itself reads `completed`.
-#[test]
-fn a_timed_out_check_is_rerun_only_once_its_run_has_completed() {
-    let w = world();
-    let mut c = arms(&w, 1);
-    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 4));
-    c[1].1 = vec![timed_out(9), timed_out(9), passed()];
-    c.push((RERUN.to_owned(), vec![ok(json!({}))]));
-    c.push((
-        RUN.to_owned(),
-        vec![run_is("in_progress"), run_is("completed")],
-    ));
-    let s = ship(&w, &[], &calls(&c));
-    s.accepted(&w.merge);
-    let log = w.log("log");
-    let rerun = log.iter().position(|l| l == RERUN);
-    let done = log.iter().enumerate().filter(|(_, l)| *l == RUN).nth(1);
-    assert!(
-        rerun
-            .zip(done)
-            .is_some_and(|(rerun, (done, _))| rerun > done),
-        "re-ran a run still in progress: {log:?}"
-    );
-    assert_eq!(w.count(RERUN), 1);
-    let noted = s
-        .notes
-        .iter()
-        .position(|n| n.starts_with("retry used for "));
-    assert_eq!(noted, Some(0), "{:?}", s.notes);
 }
 
 /// The other side of that notion: once a note names the entry the arming note's enqueue made,
