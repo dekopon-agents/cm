@@ -4550,3 +4550,34 @@ fn a_packet_fault_names_its_claim_by_card_and_generation() {
     }
     assert_eq!(api.requests().len(), 1);
 }
+
+/// Ruling 111: `cm packet`'s plain form is the bytes the claim stored, so a saved copy hashes
+/// to the claim's hash. No line ending is added, whatever the packet ends with.
+#[test]
+fn a_plain_packet_is_the_stored_bytes_and_nothing_more() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    for stored in ["Do the work.\n", "No line ending", "Two endings.\n\n", ""] {
+        let reply = json!({"packet": stored, "hash": sha256(stored), "pins": []});
+        let api = StandIn::start(move |_, _| (200, reply.to_string()));
+        let args = [
+            "--epoch",
+            "demo",
+            "packet",
+            "--card",
+            "card-1",
+            "--generation",
+            "1",
+        ];
+        let out = cm(&api.url, dir.path(), &args);
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(out.stdout, stored.as_bytes(), "{stored:?}");
+        let out = cm(&api.url, dir.path(), &[&args[..], &["--json"]].concat());
+        let read: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(read["packet"], stored);
+        assert_eq!(
+            api.requests()[0].path,
+            "/v1/epochs/demo/cards/card-1/claims/1/packet"
+        );
+    }
+}
