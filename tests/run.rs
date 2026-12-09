@@ -1241,14 +1241,43 @@ fn the_scripts_own_dequeue_is_never_read_as_a_cancellation() {
     assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
 
+/// The ship gate as its card's view shows it: each note with the generation of the claim that
+/// wrote it, and in its history an ask applied from each generation in `asked`.
+fn gate(notes: &[(u64, String)], asked: &[u64]) -> Value {
+    let mut v = view(CARD, "ship", ship_role(), &[], now());
+    v["detail"]["notes"] = notes
+        .iter()
+        .map(|(g, n)| json!({"generation": g, "note": n}))
+        .collect();
+    let history = v["history"].as_array_mut().unwrap();
+    history.extend(asked.iter().map(|g| {
+        json!({"seq": 10 + g, "at": now(), "actor": "ship", "verb": "ask",
+            "event": {"verb": "ask", "card": CARD, "generation": g, "reason": "r"},
+            "receipt": {"kind": "asked", "card": CARD, "bug": format!("bug-{g}")},
+            "opened": [format!("bug-{g}")]})
+    }));
+    v
+}
+
+/// A ship pass as the claim of generation 2, on a gate whose view is `gate`.
+fn ship_gate(w: &World, gate: Value, calls: &[(&str, Vec<Value>)]) -> Shipped {
+    ship_with(w, &[], calls, |api| {
+        api.histories.push((CARD.to_owned(), gate));
+        api.claim["generation"] = json!(2);
+    })
+}
+
+const FAILED_GROUP: &str =
+    "closed: the merge queue dropped the pull request (failed_checks): test failure";
+
 /// S9.3: a gate resumed after an ask does not ask again for the drop it already reported.
 #[test]
 fn a_gate_resumed_after_an_ask_arms_afresh() {
     let w = world();
     let notes = [
-        arming(&w.r, "none"),
-        armed(&w.r, "E1"),
-        "closed: the merge queue dropped the pull request (failed_checks): test failure".to_owned(),
+        (1, arming(&w.r, "none")),
+        (1, armed(&w.r, "E1")),
+        (1, FAILED_GROUP.to_owned()),
     ];
     let mut c = arms(&w, 1);
     c[0].1 = vec![
@@ -1259,7 +1288,7 @@ fn a_gate_resumed_after_an_ask_arms_afresh() {
     ];
     c[3].1 = vec![entered("E2")];
     c.extend(group_jobs("failure"));
-    let s = ship(&w, &notes, &calls(&c));
+    let s = ship_gate(&w, gate(&notes, &[1]), &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(s.notes[0], arming(&w.r, "M1"));
     assert_eq!(
@@ -1327,6 +1356,316 @@ fn checks_still_running_when_time_runs_out_end_in_an_ask() {
     let s = ship(&w, &[], &c);
     s.asked("two hours ran out");
     assert_eq!(w.count(&enqueue(&w.r)), 0);
+}
+
+/// Review 2's S2: a closing note whose ask the API never applied (the pass killed between
+/// them, or the ask refused) closes nothing. The next claim still sees the drop and files the
+/// failed-ship bug, and arms nothing, the checks green or not.
+#[test]
+fn a_closing_note_whose_ask_never_landed_leaves_the_drop_open() {
+    let w = world();
+    let notes = [
+        (1, arming(&w.r, "none")),
+        (1, armed(&w.r, "E1")),
+        (1, FAILED_GROUP.to_owned()),
+    ];
+    let mut c = arms(&w, 1);
+    c[0].1 = vec![ok(dropped(&w.r, "M1"))];
+    c.extend(group_jobs("failure"));
+    let s = ship_gate(&w, gate(&notes, &[]), &calls(&c));
+    s.asked("dropped the pull request (failed_checks): test failure");
+    assert_eq!(writes(&w), [group_runs(), QUEUE_RUN.to_owned()]);
+}
+
+/// S2 with the same words closing two claims: only the first one's ask was applied, so the
+/// second claim's drop is still open, and it is asked about again.
+#[test]
+fn a_closing_note_counts_by_the_claim_whose_ask_was_applied() {
+    let w = world();
+    let notes = [
+        (1, arming(&w.r, "none")),
+        (1, armed(&w.r, "E1")),
+        (1, FAILED_GROUP.to_owned()),
+        (2, arming(&w.r, "M1")),
+        (2, armed(&w.r, "E2")),
+        (2, FAILED_GROUP.to_owned()),
+    ];
+    let mut c = arms(&w, 1);
+    c[0].1 = vec![ok(dropped(&w.r, "M2"))];
+    c.extend(group_jobs("failure"));
+    let s = ship_gate(&w, gate(&notes, &[1]), &calls(&c));
+    s.asked("test failure");
+    assert_eq!(w.count(&enqueue(&w.r)), 0);
+}
+
+/// Review 2's S1: the entry a killed pass made before its "armed" note is recognised on a
+/// moved head, and the dequeue fails. The "taking" note names it, so it stays the script's:
+/// step 8 tries once more, and the ask names the live entry. Never a `fix` over it.
+#[test]
+fn an_entry_the_script_set_out_to_take_out_stays_its_own_when_the_dequeue_fails() {
+    let w = world();
+    let mine = set(
+        pr(&w.merge),
+        "mergeQueueEntry",
+        entry("E1", "shipper", &w.r),
+    );
+    let c = [
+        (READ, vec![ok(mine)]),
+        (DEQUEUE, vec![refused(1, "HTTP 502: Bad Gateway")]),
+    ];
+    let s = ship(&w, &[arming(&w.r, "none")], &c);
+    s.asked("could not take its entry E1 out of the queue");
+    assert!(
+        s.report.1["reason"]
+            .as_str()
+            .unwrap()
+            .contains("queue entry E1")
+    );
+    assert_eq!(w.count(DEQUEUE), 2);
+    assert!(
+        s.notes
+            .contains(&"taking entry E1 out of the merge queue".to_owned())
+    );
+}
+
+/// S1, killed just after the "taking" note: the next pass reads that note as ownership.
+#[test]
+fn a_taking_note_left_by_a_killed_pass_names_the_scripts_entry() {
+    let w = world();
+    let notes = [
+        arming(&w.r, "none"),
+        "taking entry E1 out of the merge queue".to_owned(),
+    ];
+    let mine = set(
+        pr(&w.merge),
+        "mergeQueueEntry",
+        entry("E1", "shipper", &w.r),
+    );
+    let c = [(READ, vec![ok(mine)]), (DEQUEUE, vec![ok(json!({}))])];
+    let s = ship(&w, &notes, &c);
+    s.fixed("took its entry E1 out of the queue");
+    assert_eq!(w.count(DEQUEUE), 1);
+}
+
+/// S1's other ends: the dequeue's reply lost with the entry gone, and someone else's entry in
+/// its place after it. Both are the moved head's `fix`, and the other entry is left.
+#[test]
+fn after_a_failed_dequeue_a_gone_or_foreign_entry_is_the_moved_heads_fix() {
+    for foreign in [false, true] {
+        let w = world();
+        let then = match foreign {
+            true => set(
+                pr(&w.merge),
+                "mergeQueueEntry",
+                entry("E2", "someone", &w.merge),
+            ),
+            false => pr(&w.merge),
+        };
+        let mine = set(
+            pr(&w.merge),
+            "mergeQueueEntry",
+            entry("E1", "shipper", &w.r),
+        );
+        let c = [
+            (READ, vec![ok(mine), ok(then)]),
+            (DEQUEUE, vec![refused(1, "HTTP 502: Bad Gateway")]),
+        ];
+        let s = ship(&w, &[arming(&w.r, "none")], &c);
+        s.fixed("the branch changed after review");
+        assert_eq!(w.count(DEQUEUE), 1);
+    }
+}
+
+/// S1 in step 8: the enqueue's reply is lost, and step 8's read shows the entry on a moved
+/// head. It is taken out after its note; that dequeue fails, and the read back still shows
+/// it: an ask naming it, not a `fix`.
+#[test]
+fn step_8_keeps_the_entry_it_set_out_to_take_out() {
+    let w = world();
+    let mine = set(
+        pr(&w.merge),
+        "mergeQueueEntry",
+        entry("E1", "shipper", &w.r),
+    );
+    let mut c = arms(&w, 0);
+    c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(pr(&w.r)), ok(mine)];
+    c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
+    c.push((
+        DEQUEUE.to_owned(),
+        vec![refused(1, "HTTP 502: Bad Gateway")],
+    ));
+    let s = ship(&w, &[], &calls(&c));
+    s.asked("could not take its entry E1 out of the queue");
+    assert!(
+        s.report.1["reason"]
+            .as_str()
+            .unwrap()
+            .contains("queue entry E1")
+    );
+    assert_eq!((w.count(&enqueue(&w.r)), w.count(DEQUEUE)), (1, 1));
+}
+
+/// Review 2's S3: an enqueue's reply is lost, the read after it shows nothing, and the checks
+/// would read pending then green. No ordinary wait accounts for the first enqueue: step 8
+/// asks, with one enqueue in all.
+#[test]
+fn a_lost_enqueue_is_not_followed_by_a_second_however_the_checks_read() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    c[0].1 = vec![ok(pr(&w.r))];
+    c[1].1 = vec![passed(), check("IN_PROGRESS", "pending", 9), passed()];
+    c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway"), entered("E2")];
+    let s = ship(&w, &[], &calls(&c));
+    s.asked("the enqueue failed");
+    assert_eq!(w.count(&enqueue(&w.r)), 1);
+    assert_eq!(w.count(CHECKS), 1);
+}
+
+/// S3: a removal the read after a lost enqueue shows is evidence the enqueue landed, and the
+/// retry rules decide what follows: a required timeout buys the head's one new entry.
+#[test]
+fn a_lost_enqueue_accounted_for_by_its_removal_spends_the_retry() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1 = vec![
+        ok(pr(&w.r)),
+        ok(pr(&w.r)),
+        ok(dropped(&w.r, "M1")),
+        ok(dropped(&w.r, "M1")),
+        ok(queued(&w.r, "E2")),
+        ok(merged(&w.r, &w.merge)),
+    ];
+    c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway"), entered("E2")];
+    c.extend(group_jobs("timed_out"));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(&enqueue(&w.r)), 2);
+    let retry = format!("retry used for {}: entry unnamed dropped, removal M1", w.r);
+    assert_eq!(
+        s.notes,
+        [
+            arming(&w.r, "none"),
+            retry,
+            arming(&w.r, "M1"),
+            armed(&w.r, "E2")
+        ]
+    );
+}
+
+/// Review 2's S4: the read after green checks decides on all it holds. A conflict, a queue
+/// turned off, a removal by a person, a moved head or someone's entry in it: no status, no
+/// re-run and no enqueue, and the ending that read calls for.
+#[test]
+fn the_read_after_green_checks_decides_on_every_field() {
+    for case in ["conflict", "no queue", "removal", "moved", "entry"] {
+        let w = world();
+        let then = match case {
+            "conflict" => set(pr(&w.r), "mergeable", json!("CONFLICTING")),
+            "no queue" => set(pr(&w.r), "isMergeQueueEnabled", json!(false)),
+            "removal" => removed(&w.r, "M9", None, "someone"),
+            "moved" => pr(&w.merge),
+            _ => set(pr(&w.r), "mergeQueueEntry", entry("E9", "someone", &w.r)),
+        };
+        let mut c = arms(&w, 0);
+        c[0].1 = vec![ok(pr(&w.r)), ok(then)];
+        let s = ship(&w, &[arming(&w.r, "none")], &calls(&c));
+        match case {
+            "conflict" => s.fixed("conflicts with the base"),
+            "no queue" => s.released("has no merge queue"),
+            "removal" => s.asked("by someone"),
+            "moved" => s.fixed("the branch changed after review"),
+            _ => s.asked("which this script did not make"),
+        }
+        assert!(writes(&w).is_empty(), "{case}: {:?}", writes(&w));
+    }
+}
+
+/// S4 and case table 1r's S8.3: step 8's read back after its dequeue decides too. A merge that
+/// proves is accepted, one that differs is asked about with both commits, a close is a `fix`,
+/// and a refused login gives the claim back; nothing is written after the dequeue.
+#[test]
+fn step_8s_read_after_its_dequeue_decides_on_every_field() {
+    for case in ["merged", "differs", "closed", "login"] {
+        let w = world();
+        let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
+        let moved = set(
+            pr(&w.merge),
+            "mergeQueueEntry",
+            entry("E1", "shipper", &w.r),
+        );
+        let back = match case {
+            "merged" => ok(merged(&w.r, &w.merge)),
+            "differs" => ok(merged(&w.r, &w.other)),
+            "closed" => ok(set(pr(&w.merge), "state", json!("CLOSED"))),
+            _ => refused(1, "HTTP 401: Bad credentials"),
+        };
+        let c = [
+            (
+                READ,
+                vec![ok(moved.clone()), ok(moved.clone()), ok(moved), back],
+            ),
+            (
+                DEQUEUE,
+                vec![refused(1, "HTTP 502: Bad Gateway"), ok(json!({}))],
+            ),
+        ];
+        let s = ship(&w, &notes, &c);
+        match case {
+            "merged" => s.accepted(&w.merge),
+            "differs" => s.asked("its tree is not the reviewed head"),
+            "closed" => s.fixed("closed without a merge"),
+            _ => s.released("refused gh's login"),
+        }
+        assert_eq!(writes(&w), [DEQUEUE, DEQUEUE], "{case}");
+    }
+}
+
+/// The runs of the group the queue built at `GROUP`, holding `jobs`.
+fn group_of(jobs: Value) -> [(String, Vec<Value>); 2] {
+    [
+        (group_runs(), vec![ok(json!([{"databaseId": 555}]))]),
+        (QUEUE_RUN.to_owned(), vec![ok(json!({ "jobs": jobs }))]),
+    ]
+}
+
+/// Review 2's S5: a queue's `failed_checks` removal buys the retry only on a required job that
+/// timed out or was cancelled, with no required job failed. With no required check, an
+/// optional job is no evidence; neither is an optional job beside a required one that passed.
+#[test]
+fn only_a_required_jobs_timeout_buys_the_queue_retry() {
+    let none_required = refused(1, "no required checks reported on the 'card' branch");
+    let job = |name: &str, how: &str| json!({"name": name, "conclusion": how});
+    for (checks, jobs, says) in [
+        (
+            none_required,
+            json!([job("lint", "cancelled")]),
+            "no required check of its group ended so",
+        ),
+        (
+            passed(),
+            json!([job("test", "success"), job("lint", "timed_out")]),
+            "no required check of its group ended so",
+        ),
+        (
+            passed(),
+            json!([job("test", "failure"), job("test", "timed_out")]),
+            "test failure",
+        ),
+    ] {
+        let w = world();
+        let mut c = arms(&w, 0);
+        c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(dropped(&w.r, "M1"))];
+        c[1].1 = vec![checks];
+        c.extend(group_of(jobs));
+        let s = ship(&w, &[], &calls(&c));
+        s.asked(says);
+        assert_eq!(w.count(&enqueue(&w.r)), 1, "{says}");
+        assert!(
+            !s.notes.iter().any(|n| n.starts_with("retry")),
+            "{:?}",
+            s.notes
+        );
+    }
 }
 
 /// A start on `lane` `ago` seconds back, with its launch.

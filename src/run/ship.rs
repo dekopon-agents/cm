@@ -122,8 +122,10 @@ enum Note<'a> {
         head: &'a str,
         what: &'a str,
     },
-    /// Before a dequeue.
-    Taking,
+    /// Before a dequeue, naming the entry: the script's from then on, whatever comes after.
+    Taking {
+        entry: &'a str,
+    },
     /// Before every ask, so the next claim of the gate starts with nothing open.
     Closed,
     Other,
@@ -135,6 +137,7 @@ const ARMED: &str = "armed the merge queue for ";
 const RETRY: &str = "retry used for ";
 const RERAN: &str = "rerun of runs ";
 const TAKING: &str = "taking entry ";
+const OUT: &str = " out of the merge queue";
 const CLOSING: &str = "closed: ";
 
 fn note(text: &str) -> Note<'_> {
@@ -148,10 +151,12 @@ fn note(text: &str) -> Note<'_> {
     if let Some((head, what)) = split(RETRY, ": ") {
         return Note::Retry { head, what };
     }
-    match () {
-        () if text.starts_with(TAKING) => Note::Taking,
-        () if text.starts_with(CLOSING) => Note::Closed,
-        () => Note::Other,
+    if let Some((entry, _)) = split(TAKING, OUT) {
+        return Note::Taking { entry };
+    }
+    match text.starts_with(CLOSING) {
+        true => Note::Closed,
+        false => Note::Other,
     }
 }
 
@@ -177,9 +182,10 @@ enum Checks {
     Failed(String),
 }
 
-/// Whether the entry the queue holds is this script's: named by an "armed" note, or made by
-/// the account `gh` is signed in as while the newest note is an "arming" for `R`, which the
-/// script writes only after a read that showed no entry.
+/// Whether the entry the queue holds is this script's: named by a note, "armed" or "taking",
+/// so the set of its entries only grows; or made by the account `gh` is signed in as while
+/// the newest note is an "arming" for `R`, which the script writes only after a read that
+/// showed no entry, and which the next note it writes then names.
 enum Whose {
     Noted,
     Unnoted,
@@ -204,8 +210,8 @@ enum Next {
     Checks,
 }
 
-/// How a minute ended: the report, a wait, a forge write that failed or got no reply, or a
-/// fresh read to decide on at once.
+/// How a minute ended: the report, a wait, an enqueue or a dequeue that failed or got no
+/// reply, or a fresh read to decide on at once.
 enum Flow {
     End(End),
     Wait,
@@ -221,14 +227,13 @@ pub struct Pass<'a> {
     notes: Vec<String>,
     deadline: Instant,
     minute: Duration,
-    /// Set for the read after a failed forge write: a decision that calls for another forge
-    /// write then goes to step 8 with this.
-    failed: Option<String>,
 }
 
 impl<'a> Pass<'a> {
     /// Reads the gate card's own notes from earlier passes. The two hours start here, on a
-    /// clock that does not jump when the machine sleeps.
+    /// clock that does not jump when the machine sleeps. A closing note stands only for an ask
+    /// the card's history shows applied, from the claim that wrote it: a pass killed between
+    /// the two, or an ask the API never took, leaves what it closed open.
     pub async fn start(
         epoch: &'a Id,
         held: &'a Held,
@@ -239,6 +244,17 @@ impl<'a> Pass<'a> {
         let minute = minute();
         let deadline = Instant::now() + minute * 120;
         let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card)?;
+        let asked: Vec<u64> = (view.history.iter())
+            .filter_map(|row| match &row.event {
+                Some(types::EventView::AskView(ask)) if ask.card.eq_ignore_ascii_case(card) => {
+                    Some(ask.generation)
+                }
+                _ => None,
+            })
+            .collect();
+        let notes = view.detail.notes.into_iter();
+        let notes = notes
+            .filter(|n| !matches!(note(&n.note), Note::Closed) || asked.contains(&n.generation));
         Ok(Self {
             epoch,
             held,
@@ -248,10 +264,9 @@ impl<'a> Pass<'a> {
                 number: named.number,
             },
             reviewed: named.reviewed,
-            notes: view.detail.notes.into_iter().map(|n| n.note).collect(),
+            notes: notes.map(|n| n.note).collect(),
             deadline,
             minute,
-            failed: None,
         })
     }
 
@@ -349,15 +364,11 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// A forge write that is not harmless to repeat, made once. On the read after a failed
-    /// write the script makes none: it goes to step 8.
+    /// A forge write that is not harmless to repeat, made once.
     fn write<T>(
         &self,
         call: impl Fn(&Forge<'a>) -> Result<T, Failed>,
     ) -> Result<Result<T, String>, Halt> {
-        if let Some(why) = &self.failed {
-            return Err(Halt::Out(why.clone()));
-        }
         match call(&self.forge) {
             Ok(answer) => Ok(Ok(answer)),
             Err(Failed::Other(why)) => Ok(Err(why)),
@@ -367,19 +378,20 @@ impl<'a> Pass<'a> {
 
     async fn steps(&mut self) -> Result<End, Halt> {
         let mut pull = self.patient(Forge::pull).await?;
+        let mut failed = None;
         loop {
-            match self.step(pull).await? {
+            match self.step(pull, failed.take()).await? {
                 Flow::End(end) => return Ok(end),
                 Flow::Decide(read) => {
                     pull = *read;
                     continue;
                 }
                 Flow::Failed(why) => {
-                    self.failed = Some(why);
+                    failed = Some(why);
                     pull = self.patient(Forge::pull).await?;
                     continue;
                 }
-                Flow::Wait => self.failed = None,
+                Flow::Wait => {}
             }
             if !self.wait().await {
                 return Err(Halt::Out("two hours ran out".to_owned()));
@@ -388,9 +400,16 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// Takes the step the notes and this read call for.
-    async fn step(&mut self, pull: Pull) -> Result<Flow, Halt> {
-        Ok(match self.decide(&pull) {
+    /// Takes the step the notes and this read call for. On the read after a failed enqueue or
+    /// dequeue, only evidence about that write goes on: an entry, a removal, a merge, a close
+    /// or a moved head. A read that calls for another forge write shows nothing that accounts
+    /// for the first, and step 8 asks; so does one more dequeue, which step 8 makes itself.
+    async fn step(&mut self, pull: Pull, failed: Option<String>) -> Result<Flow, Halt> {
+        let next = self.decide(&pull);
+        if let (Some(why), Next::Checks | Next::TakeOut(_)) = (failed, &next) {
+            return Err(Halt::Out(why));
+        }
+        Ok(match next {
             Next::End(end) => Flow::End(end),
             Next::Accept => match self.accept(&pull) {
                 Ok(end) => Flow::End(end),
@@ -463,7 +482,11 @@ impl<'a> Pass<'a> {
     }
 
     fn whose(&self, entry: &Entry, viewer: &str) -> Whose {
-        let named = |n: &String| matches!(note(n), Note::Armed { head, entry: e } if head == self.head() && e == entry.id);
+        let named = |n: &String| match note(n) {
+            Note::Armed { head, entry: e } => head == self.head() && e == entry.id,
+            Note::Taking { entry: e } => e == entry.id,
+            _ => false,
+        };
         if self.notes.iter().any(named) {
             return Whose::Noted;
         }
@@ -484,7 +507,7 @@ impl<'a> Pass<'a> {
             .actor
             .as_ref()
             .map_or("no actor", |a| a.login.as_str());
-        if since.iter().any(|n| matches!(note(n), Note::Taking)) {
+        if since.iter().any(|n| matches!(note(n), Note::Taking { .. })) {
             return Next::End(End::Ask(format!(
                 "this script took its entry out of the merge queue ({reason}, by {actor})"
             )));
@@ -513,14 +536,12 @@ impl<'a> Pass<'a> {
 
     /// Step 6: the queue removed the entry for its checks. A required job of its group that
     /// timed out or was cancelled, with none failed, buys the head's one retry: a new entry.
+    /// With no required check named, no job is evidence of one, and the drop is an ask.
     async fn group(&mut self, removal: &str, commit: &str) -> Result<Flow, Halt> {
         let required = self.patient(Forge::checks).await?;
         let required: Vec<String> = required.into_iter().map(|c| c.name).collect();
         let jobs = self.patient(|f| f.group_jobs(commit)).await?;
-        let jobs: Vec<_> = jobs
-            .iter()
-            .filter(|j| required.is_empty() || required.contains(&j.name))
-            .collect();
+        let jobs: Vec<_> = jobs.iter().filter(|j| required.contains(&j.name)).collect();
         let ended = |how: &[&str]| {
             jobs.iter()
                 .find(|j| how.contains(&j.conclusion.as_deref().unwrap_or_default()))
@@ -559,8 +580,9 @@ impl<'a> Pass<'a> {
         ))))
     }
 
-    /// Step 4, then step 5: the required checks on `R`, read again with the pull request so
-    /// they are `R`'s, then the arm, the one re-run, or an ask.
+    /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so
+    /// they are `R`'s; then the arm, the one re-run, or an ask. That read decides on all it
+    /// holds, as any read does, and the checks count only when it still calls for them.
     async fn checks(&mut self) -> Result<Flow, Halt> {
         let checks = classify(&self.patient(Forge::checks).await?);
         let ran = self.retry().and_then(|what| what.strip_prefix(RERAN));
@@ -580,8 +602,7 @@ impl<'a> Pass<'a> {
             _ => {}
         }
         let pull = self.patient(Forge::pull).await?;
-        let open = pull.state == State::Open && pull.merge_queue_entry.is_none();
-        if !open || pull.head_ref_oid != self.head() {
+        if !matches!(self.decide(&pull), Next::Checks) {
             return Ok(Flow::Decide(Box::new(pull)));
         }
         let ask = |why: String| Ok(Flow::End(End::Ask(why)));
@@ -593,17 +614,13 @@ impl<'a> Pass<'a> {
                 runs.sort_unstable();
                 runs.dedup();
                 let what = format!("{RERAN}{}, jobs {}", runs.join(" "), jobs.join(" "));
-                // After a failed write, no retry is spent on a re-run that will not be made.
-                if let Some(why) = &self.failed {
-                    return Err(Halt::Out(why.clone()));
-                }
                 self.note(format!("{RETRY}{}: {what}", self.reviewed))
                     .await?;
+                // The note spends the retry, so no re-run is made twice; whether this one
+                // landed, the jobs' ids say, and the same ids still shown are waited out.
                 for run in runs {
                     if let Err(why) = self.write(|f| f.rerun(run))? {
-                        return Ok(Flow::Failed(format!(
-                            "the re-run of run {run} failed: {why}"
-                        )));
+                        eprintln!("cm run: ship: the re-run of run {run} failed: {why}");
                     }
                 }
                 Ok(Flow::Wait)
@@ -640,8 +657,7 @@ impl<'a> Pass<'a> {
 
     /// Takes this script's entry out of the queue, after a note naming it.
     async fn take_out(&mut self, pull: &Pull, entry: &str) -> Result<Result<(), String>, Halt> {
-        self.note(format!("{TAKING}{entry} out of the merge queue"))
-            .await?;
+        self.note(format!("{TAKING}{entry}{OUT}")).await?;
         Ok(self
             .write(|f| f.dequeue(&pull.id))?
             .map_err(|why| format!("the dequeue of entry {entry} failed: {why}")))
@@ -705,10 +721,9 @@ impl<'a> Pass<'a> {
     }
 
     /// Step 8, reached when time runs out or a failed write leaves nothing decisive. The last
-    /// read decides like any other; then it takes out only this script's own entry, reads the
-    /// pull request back and asks. The closing note is written by `run`.
+    /// read decides like any other; then it takes out only this script's own entry, and the
+    /// read back decides again, with no write after it. The closing note is written by `run`.
     async fn out(&mut self, why: String) -> Result<End, Halt> {
-        self.failed = None;
         let pull = match self.forge.pull() {
             Ok(pull) => pull,
             Err(Failed::Other(read)) => {
@@ -718,14 +733,8 @@ impl<'a> Pass<'a> {
             }
             Err(auth) => return Err(auth.into()),
         };
-        match self.decide(&pull) {
-            Next::End(end) => return Ok(end),
-            Next::Accept => {
-                return Ok(self.accept(&pull).unwrap_or_else(|read| {
-                    End::Ask(format!("{why}; the merge could not be read: {read}"))
-                }));
-            }
-            _ => {}
+        if let Some(end) = self.ending(&pull, &why) {
+            return Ok(end);
         }
         let mine = pull
             .merge_queue_entry
@@ -747,10 +756,24 @@ impl<'a> Pass<'a> {
             }
             Err(auth) => return Err(auth.into()),
         };
-        if let Next::End(End::Fix(fix)) = self.decide(&back) {
-            return Ok(End::Fix(format!("{fix}; {took}")));
+        Ok(match self.ending(&back, &why) {
+            Some(End::Fix(fix)) => End::Fix(format!("{fix}; {took}")),
+            Some(End::Ask(ask)) => End::Ask(format!("{why}; {took}; {ask}")),
+            Some(end) => end,
+            None => End::Ask(format!("{why}; {took}; {}", back.described())),
+        })
+    }
+
+    /// What a read in step 8 ends in by itself: the ending it decides, or its merge proved or
+    /// asked about. Any other decision belongs to the minutes step 8 does not reopen.
+    fn ending(&self, pull: &Pull, why: &str) -> Option<End> {
+        match self.decide(pull) {
+            Next::End(end) => Some(end),
+            Next::Accept => Some(self.accept(pull).unwrap_or_else(|read| {
+                End::Ask(format!("{why}; the merge could not be read: {read}"))
+            })),
+            _ => None,
         }
-        Ok(End::Ask(format!("{why}; {took}; {}", back.described())))
     }
 }
 
