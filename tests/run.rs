@@ -2196,6 +2196,38 @@ fn a_forge_answer_with_an_array_for_an_object_reads_as_no_answer() {
     assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
 
+/// Review 7's R7-1, the forge: serde reads a one-key object holding `null` as the unit variant
+/// it names, so a resumed pass whose read gives the state `{"MERGED":null}` read it as merged
+/// and accepted. It does not write back as given, so it is no answer: nothing is accepted or
+/// armed on it, and the two hours end in an ask that says why.
+#[test]
+fn a_forge_answer_with_a_word_written_as_an_object_reads_as_no_answer() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    let state = json!({"MERGED": null});
+    c[0].1 = vec![ok(set(merged(&w.r, &w.merge), "state", state))];
+    let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
+    let s = ship(&w, &notes, &calls(&c));
+    s.asked("$.data.repository.pullRequest.state is an object where a string belongs");
+    assert_eq!(w.count(&enqueue(&w.r)), 0);
+}
+
+/// The forge's answers are GitHub's, which may carry keys cm does not ask for, as GraphQL's
+/// top-level `extensions`: those are skipped, and every key cm reads still writes back.
+#[test]
+fn a_forge_answer_with_keys_cm_does_not_read_is_read() {
+    let w = world();
+    let mut c = arms(&w, 2);
+    let mut read = set(
+        merged(&w.r, &w.merge),
+        "updatedAt",
+        json!("2026-12-09T00:00:00Z"),
+    );
+    read["extensions"] = json!({"warnings": []});
+    *c[0].1.last_mut().unwrap() = ok(read);
+    ship(&w, &[], &calls(&c)).accepted(&w.merge);
+}
+
 /// Review 6's R6-2. The enqueue's reply is lost and no read in the pass shows an entry, so
 /// step 8 asks; that read settles nothing, and the arming note stays open. The entry then
 /// shows and the queue drops it. Whether the resumed gate first sees it live or already

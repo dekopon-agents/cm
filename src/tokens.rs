@@ -453,6 +453,26 @@ mod tests {
         }
     }
 
+    /// Review 7's R7-1: a validly signed token whose scope is written as a one-key object,
+    /// the form serde reads as the unit variant it names, does not verify.
+    #[test]
+    fn a_token_with_a_word_written_as_an_object_does_not_verify() {
+        use ed25519_dalek::Signer;
+        let part = |text: &str| URL_SAFE_NO_PAD.encode(text);
+        let signed = format!(
+            "{}.{}",
+            part(r#"{"alg":"EdDSA","typ":"JWT"}"#),
+            part(r#"{"scope":{"read":null},"sub":"tester","exp":10}"#)
+        );
+        let signature = key(7).sign(signed.as_bytes()).to_bytes();
+        let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature));
+        let refused = verified(&key(7), &token).err().unwrap_or_default();
+        assert!(
+            refused.contains("$.scope is an object where a string belongs"),
+            "{refused:?}"
+        );
+    }
+
     #[test]
     fn durations() {
         assert_eq!(seconds("30m"), Ok(1800));

@@ -210,7 +210,7 @@ pub struct Forge<'a> {
 }
 
 fn read<T: DeserializeOwned + Serialize>(text: &str, what: &str) -> Result<T, Failed> {
-    crate::strict::from_slice(text.as_bytes())
+    crate::strict::subset(text.as_bytes())
         .map_err(|e| Failed::Other(format!("{what} answered what does not read: {e}")))
 }
 

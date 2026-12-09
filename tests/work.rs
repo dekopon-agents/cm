@@ -1876,6 +1876,40 @@ fn a_result_written_as_an_array_is_no_result() {
     }
 }
 
+/// Review 7's R7-1, class H: serde reads a one-key object holding `null` as the unit variant
+/// it names, so `{"accept":null}` read as `accept`. A result whose word is written that way
+/// does not write back as given, so the claim is given back and nothing is posted for it.
+#[test]
+fn a_word_written_as_an_object_is_no_result() {
+    for (lane, kind, result) in [
+        (
+            "review",
+            "review",
+            r#"{"verdict":{"accept":null},"findings":[]}"#,
+        ),
+        ("triage", "bug", r#"{"result":{"resume":null},"ask":null}"#),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), lane, FILES);
+        let api = api(reply(kind, "claim-1", &base, FAR), |_, _| None);
+        let script = format!("printf '%s' '{result}' > .cm/result.json");
+        let out = run((&api.url, &tokens), &work, lane, &[], &script, &[], None);
+        assert!(out.status.success(), "{result}: {:?}", text(&out));
+        let sent = results(&api);
+        let paths: Vec<&str> = sent.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["/v1/epochs/demo/claims/claim-1/release"],
+            "{result}"
+        );
+        let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
+        assert!(
+            reason.contains("is an object where a string belongs"),
+            "{result}: {reason}"
+        );
+    }
+}
+
 /// A review gate's report kept unsent, and the kept file's text.
 fn kept_verdict(dir: &Path) -> (PathBuf, PathBuf, String) {
     let (work, tokens, base) = scene(dir, "review", FILES);
@@ -1947,6 +1981,63 @@ fn an_answer_written_as_an_array_is_no_answer() {
         );
         assert!(
             text(&out).1.contains("is an array where an object belongs"),
+            "{row}: {:?}",
+            text(&out)
+        );
+        assert!(work.join(".cm/unsent.json").exists(), "{row}");
+    }
+}
+
+/// Review 7's R7-1, `.cm/unsent.json`: a kept report whose signer, or whose verdict inside the
+/// report, is written as a one-key object is refused and kept, and nothing is sent for it.
+#[test]
+fn a_kept_report_with_a_word_written_as_an_object_is_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, kept) = kept_verdict(dir.path());
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    let signer = kept["signer"].as_str().unwrap().to_owned();
+    let mut by_signer = kept.clone();
+    by_signer["signer"] = json!({ signer: null });
+    let mut by_verdict = kept.clone();
+    by_verdict["report"]["body"]["verdict"] = json!({"accept": null});
+    for (row, file) in [("signer", by_signer), ("verdict", by_verdict)] {
+        std::fs::write(work.join(".cm/unsent.json"), file.to_string()).unwrap();
+        let api = StandIn::start(|_, _| (200, receipt("judged")));
+        let out = resend(&api.url, &tokens, &work);
+        assert!(!out.status.success(), "{row}: {:?}", text(&out));
+        assert!(
+            text(&out).1.contains("is an object where a string belongs"),
+            "{row}: {:?}",
+            text(&out)
+        );
+        assert!(api.requests().is_empty(), "{row}");
+        assert!(work.join(".cm/unsent.json").exists(), "{row}");
+    }
+}
+
+/// Review 7's R7-1, the API's answers through the generated client: a receipt whose verdict, or
+/// a refusal whose code, is written as a one-key object is no answer, so `--resend` keeps the
+/// report. serde would have taken the receipt and read the refusal as final.
+#[test]
+fn an_answer_with_a_word_written_as_an_object_is_no_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, kept) = kept_verdict(dir.path());
+    let closed = json!({"code": {"claim_closed": null}, "sentence": "the claim is closed",
+        "card": "card-1"});
+    let mut judged: Value = serde_json::from_str(&receipt("judged")).unwrap();
+    judged["receipt"]["verdict"] = json!({"accept": null});
+    for (row, status, answer) in [("receipt", 200, judged), ("refusal", 409, closed)] {
+        std::fs::write(work.join(".cm/unsent.json"), &kept).unwrap();
+        let api = StandIn::start(move |_, _| (status, answer.to_string()));
+        let out = resend(&api.url, &tokens, &work);
+        assert!(!out.status.success(), "{row}: {:?}", text(&out));
+        assert!(
+            last_line(&out).starts_with("unsent: "),
+            "{row}: {:?}",
+            text(&out)
+        );
+        assert!(
+            text(&out).1.contains("is an object where a string belongs"),
             "{row}: {:?}",
             text(&out)
         );

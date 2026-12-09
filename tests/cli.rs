@@ -3006,6 +3006,46 @@ fn a_claim_file_written_as_an_array_is_refused() {
     assert_eq!(api.requests().len(), 1, "the claim alone");
 }
 
+/// Review 7's R7-1, `.cm/claim.json`: a claim file whose card kind is written as a one-key
+/// object, the form serde reads as the unit variant it names, is refused, so no report is sent.
+#[test]
+fn a_claim_file_with_a_word_written_as_an_object_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let path = work.join(".cm/claim.json");
+    let mut file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let kind = file["card_kind"].as_str().unwrap().to_owned();
+    file["card_kind"] = serde_json::json!({ kind: null });
+    std::fs::write(&path, file.to_string()).unwrap();
+    let w = work.to_str().unwrap();
+    let args = [
+        "release",
+        "--worktree",
+        w,
+        "--launch",
+        "launch-1",
+        "--reason",
+        "r",
+    ];
+    let out = cm(&api.url, &tokens, &args);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out)
+            .1
+            .contains("$.card_kind is an object where a string belongs"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.requests().len(), 1, "the claim alone");
+}
+
 /// R16-2: the API took the claim while main was at M1 and cm died before writing the file;
 /// the card's earlier pull request then merged as M2. The repeated answer's client base is
 /// M1, the first request's tip, so M2 is beyond the floor and is submitted. A bug card's

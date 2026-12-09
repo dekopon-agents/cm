@@ -47,8 +47,8 @@ pub fn patience() -> Duration {
 
 tokio::task_local! {
     /// The body of the answer to the call [`call`] is making, kept by `exec`: the generated
-    /// client decodes it with serde alone, which reads an array into a struct, so `call`
-    /// checks what was decoded against it.
+    /// client decodes it with serde alone, which reads more than one form into a type, so
+    /// `call` requires what was decoded to write back as this body.
     static BODY: std::cell::RefCell<Vec<u8>>;
 }
 
@@ -115,8 +115,8 @@ impl std::fmt::Display for types::Problem {
     }
 }
 
-/// One call's answer, or the error it comes to. An answer or a refusal that holds an array
-/// where the document has an object is no answer.
+/// One call's answer, or the error it comes to. An answer or a refusal that does not write
+/// back as its body is no answer.
 pub async fn call<T: Serialize>(
     operation: &'static str,
     sent: impl Future<Output = Result<ResponseValue<T>, Sent<types::Problem>>>,
@@ -129,10 +129,10 @@ pub async fn call<T: Serialize>(
         why: e.to_string(),
     };
     match sent {
-        Ok(value) => crate::strict::objects(value.into_inner(), &given).map_err(unshaped),
+        Ok(value) => crate::strict::exact(value.into_inner(), &given).map_err(unshaped),
         Err(Sent::ErrorResponse(answer)) => {
             let status = answer.status();
-            let problem = crate::strict::objects(answer.into_inner(), &given).map_err(unshaped)?;
+            let problem = crate::strict::exact(answer.into_inner(), &given).map_err(unshaped)?;
             Err(match problem {
                 types::Problem::UpgradeRequired(p) => Error::Upgrade {
                     min: p.min_client,

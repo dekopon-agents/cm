@@ -2,10 +2,15 @@
 //! a union names no key. This walks an answer against the document itself and names
 //! the first key it does not know, with its path.
 //!
-//! serde also reads a JSON array into a struct by field order, so a decode that wants
-//! `{"verdict":"accept","findings":[]}` takes `["accept",[]]` as well. Every decode of JSON
-//! from outside cm goes through [`from_slice`], [`from_value`] or [`objects`], which refuse
-//! an array wherever what was read, written back, is an object.
+//! serde reads more than one form into a type: an array into a struct by field order
+//! (`["accept",[]]` for `{"verdict":"accept","findings":[]}`), and a one-key object holding
+//! `null` into a unit variant (`{"accept":null}` for `"accept"`). So every decode of JSON from
+//! outside cm writes what it read back to JSON and requires the value it was given, by value,
+//! so key order does not count (the service's exact read-back, ruling 172). An absent key and
+//! a `null` are the same value, as an `Option` reads both. [`from_slice`], [`from_value`] and
+//! [`exact`] also refuse a key the type does not read. [`subset`] is for writers cm does not
+//! control, `gh` and a worker's harness, which may add keys cm never reads; every key cm
+//! does read must still come back as it was given.
 
 use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
@@ -13,38 +18,67 @@ use serde_json::Value;
 
 use crate::api::DOCUMENT;
 
-/// `serde_json::from_slice`, refusing an array where `T` holds an object.
+/// `serde_json::from_slice`, refusing JSON that what was read does not write back.
 pub fn from_slice<T: DeserializeOwned + Serialize>(text: &[u8]) -> serde_json::Result<T> {
     let read = serde_json::from_slice(text)?;
-    objects(read, &serde_json::from_slice(text)?)
+    back(read, &serde_json::from_slice(text)?, false)
 }
 
-/// `serde_json::from_value`, refusing an array where `T` holds an object.
+/// [`from_slice`] for a writer that may add keys cm does not read.
+pub fn subset<T: DeserializeOwned + Serialize>(text: &[u8]) -> serde_json::Result<T> {
+    let read = serde_json::from_slice(text)?;
+    back(read, &serde_json::from_slice(text)?, true)
+}
+
+/// `serde_json::from_value`, refusing JSON that what was read does not write back.
 pub fn from_value<T: DeserializeOwned + Serialize>(given: Value) -> serde_json::Result<T> {
-    objects(T::deserialize(&given)?, &given)
+    back(T::deserialize(&given)?, &given, false)
 }
 
-/// `read`, unless `given`, the JSON it was read from, holds an array where `read` written back
-/// holds an object.
-pub fn objects<T: Serialize>(read: T, given: &Value) -> serde_json::Result<T> {
-    match array(&serde_json::to_value(&read)?, given, "$") {
-        Some(at) => Err(serde_json::Error::custom(format!(
-            "{at} is an array where an object belongs"
-        ))),
+/// `read`, when it writes back as `given`, the JSON it was read from.
+pub fn exact<T: Serialize>(read: T, given: &Value) -> serde_json::Result<T> {
+    back(read, given, false)
+}
+
+fn back<T: Serialize>(read: T, given: &Value, open: bool) -> serde_json::Result<T> {
+    match differs(&serde_json::to_value(&read)?, given, open, "$") {
+        Some(why) => Err(serde_json::Error::custom(why)),
         None => Ok(read),
     }
 }
 
-/// The first place `given` holds an array where `read` holds an object.
-fn array(read: &Value, given: &Value, at: &str) -> Option<String> {
+/// The first place `given` is not `read`; with `open`, a key only `given` has is skipped.
+fn differs(read: &Value, given: &Value, open: bool, at: &str) -> Option<String> {
+    let kind = |v: &Value| match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    };
     match (read, given) {
-        (Value::Object(_), Value::Array(_)) => Some(at.to_owned()),
-        (Value::Object(read), Value::Object(given)) => read
-            .iter()
-            .find_map(|(key, inner)| array(inner, given.get(key)?, &format!("{at}.{key}"))),
-        (Value::Array(read), Value::Array(given)) => (read.iter().zip(given).enumerate())
-            .find_map(|(i, (inner, given))| array(inner, given, &format!("{at}[{i}]"))),
-        _ => None,
+        (Value::Object(read), Value::Object(given)) => (given.keys())
+            .chain(read.keys().filter(|key| !given.contains_key(*key)))
+            .find_map(|key| match (read.get(key), given.get(key)) {
+                (None, Some(inner)) if open || inner.is_null() => None,
+                (None, Some(_)) => Some(format!("{at}.{key} is a key cm does not read")),
+                (r, g) => {
+                    let (r, g) = (r.unwrap_or(&Value::Null), g.unwrap_or(&Value::Null));
+                    differs(r, g, open, &format!("{at}.{key}"))
+                }
+            }),
+        (Value::Array(read), Value::Array(given)) if read.len() == given.len() => (read.iter())
+            .zip(given)
+            .enumerate()
+            .find_map(|(i, (read, given))| differs(read, given, open, &format!("{at}[{i}]"))),
+        _ if read == given => None,
+        _ if kind(read) == kind(given) => Some(format!("{at} does not read back as written")),
+        _ => Some(format!(
+            "{at} is {} where {} belongs",
+            kind(given),
+            kind(read)
+        )),
     }
 }
 
@@ -153,7 +187,56 @@ fn unknown(document: &Value, schema: &Value, value: &Value, at: &str, keys: &mut
 
 #[cfg(test)]
 mod tests {
-    use super::unknown_key;
+    use super::{from_slice, subset, unknown_key};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Deserialize, Serialize, Debug, PartialEq)]
+    #[serde(rename_all = "lowercase")]
+    enum Word {
+        Accept,
+        Fix,
+    }
+
+    /// No `deny_unknown_fields`, so only the read-back refuses a key it does not read.
+    #[derive(Deserialize, Serialize, Debug, PartialEq)]
+    struct Judged {
+        verdict: Word,
+        note: Option<String>,
+    }
+
+    /// Review 7's R7-1: the rule is the read-back, whatever lenient form serde takes.
+    #[test]
+    fn only_what_writes_back_as_given_is_read() {
+        let refused = |text: &str| {
+            from_slice::<Judged>(text.as_bytes())
+                .unwrap_err()
+                .to_string()
+        };
+        let accept = Judged {
+            verdict: Word::Accept,
+            note: None,
+        };
+        for text in [
+            r#"{"verdict":"accept"}"#,
+            r#"{"verdict":"accept","note":null}"#,
+        ] {
+            assert_eq!(
+                from_slice::<Judged>(text.as_bytes()).unwrap(),
+                accept,
+                "{text}"
+            );
+        }
+        let unit = r#"{"verdict":{"accept":null}}"#;
+        assert!(refused(unit).contains("$.verdict is an object where a string belongs"));
+        assert!(refused(r#"["accept",null]"#).contains("$ is an array where an object belongs"));
+        let extra = r#"{"verdict":"fix","by":"gh"}"#;
+        assert!(refused(extra).contains("$.by is a key cm does not read"));
+        assert_eq!(
+            subset::<Judged>(extra.as_bytes()).unwrap().verdict,
+            Word::Fix
+        );
+        assert!(subset::<Judged>(unit.as_bytes()).is_err());
+    }
 
     #[test]
     fn an_extra_key_is_named_with_its_path() {

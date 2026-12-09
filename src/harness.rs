@@ -164,7 +164,7 @@ fn usage(line: &[u8]) -> Option<Usage> {
         cached_input_tokens: u64,
         output_tokens: u64,
     }
-    let Line { usage } = crate::strict::from_slice(line).ok()?;
+    let Line { usage } = crate::strict::subset(line).ok()?;
     Some(Usage {
         input_tokens: usage.input_tokens,
         cached_input_tokens: usage.cached_input_tokens,

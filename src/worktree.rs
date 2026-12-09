@@ -653,7 +653,7 @@ struct Pull {
 const PULL_FIELDS: &str = "url,headRefOid,isCrossRepository,state";
 
 fn pulls<T: serde::de::DeserializeOwned + Serialize>(text: &str, args: &str) -> Result<T, Error> {
-    crate::strict::from_slice(text.as_bytes()).map_err(|e| Error::Tool {
+    crate::strict::subset(text.as_bytes()).map_err(|e| Error::Tool {
         command: format!("gh {args}"),
         why: format!("its answer does not read: {e}"),
     })
