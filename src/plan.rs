@@ -104,7 +104,7 @@ async fn resend_accept(
     id: &str,
     body: types::AcceptBody,
 ) -> Result<types::Registered, Error> {
-    api::patiently(api::PATIENCE, || {
+    api::patiently(|| {
         let admin = with(epoch, "admin")?;
         let (id, body) = (id.to_owned(), body.clone());
         Ok(async move { call!(admin, accept_revision, kind, &id, &body) })

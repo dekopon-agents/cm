@@ -30,8 +30,19 @@ pub const DOCUMENT: &str = include_str!("../openapi/cm-api.json");
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// How long a report that got no answer is sent again before it is kept as unsent.
-pub const PATIENCE: Duration = Duration::from_secs(30 * 60);
+/// How long a call that gets no answer is sent again: thirty minutes, after which a report is
+/// kept as unsent. Only a debug build, which the tests run, reads `CM_PATIENCE_SECONDS`, so a
+/// test reaches the end of it; a release build has no such setting.
+pub fn patience() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("CM_PATIENCE_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
+    Duration::from_secs(30 * 60)
+}
 
 /// A 5xx is the API failing, whatever its body: one that holds no `Problem`, as a
 /// gateway's empty or HTML page, is turned into the status error it is, so the call is
@@ -143,15 +154,15 @@ pub async fn call<T>(
     }
 }
 
-/// Sends the same call again while the API gives no answer or a 5xx, for up to
-/// `patience`. `attempt` builds the call afresh each time, so a token renewed meanwhile
+/// Sends the same call again while the API gives no answer or a 5xx, for up to the
+/// [`patience`]. `attempt` builds the call afresh each time, so a token renewed meanwhile
 /// is the one sent.
-pub async fn patiently<T, F, Fut>(patience: Duration, mut attempt: F) -> Result<T, Error>
+pub async fn patiently<T, F, Fut>(mut attempt: F) -> Result<T, Error>
 where
     F: FnMut() -> Result<Fut, Error>,
     Fut: Future<Output = Result<T, Error>>,
 {
-    let start = tokio::time::Instant::now();
+    let (start, patience) = (tokio::time::Instant::now(), patience());
     let mut wait = Duration::from_secs(1);
     loop {
         match attempt()?.await {

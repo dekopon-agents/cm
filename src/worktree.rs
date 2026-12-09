@@ -24,7 +24,8 @@ pub const CLAIM: &str = ".cm/claim.json";
 pub const UNSENT: &str = ".cm/unsent.json";
 pub const PACKET: &str = ".cm/packet.md";
 const SCHEMA: &str = ".cm/result.schema.json";
-const RESULT: &str = ".cm/result.json";
+pub const RESULT: &str = ".cm/result.json";
+pub const OUTPUT: &str = ".cm/output.jsonl";
 
 /// The claim a worktree holds: what cm itself knows (the epoch, lane and launch, the reap
 /// paths, main's tip when it claimed, and the caller's word that the repository takes no
@@ -184,18 +185,25 @@ pub fn reapable(dir: &Path, path: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// No report is waiting in the worktree to be sent: until it is, nothing else is claimed or
+/// reported there.
+pub fn waiting(dir: &Path) -> Result<(), Error> {
+    let unsent = dir.join(UNSENT);
+    match unsent.exists() {
+        false => Ok(()),
+        true => Err(Error::Input(format!(
+            "{} holds a report that never reached the API: send it with `cm work --resend --worktree {}` first",
+            unsent.display(),
+            dir.display()
+        ))),
+    }
+}
+
 /// Before anything is claimed: the worktree is a checkout's top, no report is waiting to
 /// be sent, and every reap path meets the rules.
 pub fn ready(dir: &Path, reap: &[String]) -> Result<(), Error> {
     crate::git::top(dir)?;
-    let unsent = dir.join(UNSENT);
-    if unsent.exists() {
-        return Err(Error::Input(format!(
-            "{} holds a report that never reached the API: send it with `cm work --resend --worktree {}` first",
-            unsent.display(),
-            dir.display()
-        )));
-    }
+    waiting(dir)?;
     reap.iter().try_for_each(|path| reapable(dir, path))
 }
 
@@ -458,26 +466,6 @@ fn detach(dir: &Path, commit: &Oid, scratch: bool) -> Result<(), Error> {
     }
 }
 
-/// The JSON Schema of the result a kind of card reports.
-fn schema(kind: CardKind) -> serde_json::Value {
-    let summary = serde_json::json!({"type": "object", "additionalProperties": false,
-        "required": ["summary"], "properties": {"summary": {"type": "string"}}});
-    let ask = serde_json::json!({"type": "object", "additionalProperties": false,
-        "required": ["ask"], "properties": {"ask": {"type": "string"}}});
-    let verdict = serde_json::json!({"type": "object", "additionalProperties": false,
-        "required": ["verdict", "findings"], "properties": {
-            "verdict": {"enum": ["accept", "fix"]},
-            "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
-                "required": ["row", "text"], "properties": {"row": {"type": "string"}, "text": {"type": "string"}}}}}});
-    let result = serde_json::json!({"type": "object", "additionalProperties": false,
-        "required": ["result"], "properties": {"result": {"enum": ["resume", "replace", "none"]}}});
-    match kind {
-        CardKind::Work => serde_json::json!({"oneOf": [summary, ask]}),
-        CardKind::Preflight | CardKind::Review | CardKind::Ship => verdict,
-        CardKind::Bug => serde_json::json!({"oneOf": [result, ask]}),
-    }
-}
-
 /// Step 4: `.cm/` after the checkout, ignored through `info/exclude`, holding the
 /// packet, the result's schema and the claim, and no result from an earlier run. Every
 /// worktree of the clone reads that file, so its line is `/.cm/`, anchored: the `.cm/` an
@@ -524,7 +512,7 @@ pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> 
         std::fs::write(&path, text).map_err(|e| Error::io(&path, e))
     };
     put(PACKET, packet.to_owned())?;
-    put(SCHEMA, pretty(&schema(file.card_kind))?)?;
+    put(SCHEMA, pretty(&crate::harness::schema(file.card_kind))?)?;
     let result = dir.join(RESULT);
     match std::fs::remove_file(&result) {
         Ok(()) => Ok(()),
@@ -1204,45 +1192,11 @@ pub fn reap(dir: &Path, file: &ClaimFile, clock: impl Fn() -> u64) {
     }
 }
 
-/// Whose token a report goes with: the lane's worker's, or the runner's, which may give
-/// back a claim whose start it recorded. An unsent report keeps it, so it is sent again
-/// with the same token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Signer {
-    Lane,
-    Run,
-}
-
-/// Keeps a report that never reached the API, with whose token it goes, and leaves `.cm/result.json` in place.
-pub fn keep_unsent(
-    dir: &Path,
-    route: &str,
-    signer: Signer,
-    file: &ClaimFile,
-    body: &impl Serialize,
-) -> Result<(), Error> {
-    let unsent = serde_json::json!({
-        "route": route,
-        "signer": signer,
-        "epoch": file.epoch,
-        "lane": file.lane,
-        "claim": file.claim,
-        "launch": file.launch,
-        "body": body,
-    });
-    let cm = dir.join(".cm");
-    std::fs::create_dir_all(&cm).map_err(|e| Error::io(&cm, e))?;
-    let path = dir.join(UNSENT);
-    let text = serde_json::to_string_pretty(&unsent).map_err(|e| Error::Input(e.to_string()))?;
-    std::fs::write(&path, text).map_err(|e| Error::io(&path, e))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        ClaimFile, Signer, UNSENT, below, commit_all, directories, identity, idle, keep_unsent,
-        patch_id, reap, reapable, uncredentialed,
+        ClaimFile, below, commit_all, directories, identity, idle, patch_id, reap, reapable,
+        uncredentialed,
     };
     use crate::git::{Oid, git};
     use std::process::Command;
@@ -1405,28 +1359,6 @@ mod tests {
         });
         assert!(!work.join("target").exists(), "a live lease deletes it");
         assert!(work.join("out/x").exists(), "deleted after the lease ended");
-    }
-
-    #[test]
-    fn an_unsent_report_keeps_whose_token_it_goes_with() {
-        let (_dir, work) = repository();
-        let file = claim_file(&work, &[]);
-        let mut kept = Vec::new();
-        for signer in [Signer::Run, Signer::Lane] {
-            keep_unsent(
-                &work,
-                "release",
-                signer,
-                &file,
-                &serde_json::json!({"reason": "r"}),
-            )
-            .unwrap();
-            let text = std::fs::read_to_string(work.join(UNSENT)).unwrap();
-            kept.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
-        }
-        assert_eq!(kept[0]["signer"], "run");
-        assert_eq!(kept[1]["signer"], "lane");
-        assert_eq!(kept[0]["body"], kept[1]["body"]);
     }
 
     /// Two changes, the same but for one file's bytes, under a branch per change.

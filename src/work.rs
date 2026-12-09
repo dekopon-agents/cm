@@ -1,19 +1,20 @@
 //! The work commands. Given `--worktree`, `claim` lays the worktree out for the card,
 //! and the reports read the claim from `.cm/claim.json` there, do the Git and forge
 //! work the report needs, clean up, and send it, again while the API gives no answer.
+//! `work` is one worker start to finish: the claim, the worker's command, and the report.
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::api::{self, Client, types};
 use crate::error::Error;
 use crate::git::{Oid, git};
+use crate::harness::{self, Outcome, Ran};
 use crate::id::Id;
 use crate::plan::{Remedy, Verdict, call, with};
-use crate::worktree::{self, ClaimFile, Place, Signer};
+use crate::worktree::{self, ClaimFile, Place};
 use types::{CardKind, RecipeKind};
 
 #[derive(clap::Args)]
@@ -45,7 +46,7 @@ pub struct ClaimArgs {
 
 /// Which claim a report is for: the one `.cm/claim.json` in a worktree holds for a
 /// launch, or one named outright.
-#[derive(clap::Args)]
+#[derive(clap::Args, Default)]
 pub struct Holder {
     #[arg(long, requires = "launch", conflicts_with_all = ["lane", "claim"])]
     worktree: Option<PathBuf>,
@@ -72,6 +73,7 @@ impl Held {
         ) {
             (Some(dir), Some(launch), None, None) => {
                 crate::git::top(dir)?;
+                worktree::waiting(dir)?;
                 let file = ClaimFile::held(dir, launch)?;
                 if ctx.epoch().is_ok_and(|e| *e != file.epoch) {
                     return Err(Error::Input(format!(
@@ -124,49 +126,188 @@ impl Held {
     }
 }
 
-/// Sends a report that ends the claim. In a worktree it cleans up first, and a report
-/// that never got an answer is kept in `.cm/unsent.json`.
-async fn send<B, T, F, Fut>(
-    held: &Held,
-    signer: Signer,
-    route: &'static str,
-    body: &B,
-    attempt: F,
-) -> Result<T, Error>
-where
-    B: Serialize,
-    F: Fn(Client) -> Fut,
-    Fut: Future<Output = Result<T, Error>>,
-{
-    if let Held::Worktree { dir, file } = held {
-        worktree::reap(dir, file, crate::tokens::now);
-    }
-    let answer = api::patiently(api::PATIENCE, || Ok(attempt(held.client(signer)?))).await;
-    match (answer, held) {
-        (Err(error), Held::Worktree { dir, file }) if error.retried() => {
-            worktree::keep_unsent(dir, route, signer, file, body)?;
-            Err(Error::Unsent(format!(
-                "{route} got no answer ({error}); kept in {}",
-                dir.join(worktree::UNSENT).display()
-            )))
+/// Whose token a report goes with: the lane's worker's, or the runner's, which may give
+/// back a claim whose start it recorded. An unsent report keeps it, so it is sent again
+/// with the same token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Signer {
+    Lane,
+    Run,
+}
+
+/// A report that ends the claim, whole: a submission keeps the files it adopts, to register
+/// when the API answers `unregistered`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "route", rename_all = "snake_case", deny_unknown_fields)]
+enum Report {
+    SubmitResult {
+        body: types::ResultBody,
+        files: Vec<Adopted>,
+    },
+    Release {
+        body: types::Closing,
+    },
+    Ask {
+        body: types::Closing,
+    },
+}
+
+impl Report {
+    fn result(body: types::ResultBody) -> Self {
+        Self::SubmitResult {
+            body,
+            files: Vec::new(),
         }
-        (answer, _) => answer,
+    }
+
+    fn route(&self) -> &'static str {
+        match self {
+            Self::SubmitResult { .. } => "submit_result",
+            Self::Release { .. } => "release",
+            Self::Ask { .. } => "ask",
+        }
     }
 }
 
-macro_rules! report {
-    ($held:expr, $op:ident, $body:expr) => {
-        report!($held, Signer::Lane, $op, $body)
-    };
-    ($held:expr, $signer:expr, $op:ident, $body:expr) => {{
-        let body = $body;
-        let (epoch, claim) = ($held.epoch().to_string(), $held.claim().to_owned());
-        send($held, $signer, stringify!($op), &body, |client| {
-            let (epoch, claim, body) = (epoch.clone(), claim.clone(), body.clone());
-            async move { call!(client, $op, &epoch, &claim, &body) }
+/// `.cm/unsent.json`: a report that never reached the API, with the claim and token it goes
+/// with, kept until `cm work --resend` gets an answer.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Unsent {
+    signer: Signer,
+    epoch: Id,
+    lane: Id,
+    claim: String,
+    launch: Id,
+    card: String,
+    report: Report,
+}
+
+impl Unsent {
+    fn read(dir: &Path) -> Result<Self, Error> {
+        let path = dir.join(worktree::UNSENT);
+        let text = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
+        serde_json::from_slice(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+    }
+
+    /// What a refused submission leaves on the forge with no claim to report it, for the
+    /// runner to record.
+    fn pushed(&self) -> String {
+        let Report::SubmitResult {
+            body: types::ResultBody::Submission(submission),
+            ..
+        } = &self.report
+        else {
+            return String::new();
+        };
+        match &submission.revision {
+            types::RevisionBody::PullBody(pull) => format!(
+                "\ncard {}: {} is pushed, with the pull request {}, and the API refused this report of it",
+                self.card, pull.head, pull.pull
+            ),
+            types::RevisionBody::CommitBody(commit) => format!(
+                "\ncard {}: {} is on main, and the API refused this report of it",
+                self.card, commit.commit
+            ),
+        }
+    }
+}
+
+/// Sends `report` until the API answers it, each call for up to the patience. A submission
+/// naming adopted files the store was not given is answered `unregistered`, which the API
+/// gives only to the card's open claim and which writes nothing: each file is registered under
+/// the claim, and the same body is sent again. A registration refused `not_holder` means the
+/// claim closed in between, perhaps on another finisher's same report, so the body is sent
+/// once more then and its answer is the answer.
+async fn answered(held: &Held, signer: Signer, report: &Report) -> Result<types::Written, Error> {
+    let (epoch, claim) = (held.epoch().to_string(), held.claim().to_owned());
+    let once = || {
+        api::patiently(|| {
+            let (client, epoch, claim) = (held.client(signer)?, epoch.clone(), claim.clone());
+            let report = report.clone();
+            Ok(async move {
+                match &report {
+                    Report::SubmitResult { body, .. } => {
+                        call!(client, submit_result, &epoch, &claim, body)
+                    }
+                    Report::Release { body } => call!(client, release, &epoch, &claim, body),
+                    Report::Ask { body } => call!(client, ask, &epoch, &claim, body),
+                }
+            })
         })
-        .await
-    }};
+    };
+    let files = match report {
+        Report::SubmitResult { files, .. } => files.as_slice(),
+        Report::Release { .. } | Report::Ask { .. } => &[],
+    };
+    match once().await {
+        Err(Error::Refused(types::Problem::Plain(problem)))
+            if problem.code == types::ProblemPlainCode::Unregistered && !files.is_empty() =>
+        {
+            for adopted in files {
+                let registered = api::patiently(|| {
+                    let work = held.client(Signer::Lane)?;
+                    let (claim, adopted) = (claim.clone(), adopted.clone());
+                    Ok(async move {
+                        call!(
+                            work,
+                            register_revision,
+                            adopted.kind,
+                            adopted.id.as_str(),
+                            Some(claim.as_str()),
+                            &adopted.file
+                        )
+                    })
+                })
+                .await;
+                match registered {
+                    Err(Error::Refused(types::Problem::Plain(problem)))
+                        if problem.code == types::ProblemPlainCode::NotHolder =>
+                    {
+                        break;
+                    }
+                    registered => registered?,
+                };
+            }
+            once().await
+        }
+        sent => sent,
+    }
+}
+
+/// Sends a report that ends the claim. In a worktree it cleans up first, and a report that
+/// never got an answer is kept in `.cm/unsent.json`, whole.
+async fn deliver(held: &Held, signer: Signer, report: Report) -> Result<types::Written, Error> {
+    let Held::Worktree { dir, file } = held else {
+        return answered(held, signer, &report).await;
+    };
+    worktree::reap(dir, file, crate::tokens::now);
+    match answered(held, signer, &report).await {
+        Err(error) if error.retried() => {
+            let route = report.route();
+            let unsent = Unsent {
+                signer,
+                epoch: file.epoch.clone(),
+                lane: file.lane.clone(),
+                claim: file.claim.clone(),
+                launch: file.launch.clone(),
+                card: file.card.clone(),
+                report,
+            };
+            let cm = dir.join(".cm");
+            std::fs::create_dir_all(&cm).map_err(|e| Error::io(&cm, e))?;
+            let path = dir.join(worktree::UNSENT);
+            let text =
+                serde_json::to_string_pretty(&unsent).map_err(|e| Error::Input(e.to_string()))?;
+            std::fs::write(&path, text).map_err(|e| Error::io(&path, e))?;
+            Err(Error::Unsent(format!(
+                "{route} got no answer ({error}); kept in {}",
+                path.display()
+            )))
+        }
+        answer => answer,
+    }
 }
 
 fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
@@ -193,6 +334,13 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 }
 
 pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
+    take(ctx, args).await.map(drop)
+}
+
+/// Steps 1 to 4: claims, and given a worktree puts it on the card's commit and lays out
+/// `.cm/` there, giving the claim back if it cannot. Prints what it claimed, or that it
+/// claimed nothing, and says whether it holds a claim.
+async fn take(ctx: &Ctx, args: ClaimArgs) -> Result<bool, Error> {
     let epoch = ctx.epoch()?;
     if let Some(dir) = &args.worktree {
         worktree::ready(dir, &args.reap)?;
@@ -228,7 +376,7 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
         card: args.card.as_ref().map(Id::to_string),
         launch: launch.to_string(),
     };
-    let reply = api::patiently(api::PATIENCE, || {
+    let reply = api::patiently(|| {
         let (work, epoch, lane, body) = (
             with(epoch, args.lane.as_str())?,
             epoch.clone(),
@@ -242,22 +390,26 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
         Err(Error::Refused(types::Problem::Plain(problem)))
             if problem.code == types::ProblemPlainCode::NothingClaimable =>
         {
-            return ctx.show(
-                &serde_json::json!({"claimed": null, "launch": launch}),
-                || format!("nothing claimable on {}", args.lane),
-            );
+            return ctx
+                .show(
+                    &serde_json::json!({"claimed": null, "launch": launch}),
+                    || format!("nothing claimable on {}", args.lane),
+                )
+                .map(|()| false);
         }
         reply => reply?,
     };
     let claimed = match reply {
         types::ClaimReply::Claimed(claimed) => claimed,
         types::ClaimReply::Capped(capped) => {
-            return ctx.show(&capped, || {
-                format!(
-                    "nothing claimed: only cards at their attempt cap, filed {}",
-                    capped.bugs.join(" ")
-                )
-            });
+            return ctx
+                .show(&capped, || {
+                    format!(
+                        "nothing claimed: only cards at their attempt cap, filed {}",
+                        capped.bugs.join(" ")
+                    )
+                })
+                .map(|()| false);
         }
     };
     if let (Some(dir), Some(tip)) = (&args.worktree, tip) {
@@ -316,7 +468,7 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
                 reason: format!("the worktree could not be set up for the claim: {error}"),
                 usage: None,
             };
-            report!(&held, release, body)?;
+            deliver(&held, Signer::Lane, Report::Release { body }).await?;
             return Err(error);
         }
     }
@@ -333,7 +485,8 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
                     .map_or(String::new(), |end| format!(", lease until {end}"))
             )
         },
-    )
+    )?;
+    Ok(true)
 }
 
 /// The packet text cm holds for a claim must be the one the reply's `hash` names, the
@@ -422,78 +575,62 @@ fn adoptions(file: &ClaimFile, given: &[String]) -> Result<Vec<Adopt>, Error> {
     Ok(adopts)
 }
 
-/// An adopted file, and its revision as the commit submitted holds it.
-type Adopted = (Adopt, types::FileBody);
+/// An adopted file's revision as the commit submitted holds it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Adopted {
+    kind: RecipeKind,
+    id: Id,
+    file: types::FileBody,
+}
 
 /// Each adopted file as `at`, a commit main holds, holds it, read before anything is sent.
 fn read(dir: &Path, adopts: Vec<Adopt>, at: &Oid) -> Result<Vec<Adopted>, Error> {
     adopts
         .into_iter()
         .map(|adopt| {
-            let body = crate::git::revision(dir, &adopt.path, at)?;
-            Ok((adopt, body))
+            let file = crate::git::revision(dir, &adopt.path, at)?;
+            Ok(Adopted {
+                kind: adopt.kind,
+                id: adopt.id,
+                file,
+            })
         })
         .collect()
 }
 
 /// The pin a report names for an adopted file: the API's reference for that revision and the
 /// file's hash, both from the commit itself, so a report sent again is the same body.
-fn pin((adopt, body): &Adopted) -> types::Pin {
+fn pin(adopted: &Adopted) -> types::Pin {
     types::Pin {
-        hash: body.hash.clone(),
-        reference: format!("cmrn::{}/{}@{}", adopt.kind, adopt.id, body.commit),
+        hash: adopted.file.hash.clone(),
+        reference: format!(
+            "cmrn::{}/{}@{}",
+            adopted.kind, adopted.id, adopted.file.commit
+        ),
     }
 }
 
-/// Sends the submission. The API answers `unregistered` only to the card's open claim, and
-/// writes nothing then: each adopted file is registered under the claim, sending each again
-/// while the API gives no answer, and the same body is sent again. A registration refused
-/// `not_holder` means the claim closed in between, perhaps on another finisher's same report,
-/// so the body is sent once more then and its answer is the answer.
-async fn reported(
-    held: &Held,
-    files: &[Adopted],
-    body: types::ResultBody,
-) -> Result<types::Written, Error> {
-    match report!(held, submit_result, body.clone()) {
-        Err(Error::Refused(types::Problem::Plain(problem)))
-            if problem.code == types::ProblemPlainCode::Unregistered && !files.is_empty() =>
-        {
-            for (adopt, file) in files {
-                let registered = api::patiently(api::PATIENCE, || {
-                    let work = held.client(Signer::Lane)?;
-                    let (kind, id, claim, file) = (
-                        adopt.kind,
-                        adopt.id.clone(),
-                        held.claim().to_owned(),
-                        file.clone(),
-                    );
-                    Ok(async move {
-                        call!(
-                            work,
-                            register_revision,
-                            kind,
-                            id.as_str(),
-                            Some(claim.as_str()),
-                            &file
-                        )
-                    })
-                })
-                .await;
-                match registered {
-                    Err(Error::Refused(types::Problem::Plain(problem)))
-                        if problem.code == types::ProblemPlainCode::NotHolder =>
-                    {
-                        break;
-                    }
-                    registered => registered?,
-                };
-            }
-            report!(held, submit_result, body)
-        }
-        sent => sent,
+/// Why a submit stopped before its report: before anything could land, or once the direct
+/// push of `head` may have landed, saying so with the one command that finishes.
+enum Pushing {
+    Stop(Error),
+    Unsure { said: Error, head: Oid },
+}
+
+impl From<Error> for Pushing {
+    fn from(error: Error) -> Self {
+        Self::Stop(error)
     }
 }
+
+/// What a submit's work comes to: the revision, each adopted file, and the commit a direct
+/// push put on main.
+type Worked = (types::RevisionBody, Vec<Adopted>, Option<Oid>);
+
+/// A submission ready to send: its body, each adopted file, and the commit a direct push put
+/// on main.
+type Ready = (types::ResultBody, Vec<Adopted>, Option<Oid>);
 
 /// What a worktree's work card submits: in a repository that takes pull requests, its
 /// pushed branch, the pull request and the change's patch id; otherwise its commit,
@@ -505,7 +642,7 @@ fn worked(
     file: &ClaimFile,
     args: &SubmitArgs,
     adopts: Vec<Adopt>,
-) -> Result<(types::RevisionBody, Vec<Adopted>, Option<Oid>), Error> {
+) -> Result<Worked, Pushing> {
     let summary = args.summary.as_deref().ok_or(Error::Input(
         "a work card's submission needs --summary".to_owned(),
     ))?;
@@ -514,7 +651,8 @@ fn worked(
         return Err(Error::Input(
             "--summary needs a first line: it is the commit's and the pull request's title"
                 .to_owned(),
-        ));
+        )
+        .into());
     }
     let place = file.place()?;
     let branch = match &place {
@@ -555,11 +693,12 @@ fn worked(
             if file.head(dir)? == commit {
                 return Err(Error::Input(
                     "the worktree has no commit beyond origin/main to submit".to_owned(),
-                ));
+                )
+                .into());
             }
             let pushed = push_to_main(dir, file, &adopts, args)?;
-            let files =
-                read(dir, adopts, &pushed).map_err(|e| on_main(e, dir, file, &pushed, args))?;
+            let files = read(dir, adopts, &pushed)
+                .map_err(|e| Pushing::Stop(on_main(e, dir, file, &pushed, args)))?;
             Ok((commit_revision(pushed.to_string()), files, Some(pushed)))
         }
     }
@@ -616,7 +755,7 @@ fn push_to_main(
     file: &ClaimFile,
     adopts: &[Adopt],
     args: &SubmitArgs,
-) -> Result<Oid, Error> {
+) -> Result<Oid, Pushing> {
     for _ in 0..3 {
         let tip = crate::git::main_tip(dir)?;
         let head = file.head(dir)?;
@@ -624,7 +763,7 @@ fn push_to_main(
             return Err(Error::Input(format!(
                 "main already holds {head}; if it is the card's work, this finishes the submit:\n{}",
                 finishing(dir, file, &head, args)
-            )));
+            )).into());
         }
         git(
             dir,
@@ -648,7 +787,7 @@ fn push_to_main(
             return Err(Error::Input(format!(
                 "nothing of the card's is left to push: main already holds every change. If main's {tip} holds the card's work, this finishes the submit:\n{}",
                 finishing(dir, file, &tip, args)
-            )));
+            )).into());
         }
         for adopt in adopts {
             crate::git::revision(dir, &adopt.path, &head).map_err(|error| {
@@ -661,16 +800,17 @@ fn push_to_main(
             Ok(crate::git::Pushed::Landed) => return Ok(head),
             Ok(crate::git::Pushed::Moved) => {}
             Err(error) => {
-                return Err(Error::Input(format!(
+                let said = Error::Input(format!(
                     "{error}\nthe push of {head} may have landed, and HEAD stays on it. If main holds it, this finishes the submit; if this says main does not, submit again as before:\n{}",
                     finishing(dir, file, &head, args)
-                )));
+                ));
+                return Err(Pushing::Unsure { said, head });
             }
         }
     }
-    Err(Error::Input(
+    Err(Pushing::Stop(Error::Input(
         "main moved on every push: submit again".to_owned(),
-    ))
+    )))
 }
 
 fn commit_revision(commit: String) -> types::RevisionBody {
@@ -693,14 +833,12 @@ fn beyond(dir: &Path, tip: &Oid, at: &Oid) -> Result<(), Error> {
 
 /// Everything the command is given is read, and the claim's kind checked, before either arm
 /// writes anything: a commit, a push, a pull request or a report.
-pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
-    let usage = usage(&args.usage)?;
-    let held = Held::new(ctx, &args.holder)?;
-    let (revision, files, pushed) = match (&held, &args.commit) {
+fn prepared(held: &Held, args: &SubmitArgs, usage: Option<types::Usage>) -> Result<Ready, Pushing> {
+    let (revision, files, pushed) = match (held, &args.commit) {
         (Held::Worktree { file, .. }, _) if file.card_kind != CardKind::Work => {
-            return Err(Error::Input(
+            return Err(Pushing::Stop(Error::Input(
                 "this claim is not a work card's: post a verdict or a bug card's result".to_owned(),
-            ));
+            )));
         }
         (Held::Worktree { dir, file }, Some(commit)) => {
             let adopts = adoptions(file, &args.adopt)?;
@@ -714,13 +852,13 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
         }
         (Held::Worktree { dir, file }, None) => {
             let adopts = adoptions(file, &args.adopt)?;
-            worked(dir, file, &args, adopts)?
+            worked(dir, file, args, adopts)?
         }
         (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new(), None),
         (Held::Bare { .. }, None) => {
-            return Err(Error::Input(
+            return Err(Pushing::Stop(Error::Input(
                 "without --worktree, name the submission with --commit".to_owned(),
-            ));
+            )));
         }
     };
     let body = types::ResultBody::Submission(types::ResultBodySubmission {
@@ -729,13 +867,33 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
         revision,
         usage,
     });
-    match (reported(&held, &files, body).await, &held, pushed) {
+    Ok((body, files, pushed))
+}
+
+/// Sends a prepared submission. A failure after a direct push, but for one kept unsent, says
+/// what is on main and what finishes it.
+async fn sent(
+    held: &Held,
+    (body, files, pushed): Ready,
+    args: &SubmitArgs,
+) -> Result<types::Written, Error> {
+    let report = Report::SubmitResult { body, files };
+    match (deliver(held, Signer::Lane, report).await, held, pushed) {
         (Err(error), Held::Worktree { dir, file }, Some(pushed))
             if !matches!(error, Error::Unsent(_)) =>
         {
-            Err(on_main(error, dir, file, &pushed, &args))
+            Err(on_main(error, dir, file, &pushed, args))
         }
-        (sent, _, _) => ctx.answer(&sent?),
+        (sent, _, _) => sent,
+    }
+}
+
+pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
+    let usage = usage(&args.usage)?;
+    let held = Held::new(ctx, &args.holder)?;
+    match prepared(&held, &args, usage) {
+        Ok(ready) => ctx.answer(&sent(&held, ready, &args).await?),
+        Err(Pushing::Stop(error) | Pushing::Unsure { said: error, .. }) => Err(error),
     }
 }
 
@@ -777,15 +935,37 @@ fn still_on(dir: &Path, file: &ClaimFile) -> Result<Oid, Error> {
     }
 }
 
-pub async fn verdict(ctx: &Ctx, args: VerdictArgs) -> Result<(), Error> {
-    let held = Held::new(ctx, &args.holder)?;
-    let target = match &held {
+/// A verdict to post: in a worktree, only while it is still on the judged commit, which a
+/// preflight names as the commit it read.
+fn judged(
+    held: &Held,
+    verdict: types::VerdictWord,
+    findings: Vec<types::FindingBody>,
+    merge_commit: Option<String>,
+    target: Option<String>,
+    usage: Option<types::Usage>,
+) -> Result<types::ResultBody, Error> {
+    let target = match held {
         Held::Worktree { dir, file } => {
             let on = still_on(dir, file)?;
             (file.card_kind == CardKind::Preflight).then(|| on.to_string())
         }
-        Held::Bare { .. } => args.target,
+        Held::Bare { .. } => target,
     };
+    Ok(types::ResultBody::VerdictBody(
+        types::ResultBodyVerdictBody {
+            findings,
+            kind: types::ResultBodyVerdictBodyKind::Verdict,
+            merge_commit,
+            target,
+            usage,
+            verdict,
+        },
+    ))
+}
+
+pub async fn verdict(ctx: &Ctx, args: VerdictArgs) -> Result<(), Error> {
+    let held = Held::new(ctx, &args.holder)?;
     let findings = args
         .finding
         .iter()
@@ -799,15 +979,16 @@ pub async fn verdict(ctx: &Ctx, args: VerdictArgs) -> Result<(), Error> {
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let body = types::ResultBody::VerdictBody(types::ResultBodyVerdictBody {
+    let usage = usage(&args.usage)?;
+    let body = judged(
+        &held,
+        args.verdict.into(),
         findings,
-        kind: types::ResultBodyVerdictBodyKind::Verdict,
-        merge_commit: args.merge_commit,
-        target,
-        usage: usage(&args.usage)?,
-        verdict: args.verdict.into(),
-    });
-    ctx.answer(&report!(&held, submit_result, body)?)
+        args.merge_commit,
+        args.target,
+        usage,
+    )?;
+    ctx.answer(&deliver(&held, Signer::Lane, Report::result(body)).await?)
 }
 
 #[derive(clap::Args)]
@@ -825,9 +1006,14 @@ pub struct BugResultArgs {
     usage: Option<String>,
 }
 
-pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
-    let held = Held::new(ctx, &args.holder)?;
-    let commit = match (&held, args.commit) {
+/// A bug card's result to post, at a commit origin's main holds.
+fn remedied(
+    held: &Held,
+    result: Option<types::RemedyWord>,
+    commit: Option<String>,
+    usage: Option<types::Usage>,
+) -> Result<types::ResultBody, Error> {
+    let commit = match (held, commit) {
         (Held::Worktree { dir, .. }, commit) => {
             crate::git::published(dir, commit.as_deref().unwrap_or("HEAD"))?.to_string()
         }
@@ -838,14 +1024,20 @@ pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
             ));
         }
     };
-    let body = types::ResultBody::BugResult(types::ResultBodyBugResult {
+    Ok(types::ResultBody::BugResult(types::ResultBodyBugResult {
         adopts: Vec::new(),
         kind: types::ResultBodyBugResultKind::Result,
-        result: args.result.map(Into::into),
+        result,
         revision: commit_revision(commit),
-        usage: usage(&args.usage)?,
-    });
-    ctx.answer(&report!(&held, submit_result, body)?)
+        usage,
+    }))
+}
+
+pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
+    let usage = usage(&args.usage)?;
+    let held = Held::new(ctx, &args.holder)?;
+    let body = remedied(&held, args.result.map(Into::into), args.commit, usage)?;
+    ctx.answer(&deliver(&held, Signer::Lane, Report::result(body)).await?)
 }
 
 #[derive(clap::Args)]
@@ -883,11 +1075,11 @@ pub async fn close(ctx: &Ctx, closing: Closing) -> Result<(), Error> {
         reason: args.reason,
         usage: usage(&args.usage)?,
     };
-    let written = match signer {
-        None => report!(&held, ask, body)?,
-        Some(signer) => report!(&held, signer, release, body)?,
+    let (signer, report) = match signer {
+        None => (Signer::Lane, Report::Ask { body }),
+        Some(signer) => (signer, Report::Release { body }),
     };
-    ctx.answer(&written)
+    ctx.answer(&deliver(&held, signer, report).await?)
 }
 
 #[derive(clap::Args)]
@@ -908,7 +1100,7 @@ pub async fn lapse(ctx: &Ctx, args: LapseArgs) -> Result<(), Error> {
         false => Signer::Lane,
     };
     let (epoch, claim) = (held.epoch().to_string(), held.claim().to_owned());
-    let written = api::patiently(api::PATIENCE, || {
+    let written = api::patiently(|| {
         let (client, epoch, claim) = (held.client(signer)?, epoch.clone(), claim.clone());
         Ok(async move { call!(client, lapse, &epoch, &claim) })
     })
@@ -952,4 +1144,194 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
         card.as_str(),
         &body
     )?)
+}
+
+#[derive(clap::Args)]
+pub struct WorkArgs {
+    /// The card's own worktree: one lane's, holding its newest claim in `.cm/claim.json`.
+    #[arg(long)]
+    worktree: PathBuf,
+    /// Send the report kept in the worktree's `.cm/unsent.json`, and nothing else. A receipt
+    /// or a refusal removes the file; with no answer it stays.
+    #[arg(long, conflicts_with = "worker")]
+    resend: bool,
+    #[command(flatten)]
+    worker: Option<Worker>,
+}
+
+#[derive(clap::Args)]
+#[group(id = "worker")]
+pub struct Worker {
+    /// The lane the card is claimed on.
+    #[arg(long)]
+    lane: Id,
+    /// The launch a start recorded for this worker.
+    #[arg(long)]
+    launch: Id,
+    /// Only this card, or a gate, bug or child card under it.
+    #[arg(long)]
+    card: Id,
+    /// A folder inside the worktree to delete when the claim ends. Repeatable.
+    #[arg(long)]
+    reap: Vec<String>,
+    /// The repository takes no pull requests: a work card works detached at origin/main
+    /// and its result is committed straight to main.
+    #[arg(long)]
+    direct: bool,
+    /// The lane's harness, run in the worktree with the packet on its standard input. It
+    /// leaves its result in `.cm/result.json`, as `.cm/result.schema.json` describes it.
+    #[arg(last = true, required = true)]
+    command: Vec<String>,
+}
+
+pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
+    let worker = match (args.resend, args.worker) {
+        (true, _) => return resend(ctx, &args.worktree).await,
+        (false, Some(worker)) => worker,
+        (false, None) => {
+            return Err(Error::Input(
+                "name the claim with --lane, --launch, --card and `-- <command>`, or give --resend"
+                    .to_owned(),
+            ));
+        }
+    };
+    let dir = args.worktree;
+    let claim = ClaimArgs {
+        lane: worker.lane,
+        launch: Some(worker.launch.clone()),
+        card: Some(worker.card),
+        base: None,
+        worktree: Some(dir.clone()),
+        reap: worker.reap,
+        direct: worker.direct,
+    };
+    if !take(ctx, claim).await? {
+        return Ok(());
+    }
+    let file = ClaimFile::held(&dir, &worker.launch)?;
+    let outcome = match harness::ran(&dir, &worker.command, file.lease_until) {
+        Ok(Ran::Exited(status)) if status.success() => harness::said(&dir, file.card_kind),
+        Ok(Ran::Exited(status)) => {
+            Outcome::Release(format!("the worker's command failed: {status}"))
+        }
+        Ok(Ran::Cut) => Outcome::Release(
+            "the claim's lease had ten minutes left, so cm killed the worker's command".to_owned(),
+        ),
+        Err(error) => Outcome::Release(format!("the worker's command did not run: {error}")),
+    };
+    let usage = harness::used(&dir);
+    let held = Held::Worktree {
+        dir,
+        file: Box::new(file),
+    };
+    let closing = |reason: String| types::Closing {
+        reason,
+        usage: usage.clone(),
+    };
+    let report = match outcome {
+        Outcome::Release(note) => Ok(Report::Release {
+            body: closing(note),
+        }),
+        Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
+        Outcome::Submit(summary) => return submitted(ctx, &held, summary, usage).await,
+        Outcome::Verdict(verdict) => judged(
+            &held,
+            verdict.verdict,
+            verdict.findings,
+            None,
+            None,
+            usage.clone(),
+        )
+        .map(Report::result),
+        Outcome::Result(result) => remedied(&held, result, None, usage.clone()).map(Report::result),
+    };
+    match report {
+        Ok(report) => ctx.answer(&deliver(&held, Signer::Lane, report).await?),
+        Err(stop) => stopped(&held, stop, usage).await,
+    }
+}
+
+/// Step 7 for a work card: commit, push and submit as `cm submit` does. Where the direct push
+/// may have landed, cm runs the `--commit` submit that line names itself (ruling 160).
+async fn submitted(
+    ctx: &Ctx,
+    held: &Held,
+    summary: harness::Summary,
+    usage: Option<types::Usage>,
+) -> Result<(), Error> {
+    let mut args = SubmitArgs {
+        holder: Holder::default(),
+        summary: Some(summary.summary),
+        adopt: summary.adopt,
+        commit: None,
+        usage: usage.as_ref().map(|u| {
+            format!(
+                "{}/{}/{}",
+                u.input_tokens, u.cached_input_tokens, u.output_tokens
+            )
+        }),
+    };
+    let ready = match prepared(held, &args, usage.clone()) {
+        Err(Pushing::Unsure { said, head }) => {
+            eprintln!("cm: {said}");
+            args.commit = Some(head.to_string());
+            prepared(held, &args, usage.clone())
+        }
+        ready => ready,
+    };
+    match ready {
+        Ok(ready) => ctx.answer(&sent(held, ready, &args).await?),
+        Err(Pushing::Stop(stop) | Pushing::Unsure { said: stop, .. }) => {
+            stopped(held, stop, usage).await
+        }
+    }
+}
+
+/// Step 9: `cm work` has no agent to hand Git to, so a stop before any report is sent gives
+/// the claim back with Git's words rather than holding the lease until it lapses.
+async fn stopped(held: &Held, stop: Error, usage: Option<types::Usage>) -> Result<(), Error> {
+    let body = types::Closing {
+        reason: stop.to_string(),
+        usage,
+    };
+    deliver(held, Signer::Lane, Report::Release { body }).await?;
+    eprintln!(
+        "cm: claim {} is given back with what stopped it",
+        held.claim()
+    );
+    Err(stop)
+}
+
+/// `cm work --resend`: the report kept in `.cm/unsent.json`, sent as it was kept. A receipt or
+/// a refusal is the API's final answer: the file goes and the answer is printed, a refused
+/// submission with what it left pushed. With no answer, or a refusal a renewed token or a
+/// newer cm may change, the file stays.
+async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
+    let kept = Unsent::read(dir)?;
+    let held = Held::Bare {
+        epoch: kept.epoch.clone(),
+        lane: kept.lane.clone(),
+        claim: kept.claim.clone(),
+    };
+    let path = dir.join(worktree::UNSENT);
+    let remove = || std::fs::remove_file(&path).map_err(|e| Error::io(&path, e));
+    match answered(&held, kept.signer, &kept.report).await {
+        Ok(written) => {
+            remove()?;
+            ctx.answer(&written)
+        }
+        Err(Error::Refused(problem)) => {
+            remove()?;
+            Err(Error::Input(format!(
+                "refused {problem}: the answer is final, so {} is removed{}",
+                path.display(),
+                kept.pushed()
+            )))
+        }
+        Err(error) => Err(Error::Unsent(format!(
+            "{} got no final answer ({error}); still kept in {}",
+            kept.report.route(),
+            path.display()
+        ))),
+    }
 }

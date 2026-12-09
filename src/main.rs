@@ -11,6 +11,7 @@
 mod api;
 mod error;
 mod git;
+mod harness;
 mod id;
 mod lanes;
 mod plan;
@@ -114,6 +115,13 @@ enum Command {
     /// still counts until another claim takes it. For a report that may still be on its way;
     /// otherwise give the card back (work token, or run for a claim it started).
     Lapse(work::LapseArgs),
+    /// One worker, start to finish (work token): claim the card into the worktree as `claim
+    /// --worktree` does, run the command there with the packet on its standard input, and report
+    /// what it left in .cm/result.json as `submit`, `verdict`, `bug-result`, `ask` or `release`
+    /// would. A command that fails, leaves no result, or still runs with ten minutes of the lease
+    /// left gives the claim back; so does any stop of cm's own Git before the report, with Git's
+    /// words. A report that gets no answer is kept in .cm/unsent.json, and `--resend` sends it.
+    Work(work::WorkArgs),
     /// Write a child card under a bug or carding card's claim (work token).
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
@@ -493,6 +501,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Card(CardCommand::Bug { card, reason }) => plan::bug(&ctx, &card, reason).await,
         Command::Card(CardCommand::Show { card }) => plan::show_card(&ctx, &card).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
+        Command::Work(args) => work::work(&ctx, args).await,
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
         Command::Verdict(args) => work::verdict(&ctx, args).await,
