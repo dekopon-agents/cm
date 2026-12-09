@@ -111,7 +111,7 @@ impl Held {
         }
     }
 
-    fn claim(&self) -> &str {
+    pub(crate) fn claim(&self) -> &str {
         match self {
             Self::Worktree { file, .. } => &file.claim,
             Self::Bare { claim, .. } => claim,
@@ -140,7 +140,7 @@ pub enum Signer {
 /// when the API answers `unregistered`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "route", rename_all = "snake_case", deny_unknown_fields)]
-enum Report {
+pub(crate) enum Report {
     SubmitResult {
         body: types::ResultBody,
         files: Vec<Adopted>,
@@ -154,7 +154,7 @@ enum Report {
 }
 
 impl Report {
-    fn result(body: types::ResultBody) -> Self {
+    pub(crate) fn result(body: types::ResultBody) -> Self {
         Self::SubmitResult {
             body,
             files: Vec::new(),
@@ -278,7 +278,11 @@ async fn answered(held: &Held, signer: Signer, report: &Report) -> Result<types:
 
 /// Sends a report that ends the claim. In a worktree it cleans up first, and a report that
 /// never got an answer is kept in `.cm/unsent.json`, whole.
-async fn deliver(held: &Held, signer: Signer, report: Report) -> Result<types::Written, Error> {
+pub(crate) async fn deliver(
+    held: &Held,
+    signer: Signer,
+    report: Report,
+) -> Result<types::Written, Error> {
     let Held::Worktree { dir, file } = held else {
         return answered(held, signer, &report).await;
     };
@@ -578,7 +582,7 @@ fn adoptions(file: &ClaimFile, given: &[String]) -> Result<Vec<Adopt>, Error> {
 /// An adopted file's revision as the commit submitted holds it.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Adopted {
+pub(crate) struct Adopted {
     kind: RecipeKind,
     id: Id,
     file: types::FileBody,
@@ -937,7 +941,7 @@ fn still_on(dir: &Path, file: &ClaimFile) -> Result<Oid, Error> {
 
 /// A verdict to post: in a worktree, only while it is still on the judged commit, which a
 /// preflight names as the commit it read.
-fn judged(
+pub(crate) fn judged(
     held: &Held,
     verdict: types::VerdictWord,
     findings: Vec<types::FindingBody>,

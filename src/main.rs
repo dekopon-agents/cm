@@ -15,6 +15,7 @@ mod harness;
 mod id;
 mod lanes;
 mod plan;
+mod run;
 mod strict;
 mod tokens;
 mod upgrade;
@@ -149,6 +150,13 @@ enum Command {
     },
     /// Write the daily copy of the store (run token).
     Copy,
+    /// One pass of the runner's duties, then exit (run, read and `ship` tokens): per model
+    /// lane, how many workers to start and for which cards; faults and stalls; the daily copy;
+    /// then the script lanes, `ship` alone in 0.1.0, which merges only through the merge queue.
+    /// One duty's failure does not stop the others, and the pass exits non-zero naming each that
+    /// failed. The ship script can wait two hours, so run the pass in the background or with no
+    /// timeout shorter than that.
+    Run(run::RunArgs),
     /// Every live card, the lanes, the costs (read token).
     Board,
     /// A claim's packet, as its worker was handed it (read token; or work with --lane and --claim).
@@ -515,6 +523,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Fault { lane, reason } => plan::fault(&ctx, &lane, reason).await,
         Command::Stall { lane, card, reason } => plan::stall(&ctx, &lane, &card, reason).await,
         Command::Copy => plan::copy(&ctx).await,
+        Command::Run(args) => run::run(&ctx, args).await,
         Command::Board => plan::board(&ctx).await,
         Command::Packet {
             card,

@@ -601,10 +601,9 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
     })
 }
 
-/// `gh` run in the worktree, with none of the variables that pick another repository or
-/// decorate what it prints. Each call names its repository, by `-R` or a pull request's
-/// address. A failure names the subcommand and that repository, never every argument.
-pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
+/// `gh` run in `dir` as [`gh`] runs it, with the name a failure gives it and its whole output,
+/// for a caller that reads the exit code.
+pub fn gh_output(dir: &Path, args: &[&str]) -> Result<(String, Output), Error> {
     let mut command = format!(
         "gh {}",
         args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
@@ -626,6 +625,14 @@ pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
             command: command.clone(),
             why: e.to_string(),
         })?;
+    Ok((command, out))
+}
+
+/// `gh` run in the worktree, with none of the variables that pick another repository or
+/// decorate what it prints. Each call names its repository, by `-R` or a pull request's
+/// address. A failure names the subcommand and that repository, never every argument.
+pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
+    let (command, out) = gh_output(dir, args)?;
     match out.status.success() {
         true => Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
         false => Err(Error::Tool {
