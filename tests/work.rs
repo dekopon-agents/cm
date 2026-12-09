@@ -169,8 +169,14 @@ fn last_line(out: &Output) -> String {
     text(out).1.lines().last().unwrap_or_default().to_owned()
 }
 
-/// Whether the process `pid` still ran, killing it if it did, so a test leaves nothing running.
+/// Whether the process `pid` still ran five seconds on, killing it if it did, so a test leaves
+/// nothing running. A process killed with its group is gone once its new parent reaps it,
+/// which on a loaded machine can come after `cm` has exited.
 fn ended(pid: &str) -> bool {
+    let start = std::time::Instant::now();
+    while alive(pid) && start.elapsed().as_secs() < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let still = alive(pid);
     if still {
         Command::new("kill")
@@ -1147,10 +1153,6 @@ fn a_signal_to_cm_work_kills_its_commands_group() {
             .status()
             .unwrap();
         cm.wait().unwrap();
-        let start = std::time::Instant::now();
-        while alive(&left) && start.elapsed().as_secs() < 5 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
         assert!(
             !ended(&left),
             "{signal}: the command's group outlived cm work"
