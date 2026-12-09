@@ -241,46 +241,53 @@ fn dirty(dir: &Path) -> Result<bool, Error> {
 }
 
 /// What a Git operation in progress leaves: a path in the Git folder, or a ref (`true`),
-/// which a reftable repository keeps in no file. Then how its worker ends it, and how setup
-/// ends one an ended claim left: each command tried in turn until one does.
-const IN_PROGRESS: &[(&str, bool, &str, &[&str])] = &[
+/// which a reftable repository keeps in no file. Then how its worker ends it, and the one
+/// ordinary ending setup tries once on one an ended claim left. `git am` and `git rebase
+/// --apply` share `rebase-apply`, and only `git am` marks it `applying`: that row comes first.
+const IN_PROGRESS: &[(&str, bool, &str, &str)] = &[
     (
         "rebase-merge",
         false,
         "git rebase --continue or --abort",
-        &["rebase --abort"],
+        "rebase --abort",
+    ),
+    (
+        "rebase-apply/applying",
+        false,
+        "git am --continue or --abort",
+        "am --abort",
     ),
     (
         "rebase-apply",
         false,
-        "git rebase (or git am) --continue or --abort",
-        &["rebase --abort", "am --abort"],
+        "git rebase --continue or --abort",
+        "rebase --abort",
     ),
     (
         "MERGE_HEAD",
         false,
         "git merge --continue or --abort",
-        &["merge --abort"],
+        "merge --abort",
     ),
     (
         "CHERRY_PICK_HEAD",
         true,
         "git cherry-pick --continue or --abort",
-        &["cherry-pick --abort"],
+        "cherry-pick --abort",
     ),
     (
         "REVERT_HEAD",
         true,
         "git revert --continue or --abort",
-        &["revert --abort"],
+        "revert --abort",
     ),
     (
         "sequencer",
         false,
         "git cherry-pick --quit or git revert --quit",
-        &["cherry-pick --quit"],
+        "cherry-pick --quit",
     ),
-    ("BISECT_LOG", false, "git bisect reset", &["bisect reset"]),
+    ("BISECT_LOG", false, "git bisect reset", "bisect reset"),
 ];
 
 /// Where Git keeps an operation's mark, when it is there. Each mark is asked the way Git
@@ -328,22 +335,18 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 }
 
 /// Step 3: puts the worktree where the claim's card kind says, and checks it. It runs only
-/// for a claim the folder's file does not name, so what the folder holds is an ended claim's:
-/// first any Git operation left in progress is ended, and changes not on the card's branch
-/// are stashed under a name holding the ended claim's card, so none is carried into this
-/// card's commit and none blocks the checkout. A scratch worktree is reset instead.
+/// for a claim the folder's file does not name, so what the folder holds is an ended claim's.
+/// A scratch worktree is reset, whatever is there. Otherwise each Git operation left in
+/// progress gets its one ordinary ending, once, and changes not on the card's branch are
+/// stashed under a name holding the ended claim's card, so none is carried into this card's
+/// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
+/// the claim back, and the folder waits for a person to clean it.
 pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
     let place = file.place()?;
-    for (mark, is_ref, _, ends) in IN_PROGRESS {
-        if marked(dir, mark, *is_ref)?.is_some() {
-            let mut ended = Ok(String::new());
-            for end in *ends {
-                ended = git(dir, &end.split(' ').collect::<Vec<_>>());
-                if ended.is_ok() {
-                    break;
-                }
-            }
-            ended?;
+    let scratch = matches!(place, Place::Detached { scratch: true, .. });
+    for (mark, is_ref, _, end) in IN_PROGRESS {
+        if !scratch && marked(dir, mark, *is_ref)?.is_some() {
+            git(dir, &end.split(' ').collect::<Vec<_>>())?;
         }
     }
     let here = match &place {
@@ -356,6 +359,13 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
         });
         let name = format!("cm: left by {ended}, put aside for claim {}", file.claim);
         git(dir, &["stash", "push", "--include-untracked", "-m", &name])?;
+        let left = git(dir, &["status", "--porcelain", "--untracked-files=all"])?;
+        if !left.is_empty() {
+            return Err(Error::Input(format!(
+                "Git still shows {} after the stash `{name}` (a repository inside the folder, or files a stashed ignore rule hid): the folder waits for a person to clean it",
+                left.replace('\n', ", ")
+            )));
+        }
     }
     let target = match place {
         Place::Detached { commit, scratch } => return detach(dir, &commit, scratch),
