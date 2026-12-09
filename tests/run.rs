@@ -2299,3 +2299,21 @@ fn a_timed_out_check_is_rerun_only_once_its_run_has_completed() {
         .position(|n| n.starts_with("retry used for "));
     assert_eq!(noted, Some(0), "{:?}", s.notes);
 }
+
+/// The other side of that notion: once a note names the entry the arming note's enqueue made,
+/// a different entry gh's account made later, with the first one's removal shown, is not the
+/// script's. It is asked about and never adopted.
+#[test]
+fn a_later_entry_gh_s_account_made_after_an_armed_note_is_not_the_scripts() {
+    let w = world();
+    let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
+    let later = set(
+        removed(&w.r, "M1", Some("failed_checks"), QUEUE),
+        "mergeQueueEntry",
+        entry("E2", "shipper", &w.r),
+    );
+    let s = ship(&w, &notes, &[(READ, vec![ok(later)])]);
+    s.asked("entry E2 by shipper, which this script did not make");
+    assert!(!s.notes.contains(&armed(&w.r, "E2")), "{:?}", s.notes);
+    assert!(writes(&w).is_empty(), "{:?}", writes(&w));
+}
