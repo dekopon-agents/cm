@@ -1,0 +1,6421 @@
+{
+  "components": {
+    "schemas": {
+      "AcceptBody": {
+        "additionalProperties": false,
+        "description": "The revision of a template, rule or skill to make the accepted one: its commit, the\nhash it was registered at, and `replaces`, the mark of the name the caller read, left\nout when it read none: that too is checked, and refused `stale_accept` once a\nrevision of the name is accepted.",
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "replaces": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "commit",
+          "hash"
+        ],
+        "title": "AcceptBody",
+        "type": "object"
+      },
+      "BandWord": {
+        "enum": [
+          "gate",
+          "preflight",
+          "bug",
+          "work"
+        ],
+        "type": "string"
+      },
+      "Behind": {
+        "additionalProperties": false,
+        "description": "A reference behind: the revision the card holds, and the newest the store was given.",
+        "properties": {
+          "held": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "newest": {
+            "$ref": "#/components/schemas/Pin"
+          }
+        },
+        "required": [
+          "held",
+          "newest"
+        ],
+        "title": "Behind",
+        "type": "object"
+      },
+      "Board": {
+        "additionalProperties": false,
+        "description": "`cards` holds the live cards on `owner` first, those holding up the most cards ahead,\nthen the other live cards by name.",
+        "properties": {
+          "cards": {
+            "items": {
+              "$ref": "#/components/schemas/CardLine"
+            },
+            "type": "array"
+          },
+          "costs": {
+            "$ref": "#/components/schemas/Costs"
+          },
+          "forces": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "lanes": {
+            "items": {
+              "$ref": "#/components/schemas/LaneLine"
+            },
+            "type": "array"
+          },
+          "oldest_owner": {
+            "$ref": "#/components/schemas/Oldest"
+          },
+          "preflight_rejections": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cards",
+          "lanes",
+          "costs",
+          "forces",
+          "preflight_rejections"
+        ],
+        "title": "Board",
+        "type": "object"
+      },
+      "CancelBody": {
+        "additionalProperties": false,
+        "properties": {
+          "dependents": {
+            "$ref": "#/components/schemas/DependentsWord"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "dependents"
+        ],
+        "title": "CancelBody",
+        "type": "object"
+      },
+      "CardBody": {
+        "additionalProperties": false,
+        "description": "A card's file and the lane it is written for.",
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/FileBody"
+          },
+          "lane": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "lane"
+        ],
+        "title": "CardBody",
+        "type": "object"
+      },
+      "CardKind": {
+        "description": "What a claimed card is: a work card, a preflight gate card, a review or ship gate card\nafter a submit, or a bug card.",
+        "enum": [
+          "work",
+          "preflight",
+          "review",
+          "ship",
+          "bug"
+        ],
+        "type": "string"
+      },
+      "CardLine": {
+        "additionalProperties": false,
+        "description": "A card as the board shows it. A gate card's subject and a card's bug card's subject\nare in `subject`; a lane's bug card's lane is in `subject_lane`. `stale` is every\nreference a work card holds that points behind the newest revision the store was\ngiven, `[]` for none: it is shown, and stops nothing.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "stale": {
+            "items": {
+              "$ref": "#/components/schemas/Behind"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/components/schemas/StateWord"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "subject_lane": {
+            "type": "string"
+          },
+          "waits_on": {
+            "items": {
+              "$ref": "#/components/schemas/Wait"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "card",
+          "state",
+          "lane",
+          "waits_on",
+          "stale"
+        ],
+        "title": "CardLine",
+        "type": "object"
+      },
+      "CardView": {
+        "additionalProperties": false,
+        "description": "`merge_commit` is the merge commit of the ship gate that shipped the card. `lineage`\nis the epoch's lineage the view was read in. An edit sends it with the card's count of\nedits, a forced release or ship with its generation and count of submissions, a forced\ncancel or reset alone, and a packet fault's claim selector with its card and generation.",
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/Detail"
+          },
+          "history": {
+            "items": {
+              "$ref": "#/components/schemas/Logged"
+            },
+            "type": "array"
+          },
+          "line": {
+            "$ref": "#/components/schemas/CardLine"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "merge_commit": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "line",
+          "lineage",
+          "detail",
+          "history"
+        ],
+        "title": "CardView",
+        "type": "object"
+      },
+      "ChangeView": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ChangeView_LaneTo"
+          },
+          {
+            "$ref": "#/components/schemas/ChangeView_SwapOf"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "lane": "#/components/schemas/ChangeView_LaneTo",
+            "swap": "#/components/schemas/ChangeView_SwapOf"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "ChangeView_LaneTo": {
+        "additionalProperties": false,
+        "description": "The lane a card moved to.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "lane"
+            ],
+            "example": "lane",
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "lane"
+        ],
+        "title": "ChangeView_LaneTo",
+        "type": "object"
+      },
+      "ChangeView_SwapOf": {
+        "additionalProperties": false,
+        "description": "The card on its belt a card changed places with.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "swap"
+            ],
+            "example": "swap",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "card"
+        ],
+        "title": "ChangeView_SwapOf",
+        "type": "object"
+      },
+      "ChildBody": {
+        "additionalProperties": false,
+        "description": "A child card under the claim's card. `front` puts it in front of a bug card's subject.",
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/FileBody"
+          },
+          "front": {
+            "type": "boolean"
+          },
+          "lane": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "lane",
+          "front"
+        ],
+        "title": "ChildBody",
+        "type": "object"
+      },
+      "ClaimBody": {
+        "additionalProperties": false,
+        "description": "`launch` is the id of a start recorded on the lane, and keys the claim: one launch\nholds at most one claim, and asked for again on the same lane naming the same card or\nnone it is answered with that claim. `card` narrows the claim to that card and the\ngate, bug and child cards under it. `base` is the commit of the target repository the\nworker's checkout is at, which the packet names as its base unless the card's\npreflight read another. A claim of a work card on a lane that hands out packets is\nrefused without one unless the card's accepted preflight read a commit. Both may be\nleft out: no `card` asks for any card the lane may hand out, which the token's lane\nbounds, and a missing `base` is refused where a packet needs one.",
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "launch": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "launch"
+        ],
+        "title": "ClaimBody",
+        "type": "object"
+      },
+      "ClaimReply": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ClaimReply_Claimed"
+          },
+          {
+            "$ref": "#/components/schemas/ClaimReply_Capped"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "capped": "#/components/schemas/ClaimReply_Capped",
+            "claimed": "#/components/schemas/ClaimReply_Claimed"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "ClaimReply_Capped": {
+        "additionalProperties": false,
+        "description": "The claim found only lapsed cards at their attempt cap, and filed these bug cards.",
+        "properties": {
+          "bugs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "capped"
+            ],
+            "example": "capped",
+            "type": "string"
+          },
+          "repeated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "repeated",
+          "bugs"
+        ],
+        "title": "ClaimReply_Capped",
+        "type": "object"
+      },
+      "ClaimReply_Claimed": {
+        "additionalProperties": false,
+        "description": "A claim: its id, which makes the caller its holder and is returned nowhere else,\nand the packet with `hash`, the SHA-256 of its text, which names the claim in a packet\nfault and which a later read of the packet must give again. `card_kind` is what the claimed card is. `lease_until` is none on a\nlane a person works. `judges` is what the submission a review or ship gate card judges\nwas made at: for a pull request its patch id, head commit and address. `target` is\nwhere the work goes, none for a lane's bug card, which has no work card: a worker's\nmachinery and a script take the repository and branch from it, never from a result.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "card_kind": {
+            "$ref": "#/components/schemas/CardKind"
+          },
+          "claim": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "judges": {
+            "$ref": "#/components/schemas/RevisionBody"
+          },
+          "kind": {
+            "enum": [
+              "claimed"
+            ],
+            "example": "claimed",
+            "type": "string"
+          },
+          "lease_until": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          },
+          "repeated": {
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/components/schemas/Target"
+          }
+        },
+        "required": [
+          "kind",
+          "repeated",
+          "claim",
+          "card",
+          "card_kind",
+          "generation",
+          "pins"
+        ],
+        "title": "ClaimReply_Claimed",
+        "type": "object"
+      },
+      "Closed": {
+        "additionalProperties": false,
+        "description": "An epoch closed, and when.",
+        "properties": {
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "epoch": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "epoch",
+          "at"
+        ],
+        "title": "Closed",
+        "type": "object"
+      },
+      "Closing": {
+        "additionalProperties": false,
+        "description": "An ask or a release: its reason, and `usage`, left out when the harness reported none,\nwhich the board counts apart and which grants nothing.",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "Closing",
+        "type": "object"
+      },
+      "Copied": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "copy": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "copy",
+          "at"
+        ],
+        "title": "Copied",
+        "type": "object"
+      },
+      "Cost": {
+        "additionalProperties": false,
+        "description": "The usage the line's claims reported, and how many claims reported none.",
+        "properties": {
+          "cached_input_tokens": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "unknown": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "input_tokens",
+          "cached_input_tokens",
+          "output_tokens",
+          "unknown"
+        ],
+        "title": "Cost",
+        "type": "object"
+      },
+      "Costs": {
+        "additionalProperties": false,
+        "description": "The four lines: work claims, gate claims with preflight shown apart, triage, and\nwaste (starts that never claimed and claims lost to lapsed leases).",
+        "properties": {
+          "gate": {
+            "$ref": "#/components/schemas/Cost"
+          },
+          "preflight": {
+            "$ref": "#/components/schemas/Cost"
+          },
+          "triage": {
+            "$ref": "#/components/schemas/Cost"
+          },
+          "waste": {
+            "$ref": "#/components/schemas/Cost"
+          },
+          "work": {
+            "$ref": "#/components/schemas/Cost"
+          }
+        },
+        "required": [
+          "work",
+          "gate",
+          "preflight",
+          "triage",
+          "waste"
+        ],
+        "title": "Costs",
+        "type": "object"
+      },
+      "CounterWord": {
+        "enum": [
+          "attempts",
+          "asks",
+          "rounds"
+        ],
+        "type": "string"
+      },
+      "Counts": {
+        "additionalProperties": false,
+        "description": "A card's three counters with a cap, and how many times a replace handed it on.",
+        "properties": {
+          "asks": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "attempts": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "replaced": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "rounds": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "attempts",
+          "asks",
+          "rounds",
+          "replaced"
+        ],
+        "title": "Counts",
+        "type": "object"
+      },
+      "Demand": {
+        "additionalProperties": false,
+        "properties": {
+          "lanes": {
+            "items": {
+              "$ref": "#/components/schemas/LaneDemand"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lanes"
+        ],
+        "title": "Demand",
+        "type": "object"
+      },
+      "DependentsWord": {
+        "enum": [
+          "keep",
+          "cancel",
+          "drop"
+        ],
+        "type": "string"
+      },
+      "Detail": {
+        "additionalProperties": false,
+        "description": "A card's state, role and counters, with what a caller reads lifted out: `edits`, its\ncount of edits that an edit sends back with the view's lineage. A working card's open\nclaim is its `standing`.",
+        "properties": {
+          "counters": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "edits": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "front": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "notes": {
+            "items": {
+              "$ref": "#/components/schemas/NoteView"
+            },
+            "type": "array"
+          },
+          "role": {
+            "$ref": "#/components/schemas/RoleView"
+          },
+          "seat": {
+            "$ref": "#/components/schemas/Seat"
+          },
+          "standing": {
+            "$ref": "#/components/schemas/StateView"
+          },
+          "submissions": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "edits",
+          "generation",
+          "counters",
+          "submissions",
+          "seat",
+          "role",
+          "standing",
+          "notes"
+        ],
+        "title": "Detail",
+        "type": "object"
+      },
+      "EditBody": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/EditBody_ToLane"
+          },
+          {
+            "$ref": "#/components/schemas/EditBody_SwapWith"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "lane": "#/components/schemas/EditBody_ToLane",
+            "swap": "#/components/schemas/EditBody_SwapWith"
+          },
+          "propertyName": "change"
+        },
+        "type": "object"
+      },
+      "EditBody_SwapWith": {
+        "additionalProperties": false,
+        "description": "The card on the same belt this card changes places with, and the card's count of\nedits the caller read with the lineage it was read in.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "change": {
+            "enum": [
+              "swap"
+            ],
+            "example": "swap",
+            "type": "string"
+          },
+          "edits": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "change",
+          "card",
+          "edits",
+          "lineage"
+        ],
+        "title": "EditBody_SwapWith",
+        "type": "object"
+      },
+      "EditBody_ToLane": {
+        "additionalProperties": false,
+        "description": "`edits` is the card's count of edits the caller read, and `lineage` the epoch's\nlineage it was read in, both as the card's view shows them: a retry sent after a\nlater edit is told from a new edit by them, and a count read before a restore is\nstale.",
+        "properties": {
+          "change": {
+            "enum": [
+              "lane"
+            ],
+            "example": "lane",
+            "type": "string"
+          },
+          "edits": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "lineage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "change",
+          "lane",
+          "edits",
+          "lineage"
+        ],
+        "title": "EditBody_ToLane",
+        "type": "object"
+      },
+      "EpochStarted": {
+        "additionalProperties": false,
+        "properties": {
+          "epoch": {
+            "type": "string"
+          },
+          "lanes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "epoch",
+          "lanes"
+        ],
+        "title": "EpochStarted",
+        "type": "object"
+      },
+      "EventView": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/EventView_CreateView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_ClaimEvent"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_LapseView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_NoteEvent"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_ReleaseView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_AskView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_SubmitView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_VerdictView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_CancelView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_EditView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_RepinView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_FileView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_ForceView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_Nothing"
+          }
+        ],
+        "description": "A write as `step` applied it, a variant for each verb.",
+        "discriminator": {
+          "mapping": {
+            "ask": "#/components/schemas/EventView_AskView",
+            "cancel": "#/components/schemas/EventView_CancelView",
+            "claim": "#/components/schemas/EventView_ClaimEvent",
+            "create": "#/components/schemas/EventView_CreateView",
+            "edit": "#/components/schemas/EventView_EditView",
+            "file": "#/components/schemas/EventView_FileView",
+            "force": "#/components/schemas/EventView_ForceView",
+            "lapse": "#/components/schemas/EventView_LapseView",
+            "note": "#/components/schemas/EventView_NoteEvent",
+            "release": "#/components/schemas/EventView_ReleaseView",
+            "repin": "#/components/schemas/EventView_RepinView",
+            "restore": "#/components/schemas/EventView_Nothing",
+            "submit": "#/components/schemas/EventView_SubmitView",
+            "verdict": "#/components/schemas/EventView_VerdictView"
+          },
+          "propertyName": "verb"
+        },
+        "type": "object"
+      },
+      "EventView_AskView": {
+        "additionalProperties": false,
+        "description": "The claim of that generation could not go on.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "verb": {
+            "enum": [
+              "ask"
+            ],
+            "example": "ask",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "card",
+          "generation",
+          "reason"
+        ],
+        "title": "EventView_AskView",
+        "type": "object"
+      },
+      "EventView_CancelView": {
+        "additionalProperties": false,
+        "description": "A card cancelled, and what became of the cards that relied on it.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "dependents": {
+            "$ref": "#/components/schemas/DependentsWord"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "verb": {
+            "enum": [
+              "cancel"
+            ],
+            "example": "cancel",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "card",
+          "dependents",
+          "reason"
+        ],
+        "title": "EventView_CancelView",
+        "type": "object"
+      },
+      "EventView_ClaimEvent": {
+        "additionalProperties": false,
+        "description": "A claim on a lane from a start, narrowed to a card if it named one.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "launch": {
+            "type": "string"
+          },
+          "verb": {
+            "enum": [
+              "claim"
+            ],
+            "example": "claim",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "lane",
+          "launch"
+        ],
+        "title": "EventView_ClaimEvent",
+        "type": "object"
+      },
+      "EventView_CreateView": {
+        "additionalProperties": false,
+        "description": "A card made from its file, on a lane.",
+        "properties": {
+          "carded_from": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "file": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "parent": {
+            "$ref": "#/components/schemas/ParentView"
+          },
+          "verb": {
+            "enum": [
+              "create"
+            ],
+            "example": "create",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "file",
+          "lane"
+        ],
+        "title": "EventView_CreateView",
+        "type": "object"
+      },
+      "EventView_EditView": {
+        "additionalProperties": false,
+        "description": "An edit, by the card's count of edits its caller read.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "change": {
+            "$ref": "#/components/schemas/ChangeView"
+          },
+          "edits": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "verb": {
+            "enum": [
+              "edit"
+            ],
+            "example": "edit",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "card",
+          "change",
+          "edits"
+        ],
+        "title": "EventView_EditView",
+        "type": "object"
+      },
+      "EventView_FileView": {
+        "additionalProperties": false,
+        "description": "A bug card filed, and why.",
+        "properties": {
+          "filing": {
+            "$ref": "#/components/schemas/FilingView"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "verb": {
+            "enum": [
+              "file"
+            ],
+            "example": "file",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "filing",
+          "reason"
+        ],
+        "title": "EventView_FileView",
+        "type": "object"
+      },
+      "EventView_ForceView": {
+        "additionalProperties": false,
+        "description": "The owner's force on a card, and his reason.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "form": {
+            "$ref": "#/components/schemas/FormView"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "verb": {
+            "enum": [
+              "force"
+            ],
+            "example": "force",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "card",
+          "form",
+          "reason"
+        ],
+        "title": "EventView_ForceView",
+        "type": "object"
+      },
+      "EventView_LapseView": {
+        "additionalProperties": false,
+        "description": "The claim of that generation whose lease was cut short.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "verb": {
+            "enum": [
+              "lapse"
+            ],
+            "example": "lapse",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "card",
+          "generation"
+        ],
+        "title": "EventView_LapseView",
+        "type": "object"
+      },
+      "EventView_NoteEvent": {
+        "additionalProperties": false,
+        "description": "A note from the claim of that generation.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "note": {
+            "type": "string"
+          },
+          "verb": {
+            "enum": [
+              "note"
+            ],
+            "example": "note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "card",
+          "generation",
+          "note"
+        ],
+        "title": "EventView_NoteEvent",
+        "type": "object"
+      },
+      "EventView_Nothing": {
+        "additionalProperties": false,
+        "description": "Nothing more.",
+        "properties": {
+          "verb": {
+            "enum": [
+              "restore"
+            ],
+            "example": "restore",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb"
+        ],
+        "title": "EventView_Nothing",
+        "type": "object"
+      },
+      "EventView_ReleaseView": {
+        "additionalProperties": false,
+        "description": "The claim of that generation gave the card back.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "verb": {
+            "enum": [
+              "release"
+            ],
+            "example": "release",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "card",
+          "generation",
+          "reason"
+        ],
+        "title": "EventView_ReleaseView",
+        "type": "object"
+      },
+      "EventView_RepinView": {
+        "additionalProperties": false,
+        "description": "A card moved to a newer revision of its file, from the commit it was at.",
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "from": {
+            "type": "string"
+          },
+          "verb": {
+            "enum": [
+              "repin"
+            ],
+            "example": "repin",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "file",
+          "from"
+        ],
+        "title": "EventView_RepinView",
+        "type": "object"
+      },
+      "EventView_SubmitView": {
+        "additionalProperties": false,
+        "description": "A submission from the claim of that generation.",
+        "properties": {
+          "adopts": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          },
+          "card": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "result": {
+            "$ref": "#/components/schemas/RemedyWord"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/RevisionBody"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "verb": {
+            "enum": [
+              "submit"
+            ],
+            "example": "submit",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "card",
+          "generation",
+          "revision",
+          "adopts"
+        ],
+        "title": "EventView_SubmitView",
+        "type": "object"
+      },
+      "EventView_VerdictView": {
+        "additionalProperties": false,
+        "description": "A verdict from the claim of that generation.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/FindingView"
+            },
+            "type": "array"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "merge_commit": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "verb": {
+            "enum": [
+              "verdict"
+            ],
+            "example": "verdict",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictWord"
+          }
+        },
+        "required": [
+          "verb",
+          "card",
+          "generation",
+          "verdict",
+          "findings"
+        ],
+        "title": "EventView_VerdictView",
+        "type": "object"
+      },
+      "Events": {
+        "additionalProperties": false,
+        "description": "A page of events, numbered within `lineage`. A reader keeps `lineage` and the last\n`seq` it read, and sends both back.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/Logged"
+            },
+            "type": "array"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "page": {
+            "$ref": "#/components/schemas/PageWord"
+          }
+        },
+        "required": [
+          "lineage",
+          "page",
+          "entries"
+        ],
+        "title": "Events",
+        "type": "object"
+      },
+      "FaultReported": {
+        "additionalProperties": false,
+        "description": "A packet fault's report: whether it was this report again, which files nothing, the\nCMRNs of its fault cards on `owner`, one in each open epoch it filed in, and every\nclaim it touched. A fault that touched no claim files no card.",
+        "properties": {
+          "bugs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "claims": {
+            "items": {
+              "$ref": "#/components/schemas/TaintedClaim"
+            },
+            "type": "array"
+          },
+          "repeated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "repeated",
+          "bugs",
+          "claims"
+        ],
+        "title": "FaultReported",
+        "type": "object"
+      },
+      "FileBody": {
+        "additionalProperties": false,
+        "description": "One revision of a file: the commit that holds it, its path there, the hash of its\nbytes and the bytes as text.",
+        "properties": {
+          "commit": {
+            "description": "40 hex characters.",
+            "type": "string"
+          },
+          "hash": {
+            "description": "The SHA-256 of `text`, 64 hex characters.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Where the file is at that commit, such as `cards/card-1.md`.",
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "commit",
+          "path",
+          "hash",
+          "text"
+        ],
+        "title": "FileBody",
+        "type": "object"
+      },
+      "FiledView": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/FiledView_ClaimFiled"
+          },
+          {
+            "$ref": "#/components/schemas/FiledView_HandFiled"
+          },
+          {
+            "$ref": "#/components/schemas/FiledView_StallFiled"
+          },
+          {
+            "$ref": "#/components/schemas/FiledView_FaultFiled"
+          }
+        ],
+        "description": "The request that filed a bug card.",
+        "discriminator": {
+          "mapping": {
+            "claim": "#/components/schemas/FiledView_ClaimFiled",
+            "fault": "#/components/schemas/FiledView_FaultFiled",
+            "hand": "#/components/schemas/FiledView_HandFiled",
+            "stall": "#/components/schemas/FiledView_StallFiled"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "FiledView_ClaimFiled": {
+        "additionalProperties": false,
+        "description": "Filed by a claim that found only lapsed cards at their attempt cap: its launch, the\nlane and the card it named.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "claim"
+            ],
+            "example": "claim",
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "launch": {
+            "type": "string"
+          },
+          "named": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "launch",
+          "lane"
+        ],
+        "title": "FiledView_ClaimFiled",
+        "type": "object"
+      },
+      "FiledView_FaultFiled": {
+        "additionalProperties": false,
+        "description": "A lane's fault, by the hash of the request's body.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "fault"
+            ],
+            "example": "fault",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "body"
+        ],
+        "title": "FiledView_FaultFiled",
+        "type": "object"
+      },
+      "FiledView_HandFiled": {
+        "additionalProperties": false,
+        "description": "Filed by hand, by the hash of the request's body.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "hand"
+            ],
+            "example": "hand",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "body"
+        ],
+        "title": "FiledView_HandFiled",
+        "type": "object"
+      },
+      "FiledView_StallFiled": {
+        "additionalProperties": false,
+        "description": "A stall's, by the hash of the request's body.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "stall"
+            ],
+            "example": "stall",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "body"
+        ],
+        "title": "FiledView_StallFiled",
+        "type": "object"
+      },
+      "FilingView": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/FilingView_HandFiling"
+          },
+          {
+            "$ref": "#/components/schemas/FilingView_StallFiling"
+          },
+          {
+            "$ref": "#/components/schemas/FilingView_FaultFiling"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "fault": "#/components/schemas/FilingView_FaultFiling",
+            "hand": "#/components/schemas/FilingView_HandFiling",
+            "stall": "#/components/schemas/FilingView_StallFiling"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "FilingView_FaultFiling": {
+        "additionalProperties": false,
+        "description": "A lane's fault, which pauses it.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "fault"
+            ],
+            "example": "fault",
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "lane"
+        ],
+        "title": "FilingView_FaultFiling",
+        "type": "object"
+      },
+      "FilingView_HandFiling": {
+        "additionalProperties": false,
+        "description": "A bug card filed on a card by hand.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "hand"
+            ],
+            "example": "hand",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "card"
+        ],
+        "title": "FilingView_HandFiling",
+        "type": "object"
+      },
+      "FilingView_StallFiling": {
+        "additionalProperties": false,
+        "description": "A stall's bug card, filed on the card that sat claimable.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "stall"
+            ],
+            "example": "stall",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "card"
+        ],
+        "title": "FilingView_StallFiling",
+        "type": "object"
+      },
+      "FindingBody": {
+        "additionalProperties": false,
+        "description": "One finding: the id of the rubric row it cites, or `new` for none of them, and what it\nsays.",
+        "properties": {
+          "row": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "row",
+          "text"
+        ],
+        "title": "FindingBody",
+        "type": "object"
+      },
+      "FindingView": {
+        "additionalProperties": false,
+        "description": "One finding: the rubric row it cites or `new`, what it says, and the rubric\nrevision of the claim that made it, none on a lane with no packet.",
+        "properties": {
+          "row": {
+            "type": "string"
+          },
+          "rubric": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "row",
+          "text"
+        ],
+        "title": "FindingView",
+        "type": "object"
+      },
+      "ForceBody": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ForceBody_ForceRelease"
+          },
+          {
+            "$ref": "#/components/schemas/ForceBody_ForceShip"
+          },
+          {
+            "$ref": "#/components/schemas/ForceBody_ForceCancel"
+          },
+          {
+            "$ref": "#/components/schemas/ForceBody_ForceReset"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "cancel": "#/components/schemas/ForceBody_ForceCancel",
+            "release": "#/components/schemas/ForceBody_ForceRelease",
+            "reset": "#/components/schemas/ForceBody_ForceReset",
+            "ship": "#/components/schemas/ForceBody_ForceShip"
+          },
+          "propertyName": "form"
+        },
+        "type": "object"
+      },
+      "ForceBody_ForceCancel": {
+        "additionalProperties": false,
+        "description": "`lineage` is the epoch's lineage as the card's view showed it: a cancel read before a\nrestore is stale.",
+        "properties": {
+          "dependents": {
+            "$ref": "#/components/schemas/DependentsWord"
+          },
+          "form": {
+            "enum": [
+              "cancel"
+            ],
+            "example": "cancel",
+            "type": "string"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "form",
+          "reason",
+          "dependents",
+          "lineage"
+        ],
+        "title": "ForceBody_ForceCancel",
+        "type": "object"
+      },
+      "ForceBody_ForceRelease": {
+        "additionalProperties": false,
+        "description": "`lineage`, `generation` and `submissions` are the epoch's lineage and the card's\ngeneration and count of submissions as the card's view showed them: a release read\nbefore a restore, before the card was claimed again, or before its claim submitted,\nis stale.",
+        "properties": {
+          "form": {
+            "enum": [
+              "release"
+            ],
+            "example": "release",
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "submissions": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "form",
+          "reason",
+          "lineage",
+          "generation",
+          "submissions"
+        ],
+        "title": "ForceBody_ForceRelease",
+        "type": "object"
+      },
+      "ForceBody_ForceReset": {
+        "additionalProperties": false,
+        "description": "`lineage` is the epoch's lineage as the card's view showed it: a reset read before a\nrestore is stale.",
+        "properties": {
+          "counter": {
+            "$ref": "#/components/schemas/CounterWord"
+          },
+          "form": {
+            "enum": [
+              "reset"
+            ],
+            "example": "reset",
+            "type": "string"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "form",
+          "reason",
+          "counter",
+          "lineage"
+        ],
+        "title": "ForceBody_ForceReset",
+        "type": "object"
+      },
+      "ForceBody_ForceShip": {
+        "additionalProperties": false,
+        "description": "A forced ship: a gate card's verdict, a bug card's result, or neither, each left out\nwhere the card takes none and refused where it is wrong. `lineage`, `generation` and\n`submissions` are as a release reads them, and a ship read before any of them moved\nis stale.",
+        "properties": {
+          "form": {
+            "enum": [
+              "ship"
+            ],
+            "example": "ship",
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/RemedyWord"
+          },
+          "submissions": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictWord"
+          }
+        },
+        "required": [
+          "form",
+          "reason",
+          "lineage",
+          "generation",
+          "submissions"
+        ],
+        "title": "ForceBody_ForceShip",
+        "type": "object"
+      },
+      "FormView": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/FormView_Nothing"
+          },
+          {
+            "$ref": "#/components/schemas/FormView_ShipForm"
+          },
+          {
+            "$ref": "#/components/schemas/FormView_CancelForm"
+          },
+          {
+            "$ref": "#/components/schemas/FormView_ResetForm"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "cancel": "#/components/schemas/FormView_CancelForm",
+            "release": "#/components/schemas/FormView_Nothing",
+            "reset": "#/components/schemas/FormView_ResetForm",
+            "ship": "#/components/schemas/FormView_ShipForm"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "FormView_CancelForm": {
+        "additionalProperties": false,
+        "description": "A forced cancel, and what became of the cards that relied on the card.",
+        "properties": {
+          "dependents": {
+            "$ref": "#/components/schemas/DependentsWord"
+          },
+          "kind": {
+            "enum": [
+              "cancel"
+            ],
+            "example": "cancel",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "dependents"
+        ],
+        "title": "FormView_CancelForm",
+        "type": "object"
+      },
+      "FormView_Nothing": {
+        "additionalProperties": false,
+        "description": "Nothing more.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "release"
+            ],
+            "example": "release",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "FormView_Nothing",
+        "type": "object"
+      },
+      "FormView_ResetForm": {
+        "additionalProperties": false,
+        "description": "A counter set back to zero.",
+        "properties": {
+          "counter": {
+            "$ref": "#/components/schemas/CounterWord"
+          },
+          "kind": {
+            "enum": [
+              "reset"
+            ],
+            "example": "reset",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "counter"
+        ],
+        "title": "FormView_ResetForm",
+        "type": "object"
+      },
+      "FormView_ShipForm": {
+        "additionalProperties": false,
+        "description": "A forced ship, with the verdict or the result it supplied, if either.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "ship"
+            ],
+            "example": "ship",
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/RemedyWord"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictWord"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "FormView_ShipForm",
+        "type": "object"
+      },
+      "GateRow": {
+        "additionalProperties": false,
+        "description": "A gate and the lane that judges it.",
+        "properties": {
+          "lane": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "lane"
+        ],
+        "title": "GateRow",
+        "type": "object"
+      },
+      "Health": {
+        "additionalProperties": false,
+        "properties": {
+          "copy_age": {
+            "description": "Seconds since the newest daily copy was taken, none if there is none.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "min_client": {
+            "description": "The oldest `cm` the API accepts, `major.minor.patch`: an older one is refused\n`upgrade_required`, told to run `cm upgrade` with this version.",
+            "type": "string"
+          },
+          "runner_polled_ago": {
+            "description": "Seconds since the runner last read demand, none since the API started.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "schema": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "schema",
+          "min_client"
+        ],
+        "title": "Health",
+        "type": "object"
+      },
+      "KitRow": {
+        "additionalProperties": false,
+        "description": "What a lane's workers run on, and the recipe their packets are compiled from.",
+        "properties": {
+          "effort": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "recipe": {
+            "$ref": "#/components/schemas/RecipeRow"
+          }
+        },
+        "required": [
+          "harness",
+          "model",
+          "effort",
+          "recipe"
+        ],
+        "title": "KitRow",
+        "type": "object"
+      },
+      "LaneDemand": {
+        "additionalProperties": false,
+        "description": "One lane's demand. `capacity_left` is none on a lane a person works.\n`starts_pending` are the starts of the last ten minutes no claim has come from.\n`starts_unclaimed` are the starts in a row, newest back, that passed ten minutes with\nno claim: three are a lane that will not start.",
+        "properties": {
+          "capacity_left": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "claimable": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "starts_pending": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "starts_unclaimed": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lane",
+          "claimable",
+          "starts_pending",
+          "starts_unclaimed"
+        ],
+        "title": "LaneDemand",
+        "type": "object"
+      },
+      "LaneHead": {
+        "additionalProperties": false,
+        "description": "What every lane gives: its name, its cap on asks, the lane of its cards' preflight\ncards (`null` for none), the stages of gates after a submit (`[]` for none), and\nwhether its results adopt revisions. Each changes what reviews a card gets, so none\nmay be left out: a lane that left out `after` would ship its cards unreviewed.",
+        "properties": {
+          "adopts": {
+            "type": "boolean"
+          },
+          "after": {
+            "items": {
+              "items": {
+                "$ref": "#/components/schemas/GateRow"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "asks": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "preflight": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "asks",
+          "preflight",
+          "after",
+          "adopts"
+        ],
+        "title": "LaneHead",
+        "type": "object"
+      },
+      "LaneLine": {
+        "additionalProperties": false,
+        "properties": {
+          "lane": {
+            "type": "string"
+          },
+          "paused": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "lane",
+          "paused"
+        ],
+        "title": "LaneLine",
+        "type": "object"
+      },
+      "LaneRow": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/LaneRow_PersonLane"
+          },
+          {
+            "$ref": "#/components/schemas/LaneRow_ModelLane"
+          },
+          {
+            "$ref": "#/components/schemas/LaneRow_ScriptLane"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "model": "#/components/schemas/LaneRow_ModelLane",
+            "person": "#/components/schemas/LaneRow_PersonLane",
+            "script": "#/components/schemas/LaneRow_ScriptLane"
+          },
+          "propertyName": "worker"
+        },
+        "type": "object"
+      },
+      "LaneRow_ModelLane": {
+        "additionalProperties": false,
+        "description": "A lane a model works, with its kit.",
+        "properties": {
+          "kit": {
+            "$ref": "#/components/schemas/KitRow"
+          },
+          "lane": {
+            "$ref": "#/components/schemas/LaneHead"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/LimitsRow"
+          },
+          "worker": {
+            "enum": [
+              "model"
+            ],
+            "example": "model",
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker",
+          "lane",
+          "limits",
+          "kit"
+        ],
+        "title": "LaneRow_ModelLane",
+        "type": "object"
+      },
+      "LaneRow_PersonLane": {
+        "additionalProperties": false,
+        "description": "A lane a person works: it has no limits, and a row that gives them is refused. With\na `null` kit its workers are handed no packet.",
+        "properties": {
+          "kit": {
+            "additionalProperties": false,
+            "description": "What a lane's workers run on, and the recipe their packets are compiled from.",
+            "nullable": true,
+            "properties": {
+              "effort": {
+                "type": "string"
+              },
+              "harness": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "recipe": {
+                "$ref": "#/components/schemas/RecipeRow"
+              }
+            },
+            "required": [
+              "harness",
+              "model",
+              "effort",
+              "recipe"
+            ],
+            "type": "object"
+          },
+          "lane": {
+            "$ref": "#/components/schemas/LaneHead"
+          },
+          "worker": {
+            "enum": [
+              "person"
+            ],
+            "example": "person",
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker",
+          "lane",
+          "kit"
+        ],
+        "title": "LaneRow_PersonLane",
+        "type": "object"
+      },
+      "LaneRow_ScriptLane": {
+        "additionalProperties": false,
+        "description": "A lane a script works. With a `null` kit its workers are handed no packet.",
+        "properties": {
+          "kit": {
+            "additionalProperties": false,
+            "description": "What a lane's workers run on, and the recipe their packets are compiled from.",
+            "nullable": true,
+            "properties": {
+              "effort": {
+                "type": "string"
+              },
+              "harness": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "recipe": {
+                "$ref": "#/components/schemas/RecipeRow"
+              }
+            },
+            "required": [
+              "harness",
+              "model",
+              "effort",
+              "recipe"
+            ],
+            "type": "object"
+          },
+          "lane": {
+            "$ref": "#/components/schemas/LaneHead"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/LimitsRow"
+          },
+          "worker": {
+            "enum": [
+              "script"
+            ],
+            "example": "script",
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker",
+          "lane",
+          "limits",
+          "kit"
+        ],
+        "title": "LaneRow_ScriptLane",
+        "type": "object"
+      },
+      "LanesBody": {
+        "additionalProperties": false,
+        "properties": {
+          "lanes": {
+            "items": {
+              "$ref": "#/components/schemas/LaneRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lanes"
+        ],
+        "title": "LanesBody",
+        "type": "object"
+      },
+      "LimitsRow": {
+        "additionalProperties": false,
+        "description": "How many leases the lane holds at once, each lease in seconds, and the attempts a card\ngets.",
+        "properties": {
+          "attempts": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "capacity": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "lease": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "capacity",
+          "lease",
+          "attempts"
+        ],
+        "title": "LimitsRow",
+        "type": "object"
+      },
+      "Logged": {
+        "additionalProperties": false,
+        "description": "One event. A write has its verb, the event as `step` applied it, without a card file's\nbytes and with no claim id, the receipt, and `opened`, every card the write made (`[]`\nfor none); a start has the verb `start`, its lane and\nits launch id; an epoch's close has the verb `close`; the\nrow that took the place of a pruned epoch's events has the verb `prune`. `actor` is the\n`sub` of the token that wrote it.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "event": {
+            "$ref": "#/components/schemas/EventView"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "launch": {
+            "type": "string"
+          },
+          "opened": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/Receipt"
+          },
+          "seq": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "verb": {
+            "$ref": "#/components/schemas/VerbWord"
+          }
+        },
+        "required": [
+          "seq",
+          "at",
+          "actor",
+          "verb"
+        ],
+        "title": "Logged",
+        "type": "object"
+      },
+      "NoteBody": {
+        "additionalProperties": false,
+        "description": "A note for the card's next worker.",
+        "properties": {
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "note"
+        ],
+        "title": "NoteBody",
+        "type": "object"
+      },
+      "NoteView": {
+        "additionalProperties": false,
+        "description": "A note a claim of that generation left for the card's next worker.",
+        "properties": {
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "generation",
+          "note"
+        ],
+        "title": "NoteView",
+        "type": "object"
+      },
+      "Oldest": {
+        "additionalProperties": false,
+        "description": "The oldest live card on `owner`, and its age in seconds.",
+        "properties": {
+          "age": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "card": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "card",
+          "age"
+        ],
+        "title": "Oldest",
+        "type": "object"
+      },
+      "Packet": {
+        "additionalProperties": false,
+        "description": "The packet a claim was handed, the bytes kept when it was compiled, `hash`, the\nSHA-256 of its text, and the revisions of the card files it holds. None on a lane with\nno recipe.",
+        "properties": {
+          "hash": {
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pins"
+        ],
+        "title": "Packet",
+        "type": "object"
+      },
+      "PacketFaultBody": {
+        "additionalProperties": false,
+        "description": "A packet fault: what is wrong, which packets it touched, and `receiving_epoch`, the\nopen epoch whose fault card takes each touched claim of a closed epoch. It may be left\nout when no touched claim is of a closed epoch; a report that needs it and leaves it\nout, or names an epoch that is not open, is refused `no_receiving_epoch`, naming the\nopen epochs.",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "receiving_epoch": {
+            "type": "string"
+          },
+          "selector": {
+            "$ref": "#/components/schemas/SelectorBody"
+          }
+        },
+        "required": [
+          "reason",
+          "selector"
+        ],
+        "title": "PacketFaultBody",
+        "type": "object"
+      },
+      "PageWord": {
+        "enum": [
+          "after",
+          "all"
+        ],
+        "type": "string"
+      },
+      "ParentView": {
+        "additionalProperties": false,
+        "description": "The card a child is written under, the generation of that card's claim, and\nwhether the child goes in front of a bug card's subject.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "front": {
+            "type": "boolean"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "card",
+          "generation",
+          "front"
+        ],
+        "title": "ParentView",
+        "type": "object"
+      },
+      "Pin": {
+        "additionalProperties": false,
+        "description": "A template, rule or skill revision: `cmrn::rule/rule-a@<commit>` and its hash.",
+        "properties": {
+          "hash": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reference",
+          "hash"
+        ],
+        "title": "Pin",
+        "type": "object"
+      },
+      "Problem": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Problem_Plain"
+          },
+          {
+            "$ref": "#/components/schemas/Problem_ClaimClosed"
+          },
+          {
+            "$ref": "#/components/schemas/Problem_UpgradeRequired"
+          }
+        ],
+        "description": "A refusal: `code` is what a client matches on and `sentence` is for a person, a variant for each code that carries a field beside them.",
+        "discriminator": {
+          "mapping": {
+            "adoption_not_allowed": "#/components/schemas/Problem_Plain",
+            "already_zero": "#/components/schemas/Problem_Plain",
+            "bad_copy": "#/components/schemas/Problem_Plain",
+            "bad_lanes": "#/components/schemas/Problem_Plain",
+            "bad_name": "#/components/schemas/Problem_Plain",
+            "bad_request": "#/components/schemas/Problem_Plain",
+            "bad_rubric": "#/components/schemas/Problem_Plain",
+            "bad_template": "#/components/schemas/Problem_Plain",
+            "bad_token": "#/components/schemas/Problem_Plain",
+            "blank": "#/components/schemas/Problem_Plain",
+            "cap_would_change": "#/components/schemas/Problem_Plain",
+            "card_exists": "#/components/schemas/Problem_Plain",
+            "child_of_taken": "#/components/schemas/Problem_Plain",
+            "claim_closed": "#/components/schemas/Problem_ClaimClosed",
+            "cycle": "#/components/schemas/Problem_Plain",
+            "epoch_closed": "#/components/schemas/Problem_Plain",
+            "epoch_exists": "#/components/schemas/Problem_Plain",
+            "epoch_live": "#/components/schemas/Problem_Plain",
+            "front_needs_subject": "#/components/schemas/Problem_Plain",
+            "gate_submits": "#/components/schemas/Problem_Plain",
+            "hash_mismatch": "#/components/schemas/Problem_Plain",
+            "header_fields": "#/components/schemas/Problem_Plain",
+            "header_pinned": "#/components/schemas/Problem_Plain",
+            "idea_changed": "#/components/schemas/Problem_Plain",
+            "key_reused": "#/components/schemas/Problem_Plain",
+            "lane_full": "#/components/schemas/Problem_Plain",
+            "last_in_front": "#/components/schemas/Problem_Plain",
+            "lease_open": "#/components/schemas/Problem_Plain",
+            "left_behind": "#/components/schemas/Problem_Plain",
+            "merge": "#/components/schemas/Problem_Plain",
+            "name_mismatch": "#/components/schemas/Problem_Plain",
+            "no_base": "#/components/schemas/Problem_Plain",
+            "no_expiry": "#/components/schemas/Problem_Plain",
+            "no_findings": "#/components/schemas/Problem_Plain",
+            "no_header": "#/components/schemas/Problem_Plain",
+            "no_live_lease": "#/components/schemas/Problem_Plain",
+            "no_move": "#/components/schemas/Problem_Plain",
+            "no_open_claim": "#/components/schemas/Problem_Plain",
+            "no_open_epoch": "#/components/schemas/Problem_Plain",
+            "no_path": "#/components/schemas/Problem_Plain",
+            "no_receiving_epoch": "#/components/schemas/Problem_Plain",
+            "no_such_card": "#/components/schemas/Problem_Plain",
+            "no_such_claim": "#/components/schemas/Problem_Plain",
+            "no_such_copy": "#/components/schemas/Problem_Plain",
+            "no_such_epoch": "#/components/schemas/Problem_Plain",
+            "no_such_lane": "#/components/schemas/Problem_Plain",
+            "no_such_start": "#/components/schemas/Problem_Plain",
+            "no_token": "#/components/schemas/Problem_Plain",
+            "not_claimable": "#/components/schemas/Problem_Plain",
+            "not_closed": "#/components/schemas/Problem_Plain",
+            "not_gate": "#/components/schemas/Problem_Plain",
+            "not_held": "#/components/schemas/Problem_Plain",
+            "not_holder": "#/components/schemas/Problem_Plain",
+            "not_live": "#/components/schemas/Problem_Plain",
+            "not_newer": "#/components/schemas/Problem_Plain",
+            "not_planned": "#/components/schemas/Problem_Plain",
+            "not_utf8": "#/components/schemas/Problem_Plain",
+            "not_work": "#/components/schemas/Problem_Plain",
+            "nothing_claimable": "#/components/schemas/Problem_Plain",
+            "nothing_to_hand_on": "#/components/schemas/Problem_Plain",
+            "other_belt": "#/components/schemas/Problem_Plain",
+            "other_epoch": "#/components/schemas/Problem_Plain",
+            "other_lane": "#/components/schemas/Problem_Plain",
+            "other_packet": "#/components/schemas/Problem_Plain",
+            "parent_is_gate": "#/components/schemas/Problem_Plain",
+            "pauses_lane": "#/components/schemas/Problem_Plain",
+            "person_lane": "#/components/schemas/Problem_Plain",
+            "relied_on": "#/components/schemas/Problem_Plain",
+            "rely_on_cancelled": "#/components/schemas/Problem_Plain",
+            "rely_on_child": "#/components/schemas/Problem_Plain",
+            "rely_on_missing": "#/components/schemas/Problem_Plain",
+            "rely_on_work": "#/components/schemas/Problem_Plain",
+            "result_word": "#/components/schemas/Problem_Plain",
+            "ring": "#/components/schemas/Problem_Plain",
+            "ship_in_flight": "#/components/schemas/Problem_Plain",
+            "slot_kind": "#/components/schemas/Problem_Plain",
+            "stale_accept": "#/components/schemas/Problem_Plain",
+            "stale_call": "#/components/schemas/Problem_Plain",
+            "stale_edit": "#/components/schemas/Problem_Plain",
+            "store": "#/components/schemas/Problem_Plain",
+            "subject_at_cap": "#/components/schemas/Problem_Plain",
+            "target": "#/components/schemas/Problem_Plain",
+            "token_alg": "#/components/schemas/Problem_Plain",
+            "token_expired": "#/components/schemas/Problem_Plain",
+            "triaging": "#/components/schemas/Problem_Plain",
+            "unaccepted": "#/components/schemas/Problem_Plain",
+            "unknown_class": "#/components/schemas/Problem_Plain",
+            "unknown_row": "#/components/schemas/Problem_Plain",
+            "unregistered": "#/components/schemas/Problem_Plain",
+            "unsigned_token": "#/components/schemas/Problem_Plain",
+            "upgrade_required": "#/components/schemas/Problem_UpgradeRequired",
+            "verdict_needed": "#/components/schemas/Problem_Plain",
+            "waited_on": "#/components/schemas/Problem_Plain",
+            "wrong_epoch": "#/components/schemas/Problem_Plain",
+            "wrong_lane": "#/components/schemas/Problem_Plain",
+            "wrong_scope": "#/components/schemas/Problem_Plain"
+          },
+          "propertyName": "code"
+        },
+        "type": "object"
+      },
+      "Problem_ClaimClosed": {
+        "additionalProperties": false,
+        "description": "`claim_closed`: `card` is the card of the closed claim the launch held, where the runner records the orphan's work.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "code": {
+            "enum": [
+              "claim_closed"
+            ],
+            "example": "claim_closed",
+            "type": "string"
+          },
+          "sentence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "sentence",
+          "card"
+        ],
+        "title": "Problem_ClaimClosed",
+        "type": "object"
+      },
+      "Problem_Plain": {
+        "additionalProperties": false,
+        "description": "A refusal whose code carries nothing beside its sentence.",
+        "properties": {
+          "code": {
+            "enum": [
+              "no_such_card",
+              "no_such_lane",
+              "other_epoch",
+              "not_utf8",
+              "no_header",
+              "header_fields",
+              "header_pinned",
+              "name_mismatch",
+              "key_reused",
+              "nothing_claimable",
+              "card_exists",
+              "hash_mismatch",
+              "slot_kind",
+              "parent_is_gate",
+              "front_needs_subject",
+              "rely_on_work",
+              "rely_on_missing",
+              "rely_on_cancelled",
+              "rely_on_child",
+              "cycle",
+              "ring",
+              "no_open_claim",
+              "stale_call",
+              "wrong_lane",
+              "lane_full",
+              "no_live_lease",
+              "lease_open",
+              "gate_submits",
+              "not_gate",
+              "target",
+              "merge",
+              "no_findings",
+              "result_word",
+              "subject_at_cap",
+              "nothing_to_hand_on",
+              "adoption_not_allowed",
+              "not_work",
+              "not_live",
+              "not_planned",
+              "ship_in_flight",
+              "relied_on",
+              "left_behind",
+              "child_of_taken",
+              "last_in_front",
+              "no_move",
+              "cap_would_change",
+              "other_belt",
+              "stale_edit",
+              "not_newer",
+              "idea_changed",
+              "not_claimable",
+              "person_lane",
+              "not_held",
+              "verdict_needed",
+              "waited_on",
+              "pauses_lane",
+              "already_zero",
+              "blank",
+              "epoch_closed",
+              "epoch_live",
+              "no_such_epoch",
+              "epoch_exists",
+              "no_such_claim",
+              "no_such_start",
+              "no_such_copy",
+              "unregistered",
+              "no_path",
+              "bad_name",
+              "bad_lanes",
+              "bad_request",
+              "store",
+              "bad_template",
+              "bad_rubric",
+              "unaccepted",
+              "unknown_class",
+              "other_lane",
+              "unknown_row",
+              "not_closed",
+              "stale_accept",
+              "bad_copy",
+              "no_base",
+              "no_token",
+              "bad_token",
+              "unsigned_token",
+              "token_alg",
+              "token_expired",
+              "no_expiry",
+              "wrong_scope",
+              "wrong_epoch",
+              "not_holder",
+              "no_open_epoch",
+              "no_receiving_epoch",
+              "other_packet",
+              "triaging"
+            ],
+            "type": "string"
+          },
+          "sentence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "sentence"
+        ],
+        "title": "Problem_Plain",
+        "type": "object"
+      },
+      "Problem_UpgradeRequired": {
+        "additionalProperties": false,
+        "description": "`upgrade_required`: `min_client` is the oldest `cm` the API accepts, `major.minor.patch`, and the sentence gives the command that installs it.",
+        "properties": {
+          "code": {
+            "enum": [
+              "upgrade_required"
+            ],
+            "example": "upgrade_required",
+            "type": "string"
+          },
+          "min_client": {
+            "type": "string"
+          },
+          "sentence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "sentence",
+          "min_client"
+        ],
+        "title": "Problem_UpgradeRequired",
+        "type": "object"
+      },
+      "Pruned": {
+        "additionalProperties": false,
+        "description": "An epoch whose events were pruned.",
+        "properties": {
+          "epoch": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "epoch"
+        ],
+        "title": "Pruned",
+        "type": "object"
+      },
+      "ReadView": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ReadView_ReadPatch"
+          },
+          {
+            "$ref": "#/components/schemas/ReadView_ReadCommit"
+          },
+          {
+            "$ref": "#/components/schemas/ReadView_ReadAdoption"
+          },
+          {
+            "$ref": "#/components/schemas/ReadView_ReadResult"
+          }
+        ],
+        "description": "What a submission's gates read: an accept counts only for the same.",
+        "discriminator": {
+          "mapping": {
+            "adoption": "#/components/schemas/ReadView_ReadAdoption",
+            "commit": "#/components/schemas/ReadView_ReadCommit",
+            "patch": "#/components/schemas/ReadView_ReadPatch",
+            "result": "#/components/schemas/ReadView_ReadResult"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "ReadView_ReadAdoption": {
+        "additionalProperties": false,
+        "description": "The hash of the set of revisions a result names to adopt.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "adoption"
+            ],
+            "example": "adoption",
+            "type": "string"
+          },
+          "set": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "set"
+        ],
+        "title": "ReadView_ReadAdoption",
+        "type": "object"
+      },
+      "ReadView_ReadCommit": {
+        "additionalProperties": false,
+        "description": "A commit, which the gates read.",
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "commit"
+            ],
+            "example": "commit",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "commit"
+        ],
+        "title": "ReadView_ReadCommit",
+        "type": "object"
+      },
+      "ReadView_ReadPatch": {
+        "additionalProperties": false,
+        "description": "A pull request's patch id, which the gates read.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "patch"
+            ],
+            "example": "patch",
+            "type": "string"
+          },
+          "patch": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "patch"
+        ],
+        "title": "ReadView_ReadPatch",
+        "type": "object"
+      },
+      "ReadView_ReadResult": {
+        "additionalProperties": false,
+        "description": "A bug card's result and the hash of the set it names to adopt.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "result"
+            ],
+            "example": "result",
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/RemedyWord"
+          },
+          "set": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "set"
+        ],
+        "title": "ReadView_ReadResult",
+        "type": "object"
+      },
+      "Reason": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "Reason",
+        "type": "object"
+      },
+      "Receipt": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Receipt_Created"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_ClaimedCard"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_CappedBugs"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Lapsed"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Noted"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Released"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Asked"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Submitted"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Judged"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Cancelled"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Edited"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Repinned"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Filed"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Forced"
+          },
+          {
+            "$ref": "#/components/schemas/Receipt_Restored"
+          }
+        ],
+        "description": "What a write did, a variant for each kind of write.",
+        "discriminator": {
+          "mapping": {
+            "asked": "#/components/schemas/Receipt_Asked",
+            "cancelled": "#/components/schemas/Receipt_Cancelled",
+            "capped": "#/components/schemas/Receipt_CappedBugs",
+            "claimed": "#/components/schemas/Receipt_ClaimedCard",
+            "created": "#/components/schemas/Receipt_Created",
+            "edited": "#/components/schemas/Receipt_Edited",
+            "filed": "#/components/schemas/Receipt_Filed",
+            "forced": "#/components/schemas/Receipt_Forced",
+            "judged": "#/components/schemas/Receipt_Judged",
+            "lapsed": "#/components/schemas/Receipt_Lapsed",
+            "noted": "#/components/schemas/Receipt_Noted",
+            "released": "#/components/schemas/Receipt_Released",
+            "repinned": "#/components/schemas/Receipt_Repinned",
+            "restored": "#/components/schemas/Receipt_Restored",
+            "submitted": "#/components/schemas/Receipt_Submitted"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "Receipt_Asked": {
+        "additionalProperties": false,
+        "description": "The card an ask was made on, and the bug card it filed.",
+        "properties": {
+          "bug": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "asked"
+            ],
+            "example": "asked",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "card",
+          "bug"
+        ],
+        "title": "Receipt_Asked",
+        "type": "object"
+      },
+      "Receipt_Cancelled": {
+        "additionalProperties": false,
+        "description": "Every card the cancel cancelled.",
+        "properties": {
+          "cards": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "cancelled"
+            ],
+            "example": "cancelled",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "cards"
+        ],
+        "title": "Receipt_Cancelled",
+        "type": "object"
+      },
+      "Receipt_CappedBugs": {
+        "additionalProperties": false,
+        "description": "The bug cards a claim filed that found only lapsed cards at their attempt cap.",
+        "properties": {
+          "bugs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "capped"
+            ],
+            "example": "capped",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "bugs"
+        ],
+        "title": "Receipt_CappedBugs",
+        "type": "object"
+      },
+      "Receipt_ClaimedCard": {
+        "additionalProperties": false,
+        "description": "The claim's card and its generation.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "claimed"
+            ],
+            "example": "claimed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "card",
+          "generation"
+        ],
+        "title": "Receipt_ClaimedCard",
+        "type": "object"
+      },
+      "Receipt_Created": {
+        "additionalProperties": false,
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "created"
+            ],
+            "example": "created",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "card"
+        ],
+        "title": "Receipt_Created",
+        "type": "object"
+      },
+      "Receipt_Edited": {
+        "additionalProperties": false,
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "edited"
+            ],
+            "example": "edited",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "card"
+        ],
+        "title": "Receipt_Edited",
+        "type": "object"
+      },
+      "Receipt_Filed": {
+        "additionalProperties": false,
+        "description": "The bug card a filing made.",
+        "properties": {
+          "bug": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "filed"
+            ],
+            "example": "filed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "bug"
+        ],
+        "title": "Receipt_Filed",
+        "type": "object"
+      },
+      "Receipt_Forced": {
+        "additionalProperties": false,
+        "description": "The card's generation, counters and state as the force left them.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "counters": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "forced"
+            ],
+            "example": "forced",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/StateView"
+          }
+        },
+        "required": [
+          "kind",
+          "card",
+          "generation",
+          "counters",
+          "state"
+        ],
+        "title": "Receipt_Forced",
+        "type": "object"
+      },
+      "Receipt_Judged": {
+        "additionalProperties": false,
+        "description": "The gate card, and its verdict.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "judged"
+            ],
+            "example": "judged",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictWord"
+          }
+        },
+        "required": [
+          "kind",
+          "card",
+          "verdict"
+        ],
+        "title": "Receipt_Judged",
+        "type": "object"
+      },
+      "Receipt_Lapsed": {
+        "additionalProperties": false,
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "lapsed"
+            ],
+            "example": "lapsed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "card"
+        ],
+        "title": "Receipt_Lapsed",
+        "type": "object"
+      },
+      "Receipt_Noted": {
+        "additionalProperties": false,
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "noted"
+            ],
+            "example": "noted",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "card"
+        ],
+        "title": "Receipt_Noted",
+        "type": "object"
+      },
+      "Receipt_Released": {
+        "additionalProperties": false,
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "released"
+            ],
+            "example": "released",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "card"
+        ],
+        "title": "Receipt_Released",
+        "type": "object"
+      },
+      "Receipt_Repinned": {
+        "additionalProperties": false,
+        "description": "The card, and the commit of the revision it is pinned at now.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "repinned"
+            ],
+            "example": "repinned",
+            "type": "string"
+          },
+          "pin": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "card",
+          "pin"
+        ],
+        "title": "Receipt_Repinned",
+        "type": "object"
+      },
+      "Receipt_Restored": {
+        "additionalProperties": false,
+        "description": "Every live claim was closed.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "restored"
+            ],
+            "example": "restored",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "Receipt_Restored",
+        "type": "object"
+      },
+      "Receipt_Submitted": {
+        "additionalProperties": false,
+        "description": "The card, and the number of its submission.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "submitted"
+            ],
+            "example": "submitted",
+            "type": "string"
+          },
+          "submission": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "card",
+          "submission"
+        ],
+        "title": "Receipt_Submitted",
+        "type": "object"
+      },
+      "RecipeKind": {
+        "description": "The kind of a template, rule or skill, as its revision's route names it.",
+        "enum": [
+          "template",
+          "rule",
+          "skill"
+        ],
+        "type": "string"
+      },
+      "RecipeRow": {
+        "additionalProperties": false,
+        "description": "A lane's recipe: a template's id, then rules' and skills' ids, in order, `[]` for\nnone: a packet compiled without a rule its lane meant to name is not the work asked\nfor, so neither list may be left out.",
+        "properties": {
+          "rules": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "skills": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "template": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "template",
+          "rules",
+          "skills"
+        ],
+        "title": "RecipeRow",
+        "type": "object"
+      },
+      "Registered": {
+        "additionalProperties": false,
+        "description": "A revision the store holds, and for a template, rule or skill `mark`: the accepted\nmark of its name after the call, which an accept names as the mark it replaces, none\nwhile no revision of it is accepted.",
+        "properties": {
+          "hash": {
+            "type": "string"
+          },
+          "mark": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reference",
+          "hash"
+        ],
+        "title": "Registered",
+        "type": "object"
+      },
+      "RemedyWord": {
+        "enum": [
+          "resume",
+          "replace"
+        ],
+        "type": "string"
+      },
+      "RepinBody": {
+        "additionalProperties": false,
+        "description": "A newer revision of a card's file, and the commit the card is moved from.",
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/FileBody"
+          },
+          "from": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "from"
+        ],
+        "title": "RepinBody",
+        "type": "object"
+      },
+      "ReportWord": {
+        "description": "A claim's one report, by its verb.",
+        "enum": [
+          "release",
+          "ask",
+          "submit",
+          "verdict"
+        ],
+        "type": "string"
+      },
+      "RestoreBody": {
+        "additionalProperties": false,
+        "description": "`copy` is a file name `POST /v1/copies` returned.",
+        "properties": {
+          "copy": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "copy"
+        ],
+        "title": "RestoreBody",
+        "type": "object"
+      },
+      "ResultBody": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ResultBody_Submission"
+          },
+          {
+            "$ref": "#/components/schemas/ResultBody_VerdictBody"
+          },
+          {
+            "$ref": "#/components/schemas/ResultBody_BugResult"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "result": "#/components/schemas/ResultBody_BugResult",
+            "submission": "#/components/schemas/ResultBody_Submission",
+            "verdict": "#/components/schemas/ResultBody_VerdictBody"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "ResultBody_BugResult": {
+        "additionalProperties": false,
+        "description": "A bug card's result: `resume` or `replace` for a card's bug card, left out for a\nlane's, and refused where it is wrong; `adopts` and `usage` as a submission's.",
+        "properties": {
+          "adopts": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "result"
+            ],
+            "example": "result",
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/RemedyWord"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/RevisionBody"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        },
+        "required": [
+          "kind",
+          "revision",
+          "adopts"
+        ],
+        "title": "ResultBody_BugResult",
+        "type": "object"
+      },
+      "ResultBody_Submission": {
+        "additionalProperties": false,
+        "description": "A work card's submission: what it was made at, and every revision it names to adopt,\n`[]` for none. `usage` may be left out when the harness reported none, which the board\ncounts apart and which grants nothing.",
+        "properties": {
+          "adopts": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "submission"
+            ],
+            "example": "submission",
+            "type": "string"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/RevisionBody"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        },
+        "required": [
+          "kind",
+          "revision",
+          "adopts"
+        ],
+        "title": "ResultBody_Submission",
+        "type": "object"
+      },
+      "ResultBody_VerdictBody": {
+        "additionalProperties": false,
+        "description": "A gate card's verdict. A `fix` gives at least one finding. `target` is the commit of\nthe target repository a preflight read, and only a preflight gives one.\n`merge_commit` is the merge commit a ship gate observed, and only a ship gate's accept\ngives one. Each may be left out where it is not given; one missing where it is needed,\nor given where it is not, is refused. `usage` as a submission's.",
+        "properties": {
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/FindingBody"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "verdict"
+            ],
+            "example": "verdict",
+            "type": "string"
+          },
+          "merge_commit": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictWord"
+          }
+        },
+        "required": [
+          "kind",
+          "verdict",
+          "findings"
+        ],
+        "title": "ResultBody_VerdictBody",
+        "type": "object"
+      },
+      "RevisionBody": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/RevisionBody_PullBody"
+          },
+          {
+            "$ref": "#/components/schemas/RevisionBody_CommitBody"
+          }
+        ],
+        "description": "What a submission was made at: a pull request, whose patch id its reviews' accepts\nbelong to, so the same change sent again at a new head keeps them; or a commit.",
+        "discriminator": {
+          "mapping": {
+            "commit": "#/components/schemas/RevisionBody_CommitBody",
+            "pull": "#/components/schemas/RevisionBody_PullBody"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "RevisionBody_CommitBody": {
+        "additionalProperties": false,
+        "description": "A change made straight to a branch, by its commit.",
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "commit"
+            ],
+            "example": "commit",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "commit"
+        ],
+        "title": "RevisionBody_CommitBody",
+        "type": "object"
+      },
+      "RevisionBody_PullBody": {
+        "additionalProperties": false,
+        "description": "A pull request: its patch id (`git patch-id`, 40 hex characters), the head commit it\nis sent at and its address: an `https` URL of at most 512 characters, written as the\nWHATWG URL standard serializes it, with no user, whose host is an IP address or a DNS\nname.",
+        "properties": {
+          "head": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "pull"
+            ],
+            "example": "pull",
+            "type": "string"
+          },
+          "patch": {
+            "type": "string"
+          },
+          "pull": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "patch",
+          "head",
+          "pull"
+        ],
+        "title": "RevisionBody_PullBody",
+        "type": "object"
+      },
+      "RoleView": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/RoleView_WorkView"
+          },
+          {
+            "$ref": "#/components/schemas/RoleView_PreflightView"
+          },
+          {
+            "$ref": "#/components/schemas/RoleView_AfterView"
+          },
+          {
+            "$ref": "#/components/schemas/RoleView_BugView"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "after": "#/components/schemas/RoleView_AfterView",
+            "bug": "#/components/schemas/RoleView_BugView",
+            "preflight": "#/components/schemas/RoleView_PreflightView",
+            "work": "#/components/schemas/RoleView_WorkView"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "RoleView_AfterView": {
+        "additionalProperties": false,
+        "description": "A review or ship gate card: the gate it judges for, the stage and submission it is\nof, what it reads, and its subject's counts of re-pins and moves when it was made.\nIts subject is the line's `subject`.",
+        "properties": {
+          "gate": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "after"
+            ],
+            "example": "after",
+            "type": "string"
+          },
+          "moves": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "pin": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "read": {
+            "$ref": "#/components/schemas/ReadView"
+          },
+          "stage": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "submission": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "gate",
+          "stage",
+          "submission",
+          "read",
+          "pin",
+          "moves"
+        ],
+        "title": "RoleView_AfterView",
+        "type": "object"
+      },
+      "RoleView_BugView": {
+        "additionalProperties": false,
+        "description": "A bug card, filed on the line's `subject` or `subject_lane`: why it was filed, the\nrequest that filed it and what is wrong in the words of whoever filed it.",
+        "properties": {
+          "filed": {
+            "$ref": "#/components/schemas/FiledView"
+          },
+          "kind": {
+            "enum": [
+              "bug"
+            ],
+            "example": "bug",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "why": {
+            "$ref": "#/components/schemas/WhyWord"
+          }
+        },
+        "required": [
+          "kind",
+          "why"
+        ],
+        "title": "RoleView_BugView",
+        "type": "object"
+      },
+      "RoleView_PreflightView": {
+        "additionalProperties": false,
+        "description": "A preflight card: the count of re-pins of the subject it reads. Its subject is the\nline's `subject`.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "preflight"
+            ],
+            "example": "preflight",
+            "type": "string"
+          },
+          "pin": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "pin"
+        ],
+        "title": "RoleView_PreflightView",
+        "type": "object"
+      },
+      "RoleView_WorkView": {
+        "additionalProperties": false,
+        "description": "A work card: the revision of its file it is pinned at, its counts of re-pins and of\nmoves between lanes, every commit its file was registered at, the revisions it relies\non, the idea revision it was carded from and its preflight card.",
+        "properties": {
+          "carded_from": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "commits": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "file": {
+            "$ref": "#/components/schemas/Pin"
+          },
+          "kind": {
+            "enum": [
+              "work"
+            ],
+            "example": "work",
+            "type": "string"
+          },
+          "moves": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "pin": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "preflight": {
+            "type": "string"
+          },
+          "relies_on": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "file",
+          "pin",
+          "moves",
+          "commits",
+          "relies_on"
+        ],
+        "title": "RoleView_WorkView",
+        "type": "object"
+      },
+      "Seat": {
+        "additionalProperties": false,
+        "description": "A card's place on its belt: review and ship gate cards first, then preflight cards,\nbug cards and work cards, each in the order of `position`.",
+        "properties": {
+          "band": {
+            "$ref": "#/components/schemas/BandWord"
+          },
+          "position": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "band",
+          "position"
+        ],
+        "title": "Seat",
+        "type": "object"
+      },
+      "SelectorBody": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SelectorBody_ByTemplate"
+          },
+          {
+            "$ref": "#/components/schemas/SelectorBody_ByApi"
+          },
+          {
+            "$ref": "#/components/schemas/SelectorBody_ByClaim"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "api": "#/components/schemas/SelectorBody_ByApi",
+            "claim": "#/components/schemas/SelectorBody_ByClaim",
+            "template": "#/components/schemas/SelectorBody_ByTemplate"
+          },
+          "propertyName": "by"
+        },
+        "type": "object"
+      },
+      "SelectorBody_ByApi": {
+        "additionalProperties": false,
+        "description": "Every packet one version of the API compiled, `major.minor.patch`.",
+        "properties": {
+          "by": {
+            "enum": [
+              "api"
+            ],
+            "example": "api",
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "by",
+          "version"
+        ],
+        "title": "SelectorBody_ByApi",
+        "type": "object"
+      },
+      "SelectorBody_ByClaim": {
+        "additionalProperties": false,
+        "description": "One claim's packet: the claim's epoch, its card and generation, the epoch's lineage as\na view of it showed it, and the SHA-256 of the packet's text, 64 hex characters, as\nthe claim's reply or its packet's read gives it in `hash`. A lineage that is not the\nepoch's now is `stale_edit`; no claim of that card and generation is\n`no_such_claim`; a claim handed another packet, or none, is `other_packet`.",
+        "properties": {
+          "by": {
+            "enum": [
+              "claim"
+            ],
+            "example": "claim",
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "by",
+          "epoch",
+          "card",
+          "generation",
+          "lineage",
+          "packet"
+        ],
+        "title": "SelectorBody_ByClaim",
+        "type": "object"
+      },
+      "SelectorBody_ByTemplate": {
+        "additionalProperties": false,
+        "description": "Every packet compiled from one revision of a template: the template's id, such as\n`build`, and the commit, 40 hex characters.",
+        "properties": {
+          "by": {
+            "enum": [
+              "template"
+            ],
+            "example": "template",
+            "type": "string"
+          },
+          "commit": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "by",
+          "name",
+          "commit"
+        ],
+        "title": "SelectorBody_ByTemplate",
+        "type": "object"
+      },
+      "StallBody": {
+        "additionalProperties": false,
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "card",
+          "reason"
+        ],
+        "title": "StallBody",
+        "type": "object"
+      },
+      "StartBody": {
+        "additionalProperties": false,
+        "properties": {
+          "launch": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "launch"
+        ],
+        "title": "StartBody",
+        "type": "object"
+      },
+      "Started": {
+        "additionalProperties": false,
+        "properties": {
+          "lane": {
+            "type": "string"
+          },
+          "launch": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "lane",
+          "launch"
+        ],
+        "title": "Started",
+        "type": "object"
+      },
+      "StateView": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/StateView_Nothing"
+          },
+          {
+            "$ref": "#/components/schemas/StateView_ClaimView"
+          },
+          {
+            "$ref": "#/components/schemas/StateView_OpenView"
+          },
+          {
+            "$ref": "#/components/schemas/StateView_JudgedView"
+          },
+          {
+            "$ref": "#/components/schemas/StateView_DoneView"
+          },
+          {
+            "$ref": "#/components/schemas/StateView_ForcedView"
+          },
+          {
+            "$ref": "#/components/schemas/StateView_CancelledView"
+          }
+        ],
+        "description": "A card's state. `judged`, `done` and `forced` are the three ways a card ships.",
+        "discriminator": {
+          "mapping": {
+            "cancelled": "#/components/schemas/StateView_CancelledView",
+            "done": "#/components/schemas/StateView_DoneView",
+            "forced": "#/components/schemas/StateView_ForcedView",
+            "judged": "#/components/schemas/StateView_JudgedView",
+            "planned": "#/components/schemas/StateView_Nothing",
+            "submitted": "#/components/schemas/StateView_OpenView",
+            "working": "#/components/schemas/StateView_ClaimView"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "StateView_CancelledView": {
+        "additionalProperties": false,
+        "description": "A cancelled card, with the submission it was cancelled under.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "cancelled"
+            ],
+            "example": "cancelled",
+            "type": "string"
+          },
+          "submission": {
+            "$ref": "#/components/schemas/SubmissionView"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "StateView_CancelledView",
+        "type": "object"
+      },
+      "StateView_ClaimView": {
+        "additionalProperties": false,
+        "description": "A card's open claim, by its launch: its generation, the end of its lease (none on a\nlane a person works), whether a lapse cut it short, and the card the claim named.",
+        "properties": {
+          "cut": {
+            "type": "boolean"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "working"
+            ],
+            "example": "working",
+            "type": "string"
+          },
+          "launch": {
+            "type": "string"
+          },
+          "lease_until": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "named": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "generation",
+          "cut",
+          "launch"
+        ],
+        "title": "StateView_ClaimView",
+        "type": "object"
+      },
+      "StateView_DoneView": {
+        "additionalProperties": false,
+        "description": "A card shipped by its gates, with the submission that shipped.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "done"
+            ],
+            "example": "done",
+            "type": "string"
+          },
+          "submission": {
+            "$ref": "#/components/schemas/SubmissionView"
+          }
+        },
+        "required": [
+          "kind",
+          "submission"
+        ],
+        "title": "StateView_DoneView",
+        "type": "object"
+      },
+      "StateView_ForcedView": {
+        "additionalProperties": false,
+        "description": "A card shipped by the owner's force, with the submission open then.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "forced"
+            ],
+            "example": "forced",
+            "type": "string"
+          },
+          "submission": {
+            "$ref": "#/components/schemas/SubmissionView"
+          }
+        },
+        "required": [
+          "kind",
+          "submission"
+        ],
+        "title": "StateView_ForcedView",
+        "type": "object"
+      },
+      "StateView_JudgedView": {
+        "additionalProperties": false,
+        "description": "A gate card shipped with its verdict and the commit a preflight read or a ship\ngate's accept observed.",
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "judged"
+            ],
+            "example": "judged",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictWord"
+          }
+        },
+        "required": [
+          "kind",
+          "verdict"
+        ],
+        "title": "StateView_JudgedView",
+        "type": "object"
+      },
+      "StateView_Nothing": {
+        "additionalProperties": false,
+        "description": "Nothing more.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "planned"
+            ],
+            "example": "planned",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "StateView_Nothing",
+        "type": "object"
+      },
+      "StateView_OpenView": {
+        "additionalProperties": false,
+        "description": "The open submission and the index of its open stage of gates.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "submitted"
+            ],
+            "example": "submitted",
+            "type": "string"
+          },
+          "stage": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "submission": {
+            "$ref": "#/components/schemas/SubmissionView"
+          }
+        },
+        "required": [
+          "kind",
+          "submission",
+          "stage"
+        ],
+        "title": "StateView_OpenView",
+        "type": "object"
+      },
+      "StateWord": {
+        "enum": [
+          "planned",
+          "working",
+          "submitted",
+          "shipped",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "SubmissionView": {
+        "additionalProperties": false,
+        "description": "A submission: what its gates read, what it was made at, a bug card's result and the\nrevisions it names to adopt. A force of a card never submitted has no revision.",
+        "properties": {
+          "adopts": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          },
+          "read": {
+            "$ref": "#/components/schemas/ReadView"
+          },
+          "result": {
+            "$ref": "#/components/schemas/RemedyWord"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/RevisionBody"
+          }
+        },
+        "required": [
+          "adopts"
+        ],
+        "title": "SubmissionView",
+        "type": "object"
+      },
+      "Tainted": {
+        "additionalProperties": false,
+        "properties": {
+          "claims": {
+            "items": {
+              "$ref": "#/components/schemas/TaintedClaim"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "claims"
+        ],
+        "title": "Tainted",
+        "type": "object"
+      },
+      "TaintedClaim": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/TaintedClaim_OpenClaim"
+          },
+          {
+            "$ref": "#/components/schemas/TaintedClaim_ClosedClaim"
+          },
+          {
+            "$ref": "#/components/schemas/TaintedClaim_ReportedClaim"
+          }
+        ],
+        "description": "A claim a packet fault touched, a variant for where it stands now in `held`: `bug`,\nthe CMRN of the fault card that records it; the claim's epoch, card and generation;\nthe SHA-256 of the packet it was handed; and its triage card under that fault, in\nwhichever epoch it is: the one filed on that fault card, or the live one the claim had\nwhen the fault was reported.",
+        "discriminator": {
+          "mapping": {
+            "closed": "#/components/schemas/TaintedClaim_ClosedClaim",
+            "open": "#/components/schemas/TaintedClaim_OpenClaim",
+            "reported": "#/components/schemas/TaintedClaim_ReportedClaim"
+          },
+          "propertyName": "held"
+        },
+        "type": "object"
+      },
+      "TaintedClaim_ClosedClaim": {
+        "additionalProperties": false,
+        "description": "A touched claim that closed with no report: lapsed, released by force or closed\nby a restore.",
+        "properties": {
+          "bug": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "held": {
+            "enum": [
+              "closed"
+            ],
+            "example": "closed",
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "triage": {
+            "$ref": "#/components/schemas/TriageCard"
+          }
+        },
+        "required": [
+          "held",
+          "bug",
+          "epoch",
+          "card",
+          "generation",
+          "packet",
+          "triage"
+        ],
+        "title": "TaintedClaim_ClosedClaim",
+        "type": "object"
+      },
+      "TaintedClaim_OpenClaim": {
+        "additionalProperties": false,
+        "description": "A touched claim that is still open.",
+        "properties": {
+          "bug": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "held": {
+            "enum": [
+              "open"
+            ],
+            "example": "open",
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "triage": {
+            "$ref": "#/components/schemas/TriageCard"
+          }
+        },
+        "required": [
+          "held",
+          "bug",
+          "epoch",
+          "card",
+          "generation",
+          "packet",
+          "triage"
+        ],
+        "title": "TaintedClaim_OpenClaim",
+        "type": "object"
+      },
+      "TaintedClaim_ReportedClaim": {
+        "additionalProperties": false,
+        "description": "A touched claim and its one report: its verb, and for a submission, and only for\none, its number.",
+        "properties": {
+          "bug": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "held": {
+            "enum": [
+              "reported"
+            ],
+            "example": "reported",
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "submission": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "triage": {
+            "$ref": "#/components/schemas/TriageCard"
+          },
+          "verb": {
+            "$ref": "#/components/schemas/ReportWord"
+          }
+        },
+        "required": [
+          "held",
+          "bug",
+          "epoch",
+          "card",
+          "generation",
+          "packet",
+          "verb",
+          "triage"
+        ],
+        "title": "TaintedClaim_ReportedClaim",
+        "type": "object"
+      },
+      "Target": {
+        "additionalProperties": false,
+        "description": "Where a claim's work goes, from its work card at the pin it was handed: the target\nrepository, `<owner>/<name>`; `base`, the commit the work starts from, none when no\npreflight read one and the claim gave none; `branch`, the branch of the pull request\nthe card adopts, or else `card/<epoch>/<id>`, the work card's epoch's name and its id,\neach in lower case with `%`, `.` and `~` written `%25`, `%2E` and `%7E`: the epoch's\nname whole, and the id whole while the ref `refs/heads/card/<epoch>/<id>` is at most\n255 bytes, else the same escape of as many of its first characters as leave room for\n`%-` and the first sixteen hex digits of the SHA-256 of the whole id in lower case; and\n`pull`, the number of the pull request the card adopts, when it adopts one.",
+        "properties": {
+          "base": {
+            "$ref": "#/components/schemas/TargetBase"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "pull": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "repository": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "branch"
+        ],
+        "title": "Target",
+        "type": "object"
+      },
+      "TargetBase": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/TargetBase_PreflightBase"
+          },
+          {
+            "$ref": "#/components/schemas/TargetBase_ClientBase"
+          }
+        ],
+        "description": "The commit a claim's work starts from, by where it came from.",
+        "discriminator": {
+          "mapping": {
+            "client": "#/components/schemas/TargetBase_ClientBase",
+            "preflight": "#/components/schemas/TargetBase_PreflightBase"
+          },
+          "propertyName": "from"
+        },
+        "type": "object"
+      },
+      "TargetBase_ClientBase": {
+        "additionalProperties": false,
+        "description": "A commit a claim's client gave, the one its checkout of the target was at: this\nclaim's, or for a gate or bug card the newest claim's of its work card at its pin.",
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "from": {
+            "enum": [
+              "client"
+            ],
+            "example": "client",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "commit"
+        ],
+        "title": "TargetBase_ClientBase",
+        "type": "object"
+      },
+      "TargetBase_PreflightBase": {
+        "additionalProperties": false,
+        "description": "A commit the card's accepted preflight read.",
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "from": {
+            "enum": [
+              "preflight"
+            ],
+            "example": "preflight",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "commit"
+        ],
+        "title": "TargetBase_PreflightBase",
+        "type": "object"
+      },
+      "TriageCard": {
+        "additionalProperties": false,
+        "description": "A triage card, by its CMRN, and its state.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/StateWord"
+          }
+        },
+        "required": [
+          "card",
+          "state"
+        ],
+        "title": "TriageCard",
+        "type": "object"
+      },
+      "Usage": {
+        "additionalProperties": false,
+        "description": "The tokens the harness reported for the claim.",
+        "properties": {
+          "cached_input_tokens": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "input_tokens",
+          "cached_input_tokens",
+          "output_tokens"
+        ],
+        "title": "Usage",
+        "type": "object"
+      },
+      "VerbWord": {
+        "description": "A write's verb, or `start` for a worker start.",
+        "enum": [
+          "create",
+          "claim",
+          "lapse",
+          "note",
+          "release",
+          "ask",
+          "submit",
+          "verdict",
+          "cancel",
+          "edit",
+          "repin",
+          "file",
+          "force",
+          "restore",
+          "start",
+          "close",
+          "prune"
+        ],
+        "type": "string"
+      },
+      "VerdictWord": {
+        "enum": [
+          "accept",
+          "fix"
+        ],
+        "type": "string"
+      },
+      "Wait": {
+        "additionalProperties": false,
+        "description": "A card it waits on, and that card's lane.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "card",
+          "lane"
+        ],
+        "title": "Wait",
+        "type": "object"
+      },
+      "WhyWord": {
+        "description": "Which of the six filed a bug card: its subject's worker asked, a counter reached its\ncap, a preflight refused the subject, a hand filing, a stall, or a lane that would\nnot start.",
+        "enum": [
+          "ask",
+          "cap_attempts",
+          "cap_asks",
+          "cap_rounds",
+          "refusal",
+          "hand",
+          "stall",
+          "fault"
+        ],
+        "type": "string"
+      },
+      "Written": {
+        "additionalProperties": false,
+        "description": "A write's answer: the receipt, whether this request was answered before, and\n`opened`, every card this request's write made: `[]` for a repeat, which wrote nothing.",
+        "properties": {
+          "opened": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/Receipt"
+          },
+          "repeated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "repeated",
+          "receipt",
+          "opened"
+        ],
+        "title": "Written",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "cm-api",
+    "version": "0.1.0"
+  },
+  "openapi": "3.0.0",
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "get_health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "The version, the store's schema, the oldest `cm` accepted, the seconds since the\nrunner last polled and the age of the newest copy. 200 whenever the store opens.",
+        "tags": [
+          "Open"
+        ]
+      }
+    },
+    "/v1/copies": {
+      "post": {
+        "operationId": "write_copy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Copied"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Write the daily copy. Asked again on a day that has a copy of what the store holds\nnow, it is that copy.",
+        "tags": [
+          "Run"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}": {
+      "put": {
+        "operationId": "apply_epoch",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/LanesBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/EpochStarted"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Start an epoch with its lane table, or apply a table to a working epoch that\nchanges only lanes' harness, model, effort and recipe. Each recipe names files with\nan accepted revision. The same table again changes nothing.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/board": {
+      "get": {
+        "operationId": "get_board",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Board"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Every live card, the lanes, the cost lines, the forces, the preflight rejections\nand the oldest card on `owner`.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}": {
+      "get": {
+        "operationId": "get_card",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardView"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "One card, with the write that opened it and the writes whose receipts name it.",
+        "tags": [
+          "Read"
+        ]
+      },
+      "put": {
+        "operationId": "create_card",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/CardBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Create a card from its file, on a lane. The file is registered first.",
+        "tags": [
+          "Plan"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/bugs": {
+      "post": {
+        "operationId": "file_bug",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/Reason"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "File a bug card on a card by hand.",
+        "tags": [
+          "Plan"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/cancel": {
+      "post": {
+        "operationId": "cancel_card",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Cancel a card, saying what becomes of the cards that rely on it.",
+        "tags": [
+          "Plan"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/claims/{generation}/packet": {
+      "get": {
+        "operationId": "get_packet",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "generation",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "type": "integer"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "claim",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Packet"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "The packet of a card's claim of that generation. A `work` token names that claim in\n`claim`. After a restore a card and generation can name another claim than the one\na reader read: one holding the `hash` its claim's reply or a touched claim gave\nreads its own packet only when this `hash` is that one.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/edit": {
+      "post": {
+        "operationId": "edit_card",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/EditBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Move a planned card to another lane, or swap it with a card on its belt.",
+        "tags": [
+          "Plan"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/force": {
+      "post": {
+        "operationId": "force_card",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ForceBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Release, ship, cancel or reset a counter of a card, with a reason and what its\ncaller read of the card. One read before a restore, or a release or ship read\nbefore the card was claimed again or its claim submitted, is `stale_edit`.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/repin": {
+      "post": {
+        "operationId": "repin_card",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/RepinBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Move a card to a newer revision of its file, registered only if the move is allowed.",
+        "tags": [
+          "Plan"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/claims/{claim}/asks": {
+      "post": {
+        "operationId": "ask",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "claim",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/Closing"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "The worker cannot go on: a bug card is filed and the card waits on it.",
+        "tags": [
+          "Work"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/claims/{claim}/children/{card}": {
+      "put": {
+        "operationId": "create_child",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "claim",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ChildBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Write a child card under the claim's card. The file is registered first.",
+        "tags": [
+          "Work"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/claims/{claim}/lapse": {
+      "post": {
+        "operationId": "lapse",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "claim",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Cut the claim's lease short: its card is claimable as if the lease had run out,\nand the holder's report still counts until another claim takes the card. For a\ncaller that wants the card handed on but cannot rule out a report still on its\nway; one that can gives the card back instead.",
+        "tags": [
+          "Work"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/claims/{claim}/notes": {
+      "post": {
+        "operationId": "add_note",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "claim",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "A note for the card's next worker. The same words again from the claim are that\nnote.",
+        "tags": [
+          "Work"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/claims/{claim}/release": {
+      "post": {
+        "operationId": "release",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "claim",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/Closing"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Give the card back.",
+        "tags": [
+          "Work"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/claims/{claim}/result": {
+      "post": {
+        "operationId": "submit_result",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "claim",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ResultBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "A work card's submission, a gate card's verdict, or a bug card's result.",
+        "tags": [
+          "Work"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/close": {
+      "post": {
+        "operationId": "close_epoch",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Closed"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Close the epoch once every card in it has shipped or been cancelled. It files no\ncard. Closed again, it answers with the time it closed.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/demand": {
+      "get": {
+        "operationId": "get_demand",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Demand"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Per lane: the claimable cards, the capacity left and the starts not yet claimed.\nA start counts here for ten minutes.",
+        "tags": [
+          "Run"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/events": {
+      "get": {
+        "operationId": "list_events",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "type": "integer"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "lineage",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Events"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "The epoch's events after the reader's `lineage` and `after`, or every event when\nit sends neither or its lineage is not the epoch's.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/lanes/{lane}/claims": {
+      "post": {
+        "operationId": "claim",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "lane",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimReply"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Claim the first claimable card on the lane, or only the named card and the cards\nunder it. Returns the claim's id, which is returned nowhere else, and the packet.",
+        "tags": [
+          "Work"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/lanes/{lane}/faults": {
+      "post": {
+        "operationId": "report_fault",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "lane",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/Reason"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Pause the lane and file its bug card on `owner`.",
+        "tags": [
+          "Run"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/lanes/{lane}/stalls": {
+      "post": {
+        "operationId": "report_stall",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "lane",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/StallBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "File a stall's bug card on `owner`: the card has sat claimable on the lane.",
+        "tags": [
+          "Run"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/lanes/{lane}/starts": {
+      "post": {
+        "operationId": "record_start",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "lane",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/StartBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Started"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Record a worker start with its launch id: the runner's, or a work token's on its own\nlane, so `cm claim` records its start and claims under one token.",
+        "tags": [
+          "Run"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/prune": {
+      "post": {
+        "operationId": "prune_epoch",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pruned"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Prune a closed epoch's events. A packet read after is the bytes its claim stored,\nas before. Pruned again, nothing changes.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/ideas/{idea}": {
+      "put": {
+        "operationId": "register_idea",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "idea",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/FileBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Registered"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Register an idea's revision. The newest registered is the idea's newest.",
+        "tags": [
+          "Plan"
+        ]
+      }
+    },
+    "/v1/packet-faults": {
+      "post": {
+        "operationId": "report_packet_fault",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/PacketFaultBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultReported"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Report a packet fault: a reason, and which packets it touched. In one write, in\neach open epoch with a claim whose stored packet it touched, it files a fault card\non `owner` and a triage card on it for each such claim with no live triage card\nalready, in any epoch; a claim with one keeps it. A touched claim of a closed or\npruned epoch goes with the open epoch the report names in `receiving_epoch`. The\nsame reason and selector again files nothing and is answered as the first report\nwas, even one that touched nothing.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/restore": {
+      "post": {
+        "operationId": "restore",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Put a daily copy back. Every live claim is closed before anything is served. A\nmanifest in the copy, or a restore record in the copy or in this store's own, that\ndoes not read back refuses the restore with `store` and changes nothing. This\nstore's own manifests are replaced by the copy's before any is read, so a damaged\none refuses nothing. When this store's own restore records are damaged, the way out\nis a new, empty store restored from the copy, keeping the damaged store's file,\nwhose own restore records are not carried over.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/revisions/{kind}/{id}": {
+      "put": {
+        "operationId": "register_revision",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RecipeKind"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "claim",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/FileBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Registered"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Register a template, rule or skill revision. A `work` token names in `claim` its\nopen claim on a card of a lane that sets `adopts`.",
+        "tags": [
+          "Plan"
+        ]
+      }
+    },
+    "/v1/revisions/{kind}/{id}/accept": {
+      "post": {
+        "operationId": "accept_revision",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RecipeKind"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Registered"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Make a registered template, rule or skill revision the accepted one by hand.\n`replaces` is the mark the caller read, none when the name had none: an accept\nnaming a mark the name no longer holds is `stale_accept`. The same body resent by\nthe same caller is answered as before and writes nothing; another caller sending\nthat body is `stale_accept`, and records its own accept by naming the current mark.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/tainted": {
+      "get": {
+        "operationId": "list_tainted",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "bug",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "epoch",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Tainted"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "The claims packet faults touched: those one fault's bug card records, named by its\nCMRN in `bug`, or every touched claim of the epoch `epoch`'s, wherever its fault\nwas filed. Each with where it stands and its triage card. One of the two is sent.",
+        "tags": [
+          "Read"
+        ]
+      }
+    }
+  },
+  "servers": [],
+  "tags": [
+    {
+      "description": "The owner's.",
+      "name": "Admin"
+    },
+    {
+      "description": "No token.",
+      "name": "Open"
+    },
+    {
+      "description": "Ideas, cards and recipe revisions.",
+      "name": "Plan"
+    },
+    {
+      "name": "Read"
+    },
+    {
+      "description": "The runner's calls.",
+      "name": "Run"
+    },
+    {
+      "description": "A worker's calls under its claim.",
+      "name": "Work"
+    }
+  ]
+}

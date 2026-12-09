@@ -81,6 +81,11 @@ jobs:
         with:
           shared-key: cm
           key: ${{ hashFiles('rust-toolchain.toml') }}-${{ matrix.target }}
+      # The TLS stack's C code needs a musl C compiler for the Linux targets.
+      - if: contains(matrix.target, 'linux-musl')
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
       - run: cargo build --release --locked --target "$TARGET"
       - name: Package and check the binary
         shell: bash
@@ -96,9 +101,7 @@ jobs:
           shasum -a 256 "cm-$TARGET.tar.gz" > "cm-$TARGET.tar.gz.sha256"
           mkdir unpacked
           tar -C unpacked -xzf "$archive.tar.gz"
-          test "$("unpacked/$archive/cm" --version)" = "cm $VERSION"
-          "unpacked/$archive/cm" init unpacked/campaign
-          "unpacked/$archive/cm" lint unpacked/campaign
+          .github/scripts/check-binary.sh "unpacked/$archive/cm" "$VERSION"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: cm-${{ matrix.target }}

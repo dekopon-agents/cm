@@ -1,2372 +1,4583 @@
-use std::fs;
-use std::path::Path;
-use std::process::{Command, Output};
+//! `cm` against a stand-in API inside the test: no private service is needed.
 
-use serde_json::Value;
+mod common;
 
-#[allow(dead_code)]
-mod support;
+use common::*;
+use serde_json::json;
 
-fn cm(dir: &Path, args: &[&str]) -> Output {
-    let gh = support::FakeGh::new("exit 1\n");
-    Command::new(env!("CARGO_BIN_EXE_cm"))
-        .current_dir(dir)
-        .args(args)
-        .env("PATH", gh.path())
-        .output()
-        .unwrap()
-}
-
-fn json(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout).unwrap()
+#[test]
+fn an_answer_with_one_extra_key_is_an_error_naming_it() {
+    let api = StandIn::start(|_, _| {
+        (
+            200,
+            r#"{"version":"0.1.0","schema":1,"min_client":"0.20.0","added":true}"#.to_owned(),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = cm(&api.url, dir.path(), &["health"]);
+    let (_, err) = text(&out);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("get_health") && err.contains("$.added"),
+        "{err}"
+    );
 }
 
 #[test]
-fn mac_lane_add_links_the_declared_step_and_lists_it_until_done() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let step = "01-first/alpha/mac-work";
-    assert!(cm(root, &["init"]).status.success());
-    assert!(cm(root, &["init", step, "--lane", "mac"]).status.success());
+fn an_extra_key_inside_a_union_is_named_with_its_path() {
+    let reply = json!({"kind": "claimed", "repeated": false, "claim": "c1", "card": "card-1", "card_kind": "work",
+        "generation": 1, "pins": [{"reference": "cmrn:demo:card/card-1@0000000000000000000000000000000000000000",
+        "hash": "00", "extra": 1}]});
+    let api = StandIn::start(move |_, _| (200, reply.to_string()));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "work", Some("lane-a"));
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &[
+            "--epoch", "demo", "claim", "--lane", "lane-a", "--launch", "l1",
+        ],
+    );
+    let (_, err) = text(&out);
+    assert!(err.contains("$.pins[0].extra"), "{err}");
+}
+
+#[test]
+fn every_call_says_its_version_and_never_prints_the_token() {
+    let api = StandIn::start(|_, _| {
+        (200, json!({"cards": [], "lanes": [], "costs": cost_lines(), "forces": 0, "preflight_rejections": 0}).to_string())
+    });
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &["--epoch", "demo", "board", "--json"],
+    );
+    let (stdout, err) = text(&out);
+    assert!(out.status.success(), "{err}");
+    let secret = std::fs::read_to_string(dir.path().join("demo/read.jwt")).unwrap();
+    assert!(!stdout.contains(secret.trim()) && !err.contains(secret.trim()));
+    let seen = &api.requests()[0];
+    assert_eq!(seen.header("cm-version"), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        seen.header("authorization"),
+        Some(format!("Bearer {}", secret.trim()).as_str())
+    );
+    assert_eq!(seen.path, "/v1/epochs/demo/board");
+    assert_eq!(stdout.lines().count(), 1);
+    let board: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(board["forces"], 0);
+}
+
+fn cost_lines() -> serde_json::Value {
+    let line =
+        json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "unknown": 0});
+    json!({"work": line, "gate": line, "preflight": line, "triage": line, "waste": line})
+}
+
+#[test]
+fn upgrade_required_prints_the_exact_upgrade_line() {
+    let refusal = json!({"code": "upgrade_required", "sentence": "this cm is older than 0.20.3: run `cm upgrade 0.20.3`", "min_client": "0.20.3"});
+    let api = StandIn::start(move |_, _| (426, refusal.to_string()));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let out = cm(&api.url, dir.path(), &["--epoch", "demo", "board"]);
+    let (_, err) = text(&out);
+    assert!(!out.status.success());
+    assert!(err.lines().any(|l| l == "cm upgrade 0.20.3"), "{err}");
+}
+
+#[test]
+fn a_refusal_names_its_code_and_a_missing_token_names_its_file() {
+    let api = StandIn::start(|_, _| (404, problem("no_such_card", "no card card-9 in demo")));
+    let dir = tempfile::tempdir().unwrap();
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &["--epoch", "demo", "card", "show", "--card", "card-9"],
+    );
+    assert!(text(&out).1.contains("demo/read.jwt"), "{:?}", text(&out));
+    token(dir.path(), "demo", "read", None);
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &["--epoch", "demo", "card", "show", "--card", "card-9"],
+    );
     assert!(
-        cm(root, &["mac-lane", "add", "Existing request"])
+        text(&out).1.contains("refused no_such_card"),
+        "{:?}",
+        text(&out)
+    );
+}
+
+#[test]
+fn a_command_on_a_route_with_no_epoch_still_needs_one() {
+    let api = StandIn::start(|_, _| (200, "{}".to_owned()));
+    let dir = tempfile::tempdir().unwrap();
+    let out = cm(&api.url, dir.path(), &["copy"]);
+    assert!(text(&out).1.contains("--epoch is needed"));
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn tokens_mint_into_their_folder_and_renew_only_what_ends_soon() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    let key = tokens.join("k.pem");
+    let run = |args: &[&str]| cm("http://127.0.0.1:1", tokens, args);
+    let out = run(&["key", "new", "--out", key.to_str().unwrap()]);
+    assert_eq!(text(&out).0.trim().len(), 43);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        !run(&["key", "new", "--out", key.to_str().unwrap()])
             .status
             .success()
     );
-    let unit = root.join("01-first/alpha");
-    let state_paths = [cm::store::state_path(&unit), unit.join("STATE.md")];
-    let snapshot = || state_paths.each_ref().map(|path| fs::read(path).unwrap());
-    let before = snapshot();
-    let journal_path = root.join("JOURNAL.md");
-    let journal_before = fs::read_to_string(&journal_path).unwrap();
-
-    let added = cm(
-        root,
-        &["--json", "mac-lane", "add", "Mac work", "--step", step],
-    );
-    assert!(added.status.success(), "{added:?}");
-    assert_eq!(json(&added)["item"], 2);
-    assert_eq!(snapshot(), before);
+    let k = key.to_str().unwrap();
     assert!(
-        fs::read_to_string(root.join("MAC-LANE.md"))
-            .unwrap()
-            .ends_with(&format!(
-                "1. **Existing request**\n2. **Mac work**\n\tStep: `{step}`\n"
-            ))
-    );
-    let step_state = || cm::store::load_unit(&unit).unwrap().steps["mac-work"].clone();
-    let journal = fs::read_to_string(journal_path).unwrap();
-    assert!(
-        journal
-            .strip_prefix(&journal_before)
-            .unwrap()
-            .ends_with(&format!(
-                "- MAC-LANE.md: `2. **Mac work**`\n- step: `{step}`\n"
-            ))
-    );
-
-    let listed = cm(root, &["mac-lane", "list"]);
-    assert_eq!(
-        String::from_utf8(listed.stdout).unwrap(),
-        format!("1. Existing request (open)\n2. Mac work (open) — {step}\n")
-    );
-    let listed = cm(root, &["--json", "mac-lane", "list"]);
-    assert_eq!(
-        json(&listed)["items"],
-        serde_json::json!([
-            {"item": 1, "state": "open", "title": "Existing request"},
-            {"item": 2, "state": "open", "title": "Mac work", "step": step},
+        run(&[
+            "--epoch", "demo", "token", "mint", "--key", k, "--scope", "plan", "--for", "-1h"
         ])
+        .status
+        .success()
     );
-
-    let done = cm(
-        root,
-        &["mac-lane", "done", "2", "--receipt", "verified on Mac"],
-    );
-    assert!(done.status.success(), "{done:?}");
-    assert_eq!(step_state().track.state, cm::state::Phase::Drafted);
-    assert_eq!(snapshot(), before);
-    let listed = cm(root, &["--json", "mac-lane", "list"]);
-    assert_eq!(json(&listed)["items"].as_array().unwrap().len(), 1);
-    let receipt = String::from_utf8(done.stdout).unwrap();
-    fs::write(root.join("receipt.md"), receipt).unwrap();
-    let advance = cm(root, &["advance", step, "done", "--evidence", "receipt.md"]);
-    assert!(advance.status.success(), "{advance:?}");
-    assert_eq!(step_state().track.state, cm::state::Phase::Done);
-}
-
-#[test]
-fn mac_lane_work_is_omitted_from_dispatch_and_refuses_direct_launch() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let mac = "01-first/alpha/mac-work";
-    let codex = "01-first/alpha/codex-work";
-    assert!(cm(root, &["init"]).status.success());
-    fs::write(root.join("kickoff.md"), "Go.\n").unwrap();
-    for (step, lane) in [(mac, "mac"), (codex, "codex")] {
-        let declared = cm(
-            root,
-            &["init", step, "--lane", lane, "--kickoff-file", "kickoff.md"],
-        );
-        assert!(declared.status.success(), "{declared:?}");
-    }
-    let added = cm(root, &["mac-lane", "add", "Mac work", "--step", mac]);
-    assert!(added.status.success(), "{added:?}");
-
-    for args in [
-        &["--json", "next"][..],
-        &["--json", "next", "--lane", "codex"][..],
-    ] {
-        let next = cm(root, args);
-        assert!(next.status.success(), "{next:?}");
-        let report = json(&next);
-        let steps = report["steps"].as_array().unwrap();
-        assert_eq!(steps.len(), 1, "{report}");
-        assert_eq!(steps[0]["target"], codex);
-        assert_eq!(report["waiting"], serde_json::json!([]));
-    }
-
-    let state = root.join("01-first/alpha/.cm/state.json");
-    let before = fs::read(&state).unwrap();
-    for command in ["next", "launch"] {
-        let output = cm(root, &["--json", command, mac]);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert_eq!(json(&output)["violations"][0]["rule"], "mac-lane-dispatch");
-    }
-    assert_eq!(fs::read(state).unwrap(), before);
-}
-
-#[test]
-fn mac_lane_add_refuses_an_undeclared_step_without_writing() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    assert!(cm(root, &["init"]).status.success());
-    assert!(cm(root, &["init", "01-first/alpha"]).status.success());
-    let journal = root.join("JOURNAL.md");
-    let target = "01-first/alpha/undeclared";
-    let assert_refused = || {
-        let refused = cm(
-            root,
-            &["--json", "mac-lane", "add", "Mac work", "--step", target],
-        );
-        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-        let violation = &json(&refused)["violations"][0];
-        assert_eq!(violation["rule"], "step-unknown");
-        assert_eq!(violation["path"], target);
-    };
-
-    let before = fs::read(&journal).unwrap();
-    assert_refused();
-    assert!(!root.join("MAC-LANE.md").exists());
-    assert_eq!(fs::read(&journal).unwrap(), before);
-
-    let unit_dir = root.join("01-first/alpha");
-    let mut unit = cm::store::load_unit(&unit_dir).unwrap();
-    let mut step = cm::state::Step::new(&unit.track.since);
-    step.track.state = cm::state::Phase::Launched;
-    step.launches = 1;
-    unit.steps.insert("undeclared".to_owned(), step);
-    cm::commands::write_unit(&unit_dir, &unit).unwrap();
     assert!(
-        cm(root, &["mac-lane", "add", "Existing request"])
-            .status
-            .success()
+        run(&[
+            "--epoch", "demo", "token", "mint", "--key", k, "--scope", "read", "--for", "30d"
+        ])
+        .status
+        .success()
     );
-    let paths = [
-        root.join("MAC-LANE.md"),
-        cm::store::state_path(&unit_dir),
-        cm::store::state_path(root),
-        journal,
-    ];
-    let snapshot = || paths.each_ref().map(|path| fs::read(path).unwrap());
-    let before = snapshot();
-    assert_refused();
-    assert_eq!(snapshot(), before);
-}
-
-#[test]
-fn init_help_advertises_all_supported_lanes() {
-    let temp = tempfile::tempdir().unwrap();
-    let output = cm(temp.path(), &["init", "--help"]);
-    assert!(output.status.success(), "{output:?}");
-    let help = String::from_utf8(output.stdout).unwrap();
-    let lane_help = help
-        .lines()
-        .find(|line| line.contains("--lane <LANE>"))
-        .unwrap();
-    let lanes = cm::state::LANES.map(cm::state::Lane::name).join(", ");
-    assert!(lane_help.contains(&lanes), "{lane_help}");
-}
-
-#[test]
-fn mac_lane_rejects_rollouts_on_init_and_amend() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let step = "01-first/alpha/rollout";
-    assert!(cm(root, &["init"]).status.success());
-    let refused = cm(
-        root,
-        &["--json", "init", step, "--lane", "mac", "--kind", "rollout"],
-    );
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    assert_eq!(json(&refused)["violations"][0]["rule"], "mac-lane-rollout");
-    assert!(!root.join(step).exists());
-
-    let declared = cm(
-        root,
-        &["init", step, "--lane", "codex", "--kind", "rollout"],
-    );
-    assert!(declared.status.success(), "{declared:?}");
-    let state = cm::store::state_path(&root.join("01-first/alpha"));
-    let before = fs::read(&state).unwrap();
-    let refused = cm(root, &["--json", "amend", step, "--lane", "mac"]);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    assert_eq!(json(&refused)["violations"][0]["rule"], "mac-lane-rollout");
-    assert_eq!(fs::read(state).unwrap(), before);
-}
-
-#[test]
-fn mac_lane_round_trips_through_declare_amend_and_state_render() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let unit = root.join("01-first/alpha");
-    let step = "01-first/alpha/mac-work";
-    assert!(cm(root, &["init"]).status.success());
-    let check_lane = || {
-        let state = cm::store::load_unit(&unit).unwrap();
-        assert_eq!(state.steps["mac-work"].lane, Some(cm::state::Lane::Mac));
-        assert!(
-            fs::read_to_string(unit.join("STATE.md"))
-                .unwrap()
-                .contains("| mac-work | mac |")
-        );
-    };
-    assert!(cm(root, &["init", step, "--lane", "mac"]).status.success());
-    check_lane();
     assert!(
-        cm(root, &["amend", step, "--lane", "coordinator"])
-            .status
-            .success()
+        run(&[
+            "--epoch", "demo", "token", "mint", "--key", k, "--scope", "work", "--lane", "lane-a",
+            "--for", "1h"
+        ])
+        .status
+        .success()
     );
-    assert!(cm(root, &["amend", step, "--lane", "mac"]).status.success());
-    check_lane();
-}
-
-#[test]
-fn init_then_lint_is_clean_and_two_hand_edits_are_both_listed() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let git = Command::new("git").args(["init", "-q"]).arg(root).status();
-    assert!(git.unwrap().success());
-    assert_eq!(cm(root, &["init"]).status.code(), Some(0));
-    assert_eq!(cm(root, &["init", "01-first/alpha"]).status.code(), Some(0));
-    let clean = cm(root, &["lint", "--json"]);
-    assert_eq!(clean.status.code(), Some(0));
-    assert_eq!(json(&clean)["ok"], true);
-
-    let state_md = root.join("01-first/alpha/STATE.md");
-    let edited = fs::read_to_string(&state_md)
-        .unwrap()
-        .replace("drafted", "done");
-    fs::write(&state_md, edited).unwrap();
-    let mut journal = fs::read_to_string(root.join("JOURNAL.md")).unwrap();
-    journal.push_str("\n## 2026-10-08T07:0xZ — typed by a model\n");
-    fs::write(root.join("JOURNAL.md"), journal).unwrap();
-
-    let dirty = cm(&root.join("01-first"), &["lint", "--json"]);
-    assert_eq!(dirty.status.code(), Some(1));
-    let report = json(&dirty);
-    let paths: Vec<&str> = report["violations"]
+    assert!(
+        !run(&[
+            "--epoch", "demo", "token", "mint", "--key", k, "--scope", "work", "--for", "1h"
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(
+        std::fs::metadata(tokens.join("demo"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let read_before = std::fs::read_to_string(tokens.join("demo/read.jwt")).unwrap();
+    let out = run(&[
+        "--epoch", "demo", "--json", "token", "renew", "--key", k, "--within", "6h",
+    ]);
+    let renewed: serde_json::Value = serde_json::from_str(&text(&out).0).unwrap();
+    let names: Vec<String> = renewed["renewed"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|v| v["path"].as_str().unwrap())
+        .map(|p| {
+            std::path::Path::new(p.as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
-    assert!(paths.contains(&"JOURNAL.md"), "{report}");
-    assert!(paths.contains(&"01-first/alpha/STATE.md"), "{report}");
-
-    let state_before = fs::read(root.join(".cm/state.json")).unwrap();
-    let journal_before = fs::read(root.join("JOURNAL.md")).unwrap();
-    let refused = cm(root, &["close", "--json"]);
-    assert_eq!(refused.status.code(), Some(1));
-    assert_eq!(json(&refused)["violations"], report["violations"]);
-    assert_eq!(fs::read(root.join(".cm/state.json")).unwrap(), state_before);
-    assert_eq!(fs::read(root.join("JOURNAL.md")).unwrap(), journal_before);
+    assert_eq!(names, ["lane-a.jwt", "plan.jwt"]);
+    assert_eq!(
+        std::fs::read_to_string(tokens.join("demo/read.jwt")).unwrap(),
+        read_before
+    );
+    assert!(!tokens.join("demo/run.jwt").exists());
+    assert!(
+        run(&[
+            "--epoch", "demo", "token", "mint", "--key", k, "--scope", "admin", "--for", "30m"
+        ])
+        .status
+        .success()
+    );
+    let out = run(&[
+        "--epoch", "demo", "token", "renew", "--key", k, "--within", "6h",
+    ]);
+    assert!(text(&out).1.contains("admin token"), "{:?}", text(&out));
 }
 
+const LANES: &str = r#"
+[files]
+"template/frame" = "recipes/frame.md"
+"rule/rubric" = "recipes/rubric.toml"
+
+[[lanes]]
+worker = "model"
+kit = { harness = "codex", model = "model-a", effort = "high", recipe = { template = "frame", rules = ["rubric"], skills = [] } }
+limits = { capacity = 1, lease = 3600, attempts = 3 }
+lane = { name = "lane-a", asks = 2, preflight = false, after = [], adopts = false }
+"#;
+
 #[test]
-fn journal_writes_a_stamped_heading_from_a_body_file() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    assert!(cm(root, &["init"]).status.success());
-    fs::write(root.join("body.md"), "Quoted: \"go\".\n").unwrap();
-    let output = cm(
-        root,
+fn epoch_apply_registers_accepts_the_first_revision_only_and_a_rerun_adds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
         &[
-            "--json",
-            "journal",
-            "owner ruling",
-            "--body-file",
-            "body.md",
+            ("epochs/demo.toml", LANES),
+            ("recipes/frame.md", "{{card}}\n"),
+            ("recipes/rubric.toml", "rows\n"),
         ],
     );
-    assert!(output.status.success());
-    let heading = json(&output)["heading"].as_str().unwrap().to_owned();
-    assert!(cm::journal::is_stamped(&heading), "{heading}");
-    assert!(heading.ends_with(" — owner ruling"));
-    let text = fs::read_to_string(root.join("JOURNAL.md")).unwrap();
-    assert!(
-        text.ends_with(&format!("{heading}\n\nQuoted: \"go\".\n")),
-        "{text}"
-    );
-}
-
-#[test]
-fn usage_errors_exit_2_and_refusals_exit_1() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    assert_eq!(cm(root, &["frobnicate"]).status.code(), Some(2));
-    let outside = cm(root, &["--json", "journal", "x"]);
-    assert_eq!(outside.status.code(), Some(1));
-    assert_eq!(json(&outside)["ok"], false);
-    assert_eq!(json(&outside)["violations"][0]["rule"], "io");
-    assert!(cm(root, &["init"]).status.success());
-    for (args, rule) in [
-        (
-            &["--json", "launch", "not-a-target", "--worktree", "."][..],
-            "step-unknown",
-        ),
-        (
-            &["--json", "advance", "01-a/u", "open"][..],
-            "advance-refused",
-        ),
-    ] {
-        let refused = cm(root, args);
-        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-        assert_eq!(json(&refused)["violations"][0]["rule"], rule);
+    let tokens = dir.path().join("tokens");
+    for scope in ["plan", "admin"] {
+        token(&tokens, "demo", scope, None);
     }
-    let refused = cm(
-        root,
-        &["--json", "advance", "01-a/u", "merged", "--sha", "abc1234"],
+    let marked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = marked.clone();
+    let api = StandIn::start(move |req, _| {
+        let path = req.path.as_str();
+        if req.method == "PUT" && path.starts_with("/v1/revisions/") {
+            let body = req.json();
+            let mark = match flag.load(std::sync::atomic::Ordering::SeqCst) {
+                true => json!("0123456789abcdef0123456789abcdef"),
+                false => serde_json::Value::Null,
+            };
+            let name = path.trim_start_matches("/v1/revisions/");
+            let mut reply = json!({"reference": format!("cmrn::{name}@{}", body["commit"].as_str().unwrap()), "hash": body["hash"]});
+            if !mark.is_null() {
+                reply["mark"] = mark;
+            }
+            (200, reply.to_string())
+        } else if path.ends_with("/accept") {
+            let body = req.json();
+            (200, json!({"reference": "x", "hash": body["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string())
+        } else {
+            (
+                200,
+                json!({"epoch": "demo", "lanes": ["lane-a"]}).to_string(),
+            )
+        }
+    });
+    let table = work.join("epochs/demo.toml");
+    let apply = || {
+        cm(
+            &api.url,
+            &tokens,
+            &["--epoch", "demo", "epoch", "apply", table.to_str().unwrap()],
+        )
+    };
+    let out = apply();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let first = api.requests();
+    let routes: Vec<String> = first
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            "PUT /v1/revisions/rule/rubric",
+            "POST /v1/revisions/rule/rubric/accept",
+            "PUT /v1/revisions/template/frame",
+            "POST /v1/revisions/template/frame/accept",
+            "PUT /v1/epochs/demo",
+        ]
     );
-    assert_eq!(refused.status.code(), Some(1));
-    assert_eq!(json(&refused)["violations"][0]["rule"], "unit-missing");
-    let lint_outside = cm(temp.path().parent().unwrap(), &["lint", "--json", "/"]);
-    assert_eq!(lint_outside.status.code(), Some(1));
+    let accept = first[1].json();
+    assert_eq!(accept.get("replaces"), None);
+    let applied = first[4].json();
+    assert_eq!(
+        applied["lanes"][0]["lane"]["preflight"],
+        serde_json::Value::Null
+    );
+    commit(&work, &[("notes.md", "later\n")], "an unrelated change");
+    marked.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = apply();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let second: Vec<_> = api.requests().into_iter().skip(first.len()).collect();
+    let routes: Vec<String> = second
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            "PUT /v1/revisions/rule/rubric",
+            "PUT /v1/revisions/template/frame",
+            "PUT /v1/epochs/demo"
+        ]
+    );
+    assert_eq!(
+        second[0].json()["commit"],
+        first[0].json()["commit"],
+        "a rerun registers the same revision"
+    );
 }
 
 #[test]
-fn init_resolves_a_relative_folder_against_dash_c() {
-    let temp = tempfile::tempdir().unwrap();
-    let a = temp.path().join("a");
-    let b = temp.path().join("b");
-    fs::create_dir_all(&a).unwrap();
-    assert!(cm(&a, &["init"]).status.success());
-    assert!(cm(temp.path(), &["-C", "b", "init"]).status.success());
-    let declared = cm(
-        &a,
+fn an_accept_after_a_lost_reply_resends_the_body_it_first_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("recipes/frame.md", "{{card}}\n")]);
+    let at = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "admin", None);
+    let api = StandIn::start(|req, n| {
+        match n {
+        0 => (503, problem("store", "the store is busy")),
+        _ => (200, json!({"reference": format!("cmrn::template/frame@{}", req.json()["commit"].as_str().unwrap_or_default()), "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string()),
+    }
+    });
+    let file = work.join("recipes/frame.md");
+    let out = cm(
+        &api.url,
+        &tokens,
         &[
-            "--json",
-            "-C",
-            b.to_str().unwrap(),
-            "init",
-            "01-x/u/S1",
+            "--epoch",
+            "demo",
+            "revision",
+            "accept",
+            "--kind",
+            "template",
+            "--id",
+            "frame",
+            "--file",
+            file.to_str().unwrap(),
+            "--at",
+            &at,
+            "--replaces",
+            "fedcba9876543210fedcba9876543210",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let seen = api.requests();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].body, seen[1].body);
+    assert_eq!(
+        seen[0].json()["replaces"],
+        "fedcba9876543210fedcba9876543210"
+    );
+}
+
+#[test]
+fn a_file_is_registered_only_from_a_commit_on_origin_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("cards/card-1.md", "one\n")]);
+    std::fs::write(work.join("cards/card-1.md"), "two\n").unwrap();
+    sh(&work, &["commit", "-q", "-am", "unpushed"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "plan", None);
+    let api = StandIn::start(|_, _| {
+        (
+            200,
+            json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"}, "opened": []})
+                .to_string(),
+        )
+    });
+    let file = work.join("cards/card-1.md");
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch",
+            "demo",
+            "card",
+            "create",
             "--lane",
-            "pi",
+            "lane-a",
+            "--file",
+            file.to_str().unwrap(),
+            "--at",
+            "HEAD",
         ],
     );
-    assert!(declared.status.success(), "{}", json(&declared));
-    assert!(b.join("01-x/u/.cm/state.json").is_file());
-    assert!(!a.join("01-x").exists());
+    assert!(
+        text(&out).1.contains("not on origin/main"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(api.requests().is_empty());
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch",
+            "demo",
+            "card",
+            "create",
+            "--lane",
+            "lane-a",
+            "--file",
+            file.to_str().unwrap(),
+            "--at",
+            "HEAD~1",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        text(&out).0.trim(),
+        "opened=[] receipt.card=card-1 receipt.kind=created repeated=false"
+    );
+    let sent = api.requests()[0].clone();
+    assert_eq!(sent.path, "/v1/epochs/demo/cards/card-1");
+    assert_eq!(sent.json()["file"]["text"], "one\n");
+    assert_eq!(sent.json()["file"]["path"], "cards/card-1.md");
 }
 
 #[test]
-fn a_queue_item_without_context_is_reported_and_left_as_written() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    assert!(cm(root, &["init"]).status.success());
-    let queue =
-        "# Owner queue\n\n## 1. Pick one\n\nWhich path?\n\nRecommendation: the first\n\nAnswer:\n";
-    fs::write(root.join("OWNER-QUEUE.md"), queue).unwrap();
-    let resume = fs::read_to_string(root.join("RESUME.md")).unwrap();
-    let start = resume.find("> ```").unwrap();
-    let end = resume.find("\n\n# Resume").unwrap();
-    let withheld = format!(
-        "{}> **OWNER-QUEUE not drained: /loop withheld**{}",
-        &resume[..start],
-        &resume[end..]
+fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
     );
-    fs::write(root.join("RESUME.md"), withheld).unwrap();
-
-    let linted = cm(root, &["lint", "--json"]);
-    assert_eq!(linted.status.code(), Some(1));
-    let report = json(&linted);
-    let violations = report["violations"].as_array().unwrap();
-    assert_eq!(violations.len(), 1, "{report}");
-    assert_eq!(violations[0]["rule"], "owner-queue-field");
-    assert_eq!(
-        violations[0]["message"],
-        "item `1. Pick one` has no line starting `Context:`"
-    );
-    assert!(cm(root, &["init"]).status.success());
-    assert_eq!(
-        fs::read_to_string(root.join("OWNER-QUEUE.md")).unwrap(),
-        queue
-    );
-}
-
-#[test]
-fn review_record_ruling_and_brief_run_beside_the_review_row() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .arg(root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(cm(root, &["init"]).status.success());
-    assert!(
-        cm(root, &["init", "01-a/u/S1", "--lane", "codex"])
-            .status
-            .success()
-    );
-    fs::write(root.join("01-a/u/S1/kickoff.md"), "Go.\n").unwrap();
-    assert!(
-        cm(root, &["ruling", "01-a/u/S1", "the edge is in scope"])
-            .status
-            .success()
-    );
-    let brief = json(&cm(root, &["--json", "brief", "01-a/u/S1"]));
-    assert!(
-        brief["brief"]
-            .as_str()
-            .unwrap()
-            .starts_with("Go.\n\n## Coordinator scope and rulings\n")
-    );
-    fs::write(
-        root.join("report.md"),
-        "Prose.\n\n```cm-review\nhead: abcdef1\nF1 | taste | introduced | - | a nit\n```\n\nACCEPT\n",
-    )
-    .unwrap();
-    let recorded = cm(
-        root,
+    let judged = commit(&work, &[("src.txt", "b\n")], "the change under review");
+    commit(&work, &[("src.txt", "c\n")], "later");
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("review"));
+    let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
+        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/demo/card-1"},
+        "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review the change.\n", "pins": [],
+        "judges": {"kind": "commit", "commit": judged}});
+    let api = StandIn::start(move |req, _| {
+        match req.path.ends_with("/claims") {
+        true => (200, reply.to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept"}, "opened": []}).to_string()),
+    }
+    });
+    std::fs::create_dir_all(work.join("target/debug")).unwrap();
+    let w = work.to_str().unwrap();
+    let out = cm(
+        &api.url,
+        &tokens,
         &[
-            "--json",
+            "--epoch",
+            "demo",
+            "claim",
+            "--lane",
             "review",
-            "record",
-            "01-a/u/S1",
-            "report.md",
-            "--reviewer",
-            "astra",
+            "--launch",
+            "launch-1",
+            "--card",
+            "card-1",
+            "--worktree",
+            w,
+            "--reap",
+            "target",
         ],
     );
-    assert_eq!(recorded.status.code(), Some(0), "{recorded:?}");
-    assert_eq!(json(&recorded)["verdict"], "ACCEPT");
-    let row = cm(
-        root,
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), judged);
+    assert_eq!(
+        std::fs::read_to_string(work.join(".cm/packet.md")).unwrap(),
+        "Review the change.\n"
+    );
+    let claim: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(work.join(".cm/claim.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        (claim["claim"].as_str(), claim["card_kind"].as_str()),
+        (Some("claim-1"), Some("review"))
+    );
+    assert!(work.join(".cm/result.schema.json").exists());
+    assert_eq!(sh(&work, &["status", "--porcelain"]), "");
+    let sent = api.requests()[0].json();
+    assert_eq!(sent["launch"], "launch-1");
+    let out = cm(
+        &api.url,
+        &tokens,
         &[
-            "review",
-            "01-a/u/S1",
-            "--pr",
-            "https://github.com/o/r/pull/1",
-            "--head",
-            "abcdef1",
-            "--model",
-            "m",
-            "--effort",
-            "e",
+            "verdict",
+            "--worktree",
+            w,
+            "--launch",
+            "launch-2",
             "--verdict",
             "accept",
-            "--findings",
-            "0/0",
-            "--cost",
-            "1",
-            "--wall",
-            "2",
         ],
     );
-    assert_eq!(row.status.code(), Some(0), "{row:?}");
-    let followups = json(&cm(root, &["--json", "followups"]));
-    assert_eq!(followups["followups"][0]["id"], "R1.F1");
     assert!(
-        cm(
-            root,
-            &["followups", "close", "R1.F1", "--by", "stays: style"]
-        )
-        .status
-        .success()
+        text(&out).1.lines().any(|l| l.starts_with("stale: ")),
+        "{:?}",
+        text(&out)
     );
-    assert_eq!(cm(root, &["lint"]).status.code(), Some(0));
+    assert_eq!(api.requests().len(), 1);
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "verdict",
+            "--worktree",
+            w,
+            "--launch",
+            "launch-1",
+            "--verdict",
+            "fix",
+            "--finding",
+            "row-1=the test is missing",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let posted = api.requests()[1].clone();
+    assert_eq!(posted.path, "/v1/epochs/demo/claims/claim-1/result");
+    assert_eq!(posted.json()["kind"], "verdict");
+    assert_eq!(posted.json()["findings"][0]["row"], "row-1");
+    assert!(
+        !work.join("target").exists(),
+        "the reap path went with the claim"
+    );
 }
 
 #[test]
-fn init_part_and_launch_no_parts_flags_reach_the_commands() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .arg(root)
-            .status()
-            .unwrap()
-            .success()
+fn nothing_claimable_exits_zero_and_says_so() {
+    let api = StandIn::start(|_, _| (409, problem("nothing_claimable", "nothing on lane-a")));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "work", Some("lane-a"));
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &[
+            "--epoch", "demo", "claim", "--lane", "lane-a", "--launch", "l1",
+        ],
     );
-    assert!(cm(root, &["init"]).status.success());
-    for (step, flags) in [
-        ("01-a/u/S1", vec!["--part", "a", "--part", "b"]),
-        ("01-a/u/S2", vec![]),
-    ] {
-        let mut args = vec!["init", step, "--lane", "codex"];
-        args.extend(flags);
-        let output = cm(root, &args);
-        assert!(output.status.success(), "{output:?}");
-        fs::write(root.join(step).join("kickoff.md"), "Parts: a, b\n").unwrap();
-    }
-    assert!(cm(root, &["launch", "01-a/u/S1"]).status.success());
-    assert!(!cm(root, &["launch", "01-a/u/S2"]).status.success());
-    assert!(
-        !cm(root, &["launch", "01-a/u/S2", "--no-parts"])
-            .status
-            .success()
-    );
-    assert!(
-        cm(
-            root,
-            &["launch", "01-a/u/S2", "--no-parts", "alternatives only"]
-        )
-        .status
-        .success()
-    );
-    let journal = fs::read_to_string(root.join("JOURNAL.md")).unwrap();
-    assert!(
-        journal
-            .lines()
-            .any(|line| line == "- no-parts: alternatives only")
-    );
+    assert!(out.status.success());
+    assert!(text(&out).0.contains("nothing claimable"));
 }
 
-const STEP: &str = "09-daemon/chart-termination/build";
+#[test]
+fn a_hand_claim_records_its_start_under_the_work_token_first() {
+    let api = StandIn::start(|req, _| match req.path.ends_with("/starts") {
+        true => (
+            200,
+            json!({"lane": "lane-a", "launch": req.json()["launch"]}).to_string(),
+        ),
+        false => (409, problem("nothing_claimable", "nothing")),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "work", Some("lane-a"));
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &["--epoch", "demo", "claim", "--lane", "lane-a"],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let seen = api.requests();
+    assert_eq!(seen[0].path, "/v1/epochs/demo/lanes/lane-a/starts");
+    assert_eq!(seen[1].json()["launch"], seen[0].json()["launch"]);
+}
 
-fn files(root: &Path) -> Vec<(String, Vec<u8>)> {
-    let mut found = Vec::new();
-    let mut dirs = vec![root.to_path_buf()];
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else {
-                let name = path.strip_prefix(root).unwrap().display().to_string();
-                found.push((name, fs::read(&path).unwrap()));
-            }
+#[test]
+fn epoch_apply_sends_the_committed_table_and_never_a_local_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let committed = LANES.replace(
+        "after = []",
+        r#"after = [[{ name = "review", lane = "review" }]]"#,
+    );
+    let work = repository(
+        dir.path(),
+        &[
+            ("epochs/demo.toml", committed.as_str()),
+            ("recipes/frame.md", "{{card}}\n"),
+            ("recipes/rubric.toml", "rows\n"),
+        ],
+    );
+    std::fs::write(work.join("epochs/demo.toml"), LANES).unwrap();
+    let tokens = dir.path().join("tokens");
+    for scope in ["plan", "admin"] {
+        token(&tokens, "demo", scope, None);
+    }
+    let api = StandIn::start(|req, _| {
+        let path = req.path.as_str();
+        if req.method == "PUT" && path.starts_with("/v1/revisions/") {
+            let name = path.trim_start_matches("/v1/revisions/");
+            (200, json!({"reference": format!("cmrn::{name}@{}", req.json()["commit"].as_str().unwrap_or_default()), "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string())
+        } else {
+            (
+                200,
+                json!({"epoch": "demo", "lanes": ["lane-a"]}).to_string(),
+            )
         }
-    }
-    found.sort();
-    found
-}
-
-fn chart_campaign() -> tempfile::TempDir {
-    let temp = tempfile::tempdir().unwrap();
-    assert!(cm(temp.path(), &["init"]).status.success());
-    for step in [STEP, "09-daemon/chart-termination/probe"] {
-        let declared = cm(temp.path(), &["init", step, "--lane", "claude-cloud"]);
-        assert!(declared.status.success(), "{declared:?}");
-    }
-    temp
-}
-
-fn argvs(report: &Value) -> Vec<Value> {
-    report["violations"][0]["next"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|each| each["argv"].clone())
-        .collect()
-}
-
-fn add_block() -> Value {
-    serde_json::json!([
-        "cm",
-        "owner-queue",
-        "add",
-        "<title>",
-        "--context",
-        "<context>",
-        "--question",
-        "<question>",
-        "--recommendation",
-        "<recommendation>",
-        "--block",
-        STEP
-    ])
+    });
+    let table = work.join("epochs/demo.toml");
+    let out = cm(
+        &api.url,
+        &tokens,
+        &["--epoch", "demo", "epoch", "apply", table.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let applied = api.requests().last().unwrap().json();
+    assert_eq!(
+        applied["lanes"][0]["lane"]["after"][0][0]["lane"], "review",
+        "the table HEAD holds, with its review"
+    );
 }
 
 #[test]
-fn a_block_on_no_owner_queue_item_names_the_add_and_each_open_item_and_writes_nothing() {
-    let temp = chart_campaign();
-    let root = temp.path();
-    let queue = root.join("OWNER-QUEUE.md");
-    let mut text = fs::read_to_string(&queue).unwrap();
-    text.push_str("\n## Capability cuts: confirm M01 cut, P02 kept\n\nContext: x\nQuestion?\nRecommendation: y\nAnswer: confirmed\n");
-    fs::write(&queue, text).unwrap();
-    let incident = "blocked:until:owner-queue:chart-termination-secret-leak";
-    for state in [incident, "blocked:until:owner-queue:0"] {
-        let before = files(root);
-        let refused = cm(root, &["--json", "advance", STEP, state]);
-        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-        let report = json(&refused);
-        assert_eq!(report["violations"][0]["rule"], "block-condition");
-        assert_eq!(report["violations"][0]["path"], STEP);
-        assert_eq!(argvs(&report), [add_block()]);
-        assert_eq!(files(root), before, "{state}");
+fn a_worktree_claim_without_its_card_is_refused_before_any_call() {
+    let api = StandIn::start(|_, _| (409, problem("nothing_claimable", "nothing")));
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    for launch in [&["--launch", "l1"][..], &[][..]] {
+        let mut args = vec![
+            "--epoch",
+            "demo",
+            "claim",
+            "--lane",
+            "lane-a",
+            "--worktree",
+            work.to_str().unwrap(),
+        ];
+        args.extend_from_slice(launch);
+        let out = cm(&api.url, &tokens, &args);
+        assert!(!out.status.success());
+        assert!(text(&out).1.contains("--card"), "{:?}", text(&out));
     }
-    let text = cm(root, &["advance", STEP, incident]);
-    assert_eq!(text.status.code(), Some(1));
-    assert_eq!(
-        String::from_utf8(text.stdout)
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-        format!(
-            "{STEP}: block-condition: `owner-queue:chart-termination-secret-leak` is not an item number, and OWNER-QUEUE.md has no open numbered item"
-        )
-    );
+    assert!(api.requests().is_empty());
+}
 
-    for title in ["Chart termination secret leak", "Probe budget"] {
-        let added = cm(
-            root,
+#[test]
+fn a_gateway_page_or_an_empty_5xx_is_sent_again_like_any_5xx() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("recipes/frame.md", "{{card}}\n")]);
+    let at = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "admin", None);
+    let api = StandIn::start(|req, n| {
+        match n {
+        0 => (502, "<html><body>Bad Gateway</body></html>".to_owned()),
+        1 => (503, String::new()),
+        _ => (200, json!({"reference": format!("cmrn::template/frame@{}", req.json()["commit"].as_str().unwrap_or_default()), "hash": req.json()["hash"], "mark": "0123456789abcdef0123456789abcdef"}).to_string()),
+    }
+    });
+    let file = work.join("recipes/frame.md");
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch",
+            "demo",
+            "revision",
+            "accept",
+            "--kind",
+            "template",
+            "--id",
+            "frame",
+            "--file",
+            file.to_str().unwrap(),
+            "--at",
+            &at,
+            "--first",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let seen = api.requests();
+    assert_eq!(seen.len(), 3);
+    assert!(seen.iter().all(|r| r.body == seen[0].body));
+    assert!(text(&out).1.contains("502"), "{:?}", text(&out));
+}
+
+/// A gate card claimed into a fresh worktree with `--reap target`, and a `target/` there.
+fn gate_claimed(dir: &std::path::Path) -> (StandIn, std::path::PathBuf, std::path::PathBuf) {
+    let work = repository(dir, &[(".gitignore", "/target/\n"), ("src.txt", "a\n")]);
+    let judged = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.join("tokens");
+    token(&tokens, "demo", "work", Some("review"));
+    let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
+        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/demo/card-1"},
+        "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review it.\n", "pins": [],
+        "judges": {"kind": "commit", "commit": judged}});
+    let api = StandIn::start(move |req, _| {
+        match req.path.ends_with("/claims") {
+        true => (200, reply.to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept"}, "opened": []}).to_string()),
+    }
+    });
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch",
+            "demo",
+            "claim",
+            "--lane",
+            "review",
+            "--launch",
+            "launch-1",
+            "--card",
+            "card-1",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--reap",
+            "target",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::create_dir_all(work.join("target/debug")).unwrap();
+    (api, work, tokens)
+}
+
+#[test]
+fn cleanup_deletes_nothing_when_it_cannot_tell_whether_a_build_runs() {
+    for (pgrep, lsof) in [("exit 3", "exit 0"), ("echo 1", "exit 1")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens) = gate_claimed(dir.path());
+        let bin = dir.path().join("bin");
+        tool(&bin, "pgrep", pgrep);
+        tool(&bin, "lsof", lsof);
+        let out = cm_with_path(
+            &api.url,
+            &tokens,
+            &bin,
             &[
-                "owner-queue",
-                "add",
-                title,
-                "--context",
-                "c",
-                "--question",
-                "q?",
-                "--recommendation",
-                "r",
+                "verdict",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--verdict",
+                "accept",
             ],
         );
-        assert!(added.status.success(), "{added:?}");
-    }
-    let before = files(root);
-    let refused = cm(root, &["--json", "advance", STEP, incident]);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    let report = json(&refused);
-    assert_eq!(report["violations"][0]["rule"], "block-condition");
-    assert_eq!(
-        argvs(&report),
-        [
-            add_block(),
-            serde_json::json!(["cm", "advance", STEP, "blocked:until:owner-queue:1"]),
-            serde_json::json!(["cm", "advance", STEP, "blocked:until:owner-queue:2"]),
-        ]
-    );
-    assert_eq!(
-        report["violations"][0]["next"][1]["when"],
-        "when the step waits on item 1, `Chart termination secret leak`"
-    );
-    assert_eq!(files(root), before);
-}
-
-#[test]
-fn a_typod_step_id_names_the_nearest_declared_step_and_writes_nothing() {
-    let temp = chart_campaign();
-    let root = temp.path();
-    let before = files(root);
-    for typo in [
-        "09-daemon/chart-termination/biuld",
-        "9-daemon/chart-termination/build",
-        "09-daemon/chart-terminaton/build",
-    ] {
-        let refused = cm(root, &["--json", "advance", typo, "blocked:waiting"]);
-        assert_eq!(refused.status.code(), Some(1), "{typo}: {refused:?}");
-        let report = json(&refused);
-        let violation = &report["violations"][0];
-        let path = match violation["rule"].as_str().unwrap() {
-            "unit-missing" => typo.rsplit_once('/').unwrap().0,
-            "step-unknown" => typo,
-            other => panic!("{other}: {report}"),
-        };
-        assert_eq!(violation["path"], path);
+        assert!(out.status.success(), "{:?}", text(&out));
         assert!(
-            violation["message"]
-                .as_str()
-                .unwrap()
-                .ends_with(&format!("the nearest declared ids are {STEP}")),
-            "{report}"
+            text(&out)
+                .1
+                .lines()
+                .any(|l| l.starts_with("reap-skipped: could not tell")),
+            "{pgrep}: {:?}",
+            text(&out)
         );
-        assert_eq!(
-            argvs(&report)[0],
-            serde_json::json!(["cm", "advance", STEP, "blocked:waiting"])
-        );
-        assert_eq!(
-            violation["next"][0]["when"],
-            format!("when you meant `{STEP}`")
-        );
-    }
-    assert_eq!(files(root), before);
-    let undeclared = json(&cm(root, &["--json", "launch", "01-x/y/z"]));
-    let rules: Vec<&Value> = undeclared["violations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|violation| &violation["rule"])
-        .collect();
-    assert!(
-        !rules.contains(&&Value::from("step-unknown")),
-        "{undeclared}"
-    );
-}
-
-#[test]
-fn a_usage_error_is_one_object_of_rule_usage_naming_the_verbs_usage_line_and_exits_2() {
-    let temp = chart_campaign();
-    let root = temp.path();
-    for args in [
-        &["--json", "advance", "--bogus"][..],
-        &["advance", "--bogus", "--json"][..],
-    ] {
-        let usage = cm(root, args);
-        assert_eq!(usage.status.code(), Some(2), "{usage:?}");
-        assert!(usage.stderr.is_empty(), "{usage:?}");
-        let report: Value = serde_json::from_slice(&usage.stdout).unwrap();
-        assert_eq!(report["command"], "advance");
-        assert_eq!(report["ok"], false);
-        let violation = &report["violations"][0];
-        assert_eq!(violation["rule"], "usage");
-        assert_eq!(violation["path"], "cm advance");
         assert!(
-            violation["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("unexpected argument '--bogus' found"),
-            "{report}"
+            work.join("target/debug").exists(),
+            "{pgrep}: target was deleted"
         );
-        assert_eq!(
-            argvs(&report),
-            [serde_json::json!([
-                "cm",
-                "advance",
-                "[OPTIONS]",
-                "<TARGET>",
-                "<STATE>"
-            ])]
-        );
-    }
-    let text = cm(root, &["advance", "--bogus"]);
-    assert_eq!(text.status.code(), Some(2));
-    assert!(text.stdout.is_empty());
-    let stderr = String::from_utf8(text.stderr).unwrap();
-    assert!(
-        stderr.starts_with("cm advance: usage: unexpected argument '--bogus' found"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("\n  next: cm advance '[OPTIONS]' '<TARGET>' '<STATE>'"),
-        "{stderr}"
-    );
-
-    let strike = json(&cm(root, &["--json", "owner-queue", "strike", "7"]));
-    assert_eq!(strike["violations"][0]["path"], "cm owner-queue strike");
-    assert_eq!(
-        argvs(&strike),
-        [serde_json::json!([
-            "cm",
-            "owner-queue",
-            "strike",
-            "--reason",
-            "<REASON>",
-            "<NUMBER>"
-        ])]
-    );
-    let bare = cm(root, &["--json", "idea"]);
-    assert_eq!(bare.status.code(), Some(2));
-    assert!(
-        json(&bare)["violations"][0]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("cm idea takes a subcommand: admit, move, outcome"),
-        "{bare:?}"
-    );
-    let unknown = cm(root, &["--json", "frobnicate"]);
-    assert_eq!(unknown.status.code(), Some(2));
-    assert_eq!(json(&unknown)["violations"][0]["path"], "cm");
-    let sha = cm(
-        root,
-        &[
-            "--json",
-            "review",
-            "wait",
-            STEP,
-            "--head",
-            "zz",
-            "--reviewer",
-            "a",
-            "--deadline",
-            "2026-01-01T00:00Z",
-        ],
-    );
-    assert_eq!(sha.status.code(), Some(2));
-    assert_eq!(json(&sha)["violations"][0]["rule"], "usage");
-
-    for args in [
-        &["--help"][..],
-        &["--json", "advance", "--help"][..],
-        &["--version"][..],
-    ] {
-        let shown = cm(root, args);
-        assert_eq!(shown.status.code(), Some(0), "{args:?}");
-        assert!(
-            serde_json::from_slice::<Value>(&shown.stdout).is_err(),
-            "{args:?}"
-        );
+        assert_eq!(api.requests().len(), 2, "the verdict is still sent");
     }
 }
 
 #[test]
-fn a_bad_state_word_names_the_legal_next_state_as_a_full_command() {
-    let temp = chart_campaign();
-    let root = temp.path();
-    let before = files(root);
-    let drafted = json(&cm(root, &["--json", "advance", STEP, "open"]));
-    assert_eq!(drafted["violations"][0]["rule"], "advance-refused");
-    assert_eq!(argvs(&drafted), [serde_json::json!(["cm", "launch", STEP])]);
-    assert_eq!(files(root), before);
-
-    let unit = root.join("09-daemon/chart-termination");
-    let mut state = cm::store::load_unit(&unit).unwrap();
-    state.steps.get_mut("build").unwrap().track.state = cm::state::Phase::Launched;
-    cm::commands::write_unit(&unit, &state).unwrap();
-    let launched = json(&cm(
-        root,
-        &[
-            "--json",
-            "advance",
-            STEP,
-            "in-review",
-            "--pr",
-            "https://github.com/o/r/pull/1",
-        ],
-    ));
-    assert_eq!(
-        argvs(&launched),
-        [serde_json::json!([
-            "cm",
-            "advance",
-            STEP,
-            "pr-open",
-            "--pr",
-            "https://github.com/o/r/pull/1",
-            "--sha",
-            "<revision>",
-            "--repo",
-            "<checkout>"
-        ])]
-    );
-
-    let reason = json(&cm(root, &["--json", "advance", STEP, "blocked:on CI"]));
-    assert_eq!(reason["violations"][0]["rule"], "block-condition");
-    assert_eq!(
-        argvs(&reason)[0],
-        serde_json::json!(["cm", "advance", STEP, "blocked:on-CI"])
-    );
-}
-
-#[test]
-fn a_bad_lane_gate_or_epoch_move_names_the_values_the_campaign_holds() {
-    let temp = chart_campaign();
-    let root = temp.path();
-    let before = files(root);
-    let lane = json(&cm(
-        root,
-        &[
-            "--json",
-            "init",
-            "09-daemon/chart-termination/x",
-            "--lane",
-            "claud-cloud",
-        ],
-    ));
-    assert_eq!(lane["violations"][0]["rule"], "lane-unknown");
-    assert_eq!(
-        argvs(&lane),
-        [
-            serde_json::json!([
-                "cm",
-                "init",
-                "09-daemon/chart-termination/x",
-                "--lane",
-                "claude-cloud"
-            ]),
-            serde_json::json!([
-                "cm",
-                "init",
-                "09-daemon/chart-termination/x",
-                "--lane",
-                "<lane>"
-            ]),
-        ]
-    );
-    let gate = json(&cm(
-        root,
-        &[
-            "--json",
-            "init",
-            "09-daemon/chart-termination/x",
-            "--lane",
-            "codex",
-            "--after",
-            "pr-open:9-daemon/chart-termination/probe",
-        ],
-    ));
-    assert_eq!(gate["violations"][0]["rule"], "after-parse", "{gate}");
-    assert_eq!(
-        argvs(&gate)[0],
-        serde_json::json!([
-            "cm",
-            "init",
-            "09-daemon/chart-termination/x",
-            "--lane",
-            "codex",
-            "--after",
-            "pr-open:09-daemon/chart-termination/probe"
-        ])
-    );
-    assert_eq!(
-        argvs(&gate).last().unwrap(),
-        &serde_json::json!([
-            "cm",
-            "init",
-            "09-daemon/chart-termination/x",
-            "--lane",
-            "codex"
-        ])
-    );
-    fs::write(
-        root.join("EPOCH.md"),
-        "---\nstatus: PLANNING\nskill_revision: abc\n---\n",
-    )
-    .unwrap();
-    let before_epoch = files(root);
-    let epoch = json(&cm(root, &["--json", "epoch", "work"]));
-    assert_eq!(epoch["violations"][0]["rule"], "epoch-status");
-    assert_eq!(
-        argvs(&epoch),
-        [serde_json::json!([
-            "cm",
-            "epoch",
-            "working",
-            "--plan-revision",
-            "<revision>"
-        ])]
-    );
-    assert_eq!(files(root), before_epoch);
-    fs::remove_file(root.join("EPOCH.md")).unwrap();
-    assert_eq!(files(root), before);
-}
-
-#[test]
-fn an_unreadable_campaign_state_names_the_git_checkout_that_restores_it() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("campaign");
-    fs::create_dir(&root).unwrap();
-    assert!(cm(&root, &["init"]).status.success());
-    fs::write(root.join(".cm/state.json"), "not JSON").unwrap();
-    let broken = cm(&root, &["--json", "journal", "x"]);
-    assert_eq!(broken.status.code(), Some(1), "{broken:?}");
-    let report = json(&broken);
-    assert_eq!(report["violations"][0]["rule"], "io");
-    assert_eq!(report["violations"][0]["path"], ".cm/state.json");
-    assert_eq!(
-        argvs(&report),
-        [serde_json::json!([
-            "git",
-            "checkout",
-            "HEAD",
-            "--",
-            ".cm/state.json"
-        ])]
-    );
-    assert!(
-        report["error"].as_str().unwrap().contains("parsing"),
-        "{report}"
-    );
-
-    let elsewhere = cm(
-        temp.path(),
-        &["--json", "-C", root.to_str().unwrap(), "journal", "x"],
-    );
-    let dir = cm::store::absolute(&root);
-    assert_eq!(
-        argvs(&json(&elsewhere)),
-        [serde_json::json!([
-            "git",
-            "-C",
-            dir,
-            "checkout",
-            "HEAD",
-            "--",
-            ".cm/state.json"
-        ])]
-    );
-}
-
-#[test]
-fn a_lock_cm_cannot_take_names_the_same_command_again() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    assert!(cm(root, &["init"]).status.success());
-    let lock = root.join(".cm/lock");
-    let _ = fs::remove_file(&lock);
-    fs::create_dir(&lock).unwrap();
-    let refused = cm(root, &["--json", "journal", "a title"]);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    let report = json(&refused);
-    assert_eq!(report["violations"][0]["rule"], "io");
-    assert_eq!(report["violations"][0]["path"], ".cm/lock");
-    assert_eq!(
-        argvs(&report),
-        [serde_json::json!(["cm", "journal", "a title"])]
-    );
-}
-
-#[test]
-fn outside_any_campaign_the_move_names_the_live_epoch_in_campaign_trail_or_cm_init() {
-    let temp = tempfile::tempdir().unwrap();
-    let checkout = temp.path().join("campaign-trail");
-    for (epoch, status) in [("a", "WORKING"), ("b", "CLOSED")] {
-        let dir = checkout.join("store/epochs").join(epoch);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("EPOCH.md"),
-            format!("---\nstatus: {status}\n---\n"),
+fn the_runner_releases_a_worktree_claim_with_its_own_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens) = gate_claimed(dir.path());
+    std::fs::remove_file(tokens.join("demo/review.jwt")).unwrap();
+    token(&tokens, "demo", "run", None);
+    let w = work.to_str().unwrap();
+    let release = |launch: &str| {
+        cm(
+            &api.url,
+            &tokens,
+            &[
+                "release",
+                "--worktree",
+                w,
+                "--launch",
+                launch,
+                "--run",
+                "--reason",
+                "the runner gives back what it started",
+            ],
         )
-        .unwrap();
-    }
-    fs::create_dir(checkout.join("tools")).unwrap();
-    for (dir, epoch) in [
-        (checkout.clone(), "store/epochs/a"),
-        (checkout.join("tools"), "../store/epochs/a"),
-    ] {
-        let refused = cm(&dir, &["--json", "journal", "a title"]);
-        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-        let report = json(&refused);
-        assert_eq!(report["violations"][0]["rule"], "io");
-        assert_eq!(
-            argvs(&report),
-            [serde_json::json!(["cm", "-C", epoch, "journal", "a title"])]
-        );
-    }
-    let plain = temp.path().join("plain");
-    fs::create_dir(&plain).unwrap();
-    let report = json(&cm(&plain, &["--json", "journal", "a title"]));
-    assert_eq!(argvs(&report), [serde_json::json!(["cm", "init", "."])]);
-}
-
-#[test]
-fn next_act_keeps_exit_0_with_nothing_to_act_on_and_1_with_an_action() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    assert!(cm(root, &["init"]).status.success());
-    let idle = cm(root, &["--json", "next", "--act"]);
-    assert_eq!(idle.status.code(), Some(0), "{idle:?}");
-    assert_eq!(json(&idle)["ok"], true);
-    fs::write(root.join("kickoff.md"), "Go.\n").unwrap();
-    let declared = cm(
-        root,
-        &[
-            "init",
-            "01-a/u/s",
-            "--lane",
-            "codex",
-            "--kickoff-file",
-            "kickoff.md",
-        ],
-    );
-    assert!(declared.status.success(), "{declared:?}");
-    let act = cm(root, &["--json", "next", "--act"]);
-    assert_eq!(act.status.code(), Some(1), "{act:?}");
-    assert_eq!(json(&act)["ok"], true);
-}
-
-fn set_state(root: &Path, step: &str, edit: impl FnOnce(&mut cm::state::Step)) {
-    let unit = root.join("09-daemon/chart-termination");
-    let mut state = cm::store::load_unit(&unit).unwrap();
-    edit(state.steps.get_mut(step).unwrap());
-    cm::commands::write_unit(&unit, &state).unwrap();
-}
-
-fn violation<'a>(report: &'a Value, rule: &str) -> &'a Value {
-    report["violations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|violation| violation["rule"] == rule)
-        .unwrap_or_else(|| panic!("no {rule} in {report}"))
-}
-
-fn run_argv(root: &Path, argv: &Value) -> Output {
-    let words: Vec<&str> = argv.as_array().unwrap()[1..]
-        .iter()
-        .map(|word| word.as_str().unwrap())
-        .collect();
-    cm(root, &words)
-}
-
-#[test]
-fn a_repair_edits_the_argument_it_names_whatever_text_the_other_arguments_hold() {
-    let temp = chart_campaign();
-    let root = temp.path();
-    fs::write(
-        root.join("EPOCH.md"),
-        "---\nstatus: PLANNING\nskill_revision: abc\napproved_plan_revision: null\n---\n",
-    )
-    .unwrap();
-    let epoch = cm(root, &["--json", "epoch", "epoch"]);
-    assert_eq!(epoch.status.code(), Some(1), "{epoch:?}");
+    };
+    let out = release("launch-2");
+    assert!(text(&out).1.starts_with("stale:"), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), 1);
+    let out = release("launch-1");
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests()[1].clone();
+    assert_eq!(sent.path, "/v1/epochs/demo/claims/claim-1/release");
+    let run = std::fs::read_to_string(tokens.join("demo/run.jwt")).unwrap();
     assert_eq!(
-        argvs(&json(&epoch)),
-        [serde_json::json!([
-            "cm",
-            "epoch",
-            "working",
-            "--plan-revision",
-            "<revision>"
-        ])]
-    );
-    set_state(root, "build", |step| {
-        step.track.state = cm::state::Phase::Launched
-    });
-    let advance = json(&cm(root, &["--json", "advance", STEP, "advance"]));
-    assert_eq!(
-        argvs(&advance),
-        [serde_json::json!([
-            "cm",
-            "advance",
-            STEP,
-            "pr-open",
-            "--pr",
-            "<pr>",
-            "--sha",
-            "<revision>",
-            "--repo",
-            "<checkout>"
-        ])]
-    );
-    let lane = json(&cm(root, &["--json", "next", "--lane", "next"]));
-    assert_eq!(
-        argvs(&lane),
-        [serde_json::json!(["cm", "next", "--lane", "<lane>"])]
-    );
-    let bad = "9-daemon/chart-termination/probe";
-    let commit = "a".repeat(40);
-    let red = json(&cm(
-        root,
-        &[
-            "--json",
-            "known-red",
-            STEP,
-            "--commit",
-            &commit,
-            "--check",
-            "ci",
-            "--reason",
-            bad,
-            "--owner",
-            "me",
-            "--until",
-            bad,
-        ],
-    ));
-    assert_eq!(
-        violation(&red, "after-parse")["next"][0]["argv"],
-        serde_json::json!([
-            "cm",
-            "known-red",
-            STEP,
-            "--commit",
-            commit,
-            "--check",
-            "ci",
-            "--reason",
-            bad,
-            "--owner",
-            "me",
-            "--until",
-            "09-daemon/chart-termination/probe"
-        ])
-    );
-    let typo = "9-daemon/chart-termination/probe";
-    let gates = json(&cm(
-        root,
-        &[
-            "--json",
-            "init",
-            "09-daemon/chart-termination/x",
-            "--lane",
-            "codex",
-            "--after",
-            typo,
-            "--after=9-daemon/chart-termination/build",
-        ],
-    ));
-    let parsed: Vec<&Value> = gates["violations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|violation| violation["rule"] == "after-parse")
-        .collect();
-    assert_eq!(
-        parsed[0]["next"][0]["argv"],
-        serde_json::json!([
-            "cm",
-            "init",
-            "09-daemon/chart-termination/x",
-            "--lane",
-            "codex",
-            "--after",
-            "09-daemon/chart-termination/probe",
-            "--after=9-daemon/chart-termination/build"
-        ])
-    );
-    assert_eq!(
-        parsed[1]["next"][0]["argv"],
-        serde_json::json!([
-            "cm",
-            "init",
-            "09-daemon/chart-termination/x",
-            "--lane",
-            "codex",
-            "--after",
-            typo,
-            "--after=09-daemon/chart-termination/build"
-        ])
-    );
-    let slash = json(&cm(
-        root,
-        &[
-            "--json",
-            "advance",
-            "09-daemon/chart-termination/biuld/",
-            "blocked:x",
-        ],
-    ));
-    assert_eq!(
-        argvs(&slash)[0],
-        serde_json::json!(["cm", "advance", STEP, "blocked:x"])
-    );
-    let block = json(&cm(
-        root,
-        &[
-            "--json",
-            "owner-queue",
-            "add",
-            typo,
-            "--context",
-            "c",
-            "--question",
-            "q?",
-            "--recommendation",
-            "r",
-            "--block",
-            "9-daemon/chart-termination/build",
-        ],
-    ));
-    assert_eq!(
-        argvs(&block)[0],
-        serde_json::json!([
-            "cm",
-            "owner-queue",
-            "add",
-            typo,
-            "--context",
-            "c",
-            "--question",
-            "q?",
-            "--recommendation",
-            "r",
-            "--block",
-            STEP
-        ])
+        sent.header("authorization"),
+        Some(format!("Bearer {}", run.trim()).as_str())
     );
 }
 
-#[test]
-fn a_path_that_begins_with_a_dash_is_named_where_clap_reads_it_as_a_value() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let missing = json(&cm(
-        root,
-        &["--json", "--root=-new-campaign", "journal", "x"],
-    ));
-    let init = serde_json::json!(["cm", "init", "--", "-new-campaign"]);
-    assert_eq!(argvs(&missing), std::slice::from_ref(&init));
-    let made = run_argv(root, &init);
-    assert!(made.status.success(), "{made:?}");
-    assert!(cm::store::is_campaign(&root.join("-new-campaign")));
-
-    let epoch = root.join("-trail/store/epochs/live");
-    fs::create_dir_all(&epoch).unwrap();
-    fs::write(epoch.join("EPOCH.md"), "---\nstatus: WORKING\n---\n").unwrap();
-    let live = json(&cm(root, &["--json", "--root=-trail", "journal", "x"]));
-    assert_eq!(
-        argvs(&live),
-        [serde_json::json!([
-            "cm",
-            "--root=-trail/store/epochs/live",
-            "journal",
-            "x"
-        ])]
-    );
+/// A stand-in that hands out work card `card-1` at `base` and takes any report.
+fn work_api(base: &str) -> StandIn {
+    work_api_answering(base, "card/demo/card-1", None)
 }
 
-#[test]
-fn a_gate_repair_never_keeps_the_part_that_was_refused() {
-    let temp = chart_campaign();
-    let root = temp.path();
-    let declare = [
-        "--json",
-        "init",
-        "09-daemon/chart-termination/x",
-        "--lane",
-        "codex",
-    ];
-    for gate in ["pin:build@oops", "pin:build"] {
-        let mut args = declare.to_vec();
-        args.extend(["--after", gate]);
-        let refused = json(&cm(root, &args));
-        assert_eq!(
-            argvs(&refused),
-            [serde_json::json!([
-                "cm",
-                "init",
-                "09-daemon/chart-termination/x",
-                "--lane",
-                "codex"
-            ])],
-            "{gate}"
-        );
-    }
-    set_state(root, "build", |step| {
-        step.track.evidence.sha = Some("abcdef1234567".into())
-    });
-    let mut args = declare.to_vec();
-    args.extend(["--after", "pin:build@oops"]);
-    let pinned = json(&cm(root, &args));
-    let suggested = &argvs(&pinned)[0];
-    assert_eq!(
-        suggested.as_array().unwrap().last().unwrap(),
-        "pin:09-daemon/chart-termination/build@abcdef1234567"
-    );
-    let ran = run_argv(root, suggested);
-    assert!(ran.status.success(), "{ran:?}");
-
-    let dropped = json(&cm(
-        root,
-        &[
-            "--json",
-            "amend",
-            "09-daemon/chart-termination/x",
-            "--drop-after",
-            "pin:biuld@zz",
-        ],
-    ));
-    let suggested = &argvs(&dropped)[0];
-    assert_eq!(
-        suggested,
-        &serde_json::json!([
-            "cm",
-            "amend",
-            "09-daemon/chart-termination/x",
-            "--drop-after",
-            "pin:09-daemon/chart-termination/build@abcdef1234567"
-        ])
-    );
-    let ran = run_argv(root, suggested);
-    assert!(ran.status.success(), "{ran:?}");
-
-    let block = json(&cm(
-        root,
-        &["--json", "advance", STEP, "blocked:until:pin:probe@zz"],
-    ));
-    assert_eq!(
-        argvs(&block)[0],
-        serde_json::json!([
-            "cm",
-            "advance",
-            STEP,
-            "blocked:until:09-daemon/chart-termination/probe"
-        ])
-    );
+/// A claim reply for work card `card-1` of epoch `demo`, spelt as the server spells it: its
+/// pin `cmrn:demo:card/card-1@<base>`, and its target `o/r` on `branch` from `base`.
+fn work_reply(base: &str, branch: &str) -> serde_json::Value {
+    json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1",
+        "card_kind": "work", "target": {"repository": "o/r", "branch": branch,
+            "base": {"from": "client", "commit": base}},
+        "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Do the work.\n",
+        "pins": [{"reference": format!("cmrn:demo:card/card-1@{base}"), "hash": "00"}]})
 }
 
-#[test]
-fn a_suggested_next_state_is_one_the_advance_then_accepts() {
-    let temp = chart_campaign();
-    let root = temp.path();
-    let mac = "09-daemon/chart-termination/mac";
-    let local = "09-daemon/chart-termination/local";
-    for (step, lane) in [(mac, "mac"), (local, "pi")] {
-        assert!(cm(root, &["init", step, "--lane", lane]).status.success());
-    }
-    fs::write(root.join("ev.md"), "Done on the Mac.\n").unwrap();
-    let bare = json(&cm(root, &["--json", "advance", mac, "dnoe"]));
-    assert_eq!(
-        argvs(&bare),
-        [serde_json::json!([
-            "cm",
-            "advance",
-            mac,
-            "done",
-            "--evidence",
-            "<evidence-file>"
-        ])]
-    );
-    let given = json(&cm(
-        root,
-        &["--json", "advance", mac, "dnoe", "--evidence", "ev.md"],
-    ));
-    let suggested = &argvs(&given)[0];
-    assert_eq!(
-        suggested,
-        &serde_json::json!(["cm", "advance", mac, "done", "--evidence", "ev.md"])
-    );
-    let ran = run_argv(root, suggested);
-    assert!(ran.status.success(), "{ran:?}");
-
-    let launch = json(&cm(root, &["--json", "advance", local, "opn"]));
-    assert_eq!(
-        argvs(&launch),
-        [serde_json::json!([
-            "cm",
-            "launch",
-            local,
-            "--worktree",
-            "<checkout>"
-        ])]
-    );
-
-    let by = cm(
-        root,
-        &[
-            "--json",
-            "advance",
-            STEP,
-            "supersede",
-            "--by",
-            "09-daemon/chart-termination/probe",
-        ],
-    );
-    assert_eq!(by.status.code(), Some(1), "{by:?}");
-    assert_eq!(
-        argvs(&json(&by)),
-        [serde_json::json!([
-            "cm",
-            "advance",
-            STEP,
-            "superseded",
-            "--by",
-            "09-daemon/chart-termination/probe",
-            "--evidence",
-            "<evidence-file>"
-        ])]
-    );
-
-    set_state(root, "build", |step| {
-        let mut part = step.track.clone();
-        part.state = cm::state::Phase::Deployed;
-        step.parts.insert("api".into(), part);
-    });
-    let part = json(&cm(
-        root,
-        &["--json", "advance", STEP, "dnoe", "--part", "api"],
-    ));
-    assert_eq!(
-        part["violations"][0]["next"][0]["kind"], "settled",
-        "{part}"
-    );
-    set_state(root, "build", |step| {
-        step.track.state = cm::state::Phase::Done
-    });
-    for state in ["opn", "blocked:on CI", "blocked:until:owner-queue:x"] {
-        let done = json(&cm(root, &["--json", "advance", STEP, state]));
-        assert_eq!(
-            done["violations"][0]["next"][0]["kind"], "settled",
-            "{state}: {done}"
-        );
-    }
-
-    fs::write(
-        root.join("EPOCH.md"),
-        "---\nstatus: WORKING\nskill_revision: abc\napproved_plan_revision: def\n---\n",
-    )
-    .unwrap();
-    let closing = json(&cm(root, &["--json", "epoch", "clos"]));
-    assert_eq!(argvs(&closing), [serde_json::json!(["cm", "close"])]);
+/// As `work_api`, with the claim's target branch `branch`, and every registration answered
+/// `refused` when given.
+fn work_api_answering(base: &str, branch: &str, refused: Option<(u16, String)>) -> StandIn {
+    work_api_replying(work_reply(base, branch), refused)
 }
 
-#[test]
-fn a_usage_error_names_the_subcommand_clap_was_reading_not_an_option_value() {
-    let temp = chart_campaign();
-    let usage = cm(
-        temp.path(),
-        &["--json", "review", "--model", "wait", "--bogus"],
-    );
-    assert_eq!(usage.status.code(), Some(2));
-    let report = json(&usage);
-    assert_eq!(report["violations"][0]["path"], "cm review");
-    assert_eq!(argvs(&report)[0][1], "review");
-    assert_ne!(argvs(&report)[0][2], "wait");
-}
-
-#[test]
-fn every_value_error_moved_out_of_clap_exits_1_and_a_misplaced_by_stays_usage() {
-    let temp = chart_campaign();
-    let root = temp.path();
-    let wait = cm(
-        root,
-        &[
-            "--json",
-            "review",
-            "wait",
-            "9-daemon/chart-termination/build",
-            "--head",
-            "abc1234",
-            "--reviewer",
-            "astra",
-            "--deadline",
-            "2026-01-01T00:00Z",
-        ],
-    );
-    assert_eq!(wait.status.code(), Some(1), "{wait:?}");
-    assert_eq!(json(&wait)["violations"][0]["rule"], "step-unknown");
-    let state = cm(
-        root,
-        &["--json", "advance", STEP, "supersede", "--by", STEP],
-    );
-    assert_eq!(state.status.code(), Some(1), "{state:?}");
-    let by = cm(root, &["--json", "advance", STEP, "pr-open", "--by", STEP]);
-    assert_eq!(by.status.code(), Some(2), "{by:?}");
-    assert_eq!(json(&by)["violations"][0]["rule"], "usage");
-    assert_eq!(json(&by)["violations"][0]["path"], "cm advance");
-}
-
-#[test]
-fn no_repair_offers_a_step_a_gate_or_block_on_itself_nor_reads_another_condition_as_a_step() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    assert!(cm(root, &["init"]).status.success());
-    assert!(
-        cm(root, &["init", STEP, "--lane", "claude-cloud"])
-            .status
-            .success()
-    );
-    let before = files(root);
-    for state in [
-        "blocked:until:epoch:working",
-        "blocked:until:ownerqueue:3",
-        "blocked:until:pin:build@abc1234",
-    ] {
-        let refused = cm(root, &["--json", "advance", STEP, state]);
-        assert_eq!(refused.status.code(), Some(1), "{state}: {refused:?}");
-        let report = json(&refused);
-        assert_eq!(
-            report["violations"][0]["rule"], "block-condition",
-            "{state}"
-        );
-        for argv in argvs(&report) {
-            let words: Vec<&str> = argv
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|word| word.as_str().unwrap())
-                .collect();
-            assert!(
-                !words
-                    .iter()
-                    .any(|word| word.starts_with("blocked:until:") && word.ends_with("/build")),
-                "{state}: {words:?}"
-            );
+/// A stand-in that answers every claim with `reply`, every registration with `refused` when
+/// given, registrations and reports as the service does, and takes any other report.
+fn work_api_replying(reply: serde_json::Value, refused: Option<(u16, String)>) -> StandIn {
+    let store = std::sync::Mutex::new(Store::default());
+    StandIn::start(move |req, _| {
+        if let (true, Some((status, body))) = (req.path.starts_with("/v1/revisions/"), &refused) {
+            return (*status, body.clone());
         }
-    }
-    let amend = json(&cm(
-        root,
-        &["--json", "amend", STEP, "--after", "epoch:WORKING"],
-    ));
-    assert_eq!(
-        violation(&amend, "after-parse")["next"][0]["argv"],
-        serde_json::json!(["cm", "next"])
-    );
-    let probe = "09-daemon/chart-termination/probe";
-    let pinned = json(&cm(
-        root,
-        &[
-            "--json",
-            "init",
-            probe,
-            "--lane",
-            "codex",
-            "--after",
-            "pin:probe",
-        ],
-    ));
-    assert_eq!(
-        argvs(&pinned),
-        [serde_json::json!(["cm", "init", probe, "--lane", "codex"])]
-    );
-    assert_eq!(files(root), before);
+        if let Some(answer) = store.lock().unwrap().answer(req) {
+            return answer;
+        }
+        match req.path.ends_with("/claims") {
+            true => (200, reply.to_string()),
+            false => (200, json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1", "submission": 1}, "opened": []}).to_string()),
+        }
+    })
+}
+
+fn claim_work(
+    api: &StandIn,
+    tokens: &std::path::Path,
+    work: &std::path::Path,
+    more: &[&str],
+) -> std::process::Output {
+    let mut args = vec![
+        "--epoch",
+        "demo",
+        "claim",
+        "--lane",
+        "lane-a",
+        "--launch",
+        "launch-1",
+        "--card",
+        "card-1",
+        "--worktree",
+        work.to_str().unwrap(),
+    ];
+    args.extend_from_slice(more);
+    cm(&api.url, tokens, &args)
 }
 
 #[test]
-fn a_block_on_an_undeclared_step_a_release_or_the_step_itself_is_written_as_at_base() {
-    let unit = "09-daemon/chart-termination";
-    for (state, written) in [
-        ("blocked:until:prbe", format!("blocked:until:{unit}/prbe")),
-        (
-            "blocked:until:pr-open:prbe",
-            format!("blocked:until:pr-open:{unit}/prbe"),
-        ),
-        (
-            "blocked:until:owner-queue",
-            format!("blocked:until:{unit}/owner-queue"),
-        ),
-        (
-            "blocked:until:09-daemon/chart-termination/astra-r2-collect-at-abc1234",
-            format!("blocked:until:{unit}/astra-r2-collect-at-abc1234"),
-        ),
-        (
-            "blocked:until:10-state/durable-deploy/mac-lane-39-done",
-            "blocked:until:10-state/durable-deploy/mac-lane-39-done".to_owned(),
-        ),
-        (
-            "blocked:until:tag:dekopon@0.100.0",
-            "blocked:until:tag:dekopon@0.100.0".to_owned(),
-        ),
-        (
-            "blocked:until:deployed:dekopon@0.100.0",
-            "blocked:until:deployed:dekopon@0.100.0".to_owned(),
-        ),
-        ("blocked:until:build", format!("blocked:until:{unit}/build")),
-        (
-            "blocked:until:pr-open:build",
-            format!("blocked:until:pr-open:{unit}/build"),
-        ),
-        (
-            "blocked:until:09-daemon/chart-termination/build",
-            format!("blocked:until:{unit}/build"),
-        ),
-    ] {
-        let temp = chart_campaign();
-        let root = temp.path();
-        let out = cm(root, &["--json", "advance", STEP, state]);
-        assert_eq!(out.status.code(), Some(0), "{state}: {out:?}");
-        let state_now = cm::store::load_unit(&root.join(unit)).unwrap().steps["build"]
-            .track
-            .state
-            .to_string();
-        assert_eq!(state_now, written, "{state}");
-    }
-    let release = "00-release/dekopon/0.100.0";
-    for state in [
-        "blocked:until:tag:dekopon@0.100.0",
-        "blocked:until:deployed:dekopon@0.100.0",
-    ] {
-        let temp = chart_campaign();
-        let root = temp.path();
-        assert!(
-            cm(root, &["init", release, "--lane", "claude-cloud"])
-                .status
-                .success()
-        );
-        let out = cm(root, &["--json", "advance", release, state]);
-        assert_eq!(out.status.code(), Some(0), "{state}: {out:?}");
-        let state_now = cm::store::load_unit(&root.join("00-release/dekopon"))
+fn a_reused_worktree_keeps_the_card_branch_and_its_unpushed_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["checkout", "-q", "-b", "card/demo/card-1"]);
+    std::fs::write(work.join("src.txt"), "earlier work\n").unwrap();
+    sh(
+        &work,
+        &["commit", "-q", "-am", "earlier work, never pushed"],
+    );
+    let earlier = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["checkout", "-q", "--detach", "main"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&work, &["branch", "--show-current"]), "card/demo/card-1");
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), earlier);
+
+    sh(&work, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(work.join("src.txt"), "someone else's work\n").unwrap();
+    sh(&work, &["commit", "-q", "-am", "pushed elsewhere"]);
+    sh(
+        &work,
+        &["push", "-q", "origin", "HEAD:refs/heads/card/demo/card-1"],
+    );
+    sh(&work, &["checkout", "-q", "--detach", "main"]);
+    let mut reply = work_reply(&base, "card/demo/card-1");
+    reply["claim"] = json!("claim-2");
+    let later = work_api_replying(reply, None);
+    let out = claim_work(&later, &tokens, &work, &[]);
+    assert!(
+        !out.status.success(),
+        "a branch that cannot fast-forward is not reset"
+    );
+    assert!(
+        text(&out).1.contains("claim claim-2 of launch launch-1"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(sh(&work, &["rev-parse", "card/demo/card-1"]), earlier);
+    assert!(
+        later
+            .requests()
+            .last()
             .unwrap()
-            .steps["0.100.0"]
-            .track
-            .state
-            .to_string();
-        assert_eq!(state_now, state);
-    }
+            .path
+            .ends_with("/claims/claim-2/release")
+    );
 }
 
 #[test]
-fn amend_and_unblock_name_the_nearest_declared_step_and_keep_the_refused_path() {
-    let temp = chart_campaign();
-    let root = temp.path();
-    let typo = "09-daemon/chart-termination/biuld";
-    let amend = json(&cm(root, &["--json", "amend", typo, "--lane", "codex"]));
-    assert_eq!(amend["violations"][0]["rule"], "step-unknown");
-    assert_eq!(
-        argvs(&amend)[0],
-        serde_json::json!(["cm", "amend", STEP, "--lane", "codex"])
+fn a_layout_failure_gives_the_claim_back_and_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
     );
-    let unblock = json(&cm(root, &["--json", "unblock", typo]));
-    assert_eq!(
-        argvs(&unblock)[0],
-        serde_json::json!(["cm", "unblock", STEP])
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(work.join(".cm/packet.md")).unwrap();
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains("claim claim-1 of launch launch-1"),
+        "{:?}",
+        text(&out)
     );
-    let missing = json(&cm(
-        root,
-        &[
-            "--json",
-            "advance",
-            "09-daemon/chart-terminaton/build",
-            "blocked:waiting",
-        ],
-    ));
-    assert_eq!(missing["violations"][0]["rule"], "unit-missing");
-    assert_eq!(
-        missing["violations"][0]["path"],
-        "09-daemon/chart-terminaton"
+    let seen = api.requests();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].path, "/v1/epochs/demo/claims/claim-1/release");
+}
+
+#[test]
+fn a_worktree_submits_a_named_commit_only_once_origin_main_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
     );
-    set_state(root, "build", |step| {
-        let part = step.track.clone();
-        step.parts.insert("api".into(), part);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("src.txt"), "local only\n").unwrap();
+    sh(&work, &["commit", "-q", "-am", "local only"]);
+    let local = sh(&work, &["rev-parse", "HEAD"]);
+    let w = work.to_str().unwrap();
+    let submit = |commit: &str| {
+        cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-1",
+                "--commit",
+                commit,
+            ],
+        )
+    };
+    let out = submit(&local);
+    assert!(
+        text(&out).1.contains("not on origin/main"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.requests().len(), 1);
+    sh(&work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let out = submit(&local);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests()[1].json();
+    assert_eq!(sent["revision"]["commit"], local.as_str());
+}
+
+/// A gate claim of `card-1` that judges `judged`, into `worktree`, with `env` added and
+/// `target` to reap when `reap`.
+fn gate_claim(
+    dir: &std::path::Path,
+    judged: &str,
+    worktree: &std::path::Path,
+    env: &[(&str, &str)],
+    reap: bool,
+) -> (StandIn, std::process::Output) {
+    let tokens = dir.join("tokens");
+    token(&tokens, "demo", "work", Some("review"));
+    let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1", "card": "card-1~review~1",
+        "card_kind": "review", "target": {"repository": "o/r", "branch": "card/demo/card-1"},
+        "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review it.\n", "pins": [],
+        "judges": {"kind": "commit", "commit": judged}});
+    let api = StandIn::start(move |req, _| {
+        match req.path.ends_with("/claims") {
+        true => (200, reply.to_string()),
+        false => (
+            200,
+            json!({"repeated": false, "receipt": {"kind": "released", "card": "card-1~review~1"}, "opened": []})
+                .to_string(),
+        ),
+    }
     });
-    let part = json(&cm(
-        root,
-        &["--json", "advance", typo, "pr-open", "--part", "api"],
-    ));
-    assert_eq!(part["violations"][0]["path"], format!("{typo}#api"));
+    let reaps: &[&str] = match reap {
+        true => &["--reap", "target"],
+        false => &[],
+    };
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", &tokens)
+        .envs(env.iter().copied())
+        .args([
+            "--epoch",
+            "demo",
+            "claim",
+            "--lane",
+            "review",
+            "--launch",
+            "launch-1",
+            "--card",
+            "card-1",
+            "--worktree",
+            worktree.to_str().unwrap(),
+        ])
+        .args(reaps)
+        .output()
+        .unwrap();
+    (api, out)
 }
 
+/// Case table 5, Ar7: a judged commit from the reply is an object id before Git sees it,
+/// so text chosen by a submitter never reaches `git fetch` as an option.
 #[test]
-fn a_value_option_right_before_json_prints_one_usage_object() {
-    let temp = chart_campaign();
-    let root = temp.path();
-    for argv in [
-        vec!["advance", STEP, "pr-open", "--part", "--json"],
-        vec!["advance", STEP, "pr-open", "--sha", "--json"],
-        vec!["advance", STEP, "merged", "--evidence", "--json"],
-        vec!["owner-queue", "strike", "3", "--reason", "--json"],
-        vec!["journal", "t", "--body-file", "--json"],
-        vec!["init", "09-daemon/chart-termination/x", "--lane", "--json"],
-        vec!["-C", "--json", "next"],
+fn a_judged_commit_that_is_not_an_object_id_runs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let head = sh(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
+    let made = dir.path().join("made");
+    let judged = format!("--upload-pack=touch {};", made.display());
+    let (_api, out) = gate_claim(dir.path(), &judged, &work, &[], true);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(!made.exists(), "the reply's text ran as a command");
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        std::fs::read_to_string(work.join("src.txt")).unwrap(),
+        "uncommitted\n"
+    );
+}
+
+/// Ar10: a worktree is a checkout's top, so a folder inside another checkout is refused
+/// before the claim is sent, and that checkout's uncommitted work survives.
+#[test]
+fn a_worktree_inside_another_checkout_is_refused_before_the_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let judged = sh(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
+    let inside = work.join("scratch/wt");
+    std::fs::create_dir_all(&inside).unwrap();
+    let (api, out) = gate_claim(dir.path(), &judged, &inside, &[], false);
+    assert_eq!(
+        std::fs::read_to_string(work.join("src.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("checkout's top"), "{:?}", text(&out));
+    assert!(api.requests().is_empty());
+}
+
+/// En2: a caller's `GIT_LITERAL_PATHSPECS` changes no Git cm starts, so a worktree claim
+/// with a reap path still lays out.
+#[test]
+fn a_callers_literal_pathspecs_does_not_refuse_a_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let judged = sh(&work, &["rev-parse", "HEAD"]);
+    let (api, out) = gate_claim(
+        dir.path(),
+        &judged,
+        &work,
+        &[("GIT_LITERAL_PATHSPECS", "1")],
+        true,
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(work.join(".cm/claim.json").exists());
+    assert_eq!(api.requests().len(), 1);
+}
+
+/// Re9: the pull request reported is the one whose head is the commit cm pushed, in the
+/// repository it pushed to; a fork's of the same branch name is never the card's.
+#[test]
+fn the_pull_request_reported_is_the_one_whose_head_was_pushed_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("src.txt"), "the card's work\n").unwrap();
+    let bin = dir.path().join("bin");
+    tool(
+        &bin,
+        "gh",
+        r#"fork=https://forge.example.invalid/fork/r/pull/9
+ours=https://forge.example.invalid/o/r/pull/1
+case "$1 $2" in
+"pr list")
+  case "$*" in *--jq*) echo "$fork"; exit 0 ;; esac
+  h=$(git rev-parse HEAD)
+  printf '[{"url":"%s","headRefOid":"%s","isCrossRepository":true,"state":"OPEN"},' "$fork" "$h"
+  printf '{"url":"https://forge.example.invalid/o/r/pull/8","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"},' 0123456789abcdef0123456789abcdef01234567
+  printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}]\n' "$ours" "$h" ;;
+"pr view")
+  [ "$3" = "$ours" ] || exit 1
+  printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$ours" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac"#,
+    );
+    let out = cm_with_path(
+        &api.url,
+        &tokens,
+        &bin,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "the card's work",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests().last().unwrap().json();
+    assert_eq!(
+        sent["revision"]["pull"],
+        "https://forge.example.invalid/o/r/pull/1"
+    );
+}
+
+/// A direct card claimed into a fresh worktree whose main holds `rules/r.md`, the card's
+/// work committed on it with `files`. Returns the stand-in, the worktree, the tokens and
+/// main's tip.
+fn direct_claimed(
+    dir: &std::path::Path,
+    files: &[(&str, &str)],
+) -> (StandIn, std::path::PathBuf, std::path::PathBuf, String) {
+    let work = repository(
+        dir,
+        &[
+            (".gitignore", "/target/\n"),
+            ("src.txt", "a\n"),
+            ("rules/r.md", "a rule\n"),
+        ],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    for (path, body) in files {
+        std::fs::write(work.join(path), body).unwrap();
+    }
+    sh(&work, &["add", "--all"]);
+    sh(
+        &work,
+        &["commit", "-q", "--allow-empty", "-m", "the card's work"],
+    );
+    (api, work, tokens, base)
+}
+
+fn origin_main(work: &std::path::Path) -> String {
+    sh(
+        &work.join("../origin.git"),
+        &["rev-parse", "refs/heads/main"],
+    )
+}
+
+/// Case table 6, Su7 and Su8 (G2): every `--adopt` is split, and its file read, before the
+/// push, so a typo leaves main as it was.
+#[test]
+fn a_bad_adopt_is_refused_before_anything_is_pushed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, base) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+    let w = work.to_str().unwrap();
+    for bad in [
+        "rule/r",
+        "rr=rules/r.md",
+        "rule/r=rules/nope.md",
+        "rule/r=rules",
     ] {
-        let out = cm(root, &argv);
-        assert_eq!(out.status.code(), Some(2), "{argv:?}: {out:?}");
-        let text = String::from_utf8(out.stdout.clone()).unwrap();
-        assert_eq!(text.trim().lines().count(), 1, "{argv:?}: {text}");
-        let report = json(&out);
-        assert_eq!(report["violations"][0]["rule"], "usage", "{argv:?}");
-        let verb = argv.iter().find(|word| !word.starts_with('-')).unwrap();
-        let path = report["violations"][0]["path"].as_str().unwrap();
-        assert!(
-            argv[0] == "-C" || path.starts_with(&format!("cm {verb}")),
-            "{argv:?}: {path}"
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+                "--adopt",
+                bad,
+            ],
         );
+        assert!(!out.status.success(), "{bad}: {:?}", text(&out));
+        assert_eq!(origin_main(&work), base, "{bad}: main moved");
     }
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            w,
+            "--launch",
+            "launch-1",
+            "--summary",
+            "\nbody",
+        ],
+    );
+    assert!(!out.status.success(), "an empty title: {:?}", text(&out));
+    assert_eq!(origin_main(&work), base, "an empty title: main moved");
+    assert_eq!(api.requests().len(), 1);
 }
 
+/// Su6 (G4): `--commit` with `--adopt` registers the file at that commit and names it,
+/// and `--adopt` without a worktree is refused.
 #[test]
-fn each_suggested_state_names_the_evidence_its_advance_requires() {
-    use cm::state::Phase;
-    let temp = chart_campaign();
-    let root = temp.path();
-    for (step, kind) in [("roll", &["--kind", "rollout"][..]), ("cx", &[])] {
-        let full = format!("09-daemon/chart-termination/{step}");
-        let mut argv = vec!["init", &full, "--lane", "codex"];
-        argv.extend(kind);
-        let declared = cm(root, &argv);
-        assert!(declared.status.success(), "{declared:?}");
-    }
-    fs::write(root.join("ev.md"), "Synced.\n").unwrap();
-    let repo = root.join("repo");
+fn a_named_commit_registers_what_it_adopts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, base) = direct_claimed(dir.path(), &[]);
+    sh(&work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let pushed = sh(&work, &["rev-parse", "HEAD"]);
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--commit",
+            &pushed,
+            "--adopt",
+            "rule/r=rules/r.md",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests().last().unwrap().json();
+    assert_eq!(sent["revision"]["commit"], pushed.as_str());
+    assert_eq!(
+        sent["adopts"][0]["reference"],
+        format!("cmrn::rule/r@{pushed}")
+    );
+    let seen = api.requests().len();
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch",
+            "demo",
+            "submit",
+            "--lane",
+            "lane-a",
+            "--claim",
+            "claim-1",
+            "--commit",
+            &base,
+            "--adopt",
+            "rule/r=rules/r.md",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), seen);
+}
+
+/// Rb7, Rb8, Rb10 (G1): a submit refuses while a Git operation is in progress, or while a
+/// direct card's HEAD is on a branch, and publishes nothing.
+#[test]
+fn a_submit_refuses_while_a_git_operation_is_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, base) = direct_claimed(dir.path(), &[("src.txt", "card\n")]);
+    let card = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["checkout", "-q", "-b", "side", &base]);
+    std::fs::write(work.join("src.txt"), "side\n").unwrap();
+    sh(&work, &["commit", "-q", "-am", "side, not the card's"]);
+    std::fs::write(work.join("other.txt"), "side two\n").unwrap();
+    sh(&work, &["add", "--all"]);
+    sh(&work, &["commit", "-q", "-m", "side two"]);
+    sh(&work, &["checkout", "-q", "--detach", &card]);
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        std::process::Command::new("git")
+            .current_dir(&work)
             .args(args)
             .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            .unwrap()
     };
-    fs::create_dir(&repo).unwrap();
-    git(&["init", "-q"]);
-    git(&["commit", "-q", "--allow-empty", "-m", "x"]);
-    git(&["tag", "v1.0.0"]);
-    let rev = git(&["rev-parse", "HEAD"]);
-    let rev = rev.as_str();
-    let checkout = repo.to_str().unwrap();
-    let pr = "https://github.com/dekopon-agents/cm/pull/1";
-    let samples = [
-        ("<pr>", pr),
-        ("<revision>", rev),
-        ("<tag>", "v1.0.0"),
+    let resolve = || {
+        std::fs::write(work.join("src.txt"), "resolved\n").unwrap();
+        sh(&work, &["add", "src.txt"]);
+    };
+    let w = work.to_str().unwrap();
+    let submit = || {
+        cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ],
+        )
+    };
+    type State<'a> = (&'a str, &'a dyn Fn(), &'a [&'a str], &'a str);
+    let states: [State; 4] = [
         (
-            "<digest>",
-            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "a merge, resolved and staged",
+            &|| {
+                git(&["merge", "-q", "side~1"]);
+                resolve();
+            },
+            &["merge", "--abort"],
+            "MERGE_HEAD",
         ),
-        ("<evidence-file>", "ev.md"),
-        ("<checkout>", checkout),
+        (
+            "a cherry-pick of two, resolved and staged",
+            &|| {
+                git(&["cherry-pick", "side~1", "side"]);
+                resolve();
+            },
+            &["cherry-pick", "--abort"],
+            "CHERRY_PICK_HEAD",
+        ),
+        (
+            "a bisect",
+            &|| {
+                git(&["bisect", "start"]);
+            },
+            &["bisect", "reset"],
+            "BISECT_LOG",
+        ),
+        (
+            "a direct card on a branch",
+            &|| {
+                git(&["checkout", "-q", "-b", "mine"]);
+            },
+            &["checkout", "-q", "--detach"],
+            "on the branch mine",
+        ),
     ];
-    let at = |step: &str, phase: Phase, recorded: bool| {
-        set_state(root, step, |each| {
-            each.track.state = phase;
-            each.track.evidence.pr = recorded.then(|| pr.to_owned());
-            each.track.evidence.sha = recorded.then(|| rev.to_owned());
-        })
-    };
-    type Case<'a> = (
-        &'a str,
-        Phase,
-        bool,
-        &'a [&'a str],
-        &'a [&'a str],
-        &'a [&'a str],
+    for (what, start, end, want) in states {
+        start();
+        let out = submit();
+        assert!(!out.status.success(), "{what}: {:?}", text(&out));
+        let said = text(&out).1;
+        assert!(said.contains(want), "{what}: {said}");
+        assert_eq!(origin_main(&work), base, "{what}: main moved");
+        git(end);
+        sh(&work, &["checkout", "-q", "--force", "--detach", &card]);
+    }
+    assert_eq!(api.requests().len(), 1);
+}
+
+/// To10 and To14 (G6): a Git folder is in no work tree, so it is refused before the claim,
+/// and a submodule's checkout, which its Git folder names, keeps its edit.
+#[test]
+fn a_git_folder_given_as_the_worktree_is_refused_before_the_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let judged = sh(&work, &["rev-parse", "HEAD"]);
+    let (api, out) = gate_claim(dir.path(), &judged, &work.join(".git"), &[], false);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("no work tree"), "{:?}", text(&out));
+    assert!(api.requests().is_empty());
+
+    let module = dir.path().join("module");
+    std::fs::create_dir_all(&module).unwrap();
+    let module = repository(&module, &[("m.txt", "m\n")]);
+    let url = module.to_str().unwrap();
+    sh(
+        &work,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            url,
+            "sub",
+        ],
     );
-    let pr_open: &[&str] = &[
-        "pr-open",
-        "--pr",
-        "<pr>",
-        "--sha",
-        "<revision>",
-        "--repo",
-        "<checkout>",
-    ];
-    let merged: &[&str] = &["merged", "--sha", "<revision>", "--repo", "<checkout>"];
-    let cases: [Case; 15] = [
-        (
-            "build",
-            Phase::Launched,
-            false,
-            &["pr-opn"],
-            pr_open,
-            &["pr", "revision", "checkout"],
+    sh(&work, &["commit", "-q", "-m", "a submodule"]);
+    std::fs::write(work.join("sub/m.txt"), "uncommitted\n").unwrap();
+    std::fs::write(work.join("sub/untracked.txt"), "mine\n").unwrap();
+    let judged = sh(&work.join("sub"), &["rev-parse", "HEAD"]);
+    let modules = work.join(".git/modules/sub");
+    let (api, out) = gate_claim(dir.path(), &judged, &modules, &[], false);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(api.requests().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(work.join("sub/m.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    assert!(work.join("sub/untracked.txt").exists());
+}
+
+/// Oi2 (G8): a judged id that is a tag object's is refused before the forced checkout, so
+/// the worktree's edit and untracked file survive.
+#[test]
+fn a_judged_tag_is_refused_before_the_worktree_is_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    sh(&work, &["tag", "-a", "judged", "-m", "a tag"]);
+    sh(&work, &["push", "-q", "origin", "judged"]);
+    let tag = sh(&work, &["rev-parse", "judged"]);
+    assert_ne!(tag, sh(&work, &["rev-parse", "HEAD"]));
+    std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
+    std::fs::write(work.join("untracked.txt"), "mine\n").unwrap();
+    let (_api, out) = gate_claim(dir.path(), &tag, &work, &[], false);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("not a commit"), "{:?}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(work.join("src.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    assert!(work.join("untracked.txt").exists());
+}
+
+/// Pu2, Pu3, Pu7, Pu10 and V4 to V6 (G5): the list and the create name origin's repository
+/// and take up to 1000; the pull request is accepted only from a read that says it is open;
+/// and two push URLs name no one repository.
+#[test]
+fn every_forge_call_names_origin_and_only_an_open_pull_request_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let upstream = dir.path().join("upstream.git");
+    sh(
+        dir.path(),
+        &["init", "-q", "--bare", upstream.to_str().unwrap()],
+    );
+    sh(
+        &work,
+        &["remote", "add", "upstream", upstream.to_str().unwrap()],
+    );
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("src.txt"), "the card's work\n").unwrap();
+    let origin = dir.path().join("origin.git");
+    let bin = dir.path().join("bin");
+    tool(
+        &bin,
+        "gh",
+        &format!(
+            r#"case "$1 $2" in
+"pr list"|"pr create")
+  case " $* " in *" -R {origin} "*) ;; *) echo "no -R origin: $*" >&2; exit 1 ;; esac ;;
+esac
+case "$1 $2" in
+"pr list")
+  case " $* " in *" --limit 1000 "*) ;; *) exit 1 ;; esac
+  if [ -e '{listed}' ]; then
+    printf '[{{"url":"https://forge.example.invalid/o/r/pull/2","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}]\n' "$(git rev-parse HEAD)"
+  else echo '[]'; fi ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s"}}\n' "$3" "$(git rev-parse HEAD)" "$(cat '{state}')" ;;
+*) exit 1 ;;
+esac"#,
+            origin = origin.display(),
+            state = dir.path().join("state").display(),
+            listed = dir.path().join("listed").display(),
         ),
-        (
-            "build",
-            Phase::Launched,
-            false,
-            &["mergd"],
-            pr_open,
-            &["pr", "revision", "checkout"],
-        ),
-        (
-            "build",
-            Phase::Launched,
-            false,
-            &["pr-opn", "--pr", pr],
+    );
+    let w = work.to_str().unwrap();
+    let submit = |state: &str| {
+        std::fs::write(dir.path().join("state"), state).unwrap();
+        cm_with_path(
+            &api.url,
+            &tokens,
+            &bin,
             &[
-                "pr-open",
-                "--pr",
-                pr,
-                "--sha",
-                "<revision>",
-                "--repo",
-                "<checkout>",
+                "submit",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
             ],
-            &["revision", "checkout"],
-        ),
-        (
-            "cx",
-            Phase::Launched,
-            false,
-            &["pr-opn"],
-            pr_open,
-            &["pr", "revision", "checkout"],
-        ),
-        (
-            "build",
-            Phase::PrOpen,
-            true,
-            &["mergd"],
-            merged,
-            &["revision", "checkout"],
-        ),
-        (
-            "cx",
-            Phase::Launched,
-            false,
-            &["mergd", "--head", rev],
-            pr_open,
-            &["pr", "revision", "checkout"],
-        ),
-        (
-            "cx",
-            Phase::Launched,
-            false,
-            &["mergd", "--ci-verified", "ev.md"],
-            pr_open,
-            &["pr", "revision", "checkout"],
-        ),
-        (
-            "cx",
-            Phase::Launched,
-            false,
-            &["mergd", "--override", "ev.md"],
-            pr_open,
-            &["pr", "revision", "checkout"],
-        ),
-        (
-            "cx",
-            Phase::PrOpen,
-            true,
-            &["relased", "--head", rev],
-            &[
-                "merged",
-                "--head",
-                rev,
-                "--sha",
-                "<revision>",
-                "--repo",
-                "<checkout>",
-            ],
-            &["revision", "checkout"],
-        ),
-        (
-            "build",
-            Phase::PrOpen,
-            true,
-            &["relesed", "--tag", "v1.0.0"],
-            merged,
-            &["revision", "checkout"],
-        ),
-        (
-            "cx",
-            Phase::PrOpen,
-            true,
-            &["mergd"],
-            merged,
-            &["revision", "checkout"],
-        ),
-        (
-            "build",
-            Phase::Merged,
-            true,
-            &["relased"],
-            &["released", "--tag", "<tag>"],
-            &["tag"],
-        ),
-        (
-            "build",
-            Phase::Released,
-            true,
-            &["deplyed"],
-            &["deployed", "--digest", "<digest>"],
-            &["digest"],
-        ),
-        (
-            "roll",
-            Phase::Merged,
-            true,
-            &["deplyed"],
-            &[
-                "deployed",
-                "--sha",
-                rev,
-                "--evidence",
-                "<evidence-file>",
-                "--repo",
-                "<checkout>",
-            ],
-            &["evidence-file", "checkout"],
-        ),
-        (
-            "roll",
-            Phase::Launched,
-            false,
-            &["pr-opn"],
-            pr_open,
-            &["pr", "revision", "checkout"],
-        ),
-    ];
-    for (name, phase, recorded, typed, suggested, inputs) in cases {
-        let step = format!("09-daemon/chart-termination/{name}");
-        at(name, phase, recorded);
-        let mut argv = vec!["--json", "advance", &step];
-        argv.extend(typed);
-        let report = json(&cm(root, &argv));
-        assert_eq!(
-            report["violations"][0]["rule"], "advance-refused",
-            "{typed:?}: {report}"
+        )
+    };
+    let out = submit("OPEN");
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests().last().unwrap().json();
+    assert_eq!(
+        sent["revision"]["pull"],
+        "https://forge.example.invalid/o/r/pull/1"
+    );
+    let seen = api.requests().len();
+    for (state, said) in [("CLOSED", "CLOSED, not open"), ("MERGED", "--commit")] {
+        let out = submit(state);
+        assert!(!out.status.success(), "{state}: {:?}", text(&out));
+        assert!(text(&out).1.contains(said), "{state}: {:?}", text(&out));
+    }
+    std::fs::write(dir.path().join("listed"), "").unwrap();
+    let out = submit("CLOSED");
+    assert!(
+        !out.status.success(),
+        "listed, then closed: {:?}",
+        text(&out)
+    );
+    std::fs::remove_file(dir.path().join("listed")).unwrap();
+    let second = dir.path().join("second.git");
+    sh(
+        dir.path(),
+        &["init", "-q", "--bare", second.to_str().unwrap()],
+    );
+    for url in [&origin, &second] {
+        let url = url.to_str().unwrap();
+        sh(
+            &work,
+            &["remote", "set-url", "--add", "--push", "origin", url],
         );
-        let cause = report["violations"][0]["message"].as_str().unwrap();
-        for flag in ["--tag", "--head", "--ci-verified", "--override"] {
-            if typed.contains(&flag) && !suggested.contains(&flag) {
-                assert!(
-                    cause.ends_with(&format!("takes no {flag}, so the move drops it")),
-                    "{cause}"
+    }
+    std::fs::write(work.join("src.txt"), "more of the card's work\n").unwrap();
+    let branch = sh(&origin, &["rev-parse", "refs/heads/card/demo/card-1"]);
+    let out = submit("OPEN");
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        sh(&origin, &["rev-parse", "refs/heads/card/demo/card-1"]),
+        branch,
+        "origin's card branch moved before the refusal"
+    );
+    assert_eq!(
+        sh(&second, &["for-each-ref", "refs/heads/"]),
+        "",
+        "the second repository took the card's branch"
+    );
+    assert!(text(&out).1.contains("2 push URLs"), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), seen);
+}
+
+/// Case table 7, In1 to In6, In9, Hd11 (K1, K3): everything a submit is given is read, and
+/// every adopted file read, before anything is pushed or registered. R7-5: two adoptions
+/// whose ids differ only in ASCII case are one name to the API, so the pair is refused here.
+#[test]
+fn everything_a_submit_is_given_is_read_before_anything_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, base) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+    let w = work.to_str().unwrap();
+    let submit = |more: &[&str]| {
+        let mut args = vec!["submit", "--worktree", w, "--launch", "launch-1"];
+        args.extend_from_slice(more);
+        cm(&api.url, &tokens, &args)
+    };
+    let good = "rule/r=rules/r.md";
+    let plain: [&[&str]; 6] = [
+        &["--summary", "s", "--adopt", good, "--usage", "1/2"],
+        &[
+            "--summary",
+            "s",
+            "--adopt",
+            "rule/R=rules/r.md",
+            "--adopt",
+            good,
+        ],
+        &[
+            "--summary",
+            "s",
+            "--adopt",
+            good,
+            "--adopt",
+            "idea/s=rules/r.md",
+        ],
+        &[
+            "--summary",
+            "s",
+            "--adopt",
+            good,
+            "--adopt",
+            "rule/=rules/r.md",
+        ],
+        &["--summary", "s", "--adopt", "rule/a b=rules/r.md"],
+        &[
+            "--summary",
+            "s",
+            "--adopt",
+            good,
+            "--adopt",
+            "rule/r=src.txt",
+        ],
+    ];
+    for args in plain {
+        let out = submit(args);
+        assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
+        assert_eq!(origin_main(&work), base, "{args:?}: main moved");
+    }
+    assert_eq!(api.requests().len(), 1, "a request was sent");
+    sh(&work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let pushed = sh(&work, &["rev-parse", "HEAD"]);
+    let named: [&[&str]; 3] = [
+        &["--commit", &pushed, "--adopt", good, "--usage", "x"],
+        &[
+            "--commit",
+            &pushed,
+            "--adopt",
+            good,
+            "--adopt",
+            "rule/s=rules/nope.md",
+        ],
+        &["--commit", &base, "--adopt", good],
+    ];
+    for args in named {
+        let out = submit(args);
+        assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
+        assert_eq!(api.requests().len(), 1, "{args:?}: a request was sent");
+    }
+}
+
+/// In11 (K2): a gate claim's `--commit --adopt` is refused before any registration.
+#[test]
+fn a_gate_claim_submits_nothing_even_with_a_named_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let judged = sh(&work, &["rev-parse", "HEAD"]);
+    let (api, out) = gate_claim(dir.path(), &judged, &work, &[], false);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let out = cm(
+        &api.url,
+        &dir.path().join("tokens"),
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--commit",
+            &judged,
+            "--adopt",
+            "rule/r=src.txt",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("not a work card's"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.requests().len(), 1);
+}
+
+/// A pull-request card claimed into a fresh worktree, with work left uncommitted, and a
+/// `gh` stand-in that logs every call to `gh.log` and runs `script`.
+fn pull_claimed(
+    dir: &std::path::Path,
+    script: &str,
+) -> (
+    StandIn,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let work = repository(dir, &[(".gitignore", "/target/\n"), ("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("src.txt"), "the card's work\n").unwrap();
+    let bin = dir.join("bin");
+    let log = dir.join("gh.log");
+    tool(
+        &bin,
+        "gh",
+        &format!("echo \"$*\" >> '{}'\n{script}", log.display()),
+    );
+    (api, work, tokens, bin)
+}
+
+fn card_branches(dir: &std::path::Path) -> String {
+    sh(
+        &dir.join("origin.git"),
+        &["for-each-ref", "refs/heads/card/"],
+    )
+}
+
+/// In2, Fg6, Fg11 (K1, K5): a pull-request card's submit reads `--usage`, asks the forge's
+/// list, fetches main and takes the patch id, all before the card's branch is pushed.
+#[test]
+fn a_pull_request_card_pushes_nothing_before_the_list_and_the_patch_id() {
+    for (what, gh_script, git_fails) in [
+        ("--usage x", "exit 1", false),
+        (
+            "gh pr list",
+            "echo 'HTTP 401: Bad credentials' >&2; exit 1",
+            false,
+        ),
+        ("the connection went away", "echo '[]'", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), gh_script);
+        if git_fails {
+            let real = std::process::Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap();
+            let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+            tool(
+                &bin,
+                "git",
+                &format!(
+                    "case \" $* \" in *\" fetch \"*\"refs/heads/main\"*) echo 'fatal: the connection went away' >&2; exit 128 ;; esac\nexec '{real}' \"$@\""
+                ),
+            );
+        }
+        let mut args = vec![
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ];
+        if what.contains("usage") {
+            args.extend(["--usage", "x"]);
+        }
+        let out = cm_with_path(&api.url, &tokens, &bin, &args);
+        assert!(!out.status.success(), "{what}: {:?}", text(&out));
+        assert!(text(&out).1.contains(what), "{what}: {:?}", text(&out));
+        assert_eq!(
+            card_branches(dir.path()),
+            "",
+            "{what}: the branch was pushed"
+        );
+        assert_eq!(api.requests().len(), 1, "{what}");
+        if what.contains("usage") {
+            assert!(!dir.path().join("gh.log").exists(), "{what}: gh was asked");
+        }
+    }
+}
+
+/// Sx1 to Sx6 (K4): a token in origin's push URL is in nothing cm prints and in no argument
+/// it gives `gh`, and neither is the summary.
+#[test]
+fn a_token_in_the_push_url_is_never_printed_or_passed_on() {
+    let token_text = "MADEUPTOKEN";
+    let refuse = format!(
+        "case \"$*\" in *{token_text}*) echo 'a secret in my arguments' >&2; exit 3 ;; esac"
+    );
+    let view = |cross: &str| {
+        format!(
+            r#"printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":{cross},"state":"OPEN"}}\n' "$3" "$(git rev-parse HEAD)""#
+        )
+    };
+    let states = [
+        (
+            "gh pr list -R file://localhost/",
+            "\"pr list\") echo 'HTTP 401: Bad credentials' >&2; exit 1 ;;".to_owned(),
+        ),
+        (
+            "gh pr create -R file://localhost/",
+            "\"pr list\") echo '[]' ;;\n\"pr create\") echo 'HTTP 422' >&2; exit 1 ;;".to_owned(),
+        ),
+        (
+            "from another repository than file://localhost/",
+            format!(
+                "\"pr list\") echo '[]' ;;\n\"pr create\") echo https://forge.example.invalid/o/r/pull/1 ;;\n\"pr view\") {} ;;",
+                view("true")
+            ),
+        ),
+        ("2 push URLs", "*) exit 1 ;;".to_owned()),
+        ("no gh at all", String::new()),
+    ];
+    for (what, cases) in states {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!("{refuse}\ncase \"$1 $2\" in\n{cases}\n*) exit 1 ;;\nesac");
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+        let origin = dir.path().join("origin.git");
+        let url = format!("file://someuser:{token_text}@localhost{}", origin.display());
+        sh(&work, &["remote", "set-url", "origin", &url]);
+        if what == "2 push URLs" {
+            for push in [
+                url.as_str(),
+                &format!("file://other:{token_text}@localhost/x.git"),
+            ] {
+                sh(
+                    &work,
+                    &["remote", "set-url", "--add", "--push", "origin", push],
                 );
             }
         }
-        if typed.iter().all(|word| !word.starts_with("--")) || suggested.contains(&"--head") {
-            assert!(!cause.contains("takes no"), "{cause}");
-        }
-        let mut wanted = vec!["cm", "advance", &step];
-        wanted.extend(suggested);
-        assert_eq!(
-            argvs(&report),
-            [serde_json::json!(wanted)],
-            "{name} {typed:?}: {report}"
-        );
-        assert_eq!(
-            report["violations"][0]["next"][0]["inputs"],
-            serde_json::json!(inputs),
-            "{name} {typed:?}"
-        );
-        let filled: Vec<Value> = wanted
-            .iter()
-            .map(|word| {
-                let sample = samples.iter().find(|(input, _)| input == word);
-                Value::from(sample.map_or(*word, |(_, value)| *value))
-            })
-            .collect();
-        let mut run = vec![Value::from("cm"), Value::from("--json")];
-        run.extend(filled[1..].iter().cloned());
-        let ran = json(&run_argv(root, &Value::Array(run)));
-        for each in ran["violations"].as_array().into_iter().flatten() {
-            assert!(
-                !["evidence-missing", "evidence-repo", "evidence-unexpected"]
-                    .contains(&each["rule"].as_str().unwrap()),
-                "{name} {typed:?}: {ran}"
-            );
-        }
-        // Only the merge gate, which reads GitHub, may refuse a filled move.
-        if !suggested.contains(&"merged") && !suggested.contains(&"released") {
-            assert_eq!(ran["ok"], true, "{name} {typed:?}: {ran}");
-        }
-    }
-    at("build", Phase::Launched, false);
-    set_state(root, "build", |each| each.worktree = checkout.to_owned());
-    let report = json(&cm(root, &["--json", "advance", STEP, "pr-opn"]));
-    assert_eq!(
-        argvs(&report),
-        [serde_json::json!([
-            "cm",
-            "advance",
-            STEP,
-            "pr-open",
-            "--pr",
-            "<pr>",
-            "--sha",
-            "<revision>"
-        ])]
-    );
-}
-
-#[test]
-fn a_suggested_move_keeps_a_gate_flag_exactly_when_the_advance_takes_it() {
-    use cm::state::Phase;
-    let temp = chart_campaign();
-    let root = temp.path();
-    let cx = "09-daemon/chart-termination/cx";
-    let release = "00-release/dekopon/0.100.0";
-    for step in [cx, release] {
-        let declared = cm(root, &["init", step, "--lane", "codex"]);
-        assert!(declared.status.success(), "{declared:?}");
-    }
-    fs::write(root.join("ev.md"), "Synced.\n").unwrap();
-    let repo = root.join("repo");
-    fs::create_dir(&repo).unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(args)
+        let path = match what {
+            "no gh at all" => {
+                let only = dir.path().join("only-git");
+                std::fs::create_dir_all(&only).unwrap();
+                let real = std::process::Command::new("sh")
+                    .args(["-c", "command -v git"])
+                    .output()
+                    .unwrap();
+                let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+                std::os::unix::fs::symlink(real, only.join("git")).unwrap();
+                only.into_os_string()
+            }
+            _ => format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()).into(),
+        };
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", &tokens)
+            .env("PATH", &path)
+            .args([
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s\n\nthe whole summary body",
+            ])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
-    git(&["init", "-q"]);
-    git(&["commit", "-q", "--allow-empty", "-m", "x"]);
-    let rev = git(&["rev-parse", "HEAD"]);
-    let pr = "https://github.com/dekopon-agents/cm/pull/1";
-    let fill = |word: &str| -> Value {
-        Value::from(match word {
-            "<pr>" => pr,
-            "<revision>" => rev.as_str(),
-            "<tag>" => "v0.100.0",
-            "<digest>" => "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-            "<evidence-file>" => "ev.md",
-            "<checkout>" => repo.to_str().unwrap(),
-            word => word,
-        })
-    };
-    let mut starts: Vec<(Phase, Option<Phase>)> = cm::state::ORDER
-        .iter()
-        .map(|phase| (phase.clone(), None))
-        .collect();
-    starts.push((Phase::Superseded, None));
-    for resting in [Phase::Launched, Phase::PrOpen, Phase::Merged] {
-        starts.push((Phase::Blocked("waiting".into()), Some(resting)));
-    }
-    let mut checked = Vec::new();
-    for step in [cx, release] {
-        let (unit, name) = step.rsplit_once('/').unwrap();
-        for (phase, resting) in &starts {
-            let mut at = cm::store::load_unit(&root.join(unit)).unwrap();
-            let each = at.steps.get_mut(name).unwrap();
-            each.track.state = phase.clone();
-            each.track.blocked_from = resting.clone();
-            each.track.evidence.pr = Some(pr.to_owned());
-            each.track.evidence.sha = Some(rev.clone());
-            cm::commands::write_unit(&root.join(unit), &at).unwrap();
-            let report = json(&cm(
-                root,
-                &["--json", "advance", step, "mergd", "--head", &rev],
-            ));
-            let Some(argv) = argvs(&report).into_iter().find(Value::is_array) else {
-                continue;
-            };
-            let words: Vec<&str> = argv
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|word| word.as_str().unwrap())
-                .collect();
-            if words[1] != "advance" {
-                continue;
-            }
-            let mut run = vec![Value::from("cm"), Value::from("--json")];
-            run.extend(words[1..].iter().map(|word| fill(word)));
-            if !words.contains(&"--head") {
-                run.extend([Value::from("--head"), Value::from(rev.as_str())]);
-            }
-            let ran = json(&run_argv(root, &Value::Array(run)));
-            let unexpected = ran["violations"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|each| each["rule"] == "evidence-unexpected");
-            assert_eq!(
-                unexpected,
-                !words.contains(&"--head"),
-                "{step} at {phase} ({resting:?}): {words:?} -> {ran}"
+        assert!(!out.status.success(), "{what}: {:?}", text(&out));
+        let (stdout, stderr) = text(&out);
+        for said in [&stdout, &stderr] {
+            assert!(!said.contains(token_text), "{what}: printed the token");
+            assert!(
+                !said.contains("summary body"),
+                "{what}: printed the summary"
             );
-            checked.push((step, phase.to_string(), words.contains(&"--head")));
+            assert!(
+                !said.contains("a secret in my arguments"),
+                "{what}: gh was given the token"
+            );
         }
+        let want = match what {
+            "no gh at all" => "gh pr list -R file://localhost/",
+            what => what,
+        };
+        assert!(stderr.contains(want), "{what}: {stderr}");
     }
-    assert!(checked.iter().any(|(_, _, kept)| *kept), "{checked:?}");
-    assert!(
-        checked.iter().filter(|(_, _, kept)| !kept).count() >= 5,
-        "{checked:?}"
-    );
 }
 
+/// R7-1: a pull-request card's branch goes to the one push URL read before `gh pr list`,
+/// though a second push URL is added to origin while the list is asked, and that URL's
+/// credentials are in no argument cm gives Git.
 #[test]
-fn a_suggested_done_or_launch_takes_the_evidence_file_or_checkout_cm_already_has() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    assert!(cm(root, &["init"]).status.success());
-    let mac = "09-daemon/x/mac";
-    let pi = "09-daemon/x/pi";
-    assert!(cm(root, &["init", mac, "--lane", "mac"]).status.success());
-    assert!(cm(root, &["init", pi, "--lane", "pi"]).status.success());
-    let asks = json(&cm(root, &["--json", "advance", mac, "dne"]));
-    assert_eq!(
-        argvs(&asks),
-        [serde_json::json!([
-            "cm",
-            "advance",
-            mac,
-            "done",
-            "--evidence",
-            "<evidence-file>"
-        ])]
-    );
-    fs::create_dir_all(root.join(mac).join("evidence")).unwrap();
-    fs::write(root.join(mac).join("evidence/done.md"), "Done.\n").unwrap();
-    let has = json(&cm(root, &["--json", "advance", mac, "dne"]));
-    let done = serde_json::json!(["cm", "advance", mac, "done"]);
-    assert_eq!(argvs(&has), std::slice::from_ref(&done));
-    assert_eq!(
-        has["violations"][0]["next"][0]["inputs"],
-        serde_json::json!([])
-    );
-    let mut run = vec![Value::from("cm"), Value::from("--json")];
-    run.extend(done.as_array().unwrap()[1..].iter().cloned());
-    let ran = json(&run_argv(root, &Value::Array(run)));
-    assert_eq!(ran["ok"], true, "{ran}");
-
-    let unknown = json(&cm(root, &["--json", "advance", pi, "lanched"]));
-    assert_eq!(
-        argvs(&unknown),
-        [serde_json::json!([
-            "cm",
-            "launch",
-            pi,
-            "--worktree",
-            "<checkout>"
-        ])]
-    );
-    let wt = root.join("wt");
-    fs::create_dir_all(wt.join(".git")).unwrap();
-    let wt = wt.to_str().unwrap();
-    let known = json(&cm(
-        root,
-        &["--json", "advance", pi, "lanched", "--repo", wt],
-    ));
-    let launch = serde_json::json!(["cm", "launch", pi, "--worktree", wt]);
-    assert_eq!(argvs(&known), std::slice::from_ref(&launch));
-    assert_eq!(
-        known["violations"][0]["next"][0]["inputs"],
-        serde_json::json!([])
-    );
-    fs::write(root.join("k.md"), "Do it.\n").unwrap();
-    assert!(
-        cm(root, &["amend", pi, "--kickoff-file", "k.md"])
-            .status
-            .success()
-    );
-    let mut run = vec![Value::from("cm"), Value::from("--json")];
-    run.extend(launch.as_array().unwrap()[1..].iter().cloned());
-    let ran = json(&run_argv(root, &Value::Array(run)));
-    assert_eq!(ran["ok"], true, "{ran}");
-}
-
-#[test]
-fn a_suggested_launch_keeps_the_checkout_as_given_or_prints_none() {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let pi = "09-daemon/x/pi";
-    assert!(cm(root, &["init"]).status.success());
-    assert!(cm(root, &["init", pi, "--lane", "pi"]).status.success());
-    fs::write(root.join("k.md"), "Do it.\n").unwrap();
-    assert!(
-        cm(root, &["amend", pi, "--kickoff-file", "k.md"])
-            .status
-            .success()
-    );
-
-    let raw = OsStr::from_bytes(b"wt-\xff");
-    fs::create_dir_all(root.join(raw).join(".git")).unwrap();
-    let mut repo = std::ffi::OsString::from("--repo=");
-    repo.push(raw);
-    let gh = support::FakeGh::new("exit 1\n");
-    let unprintable = Command::new(env!("CARGO_BIN_EXE_cm"))
-        .current_dir(root)
-        .args(["--json", "advance", pi, "lanched"])
-        .arg(&repo)
-        .env("PATH", gh.path())
+fn a_pull_request_card_pushes_only_to_the_url_it_read_before_the_list() {
+    let token_text = "MADEUPTOKEN";
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
         .output()
         .unwrap();
-    assert_eq!(unprintable.status.code(), Some(1), "{unprintable:?}");
-    assert_eq!(
-        unprintable.stdout.iter().filter(|b| **b == b'\n').count(),
-        1
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin.git");
+    let second = dir.path().join("second.git");
+    let url = format!("file://someuser:{token_text}@localhost{}", origin.display());
+    let other = format!("file://other:{token_text}@localhost{}", second.display());
+    let script = format!(
+        r#"case "$1 $2" in
+"pr list")
+  '{real}' config --add remote.origin.pushurl '{url}'
+  '{real}' config --add remote.origin.pushurl '{other}'
+  echo '[]' ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}\n' "$3" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac"#
     );
-    let unprintable = json(&unprintable);
-    assert_eq!(
-        unprintable["violations"][0]["next"],
-        serde_json::json!([]),
-        "{unprintable}"
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+    sh(
+        dir.path(),
+        &["init", "-q", "--bare", second.to_str().unwrap()],
     );
-
-    fs::create_dir_all(root.join("-wt/.git")).unwrap();
-    let dashed = cm(root, &["--json", "advance", pi, "lanched", "--repo=-wt"]);
-    assert_eq!(dashed.status.code(), Some(1), "{dashed:?}");
-    let dashed = json(&dashed);
-    let launch = serde_json::json!(["cm", "launch", pi, "--worktree=-wt"]);
-    assert_eq!(argvs(&dashed), std::slice::from_ref(&launch));
-    assert_eq!(
-        dashed["violations"][0]["next"][0]["inputs"],
-        serde_json::json!([])
+    sh(&work, &["remote", "set-url", "origin", &url]);
+    tool(
+        &bin,
+        "git",
+        &format!(
+            "case \"$*\" in *{token_text}*) echo 'a secret in my arguments' >&2; exit 3 ;; esac\nexec '{real}' \"$@\""
+        ),
     );
-    let mut run = vec![Value::from("cm"), Value::from("--json")];
-    run.extend(launch.as_array().unwrap()[1..].iter().cloned());
-    let ran = json(&run_argv(root, &Value::Array(run)));
-    assert_eq!(ran["ok"], true, "{ran}");
+    let out = cm_with_path(
+        &api.url,
+        &tokens,
+        &bin,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        sh(&origin, &["rev-parse", "refs/heads/card/demo/card-1"]),
+        sh(&work, &["rev-parse", "HEAD"]),
+        "origin did not take the card's branch"
+    );
+    assert_eq!(
+        sh(&second, &["for-each-ref", "refs/heads/"]),
+        "",
+        "the URL added during the list took the card's branch"
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(!stdout.contains(token_text) && !stderr.contains(token_text));
 }
 
+/// The `gh` stand-in for a pull-request card whose list is empty: it opens one pull request
+/// and reports it open at the worktree's `HEAD`.
+const OPENS_ONE: &str = r#"case "$1 $2" in
+"pr list") echo '[]' ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac"#;
+
+/// R8-1, R8-2 and R8-3: a pull-request card's branch is pushed as `origin`, so origin's
+/// `pre-push` hook sees the name `origin` and origin's `receivepack` runs, and to exactly the
+/// URL read before the list, though a second `insteadOf` rule would rewrite that URL again.
 #[test]
-fn a_release_steps_suggested_released_carries_its_declared_tag() {
-    use cm::state::Phase;
-    let temp = chart_campaign();
-    let root = temp.path();
-    let release = "00-release/dekopon/0.100.0";
-    assert!(
-        cm(root, &["init", release, "--lane", "claude-cloud"])
-            .status
-            .success()
+fn a_pull_request_card_pushes_as_origin_to_the_url_it_read() {
+    let mut failed = vec![];
+    for what in ["hook", "receivepack", "chain"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), OPENS_ONE);
+        let origin = dir.path().join("origin.git");
+        let third = dir.path().join("third.git");
+        let ran = dir.path().join("receivepack.ran");
+        match what {
+            "hook" => {
+                let hooks = dir.path().join("hooks");
+                tool(&hooks, "pre-push", "[ \"$1\" = origin ] || exit 1");
+                sh(
+                    &work,
+                    &["config", "core.hooksPath", hooks.to_str().unwrap()],
+                );
+            }
+            "receivepack" => {
+                tool(
+                    &bin,
+                    "recorded-receive-pack",
+                    &format!("touch '{}'\nexec git-receive-pack \"$@\"", ran.display()),
+                );
+                let pack = bin.join("recorded-receive-pack");
+                sh(
+                    &work,
+                    &[
+                        "config",
+                        "remote.origin.receivepack",
+                        pack.to_str().unwrap(),
+                    ],
+                );
+            }
+            _ => {
+                sh(
+                    dir.path(),
+                    &["init", "-q", "--bare", third.to_str().unwrap()],
+                );
+                let at = |repo: &std::path::Path| format!("file://localhost{}", repo.display());
+                sh(&work, &["remote", "set-url", "origin", "short:"]);
+                // The rule on the placeholder's fixed prefix comes first: Git keeps the first
+                // of two equally long matches, so only a longer match, the whole random
+                // placeholder, beats it.
+                for (to, from) in [
+                    (at(&third), "cm-push-".to_owned()),
+                    (at(&origin), "short:".to_owned()),
+                    (at(&third), at(&origin)),
+                ] {
+                    sh(
+                        &work,
+                        &["config", "--add", &format!("url.{to}.insteadOf"), &from],
+                    );
+                }
+            }
+        }
+        let out = cm_with_path(
+            &api.url,
+            &tokens,
+            &bin,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ],
+        );
+        let held = match what {
+            _ if !out.status.success() => Err(format!("refused: {:?}", text(&out))),
+            "receivepack" if !ran.exists() => Err("origin's receivepack did not run".to_owned()),
+            "chain" if !sh(&third, &["for-each-ref", "refs/heads/"]).is_empty() => {
+                Err("a second insteadOf rewrite sent the branch to a third repository".to_owned())
+            }
+            _ if !git_holds(&origin, "refs/heads/card/demo/card-1") => {
+                Err("origin did not take the card's branch".to_owned())
+            }
+            _ => Ok(()),
+        };
+        if let Err(why) = held {
+            failed.push(format!("{what}: {why}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Whether the bare repository `repo` holds `name`.
+fn git_holds(repo: &std::path::Path, name: &str) -> bool {
+    std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "--verify", "--quiet", name])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// R8-2: a pull-request card's branch is pushed through origin's `remote.origin.proxy`. The
+/// proxy is a listener in the test that answers 502, so the push fails, after the proxy has
+/// been asked for origin's push URL. Origin is fetched from its local URL, without the proxy.
+#[test]
+fn a_pull_request_card_pushes_through_origins_proxy() {
+    use std::io::{BufRead, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), OPENS_ONE);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
+        let _ = (&stream).write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        line
+    });
+    sh(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "http://origin.example.invalid/o/r.git",
+        ],
     );
-    let repo = root.join("repo");
-    fs::create_dir(&repo).unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(args)
+    sh(
+        &work,
+        &[
+            "config",
+            "remote.origin.proxy",
+            &format!("http://127.0.0.1:{port}"),
+        ],
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cm"));
+    for proxy in [
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ] {
+        command.env_remove(proxy);
+    }
+    let out = command
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", &tokens)
+        .env("PATH", path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    // Unblocks the listener when Git never came to it.
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    let line = asked.join().unwrap();
+    assert!(
+        line.contains("origin.example.invalid/o/r.git/info/refs?service=git-receive-pack"),
+        "the push did not go through origin's proxy: {line:?}"
+    );
+}
+
+/// R9-1: a `git -c remote.origin.pushurl=` above cm (a Git alias that runs it), which Git
+/// passes on in `GIT_CONFIG_PARAMETERS`, does not clear the push's placeholder: the branch
+/// goes to the URL read before `gh pr list`, though origin's URL changes while it is asked.
+#[test]
+fn a_pull_request_card_pushes_to_the_url_it_read_under_an_inherited_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin.git");
+    let second = dir.path().join("second.git");
+    let script = OPENS_ONE.replace(
+        "\"pr list\") echo '[]' ;;",
+        &format!(
+            "\"pr list\") git config remote.origin.url '{}'; echo '[]' ;;",
+            second.display()
+        ),
+    );
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+    sh(
+        dir.path(),
+        &["init", "-q", "--bare", second.to_str().unwrap()],
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", &tokens)
+        .env("PATH", path)
+        .env("GIT_CONFIG_PARAMETERS", "'remote.origin.pushurl='")
+        .args([
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        sh(&second, &["for-each-ref", "refs/heads/"]),
+        "",
+        "the URL set during the list took the card's branch"
+    );
+    assert!(
+        git_holds(&origin, "refs/heads/card/demo/card-1"),
+        "origin did not take the card's branch"
+    );
+}
+
+/// R9-2: on Git older than 2.46, whose empty `pushurl` does not clear the list, a
+/// pull-request card's submit is refused, naming the Git it needs, before it commits, asks
+/// the forge or pushes.
+#[test]
+fn a_pull_request_card_is_refused_on_git_older_than_2_46() {
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), OPENS_ONE);
+    let before = sh(&work, &["rev-parse", "HEAD"]);
+    tool(
+        &bin,
+        "git",
+        &format!(
+            "for last; do :; done\n[ \"$last\" = --version ] && {{ echo 'git version 2.45.2'; exit 0; }}\nexec '{real}' \"$@\""
+        ),
+    );
+    let out = cm_with_path(
+        &api.url,
+        &tokens,
+        &bin,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("needs Git 2.46"), "{:?}", text(&out));
+    assert_eq!(card_branches(dir.path()), "", "the branch was pushed");
+    assert!(!dir.path().join("gh.log").exists(), "gh was asked");
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), before, "it committed");
+    assert_eq!(api.requests().len(), 1);
+}
+
+/// Ds3 and Ds4 (K4): a direct card pushes only to origin's one push URL, which must be the
+/// URL main is read back from.
+#[test]
+fn a_direct_card_pushes_only_where_main_is_read_back() {
+    for split in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens, base) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+        let origin = dir.path().join("origin.git");
+        let second = dir.path().join("second.git");
+        sh(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                origin.to_str().unwrap(),
+                second.to_str().unwrap(),
+            ],
+        );
+        match split {
+            false => {
+                for url in [&origin, &second] {
+                    let url = url.to_str().unwrap();
+                    sh(
+                        &work,
+                        &["remote", "set-url", "--add", "--push", "origin", url],
+                    );
+                }
+            }
+            true => {
+                let url = second.to_str().unwrap();
+                sh(&work, &["remote", "set-url", "--push", "origin", url]);
+            }
+        }
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ],
+        );
+        assert!(!out.status.success(), "split {split}: {:?}", text(&out));
+        assert_eq!(
+            origin_main(&work),
+            base,
+            "split {split}: origin's main moved"
+        );
+        assert_eq!(
+            sh(&second, &["rev-parse", "refs/heads/main"]),
+            base,
+            "split {split}: the second repository's main moved"
+        );
+        assert_eq!(api.requests().len(), 1);
+    }
+}
+
+/// Ck15, Ck16, Sc2 (case table 7, K8): launch A's submit waits in a fetch or a push while
+/// launch B claims the same folder. When A goes on it touches nothing there: B's claim file
+/// and B's `HEAD` stay B's.
+#[test]
+fn an_earlier_submit_leaves_a_later_claim_on_the_folder_alone() {
+    let wait = r#"touch "$mark/held"; while [ ! -e "$mark/go" ]; do sleep 0.05; done"#;
+    for (what, script) in [
+        (
+            "a fetch",
+            format!(r#"case " $* " in *" fetch "*) [ -e "$mark/held" ] || {{ {wait}; }} ;; esac"#),
+        ),
+        (
+            "a push that lands",
+            format!(r#"case " $* " in *" push "*) {wait} ;; esac"#),
+        ),
+        (
+            "a push that fails",
+            format!(
+                r#"case " $* " in *" push "*) {wait}; echo '! [rejected] (stale info)' >&2; exit 1 ;; esac"#
+            ),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens, base) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+        let mut reply = work_reply(&base, "card/demo/card-1");
+        reply["claim"] = json!("claim-2");
+        let later = work_api_replying(reply, None);
+        let w = work.to_str().unwrap();
+        let mark = dir.path().join("marks");
+        std::fs::create_dir_all(&mark).unwrap();
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
-    git(&["init", "-q"]);
-    git(&["commit", "-q", "--allow-empty", "-m", "x"]);
-    git(&["tag", "v0.100.0"]);
-    let rev = git(&["rev-parse", "HEAD"]);
-    let checkout = repo.to_str().unwrap();
-    let set = |phase: Phase, recorded: bool| {
-        let unit = root.join("00-release/dekopon");
-        let mut state = cm::store::load_unit(&unit).unwrap();
-        let step = state.steps.get_mut("0.100.0").unwrap();
-        step.track.state = phase;
-        step.track.evidence.sha = recorded.then(|| rev.clone());
-        cm::commands::write_unit(&unit, &state).unwrap();
-    };
-    let fill =
-        |argv: &Value| -> Value {
-            let mut run = vec![Value::from("cm"), Value::from("--json")];
-            run.extend(argv.as_array().unwrap()[1..].iter().map(
-                |word| match word.as_str().unwrap() {
-                    "<revision>" => Value::from(rev.as_str()),
-                    "<checkout>" => Value::from(checkout),
-                    _ => word.clone(),
-                },
-            ));
-            json(&run_argv(root, &Value::Array(run)))
-        };
-    set(Phase::Merged, true);
-    let merged = json(&cm(root, &["--json", "advance", release, "relased"]));
-    assert_eq!(
-        argvs(&merged),
-        [serde_json::json!([
-            "cm",
-            "advance",
-            release,
-            "released",
-            "--tag",
-            "v0.100.0",
-            "--repo",
-            "<checkout>"
-        ])]
-    );
-    let ran = fill(&argvs(&merged)[0]);
-    assert_eq!(ran["ok"], true, "{ran}");
-    for phase in [Phase::Drafted, Phase::Launched] {
-        set(phase.clone(), false);
-        let early = json(&cm(root, &["--json", "advance", release, "relased"]));
-        assert_eq!(
-            argvs(&early),
-            [serde_json::json!([
-                "cm",
-                "advance",
-                release,
-                "released",
-                "--tag",
-                "v0.100.0",
-                "--sha",
-                "<revision>",
-                "--repo",
-                "<checkout>"
-            ])],
-            "{phase}"
+        let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+        let bin = dir.path().join("bin");
+        tool(
+            &bin,
+            "git",
+            &format!("mark='{}'\n{script}\nexec '{real}' \"$@\"", mark.display()),
         );
-        let ran = fill(&argvs(&early)[0]);
-        assert_eq!(ran["ok"], true, "{phase}: {ran}");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let mut a = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", &tokens)
+            .env("PATH", path)
+            .args([
+                "submit",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !mark.join("held").exists() {
+            if std::time::Instant::now() > deadline || a.try_wait().unwrap().is_some() {
+                let _ = a.kill();
+                panic!("{what}: launch A never waited");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let b = cm(
+            &later.url,
+            &tokens,
+            &[
+                "--epoch",
+                "demo",
+                "claim",
+                "--lane",
+                "lane-a",
+                "--launch",
+                "launch-2",
+                "--card",
+                "card-1",
+                "--worktree",
+                w,
+                "--direct",
+            ],
+        );
+        assert!(b.status.success(), "{what}: {:?}", text(&b));
+        if what == "a fetch" {
+            std::fs::write(work.join("b.txt"), "B's worker, not done\n").unwrap();
+            sh(&work, &["add", "--all"]);
+            sh(&work, &["commit", "-q", "-m", "B's unfinished work"]);
+        }
+        let b_head = sh(&work, &["rev-parse", "HEAD"]);
+        let main = origin_main(&work);
+        std::fs::write(mark.join("go"), "").unwrap();
+        a.wait().unwrap();
+        assert_eq!(
+            sh(&work, &["rev-parse", "HEAD"]),
+            b_head,
+            "{what}: B's HEAD moved"
+        );
+        if what == "a fetch" {
+            assert_eq!(origin_main(&work), main, "{what}: B's work was pushed");
+        }
+        let note = cm(
+            &later.url,
+            &tokens,
+            &[
+                "note",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-2",
+                "--note",
+                "still mine",
+            ],
+        );
+        assert!(note.status.success(), "{what}: {:?}", text(&note));
+    }
+}
+
+/// Mv8, Mv9 (K9): an adopted file is read at the commit about to be pushed, so one main
+/// renamed or removed since the claim is refused before the push. `HEAD` is left rebased.
+#[test]
+fn an_adopted_file_main_renamed_or_removed_is_refused_before_the_push() {
+    for renamed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let files: &[(&str, &str)] = match renamed {
+            true => &[("rules/r.md", "a rule\nedited by the card\n")],
+            false => &[("src.txt", "work\n")],
+        };
+        let (api, work, tokens, _) = direct_claimed(dir.path(), files);
+        let card = sh(&work, &["rev-parse", "HEAD"]);
+        let origin = dir.path().join("origin.git");
+        sh(
+            dir.path(),
+            &["clone", "-q", origin.to_str().unwrap(), "other"],
+        );
+        let other = dir.path().join("other");
+        sh(&other, &["config", "user.email", "o@example.invalid"]);
+        sh(&other, &["config", "user.name", "o"]);
+        match renamed {
+            true => sh(&other, &["mv", "rules/r.md", "rules/renamed.md"]),
+            false => sh(&other, &["rm", "-q", "rules/r.md"]),
+        };
+        sh(&other, &["commit", "-q", "-m", "main moves the rule"]);
+        sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        let moved = origin_main(&work);
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+                "--adopt",
+                "rule/r=rules/r.md",
+            ],
+        );
+        assert!(!out.status.success(), "renamed {renamed}: {:?}", text(&out));
+        assert_eq!(origin_main(&work), moved, "renamed {renamed}: main moved");
+        assert!(
+            text(&out).1.contains("renamed or removed"),
+            "renamed {renamed}: {:?}",
+            text(&out)
+        );
+        assert_ne!(sh(&work, &["rev-parse", "HEAD"]), card);
+        assert_eq!(
+            sh(&work, &["rev-parse", "HEAD^"]),
+            moved,
+            "HEAD stays rebased"
+        );
+        assert_eq!(api.requests().len(), 1);
+    }
+}
+
+/// A work card is checked out on the branch its claim's target names, not one cm derives.
+#[test]
+fn a_pull_request_card_is_worked_on_the_branch_its_target_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api_answering(&base, "feature/adopted", None);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&work, &["branch", "--show-current"]), "feature/adopted");
+}
+
+/// Ruling 165: the help says plainly that cm wraps Git for a card and that Git by hand is
+/// for what cm stops on. `submit`'s says when it prints the command that finishes as item
+/// 76's default built it, and that it names none after a final refusal (round 24's note 2).
+#[test]
+fn the_help_says_cm_wraps_git_for_a_card() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [&["--help"][..], &["submit", "--help"][..]] {
+        let (said, _) = text(&cm("http://127.0.0.1:9", dir.path(), args));
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.contains("cm wraps Git for"), "{args:?}: {said}");
+        assert!(
+            said.contains("rather than committing, rebasing and pushing by hand"),
+            "{args:?}: {said}"
+        );
+        assert!(
+            said.contains("Git by hand only for what cm stops on"),
+            "{args:?}: {said}"
+        );
+        if args[0] == "submit" {
+            for line in [
+                "after it the API gives no answer, refuses the token or asks for a newer cm",
+                "After a direct push: when cm cannot tell whether it landed",
+                "Any other refusal after the push is final",
+                "names no command",
+            ] {
+                assert!(said.contains(line), "{line}: {said}");
+            }
+        }
+    }
+}
+
+/// The exact command that finishes a direct submit of `commit` adopting `rules/r.md`.
+fn finishing(work: &std::path::Path, commit: &str) -> String {
+    format!(
+        "cm submit --worktree {} --launch launch-1 --commit {commit} --adopt rule/r=rules/r.md",
+        work.display()
+    )
+}
+
+/// Ruling 160: every uncertain outcome of a direct submit stops, leaves `HEAD` where it is,
+/// and prints as its last line the one command that finishes: a push Git failed without a
+/// rejection, a push whose reply was lost, and an API refusal after the push that the same
+/// call sent again may not get (case table 23, P3): a token refusal, and an upgrade refusal
+/// (R7-6), whose own `cm upgrade` line stays whole. A final refusal is the next row's.
+#[test]
+fn every_uncertain_outcome_of_a_direct_submit_prints_the_one_command_and_leaves_head() {
+    let upgrade = json!({"code": "upgrade_required", "sentence": "this cm is too old",
+        "min_client": "0.20.3"})
+    .to_string();
+    for what in ["push failed", "reply lost", "token after", "upgrade after"] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(
+            dir.path(),
+            &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+        );
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let refused = match what {
+            "token after" => Some((401, problem("token_expired", "the token has expired"))),
+            "upgrade after" => Some((426, upgrade.clone())),
+            _ => None,
+        };
+        let api = work_api_answering(&base, "card/demo/card-1", refused);
+        let out = claim_work(&api, &tokens, &work, &["--direct"]);
+        assert!(out.status.success(), "{what}: {:?}", text(&out));
+        std::fs::write(work.join("rules/r.md"), "a rule, edited\n").unwrap();
+        sh(&work, &["commit", "-q", "-am", "the card's work"]);
+        let mark = dir.path().join("marks");
+        std::fs::create_dir_all(&mark).unwrap();
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+        let script = match what {
+            "push failed" => {
+                r#"case " $* " in *" push "*) [ -e "$mark/once" ] || { touch "$mark/once"; echo 'error: failed to push some refs' >&2; exit 1; } ;; esac"#
+            }
+            "reply lost" => {
+                r#"case " $* " in *" push "*) [ -e "$mark/once" ] || { touch "$mark/once"; "$real" "$@" >/dev/null 2>&1; echo 'fatal: the remote end hung up unexpectedly' >&2; exit 128; } ;; esac"#
+            }
+            _ => "",
+        };
+        let bin = dir.path().join("bin");
+        tool(
+            &bin,
+            "git",
+            &format!(
+                "real='{real}'\nmark='{}'\n{script}\nexec \"$real\" \"$@\"",
+                mark.display()
+            ),
+        );
+        let before = origin_main(&work);
+        let out = cm_with_path(
+            &api.url,
+            &tokens,
+            &bin,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+                "--adopt",
+                "rule/r=rules/r.md",
+            ],
+        );
+        assert!(!out.status.success(), "{what}: {:?}", text(&out));
+        let head = sh(&work, &["rev-parse", "HEAD"]);
+        let (_, err) = text(&out);
+        let lines: Vec<&str> = err.trim_end().lines().collect();
+        assert_eq!(
+            lines.last().copied(),
+            Some(finishing(&work, &head).as_str()),
+            "{what}: {err}"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("cm submit ")).count(),
+            1,
+            "{what}: {err}"
+        );
+        assert_eq!(
+            sh(&work, &["rev-parse", "HEAD^"]),
+            before,
+            "{what}: HEAD moved back"
+        );
+        match what {
+            "push failed" => assert_eq!(origin_main(&work), before, "{what}"),
+            _ => assert_eq!(origin_main(&work), head, "{what}"),
+        }
+        if what == "upgrade after" {
+            assert!(lines.contains(&"cm upgrade 0.20.3"), "{what}: {err}");
+        }
+    }
+}
+
+/// Ruling 160: a push Git rejects because main moved is the one failure cm tries again, on
+/// main's new tip.
+#[test]
+fn a_direct_push_git_rejects_because_main_moved_is_tried_again_on_the_new_tip() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+    let origin = dir.path().join("origin.git");
+    sh(
+        dir.path(),
+        &["clone", "-q", origin.to_str().unwrap(), "other"],
+    );
+    let other = dir.path().join("other");
+    sh(&other, &["config", "user.email", "o@example.invalid"]);
+    sh(&other, &["config", "user.name", "o"]);
+    commit(
+        &other,
+        &[("first.txt", "1\n")],
+        "main moves before the submit",
+    );
+    sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    std::fs::write(other.join("second.txt"), "2\n").unwrap();
+    sh(&other, &["add", "--all"]);
+    sh(
+        &other,
+        &["commit", "-q", "-m", "main moves during the submit"],
+    );
+    let moved = sh(&other, &["rev-parse", "HEAD"]);
+    let hooks = work.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let mark = dir.path().join("moved");
+    executable(
+        &hooks.join("pre-rebase"),
+        &format!(
+            "#!/bin/sh\n[ -e '{m}' ] && exit 0\ntouch '{m}'\ngit -C '{o}' push -q origin HEAD:refs/heads/main\n",
+            m = mark.display(),
+            o = other.display()
+        ),
+    );
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(mark.exists(), "main never moved during the submit");
+    let main = origin_main(&work);
+    assert_eq!(sh(&origin, &["rev-parse", &format!("{main}^")]), moved);
+    assert_eq!(sh(&origin, &["show", &format!("{main}:src.txt")]), "work");
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), main);
+}
+
+/// R7-3 (K8 after every read of `HEAD`): launch B claims the folder and commits while
+/// launch A's submit rebases. A reads `HEAD` again after the rebase, finds the folder B's,
+/// and pushes nothing.
+#[test]
+fn a_claim_taken_during_the_rebase_is_not_pushed_as_this_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+    let origin = dir.path().join("origin.git");
+    sh(
+        dir.path(),
+        &["clone", "-q", origin.to_str().unwrap(), "other"],
+    );
+    let other = dir.path().join("other");
+    sh(&other, &["config", "user.email", "o@example.invalid"]);
+    sh(&other, &["config", "user.name", "o"]);
+    commit(
+        &other,
+        &[("first.txt", "1\n")],
+        "main moves before the submit",
+    );
+    sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let moved = origin_main(&work);
+    let hooks = work.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    executable(
+        &hooks.join("post-rewrite"),
+        "#!/bin/sh\nsed 's/\"launch-1\"/\"launch-2\"/' .cm/claim.json > .cm/b.json && mv .cm/b.json .cm/claim.json\necho 'B, not done' > b.txt\ngit add b.txt && git commit -q -m \"B's unfinished work\"\n",
+    );
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        sh(&work, &["log", "-1", "--format=%s"]).starts_with("B's"),
+        "B never committed"
+    );
+    assert_eq!(
+        origin_main(&work),
+        moved,
+        "B's work was pushed as the card's"
+    );
+    assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+}
+
+/// When main already holds every change of the card's, rebased, cm pushes nothing and names
+/// main's tip in the one command that would report it, rather than reporting it itself.
+#[test]
+fn a_card_whose_every_change_main_holds_is_refused_naming_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "same\n")]);
+    let origin = dir.path().join("origin.git");
+    sh(
+        dir.path(),
+        &["clone", "-q", origin.to_str().unwrap(), "other"],
+    );
+    let other = dir.path().join("other");
+    sh(&other, &["config", "user.email", "o@example.invalid"]);
+    sh(&other, &["config", "user.name", "o"]);
+    let tip = commit(
+        &other,
+        &[("src.txt", "same\n")],
+        "the same change, elsewhere",
+    );
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let (_, err) = text(&out);
+    let want = format!(
+        "cm submit --worktree {} --launch launch-1 --commit {tip}",
+        work.display()
+    );
+    assert_eq!(err.trim_end().lines().last(), Some(want.as_str()), "{err}");
+    assert_eq!(origin_main(&work), tip);
+    assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+}
+
+/// `files` committed at `HEAD` in `work` and not pushed: a worker's own commit.
+fn local(work: &std::path::Path, files: &[(&str, &str)], message: &str) -> String {
+    for (path, text) in files {
+        std::fs::write(work.join(path), text).unwrap();
+    }
+    sh(work, &["commit", "-q", "-am", message]);
+    sh(work, &["rev-parse", "HEAD"])
+}
+
+/// Case table 13, Bs1 and Bs3, and ruling 181: a new branch starts at the commit of the
+/// claim's `target.base`, whether the card's preflight read it or a client gave it, and not
+/// at main's tip, also when the answer is a repeated one whose first the folder never laid
+/// out. Main's tip keeps its own name: a named commit that main held when the claim was made
+/// is still refused, though it is beyond the target's base.
+#[test]
+fn a_new_branch_starts_at_the_target_base_and_main_tip_stays_the_floor() {
+    for (repeated, from) in [(false, "preflight"), (true, "preflight"), (false, "client")] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(dir.path(), &[("src.txt", "a\n")]);
+        let read = sh(&work, &["rev-parse", "HEAD"]);
+        let moved = commit(&work, &[("src.txt", "b\n")], "main moves on");
+        sh(&work, &["checkout", "-q", "--detach", &read]);
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let mut reply = work_reply(&read, "card/demo/card-1");
+        reply["repeated"] = json!(repeated);
+        reply["target"]["base"]["from"] = json!(from);
+        let api = work_api_replying(reply, None);
+        let out = claim_work(&api, &tokens, &work, &[]);
+        assert!(out.status.success(), "{repeated} {from}: {:?}", text(&out));
+        assert_eq!(sh(&work, &["branch", "--show-current"]), "card/demo/card-1");
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), read, "{repeated}");
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--commit",
+                &moved,
+            ],
+        );
+        assert!(!out.status.success(), "{repeated}: {:?}", text(&out));
+        assert!(
+            text(&out).1.contains("is not beyond main's"),
+            "{:?}",
+            text(&out)
+        );
+        assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+    }
+}
+
+/// Case table 13, Ls4, and R18-1: an answer for the claim the folder already holds moves
+/// nothing in Git and removes no result, so a worker's commits and its result stay where they
+/// are. Repeated, or not: the first of two runs of one launch may answer last.
+#[test]
+fn an_answer_for_the_claim_the_folder_holds_moves_nothing() {
+    for repeated in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(
+            dir.path(),
+            &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+        );
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let api = work_api(&base);
+        let out = claim_work(&api, &tokens, &work, &["--direct"]);
+        assert!(out.status.success(), "{:?}", text(&out));
+        let worked = local(
+            &work,
+            &[("rules/r.md", "a rule, edited\n")],
+            "the card's work",
+        );
+        std::fs::write(work.join(".cm/result.json"), r#"{"summary": "done"}"#).unwrap();
+        let mut reply = work_reply(&base, "card/demo/card-1");
+        reply["repeated"] = json!(repeated);
+        let again = work_api_replying(reply, None);
+        let out = claim_work(&again, &tokens, &work, &["--direct"]);
+        assert!(out.status.success(), "{repeated}: {:?}", text(&out));
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), worked, "{repeated}");
+        assert!(work.join(".cm/result.json").exists(), "{repeated}");
+        assert_eq!(
+            again.requests().len(),
+            1,
+            "{repeated}: nothing was given back"
+        );
+    }
+}
+
+/// R16-1 and N2: a layout cut short at any of its steps (the packet, the schema, or the
+/// removal of an earlier claim's result) leaves no claim file naming the claim, so the same
+/// launch's repeated answer lays the folder out whole, and never counts that result for this one.
+#[test]
+fn a_layout_cut_short_is_laid_out_whole_on_the_repeated_answer() {
+    for blocked in [".cm/packet.md", ".cm/result.schema.json", ".cm/result.json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(
+            dir.path(),
+            &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+        );
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        let exclude = work.join(sh(&work, &["rev-parse", "--git-path", "info/exclude"]));
+        std::fs::write(&exclude, ".cm/\n").unwrap();
+        std::fs::create_dir_all(work.join(".cm")).unwrap();
+        std::fs::write(
+            work.join(".cm/result.json"),
+            r#"{"summary": "an earlier card's"}"#,
+        )
+        .unwrap();
+        if blocked == ".cm/result.json" {
+            std::fs::remove_file(work.join(blocked)).unwrap();
+        }
+        std::fs::create_dir_all(work.join(blocked).join("in-the-way")).unwrap();
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let mut reply = work_reply(&base, "card/demo/card-1");
+        reply["repeated"] = json!(true);
+        let api = work_api_replying(reply, None);
+        let out = claim_work(&api, &tokens, &work, &["--direct"]);
+        assert!(!out.status.success(), "{blocked} is in the way");
+        assert!(
+            !work.join(".cm/claim.json").exists(),
+            "the claim file is written before {blocked}"
+        );
+        std::fs::remove_dir_all(work.join(blocked)).unwrap();
+        let out = claim_work(&api, &tokens, &work, &["--direct"]);
+        assert!(out.status.success(), "{blocked}: {:?}", text(&out));
+        assert!(
+            !work.join(".cm/result.json").exists(),
+            "{blocked}: an earlier claim's result is left for this one"
+        );
+        for laid in [".cm/packet.md", ".cm/result.schema.json", ".cm/claim.json"] {
+            assert!(work.join(laid).is_file(), "{blocked}: {laid}");
+        }
+    }
+}
+
+/// R18-2: the API compares launch ids without regard to case, and so does a report against
+/// the folder's file, so the id a repeat of the claim in another case prints is taken. Another
+/// launch is still refused.
+#[test]
+fn a_launch_id_is_compared_without_regard_to_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let w = work.to_str().unwrap();
+    let release = |launch: &str| {
+        let args = [
+            "release",
+            "--worktree",
+            w,
+            "--launch",
+            launch,
+            "--reason",
+            "given back",
+        ];
+        cm(&api.url, &tokens, &args)
+    };
+    let out = release("launch-2");
+    assert!(text(&out).1.starts_with("stale:"), "{:?}", text(&out));
+    let out = release("LAUNCH-1");
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), 2, "the claim and its release");
+}
+
+/// Class H, `.cm/claim.json`: a claim file rewritten as the array of its fields is refused,
+/// so no report is sent from it.
+#[test]
+fn a_claim_file_written_as_an_array_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let path = work.join(".cm/claim.json");
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let fields = [
+        "epoch",
+        "lane",
+        "launch",
+        "reap",
+        "tip",
+        "direct",
+        "card",
+        "claim",
+        "card_kind",
+        "generation",
+        "lease_until",
+        "target",
+        "judges",
+        "pins",
+    ];
+    let array: serde_json::Value = fields.iter().map(|k| file[k].clone()).collect();
+    std::fs::write(&path, array.to_string()).unwrap();
+    let w = work.to_str().unwrap();
+    let args = [
+        "release",
+        "--worktree",
+        w,
+        "--launch",
+        "launch-1",
+        "--reason",
+        "r",
+    ];
+    let out = cm(&api.url, &tokens, &args);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("is an array where an object belongs"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.requests().len(), 1, "the claim alone");
+}
+
+/// Review 7's R7-1, `.cm/claim.json`: a claim file whose card kind is written as a one-key
+/// object, the form serde reads as the unit variant it names, is refused, so no report is sent.
+#[test]
+fn a_claim_file_with_a_word_written_as_an_object_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let path = work.join(".cm/claim.json");
+    let mut file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let kind = file["card_kind"].as_str().unwrap().to_owned();
+    file["card_kind"] = serde_json::json!({ kind: null });
+    std::fs::write(&path, file.to_string()).unwrap();
+    let w = work.to_str().unwrap();
+    let args = [
+        "release",
+        "--worktree",
+        w,
+        "--launch",
+        "launch-1",
+        "--reason",
+        "r",
+    ];
+    let out = cm(&api.url, &tokens, &args);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out)
+            .1
+            .contains("$.card_kind is an object where a string belongs"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.requests().len(), 1, "the claim alone");
+}
+
+/// R16-2: the API took the claim while main was at M1 and cm died before writing the file;
+/// the card's earlier pull request then merged as M2. The repeated answer's client base is
+/// M1, the first request's tip, so M2 is beyond the floor and is submitted. A bug card's
+/// base may be its work card's, so it is still put at main's tip.
+#[test]
+fn a_repeated_claim_keeps_the_floor_its_first_request_sent() {
+    for kind in ["work", "bug"] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(dir.path(), &[("src.txt", "a\n")]);
+        let first = sh(&work, &["rev-parse", "HEAD"]);
+        let merged = commit(
+            &work,
+            &[("src.txt", "b\n")],
+            "the card's earlier pull request",
+        );
+        sh(&work, &["checkout", "-q", "--detach", &first]);
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let mut reply = work_reply(&first, "card/demo/card-1");
+        reply["repeated"] = json!(true);
+        reply["card_kind"] = json!(kind);
+        let api = work_api_replying(reply, None);
+        let out = claim_work(&api, &tokens, &work, &[]);
+        assert!(out.status.success(), "{kind}: {:?}", text(&out));
+        if kind == "bug" {
+            assert_eq!(
+                sh(&work, &["rev-parse", "HEAD"]),
+                merged,
+                "a bug card at main's tip"
+            );
+            continue;
+        }
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--commit",
+                &merged,
+            ],
+        );
+        assert!(out.status.success(), "{:?}", text(&out));
+        let sent = api.requests();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].json()["revision"]["commit"], merged.as_str());
+    }
+}
+
+/// A stand-in `gh` that answers a read of pull request 7 by its number as `state` from the
+/// branch `card/adopted`, any read by address as open at `HEAD`, and logs every call.
+fn adopted_gh(bin: &std::path::Path, state: &str, log: &std::path::Path) {
+    tool(
+        bin,
+        "gh",
+        &format!(
+            r#"echo "$*" >> '{log}'
+case "$1 $2 $3" in
+"pr view 7") printf '{{"url":"https://forge.example.invalid/o/r/pull/7","headRefOid":"%s","isCrossRepository":false,"state":"{state}","headRefName":"card/adopted"}}\n' "$(git rev-parse HEAD)" ;;
+"pr view https"*) printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"{state}"}}\n' "$3" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac"#,
+            log = log.display(),
+        ),
+    );
+}
+
+/// Case table 13, Pl1: a card that adopts pull request 7 reads that one by its number before
+/// the push and after it, and never lists or opens another. Closed, it stops the submit with
+/// nothing pushed; open, its address is what the submit reports.
+#[test]
+fn a_card_that_adopts_a_pull_request_never_opens_another() {
+    for state in ["CLOSED", "OPEN"] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(dir.path(), &[("src.txt", "a\n")]);
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        sh(
+            &work,
+            &["push", "-q", "origin", "HEAD:refs/heads/card/adopted"],
+        );
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let mut reply = work_reply(&base, "card/adopted");
+        reply["target"]["pull"] = json!(7);
+        let api = work_api_replying(reply, None);
+        let out = claim_work(&api, &tokens, &work, &[]);
+        assert!(out.status.success(), "{state}: {:?}", text(&out));
+        assert_eq!(sh(&work, &["branch", "--show-current"]), "card/adopted");
+        std::fs::write(work.join("src.txt"), "the card's work\n").unwrap();
+        let (bin, log) = (dir.path().join("bin"), dir.path().join("gh.log"));
+        adopted_gh(&bin, state, &log);
+        let out = cm_with_path(
+            &api.url,
+            &tokens,
+            &bin,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ],
+        );
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !calls.contains("pr create") && !calls.contains("pr list"),
+            "{state}: {calls}"
+        );
+        let pushed = sh(&work, &["ls-remote", "origin", "refs/heads/card/adopted"]);
+        match state {
+            "CLOSED" => {
+                assert!(!out.status.success());
+                let said = text(&out).1;
+                assert!(said.contains("#7") && said.contains("CLOSED"), "{said}");
+                assert!(pushed.starts_with(&base), "nothing was pushed: {pushed}");
+                assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+            }
+            _ => {
+                assert!(out.status.success(), "{:?}", text(&out));
+                let sent = api.requests().last().unwrap().json();
+                assert_eq!(
+                    sent["revision"]["pull"],
+                    "https://forge.example.invalid/o/r/pull/7"
+                );
+            }
+        }
+    }
+}
+
+/// Case table 13, Pl2: a card that adopts a pull request whose branch origin no longer has
+/// is given back at the claim, and no branch is made under that name.
+#[test]
+fn an_adopted_pull_request_whose_branch_is_gone_gives_the_claim_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let mut reply = work_reply(&base, "card/adopted");
+    reply["target"]["pull"] = json!(7);
+    let api = work_api_replying(reply, None);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("#7"), "{:?}", text(&out));
+    let local = std::process::Command::new("git")
+        .current_dir(&work)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/heads/card/adopted",
+        ])
+        .output()
+        .unwrap();
+    assert!(!local.status.success(), "a branch was made");
+    let paths: Vec<String> = api.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(paths[1].ends_with("/release"), "{paths:?}");
+}
+
+/// Case table 13, Cd3 and Pf2: a preflight is put at its target's base in a folder a killed
+/// worker left dirty, and reset, with the verdict's schema; its verdict in the worktree sends
+/// that commit as the one it read, with no `--target` typed.
+#[test]
+fn a_preflight_is_reset_at_its_base_and_its_verdict_sends_that_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let read = sh(&work, &["rev-parse", "HEAD"]);
+    commit(&work, &[("src.txt", "b\n")], "main moves on");
+    std::fs::write(work.join("src.txt"), "left by a killed worker\n").unwrap();
+    std::fs::write(work.join("stray.txt"), "left too\n").unwrap();
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let reply = json!({"kind": "claimed", "repeated": false, "claim": "claim-1",
+        "card": "card-1~preflight", "card_kind": "preflight",
+        "target": {"repository": "o/r", "branch": "card/demo/card-1",
+            "base": {"from": "client", "commit": read}},
+        "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Read it.\n", "pins": []});
+    let api = work_api_replying(reply, None);
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), read);
+    assert_eq!(sh(&work, &["status", "--porcelain"]), "");
+    let schema: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(work.join(".cm/result.schema.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(schema["required"], json!(["verdict", "findings"]));
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "verdict",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--verdict",
+            "accept",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(api.requests().last().unwrap().json()["target"], read);
+}
+
+/// R12-1: the direct arm's rebase applies every card commit, so one whose change main made
+/// with other spacing, which Git's patch equivalence ignores, stops on the conflict instead of
+/// being dropped, and nothing is pushed.
+#[test]
+fn a_direct_rebase_keeps_a_card_commit_main_made_with_other_spacing() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[("rules/r.md", "x = a\n"), ("other.md", "one\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    local(&work, &[("rules/r.md", "x = a b\n")], "the card's rule");
+    local(&work, &[("other.md", "two\n")], "the card's other edit");
+    let other = dir.path().join("other");
+    sh(
+        dir.path(),
+        &[
+            "clone",
+            "-q",
+            dir.path().join("origin.git").to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    sh(&other, &["config", "user.email", "t@example.invalid"]);
+    sh(&other, &["config", "user.name", "t"]);
+    let main = commit(&other, &[("rules/r.md", "x = ab\n")], "main's own spacing");
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("rebase"), "{:?}", text(&out));
+    let tip = sh(&work, &["ls-remote", "origin", "refs/heads/main"]);
+    assert!(tip.starts_with(&main), "main moved: {tip}");
+    assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+}
+
+/// Case table 23, W14, W15 and W17 (design P3, owner item 76's default): a final refusal
+/// after a direct push, of the report (a runner's release came first, the claim was taken,
+/// the epoch closed, or closed after a send that landed lost its reply), of a registration's
+/// content, or of the report sent once more after the claim ended during the push and its
+/// registration was refused `not_holder` (R24-2), names no command, since sending the same
+/// call again cannot change it. It says what is true: the card's commit is on main, then the
+/// refusal (case table 1w, design L), and never that the claim has not reported (round 24's
+/// note 1: the landed arm's claim did). N1's row asserted the line was printed after every
+/// refusal; ruling 160's "an API refusal after the push" is read as a refusal a repeat can
+/// change.
+#[test]
+fn a_final_refusal_after_a_direct_push_names_no_command() {
+    for (refused, status, code) in [
+        ("report", 409, "stale_call"),
+        ("report", 409, "key_reused"),
+        ("report", 409, "no_open_claim"),
+        ("report", 409, "epoch_closed"),
+        ("landed", 409, "epoch_closed"),
+        ("registration", 422, "bad_rubric"),
+        ("ended", 409, "no_open_claim"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(
+            dir.path(),
+            &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+        );
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let reply = work_reply(&base, "card/demo/card-1");
+        let store = std::sync::Mutex::new(Store::default());
+        let after = std::sync::atomic::AtomicBool::new(false);
+        let api = StandIn::start(move |req, _| {
+            use std::sync::atomic::Ordering::SeqCst;
+            let path = req.path.as_str();
+            let result = path.ends_with("/result");
+            match (refused, path.starts_with("/v1/revisions/"), result) {
+                ("registration", true, _) | ("report", _, true) => {
+                    return (status, problem(code, "no"));
+                }
+                ("ended", true, _) => {
+                    after.store(true, SeqCst);
+                    return (403, problem("not_holder", "the claim ended"));
+                }
+                ("ended" | "landed", _, true) if after.load(SeqCst) => {
+                    return (status, problem(code, "no"));
+                }
+                _ => {}
+            }
+            let answer = store
+                .lock()
+                .unwrap()
+                .answer(req)
+                .unwrap_or((200, reply.to_string()));
+            if (refused, result, answer.0) == ("landed", true, 200) {
+                after.store(true, SeqCst);
+                return (503, problem("store", "the reply was lost"));
+            }
+            answer
+        });
+        let out = claim_work(&api, &tokens, &work, &["--direct"]);
+        assert!(out.status.success(), "{code}: {:?}", text(&out));
+        local(
+            &work,
+            &[("rules/r.md", "a rule, edited\n")],
+            "the card's work",
+        );
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+                "--adopt",
+                "rule/r=rules/r.md",
+            ],
+        );
+        assert!(!out.status.success(), "{code}: {:?}", text(&out));
+        let pushed = origin_main(&work);
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), pushed, "{code}");
+        let said = text(&out).1;
+        assert!(
+            !said.lines().any(|l| l.starts_with("cm submit")),
+            "{code}: {said}"
+        );
+        assert!(
+            said.contains(&format!("refused {code}: no")),
+            "{code}: {said}"
+        );
+        assert!(
+            said.contains(&format!("cm: card card-1: {pushed} is on main\n")),
+            "{refused} {code}: {said}"
+        );
+        assert_eq!(
+            said.lines().last(),
+            Some(format!("cm: refused {code}: no").as_str()),
+            "{refused} {code}: {said}"
+        );
+    }
+}
+
+/// R24-2: two finishers of one direct claim send the same adopting report. The first is
+/// refused `unregistered`, and before it registers, the other registers the file and sends
+/// that report, which closes the claim. The first's registration is refused `not_holder`, and
+/// it sends the report it built once more and is answered the first receipt: the claim
+/// reported, and the run says so.
+#[test]
+fn a_registration_a_racing_same_report_refused_sends_the_report_once_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let reply = work_reply(&base, "card/demo/card-1");
+    let store = std::sync::Mutex::new(Store::default());
+    let raced = std::sync::atomic::AtomicBool::new(false);
+    let api = StandIn::start(move |req, _| {
+        let mut store = store.lock().unwrap();
+        let answer = store.answer(req).unwrap_or((200, reply.to_string()));
+        if req.path.ends_with("/result")
+            && answer.1.contains("unregistered")
+            && !raced.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            for pin in req.json()["adopts"].as_array().unwrap() {
+                let named = pin["reference"].as_str().unwrap();
+                let (name, commit) = named["cmrn::".len()..].split_once('@').unwrap();
+                store.answer(&Request {
+                    method: "POST".to_owned(),
+                    path: format!("/v1/revisions/{name}?claim=claim-1"),
+                    headers: Vec::new(),
+                    body: json!({"commit": commit, "hash": pin["hash"]}).to_string(),
+                });
+            }
+            store.answer(req);
+        }
+        answer
+    });
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    local(
+        &work,
+        &[("rules/r.md", "a rule, edited\n")],
+        "the card's work",
+    );
+    let w = work.to_str().unwrap();
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            w,
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+            "--adopt",
+            "rule/r=rules/r.md",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).0.contains("repeated=true"), "{:?}", text(&out));
+    let seen = api.requests();
+    let reports: Vec<_> = seen
+        .iter()
+        .filter(|r| r.path.ends_with("/result"))
+        .collect();
+    assert_eq!(reports.len(), 2, "{seen:?}");
+    assert_eq!(reports[0].body, reports[1].body);
+    assert!(seen.last().unwrap().path.ends_with("/result"));
+}
+
+/// Ruling 184: a card that adopts no pull request, whose branch has a closed pull request that
+/// was not merged and none open, stops before the push and names that pull request: a person's
+/// close stands, and cm opens no other. One open beside it is the card's, as before.
+#[test]
+fn a_pull_request_a_person_closed_stops_the_submit_before_the_push() {
+    let closed = "https://forge.example.invalid/o/r/pull/3";
+    let open = "https://forge.example.invalid/o/r/pull/4";
+    for with_open in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let pull = |url: &str, state: &str| {
+            format!(
+                r#"{{"url":"{url}","headRefOid":"HEADOID","isCrossRepository":false,"state":"{state}"}}"#
+            )
+        };
+        let (all, open_only) = match with_open {
+            false => (format!("[{}]", pull(closed, "CLOSED")), "[]".to_owned()),
+            true => (
+                format!("[{},{}]", pull(closed, "CLOSED"), pull(open, "OPEN")),
+                format!("[{}]", pull(open, "OPEN")),
+            ),
+        };
+        let script = format!(
+            r#"h=$(git rev-parse HEAD)
+case "$1 $2" in
+"pr list")
+  case " $* " in *" --state open "*) l='{open_only}' ;; *) l='{all}' ;; esac
+  printf '%s\n' "$l" | sed "s/HEADOID/$h/g" ;;
+"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}\n' "$3" "$h" ;;
+*) exit 1 ;;
+esac"#
+        );
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+        let out = cm_with_path(
+            &api.url,
+            &tokens,
+            &bin,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--summary",
+                "s",
+            ],
+        );
+        let calls = std::fs::read_to_string(dir.path().join("gh.log")).unwrap();
+        assert!(!calls.contains("pr create"), "{with_open}: {calls}");
+        match with_open {
+            false => {
+                assert!(!out.status.success(), "{:?}", text(&out));
+                assert!(text(&out).1.contains(closed), "{:?}", text(&out));
+                assert_eq!(card_branches(dir.path()), "", "the branch was pushed");
+                assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+            }
+            true => {
+                assert!(out.status.success(), "{:?}", text(&out));
+                let sent = api.requests().last().unwrap().json();
+                assert_eq!(sent["revision"]["pull"], open);
+            }
+        }
+    }
+}
+
+/// Ruling 176: a claim whose launch held a claim that has since closed is refused
+/// `claim_closed`, and cm says which card it was on; the worktree is left as it was and
+/// nothing is given back.
+#[test]
+fn a_closed_claim_s_refusal_names_its_card_and_touches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let refusal = json!({"code": "claim_closed",
+        "sentence": "the claim this launch held has closed: its worker stops", "card": "card-1"});
+    let api = StandIn::start(move |_, _| (409, refusal.to_string()));
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("refused claim_closed") && text(&out).1.contains("(card card-1)"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.requests().len(), 1, "nothing was given back");
+    assert!(!work.join(".cm").exists(), "the worktree was laid out");
+    let bare = json!({"code": "claim_closed", "sentence": "closed"});
+    let api = StandIn::start(move |_, _| (409, bare.to_string()));
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(!out.status.success());
+    assert!(
+        !text(&out).1.contains("refused"),
+        "a claim_closed with no card read as a refusal: {:?}",
+        text(&out)
+    );
+}
+
+/// Ruling 177: each touched claim is listed by where it stands, a report with its verb and,
+/// for a submission, its number.
+#[test]
+fn a_touched_claim_is_listed_by_where_it_stands() {
+    let claim = |held: &str, card: &str| {
+        json!({"held": held, "bug": "cmrn:demo:card/fault-1", "epoch": "demo", "card": card,
+            "generation": 1, "packet": "00", "triage": {"card": format!("cmrn:demo:card/t-{card}"), "state": "planned"}})
+    };
+    let mut submitted = claim("reported", "c");
+    submitted["verb"] = json!("submit");
+    submitted["submission"] = json!(2);
+    let mut released = claim("reported", "d");
+    released["verb"] = json!("release");
+    let listed = json!({"claims": [claim("open", "a"), claim("closed", "b"), submitted, released]});
+    let api = StandIn::start(move |_, _| (200, listed.to_string()));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &["--epoch", "demo", "taint", "list", "--of", "demo"],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let lines: Vec<String> = text(&out).0.lines().map(str::to_owned).collect();
+    assert_eq!(
+        lines,
+        [
+            "demo/a/1 open (bug cmrn:demo:card/fault-1)",
+            "demo/b/1 closed (bug cmrn:demo:card/fault-1)",
+            "demo/c/1 reported submit 2 (bug cmrn:demo:card/fault-1)",
+            "demo/d/1 reported release (bug cmrn:demo:card/fault-1)",
+        ]
+    );
+}
+
+/// Ruling 183: a packet fault names its receiving epoch when given one, and leaves it out
+/// otherwise; a refusal for want of one says the open epochs.
+#[test]
+fn a_packet_fault_sends_its_receiving_epoch_only_when_given() {
+    let api = StandIn::start(|req, _| match req.json().get("receiving_epoch") {
+        Some(_) => (
+            200,
+            json!({"repeated": false, "bugs": [], "claims": []}).to_string(),
+        ),
+        None => (
+            422,
+            problem(
+                "no_receiving_epoch",
+                "a touched claim's epoch is closed: the open epochs are next, later",
+            ),
+        ),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "admin", None);
+    let report = |more: &[&str]| {
+        let mut args = vec![
+            "--epoch", "demo", "taint", "report", "--reason", "r", "--api", "0.1.0",
+        ];
+        args.extend_from_slice(more);
+        cm(&api.url, dir.path(), &args)
+    };
+    let out = report(&[]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains("the open epochs are next, later"),
+        "{:?}",
+        text(&out)
+    );
+    let out = report(&["--receiving-epoch", "next"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent: Vec<serde_json::Value> = api.requests().iter().map(|r| r.json()).collect();
+    assert_eq!(sent[0].get("receiving_epoch"), None);
+    assert_eq!(sent[1]["receiving_epoch"], "next");
+}
+
+/// R4 and R3: the board and a card's view end a card's line with the references it holds
+/// behind the newest revision, and a receipt's plain line names the gate cards it opened.
+#[test]
+fn stale_references_and_opened_gates_are_shown() {
+    let behind = json!([{"held": {"reference": "cmrn::idea/i@r7", "hash": "00"},
+        "newest": {"reference": "cmrn::idea/i@r8", "hash": "01"}}]);
+    let line = json!({"card": "card-1", "state": "planned", "lane": "lane-a", "waits_on": [], "stale": behind});
+    let board = json!({"cards": [line], "lanes": [], "costs": cost_lines(), "forces": 0, "preflight_rejections": 0});
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/v1/epochs/demo/board" => (200, board.to_string()),
+        _ => (
+            200,
+            json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1",
+            "submission": 1}, "opened": ["card-1~review~1", "card-1~review~2"]})
+            .to_string(),
+        ),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    token(dir.path(), "demo", "work", Some("lane-a"));
+    let out = cm(&api.url, dir.path(), &["--epoch", "demo", "board"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).0.starts_with(
+            "card-1 lane-a planned, behind on cmrn::idea/i@r7 (newest cmrn::idea/i@r8)\n"
+        ),
+        "{:?}",
+        text(&out)
+    );
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &[
+            "--epoch",
+            "demo",
+            "submit",
+            "--lane",
+            "lane-a",
+            "--claim",
+            "claim-1",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out)
+            .0
+            .contains("opened=[card-1~review~1,card-1~review~2]"),
+        "{:?}",
+        text(&out)
+    );
+}
+
+/// Ruling 180: a lapse is sent by the holder with its lane's token, or by the runner with its
+/// own; in a worktree it ends no claim, so nothing there is deleted.
+#[test]
+fn a_lapse_cuts_the_lease_and_leaves_the_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens) = gate_claimed(dir.path());
+    token(&tokens, "demo", "run", None);
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch", "demo", "lapse", "--lane", "review", "--claim", "claim-1",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "lapse",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--run",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests();
+    let bearer = |name: &str| {
+        let token = std::fs::read_to_string(tokens.join(format!("demo/{name}.jwt"))).unwrap();
+        format!("Bearer {}", token.trim())
+    };
+    assert_eq!(sent.len(), 3, "the claim and then two lapses");
+    for (request, name) in sent[1..].iter().zip(["review", "run"]) {
+        assert_eq!(request.path, "/v1/epochs/demo/claims/claim-1/lapse");
+        assert_eq!(request.header("authorization"), Some(bearer(name).as_str()));
+    }
+    assert!(
+        work.join("target/debug").exists(),
+        "the lapse deleted target/"
+    );
+    assert!(work.join(".cm/claim.json").exists());
+}
+
+/// Main's tip once `files` are committed to it from a second clone of origin.
+fn elsewhere(dir: &std::path::Path, files: &[(&str, &str)], message: &str) -> String {
+    let other = dir.join("other");
+    if !other.exists() {
+        let origin = dir.join("origin.git");
+        sh(dir, &["clone", "-q", origin.to_str().unwrap(), "other"]);
+        sh(&other, &["config", "user.email", "o@example.invalid"]);
+        sh(&other, &["config", "user.name", "o"]);
+    }
+    sh(&other, &["pull", "-q", "--ff-only", "origin", "main"]);
+    commit(&other, files, message)
+}
+
+/// A later claim into `work`: `claim` of `card` as `launch-2`, its target on `branch` from
+/// `base`, with `more` given. Returns its stand-in and what `cm` did.
+fn claimed_later(
+    work: &std::path::Path,
+    tokens: &std::path::Path,
+    (claim, card, base, branch): (&str, &str, &str, &str),
+    more: &[&str],
+) -> (StandIn, std::process::Output) {
+    let mut reply = work_reply(base, branch);
+    reply["claim"] = json!(claim);
+    reply["card"] = json!(card);
+    let api = work_api_replying(reply, None);
+    let mut args = vec![
+        "--epoch",
+        "demo",
+        "claim",
+        "--lane",
+        "lane-a",
+        "--launch",
+        "launch-2",
+        "--card",
+        card,
+        "--worktree",
+        work.to_str().unwrap(),
+    ];
+    args.extend_from_slice(more);
+    let out = cm(&api.url, tokens, &args);
+    (api, out)
+}
+
+/// Whether Git's mark `name` is in `work`'s Git folder.
+fn marked(work: &std::path::Path, name: &str) -> bool {
+    let path = sh(
+        work,
+        &["rev-parse", "--path-format=absolute", "--git-path", name],
+    );
+    std::path::Path::new(&path).exists()
+}
+
+/// `cm submit` in `work` as `launch` with `summary`.
+fn submit_as(
+    api: &StandIn,
+    tokens: &std::path::Path,
+    work: &std::path::Path,
+    launch: &str,
+    summary: &str,
+) -> std::process::Output {
+    let w = work.to_str().unwrap();
+    cm(
+        &api.url,
+        tokens,
+        &[
+            "submit",
+            "--worktree",
+            w,
+            "--launch",
+            launch,
+            "--summary",
+            summary,
+        ],
+    )
+}
+
+/// Case table 23, S7, S8 and W3 (Fable 22c note 1 and its lesser path, design B): a direct
+/// submit stops in a conflicted rebase and its claim ends there. The next claim into the
+/// folder, another card's, first ends that rebase, so it is not given back, and the earlier
+/// card's change, staged or not, is not carried into it: the next worker's submit puts only
+/// its own change on main.
+#[test]
+fn a_rebase_an_ended_claim_left_is_ended_before_the_next_claim() {
+    for staged in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "card one\n")]);
+        let tip = elsewhere(dir.path(), &[("src.txt", "main's\n")], "main's own change");
+        let out = submit_as(&api, &tokens, &work, "launch-1", "one");
+        assert!(
+            text(&out).1.contains("stopped"),
+            "{staged}: {:?}",
+            text(&out)
+        );
+        assert!(marked(&work, "rebase-merge"), "{staged}");
+        if staged {
+            std::fs::write(work.join("src.txt"), "card one and main's\n").unwrap();
+            sh(&work, &["add", "src.txt"]);
+        }
+        let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
+        let (next, out) = claimed_later(&work, &tokens, later, &["--direct"]);
+        assert!(out.status.success(), "{staged}: {:?}", text(&out));
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), tip, "{staged}");
+        assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{staged}");
+        assert!(!marked(&work, "rebase-merge"), "{staged}");
+        std::fs::write(work.join("two.txt"), "card two\n").unwrap();
+        let out = submit_as(&next, &tokens, &work, "launch-2", "two");
+        assert!(out.status.success(), "{staged}: {:?}", text(&out));
+        let pushed = origin_main(&work);
+        assert_eq!(sh(&work, &["rev-parse", &format!("{pushed}^")]), tip);
+        let changed = sh(&work, &["diff", "--name-only", &tip, &pushed]);
+        assert_eq!(changed, "two.txt", "{staged}");
+    }
+}
+
+/// Case table 23, S9 and S10 (design B2): a direct claim leaves uncommitted changes and is
+/// released. The next claim, another card's, stashes them under a name holding the ended
+/// claim's card before it moves `HEAD`: none is carried into its commit, and a change to a
+/// file main changed since does not give the claim back.
+#[test]
+fn an_ended_claims_changes_in_a_detached_folder_are_stashed_before_the_next_claim() {
+    for clash in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens, _) = direct_claimed(dir.path(), &[]);
+        std::fs::write(work.join("src.txt"), "card one, unfinished\n").unwrap();
+        std::fs::write(work.join("notes.txt"), "card one's notes\n").unwrap();
+        let w = work.to_str().unwrap();
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "release",
+                "--worktree",
+                w,
+                "--launch",
+                "launch-1",
+                "--reason",
+                "stopped",
+            ],
+        );
+        assert!(out.status.success(), "{clash}: {:?}", text(&out));
+        let changed = match clash {
+            true => "src.txt",
+            false => "main.txt",
+        };
+        let tip = elsewhere(dir.path(), &[(changed, "main's\n")], "main moves on");
+        let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
+        let (_, out) = claimed_later(&work, &tokens, later, &["--direct"]);
+        assert!(out.status.success(), "{clash}: {:?}", text(&out));
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), tip, "{clash}");
+        assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{clash}");
+        let stashes = sh(&work, &["stash", "list"]);
+        assert_eq!(stashes.lines().count(), 1, "{clash}: {stashes}");
+        assert!(stashes.contains("card card-1"), "{clash}: {stashes}");
+        let kept = sh(&work, &["show", "stash@{0}^3:notes.txt"]);
+        assert_eq!(kept, "card one's notes", "{clash}");
+        assert!(sh(&work, &["stash", "show", "-p"]).contains("card one, unfinished"));
+    }
+}
+
+/// Case table 23, S4 and S5 (designs B and B2), a pull-request card: a merge of main left
+/// conflicted on the card's branch is ended, and changes in a folder that is not on the card's
+/// branch are stashed, so the next claim is laid out on the branch, clean, and not given back.
+#[test]
+fn an_ended_claims_merge_or_changes_do_not_give_a_pull_request_card_back() {
+    for left in ["merge", "changes"] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(
+            dir.path(),
+            &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+        );
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let api = work_api(&base);
+        let mut more = vec![];
+        if left == "changes" {
+            more.push("--direct");
+        }
+        let out = claim_work(&api, &tokens, &work, &more);
+        assert!(out.status.success(), "{left}: {:?}", text(&out));
+        let tip = elsewhere(dir.path(), &[("src.txt", "main's\n")], "main moves on");
+        let (card, branch) = match left {
+            "merge" => {
+                local(&work, &[("src.txt", "card one\n")], "card one's work");
+                sh(&work, &["fetch", "-q", "origin"]);
+                let merged = std::process::Command::new("git")
+                    .current_dir(&work)
+                    .args(["merge", "-q", "origin/main"])
+                    .output()
+                    .unwrap();
+                assert!(!merged.status.success(), "{left}: the merge did not stop");
+                assert!(marked(&work, "MERGE_HEAD"), "{left}");
+                ("card-1", "card/demo/card-1")
+            }
+            _ => {
+                std::fs::write(work.join("src.txt"), "card one, unfinished\n").unwrap();
+                ("card-2", "card/demo/card-2")
+            }
+        };
+        let head = sh(&work, &["rev-parse", "HEAD"]);
+        let later = ("claim-2", card, tip.as_str(), branch);
+        let (_, out) = claimed_later(&work, &tokens, later, &[]);
+        assert!(out.status.success(), "{left}: {:?}", text(&out));
+        assert_eq!(sh(&work, &["branch", "--show-current"]), branch, "{left}");
+        assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{left}");
+        assert!(!marked(&work, "MERGE_HEAD"), "{left}");
+        match left {
+            "merge" => assert_eq!(sh(&work, &["rev-parse", "HEAD"]), head),
+            _ => assert_eq!(sh(&work, &["stash", "list"]).lines().count(), 1),
+        }
+    }
+}
+
+/// Case table 23, S16 (Fable 22c note 2, design R): a claim given back because setup failed
+/// sends its release without the cleanup, since the claim file never named the claim. Nothing
+/// is deleted and no untrue `reap-skipped:` line is printed.
+#[test]
+fn a_setup_failures_release_reaps_nothing_and_says_nothing_untrue() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(work.join(".cm/packet.md")).unwrap();
+    std::fs::create_dir_all(work.join("target/debug")).unwrap();
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct", "--reap", "target"]);
+    assert!(!out.status.success());
+    let said = text(&out).1;
+    assert!(!said.contains("reap-skipped:"), "{said}");
+    assert!(work.join("target/debug").is_dir());
+    assert!(
+        api.requests()
+            .last()
+            .unwrap()
+            .path
+            .ends_with("/claims/claim-1/release")
+    );
+}
+
+/// Case table 23, C5 (design L): a hand claim names the launch it made before it claims, so a
+/// claim the API took, whose reply was lost and whose retry was refused, is had again with
+/// that launch.
+#[test]
+fn a_hand_claim_names_its_launch_before_it_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = "0123456789abcdef0123456789abcdef01234567";
+    let mut reply = work_reply(base, "card/demo/card-1");
+    reply["repeated"] = json!(true);
+    let api = StandIn::start(move |req, n| match req.path.ends_with("/starts") {
+        true => (
+            200,
+            json!({"lane": "lane-a", "launch": req.json()["launch"]}).to_string(),
+        ),
+        false => match n {
+            1 => (503, problem("store", "the reply was lost")),
+            2 => (401, problem("token_expired", "the token has expired")),
+            _ => (200, reply.to_string()),
+        },
+    });
+    token(dir.path(), "demo", "work", Some("lane-a"));
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &["--epoch", "demo", "claim", "--lane", "lane-a"],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let launch = api.requests()[0].json()["launch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(text(&out).1.contains(&launch), "{:?}", text(&out));
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &[
+            "--epoch", "demo", "claim", "--lane", "lane-a", "--launch", &launch,
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), 4);
+}
+
+/// Case table 23, W20 (owner item 77's default): a later claim whose tip already holds a commit
+/// an ended claim pushed cannot report it, and is told the work is on main and to ask.
+#[test]
+fn a_commit_main_held_before_the_claim_is_refused_naming_cm_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let pushed = commit(&work, &[("src.txt", "card one\n")], "an ended claim's push");
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let later = ("claim-2", "card-1", pushed.as_str(), "card/demo/card-1");
+    let (api, out) = claimed_later(&work, &tokens, later, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let w = work.to_str().unwrap();
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            w,
+            "--launch",
+            "launch-2",
+            "--commit",
+            &pushed,
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let said = text(&out).1;
+    assert!(said.contains("on main already"), "{said}");
+    assert!(said.contains("`cm ask`"), "{said}");
+    assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+}
+
+/// B3f note N5: a restore that gets no answer is never sent again by cm itself, since a
+/// second one after work resumed rolls that work back again.
+#[test]
+fn a_restore_is_sent_once() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "admin", None);
+    let api = StandIn::start(|_, n| match n {
+        0 => (503, problem("store", "the store failed")),
+        _ => (200, json!({"epoch": "demo", "copy": "copy-1"}).to_string()),
+    });
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &["--epoch", "demo", "restore", "--copy", "copy-1"],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(api.requests().len(), 1);
+}
+
+/// Design B, narrowed by ruling 156's check: a `git am`, a `git rebase --apply` or a
+/// cherry-pick left stopped by an ended claim gets its one ordinary ending. A `git am` and a
+/// `git rebase --apply` share `rebase-apply`, and only the first marks it `applying`, which
+/// selects `git am --abort`; a submit in either names the command that ends it. A `git
+/// rebase --apply` gets `git rebase --abort`, which puts back the edits it stashed itself, so
+/// setup's stash keeps them; `git am --abort` would drop them.
+#[test]
+fn an_am_or_a_cherry_pick_an_ended_claim_left_is_ended_before_the_next_claim() {
+    for (left, ends) in [
+        ("am", "git am --continue or --abort"),
+        ("rebase --apply", "git rebase --continue or --abort"),
+        ("cherry-pick", "git cherry-pick --continue or --abort"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, work, tokens, base) = direct_claimed(dir.path(), &[]);
+        let side = local(&work, &[("src.txt", "side\n")], "a side change");
+        let patch = dir.path().join("side.patch");
+        let made = sh(&work, &["format-patch", "-1", "--stdout", &side]);
+        std::fs::write(&patch, format!("{made}\n")).unwrap();
+        sh(&work, &["checkout", "-q", "--detach", &base]);
+        local(&work, &[("src.txt", "card one\n")], "card one's work");
+        let args = match left {
+            "am" => vec!["am", "-q", patch.to_str().unwrap()],
+            "rebase --apply" => {
+                std::fs::write(work.join("rules/r.md"), "card one's edit\n").unwrap();
+                let autostash = "rebase.autoStash=true";
+                vec!["-c", autostash, "rebase", "--apply", side.as_str()]
+            }
+            _ => vec!["cherry-pick", side.as_str()],
+        };
+        let stopped = std::process::Command::new("git")
+            .current_dir(&work)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!stopped.status.success(), "{left}: it did not stop");
+        let out = submit_as(&api, &tokens, &work, "launch-1", "one");
+        assert!(!out.status.success(), "{left}: {:?}", text(&out));
+        assert!(text(&out).1.contains(ends), "{left}: {:?}", text(&out));
+        let tip = elsewhere(dir.path(), &[("main.txt", "main's\n")], "main moves on");
+        let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
+        let (_, out) = claimed_later(&work, &tokens, later, &["--direct"]);
+        assert!(out.status.success(), "{left}: {:?}", text(&out));
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), tip, "{left}");
+        assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{left}");
+        assert!(!marked(&work, "rebase-apply"), "{left}");
+        let stashes = sh(&work, &["stash", "list"]).lines().count();
+        assert_eq!(stashes, usize::from(left == "rebase --apply"), "{left}");
+        if left == "rebase --apply" {
+            assert!(sh(&work, &["stash", "show", "-p"]).contains("card one's edit"));
+        }
+    }
+}
+
+/// `git <args>` in `work`, which may fail.
+fn git_in(work: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .current_dir(work)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// What an ended claim can leave in its folder that Git will not settle with the ordinary
+/// command (R26c-1, Fable's three states), made in `work`, detached at a card commit holding
+/// `src.txt` and `rules/r.md`. Returns the mark Git leaves, if any, and Git's words when
+/// setup meets it.
+fn unsettled(work: &std::path::Path, state: &str) -> (Option<&'static str>, &'static str) {
+    match state {
+        // A conflicting `git stash pop`: unmerged entries and no mark.
+        "stash pop" => {
+            std::fs::write(work.join("src.txt"), "card one, stashed\n").unwrap();
+            sh(work, &["stash", "-q"]);
+            local(work, &[("src.txt", "main's, brought in\n")], "main's");
+            assert!(!git_in(work, &["stash", "pop"]).status.success());
+            (None, "a conflict is not resolved in src.txt")
+        }
+        // A merge that conflicts in one file and merges another cleanly, which is then
+        // edited and not staged: `git merge --abort` refuses.
+        "merge" => {
+            sh(work, &["checkout", "-q", "-b", "side"]);
+            let side = [("src.txt", "side\n"), ("rules/r.md", "side's rule\n")];
+            local(work, &side, "side");
+            sh(work, &["checkout", "-q", "--detach", "HEAD~1"]);
+            local(work, &[("src.txt", "card one\n")], "card one");
+            assert!(!git_in(work, &["merge", "-q", "side"]).status.success());
+            std::fs::write(work.join("rules/r.md"), "edited, not staged\n").unwrap();
+            (
+                Some("MERGE_HEAD"),
+                "Entry 'rules/r.md' not uptodate. Cannot merge.",
+            )
+        }
+        // A bisect, and an edit to a file that differs where it started: `git bisect
+        // reset` refuses.
+        _ => {
+            for n in ["1", "2", "3"] {
+                local(work, &[("src.txt", n)], n);
+            }
+            sh(work, &["bisect", "start", "HEAD", "HEAD~3"]);
+            std::fs::write(work.join("src.txt"), "edited mid-bisect\n").unwrap();
+            (Some("BISECT_LOG"), "would be overwritten by checkout")
+        }
+    }
+}
+
+/// R26c-1, ruling 156's check: a gate's or a preflight's folder is scratch, so whatever an
+/// ended claim left there, a merge whose abort Git refuses or a bisect whose reset it
+/// refuses, the next claim checks out with `--detach --force` and cleans, and is not given
+/// back.
+#[test]
+fn a_gate_folder_is_reset_whatever_an_ended_claim_left() {
+    for state in ["merge", "bisect"] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(
+            dir.path(),
+            &[
+                (".gitignore", "/target/\n"),
+                ("src.txt", "a\n"),
+                ("rules/r.md", "a rule\n"),
+            ],
+        );
+        let judged = sh(&work, &["rev-parse", "HEAD"]);
+        local(
+            &work,
+            &[("src.txt", "an earlier gate's\n")],
+            "a card commit",
+        );
+        unsettled(&work, state);
+        let (api, out) = gate_claim(dir.path(), &judged, &work, &[], false);
+        assert!(out.status.success(), "{state}: {:?}", text(&out));
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), judged, "{state}");
+        assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{state}");
+        assert!(!marked(&work, "MERGE_HEAD"), "{state}");
+        assert!(work.join(".cm/claim.json").is_file(), "{state}");
+        assert_eq!(api.requests().len(), 1, "{state}");
+    }
+}
+
+/// R26c-1, ruling 156's check, a work or bug card's folder: setup tries an operation's one
+/// ordinary ending once, then stashes. When Git refuses, the claim is given back with Git's
+/// words, or the conflicted paths it names, and the folder is left for a person to clean:
+/// a conflicting `git stash pop`, a merge whose abort Git refuses, and a bisect whose reset
+/// it refuses.
+#[test]
+fn a_folder_git_will_not_settle_gives_the_claim_back_with_gits_words() {
+    for state in ["stash pop", "merge", "bisect"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, work, tokens, _) = direct_claimed(dir.path(), &[]);
+        let (mark, words) = unsettled(&work, state);
+        let head = sh(&work, &["rev-parse", "HEAD"]);
+        let tip = elsewhere(dir.path(), &[("main.txt", "main's\n")], "main moves on");
+        let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
+        let (next, out) = claimed_later(&work, &tokens, later, &["--direct"]);
+        assert!(!out.status.success(), "{state}: {:?}", text(&out));
+        let said = text(&out).1;
+        assert!(said.contains("so it is given back"), "{state}: {said}");
+        assert!(said.contains(words), "{state}: {said}");
+        let release = next.requests().last().unwrap().clone();
+        assert!(release.path.ends_with("/claims/claim-2/release"), "{state}");
+        let reason = release.json()["reason"].as_str().unwrap().to_owned();
+        assert!(reason.contains(words), "{state}: {reason}");
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), head, "{state}");
+        assert!(mark.is_none_or(|mark| marked(&work, mark)), "{state}");
+        assert_eq!(
+            sh(&work, &["stash", "list"]).lines().count(),
+            usize::from(state == "stash pop")
+        );
+        let file = std::fs::read_to_string(work.join(".cm/claim.json")).unwrap();
+        assert!(file.contains("claim-1"), "{state}: {file}");
+    }
+}
+
+/// Fable 26c note 3: what Git's stash does not take, a repository inside the folder and files
+/// the stashed `.gitignore` edit had hidden, is a change Git shows after the stash. The claim
+/// is given back naming it, so it is never carried into another card's commit.
+#[test]
+fn what_the_stash_leaves_gives_the_claim_back_naming_it() {
+    for (left, shown) in [("a repository", "dep/"), ("an ignore rule", "secret/s")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, work, tokens, _) = direct_claimed(dir.path(), &[]);
+        match left {
+            "a repository" => {
+                sh(&work, &["init", "-q", "dep"]);
+                std::fs::write(work.join("dep/d.txt"), "a dependency\n").unwrap();
+                std::fs::write(work.join("src.txt"), "card one, unfinished\n").unwrap();
+            }
+            _ => {
+                std::fs::write(work.join(".gitignore"), "/target/\nsecret/\n").unwrap();
+                std::fs::create_dir_all(work.join("secret")).unwrap();
+                std::fs::write(work.join("secret/s"), "card one's\n").unwrap();
+            }
+        }
+        let tip = elsewhere(dir.path(), &[("main.txt", "main's\n")], "main moves on");
+        let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
+        let (next, out) = claimed_later(&work, &tokens, later, &["--direct"]);
+        assert!(!out.status.success(), "{left}: {:?}", text(&out));
+        let said = text(&out).1;
+        assert!(said.contains("so it is given back"), "{left}: {said}");
+        assert!(said.contains(&format!("?? {shown}")), "{left}: {said}");
+        let release = next.requests().last().unwrap().clone();
+        assert!(release.path.ends_with("/claims/claim-2/release"), "{left}");
+        let file = std::fs::read_to_string(work.join(".cm/claim.json")).unwrap();
+        assert!(file.contains("claim-1"), "{left}: {file}");
+    }
+}
+
+/// Fable 26c note 4, ruling 156's check: `info/exclude` is every worktree's of the clone, so
+/// a claim anchors its line, `/.cm/`, and replaces the unanchored `.cm/` an earlier cm wrote,
+/// keeping every other line. In a repository that tracks a nested `a/.cm/x`, a new file
+/// beside it stays visible to `git status` after a claim, in the claim's worktree and in the
+/// primary checkout, and the claim's own `.cm/` stays ignored.
+#[test]
+fn a_claim_ignores_only_the_top_cm_folder_in_every_worktree_of_the_clone() {
+    for earlier in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(
+            dir.path(),
+            &[(".gitignore", "/target/\n"), ("a/.cm/x", "tracked\n")],
+        );
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        let lane = dir.path().join("lane");
+        sh(
+            &work,
+            &["worktree", "add", "-q", "--detach", lane.to_str().unwrap()],
+        );
+        let exclude = sh(
+            &lane,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "info/exclude",
+            ],
+        );
+        let (before, after) = match earlier {
+            true => (
+                "# a person's\n.cm/\nlocal-only/",
+                "# a person's\nlocal-only/\n/.cm/\n",
+            ),
+            false => ("", "/.cm/\n"),
+        };
+        std::fs::write(&exclude, before).unwrap();
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let api = work_api(&base);
+        let out = claim_work(&api, &tokens, &lane, &["--direct"]);
+        assert!(out.status.success(), "{earlier}: {:?}", text(&out));
+        for (checkout, name) in [(&lane, "y"), (&work, "z")] {
+            std::fs::write(checkout.join("a/.cm").join(name), "new\n").unwrap();
+            let status = sh(checkout, &["status", "--porcelain"]);
+            assert_eq!(status, format!("?? a/.cm/{name}"), "{earlier}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&exclude).unwrap(),
+            after,
+            "{earlier}"
+        );
+        assert!(lane.join(".cm/claim.json").is_file(), "{earlier}");
+    }
+}
+
+/// The SHA-256 of `text`, in lowercase hex.
+fn sha256(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A claim's reply names its packet's SHA-256 in `hash`. A packet that is not the one its hash
+/// names is never laid out: the claim is given back. A folder laid out for the claim whose
+/// packet is no longer that one is refused on a repeated answer, and not given back, since a
+/// worker may be in it.
+#[test]
+fn a_packet_that_is_not_the_one_its_hash_names_is_never_worked() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let mut reply = work_reply(&base, "card/demo/card-1");
+    reply["hash"] = json!(sha256("Another packet.\n"));
+    let api = work_api_replying(reply.clone(), None);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(!work.join(".cm/claim.json").exists());
+    assert!(
+        api.requests()
+            .last()
+            .unwrap()
+            .path
+            .ends_with("/claims/claim-1/release")
+    );
+
+    reply["hash"] = json!(sha256("Do the work.\n").to_uppercase());
+    let api = work_api_replying(reply.clone(), None);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(work.join(".cm/claim.json").exists());
+
+    std::fs::write(work.join(".cm/packet.md"), "Edited by hand.\n").unwrap();
+    reply["repeated"] = json!(true);
+    let api = work_api_replying(reply, None);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out)
+            .1
+            .contains("is not the packet the claim was handed")
+    );
+    assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+}
+
+/// A card's view as the service gives it: a working card at `generation`, its claim having
+/// submitted `submissions` times, read in lineage `l-1`.
+fn card_view(generation: u64, submissions: u32) -> serde_json::Value {
+    json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
+        "edits": 0, "generation": generation, "notes": [],
+        "role": {"commits": [], "file": {"hash": "00", "reference": "cmrn:demo:card/card-1@0123456789abcdef0123456789abcdef01234567"},
+            "kind": "work", "moves": 0, "pin": 1, "relies_on": []},
+        "seat": {"band": "work", "position": 1},
+        "standing": {"cut": false, "generation": generation, "kind": "working", "launch": "launch-1",
+            "lease_until": 4_000_000_000u64, "named": "card-1"},
+        "submissions": submissions},
+        "history": [],
+        "line": {"card": "card-1", "lane": "lane-a", "stale": [], "state": "working", "waits_on": []},
+        "lineage": "l-1"})
+}
+
+/// The service writes `opened: []` on a write's event and leaves it out of a start's; the
+/// generated type leaves an empty list out. Both read back as given: an absent key, a `null`
+/// and `[]` are the same value (the smoke's card history, at fixer 7's first gate).
+#[test]
+fn a_card_history_with_an_empty_opened_list_reads() {
+    let mut view = card_view(1, 0);
+    view["history"] = json!([
+        {"seq": 1, "at": 1, "actor": "t", "verb": "create", "opened": []},
+        {"seq": 2, "at": 2, "actor": "t", "verb": "start", "lane": "lane-a", "launch": "launch-1"},
+    ]);
+    let api = StandIn::start(move |_, _| (200, view.to_string()));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let args = [
+        "--epoch", "demo", "--json", "card", "show", "--card", "card-1",
+    ];
+    let out = cm(&api.url, dir.path(), &args);
+    assert!(out.status.success(), "{:?}", text(&out));
+}
+
+/// Every force carries what its caller read of the card: a release and a ship the lineage,
+/// generation and count of submissions, a cancel and a reset the lineage, so one read before
+/// a restore, a new claim or a submit is refused stale and never applied.
+#[test]
+fn every_force_sends_what_it_read_of_the_card() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "admin", None);
+    token(dir.path(), "demo", "read", None);
+    let api = StandIn::start(|req, _| match req.method.as_str() {
+        "GET" => (200, card_view(3, 2).to_string()),
+        _ => (
+            200,
+            json!({"opened": [], "repeated": false, "receipt": {"card": "card-1", "kind": "forced",
+                "counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0}, "generation": 4,
+                "state": {"kind": "planned"}}})
+            .to_string(),
+        ),
+    });
+    let read = json!({"lineage": "l-1", "generation": 3, "submissions": 2});
+    for (form, more, sent) in [
+        ("release", vec![], read.clone()),
+        ("ship", vec!["--verdict", "accept"], read.clone()),
+        (
+            "cancel",
+            vec!["--dependents", "drop"],
+            json!({"lineage": "l-1"}),
+        ),
+        (
+            "reset",
+            vec!["--counter", "attempts"],
+            json!({"lineage": "l-1"}),
+        ),
+    ] {
+        let mut args = vec!["--epoch", "demo", "force", "--card", "card-1", form];
+        args.extend(["--reason", "r"]);
+        args.extend(more);
+        let out = cm(&api.url, dir.path(), &args);
+        assert!(out.status.success(), "{form}: {:?}", text(&out));
+        let seen = api.requests();
+        let (view, force) = (&seen[seen.len() - 2], &seen[seen.len() - 1]);
+        assert_eq!(view.path, "/v1/epochs/demo/cards/card-1", "{form}");
+        assert_eq!(force.path, "/v1/epochs/demo/cards/card-1/force", "{form}");
+        let body = force.json();
+        for (key, value) in sent.as_object().unwrap() {
+            assert_eq!(&body[key], value, "{form}: {key} in {body}");
+        }
+        let unread = ["generation", "submissions"];
+        if !sent.as_object().unwrap().contains_key("generation") {
+            assert!(
+                unread.iter().all(|k| body.get(k).is_none()),
+                "{form}: {body}"
+            );
+        }
+    }
+}
+
+/// A packet fault names one claim by its epoch, card and generation, the lineage it was read
+/// in and its packet's hash, and never by a claim id no view shows.
+#[test]
+fn a_packet_fault_names_its_claim_by_card_and_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "admin", None);
+    let api = StandIn::start(|_, _| {
+        (
+            200,
+            json!({"bugs": ["cmrn:demo:card/fault~1"], "claims": [], "repeated": false})
+                .to_string(),
+        )
+    });
+    let hash = sha256("Do the work.\n");
+    let claim = format!("demo/card-1/3/l-1/{hash}");
+    let report = |claim: &str| {
+        cm(
+            &api.url,
+            dir.path(),
+            &[
+                "--epoch", "demo", "taint", "report", "--reason", "r", "--claim", claim,
+            ],
+        )
+    };
+    let out = report(&claim);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        api.requests()[0].json()["selector"],
+        json!({"by": "claim", "epoch": "demo", "card": "card-1", "generation": 3,
+            "lineage": "l-1", "packet": hash})
+    );
+    for bad in [
+        format!("demo/claim-1/l-1/{hash}"),
+        format!("demo/card-1/three/l-1/{hash}"),
+    ] {
+        let out = report(&bad);
+        assert!(!out.status.success(), "{bad}: {:?}", text(&out));
+    }
+    assert_eq!(api.requests().len(), 1);
+}
+
+/// Ruling 111: `cm packet`'s plain form is the bytes the claim stored, so a saved copy hashes
+/// to the claim's hash. No line ending is added, whatever the packet ends with.
+#[test]
+fn a_plain_packet_is_the_stored_bytes_and_nothing_more() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    for stored in ["Do the work.\n", "No line ending", "Two endings.\n\n", ""] {
+        let reply = json!({"packet": stored, "hash": sha256(stored), "pins": []});
+        let api = StandIn::start(move |_, _| (200, reply.to_string()));
+        let args = [
+            "--epoch",
+            "demo",
+            "packet",
+            "--card",
+            "card-1",
+            "--generation",
+            "1",
+        ];
+        let out = cm(&api.url, dir.path(), &args);
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(out.stdout, stored.as_bytes(), "{stored:?}");
+        let out = cm(&api.url, dir.path(), &[&args[..], &["--json"]].concat());
+        let read: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(read["packet"], stored);
+        assert_eq!(
+            api.requests()[0].path,
+            "/v1/epochs/demo/cards/card-1/claims/1/packet"
+        );
     }
 }

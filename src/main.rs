@@ -1,3 +1,591 @@
-fn main() -> std::process::ExitCode {
-    cm::cli::main()
+//! `cm`: the cm API's command line. Each command is a thin call on the client generated
+//! from the API's OpenAPI document. `--json` prints one JSON object; without it, short
+//! plain text.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
+mod api;
+mod error;
+mod git;
+mod harness;
+mod id;
+mod lanes;
+mod plan;
+mod run;
+mod strict;
+mod tokens;
+mod upgrade;
+mod work;
+mod worktree;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+use serde_json::Value;
+
+use error::Error;
+use id::Id;
+
+/// Lowercase hex of `bytes`.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Parser)]
+#[command(
+    name = "cm",
+    version,
+    about = "The cm API's command line",
+    max_term_width = 100
+)]
+#[command(
+    after_help = "The API's address is CM_API. A token is read, on every call, from \
+<folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
+the lane for a work command and otherwise the scope (plan, run, read, admin).\n\n\
+cm wraps Git for a card: `cm claim --worktree` checks the card out, and `cm submit --worktree` \
+commits, rebases onto main, pushes and registers. Run `cm submit` rather than committing, \
+rebasing and pushing by hand. Use Git by hand only for what cm stops on, as the line it prints \
+says. Git runs as you: a commit, checkout, fetch or push cm makes in a worktree runs that \
+repository's hooks and uses your identity, signing, filters and credentials."
+)]
+struct Cli {
+    /// The epoch: the API's, and the folder its tokens are read from.
+    #[arg(long, global = true)]
+    epoch: Option<Id>,
+    /// Print one JSON object.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// The token signing key.
+    #[command(subcommand)]
+    Key(KeyCommand),
+    /// Tokens minted from the signing key.
+    #[command(subcommand)]
+    Token(TokenCommand),
+    /// An epoch's lane table, its close and its prune.
+    #[command(subcommand)]
+    Epoch(EpochCommand),
+    /// Ideas.
+    #[command(subcommand)]
+    Idea(IdeaCommand),
+    /// Cards.
+    #[command(subcommand)]
+    Card(CardCommand),
+    /// Claim a card on a lane (work token).
+    Claim(work::ClaimArgs),
+    /// Leave a note for the card's next worker (work token).
+    Note {
+        #[command(flatten)]
+        holder: work::Holder,
+        #[arg(long)]
+        note: String,
+    },
+    /// A work card's submission (work token).
+    ///
+    /// cm wraps Git for the card, so run this rather than committing, rebasing and pushing by
+    /// hand. In a worktree it commits what you left. On a direct card it rebases onto origin's
+    /// main and pushes, and pushes again only when Git refuses because main moved. On a
+    /// pull-request card it pushes the branch and opens the pull request. After a direct push:
+    /// when cm cannot tell whether it landed, or after it the API gives no answer, refuses the
+    /// token or asks for a newer cm, it stops, leaves HEAD where it is and prints, as its last
+    /// line, the one `cm submit ... --commit <sha>` that finishes; a report that gets no answer
+    /// is kept in .cm/unsent.json instead. Any other refusal after the push is final: cm prints
+    /// it, says the commit is on main and names no command, since the same report sent again
+    /// cannot change it. Use Git by hand only for what cm stops on.
+    Submit(work::SubmitArgs),
+    /// A gate card's verdict (work token).
+    Verdict(work::VerdictArgs),
+    /// A bug card's result (work token).
+    BugResult(work::BugResultArgs),
+    /// The worker cannot go on: files a bug card the card waits on (work token).
+    Ask(work::CloseArgs),
+    /// Give the card back (work token, or run for a claim it started).
+    Release(work::ReleaseArgs),
+    /// Cut the claim's lease short: the card is claimable again, and the holder's report
+    /// still counts until another claim takes it. For a report that may still be on its way;
+    /// otherwise give the card back (work token, or run for a claim it started).
+    Lapse(work::LapseArgs),
+    /// One worker, start to finish (work token): claim the card into the worktree as `claim
+    /// --worktree` does, run the command there with the packet on its standard input, and report
+    /// what it left in .cm/result.json as `submit`, `verdict`, `bug-result`, `ask` or `release`
+    /// would. A command that fails, leaves no result, or still runs with ten minutes of the lease
+    /// left gives the claim back; so do a command that cannot start and any stop of cm's own Git
+    /// before the report, with what stopped it. A report that gets no answer, or is refused for
+    /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
+    Work(work::WorkArgs),
+    /// Write a child card under a bug or carding card's claim (work token).
+    Child(work::ChildArgs),
+    /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
+    Demand,
+    /// Record a worker start and print its launch id (run token).
+    Start {
+        #[arg(long)]
+        lane: Id,
+    },
+    /// Pause a lane and file its bug card on `owner` (run token).
+    Fault {
+        #[arg(long)]
+        lane: Id,
+        #[arg(long)]
+        reason: String,
+    },
+    /// File a stall's bug card on `owner` (run token).
+    Stall {
+        #[arg(long)]
+        lane: Id,
+        #[arg(long)]
+        card: Id,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Write the daily copy of the store (run token).
+    Copy,
+    /// One pass of the runner's duties, then exit (run, read and `ship` tokens): per model
+    /// lane, how many workers to start and for which cards; faults and stalls; the daily copy;
+    /// then the script lanes, `ship` alone in 0.1.0, which merges only through the merge queue.
+    /// One duty's failure does not stop the others, and the pass exits non-zero naming each that
+    /// failed. The ship script can wait two hours, so run the pass in the background or with no
+    /// timeout shorter than that.
+    Run(run::RunArgs),
+    /// Every live card, the lanes, the costs (read token).
+    Board,
+    /// A claim's packet, as its worker was handed it (read token; or work with --lane and --claim).
+    Packet {
+        #[arg(long)]
+        card: Id,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long, requires = "claim")]
+        lane: Option<Id>,
+        #[arg(long, requires = "lane")]
+        claim: Option<String>,
+    },
+    /// The epoch's events after a lineage and sequence number (read token).
+    Events {
+        #[arg(long)]
+        after: Option<u64>,
+        #[arg(long)]
+        lineage: Option<String>,
+    },
+    /// The API's version, schema, oldest cm accepted, runner and copy ages (no token).
+    Health,
+    /// Template, rule and skill revisions.
+    #[command(subcommand)]
+    Revision(RevisionCommand),
+    /// Release, ship, cancel or reset a counter of a card, with a reason (admin token).
+    Force(plan::ForceArgs),
+    /// Put a daily copy back (admin token).
+    Restore {
+        #[arg(long)]
+        copy: String,
+    },
+    /// Packet faults and the claims they touched.
+    #[command(subcommand)]
+    Taint(TaintCommand),
+    /// Replace this cm with a release: the given version, or the oldest the API accepts.
+    Upgrade { version: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum KeyCommand {
+    /// Make a signing key in a new 0600 file, and print its public half as the API takes it.
+    New {
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Mint a token into <folder>/<epoch>/<name>.jwt, mode 0600.
+    Mint {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long, value_enum)]
+        scope: tokens::Scope,
+        /// The lane a work token is bound to.
+        #[arg(long)]
+        lane: Option<Id>,
+        /// How long it is good for, such as 30m, 24h or 30d; negative for an expired one.
+        #[arg(long = "for", allow_hyphen_values = true, value_parser = tokens::seconds)]
+        good_for: i64,
+        /// Who holds it, as the event log names the actor; the file's name by default.
+        #[arg(long)]
+        sub: Option<String>,
+    },
+    /// Mint again, with the same claims and a fresh 24 hours, every token of the epoch
+    /// that ends within the duration. Never makes a new file; never renews an admin token.
+    Renew {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long, value_parser = tokens::seconds)]
+        within: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum EpochCommand {
+    /// Seed or update the epoch from a lane table: register its recipe files (plan),
+    /// accept the first revision of any name with none accepted (admin), apply it (admin).
+    Apply { file: PathBuf },
+    /// Close the epoch once every card in it has shipped or been cancelled (admin).
+    Close,
+    /// Prune a closed epoch's events (admin).
+    Prune,
+}
+
+#[derive(Subcommand)]
+enum IdeaCommand {
+    /// Register an idea's revision from a file at a commit on origin/main (plan).
+    Register {
+        /// The idea's id; the file's name without its extension by default.
+        #[arg(long)]
+        idea: Option<Id>,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        at: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CardCommand {
+    /// Create a card from its file at a commit on origin/main, on a lane (plan).
+    Create {
+        /// The card's id; the file's name without its extension by default.
+        #[arg(long)]
+        card: Option<Id>,
+        #[arg(long)]
+        lane: Id,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        at: String,
+    },
+    /// Move a planned card to another lane, or swap it with a card on its belt (plan, read).
+    Edit {
+        #[arg(long)]
+        card: Id,
+        #[arg(long, conflicts_with = "swap", required_unless_present = "swap")]
+        lane: Option<Id>,
+        #[arg(long)]
+        swap: Option<Id>,
+    },
+    /// Move a card to a newer revision of its file (plan, read).
+    ///
+    /// Re-pinning is also how a rubric replaced for cause drops the accepts read under the
+    /// old one: accept the new rubric, then re-pin each card whose accepts should go, and
+    /// the re-pin drops them.
+    Repin {
+        #[arg(long)]
+        card: Id,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        at: String,
+    },
+    /// Cancel a card, saying what becomes of the cards that rely on it (plan).
+    Cancel {
+        #[arg(long)]
+        card: Id,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, value_enum)]
+        dependents: plan::Dependents,
+    },
+    /// File a bug card on a card by hand (plan).
+    Bug {
+        #[arg(long)]
+        card: Id,
+        #[arg(long)]
+        reason: String,
+    },
+    /// One card with its history (read).
+    Show {
+        #[arg(long)]
+        card: Id,
+    },
+}
+
+#[derive(Subcommand)]
+enum RevisionCommand {
+    /// Register a template, rule or skill revision from a file at a commit on origin/main
+    /// (plan; or work, with --lane and --claim, on a lane that adopts).
+    Register {
+        #[arg(long, value_enum)]
+        kind: api::types::RecipeKind,
+        #[arg(long)]
+        id: Id,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        at: String,
+        #[arg(long, requires = "claim")]
+        lane: Option<Id>,
+        #[arg(long, requires = "lane")]
+        claim: Option<String>,
+    },
+    /// Make a registered revision the accepted one by hand (admin). Name the mark it
+    /// replaces, as `revision register` printed it, or --first when the name has none.
+    Accept {
+        #[arg(long, value_enum)]
+        kind: api::types::RecipeKind,
+        #[arg(long)]
+        id: Id,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        at: String,
+        #[arg(long, conflicts_with = "first", required_unless_present = "first")]
+        replaces: Option<String>,
+        #[arg(long)]
+        first: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaintCommand {
+    /// Report a packet fault, and which packets it touched (admin).
+    Report(plan::TaintArgs),
+    /// The claims packet faults touched: one fault's, or an epoch's (read).
+    List {
+        /// The CMRN of a fault's bug card.
+        #[arg(long, conflicts_with = "of", required_unless_present = "of")]
+        bug: Option<String>,
+        /// Every touched claim of this epoch.
+        #[arg(long)]
+        of: Option<Id>,
+    },
+}
+
+/// What every command is given beside its own arguments.
+pub struct Ctx {
+    epoch: Option<Id>,
+    pub json: bool,
+}
+
+impl Ctx {
+    pub fn epoch(&self) -> Result<&Id, Error> {
+        self.epoch.as_ref().ok_or(Error::Input(
+            "--epoch is needed: it names the epoch and its token folder".to_owned(),
+        ))
+    }
+
+    /// Prints `value` as one JSON object with --json, otherwise `plain`.
+    pub fn show(
+        &self,
+        value: &impl Serialize,
+        plain: impl FnOnce() -> String,
+    ) -> Result<(), Error> {
+        match self.json {
+            true => {
+                let text = serde_json::to_string(value).map_err(|e| Error::Input(e.to_string()))?;
+                println!("{text}");
+            }
+            false => println!("{}", plain()),
+        }
+        Ok(())
+    }
+
+    /// Prints an answer: as JSON with --json, otherwise its plain fields on one line.
+    pub fn answer(&self, value: &impl Serialize) -> Result<(), Error> {
+        let json = serde_json::to_value(value).map_err(|e| Error::Input(e.to_string()))?;
+        self.show(&json, || line(&json, ""))
+    }
+}
+
+/// An answer's scalar fields as `key=value`, nested ones with their path, lists of names by
+/// their names and other lists by count.
+fn line(value: &Value, at: &str) -> String {
+    let Value::Object(map) = value else {
+        return scalar(value);
+    };
+    let path = |key: &str| match at {
+        "" => key.to_owned(),
+        _ => format!("{at}.{key}"),
+    };
+    map.iter()
+        .map(|(key, inner)| match inner {
+            Value::Object(_) => line(inner, &path(key)),
+            Value::Array(items) if items.iter().all(Value::is_string) => {
+                let items: Vec<String> = items.iter().map(scalar).collect();
+                format!("{}=[{}]", path(key), items.join(","))
+            }
+            Value::Array(items) => format!("{}=[{}]", path(key), items.len()),
+            _ => format!("{}={}", path(key), scalar(inner)),
+        })
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn scalar(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The id a file names when none is given: its name without its extension.
+pub fn stem(file: &std::path::Path, given: Option<Id>) -> Result<Id, Error> {
+    match given {
+        Some(id) => Ok(id),
+        None => file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or(Error::Input(format!("{} names no file", file.display())))?
+            .parse()
+            .map_err(Error::Input),
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), Error> {
+    let ctx = Ctx {
+        epoch: cli.epoch,
+        json: cli.json,
+    };
+    match cli.command {
+        Command::Key(KeyCommand::New { out }) => {
+            let public = tokens::new_key(&out)?;
+            ctx.show(&serde_json::json!({"key": out, "public": public}), || {
+                public.clone()
+            })
+        }
+        Command::Token(TokenCommand::Mint {
+            key,
+            scope,
+            lane,
+            good_for,
+            sub,
+        }) => {
+            let epoch = ctx.epoch()?;
+            let grant = tokens::Grant::new(scope, epoch, lane)?;
+            let sub = sub.unwrap_or_else(|| grant.name().to_owned());
+            let file = tokens::mint(&tokens::read_key(&key)?, epoch, &grant, &sub, good_for)?;
+            ctx.show(&serde_json::json!({"token": file}), || {
+                file.display().to_string()
+            })
+        }
+        Command::Token(TokenCommand::Renew { key, within }) => {
+            let files = tokens::renew(&tokens::read_key(&key)?, ctx.epoch()?, within)?;
+            ctx.show(&serde_json::json!({"renewed": files}), || {
+                let names: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+                format!("renewed {}: {}", names.len(), names.join(" "))
+            })
+        }
+        Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
+        Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,
+        Command::Epoch(EpochCommand::Prune) => plan::prune(&ctx).await,
+        Command::Idea(IdeaCommand::Register { idea, file, at }) => {
+            plan::register_idea(&ctx, stem(&file, idea)?, &file, &at).await
+        }
+        Command::Card(CardCommand::Create {
+            card,
+            lane,
+            file,
+            at,
+        }) => plan::create_card(&ctx, stem(&file, card)?, &lane, &file, &at).await,
+        Command::Card(CardCommand::Edit { card, lane, swap }) => {
+            plan::edit(&ctx, &card, lane, swap).await
+        }
+        Command::Card(CardCommand::Repin { card, file, at }) => {
+            plan::repin(&ctx, &card, &file, &at).await
+        }
+        Command::Card(CardCommand::Cancel {
+            card,
+            reason,
+            dependents,
+        }) => plan::cancel(&ctx, &card, reason, dependents).await,
+        Command::Card(CardCommand::Bug { card, reason }) => plan::bug(&ctx, &card, reason).await,
+        Command::Card(CardCommand::Show { card }) => plan::show_card(&ctx, &card).await,
+        Command::Claim(args) => work::claim(&ctx, args).await,
+        Command::Work(args) => work::work(&ctx, args).await,
+        Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
+        Command::Submit(args) => work::submit(&ctx, args).await,
+        Command::Verdict(args) => work::verdict(&ctx, args).await,
+        Command::BugResult(args) => work::bug_result(&ctx, args).await,
+        Command::Ask(args) => work::close(&ctx, work::Closing::Ask(args)).await,
+        Command::Release(args) => work::close(&ctx, work::Closing::Release(args)).await,
+        Command::Lapse(args) => work::lapse(&ctx, args).await,
+        Command::Child(args) => work::child(&ctx, args).await,
+        Command::Demand => plan::demand(&ctx).await,
+        Command::Start { lane } => plan::start(&ctx, &lane).await,
+        Command::Fault { lane, reason } => plan::fault(&ctx, &lane, reason).await,
+        Command::Stall { lane, card, reason } => plan::stall(&ctx, &lane, &card, reason).await,
+        Command::Copy => plan::copy(&ctx).await,
+        Command::Run(args) => run::run(&ctx, args).await,
+        Command::Board => plan::board(&ctx).await,
+        Command::Packet {
+            card,
+            generation,
+            lane,
+            claim,
+        } => plan::packet(&ctx, &card, generation, lane.zip(claim)).await,
+        Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
+        Command::Health => plan::health(&ctx).await,
+        Command::Revision(RevisionCommand::Register {
+            kind,
+            id,
+            file,
+            at,
+            lane,
+            claim,
+        }) => plan::register_revision(&ctx, kind, &id, &file, &at, lane.zip(claim)).await,
+        Command::Revision(RevisionCommand::Accept {
+            kind,
+            id,
+            file,
+            at,
+            replaces,
+            first: _,
+        }) => plan::accept_revision(&ctx, kind, &id, &file, &at, replaces).await,
+        Command::Force(args) => plan::force(&ctx, args).await,
+        Command::Restore { copy } => plan::restore(&ctx, copy).await,
+        Command::Taint(TaintCommand::Report(args)) => plan::taint(&ctx, args).await,
+        Command::Taint(TaintCommand::List { bug, of }) => plan::tainted(&ctx, bug, of).await,
+        Command::Upgrade { version } => {
+            let (version, binary) = upgrade::upgrade(version).await?;
+            ctx.show(
+                &serde_json::json!({"version": version, "binary": binary}),
+                || format!("cm {version} is now {}", binary.display()),
+            )
+        }
+    }
+}
+
+/// Exit 0 on success; 1 when the command failed or the API refused it.
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error @ (Error::Stale(_) | Error::Unsent(_))) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("cm: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        super::Cli::command().debug_assert();
+    }
 }
