@@ -2098,6 +2098,39 @@ fn the_help_says_the_pass_can_wait_two_hours() {
     );
 }
 
+/// Review 5's R5-3: one required job timed out while another is still running. The forge
+/// refuses a re-run of a run in progress, so the retry note and the re-run wait until no
+/// required job is pending.
+#[test]
+fn a_timed_out_check_is_rerun_only_once_no_required_job_is_pending() {
+    let w = world();
+    let job = |name: &str, state: &str, bucket: &str, job: u32| {
+        json!({"name": name, "state": state, "bucket": bucket,
+            "link": format!("https://forge.example.invalid/o/r/actions/runs/123/job/{job}")})
+    };
+    let late = job("test", "TIMED_OUT", "fail", 9);
+    let mut c = arms(&w, 1);
+    c[0].1
+        .splice(0..0, [ok(pr(&w.r)), ok(pr(&w.r)), ok(pr(&w.r))]);
+    c[1].1 = vec![
+        ok(json!([late, job("lint", "IN_PROGRESS", "pending", 10)])),
+        ok(json!([late, job("lint", "SUCCESS", "pass", 10)])),
+        passed(),
+    ];
+    c.push((RERUN.to_owned(), vec![ok(json!({}))]));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    let log = w.log("log");
+    let rerun = log.iter().position(|l| l == RERUN);
+    let done = log.iter().enumerate().filter(|(_, l)| *l == CHECKS).nth(1);
+    assert!(
+        rerun
+            .zip(done)
+            .is_some_and(|(rerun, (done, _))| rerun > done),
+        "re-ran while a required job was pending: {log:?}"
+    );
+}
+
 /// Class H, the forge: `gh` answering the required checks as arrays in place of objects reads
 /// as no answer, so nothing is armed on it, and the two hours end in an ask that says why.
 #[test]

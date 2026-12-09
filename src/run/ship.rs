@@ -712,12 +712,16 @@ impl<'a> Pass<'a> {
     }
 }
 
-/// Step 4's reading of the required checks: a failure first, then one that timed out or was
-/// cancelled, then one still running.
+/// Step 4's reading of the required checks: a failure first, then one still running, then one
+/// that timed out or was cancelled. A re-run waits for every required job to finish, since the
+/// forge refuses one for a run still in progress.
 fn classify(checks: &[forge::Check]) -> Checks {
     let late = |c: &&forge::Check| c.bucket == "cancel" || c.state == "TIMED_OUT";
     if let Some(failed) = checks.iter().find(|c| c.bucket == "fail" && !late(c)) {
         return Checks::Failed(failed.name.clone());
+    }
+    if checks.iter().any(|c| c.bucket == "pending") {
+        return Checks::Pending;
     }
     let lates: Vec<&forge::Check> = checks.iter().filter(late).collect();
     if let Some(first) = lates.first() {
@@ -727,10 +731,7 @@ fn classify(checks: &[forge::Check]) -> Checks {
             .collect();
         return Checks::Late(first.name.clone(), ids);
     }
-    match checks.iter().any(|c| c.bucket == "pending") {
-        true => Checks::Pending,
-        false => Checks::Passed,
-    }
+    Checks::Passed
 }
 
 #[cfg(test)]
