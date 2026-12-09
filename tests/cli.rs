@@ -4228,10 +4228,7 @@ fn a_folder_git_will_not_settle_gives_the_claim_back_with_gits_words() {
             sh(&work, &["stash", "list"]).lines().count(),
             usize::from(state == "stash pop")
         );
-        // The ended claim's file was retired before the setup moved anything, and no claim
-        // file names the claim given back.
-        assert!(!work.join(".cm/claim.json").exists(), "{state}");
-        let file = std::fs::read_to_string(work.join(".cm/ended.json")).unwrap();
+        let file = std::fs::read_to_string(work.join(".cm/claim.json")).unwrap();
         assert!(file.contains("claim-1"), "{state}: {file}");
     }
 }
@@ -4265,10 +4262,7 @@ fn what_the_stash_leaves_gives_the_claim_back_naming_it() {
         assert!(said.contains(&format!("?? {shown}")), "{left}: {said}");
         let release = next.requests().last().unwrap().clone();
         assert!(release.path.ends_with("/claims/claim-2/release"), "{left}");
-        // The ended claim's file was retired before the setup moved anything, and no claim
-        // file names the claim given back.
-        assert!(!work.join(".cm/claim.json").exists(), "{left}");
-        let file = std::fs::read_to_string(work.join(".cm/ended.json")).unwrap();
+        let file = std::fs::read_to_string(work.join(".cm/claim.json")).unwrap();
         assert!(file.contains("claim-1"), "{left}: {file}");
     }
 }

@@ -25,8 +25,6 @@ pub const UNSENT: &str = ".cm/unsent.json";
 pub const PACKET: &str = ".cm/packet.md";
 const SCHEMA: &str = ".cm/result.schema.json";
 pub const RESULT: &str = ".cm/result.json";
-/// The claim file of the claim a setup ended, kept only to name its card in a stash.
-const ENDED: &str = ".cm/ended.json";
 
 /// The claim a worktree holds: what cm itself knows (the epoch, lane and launch, the reap
 /// paths, main's tip when it claimed, and the caller's word that the repository takes no
@@ -64,11 +62,8 @@ pub enum Place<'a> {
 
 impl ClaimFile {
     pub fn read(dir: &Path) -> Result<Self, Error> {
-        Self::at(&dir.join(CLAIM))
-    }
-
-    fn at(path: &Path) -> Result<Self, Error> {
-        let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        let path = dir.join(CLAIM);
+        let text = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
         crate::strict::from_slice(text.as_bytes())
             .map_err(|e| Error::Input(format!("{}: {e}", path.display())))
     }
@@ -86,34 +81,17 @@ impl ClaimFile {
         }
     }
 
-    /// The folder [`lock`]ed, once its claim file names this claim ([`Self::still`]): a finisher
-    /// reads its result, commits, rebases and takes the commit it reports under it. A later
-    /// claim's setup retires the claim file under the same lock before it moves anything
-    /// ([`check_out`]), so from the moment that setup begins, even one that stops partway, no
-    /// finisher of this claim gets past here.
-    pub fn owned(&self, dir: &Path) -> Result<Folder, Error> {
-        let folder = lock(dir)?;
-        self.still(dir)?;
-        Ok(folder)
-    }
-
-    /// `HEAD`'s commit, read under [`Self::owned`]'s lock, and the claim file read after it still
-    /// this claim's.
+    /// `HEAD`'s commit, while the folder is still this claim's: after each read the claim
+    /// file there, read again, must name this launch, claim and generation.
     pub fn head(&self, dir: &Path) -> Result<Oid, Error> {
         let head = crate::git::head(dir)?;
-        self.still(dir)?;
-        Ok(head)
-    }
-
-    /// The folder's claim file names this launch, claim and generation.
-    fn still(&self, dir: &Path) -> Result<(), Error> {
         match Self::read(dir) {
             Ok(now)
                 if now.launch == self.launch
                     && now.claim == self.claim
                     && now.generation == self.generation =>
             {
-                Ok(())
+                Ok(head)
             }
             Ok(_) | Err(_) => Err(Error::Stale(format!(
                 "{} no longer names claim {} of launch {}: a later claim holds this folder, so cm leaves it as it is",
@@ -372,13 +350,6 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// the claim back, and the folder waits for a person to clean it.
 pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
     let place = file.place()?;
-    // Retired before anything moves, under the setup's lock: from here no finisher of the ended
-    // claim finds its claim file, even if this setup stops before it writes its own.
-    let (claim, ended) = (dir.join(CLAIM), dir.join(ENDED));
-    match std::fs::rename(&claim, &ended) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(&claim, e)),
-        Ok(()) | Err(_) => {}
-    }
     let scratch = matches!(place, Place::Detached { scratch: true, .. });
     for (mark, is_ref, _, end) in IN_PROGRESS {
         if !scratch && marked(dir, mark, *is_ref)?.is_some() {
@@ -390,7 +361,7 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
         Place::Detached { scratch, .. } => *scratch,
     };
     if !here && dirty(dir)? {
-        let ended = ClaimFile::at(&ended).map_or("no claim cm recorded".to_owned(), |f| {
+        let ended = ClaimFile::read(dir).map_or("no claim cm recorded".to_owned(), |f| {
             format!("card {}", f.card)
         });
         let name = format!("cm: left by {ended}, put aside for claim {}", file.claim);
@@ -555,60 +526,6 @@ fn pretty(value: &impl Serialize) -> Result<String, Error> {
     let mut text = serde_json::to_string_pretty(value).map_err(|e| Error::Input(e.to_string()))?;
     text.push('\n');
     Ok(text)
-}
-
-/// The folder's lock, held until the [`Folder`] is dropped. A claim's setup holds it from
-/// retiring the ended claim's file to writing its own, a finisher from its look at the claim
-/// file through one local write and the commit it takes ([`ClaimFile::owned`]), and a cleanup
-/// through its deletes, so none runs inside another. A push or a forge call is outside it and
-/// names its commit. It lives in the worktree's own Git folder, where no checkout or clean
-/// reaches.
-pub fn lock(dir: &Path) -> Result<Folder, Error> {
-    let path = git(
-        dir,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "cm.lock",
-        ],
-    )?;
-    let path = Path::new(&path);
-    let file = std::fs::File::options()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path);
-    let file = file.map_err(|e| Error::io(path, e))?;
-    file.lock().map_err(|e| Error::io(path, e))?;
-    FOLDER.with(|held| *held.borrow_mut() = Some(file));
-    Ok(Folder(std::marker::PhantomData))
-}
-
-thread_local! {
-    /// The folder lock this thread holds. Each Git cm starts meanwhile gets it as its standard
-    /// input ([`crate::git::command`]), so the lock lasts while any of them runs: a cm killed
-    /// while its Git writes leaves the folder locked until that Git ends.
-    static FOLDER: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The folder's lock, held until this is dropped, on the thread that took it: it is not `Send`,
-/// so no `.await` carries it to another thread.
-pub struct Folder(std::marker::PhantomData<std::rc::Rc<()>>);
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        FOLDER.with(|held| held.borrow_mut().take());
-    }
-}
-
-/// The folder lock this thread holds, as a descriptor for a child to keep it with.
-pub fn holding() -> Option<std::fs::File> {
-    FOLDER.with(|held| {
-        held.borrow()
-            .as_ref()
-            .and_then(|file| file.try_clone().ok())
-    })
 }
 
 /// Commits whatever the worker left uncommitted, with `message`. Whether it made one.
@@ -1267,12 +1184,6 @@ pub fn reap(dir: &Path, file: &ClaimFile, clock: impl Fn() -> u64) {
     if file.reap.is_empty() {
         return;
     }
-    // Held through the last delete: no later claim's setup, and so no later worker, comes into
-    // the folder between the look at its claim file and the end of a delete.
-    let _folder = match file.owned(dir) {
-        Ok(folder) => folder,
-        Err(why) => return eprintln!("reap-skipped: {why}"),
-    };
     for path in &file.reap {
         match may_reap(dir, file, path, &clock) {
             Reap::Delete => {
