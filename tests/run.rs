@@ -281,6 +281,11 @@ struct Api {
     notes_fail: bool,
     /// A stall on this card is refused: it is not claimable.
     unstallable: Option<String>,
+    /// Every fault is refused with this code.
+    unfaultable: Option<&'static str>,
+    /// The read token's file, the bearer it held and the token it is renewed to after the first
+    /// card read: the old bearer is refused from then on.
+    renewal: Option<(PathBuf, String, String)>,
 }
 
 fn now() -> u64 {
@@ -343,6 +348,8 @@ impl Api {
                     "pull": "https://forge.example.invalid/o/r/pull/7"}}),
             notes_fail: false,
             unstallable: None,
+            unfaultable: None,
+            renewal: None,
         }
     }
 
@@ -376,7 +383,16 @@ impl Api {
             ),
             ("GET", p) if p.starts_with("/v1/epochs/demo/cards/") => {
                 let card = p.trim_start_matches("/v1/epochs/demo/cards/");
+                if let Some((file, old, new)) = &self.renewal
+                    && req.header("authorization") == Some(old)
+                {
+                    if std::fs::read_to_string(file).unwrap() == *new {
+                        return (401, problem("token_expired", "the token has expired"));
+                    }
+                    std::fs::write(file, new).unwrap();
+                }
                 match self.histories.iter().find(|(c, _)| c == card) {
+                    Some((_, Value::Null)) => (404, problem("no_such_card", "no such card")),
                     Some((_, v)) => (200, v.to_string()),
                     None => (
                         200,
@@ -411,6 +427,10 @@ impl Api {
             ("POST", p) if p.ends_with("/release") => {
                 (200, written(json!({"kind": "released", "card": CARD})))
             }
+            ("POST", p) if p.ends_with("/faults") && self.unfaultable.is_some() => (
+                409,
+                problem(self.unfaultable.unwrap_or_default(), "refused"),
+            ),
             ("POST", p) if p.ends_with("/faults") => {
                 let lane = p.split('/').nth(5).unwrap_or_default().to_owned();
                 self.events.push(
@@ -1994,6 +2014,166 @@ fn a_refused_stall_does_not_stop_the_next() {
         .map(|s| s["card"].clone())
         .collect();
     assert_eq!(cards, [json!("a"), json!("b")]);
+}
+
+/// A card held under a lease that ended `ago` seconds back, on `build`.
+fn lapsed(card: &str, ago: u64) -> Value {
+    let mut held = view(card, "build", work_role(&[]), &[], 1);
+    held["detail"]["standing"] = json!({"kind": "working", "generation": 1, "cut": false,
+        "launch": "l1", "lease_until": now() - ago});
+    held
+}
+
+/// D1: the service keeps an id in the spelling it was given and compares ids without ASCII
+/// case, so starts on `BUILD` count against `build`'s hourly ceiling, and a lane spelt `build-2`
+/// does not.
+#[test]
+fn starts_spelt_in_another_case_count_against_the_hourly_ceiling() {
+    for (spelt, want) in [
+        (["BUILD", "Build"], "build: start 0 for "),
+        (["build-2", "builds"], "build: start 1 for c1"),
+    ] {
+        let w = world();
+        let mut api = Api::plain(json!({"lanes": [lane("build", &["c1"], Some(1), 0, 0)]}));
+        api.events = (0..6)
+            .map(|n| start(n, spelt[n as usize % 2], 60 * (n + 1), &format!("l{n}")))
+            .collect();
+        let (standin, _) = serve(api, &w.path("tokens"));
+        let out = run(&w, &standin.url, &["--no-ship"]);
+        let (stdout, err) = text(&out);
+        assert!(out.status.success(), "{err}");
+        assert!(
+            stdout.lines().any(|l| l == want.trim_end() || l == want),
+            "{spelt:?}: {stdout}"
+        );
+    }
+}
+
+/// D1: a claim whose launch is spelt otherwise than its start ends the walk, a fault filed on
+/// `BUILD` answers `build`'s starts, and the script lane spelt `SHIP` is still the script lane.
+#[test]
+fn launches_lanes_and_cards_are_joined_as_the_service_compares_them() {
+    let w = world();
+    let mut api = dead_lane();
+    api.events.push(claim(4, 1, "L3", "c9"));
+    let (standin, _) = serve(api, &w.path("tokens"));
+    assert!(run(&w, &standin.url, &["--no-ship"]).status.success());
+    assert!(posted(&standin, "/faults").is_empty(), "a claimed start");
+    let mut api = dead_lane();
+    api.events.push(fault(4, 2, "BUILD"));
+    api.demand = json!({"lanes": [lane("build", &[], Some(1), 0, 0),
+        lane("SHIP", &[CARD], Some(1), 0, 0)]});
+    let (standin, _) = serve(api, &w.path("tokens"));
+    let out = run(&w, &standin.url, &["--no-ship"]);
+    assert!(posted(&standin, "/faults").is_empty(), "a fault on BUILD");
+    assert!(!text(&out).0.contains("SHIP: start"), "{:?}", text(&out));
+    let mut api = Api::plain(json!({"lanes": [lane("build", &["held"], Some(1), 0, 0)]}));
+    api.histories
+        .push(("held".to_owned(), lapsed("held", 3 * 60 * 60)));
+    api.events = vec![claim(1, OLD + 60, "l1", "HELD")];
+    let (standin, _) = serve(api, &w.path("tokens"));
+    assert!(run(&w, &standin.url, &["--no-ship"]).status.success());
+    assert!(
+        posted(&standin, "/stalls").is_empty(),
+        "a lease three hours gone"
+    );
+}
+
+/// D4: a held card whose own history, read after the events, shows a write today (a claim and
+/// a release since) is no stall; one whose newest write is old is.
+#[test]
+fn a_write_in_the_cards_own_history_holds_its_stall_back() {
+    for (ago, stalled) in [(60, false), (OLD, true)] {
+        let w = world();
+        let mut api = Api::plain(json!({"lanes": [lane("build", &["held"], Some(1), 0, 0)]}));
+        let mut held = view("held", "build", work_role(&[]), &[], 1);
+        held["history"] = json!([
+            write(1, OLD + 120, "create"),
+            claim(2, ago + 30, "l2", "held"),
+            write(3, ago, "release")
+        ]);
+        api.histories.push(("held".to_owned(), held));
+        api.events = vec![claim(1, OLD + 60, "l1", "held")];
+        let (standin, _) = serve(api, &w.path("tokens"));
+        assert!(run(&w, &standin.url, &["--no-ship"]).status.success());
+        assert_eq!(
+            posted(&standin, "/stalls").len(),
+            usize::from(stalled),
+            "{ago}"
+        );
+    }
+}
+
+/// D3: each card read loads the read token as it is then, so one renewed between two reads,
+/// the old one expired, is the one the second read sends.
+#[test]
+fn a_read_token_renewed_between_two_card_reads_is_the_one_sent() {
+    let w = world();
+    let mut api = Api::plain(json!({"lanes": [lane("build", &["a", "b"], Some(2), 0, 0)]}));
+    api.histories = vec![
+        ("a".to_owned(), lapsed("a", OLD)),
+        ("b".to_owned(), lapsed("b", OLD)),
+    ];
+    api.events = vec![claim(1, OLD + 60, "l1", "a"), claim(2, OLD + 60, "l2", "b")];
+    let (standin, state) = serve(api, &w.path("tokens"));
+    let file = w.path("tokens/demo/read.jwt");
+    let old = std::fs::read_to_string(&file).unwrap();
+    let key = w.path("tokens/signing.pem");
+    let args = [
+        "--epoch", "demo", "token", "mint", "--scope", "read", "--for", "2h", "--key",
+    ];
+    let out = cm(
+        "http://127.0.0.1:1",
+        &w.path("tokens"),
+        &[&args[..], &[key.to_str().unwrap()]].concat(),
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let new = std::fs::read_to_string(&file).unwrap();
+    assert_ne!(old, new);
+    std::fs::write(&file, &old).unwrap();
+    state.lock().unwrap().renewal = Some((file, format!("Bearer {}", old.trim()), new));
+    let out = run(&w, &standin.url, &["--no-ship"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(posted(&standin, "/stalls").len(), 2);
+}
+
+/// D2: a refusal about the whole epoch fails the duty and the pass, the other duties still
+/// running; one about one lane or card leaves the duty to go on.
+#[test]
+fn a_refusal_for_the_epoch_fails_the_duty_and_one_for_a_card_does_not() {
+    let w = world();
+    let mut api = dead_lane();
+    api.unfaultable = Some("epoch_closed");
+    let (standin, _) = serve(api, &w.path("tokens"));
+    let out = run(&w, &standin.url, &["--no-ship"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains("these failed: faults\n"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(standin.requests().iter().any(|r| r.path == "/v1/copies"));
+    let mut api = dead_lane();
+    api.unfaultable = Some("no_such_lane");
+    let (standin, _) = serve(api, &w.path("tokens"));
+    assert!(run(&w, &standin.url, &["--no-ship"]).status.success());
+    let mut api = Api::plain(json!({"lanes": [lane("build", &["gone", "held"], Some(2), 0, 0)]}));
+    api.histories = vec![
+        ("gone".to_owned(), Value::Null),
+        ("held".to_owned(), lapsed("held", OLD)),
+    ];
+    api.events = vec![
+        claim(1, OLD + 60, "l1", "gone"),
+        claim(2, OLD + 60, "l2", "held"),
+    ];
+    let (standin, _) = serve(api, &w.path("tokens"));
+    let out = run(&w, &standin.url, &["--no-ship"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let cards: Vec<Value> = posted(&standin, "/stalls")
+        .iter()
+        .map(|s| s["card"].clone())
+        .collect();
+    assert_eq!(cards, [json!("held")]);
 }
 
 #[test]

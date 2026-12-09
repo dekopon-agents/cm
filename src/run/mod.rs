@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
-use crate::id::Id;
+use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::work::{self, Held, Report, Signer};
 use ship::End;
@@ -113,9 +113,9 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
     if let Err(error) = copy(ctx, epoch).await {
         fail("copy", error);
     }
-    let ship = lanes.iter().find(|l| l.lane == SHIP);
+    let ship = lanes.iter().find(|l| same(&l.lane, SHIP));
     let room = ship.is_some_and(|l| l.capacity_left.unwrap_or(0) >= 1)
-        && !faulted.iter().any(|l| l == SHIP);
+        && !faulted.iter().any(|l| same(l, SHIP));
     match (args.no_ship, &args.checkout, &demand, ship) {
         (true, _, _, _) => {}
         (false, None, _, _) => println!("no --checkout: the pass works no script lane"),
@@ -145,9 +145,9 @@ fn started_on<'a>(
     events: &'a [types::Logged],
     lane: &'a str,
 ) -> impl DoubleEndedIterator<Item = &'a types::Logged> {
-    events
-        .iter()
-        .filter(move |e| e.verb == types::VerbWord::Start && e.lane.as_deref() == Some(lane))
+    events.iter().filter(move |e| {
+        e.verb == types::VerbWord::Start && e.lane.as_deref().is_some_and(|l| same(l, lane))
+    })
 }
 
 /// Duty 1: per model lane, how many workers to start and for which cards: the smaller of the
@@ -161,7 +161,7 @@ fn starts(
     now: u64,
 ) -> Result<(), Error> {
     for lane in lanes {
-        let Some(left) = lane.capacity_left.filter(|_| lane.lane != SHIP) else {
+        let Some(left) = lane.capacity_left.filter(|_| !same(&lane.lane, SHIP)) else {
             continue;
         };
         let hour = events.map_or(CEILING, |events| {
@@ -198,18 +198,24 @@ fn starts(
     Ok(())
 }
 
-/// One lane's or one card's write: a refusal is about that one, so it is printed and the
-/// duty goes on to the next. Whether it was written.
-fn alone<T: serde::Serialize>(
-    ctx: &Ctx,
-    what: &str,
-    sent: Result<T, Error>,
-) -> Result<bool, Error> {
+/// One lane's or one card's call: a refusal about that one is printed and the duty goes on to
+/// the next; one about the whole epoch fails the duty. Its answer, if it had one.
+fn alone<T>(what: &str, sent: Result<T, Error>) -> Result<Option<T>, Error> {
+    use types::ProblemPlainCode as Code;
+    let whole = |problem: &types::Problem| {
+        let codes = [
+            Code::EpochClosed,
+            Code::NoSuchEpoch,
+            Code::WrongEpoch,
+            Code::WrongScope,
+        ];
+        matches!(problem, types::Problem::Plain(p) if codes.contains(&p.code))
+    };
     match sent {
-        Ok(written) => ctx.answer(&written).map(|()| true),
-        Err(Error::Refused(problem)) => {
+        Ok(answer) => Ok(Some(answer)),
+        Err(Error::Refused(problem)) if !whole(&problem) => {
             eprintln!("cm run: {what}: refused {problem}");
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error),
     }
@@ -237,13 +243,16 @@ async fn faults(
     for lane in lanes.iter().filter(|l| l.capacity_left.is_some()) {
         let since = events.iter().rposition(|e| match &e.event {
             Some(types::EventView::FileView(file)) => matches!(&file.filing,
-                types::FilingView::FaultFiling(f) if f.lane == lane.lane),
+                types::FilingView::FaultFiling(f) if same(&f.lane, &lane.lane)),
             _ => false,
         });
         let after = &events[since.map_or(0, |at| at + 1)..];
         let unclaimed = started_on(after, &lane.lane)
             .rev()
-            .take_while(|e| !e.launch.as_deref().is_some_and(|l| claimed.contains(&l)))
+            .take_while(|e| {
+                let launch = e.launch.as_deref().unwrap_or_default();
+                !claimed.iter().any(|c| same(c, launch))
+            })
             .filter(|e| now.saturating_sub(e.at) >= CLAIM)
             .count();
         if unclaimed < DEAD {
@@ -262,7 +271,8 @@ async fn faults(
             &lane.lane,
             &body
         );
-        if alone(ctx, &format!("the fault on {}", lane.lane), sent)? {
+        if let Some(written) = alone(&format!("the fault on {}", lane.lane), sent)? {
+            ctx.answer(&written)?;
             faulted.push(lane.lane.clone());
         }
     }
@@ -272,8 +282,10 @@ async fn faults(
 /// Duty 5: a claimable card that has sat on a lane, taken by nobody, past the age limit files
 /// one bug card on `owner`. It has been claimable since the epoch's newest write, or since its
 /// lapsed lease ended if that is later: with no write since, the epoch is the one the demand
-/// read. It cannot file a false stall, and it cannot see one stuck lane in an otherwise busy
-/// epoch. A person's lane, and a lane this pass faulted, are never stalled.
+/// read. A card that was held is read, and a write in its history newer than the events counts
+/// too. A claim and release after the last read cannot be seen: the stall's write carries no
+/// age the service checks. It cannot see one stuck lane in an otherwise busy epoch. A person's
+/// lane, and a lane this pass faulted, are never stalled.
 async fn stalls(
     ctx: &Ctx,
     epoch: &Id,
@@ -296,13 +308,20 @@ async fn stalls(
         .collect();
     let worked = lanes
         .iter()
-        .filter(|l| l.capacity_left.is_some() && !faulted.contains(&l.lane));
-    let read = with(epoch, "read")?;
+        .filter(|l| l.capacity_left.is_some() && !faulted.iter().any(|f| same(f, &l.lane)));
     for lane in worked {
         for card in &lane.claimable {
             let mut since = newest;
-            if held.contains(&card.as_str()) {
-                let view = call!(read, get_card, epoch.as_str(), card)?;
+            if held.iter().any(|h| same(h, card)) {
+                let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card);
+                let Some(view) = alone(&format!("the card {card}"), view)? else {
+                    continue;
+                };
+                let wrote = view
+                    .history
+                    .iter()
+                    .filter(|e| e.verb != types::VerbWord::Start);
+                since = since.max(wrote.map(|e| e.at).max().unwrap_or(0));
                 if let types::StateView::ClaimView(claim) = &view.detail.standing {
                     since = since.max(claim.lease_until.unwrap_or(0));
                 }
@@ -325,7 +344,9 @@ async fn stalls(
                 &lane.lane,
                 &body
             );
-            alone(ctx, &format!("the stall of {card}"), sent)?;
+            if let Some(written) = alone(&format!("the stall of {card}"), sent)? {
+                ctx.answer(&written)?;
+            }
         }
     }
     Ok(())

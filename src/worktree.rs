@@ -102,6 +102,15 @@ impl ClaimFile {
         }
     }
 
+    /// The folder [`lock`]ed, once its claim file names this claim: a finisher reads its result,
+    /// commits and rebases under it, so no later claim's setup, and so no later worker, comes
+    /// between that look and the write.
+    pub fn owned(&self, dir: &Path) -> Result<std::fs::File, Error> {
+        let folder = lock(dir)?;
+        self.head(dir)?;
+        Ok(folder)
+    }
+
     /// Where the card's kind puts the worktree: a work card on its target's branch, or at
     /// main's tip with `--direct`; a preflight at the target's base; a review or ship card at
     /// the head it judges; a bug card at main's tip.
@@ -526,6 +535,31 @@ fn pretty(value: &impl Serialize) -> Result<String, Error> {
     let mut text = serde_json::to_string_pretty(value).map_err(|e| Error::Input(e.to_string()))?;
     text.push('\n');
     Ok(text)
+}
+
+/// The folder's lock, held until the file is dropped. A claim's setup holds it from its checkout
+/// to its claim file, and a finisher from its look at the claim file through one local write
+/// ([`ClaimFile::owned`]), so neither runs inside the other. A push or a forge call is outside
+/// it and names its commit. It lives in the worktree's own Git folder, where no checkout or
+/// clean reaches.
+pub fn lock(dir: &Path) -> Result<std::fs::File, Error> {
+    let path = git(
+        dir,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "cm.lock",
+        ],
+    )?;
+    let path = Path::new(&path);
+    let file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path);
+    let file = file.map_err(|e| Error::io(path, e))?;
+    file.lock().map_err(|e| Error::io(path, e))?;
+    Ok(file)
 }
 
 /// Commits whatever the worker left uncommitted, with `message`. Whether it made one.

@@ -11,8 +11,14 @@ pub struct Id(String);
 
 impl PartialEq for Id {
     fn eq(&self, other: &Self) -> bool {
-        self.0.eq_ignore_ascii_case(&other.0)
+        same(&self.0, &other.0)
     }
+}
+
+/// Whether two spellings name one id, as the API compares them: for an id the API sends as
+/// text, which it keeps in the spelling it was given.
+pub fn same(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 impl TryFrom<String> for Id {

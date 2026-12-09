@@ -480,8 +480,11 @@ async fn take(ctx: &Ctx, args: ClaimArgs, kept: fn(&Error) -> bool) -> Result<bo
         let set_up = match laid {
             true => Ok(()),
             false => handed(packet, hash, "the claim's packet")
-                .and_then(|()| worktree::check_out(dir, &file))
-                .and_then(|()| worktree::lay_out(dir, &file, packet)),
+                .and_then(|()| worktree::lock(dir))
+                .and_then(|_folder| {
+                    worktree::check_out(dir, &file)?;
+                    worktree::lay_out(dir, &file, packet)
+                }),
         };
         if let Err(error) = set_up {
             eprintln!(
@@ -696,7 +699,7 @@ fn worked(
             let name = target.branch.as_str();
             crate::git::resets_push_urls(dir)?;
             let repo = worktree::forge_repo(dir)?;
-            worktree::commit_all(dir, summary)?;
+            committed(dir, file, summary)?;
             let head = file.head(dir)?;
             let tip = crate::git::main_tip(dir)?;
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
@@ -720,7 +723,7 @@ fn worked(
         }
         Place::Detached { commit, .. } => {
             worktree::direct_destination(dir)?;
-            worktree::commit_all(dir, summary)?;
+            committed(dir, file, summary)?;
             if file.head(dir)? == commit {
                 return Err(Error::Input(
                     "the worktree has no commit beyond origin/main to submit".to_owned(),
@@ -733,6 +736,14 @@ fn worked(
             Ok((commit_revision(pushed.to_string()), files, Some(pushed)))
         }
     }
+}
+
+/// Commits what the worker left, while the folder is this claim's ([`ClaimFile::owned`]). A
+/// push after it names the commit, so a later claim that takes the folder meanwhile has
+/// nothing of its own pushed.
+fn committed(dir: &Path, file: &ClaimFile, summary: &str) -> Result<bool, Error> {
+    let _folder = file.owned(dir)?;
+    worktree::commit_all(dir, summary)
 }
 
 /// Text `cm` puts on the public forge (a commit message, a pull request's title and body) never
@@ -802,6 +813,7 @@ fn push_to_main(
                 finishing(dir, file, &head, args)
             )).into());
         }
+        let folder = file.owned(dir)?;
         git(
             dir,
             &[
@@ -819,6 +831,7 @@ fn push_to_main(
                 "{error}\nthe rebase onto main's {tip} stopped: finish it with Git (`git rebase --continue` or `git rebase --abort`), then submit again"
             ))
         })?;
+        drop(folder);
         let head = file.head(dir)?;
         if head == tip {
             return Err(Error::Input(format!(
@@ -1255,7 +1268,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let kind = file.card_kind;
     let held = Held::Worktree {
         dir: dir.clone(),
-        file: Box::new(file),
+        file: Box::new(file.clone()),
     };
     let (ran, usage) = match ran {
         Ok(ran) => ran,
@@ -1265,7 +1278,11 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }
     };
     let outcome = match ran {
-        Ran::Exited(status) if status.success() => harness::said(&dir, kind),
+        // A later claim may hold the folder by now: its worker's result is never read as this one's.
+        Ran::Exited(status) if status.success() => match file.owned(&dir) {
+            Ok(_folder) => harness::said(&dir, kind),
+            Err(stale) => return stopped(&held, stale, usage).await,
+        },
         Ran::Exited(status) => Outcome::Release(format!("the worker's command failed: {status}")),
         Ran::Cut => Outcome::Release(
             "the claim's lease had ten minutes left, so cm killed the worker's command".to_owned(),
