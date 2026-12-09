@@ -4021,7 +4021,9 @@ fn a_restore_is_sent_once() {
 /// Design B, narrowed by ruling 156's check: a `git am`, a `git rebase --apply` or a
 /// cherry-pick left stopped by an ended claim gets its one ordinary ending. A `git am` and a
 /// `git rebase --apply` share `rebase-apply`, and only the first marks it `applying`, which
-/// selects `git am --abort`; a submit in either names the command that ends it.
+/// selects `git am --abort`; a submit in either names the command that ends it. A `git
+/// rebase --apply` gets `git rebase --abort`, which puts back the edits it stashed itself, so
+/// setup's stash keeps them; `git am --abort` would drop them.
 #[test]
 fn an_am_or_a_cherry_pick_an_ended_claim_left_is_ended_before_the_next_claim() {
     for (left, ends) in [
@@ -4039,7 +4041,11 @@ fn an_am_or_a_cherry_pick_an_ended_claim_left_is_ended_before_the_next_claim() {
         local(&work, &[("src.txt", "card one\n")], "card one's work");
         let args = match left {
             "am" => vec!["am", "-q", patch.to_str().unwrap()],
-            "rebase --apply" => vec!["rebase", "--apply", side.as_str()],
+            "rebase --apply" => {
+                std::fs::write(work.join("rules/r.md"), "card one's edit\n").unwrap();
+                let autostash = "rebase.autoStash=true";
+                vec!["-c", autostash, "rebase", "--apply", side.as_str()]
+            }
             _ => vec!["cherry-pick", side.as_str()],
         };
         let stopped = std::process::Command::new("git")
@@ -4058,6 +4064,11 @@ fn an_am_or_a_cherry_pick_an_ended_claim_left_is_ended_before_the_next_claim() {
         assert_eq!(sh(&work, &["rev-parse", "HEAD"]), tip, "{left}");
         assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{left}");
         assert!(!marked(&work, "rebase-apply"), "{left}");
+        let stashes = sh(&work, &["stash", "list"]).lines().count();
+        assert_eq!(stashes, usize::from(left == "rebase --apply"), "{left}");
+        if left == "rebase --apply" {
+            assert!(sh(&work, &["stash", "show", "-p"]).contains("card one's edit"));
+        }
     }
 }
 
