@@ -482,7 +482,7 @@ pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::io(&result, e)),
     }?;
-    // Last, since a repeated answer skips the setup when this file names its claim.
+    // Last, since a claim skips the setup when this file names it.
     put(CLAIM, pretty(file)?)
 }
 

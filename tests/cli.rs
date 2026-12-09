@@ -896,23 +896,27 @@ fn a_reused_worktree_keeps_the_card_branch_and_its_unpushed_commits() {
         &["push", "-q", "origin", "HEAD:refs/heads/card/demo/card-1"],
     );
     sh(&work, &["checkout", "-q", "--detach", "main"]);
-    let out = claim_work(&api, &tokens, &work, &[]);
+    let mut reply = work_reply(&base, "card/demo/card-1");
+    reply["claim"] = json!("claim-2");
+    let later = work_api_replying(reply, None);
+    let out = claim_work(&later, &tokens, &work, &[]);
     assert!(
         !out.status.success(),
         "a branch that cannot fast-forward is not reset"
     );
     assert!(
-        text(&out).1.contains("claim claim-1 of launch launch-1"),
+        text(&out).1.contains("claim claim-2 of launch launch-1"),
         "{:?}",
         text(&out)
     );
     assert_eq!(sh(&work, &["rev-parse", "card/demo/card-1"]), earlier);
     assert!(
-        api.requests()
+        later
+            .requests()
             .last()
             .unwrap()
             .path
-            .ends_with("/claims/claim-1/release")
+            .ends_with("/claims/claim-2/release")
     );
 }
 
@@ -2312,7 +2316,10 @@ fn an_earlier_submit_leaves_a_later_claim_on_the_folder_alone() {
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+        let (api, work, tokens, base) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
+        let mut reply = work_reply(&base, "card/demo/card-1");
+        reply["claim"] = json!("claim-2");
+        let later = work_api_replying(reply, None);
         let w = work.to_str().unwrap();
         let mark = dir.path().join("marks");
         std::fs::create_dir_all(&mark).unwrap();
@@ -2354,7 +2361,7 @@ fn an_earlier_submit_leaves_a_later_claim_on_the_folder_alone() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let b = cm(
-            &api.url,
+            &later.url,
             &tokens,
             &[
                 "--epoch",
@@ -2390,7 +2397,7 @@ fn an_earlier_submit_leaves_a_later_claim_on_the_folder_alone() {
             assert_eq!(origin_main(&work), main, "{what}: B's work was pushed");
         }
         let note = cm(
-            &api.url,
+            &later.url,
             &tokens,
             &[
                 "note",
@@ -2836,71 +2843,123 @@ fn a_new_branch_starts_at_the_target_base_and_main_tip_stays_the_floor() {
     }
 }
 
-/// Case table 13, Ls4: a repeated answer for the claim the folder already holds moves nothing
-/// in Git and removes no result, so a worker's commits and its result stay where they are.
+/// Case table 13, Ls4, and R18-1: an answer for the claim the folder already holds moves
+/// nothing in Git and removes no result, so a worker's commits and its result stay where they
+/// are. Repeated, or not: the first of two runs of one launch may answer last.
 #[test]
-fn a_repeated_claim_the_folder_holds_moves_nothing() {
+fn an_answer_for_the_claim_the_folder_holds_moves_nothing() {
+    for repeated in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(
+            dir.path(),
+            &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+        );
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let api = work_api(&base);
+        let out = claim_work(&api, &tokens, &work, &["--direct"]);
+        assert!(out.status.success(), "{:?}", text(&out));
+        let worked = local(
+            &work,
+            &[("rules/r.md", "a rule, edited\n")],
+            "the card's work",
+        );
+        std::fs::write(work.join(".cm/result.json"), r#"{"summary": "done"}"#).unwrap();
+        let mut reply = work_reply(&base, "card/demo/card-1");
+        reply["repeated"] = json!(repeated);
+        let again = work_api_replying(reply, None);
+        let out = claim_work(&again, &tokens, &work, &["--direct"]);
+        assert!(out.status.success(), "{repeated}: {:?}", text(&out));
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), worked, "{repeated}");
+        assert!(work.join(".cm/result.json").exists(), "{repeated}");
+        assert_eq!(
+            again.requests().len(),
+            1,
+            "{repeated}: nothing was given back"
+        );
+    }
+}
+
+/// R16-1 and N2: a layout cut short at any of its steps (the packet, the schema, or the
+/// removal of an earlier claim's result) leaves no claim file naming the claim, so the same
+/// launch's repeated answer lays the folder out whole, and never counts that result for this one.
+#[test]
+fn a_layout_cut_short_is_laid_out_whole_on_the_repeated_answer() {
+    for blocked in [".cm/packet.md", ".cm/result.schema.json", ".cm/result.json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(
+            dir.path(),
+            &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+        );
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        let exclude = work.join(sh(&work, &["rev-parse", "--git-path", "info/exclude"]));
+        std::fs::write(&exclude, ".cm/\n").unwrap();
+        std::fs::create_dir_all(work.join(".cm")).unwrap();
+        std::fs::write(
+            work.join(".cm/result.json"),
+            r#"{"summary": "an earlier card's"}"#,
+        )
+        .unwrap();
+        if blocked == ".cm/result.json" {
+            std::fs::remove_file(work.join(blocked)).unwrap();
+        }
+        std::fs::create_dir_all(work.join(blocked).join("in-the-way")).unwrap();
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let mut reply = work_reply(&base, "card/demo/card-1");
+        reply["repeated"] = json!(true);
+        let api = work_api_replying(reply, None);
+        let out = claim_work(&api, &tokens, &work, &["--direct"]);
+        assert!(!out.status.success(), "{blocked} is in the way");
+        assert!(
+            !work.join(".cm/claim.json").exists(),
+            "the claim file is written before {blocked}"
+        );
+        std::fs::remove_dir_all(work.join(blocked)).unwrap();
+        let out = claim_work(&api, &tokens, &work, &["--direct"]);
+        assert!(out.status.success(), "{blocked}: {:?}", text(&out));
+        assert!(
+            !work.join(".cm/result.json").exists(),
+            "{blocked}: an earlier claim's result is left for this one"
+        );
+        for laid in [".cm/packet.md", ".cm/result.schema.json", ".cm/claim.json"] {
+            assert!(work.join(laid).is_file(), "{blocked}: {laid}");
+        }
+    }
+}
+
+/// R18-2: the API compares launch ids without regard to case, and so does a report against
+/// the folder's file, so the id a repeat of the claim in another case prints is taken. Another
+/// launch is still refused.
+#[test]
+fn a_launch_id_is_compared_without_regard_to_case() {
     let dir = tempfile::tempdir().unwrap();
-    let work = repository(
-        dir.path(),
-        &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
-    );
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
     let base = sh(&work, &["rev-parse", "HEAD"]);
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "work", Some("lane-a"));
     let api = work_api(&base);
     let out = claim_work(&api, &tokens, &work, &["--direct"]);
     assert!(out.status.success(), "{:?}", text(&out));
-    let worked = local(
-        &work,
-        &[("rules/r.md", "a rule, edited\n")],
-        "the card's work",
-    );
-    std::fs::write(work.join(".cm/result.json"), r#"{"summary": "done"}"#).unwrap();
-    let mut reply = work_reply(&base, "card/demo/card-1");
-    reply["repeated"] = json!(true);
-    let again = work_api_replying(reply, None);
-    let out = claim_work(&again, &tokens, &work, &["--direct"]);
+    let w = work.to_str().unwrap();
+    let release = |launch: &str| {
+        let args = [
+            "release",
+            "--worktree",
+            w,
+            "--launch",
+            launch,
+            "--reason",
+            "given back",
+        ];
+        cm(&api.url, &tokens, &args)
+    };
+    let out = release("launch-2");
+    assert!(text(&out).1.starts_with("stale:"), "{:?}", text(&out));
+    let out = release("LAUNCH-1");
     assert!(out.status.success(), "{:?}", text(&out));
-    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), worked);
-    assert!(work.join(".cm/result.json").exists());
-    assert_eq!(again.requests().len(), 1, "nothing was given back");
-}
-
-/// R16-1: a layout cut short between its writes (here at the schema) leaves no claim file
-/// naming the claim, so the same launch's repeated answer lays the folder out whole: the
-/// schema is written and an earlier claim's result is removed, never counted for this one.
-#[test]
-fn a_layout_cut_short_is_laid_out_whole_on_the_repeated_answer() {
-    let dir = tempfile::tempdir().unwrap();
-    let work = repository(
-        dir.path(),
-        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
-    );
-    let base = sh(&work, &["rev-parse", "HEAD"]);
-    let exclude = work.join(sh(&work, &["rev-parse", "--git-path", "info/exclude"]));
-    std::fs::write(&exclude, ".cm/\n").unwrap();
-    std::fs::create_dir_all(work.join(".cm/result.schema.json")).unwrap();
-    std::fs::write(
-        work.join(".cm/result.json"),
-        r#"{"summary": "an earlier card's"}"#,
-    )
-    .unwrap();
-    let tokens = dir.path().join("tokens");
-    token(&tokens, "demo", "work", Some("lane-a"));
-    let mut reply = work_reply(&base, "card/demo/card-1");
-    reply["repeated"] = json!(true);
-    let api = work_api_replying(reply, None);
-    let out = claim_work(&api, &tokens, &work, &["--direct"]);
-    assert!(!out.status.success(), "the schema's write fails");
-    std::fs::remove_dir(work.join(".cm/result.schema.json")).unwrap();
-    let out = claim_work(&api, &tokens, &work, &["--direct"]);
-    assert!(out.status.success(), "{:?}", text(&out));
-    assert!(
-        !work.join(".cm/result.json").exists(),
-        "an earlier claim's result is left for this one"
-    );
-    assert!(work.join(".cm/result.schema.json").is_file());
+    assert_eq!(api.requests().len(), 2, "the claim and its release");
 }
 
 /// R16-2: the API took the claim while main was at M1 and cm died before writing the file;

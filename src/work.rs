@@ -284,7 +284,8 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
             judges: claimed.judges.clone(),
             pins: claimed.pins.clone(),
         };
-        let set_up = match claimed.repeated && laid {
+        // Laid out for this claim already, so a worker may be in it: never set up again.
+        let set_up = match laid {
             true => Ok(()),
             false => worktree::check_out(dir, &file).and_then(|()| {
                 worktree::lay_out(dir, &file, claimed.packet.as_deref().unwrap_or_default())
