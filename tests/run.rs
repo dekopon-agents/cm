@@ -986,6 +986,19 @@ fn an_enqueue_refused_by_what_happened_meanwhile_ends_as_the_read_says() {
     }
 }
 
+/// A1's step 8: the read after a failed enqueue shows nothing decisive, so the pass asks and
+/// makes no second write.
+#[test]
+fn an_enqueue_that_fails_with_nothing_decisive_after_it_asks() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    c[0].1 = vec![ok(pr(&w.r))];
+    c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
+    let s = ship(&w, &[], &calls(&c));
+    s.asked("the enqueue failed");
+    assert_eq!(w.count(&enqueue(&w.r)), 1);
+}
+
 /// S8.4: a read after a failed enqueue is refused for the login.
 #[test]
 fn a_401_on_the_read_after_a_failed_enqueue_gives_the_claim_back() {
