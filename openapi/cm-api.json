@@ -366,7 +366,7 @@
       },
       "ClaimReply_Claimed": {
         "additionalProperties": false,
-        "description": "A claim: its id, which makes the caller its holder and is returned nowhere else,\nand the packet. `card_kind` is what the claimed card is. `lease_until` is none on a\nlane a person works. `judges` is what the submission a review or ship gate card judges\nwas made at: for a pull request its patch id, head commit and address. `target` is\nwhere the work goes, none for a lane's bug card, which has no work card: a worker's\nmachinery and a script take the repository and branch from it, never from a result.",
+        "description": "A claim: its id, which makes the caller its holder and is returned nowhere else,\nand the packet with `hash`, the SHA-256 of its text, which names the claim in a packet\nfault and which a later read of the packet must give again. `card_kind` is what the claimed card is. `lease_until` is none on a\nlane a person works. `judges` is what the submission a review or ship gate card judges\nwas made at: for a pull request its patch id, head commit and address. `target` is\nwhere the work goes, none for a lane's bug card, which has no work card: a worker's\nmachinery and a script take the repository and branch from it, never from a result.",
         "properties": {
           "card": {
             "type": "string"
@@ -380,6 +380,9 @@
           "generation": {
             "format": "uint64",
             "type": "integer"
+          },
+          "hash": {
+            "type": "string"
           },
           "judges": {
             "$ref": "#/components/schemas/RevisionBody"
@@ -1615,6 +1618,7 @@
       },
       "ForceBody_ForceCancel": {
         "additionalProperties": false,
+        "description": "`lineage` is the epoch's lineage as the card's view showed it: a cancel read before a\nrestore is stale.",
         "properties": {
           "dependents": {
             "$ref": "#/components/schemas/DependentsWord"
@@ -1626,6 +1630,9 @@
             "example": "cancel",
             "type": "string"
           },
+          "lineage": {
+            "type": "string"
+          },
           "reason": {
             "type": "string"
           }
@@ -1633,14 +1640,15 @@
         "required": [
           "form",
           "reason",
-          "dependents"
+          "dependents",
+          "lineage"
         ],
         "title": "ForceBody_ForceCancel",
         "type": "object"
       },
       "ForceBody_ForceRelease": {
         "additionalProperties": false,
-        "description": "`lineage` and `generation` are the epoch's lineage and the card's generation as the\ncard's view showed them: a release read before a restore, or before the card was\nclaimed again, is stale.",
+        "description": "`lineage`, `generation` and `submissions` are the epoch's lineage and the card's\ngeneration and count of submissions as the card's view showed them: a release read\nbefore a restore, before the card was claimed again, or before its claim submitted,\nis stale.",
         "properties": {
           "form": {
             "enum": [
@@ -1658,13 +1666,18 @@
           },
           "reason": {
             "type": "string"
+          },
+          "submissions": {
+            "format": "uint32",
+            "type": "integer"
           }
         },
         "required": [
           "form",
           "reason",
           "lineage",
-          "generation"
+          "generation",
+          "submissions"
         ],
         "title": "ForceBody_ForceRelease",
         "type": "object"
@@ -1701,7 +1714,7 @@
       },
       "ForceBody_ForceShip": {
         "additionalProperties": false,
-        "description": "A forced ship: a gate card's verdict, a bug card's result, or neither, each left out\nwhere the card takes none and refused where it is wrong.",
+        "description": "A forced ship: a gate card's verdict, a bug card's result, or neither, each left out\nwhere the card takes none and refused where it is wrong. `lineage`, `generation` and\n`submissions` are as a release reads them, and a ship read before any of them moved\nis stale.",
         "properties": {
           "form": {
             "enum": [
@@ -1710,11 +1723,22 @@
             "example": "ship",
             "type": "string"
           },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
           "reason": {
             "type": "string"
           },
           "result": {
             "$ref": "#/components/schemas/RemedyWord"
+          },
+          "submissions": {
+            "format": "uint32",
+            "type": "integer"
           },
           "verdict": {
             "$ref": "#/components/schemas/VerdictWord"
@@ -1722,7 +1746,10 @@
         },
         "required": [
           "form",
-          "reason"
+          "reason",
+          "lineage",
+          "generation",
+          "submissions"
         ],
         "title": "ForceBody_ForceShip",
         "type": "object"
@@ -2301,8 +2328,11 @@
       },
       "Packet": {
         "additionalProperties": false,
-        "description": "The packet a claim was handed, the bytes kept when it was compiled, and the revisions\nof the card files it holds. None on a lane with no recipe.",
+        "description": "The packet a claim was handed, the bytes kept when it was compiled, `hash`, the\nSHA-256 of its text, and the revisions of the card files it holds. None on a lane with\nno recipe.",
         "properties": {
+          "hash": {
+            "type": "string"
+          },
           "packet": {
             "type": "string"
           },
@@ -3793,7 +3823,7 @@
       },
       "SelectorBody_ByClaim": {
         "additionalProperties": false,
-        "description": "One claim's packet: the claim's epoch and id, the epoch's lineage as a view of it\nshowed it, and the SHA-256 of the packet's text, 64 hex characters. A lineage that is\nnot the epoch's now is `stale_edit`; a claim handed another packet, or none, is\n`other_packet`.",
+        "description": "One claim's packet: the claim's epoch, its card and generation, the epoch's lineage as\na view of it showed it, and the SHA-256 of the packet's text, 64 hex characters, as\nthe claim's reply or its packet's read gives it in `hash`. A lineage that is not the\nepoch's now is `stale_edit`; no claim of that card and generation is\n`no_such_claim`; a claim handed another packet, or none, is `other_packet`.",
         "properties": {
           "by": {
             "enum": [
@@ -3802,11 +3832,15 @@
             "example": "claim",
             "type": "string"
           },
-          "claim": {
+          "card": {
             "type": "string"
           },
           "epoch": {
             "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
           },
           "lineage": {
             "type": "string"
@@ -3818,7 +3852,8 @@
         "required": [
           "by",
           "epoch",
-          "claim",
+          "card",
+          "generation",
           "lineage",
           "packet"
         ],
@@ -5014,7 +5049,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The packet of a card's claim of that generation. A `work` token names that claim in\n`claim`.",
+        "summary": "The packet of a card's claim of that generation. A `work` token names that claim in\n`claim`. After a restore a card and generation can name another claim than the one\na reader read: one holding the `hash` its claim's reply or a touched claim gave\nreads its own packet only when this `hash` is that one.",
         "tags": [
           "Read"
         ]
@@ -5140,7 +5175,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Release, ship, cancel or reset a counter of a card, with a reason.",
+        "summary": "Release, ship, cancel or reset a counter of a card, with a reason and what its\ncaller read of the card. One read before a restore, or a release or ship read\nbefore the card was claimed again or its claim submitted, is `stale_edit`.",
         "tags": [
           "Admin"
         ]

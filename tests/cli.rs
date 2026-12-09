@@ -3950,3 +3950,172 @@ fn an_am_or_a_cherry_pick_an_ended_claim_left_is_ended_before_the_next_claim() {
         assert!(!marked(&work, "rebase-apply"), "{left}");
     }
 }
+
+/// The SHA-256 of `text`, in lowercase hex.
+fn sha256(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A claim's reply names its packet's SHA-256 in `hash`. A packet that is not the one its hash
+/// names is never laid out: the claim is given back. A folder laid out for the claim whose
+/// packet is no longer that one is refused on a repeated answer, and not given back, since a
+/// worker may be in it.
+#[test]
+fn a_packet_that_is_not_the_one_its_hash_names_is_never_worked() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let mut reply = work_reply(&base, "card/demo/card-1");
+    reply["hash"] = json!(sha256("Another packet.\n"));
+    let api = work_api_replying(reply.clone(), None);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(!work.join(".cm/claim.json").exists());
+    assert!(
+        api.requests()
+            .last()
+            .unwrap()
+            .path
+            .ends_with("/claims/claim-1/release")
+    );
+
+    reply["hash"] = json!(sha256("Do the work.\n").to_uppercase());
+    let api = work_api_replying(reply.clone(), None);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(work.join(".cm/claim.json").exists());
+
+    std::fs::write(work.join(".cm/packet.md"), "Edited by hand.\n").unwrap();
+    reply["repeated"] = json!(true);
+    let api = work_api_replying(reply, None);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out)
+            .1
+            .contains("is not the packet the claim was handed")
+    );
+    assert_eq!(api.requests().len(), 1, "only the claim reached the API");
+}
+
+/// A card's view as the service gives it: a working card at `generation`, its claim having
+/// submitted `submissions` times, read in lineage `l-1`.
+fn card_view(generation: u64, submissions: u32) -> serde_json::Value {
+    json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
+        "edits": 0, "generation": generation, "notes": [],
+        "role": {"commits": [], "file": {"hash": "00", "reference": "cmrn:demo:card/card-1@0123456789abcdef0123456789abcdef01234567"},
+            "kind": "work", "moves": 0, "pin": 1, "relies_on": []},
+        "seat": {"band": "work", "position": 1},
+        "standing": {"cut": false, "generation": generation, "kind": "working", "launch": "launch-1",
+            "lease_until": 4_000_000_000u64, "named": "card-1"},
+        "submissions": submissions},
+        "history": [],
+        "line": {"card": "card-1", "lane": "lane-a", "stale": [], "state": "working", "waits_on": []},
+        "lineage": "l-1"})
+}
+
+/// Every force carries what its caller read of the card: a release and a ship the lineage,
+/// generation and count of submissions, a cancel and a reset the lineage, so one read before
+/// a restore, a new claim or a submit is refused stale and never applied.
+#[test]
+fn every_force_sends_what_it_read_of_the_card() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "admin", None);
+    token(dir.path(), "demo", "read", None);
+    let api = StandIn::start(|req, _| match req.method.as_str() {
+        "GET" => (200, card_view(3, 2).to_string()),
+        _ => (
+            200,
+            json!({"opened": [], "repeated": false, "receipt": {"card": "card-1", "kind": "forced",
+                "counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0}, "generation": 4,
+                "state": {"kind": "planned"}}})
+            .to_string(),
+        ),
+    });
+    let read = json!({"lineage": "l-1", "generation": 3, "submissions": 2});
+    for (form, more, sent) in [
+        ("release", vec![], read.clone()),
+        ("ship", vec!["--verdict", "accept"], read.clone()),
+        (
+            "cancel",
+            vec!["--dependents", "drop"],
+            json!({"lineage": "l-1"}),
+        ),
+        (
+            "reset",
+            vec!["--counter", "attempts"],
+            json!({"lineage": "l-1"}),
+        ),
+    ] {
+        let mut args = vec!["--epoch", "demo", "force", "--card", "card-1", form];
+        args.extend(["--reason", "r"]);
+        args.extend(more);
+        let out = cm(&api.url, dir.path(), &args);
+        assert!(out.status.success(), "{form}: {:?}", text(&out));
+        let seen = api.requests();
+        let (view, force) = (&seen[seen.len() - 2], &seen[seen.len() - 1]);
+        assert_eq!(view.path, "/v1/epochs/demo/cards/card-1", "{form}");
+        assert_eq!(force.path, "/v1/epochs/demo/cards/card-1/force", "{form}");
+        let body = force.json();
+        for (key, value) in sent.as_object().unwrap() {
+            assert_eq!(&body[key], value, "{form}: {key} in {body}");
+        }
+        let unread = ["generation", "submissions"];
+        if !sent.as_object().unwrap().contains_key("generation") {
+            assert!(
+                unread.iter().all(|k| body.get(k).is_none()),
+                "{form}: {body}"
+            );
+        }
+    }
+}
+
+/// A packet fault names one claim by its epoch, card and generation, the lineage it was read
+/// in and its packet's hash, and never by a claim id no view shows.
+#[test]
+fn a_packet_fault_names_its_claim_by_card_and_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "admin", None);
+    let api = StandIn::start(|_, _| {
+        (
+            200,
+            json!({"bugs": ["cmrn:demo:card/fault~1"], "claims": [], "repeated": false})
+                .to_string(),
+        )
+    });
+    let hash = sha256("Do the work.\n");
+    let claim = format!("demo/card-1/3/l-1/{hash}");
+    let report = |claim: &str| {
+        cm(
+            &api.url,
+            dir.path(),
+            &[
+                "--epoch", "demo", "taint", "report", "--reason", "r", "--claim", claim,
+            ],
+        )
+    };
+    let out = report(&claim);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        api.requests()[0].json()["selector"],
+        json!({"by": "claim", "epoch": "demo", "card": "card-1", "generation": 3,
+            "lineage": "l-1", "packet": hash})
+    );
+    for bad in [
+        format!("demo/claim-1/l-1/{hash}"),
+        format!("demo/card-1/three/l-1/{hash}"),
+    ] {
+        let out = report(&bad);
+        assert!(!out.status.success(), "{bad}: {:?}", text(&out));
+    }
+    assert_eq!(api.requests().len(), 1);
+}

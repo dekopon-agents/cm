@@ -507,12 +507,12 @@ pub struct ForceArgs {
 
 #[derive(clap::Subcommand)]
 pub enum Force {
-    /// End the card's open claim (reads the card's generation and lineage first).
+    /// End the card's open claim (reads the card's generation, submissions and lineage first).
     Release {
         #[arg(long)]
         reason: String,
     },
-    /// Ship the card as it stands.
+    /// Ship the card as it stands (reads the card's generation, submissions and lineage first).
     Ship {
         #[arg(long)]
         reason: String,
@@ -521,7 +521,7 @@ pub enum Force {
         #[arg(long, value_enum)]
         result: Option<Remedy>,
     },
-    /// Cancel the card.
+    /// Cancel the card (reads the epoch's lineage first).
     Cancel {
         #[arg(long)]
         reason: String,
@@ -587,42 +587,50 @@ impl From<Counter> for types::CounterWord {
 pub async fn force(ctx: &Ctx, args: ForceArgs) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let card = &args.card;
+    // Every force carries what its caller read of the card, so one read before a restore, or
+    // a release or ship read before the card was claimed again or its claim submitted, is
+    // stale and never applied.
+    let seen = view(epoch, card).await?;
+    let (lineage, generation, submissions) = (
+        seen.lineage,
+        seen.detail.generation,
+        seen.detail.submissions,
+    );
     let body = match args.form {
-        Force::Release { reason } => {
-            let seen = view(epoch, card).await?;
-            types::ForceBody::Release(types::ForceBodyForceRelease {
-                form: types::ForceBodyForceReleaseForm::Release,
-                generation: seen.detail.generation,
-                lineage: seen.lineage,
-                reason,
-            })
-        }
+        Force::Release { reason } => types::ForceBody::Release(types::ForceBodyForceRelease {
+            form: types::ForceBodyForceReleaseForm::Release,
+            generation,
+            lineage,
+            reason,
+            submissions,
+        }),
         Force::Ship {
             reason,
             verdict,
             result,
         } => types::ForceBody::Ship(types::ForceBodyForceShip {
             form: types::ForceBodyForceShipForm::Ship,
+            generation,
+            lineage,
             reason,
             result: result.map(Into::into),
+            submissions,
             verdict: verdict.map(Into::into),
         }),
         Force::Cancel { reason, dependents } => {
             types::ForceBody::Cancel(types::ForceBodyForceCancel {
                 dependents: dependents.into(),
                 form: types::ForceBodyForceCancelForm::Cancel,
+                lineage,
                 reason,
             })
         }
-        Force::Reset { counter, reason } => {
-            let seen = view(epoch, card).await?;
-            types::ForceBody::Reset(types::ForceBodyForceReset {
-                counter: counter.into(),
-                form: types::ForceBodyForceResetForm::Reset,
-                lineage: seen.lineage,
-                reason,
-            })
-        }
+        Force::Reset { counter, reason } => types::ForceBody::Reset(types::ForceBodyForceReset {
+            counter: counter.into(),
+            form: types::ForceBodyForceResetForm::Reset,
+            lineage,
+            reason,
+        }),
     };
     ctx.answer(&call!(
         with(epoch, "admin")?,
@@ -650,8 +658,9 @@ pub struct TaintArgs {
     /// Every packet this cm-api version compiled.
     #[arg(long, group = "selector")]
     api: Option<String>,
-    /// One claim's packet: `<epoch>/<claim>/<lineage>/<packet sha256>`, the lineage as a view
-    /// of the epoch showed it.
+    /// One claim's packet, named by its card and generation:
+    /// `<epoch>/<card>/<generation>/<lineage>/<packet sha256>`, the lineage as a view of the
+    /// epoch showed it and the hash as the claim's reply or its packet's read gives it.
     #[arg(long, group = "selector")]
     claim: Option<String>,
     /// The open epoch whose fault card takes each touched claim of a closed epoch; needed
@@ -680,14 +689,16 @@ fn selector(args: &TaintArgs) -> Result<types::SelectorBody, Error> {
             version: version.clone(),
         })),
         (None, None, Some(claim)) => {
+            let form = "--claim is <epoch>/<card>/<generation>/<lineage>/<packet sha256>";
             let parts: Vec<&str> = claim.split('/').collect();
-            let [epoch, claim, lineage, packet] = parts.as_slice() else {
-                return Err(bad("--claim is <epoch>/<claim>/<lineage>/<packet sha256>"));
+            let [epoch, card, generation, lineage, packet] = parts.as_slice() else {
+                return Err(bad(form));
             };
             Ok(types::SelectorBody::Claim(types::SelectorBodyByClaim {
                 by: types::SelectorBodyByClaimBy::Claim,
-                claim: (*claim).to_owned(),
+                card: (*card).to_owned(),
                 epoch: (*epoch).to_owned(),
+                generation: generation.parse().map_err(|_| bad(form))?,
                 lineage: (*lineage).to_owned(),
                 packet: (*packet).to_owned(),
             }))

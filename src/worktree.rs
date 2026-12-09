@@ -22,7 +22,7 @@ use crate::id::Id;
 
 pub const CLAIM: &str = ".cm/claim.json";
 pub const UNSENT: &str = ".cm/unsent.json";
-const PACKET: &str = ".cm/packet.md";
+pub const PACKET: &str = ".cm/packet.md";
 const SCHEMA: &str = ".cm/result.schema.json";
 const RESULT: &str = ".cm/result.json";
 

@@ -287,12 +287,19 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
             judges: claimed.judges.clone(),
             pins: claimed.pins.clone(),
         };
-        // Laid out for this claim already, so a worker may be in it: never set up again.
+        // Laid out for this claim already, so a worker may be in it: never set up again, and
+        // never give it back for a packet there that is not the claim's.
+        let (packet, hash) = (claimed.packet.as_deref().unwrap_or_default(), &claimed.hash);
+        if laid {
+            let held = dir.join(worktree::PACKET);
+            let text = std::fs::read_to_string(&held).map_err(|e| Error::io(&held, e))?;
+            handed(&text, hash, &held.display().to_string())?;
+        }
         let set_up = match laid {
             true => Ok(()),
-            false => worktree::check_out(dir, &file).and_then(|()| {
-                worktree::lay_out(dir, &file, claimed.packet.as_deref().unwrap_or_default())
-            }),
+            false => handed(packet, hash, "the claim's packet")
+                .and_then(|()| worktree::check_out(dir, &file))
+                .and_then(|()| worktree::lay_out(dir, &file, packet)),
         };
         if let Err(error) = set_up {
             eprintln!(
@@ -327,6 +334,19 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
             )
         },
     )
+}
+
+/// The packet text cm holds for a claim must be the one the reply's `hash` names, the
+/// SHA-256 of the text the claim was handed.
+fn handed(text: &str, hash: &Option<String>, held: &str) -> Result<(), Error> {
+    match hash {
+        Some(hash) if !crate::git::sha256(text.as_bytes()).eq_ignore_ascii_case(hash) => {
+            Err(Error::Input(format!(
+                "{held} is not the packet the claim was handed, whose sha256 is {hash}"
+            )))
+        }
+        Some(_) | None => Ok(()),
+    }
 }
 
 pub async fn note(ctx: &Ctx, holder: &Holder, note: String) -> Result<(), Error> {
