@@ -975,7 +975,7 @@ fn an_entry_a_taking_note_names_gone_with_no_removal_is_waited_for() {
         ok(removed(&w.r, "M1", None, "shipper")),
     ];
     let s = ship(&w, &notes, &calls(&c));
-    s.asked("this script took its entry out");
+    s.asked("dropped the pull request (no reason given, by shipper)");
     assert_eq!(writes(&w), Vec::<String>::new(), "armed a second time");
 }
 
@@ -1233,7 +1233,7 @@ fn the_scripts_own_dequeue_is_never_read_as_a_cancellation() {
     ];
     let read = ok(removed(&w.r, "M1", None, "shipper"));
     let s = ship(&w, &notes, &[(READ, vec![read])]);
-    s.asked("this script took its entry out");
+    s.asked("dropped the pull request (no reason given, by shipper)");
     assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
 
@@ -1298,6 +1298,8 @@ fn a_pass_after_a_killed_one_has_two_hours_of_its_own() {
     assert_eq!(w.count(READ), 4);
 }
 
+/// The read back still shows the entry, so the ask closes nothing: the next claim of the gate
+/// watches it.
 #[test]
 fn time_running_out_takes_out_its_own_entry_and_asks() {
     let w = world();
@@ -1307,12 +1309,13 @@ fn time_running_out_takes_out_its_own_entry_and_asks() {
     let s = ship(&w, &[], &calls(&c));
     s.asked("two hours ran out");
     assert_eq!(w.count(DEQUEUE), 1);
-    let last = s.notes.last().unwrap();
-    assert!(last.starts_with("closed: two hours ran out"), "{last}");
+    let reason = s.report.1["reason"].as_str().unwrap();
     assert!(
-        last.contains("took its entry E1 out of the queue"),
-        "{last}"
+        reason.contains("took its entry E1 out of the queue"),
+        "{reason}"
     );
+    let closing = s.notes.iter().find(|n| n.starts_with("closed: "));
+    assert_eq!(closing, None, "{:?}", s.notes);
 }
 
 /// S8.5: step 8's dequeue refused for the login.
@@ -2096,6 +2099,41 @@ fn the_help_says_the_pass_can_wait_two_hours() {
         help.contains("two hours") && help.contains("background"),
         "{help}"
     );
+}
+
+/// Review 5's R5-2. Time runs out with `E1` in the queue and step 8's dequeue fails, so the
+/// ask leaves `E1` live; the gate is resumed. Whether the resumed pass first sees `E1` live or
+/// already dropped, the queue's `failed_checks` drop of the script's own entry is an ask that
+/// names it, and never a second entry, though the head's checks are green.
+#[test]
+fn a_resumed_gate_asks_when_the_entry_a_failed_dequeue_left_is_dropped() {
+    for first in [true, false] {
+        let w = world();
+        let mut c = arms(&w, 1);
+        c[0].1.pop();
+        c.push((
+            DEQUEUE.to_owned(),
+            vec![refused(1, "HTTP 502: Bad Gateway")],
+        ));
+        let s = ship(&w, &[], &calls(&c));
+        s.asked("could not take its entry E1 out of the queue");
+        let notes: Vec<(u64, String)> = s.notes.into_iter().map(|n| (1, n)).collect();
+        std::fs::remove_dir_all(w.path("gh")).unwrap();
+        let mut reads = vec![ok(dropped(&w.r, "M1"))];
+        if first {
+            reads.insert(0, ok(queued(&w.r, "E1")));
+        }
+        let (status, enqueue) = (status(&w.r), enqueue(&w.r));
+        let c = [
+            (READ, reads),
+            (CHECKS, vec![passed()]),
+            (status.as_str(), vec![ok(json!({}))]),
+            (enqueue.as_str(), vec![entered("E2")]),
+        ];
+        let s = ship_gate(&w, gate(&notes, &[1]), &c);
+        s.asked("dropped the pull request (failed_checks, by github-merge-queue)");
+        assert_eq!(w.count(&enqueue), 0, "live first: {first}");
+    }
 }
 
 /// Review 5's R5-3: one required job timed out while another is still running. The forge

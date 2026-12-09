@@ -122,7 +122,8 @@ enum Note<'a> {
     Taking {
         entry: &'a str,
     },
-    /// Before every ask, so the next claim of the gate starts with nothing open.
+    /// Before an ask that leaves nothing of the script's in the queue, so the next claim of
+    /// the gate starts with nothing open.
     Closed,
     Other,
 }
@@ -178,10 +179,11 @@ enum Checks {
     Failed(String),
 }
 
-/// Whether the entry the queue holds is this script's: named by a note, "armed" or "taking",
-/// so the set of its entries only grows; or made by the account `gh` is signed in as while
-/// the newest note is an "arming" for `R`, which the script writes only after a read that
-/// showed no entry, and which the next note it writes then names.
+/// Whether the entry the queue holds is this script's: named by an open note, "armed" or
+/// "taking"; or made by the account `gh` is signed in as while the newest open note is an
+/// "arming" for `R`, which the script writes only after a read that showed no entry, and
+/// which the next note it writes then names. Ownership and the arming read the same open
+/// notes, and no ask closes them while an entry of the script's may still be live.
 enum Whose {
     Noted,
     Unnoted,
@@ -273,17 +275,23 @@ impl<'a> Pass<'a> {
             ));
         }
         let end = match self.steps().await {
+            Ok(end) => self.close(end).await,
             Err(Halt::Out(why)) => self.out(why).await,
-            end => end,
+            Err(halt) => Err(halt),
         };
-        let end = match end {
-            Ok(end) => end,
-            Err(Halt::Auth(why)) => End::Release(format!(
+        match end {
+            Ok(end) => Ok(end),
+            Err(Halt::Auth(why)) => Ok(End::Release(format!(
                 "the forge refused gh's login, so the ship script stopped: {why}"
-            )),
-            Err(Halt::Out(why)) => End::Ask(why),
-            Err(Halt::Api(error)) => return Err(error),
-        };
+            ))),
+            Err(Halt::Out(why)) => Ok(End::Ask(why)),
+            Err(Halt::Api(error)) => Err(error),
+        }
+    }
+
+    /// An ask decided from a read that shows nothing of the script's still in the queue: a
+    /// closing note first, so the next claim of the gate starts with nothing open.
+    async fn close(&mut self, end: End) -> Result<End, Halt> {
         if let End::Ask(why) = &end {
             self.note(format!("{CLOSING}{why}")).await?;
         }
@@ -457,7 +465,7 @@ impl<'a> Pass<'a> {
         if let Some((after, since)) = self.arming() {
             let named = |n: &String| matches!(note(n), Note::Armed { .. } | Note::Taking { .. });
             match pull.removal().filter(|r| r.id != after) {
-                Some(removal) => return self.dropped(pull, removal, since),
+                Some(removal) => return self.dropped(pull, removal),
                 // An entry a note since names, armed or being taken out, gone with no removal
                 // and no merge: the forge has not caught up. Never a reason to arm.
                 None if since.iter().any(named) => return Next::Wait,
@@ -476,7 +484,7 @@ impl<'a> Pass<'a> {
             Note::Taking { entry: e } => e == entry.id,
             _ => false,
         };
-        if self.notes.iter().any(named) {
+        if self.open().iter().any(named) {
             return Whose::Noted;
         }
         match self.open().last().map(|n| note(n)) {
@@ -490,18 +498,14 @@ impl<'a> Pass<'a> {
     }
 
     /// A removal after the open arming note: why the entry is gone, from the forge's words. The
-    /// script never buys a second entry, so a drop that is not a merge or a conflict is an ask.
-    fn dropped(&self, pull: &Pull, removal: &Removal, since: &[String]) -> Next {
+    /// script never buys a second entry, so a drop that is not a merge or a conflict is an ask,
+    /// its own dequeue's included: the actor says whose it was.
+    fn dropped(&self, pull: &Pull, removal: &Removal) -> Next {
         let reason = removal.reason.as_deref().unwrap_or("no reason given");
         let actor = removal
             .actor
             .as_ref()
             .map_or("no actor", |a| a.login.as_str());
-        if since.iter().any(|n| matches!(note(n), Note::Taking { .. })) {
-            return Next::End(End::Ask(format!(
-                "this script took its entry out of the merge queue ({reason}, by {actor})"
-            )));
-        }
         // The queue merged it: the merged state follows.
         if reason == "merged" {
             return Next::Wait;
@@ -597,7 +601,7 @@ impl<'a> Pass<'a> {
             .map_err(|why| format!("the dequeue of entry {entry} failed: {why}")))
     }
 
-    /// Step 7: the merge is accepted only when the newest arming note names `R`, its first
+    /// Step 7: the merge is accepted only when an open arming note names `R`, its first
     /// parent is on the base branch, and its tree is `R` put on that parent. A Git command
     /// that fails is a merge that cannot be read yet, not one that differs.
     fn accept(&self, pull: &Pull) -> Result<End, String> {
@@ -609,11 +613,7 @@ impl<'a> Pass<'a> {
                 self.reviewed
             ))
         };
-        let newest = self.notes.iter().rev().find_map(|n| match note(n) {
-            Note::Arming { head, .. } | Note::Armed { head, .. } => Some(head),
-            _ => None,
-        });
-        if newest != Some(self.head()) {
+        if self.arming().is_none() {
             return Ok(ask("no arming note of this script names the reviewed head"));
         }
         let Some(merge) = merge.map(Oid::parse).and_then(Result::ok) else {
@@ -657,7 +657,10 @@ impl<'a> Pass<'a> {
 
     /// Step 8, reached when time runs out or a failed write leaves nothing decisive. The last
     /// read decides like any other; then it takes out only this script's own entry, and the
-    /// read back decides again, with no write after it. The closing note is written by `run`.
+    /// read back decides again, with no write after it. Its ask closes the notes only on a
+    /// read that decides, or shows nothing of the script's in the queue or on its way out:
+    /// an entry still live, or one not read, stays the next claim's to watch, so its drop is
+    /// asked about and never armed past.
     async fn out(&mut self, why: String) -> Result<End, Halt> {
         let pull = match self.forge.pull() {
             Ok(pull) => pull,
@@ -669,14 +672,20 @@ impl<'a> Pass<'a> {
             Err(auth) => return Err(auth.into()),
         };
         if let Some(end) = self.ending(&pull, &why) {
-            return Ok(end);
+            return self.close(end).await;
         }
         let mine = pull
             .merge_queue_entry
             .as_ref()
             .map(|e| (e.id.clone(), self.whose(e, &pull.viewer)));
         let Some((entry, Whose::Noted | Whose::Unnoted)) = mine else {
-            return Ok(End::Ask(format!("{why}; {}", pull.described())));
+            let ask = End::Ask(format!("{why}; {}", pull.described()));
+            // A wait here is on the script's own entry: gone with no removal read yet, or
+            // removed for the merge.
+            return match self.decide(&pull) {
+                Next::Checks => self.close(ask).await,
+                _ => Ok(ask),
+            };
         };
         let took = match self.take_out(&pull, &entry).await? {
             Ok(()) => format!("took its entry {entry} out of the queue"),
@@ -691,12 +700,12 @@ impl<'a> Pass<'a> {
             }
             Err(auth) => return Err(auth.into()),
         };
-        Ok(match self.ending(&back, &why) {
-            Some(End::Fix(fix)) => End::Fix(format!("{fix}; {took}")),
-            Some(End::Ask(ask)) => End::Ask(format!("{why}; {took}; {ask}")),
-            Some(end) => end,
-            None => End::Ask(format!("{why}; {took}; {}", back.described())),
-        })
+        match self.ending(&back, &why) {
+            Some(End::Fix(fix)) => Ok(End::Fix(format!("{fix}; {took}"))),
+            Some(End::Ask(ask)) => self.close(End::Ask(format!("{why}; {took}; {ask}"))).await,
+            Some(end) => Ok(end),
+            None => Ok(End::Ask(format!("{why}; {took}; {}", back.described()))),
+        }
     }
 
     /// What a read in step 8 ends in by itself: the ending it decides, or its merge proved or
