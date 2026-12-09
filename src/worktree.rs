@@ -25,7 +25,6 @@ pub const UNSENT: &str = ".cm/unsent.json";
 pub const PACKET: &str = ".cm/packet.md";
 const SCHEMA: &str = ".cm/result.schema.json";
 pub const RESULT: &str = ".cm/result.json";
-pub const OUTPUT: &str = ".cm/output.jsonl";
 
 /// The claim a worktree holds: what cm itself knows (the epoch, lane and launch, the reap
 /// paths, main's tip when it claimed, and the caller's word that the repository takes no

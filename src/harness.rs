@@ -1,18 +1,18 @@
 //! What `cm work` does with the worker's command, which it knows nothing about: runs it with
-//! the packet, and reads what it left in `.cm/`: the result, as the schema laid out beside
-//! the packet describes it, and the usage the harness printed.
+//! the packet, keeps the usage it printed, and reads the result it left in `.cm/`, as the
+//! schema laid out beside the packet describes it.
 
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
 use crate::error::Error;
-use crate::worktree::{OUTPUT, PACKET, RESULT};
+use crate::worktree::{PACKET, RESULT};
 
 /// How much of the lease is left when the command is killed: enough to report.
 const LEFT: u64 = 10 * 60;
@@ -21,6 +21,17 @@ const LEFT: u64 = 10 * 60;
 /// the group holding its standard output does not hold the report up.
 const DRAIN: Duration = Duration::from_secs(10);
 
+/// The longest output line read for usage. A usage line is short; an output line can be
+/// megabytes, and is passed through without being kept.
+const LINE: usize = 64 * 1024;
+
+/// The leader of the command's process group: it waits for its standard input to close, then
+/// kills the group, itself included. Only `cm work` holds that pipe's other end, so the group
+/// dies when `cm work` closes it, at the cutoff or the command's end, or when the kernel does,
+/// however `cm work` itself ends. It ignores the signals a terminal or a session sends, so
+/// only the pipe ends it. No signal handler is needed, and none could answer SIGKILL.
+const WATCH: &str = "trap '' HUP INT TERM; read -r x; kill -s KILL 0";
+
 /// How the worker's command ended.
 pub enum Ran {
     Exited(ExitStatus),
@@ -28,78 +39,101 @@ pub enum Ran {
     Cut,
 }
 
-/// Step 5: the command in its own process group in `dir`, with the packet on its standard
-/// input, its standard output passed through and copied to `.cm/output.jsonl`. With ten
-/// minutes of the lease left (none on a person's lane) the group is killed; once the command
-/// ends, whatever remains of the group is killed too.
-pub fn ran(dir: &Path, command: &[String], lease_until: Option<u64>) -> Result<Ran, Error> {
+/// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
+/// input and its standard output passed through. With ten minutes of the lease left (none on
+/// a person's lane) the group is killed; once the command ends, whatever remains of the group
+/// is killed too. Returns how it ended and step 6's usage: the last line it printed that is a
+/// JSON object whose top-level `usage` holds the three counts, as `codex exec --json` ends.
+/// None is no usage, never a guess.
+pub fn ran(
+    dir: &Path,
+    command: &[String],
+    lease_until: Option<u64>,
+) -> Result<(Ran, Option<Usage>), Error> {
     let [program, args @ ..] = command else {
         return Err(Error::Input("no command to run".to_owned()));
     };
     let packet = dir.join(PACKET);
     let packet = std::fs::read(&packet).map_err(|e| Error::io(&packet, e))?;
-    let output = dir.join(OUTPUT);
-    let mut copy = std::fs::File::create(&output).map_err(|e| Error::io(&output, e))?;
+    let failed = |command: &str, e: std::io::Error| Error::Tool {
+        command: command.to_owned(),
+        why: e.to_string(),
+    };
+    let mut watch = Command::new("/bin/sh")
+        .args(["-c", WATCH])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| failed("the process group's watcher", e))?;
+    // The group lives while this is open: every way out of here closes it.
+    let hold = watch.stdin.take();
+    let group = i32::try_from(watch.id()).map_err(|e| Error::Input(e.to_string()))?;
     let mut child = Command::new(program)
         .args(args)
         .current_dir(dir)
-        .process_group(0)
+        .process_group(group)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| Error::Tool {
-            command: program.clone(),
-            why: e.to_string(),
-        })?;
-    let group = child.id();
+        .map_err(|e| failed(program, e))?;
     if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&packet);
         });
     }
-    let (drained, passed) = std::sync::mpsc::channel();
-    if let Some(mut out) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let (mut buffer, mut shown) = ([0u8; 8192], std::io::stdout());
-            while let Ok(n @ 1..) = out.read(&mut buffer) {
-                let _ = shown.write_all(&buffer[..n]).and_then(|()| shown.flush());
-                let _ = copy.write_all(&buffer[..n]);
+    let (said, heard) = std::sync::mpsc::channel();
+    let out = child.stdout.take();
+    std::thread::spawn(move || {
+        let Some(mut out) = out else { return };
+        let (mut buffer, mut shown) = ([0u8; 8192], std::io::stdout());
+        let (mut line, mut long) = (Vec::new(), false);
+        while let Ok(n @ 1..) = out.read(&mut buffer) {
+            let _ = shown.write_all(&buffer[..n]).and_then(|()| shown.flush());
+            for part in buffer[..n].split_inclusive(|b| *b == b'\n') {
+                long = long || line.len() + part.len() > LINE;
+                match long {
+                    true => line.clear(),
+                    false => line.extend_from_slice(part),
+                }
+                if part.ends_with(b"\n") {
+                    if let Some(usage) = usage(&line) {
+                        let _ = said.send(usage);
+                    }
+                    line.clear();
+                    long = false;
+                }
             }
-            let _ = drained.send(());
-        });
-    }
-    let waited = |e: std::io::Error| Error::Tool {
-        command: program.clone(),
-        why: e.to_string(),
-    };
+        }
+        if let Some(usage) = usage(&line) {
+            let _ = said.send(usage);
+        }
+    });
+    let waited = |e| failed(program, e);
     let ran = loop {
-        if let Some(status) = child.try_wait().map_err(waited)? {
+        if let Some(status) = child.try_wait().map_err(&waited)? {
             break Ran::Exited(status);
         }
         if lease_until.is_some_and(|end| crate::tokens::now() + LEFT >= end) {
-            kill(group);
-            child.wait().map_err(waited)?;
             break Ran::Cut;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    kill(group);
-    let _ = passed.recv_timeout(DRAIN);
-    Ok(ran)
+    drop(hold);
+    let _ = watch.wait();
+    if let Ran::Cut = ran {
+        child.wait().map_err(&waited)?;
+    }
+    let (end, mut last) = (Instant::now() + DRAIN, None);
+    while let Ok(usage) = heard.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        last = Some(usage);
+    }
+    Ok((ran, last))
 }
 
-/// Kills every process left in the group. One that is already empty is nothing to do.
-fn kill(group: u32) {
-    let _ = Command::new("kill")
-        .args(["-s", "KILL", "--", &format!("-{group}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-/// Step 6's usage: the last line of `.cm/output.jsonl` that is a JSON object whose top-level
-/// `usage` holds the three counts, as `codex exec --json` ends. None is no usage, never a guess.
-pub fn used(dir: &Path) -> Option<Usage> {
+/// A line's usage, when it is a JSON object whose top-level `usage` holds the three counts.
+fn usage(line: &[u8]) -> Option<Usage> {
     #[derive(Deserialize)]
     struct Line {
         usage: Counts,
@@ -110,11 +144,7 @@ pub fn used(dir: &Path) -> Option<Usage> {
         cached_input_tokens: u64,
         output_tokens: u64,
     }
-    let text = std::fs::read(dir.join(OUTPUT)).ok()?;
-    let Line { usage } = text
-        .split(|b| *b == b'\n')
-        .rev()
-        .find_map(|line| serde_json::from_slice::<Line>(line).ok())?;
+    let Line { usage } = serde_json::from_slice(line).ok()?;
     Some(Usage {
         input_tokens: usage.input_tokens,
         cached_input_tokens: usage.cached_input_tokens,
@@ -122,41 +152,46 @@ pub fn used(dir: &Path) -> Option<Usage> {
     })
 }
 
-/// The JSON Schema of the result a kind of card reports. [`said`] reads exactly this.
+/// The JSON Schema of the result a kind of card reports, in the form a strict structured
+/// output takes (Codex's `--output-schema`): one object, every key required, a key that may
+/// go unused typed with `null`. [`said`] reads exactly this, and the same object without its
+/// null keys.
 pub fn schema(kind: CardKind) -> serde_json::Value {
-    let summary = serde_json::json!({"type": "object", "additionalProperties": false,
-        "required": ["summary"], "properties": {"summary": {"type": "string"},
-            "adopt": {"type": "array", "items": {"type": "string"}}}});
-    let ask = serde_json::json!({"type": "object", "additionalProperties": false,
-        "required": ["ask"], "properties": {"ask": {"type": "string"}}});
-    let verdict = serde_json::json!({"type": "object", "additionalProperties": false,
-        "required": ["verdict", "findings"], "properties": {
-            "verdict": {"enum": ["accept", "fix"]},
-            "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
-                "required": ["row", "text"], "properties": {"row": {"type": "string"}, "text": {"type": "string"}}}}}});
-    let result = serde_json::json!({"type": "object", "additionalProperties": false,
-        "required": ["result"], "properties": {"result": {"enum": ["resume", "replace", "none"]}}});
-    match kind {
-        CardKind::Work => serde_json::json!({"oneOf": [summary, ask]}),
-        CardKind::Preflight | CardKind::Review | CardKind::Ship => verdict,
-        CardKind::Bug => serde_json::json!({"oneOf": [result, ask]}),
-    }
+    let text = |what: &str| serde_json::json!({"type": ["string", "null"], "description": what});
+    let (properties, required) = match kind {
+        CardKind::Work => (
+            serde_json::json!({
+                "summary": text("What changed and how it was tested, for the repository's readers: the commit message, and the pull request's title (its first line) and body. Never a cmrn: reference. Null with an ask."),
+                "ask": text("A question only a person can answer, in place of a summary. Null with a summary."),
+            }),
+            ["summary", "ask"],
+        ),
+        CardKind::Bug => (
+            serde_json::json!({
+                "result": {"type": ["string", "null"], "enum": ["resume", "replace", "none", null]},
+                "ask": text("A question only a person can answer, in place of a result. Null with a result."),
+            }),
+            ["result", "ask"],
+        ),
+        CardKind::Preflight | CardKind::Review | CardKind::Ship => (
+            serde_json::json!({
+                "verdict": {"type": "string", "enum": ["accept", "fix"]},
+                "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+                    "required": ["row", "text"], "properties": {"row": {"type": "string"}, "text": {"type": "string"}}}},
+            }),
+            ["verdict", "findings"],
+        ),
+    };
+    serde_json::json!({"type": "object", "additionalProperties": false,
+        "required": required, "properties": properties})
 }
 
-/// A work card's result: what changed and how it was tested, and, on a lane that adopts, each
-/// template, rule or skill file it makes the accepted one, as `<kind>/<id>=<path>`.
+/// A work card's result: exactly one of the two.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Summary {
-    pub summary: String,
-    #[serde(default)]
-    pub adopt: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Asked {
-    ask: String,
+struct Worked {
+    summary: Option<String>,
+    ask: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -174,19 +209,12 @@ enum Word {
     None,
 }
 
+/// A bug card's result: exactly one of the two.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Remedied {
-    result: Word,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Said {
-    Summary(Summary),
-    Ask(Asked),
-    Verdict(Judged),
-    Result(Remedied),
+struct Remedied {
+    result: Option<Word>,
+    ask: Option<String>,
 }
 
 /// What step 7 reports.
@@ -194,36 +222,47 @@ pub enum Outcome {
     /// Nothing the card's kind takes: the claim is given back with this note.
     Release(String),
     Ask(String),
-    Submit(Summary),
+    Submit(String),
     Verdict(Judged),
     Result(Option<RemedyWord>),
 }
 
 /// Step 6: `.cm/result.json` as this kind of card's schema has it. A file that is missing,
-/// or does not match, is no result.
+/// does not match, or sets both of its pair or neither, is no result.
 pub fn said(dir: &Path, kind: CardKind) -> Outcome {
     let path = dir.join(RESULT);
     let text = match std::fs::read(&path) {
         Ok(text) => text,
         Err(e) => return Outcome::Release(format!("the worker left no result in {RESULT}: {e}")),
     };
-    let said = match serde_json::from_slice::<Said>(&text) {
-        Ok(said) => said,
-        Err(e) => return Outcome::Release(format!("{RESULT} matches no result's schema: {e}")),
+    let unmatched = |e: serde_json::Error| {
+        Outcome::Release(format!(
+            "{RESULT} does not match a {kind} card's result: {e}"
+        ))
     };
-    match (kind, said) {
-        (CardKind::Work, Said::Summary(summary)) => Outcome::Submit(summary),
-        (CardKind::Work | CardKind::Bug, Said::Ask(asked)) => Outcome::Ask(asked.ask),
-        (CardKind::Preflight | CardKind::Review | CardKind::Ship, Said::Verdict(judged)) => {
-            Outcome::Verdict(judged)
-        }
-        (CardKind::Bug, Said::Result(Remedied { result })) => Outcome::Result(match result {
-            Word::Resume => Some(RemedyWord::Resume),
-            Word::Replace => Some(RemedyWord::Replace),
-            Word::None => None,
-        }),
-        (kind, Said::Summary(_) | Said::Ask(_) | Said::Verdict(_) | Said::Result(_)) => {
-            Outcome::Release(format!("{RESULT} is not a {kind} card's result"))
+    let neither =
+        |pair: &str| Outcome::Release(format!("{RESULT} sets both of {pair}, or neither"));
+    match kind {
+        CardKind::Work => match serde_json::from_slice(&text) {
+            Ok(Worked { summary, ask }) => match (summary, ask) {
+                (Some(summary), None) => Outcome::Submit(summary),
+                (None, Some(ask)) => Outcome::Ask(ask),
+                _ => neither("summary and ask"),
+            },
+            Err(e) => unmatched(e),
+        },
+        CardKind::Bug => match serde_json::from_slice(&text) {
+            Ok(Remedied { result, ask }) => match (result, ask) {
+                (Some(Word::Resume), None) => Outcome::Result(Some(RemedyWord::Resume)),
+                (Some(Word::Replace), None) => Outcome::Result(Some(RemedyWord::Replace)),
+                (Some(Word::None), None) => Outcome::Result(None),
+                (None, Some(ask)) => Outcome::Ask(ask),
+                _ => neither("result and ask"),
+            },
+            Err(e) => unmatched(e),
+        },
+        CardKind::Preflight | CardKind::Review | CardKind::Ship => {
+            serde_json::from_slice(&text).map_or_else(unmatched, Outcome::Verdict)
         }
     }
 }

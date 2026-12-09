@@ -3219,8 +3219,8 @@ fn a_direct_rebase_keeps_a_card_commit_main_made_with_other_spacing() {
 /// the epoch closed, or closed after a send that landed lost its reply), of a registration's
 /// content, or of the report sent once more after the claim ended during the push and its
 /// registration was refused `not_holder` (R24-2), names no command, since sending the same
-/// call again cannot change it. It says what is true: the commit is on main and the API
-/// refused this attempt to report it, and never that the claim has not reported (round 24's
+/// call again cannot change it. It says what is true: the card's commit is on main, then the
+/// refusal (case table 1w, design L), and never that the claim has not reported (round 24's
 /// note 1: the landed arm's claim did). N1's row asserted the line was printed after every
 /// refusal; ruling 160's "an API refusal after the push" is read as a refusal a repeat can
 /// change.
@@ -3308,9 +3308,13 @@ fn a_final_refusal_after_a_direct_push_names_no_command() {
             said.contains(&format!("refused {code}: no")),
             "{code}: {said}"
         );
+        assert!(
+            said.contains(&format!("cm: card card-1: {pushed} is on main\n")),
+            "{refused} {code}: {said}"
+        );
         assert_eq!(
             said.lines().last(),
-            Some(format!("{pushed} is on main, and the API refused this attempt to report it: the refusal is final, so sending the same report again cannot change it").as_str()),
+            Some(format!("cm: refused {code}: no").as_str()),
             "{refused} {code}: {said}"
         );
     }

@@ -74,11 +74,41 @@ fn scene(dir: &Path, lane: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, S
 
 const FILES: &[(&str, &str)] = &[(".gitignore", "/target/\n"), ("src.txt", "a\n")];
 
+/// `cm work` on `lane` for card-1 as launch-1 in `work`, with `more` options, up to the `--`
+/// before the worker's command, run by `wrapper` (a program that runs its arguments) when it
+/// names one. The call names the API and the token folder as `(url, tokens)`.
+fn cm_work(
+    wrapper: &[&str],
+    (url, tokens): (&str, &Path),
+    work: &Path,
+    lane: &str,
+    more: &[&str],
+) -> Command {
+    let cm = env!("CARGO_BIN_EXE_cm");
+    let mut command = match wrapper {
+        [] => Command::new(cm),
+        [program, args @ ..] => {
+            let mut command = Command::new(program);
+            command.args(args).arg(cm);
+            command
+        }
+    };
+    command
+        .env("CM_API", url)
+        .env("CM_TOKEN_DIR", tokens)
+        .args(["--epoch", "demo", "work", "--lane", lane])
+        .args(["--launch", "launch-1", "--card", "card-1", "--worktree"])
+        .arg(work)
+        .args(more)
+        .arg("--");
+    command
+}
+
 /// `cm work` on `lane` for card-1 as launch-1 in `work`, with `more` options, running
 /// `script` by `sh -c`, with `env` added and `bin` first on `PATH` when given. Each call names
 /// the API and the token folder as `(url, tokens)`.
 fn run(
-    (url, tokens): (&str, &Path),
+    api: (&str, &Path),
     work: &Path,
     lane: &str,
     more: &[&str],
@@ -86,23 +116,13 @@ fn run(
     env: &[(&str, &str)],
     bin: Option<&Path>,
 ) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cm"));
-    command
-        .env("CM_API", url)
-        .env("CM_TOKEN_DIR", tokens)
-        .envs(env.iter().copied());
+    let mut command = cm_work(&[], api, work, lane, more);
+    command.envs(env.iter().copied());
     if let Some(bin) = bin {
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         command.env("PATH", path);
     }
-    command
-        .args(["--epoch", "demo", "work", "--lane", lane])
-        .args(["--launch", "launch-1", "--card", "card-1", "--worktree"])
-        .arg(work)
-        .args(more)
-        .args(["--", "sh", "-c", script])
-        .output()
-        .unwrap()
+    command.args(["sh", "-c", script]).output().unwrap()
 }
 
 /// `cm work --resend` in `work`, with a patience of two seconds.
@@ -179,8 +199,8 @@ fn now() -> u64 {
 }
 
 /// A submission, a worker that left its changes uncommitted, the packet on standard input, the
-/// output passed through and copied, the last usage line, and a process the command left
-/// behind killed with its group.
+/// output passed through and copied nowhere, the last usage line, and a process the command
+/// left behind killed with its group.
 #[test]
 fn a_work_card_is_claimed_worked_and_submitted() {
     let dir = tempfile::tempdir().unwrap();
@@ -215,8 +235,8 @@ printf '{"summary":"Change src\\n\\nTested by hand."}' > .cm/result.json"#;
         "{:?}",
         text(&out)
     );
-    let copy = std::fs::read_to_string(work.join(".cm/output.jsonl")).unwrap();
-    assert!(copy.ends_with("not json\n"), "{copy}");
+    assert!(text(&out).0.contains("\nnot json\n"), "{:?}", text(&out));
+    assert!(!work.join(".cm/output.jsonl").exists());
     let sent = results(&api);
     assert_eq!(sent.len(), 1);
     let body = sent[0].json();
@@ -271,12 +291,17 @@ fn no_result_or_a_failing_command_gives_the_claim_back_after_the_cleanup() {
         (
             "a key the schema lacks",
             r#"printf '{"summary":"s","extra":1}' > .cm/result.json"#,
-            "matches no result's schema",
+            "does not match a work card's result",
         ),
         (
             "another kind's result",
             r#"printf '{"verdict":"accept","findings":[]}' > .cm/result.json"#,
-            "is not a work card's result",
+            "does not match a work card's result",
+        ),
+        (
+            "both of the pair",
+            r#"printf '{"summary":"s","ask":"q"}' > .cm/result.json"#,
+            "sets both of summary and ask, or neither",
         ),
         (
             "a failing command",
@@ -764,6 +789,8 @@ fn a_resend_removes_the_file_on_every_final_answer_and_keeps_it_otherwise() {
 
 /// An adopting direct submit whose reply was lost keeps the files it adopts: the resend is
 /// answered `unregistered`, registers each under the claim, and sends the same body once more.
+/// `cm work` runs no adopting card (its result names no file), so the worker's own
+/// `cm submit --adopt` keeps it.
 #[test]
 fn an_adopting_submit_kept_unsent_registers_on_its_resend() {
     let dir = tempfile::tempdir().unwrap();
@@ -777,17 +804,40 @@ fn an_adopting_submit_kept_unsent_registers_on_its_resend() {
             .ends_with("/result")
             .then(|| (503, problem("store", "down")))
     });
-    let script = r#"echo 'a better rule' > rules/r.md
-printf '{"summary":"Sharpen the rule","adopt":["rule/r=rules/r.md"]}' > .cm/result.json"#;
-    let out = run(
-        (&down.url, &tokens),
-        &work,
-        "rules",
-        &["--direct"],
-        script,
-        &[("CM_PATIENCE_SECONDS", "0")],
-        None,
+    let w = work.to_str().unwrap();
+    let out = cm(
+        &down.url,
+        &tokens,
+        &[
+            "--epoch",
+            "demo",
+            "claim",
+            "--lane",
+            "rules",
+            "--launch",
+            "launch-1",
+            "--card",
+            "card-1",
+            "--worktree",
+            w,
+            "--direct",
+        ],
     );
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("rules/r.md"), "a better rule\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("CM_API", &down.url)
+        .env("CM_TOKEN_DIR", &tokens)
+        .env("CM_PATIENCE_SECONDS", "0")
+        .args(["submit", "--worktree", w, "--launch", "launch-1"])
+        .args([
+            "--summary",
+            "Sharpen the rule",
+            "--adopt",
+            "rule/r=rules/r.md",
+        ])
+        .output()
+        .unwrap();
     assert!(last_line(&out).starts_with("unsent: "), "{:?}", text(&out));
     let lost = results(&down).last().unwrap().json();
     assert_eq!(origin_main(&work), sh(&work, &["rev-parse", "HEAD"]));
@@ -1057,4 +1107,571 @@ fn a_direct_push_that_may_have_landed_is_reported_by_cm_work_itself() {
         origin_main(&work).as_str()
     );
     assert!(text(&out).1.contains("may have landed"), "{:?}", text(&out));
+}
+
+/// Case table 1w, INT-4, TERM-4, HUP-4 and KILL-4 (design G): `cm work` ended by a signal while
+/// its command runs takes the command's group with it, a process the command left there
+/// included, whether or not `cm` could answer the signal. SIGINT, SIGTERM and SIGHUP are set to
+/// their defaults first, since a test may inherit them ignored.
+#[test]
+fn a_signal_to_cm_work_kills_its_commands_group() {
+    for signal in ["INT", "TERM", "HUP", "KILL"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let defaults = r#"$SIG{$_} = "DEFAULT" for qw(INT TERM HUP); exec @ARGV or die"#;
+        let mut cm = cm_work(
+            &["perl", "-e", defaults],
+            (&api.url, &tokens),
+            &work,
+            "lane-a",
+            &[],
+        )
+        .args([
+            "sh",
+            "-c",
+            "sleep 60 & echo $! > .cm/left.part; mv .cm/left.part .cm/left; sleep 60",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+        let left = work.join(".cm/left");
+        let start = std::time::Instant::now();
+        while !left.exists() && start.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let left = std::fs::read_to_string(&left).unwrap();
+        Command::new("kill")
+            .args(["-s", signal, &cm.id().to_string()])
+            .status()
+            .unwrap();
+        cm.wait().unwrap();
+        let start = std::time::Instant::now();
+        while alive(&left) && start.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            !ended(&left),
+            "{signal}: the command's group outlived cm work"
+        );
+    }
+}
+
+/// Case table 1w, E-1c and DISK-c-1 (design U): the usage sent is the last usage line this
+/// run's command printed, read from the stream it passed through. An earlier run's copy is
+/// never read, and a write that fails (a file-size limit, as a full disk fails it) loses none.
+#[test]
+fn usage_is_the_last_usage_line_this_run_printed() {
+    let line = |n: u64| {
+        format!(
+            r#"{{"usage":{{"input_tokens":{n},"cached_input_tokens":{n},"output_tokens":{n}}}}}"#
+        )
+    };
+    // E-1c: a read-only copy an earlier run left, holding its usage; this run prints none.
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let server = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let first = format!("echo '{}'; exit 3", line(7));
+    let out = run(
+        (&server.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        &first,
+        &[],
+        None,
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let copy = work.join(".cm/output.jsonl");
+    std::fs::write(&copy, format!("{}\n", line(7))).unwrap();
+    let mut mode = std::fs::metadata(&copy).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o444);
+    std::fs::set_permissions(&copy, mode).unwrap();
+    let out = run(
+        (&server.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        "exit 3",
+        &[],
+        None,
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = results(&server);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].json()["usage"]["output_tokens"], 7);
+    assert!(sent[1].json().get("usage").is_none(), "{}", sent[1].json());
+    // DISK-c-1: a usage line, more output than the limit lets a file hold, then another.
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let server = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let script = format!(
+        "echo '{}'; head -c 100000 /dev/zero | tr '\\0' x; echo; echo '{}'; exit 3",
+        line(1),
+        line(2)
+    );
+    let limited = ["sh", "-c", r#"trap '' XFSZ; ulimit -f 16; exec "$0" "$@""#];
+    let out = cm_work(&limited, (&server.url, &tokens), &work, "lane-a", &[])
+        .args(["sh", "-c", &script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = results(&server);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].json()["usage"]["output_tokens"],
+        2,
+        "{}",
+        sent[0].json()
+    );
+}
+
+/// Case table 1w, E-5c (design U): a command that cannot start is `cm work`'s own failure: the
+/// claim is given back saying so, and `cm work` exits non-zero.
+#[test]
+fn a_command_that_cannot_start_gives_the_claim_back_and_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let missing = dir.path().join("no-such-harness");
+    let out = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/release"));
+    let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
+    assert!(reason.contains("did not run"), "{reason}");
+}
+
+/// Case table 1w, INT-3b and DISK-f-3 (design F): a report kept while the write cannot finish
+/// (the kernel ends `cm` inside it, or the write fails, as a full disk fails it) leaves no
+/// `.cm/unsent.json`, so the folder is not stopped: the next `cm work` claims.
+#[test]
+fn a_kept_report_is_whole_or_absent() {
+    // 170 findings: the result, compact, fits under a limit of 8 blocks, whether a block is 512
+    // bytes (dash) or 1024 (bash); the kept report, indented, fits under neither.
+    let findings = vec![json!({"row": "r", "text": ""}); 170];
+    let result = json!({"verdict": "fix", "findings": findings}).to_string();
+    for (row, limit) in [
+        ("killed inside the write", r#"ulimit -f 8; exec "$0" "$@""#),
+        (
+            "the write fails",
+            r#"trap '' XFSZ; ulimit -f 8; exec "$0" "$@""#,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, judged) = scene(dir.path(), "review", FILES);
+        let down = api(reply("review", "claim-1", &judged, FAR), |req, _| {
+            req.path
+                .ends_with("/result")
+                .then(|| (503, problem("store", "down")))
+        });
+        let script = format!("printf '%s' '{result}' > .cm/result.json");
+        let out = cm_work(
+            &["sh", "-c", limit],
+            (&down.url, &tokens),
+            &work,
+            "review",
+            &[],
+        )
+        .env("CM_PATIENCE_SECONDS", "0")
+        .args(["sh", "-c", &script])
+        .output()
+        .unwrap();
+        assert!(!out.status.success(), "{row}: {:?}", text(&out));
+        assert!(
+            results(&down).iter().any(|r| r.path.ends_with("/result")),
+            "{row}"
+        );
+        assert!(
+            !work.join(".cm/unsent.json").exists(),
+            "{row}: a part file stops the folder"
+        );
+        let up = api(reply("review", "claim-1", &judged, FAR), |_, _| None);
+        let out = run((&up.url, &tokens), &work, "review", &[], "true", &[], None);
+        assert!(out.status.success(), "{row}: {:?}", text(&out));
+        assert!(
+            up.requests().iter().any(|r| r.path.ends_with("/claims")),
+            "{row}"
+        );
+    }
+}
+
+/// Case table 1w, REF-6a, REF-6b, REF-6c, LOST-f and DISK-f-6 (design L): a report that does not
+/// land, refused or kept or neither, says what it leaves: the card, and what a submission
+/// pushed (the head and its pull request, or the commit on main) or a release's reason.
+#[test]
+fn an_undelivered_report_says_what_it_leaves() {
+    let refuse = |what: &'static str, status: u16| {
+        move |req: &Request, _: usize| {
+            req.path
+                .ends_with(what)
+                .then(|| (status, problem("no_open_claim", "no open claim")))
+        }
+    };
+    let change = r#"echo change > src.txt; printf '{"summary":"Change"}' > .cm/result.json"#;
+    // REF-6a: a pull-request card's submission refused after its push.
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let server = api(reply("work", "claim-1", &base, FAR), refuse("/result", 409));
+    let bin = forge(dir.path(), OPENS_ONE);
+    let out = run(
+        (&server.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        change,
+        &[],
+        Some(&bin),
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let head = sh(
+        &dir.path().join("origin.git"),
+        &["rev-parse", "refs/heads/card/demo/card-1"],
+    );
+    let said = text(&out).1;
+    assert!(
+        said.contains(&format!(
+            "card card-1: {head} is pushed, with the pull request https://forge.example.invalid/o/r/pull/1"
+        )),
+        "REF-6a: {said}"
+    );
+    // REF-6b: a direct card's submission refused after its push.
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let server = api(reply("work", "claim-1", &base, FAR), refuse("/result", 404));
+    let out = run(
+        (&server.url, &tokens),
+        &work,
+        "lane-a",
+        &["--direct"],
+        change,
+        &[],
+        None,
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let said = text(&out).1;
+    let on_main = format!("card card-1: {} is on main", origin_main(&work));
+    assert!(said.contains(&on_main), "REF-6b: {said}");
+    assert!(
+        !said.lines().any(|l| l.starts_with("cm submit")),
+        "REF-6b: {said}"
+    );
+    // REF-6c: a direct push that may have landed, sent again with --commit, then refused.
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let server = api(reply("work", "claim-1", &base, FAR), refuse("/result", 404));
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap()
+        .stdout;
+    let real = String::from_utf8(real).unwrap();
+    let real = real.trim();
+    let bin = dir.path().join("bin");
+    tool(
+        &bin,
+        "git",
+        &format!(
+            "case \" $* \" in *\" push --porcelain \"*) '{real}' \"$@\"; echo 'fatal: the remote end hung up' >&2; exit 128 ;; esac\nexec '{real}' \"$@\""
+        ),
+    );
+    let out = run(
+        (&server.url, &tokens),
+        &work,
+        "lane-a",
+        &["--direct"],
+        change,
+        &[],
+        Some(&bin),
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let said = text(&out).1;
+    assert!(said.contains("may have landed"), "REF-6c: {said}");
+    let on_main = format!("card card-1: {} is on main", origin_main(&work));
+    assert!(said.contains(&on_main), "REF-6c: {said}");
+    // LOST-f: a give-back after a refused push, kept unsent: Git's words above `unsent:`.
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    tool(
+        &dir.path().join("origin.git/hooks"),
+        "pre-receive",
+        "echo 'no pushes today' >&2; exit 1",
+    );
+    let server = api(reply("work", "claim-1", &base, FAR), |req, _| {
+        req.path
+            .ends_with("/release")
+            .then(|| (503, problem("store", "down")))
+    });
+    let bin = forge(dir.path(), OPENS_ONE);
+    let env = [("CM_PATIENCE_SECONDS", "0")];
+    let out = run(
+        (&server.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        change,
+        &env,
+        Some(&bin),
+    );
+    let said = text(&out).1;
+    assert!(last_line(&out).starts_with("unsent: "), "LOST-f: {said}");
+    let before: Vec<&str> = said.lines().collect();
+    assert!(
+        before[..before.len() - 1]
+            .iter()
+            .any(|l| l.contains("no pushes today")),
+        "LOST-f: {said}"
+    );
+    // DISK-f-6: a pull-request card's report that could be neither sent nor kept.
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let server = api(reply("work", "claim-1", &base, FAR), |req, _| {
+        req.path
+            .ends_with("/result")
+            .then(|| (503, problem("store", "down")))
+    });
+    let bin = forge(dir.path(), OPENS_ONE);
+    let locked = format!("{change}; chmod a-w .cm");
+    let out = run(
+        (&server.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        &locked,
+        &env,
+        Some(&bin),
+    );
+    Command::new("chmod")
+        .arg("u+w")
+        .arg(work.join(".cm"))
+        .status()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(!work.join(".cm/unsent.json").exists());
+    let head = sh(
+        &dir.path().join("origin.git"),
+        &["rev-parse", "refs/heads/card/demo/card-1"],
+    );
+    let said = text(&out).1;
+    assert!(
+        said.contains(&format!(
+            "card card-1: {head} is pushed, with the pull request"
+        )),
+        "DISK-f-6: {said}"
+    );
+}
+
+/// Case table 1w, N-7a (design T): a worker's summary that cites a `cmrn:` reference, in any
+/// letter case, goes on no public forge. Nothing is committed, pushed or opened, and the claim
+/// is given back saying why.
+#[test]
+fn a_summary_citing_a_cmrn_is_not_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let bin = forge(dir.path(), OPENS_ONE);
+    let script = r#"echo change > src.txt
+printf '{"summary":"Do cmrn:demo:card/card-1\\n\\nAs CMRN:demo:card/card-1 asks."}' > .cm/result.json"#;
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        script,
+        &[],
+        Some(&bin),
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let origin = dir.path().join("origin.git");
+    assert_eq!(sh(&origin, &["for-each-ref", "refs/heads/card/"]), "");
+    let log = std::fs::read_to_string(dir.path().join("gh.log")).unwrap_or_default();
+    assert!(!log.contains("pr create"), "{log}");
+    assert_eq!(
+        sh(&work, &["rev-parse", "HEAD"]),
+        base,
+        "cm committed the summary"
+    );
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/release"));
+    let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
+    assert!(reason.contains("`cmrn:`"), "{reason}");
+}
+
+/// Whether `schema` meets a strict structured output's rules, as the Responses API applies them
+/// to what Codex sends with `"strict": true` (Codex passes the file through as
+/// `text.format.schema`): an object at the root and no composition anywhere, every object closed
+/// with each of its keys required, and every value typed.
+fn strict(schema: &Value, root: bool) -> Result<(), String> {
+    let object = schema.as_object().ok_or("not an object")?;
+    if root && object.get("type") != Some(&json!("object")) {
+        return Err("the root is not an object".to_owned());
+    }
+    if ["oneOf", "anyOf", "allOf"]
+        .iter()
+        .any(|k| object.contains_key(*k))
+    {
+        return Err(format!("composed: {schema}"));
+    }
+    if object.get("type").is_none() {
+        return Err(format!("no type: {schema}"));
+    }
+    if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+        if object.get("additionalProperties") != Some(&json!(false)) {
+            return Err(format!("not closed: {schema}"));
+        }
+        let required = object.get("required").and_then(Value::as_array);
+        for (key, value) in properties {
+            if !required.is_some_and(|r| r.contains(&json!(key))) {
+                return Err(format!("{key} is not required"));
+            }
+            strict(value, false)?;
+        }
+    }
+    object
+        .get("items")
+        .map_or(Ok(()), |items| strict(items, false))
+}
+
+/// Case table 1w, S-1, S-2 and S-4 (design S): the schema laid out for each kind of card is one
+/// Codex's `--output-schema` can send in strict mode.
+#[test]
+fn every_result_schema_is_a_strict_structured_output() {
+    for kind in ["work", "bug", "review"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+        let api = api(reply(kind, "claim-1", &base, FAR), |_, _| None);
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "--epoch",
+                "demo",
+                "claim",
+                "--lane",
+                "lane-a",
+                "--launch",
+                "launch-1",
+                "--card",
+                "card-1",
+                "--worktree",
+                work.to_str().unwrap(),
+            ],
+        );
+        assert!(out.status.success(), "{kind}: {:?}", text(&out));
+        let text = std::fs::read_to_string(work.join(".cm/result.schema.json")).unwrap();
+        let schema: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(strict(&schema, true), Ok(()), "{kind}: {schema}");
+    }
+}
+
+/// Case table 1w, S-5 (design S): each result in the strict form a model writes, every key
+/// present and the unused one null, reads as what it says.
+#[test]
+fn each_result_reads_in_its_strict_form() {
+    for (row, kind, result, route, kind_sent) in [
+        (
+            "summary",
+            "work",
+            r#"{"summary":"Change","ask":null}"#,
+            "/result",
+            "submission",
+        ),
+        (
+            "work ask",
+            "work",
+            r#"{"summary":null,"ask":"q"}"#,
+            "/asks",
+            "",
+        ),
+        (
+            "bug result",
+            "bug",
+            r#"{"result":"none","ask":null}"#,
+            "/result",
+            "result",
+        ),
+        (
+            "bug ask",
+            "bug",
+            r#"{"result":null,"ask":"q"}"#,
+            "/asks",
+            "",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+        let api = api(reply(kind, "claim-1", &base, FAR), |req, _| {
+            req.path
+                .ends_with("/result")
+                .then(|| (200, receipt("submitted")))
+        });
+        let bin = forge(dir.path(), OPENS_ONE);
+        let script = format!("echo change > src.txt; printf '%s' '{result}' > .cm/result.json");
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "lane-a",
+            &[],
+            &script,
+            &[],
+            Some(&bin),
+        );
+        assert!(out.status.success(), "{row}: {:?}", text(&out));
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1, "{row}");
+        assert!(sent[0].path.ends_with(route), "{row}: {}", sent[0].path);
+        if !kind_sent.is_empty() {
+            assert_eq!(sent[0].json()["kind"], kind_sent, "{row}");
+        }
+    }
+}
+
+/// Case table 1w, REF-3b (the conductor's call): under `cm work`, a report refused for its token
+/// or for this `cm`'s version after the push is kept for `--resend`, as the resend keeps it,
+/// since a renewed token or a newer `cm` may be answered otherwise.
+#[test]
+fn a_token_or_upgrade_refusal_after_a_push_keeps_the_report() {
+    let upgrade = json!({"code": "upgrade_required", "sentence": "this cm is too old",
+        "min_client": "0.20.3"})
+    .to_string();
+    for (row, status, answer) in [
+        (
+            "token",
+            401,
+            problem("token_expired", "the token has expired"),
+        ),
+        ("upgrade", 426, upgrade),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+        let api = api(reply("work", "claim-1", &base, FAR), move |req, _| {
+            req.path
+                .ends_with("/result")
+                .then(|| (status, answer.clone()))
+        });
+        let bin = forge(dir.path(), OPENS_ONE);
+        let script = r#"echo change > src.txt; printf '{"summary":"Change"}' > .cm/result.json"#;
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "lane-a",
+            &[],
+            script,
+            &[],
+            Some(&bin),
+        );
+        assert!(!out.status.success(), "{row}: {:?}", text(&out));
+        assert!(
+            last_line(&out).starts_with("unsent: "),
+            "{row}: {:?}",
+            text(&out)
+        );
+        assert!(work.join(".cm/unsent.json").exists(), "{row}");
+    }
 }

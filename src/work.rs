@@ -191,27 +191,40 @@ impl Unsent {
         serde_json::from_slice(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
     }
 
-    /// What a refused submission leaves on the forge with no claim to report it, for the
-    /// runner to record.
-    fn pushed(&self) -> String {
-        let Report::SubmitResult {
+    /// Writes the kept report whole or not at all: beside its place, synced, then renamed, so
+    /// a crash or a full disk inside the write leaves no part file to stop the folder.
+    fn keep(&self, dir: &Path) -> Result<PathBuf, Error> {
+        let path = dir.join(worktree::UNSENT);
+        let part = path.with_extension(format!("json.cm-{}", std::process::id()));
+        let text = serde_json::to_vec_pretty(self).map_err(|e| Error::Input(e.to_string()))?;
+        let mut file = std::fs::File::create(&part).map_err(|e| Error::io(&part, e))?;
+        std::io::Write::write_all(&mut file, &text)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| Error::io(&part, e))?;
+        std::fs::rename(&part, &path).map_err(|e| Error::io(&path, e))?;
+        Ok(path)
+    }
+}
+
+/// Says what a report that did not land leaves, for a person or the runner to record: the
+/// card, and what a submission pushed or a release's reason. The first send and the resend
+/// both print it, whatever stopped the report.
+fn left(card: &str, report: &Report) {
+    let said = match report {
+        Report::SubmitResult {
             body: types::ResultBody::Submission(submission),
             ..
-        } = &self.report
-        else {
-            return String::new();
-        };
-        match &submission.revision {
+        } => match &submission.revision {
             types::RevisionBody::PullBody(pull) => format!(
-                "\ncard {}: {} is pushed, with the pull request {}, and the API refused this report of it",
-                self.card, pull.head, pull.pull
+                "{} is pushed, with the pull request {}",
+                pull.head, pull.pull
             ),
-            types::RevisionBody::CommitBody(commit) => format!(
-                "\ncard {}: {} is on main, and the API refused this report of it",
-                self.card, commit.commit
-            ),
-        }
-    }
+            types::RevisionBody::CommitBody(commit) => format!("{} is on main", commit.commit),
+        },
+        Report::Release { body } => format!("the release's reason: {}", body.reason),
+        Report::SubmitResult { .. } | Report::Ask { .. } => return,
+    };
+    eprintln!("cm: card {card}: {said}");
 }
 
 /// Sends `report` until the API answers it, each call for up to the patience. A submission
@@ -283,35 +296,47 @@ pub(crate) async fn deliver(
     signer: Signer,
     report: Report,
 ) -> Result<types::Written, Error> {
+    delivered(held, signer, report, Error::retried).await
+}
+
+/// [`deliver`], keeping the report on each failure `kept` names. In a worktree, a report that
+/// did not land says what it leaves.
+async fn delivered(
+    held: &Held,
+    signer: Signer,
+    report: Report,
+    kept: fn(&Error) -> bool,
+) -> Result<types::Written, Error> {
     let Held::Worktree { dir, file } = held else {
         return answered(held, signer, &report).await;
     };
     worktree::reap(dir, file, crate::tokens::now);
-    match answered(held, signer, &report).await {
-        Err(error) if error.retried() => {
-            let route = report.route();
-            let unsent = Unsent {
-                signer,
-                epoch: file.epoch.clone(),
-                lane: file.lane.clone(),
-                claim: file.claim.clone(),
-                launch: file.launch.clone(),
-                card: file.card.clone(),
-                report,
-            };
-            let cm = dir.join(".cm");
-            std::fs::create_dir_all(&cm).map_err(|e| Error::io(&cm, e))?;
-            let path = dir.join(worktree::UNSENT);
-            let text =
-                serde_json::to_string_pretty(&unsent).map_err(|e| Error::Input(e.to_string()))?;
-            std::fs::write(&path, text).map_err(|e| Error::io(&path, e))?;
-            Err(Error::Unsent(format!(
-                "{route} got no answer ({error}); kept in {}",
-                path.display()
-            )))
-        }
-        answer => answer,
+    let error = match answered(held, signer, &report).await {
+        Err(error) => error,
+        answer => return answer,
+    };
+    left(&file.card, &report);
+    if !kept(&error) {
+        return Err(error);
     }
+    let route = report.route();
+    let unsent = Unsent {
+        signer,
+        epoch: file.epoch.clone(),
+        lane: file.lane.clone(),
+        claim: file.claim.clone(),
+        launch: file.launch.clone(),
+        card: file.card.clone(),
+        report,
+    };
+    let cm = dir.join(".cm");
+    std::fs::create_dir_all(&cm).map_err(|e| Error::io(&cm, e))?;
+    let path = unsent.keep(dir)?;
+    eprintln!("cm: {error}");
+    Err(Error::Unsent(format!(
+        "{route} got no final answer; kept in {}",
+        path.display()
+    )))
 }
 
 fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
@@ -338,13 +363,14 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 }
 
 pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
-    take(ctx, args).await.map(drop)
+    take(ctx, args, Error::retried).await.map(drop)
 }
 
 /// Steps 1 to 4: claims, and given a worktree puts it on the card's commit and lays out
 /// `.cm/` there, giving the claim back if it cannot. Prints what it claimed, or that it
-/// claimed nothing, and says whether it holds a claim.
-async fn take(ctx: &Ctx, args: ClaimArgs) -> Result<bool, Error> {
+/// claimed nothing, and says whether it holds a claim. A give-back is kept on each failure
+/// `kept` names.
+async fn take(ctx: &Ctx, args: ClaimArgs, kept: fn(&Error) -> bool) -> Result<bool, Error> {
     let epoch = ctx.epoch()?;
     if let Some(dir) = &args.worktree {
         worktree::ready(dir, &args.reap)?;
@@ -472,7 +498,7 @@ async fn take(ctx: &Ctx, args: ClaimArgs) -> Result<bool, Error> {
                 reason: format!("the worktree could not be set up for the claim: {error}"),
                 usage: None,
             };
-            deliver(&held, Signer::Lane, Report::Release { body }).await?;
+            delivered(&held, Signer::Lane, Report::Release { body }, kept).await?;
             return Err(error);
         }
     }
@@ -658,6 +684,7 @@ fn worked(
         )
         .into());
     }
+    public(summary)?;
     let place = file.place()?;
     let branch = match &place {
         Place::Branch(target) => Some(target.branch.as_str()),
@@ -708,22 +735,28 @@ fn worked(
     }
 }
 
-/// A failure after a direct push put `pushed` on main. Where the same call sent again may be
-/// answered otherwise (no answer, a token or an upgrade refusal), it ends with the one command
-/// that finishes the submit; after a final refusal it says what is true and names none. It
-/// never says the claim has not reported: an earlier send whose reply was lost may have
-/// landed, and the store refuses a closed epoch before it looks for that send's receipt.
+/// Text `cm` puts on the public forge (a commit message, a pull request's title and body) never
+/// holds a CMRN. Checked before anything is committed, so no commit `cm` makes holds one.
+fn public(text: &str) -> Result<(), Error> {
+    match text.to_ascii_lowercase().contains("cmrn:") {
+        false => Ok(()),
+        true => Err(Error::Input(
+            "the summary holds a `cmrn:` reference, which never goes on the public forge: say what changed and how it was tested without it".to_owned(),
+        )),
+    }
+}
+
+/// A failure after a direct push put `pushed` on main that the same call sent again may meet
+/// otherwise (no answer, a token or an upgrade refusal, a file that could not be read): it
+/// ends with the one command that finishes the submit. A final refusal names none: the report
+/// says what it leaves ([`left`]). It never says the claim has not reported: an earlier send
+/// whose reply was lost may have landed, and the store refuses a closed epoch before it looks
+/// for that send's receipt.
 fn on_main(error: Error, dir: &Path, file: &ClaimFile, pushed: &Oid, args: &SubmitArgs) -> Error {
-    let then = match error {
-        Error::Refused(_) => format!(
-            "{pushed} is on main, and the API refused this attempt to report it: the refusal is final, so sending the same report again cannot change it"
-        ),
-        _ => format!(
-            "{pushed} is on main; this finishes the submit:\n{}",
-            finishing(dir, file, pushed, args)
-        ),
-    };
-    Error::Input(format!("{error}\n{then}"))
+    Error::Input(format!(
+        "{error}\n{pushed} is on main; this finishes the submit:\n{}",
+        finishing(dir, file, pushed, args)
+    ))
 }
 
 /// The one command that reports `commit`, on main, for this claim with what this submit
@@ -874,17 +907,22 @@ fn prepared(held: &Held, args: &SubmitArgs, usage: Option<types::Usage>) -> Resu
     Ok((body, files, pushed))
 }
 
-/// Sends a prepared submission. A failure after a direct push, but for one kept unsent, says
-/// what is on main and what finishes it.
+/// Sends a prepared submission, keeping it on each failure `kept` names. A failure after a
+/// direct push, but for a final refusal or one kept unsent, says what finishes it.
 async fn sent(
     held: &Held,
     (body, files, pushed): Ready,
     args: &SubmitArgs,
+    kept: fn(&Error) -> bool,
 ) -> Result<types::Written, Error> {
     let report = Report::SubmitResult { body, files };
-    match (deliver(held, Signer::Lane, report).await, held, pushed) {
+    match (
+        delivered(held, Signer::Lane, report, kept).await,
+        held,
+        pushed,
+    ) {
         (Err(error), Held::Worktree { dir, file }, Some(pushed))
-            if !matches!(error, Error::Unsent(_)) =>
+            if !matches!(error, Error::Unsent(_) | Error::Refused(_)) =>
         {
             Err(on_main(error, dir, file, &pushed, args))
         }
@@ -896,7 +934,7 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
     match prepared(&held, &args, usage) {
-        Ok(ready) => ctx.answer(&sent(&held, ready, &args).await?),
+        Ok(ready) => ctx.answer(&sent(&held, ready, &args, Error::retried).await?),
         Err(Pushing::Stop(error) | Pushing::Unsure { said: error, .. }) => Err(error),
     }
 }
@@ -1209,24 +1247,29 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         reap: worker.reap,
         direct: worker.direct,
     };
-    if !take(ctx, claim).await? {
+    if !take(ctx, claim, Error::unfinal).await? {
         return Ok(());
     }
     let file = ClaimFile::held(&dir, &worker.launch)?;
-    let outcome = match harness::ran(&dir, &worker.command, file.lease_until) {
-        Ok(Ran::Exited(status)) if status.success() => harness::said(&dir, file.card_kind),
-        Ok(Ran::Exited(status)) => {
-            Outcome::Release(format!("the worker's command failed: {status}"))
+    let ran = harness::ran(&dir, &worker.command, file.lease_until);
+    let kind = file.card_kind;
+    let held = Held::Worktree {
+        dir: dir.clone(),
+        file: Box::new(file),
+    };
+    let (ran, usage) = match ran {
+        Ok(ran) => ran,
+        Err(error) => {
+            let stop = Error::Input(format!("the worker's command did not run: {error}"));
+            return stopped(&held, stop, None).await;
         }
-        Ok(Ran::Cut) => Outcome::Release(
+    };
+    let outcome = match ran {
+        Ran::Exited(status) if status.success() => harness::said(&dir, kind),
+        Ran::Exited(status) => Outcome::Release(format!("the worker's command failed: {status}")),
+        Ran::Cut => Outcome::Release(
             "the claim's lease had ten minutes left, so cm killed the worker's command".to_owned(),
         ),
-        Err(error) => Outcome::Release(format!("the worker's command did not run: {error}")),
-    };
-    let usage = harness::used(&dir);
-    let held = Held::Worktree {
-        dir,
-        file: Box::new(file),
     };
     let closing = |reason: String| types::Closing {
         reason,
@@ -1250,7 +1293,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         Outcome::Result(result) => remedied(&held, result, None, usage.clone()).map(Report::result),
     };
     match report {
-        Ok(report) => ctx.answer(&deliver(&held, Signer::Lane, report).await?),
+        Ok(report) => ctx.answer(&delivered(&held, Signer::Lane, report, Error::unfinal).await?),
         Err(stop) => stopped(&held, stop, usage).await,
     }
 }
@@ -1260,13 +1303,13 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
 async fn submitted(
     ctx: &Ctx,
     held: &Held,
-    summary: harness::Summary,
+    summary: String,
     usage: Option<types::Usage>,
 ) -> Result<(), Error> {
     let mut args = SubmitArgs {
         holder: Holder::default(),
-        summary: Some(summary.summary),
-        adopt: summary.adopt,
+        summary: Some(summary),
+        adopt: Vec::new(),
         commit: None,
         usage: usage.as_ref().map(|u| {
             format!(
@@ -1284,7 +1327,7 @@ async fn submitted(
         ready => ready,
     };
     match ready {
-        Ok(ready) => ctx.answer(&sent(held, ready, &args).await?),
+        Ok(ready) => ctx.answer(&sent(held, ready, &args, Error::unfinal).await?),
         Err(Pushing::Stop(stop) | Pushing::Unsure { said: stop, .. }) => {
             stopped(held, stop, usage).await
         }
@@ -1298,7 +1341,7 @@ async fn stopped(held: &Held, stop: Error, usage: Option<types::Usage>) -> Resul
         reason: stop.to_string(),
         usage,
     };
-    deliver(held, Signer::Lane, Report::Release { body }).await?;
+    delivered(held, Signer::Lane, Report::Release { body }, Error::unfinal).await?;
     eprintln!(
         "cm: claim {} is given back with what stopped it",
         held.claim()
@@ -1319,7 +1362,11 @@ async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
     };
     let path = dir.join(worktree::UNSENT);
     let remove = || std::fs::remove_file(&path).map_err(|e| Error::io(&path, e));
-    match answered(&held, kept.signer, &kept.report).await {
+    let answer = answered(&held, kept.signer, &kept.report).await;
+    if answer.is_err() {
+        left(&kept.card, &kept.report);
+    }
+    match answer {
         Ok(written) => {
             remove()?;
             ctx.answer(&written)
@@ -1327,15 +1374,17 @@ async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
         Err(Error::Refused(problem)) => {
             remove()?;
             Err(Error::Input(format!(
-                "refused {problem}: the answer is final, so {} is removed{}",
+                "refused {problem}: the answer is final, so {} is removed",
                 path.display(),
-                kept.pushed()
             )))
         }
-        Err(error) => Err(Error::Unsent(format!(
-            "{} got no final answer ({error}); still kept in {}",
-            kept.report.route(),
-            path.display()
-        ))),
+        Err(error) => {
+            eprintln!("cm: {error}");
+            Err(Error::Unsent(format!(
+                "{} got no final answer; still kept in {}",
+                kept.report.route(),
+                path.display()
+            )))
+        }
     }
 }

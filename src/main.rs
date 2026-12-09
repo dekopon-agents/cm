@@ -120,8 +120,9 @@ enum Command {
     /// --worktree` does, run the command there with the packet on its standard input, and report
     /// what it left in .cm/result.json as `submit`, `verdict`, `bug-result`, `ask` or `release`
     /// would. A command that fails, leaves no result, or still runs with ten minutes of the lease
-    /// left gives the claim back; so does any stop of cm's own Git before the report, with Git's
-    /// words. A report that gets no answer is kept in .cm/unsent.json, and `--resend` sends it.
+    /// left gives the claim back; so do a command that cannot start and any stop of cm's own Git
+    /// before the report, with what stopped it. A report that gets no answer, or is refused for
+    /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
     /// Write a child card under a bug or carding card's claim (work token).
     Child(work::ChildArgs),

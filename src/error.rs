@@ -62,6 +62,13 @@ impl Error {
             | Self::Unsent(_) => false,
         }
     }
+
+    /// A failure the same call sent again may be answered otherwise: no answer, or a refusal
+    /// a renewed token or a newer cm may change. `cm work` keeps a report on one, as
+    /// `--resend` does.
+    pub fn unfinal(&self) -> bool {
+        self.retried() || matches!(self, Self::Token(_) | Self::Upgrade { .. })
+    }
 }
 
 impl fmt::Display for Error {
