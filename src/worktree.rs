@@ -479,7 +479,10 @@ fn schema(kind: CardKind) -> serde_json::Value {
 }
 
 /// Step 4: `.cm/` after the checkout, ignored through `info/exclude`, holding the
-/// packet, the result's schema and the claim, and no result from an earlier run.
+/// packet, the result's schema and the claim, and no result from an earlier run. Every
+/// worktree of the clone reads that file, so its line is `/.cm/`, anchored: the `.cm/` an
+/// earlier cm wrote hides new files under a repository's own `.cm/` folders, and is replaced,
+/// every other line kept, by a rename, so no Git reading the file sees it part written.
 pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> {
     let exclude = PathBuf::from(git(
         dir,
@@ -490,21 +493,24 @@ pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> 
             "info/exclude",
         ],
     )?);
-    let listed = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if !listed.lines().any(|line| line.trim() == ".cm/") {
+    let listed = std::fs::read(&exclude).or_else(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        _ => Err(Error::io(&exclude, e)),
+    })?;
+    let lines = listed.split_inclusive(|b| *b == b'\n');
+    if !lines.clone().any(|line| line.trim_ascii() == b"/.cm/") {
+        let mut kept = Vec::new();
+        for line in lines.filter(|line| line.trim_ascii() != b".cm/") {
+            kept.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
+            kept.push(b'\n');
+        }
+        kept.extend_from_slice(b"/.cm/\n");
         if let Some(parent) = exclude.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
-        let mut out = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&exclude)
-            .map_err(|e| Error::io(&exclude, e))?;
-        let lead = match listed.is_empty() || listed.ends_with('\n') {
-            true => "",
-            false => "\n",
-        };
-        writeln!(out, "{lead}.cm/").map_err(|e| Error::io(&exclude, e))?;
+        let fresh = exclude.with_extension(format!("cm-{}", std::process::id()));
+        std::fs::write(&fresh, kept).map_err(|e| Error::io(&fresh, e))?;
+        std::fs::rename(&fresh, &exclude).map_err(|e| Error::io(&exclude, e))?;
     }
     if !crate::git::ignored(dir, ".cm")? {
         return Err(Error::Input(

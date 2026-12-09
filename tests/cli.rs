@@ -4212,6 +4212,61 @@ fn what_the_stash_leaves_gives_the_claim_back_naming_it() {
     }
 }
 
+/// Fable 26c note 4, ruling 156's check: `info/exclude` is every worktree's of the clone, so
+/// a claim anchors its line, `/.cm/`, and replaces the unanchored `.cm/` an earlier cm wrote,
+/// keeping every other line. In a repository that tracks a nested `a/.cm/x`, a new file
+/// beside it stays visible to `git status` after a claim, in the claim's worktree and in the
+/// primary checkout, and the claim's own `.cm/` stays ignored.
+#[test]
+fn a_claim_ignores_only_the_top_cm_folder_in_every_worktree_of_the_clone() {
+    for earlier in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(
+            dir.path(),
+            &[(".gitignore", "/target/\n"), ("a/.cm/x", "tracked\n")],
+        );
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        let lane = dir.path().join("lane");
+        sh(
+            &work,
+            &["worktree", "add", "-q", "--detach", lane.to_str().unwrap()],
+        );
+        let exclude = sh(
+            &lane,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "info/exclude",
+            ],
+        );
+        let (before, after) = match earlier {
+            true => (
+                "# a person's\n.cm/\nlocal-only/",
+                "# a person's\nlocal-only/\n/.cm/\n",
+            ),
+            false => ("", "/.cm/\n"),
+        };
+        std::fs::write(&exclude, before).unwrap();
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let api = work_api(&base);
+        let out = claim_work(&api, &tokens, &lane, &["--direct"]);
+        assert!(out.status.success(), "{earlier}: {:?}", text(&out));
+        for (checkout, name) in [(&lane, "y"), (&work, "z")] {
+            std::fs::write(checkout.join("a/.cm").join(name), "new\n").unwrap();
+            let status = sh(checkout, &["status", "--porcelain"]);
+            assert_eq!(status, format!("?? a/.cm/{name}"), "{earlier}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&exclude).unwrap(),
+            after,
+            "{earlier}"
+        );
+        assert!(lane.join(".cm/claim.json").is_file(), "{earlier}");
+    }
+}
+
 /// The SHA-256 of `text`, in lowercase hex.
 fn sha256(text: &str) -> String {
     use sha2::Digest;
