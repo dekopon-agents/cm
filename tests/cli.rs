@@ -4434,6 +4434,26 @@ fn card_view(generation: u64, submissions: u32) -> serde_json::Value {
         "lineage": "l-1"})
 }
 
+/// The service writes `opened: []` on a write's event and leaves it out of a start's; the
+/// generated type leaves an empty list out. Both read back as given: an absent key, a `null`
+/// and `[]` are the same value (the smoke's card history, at fixer 7's first gate).
+#[test]
+fn a_card_history_with_an_empty_opened_list_reads() {
+    let mut view = card_view(1, 0);
+    view["history"] = json!([
+        {"seq": 1, "at": 1, "actor": "t", "verb": "create", "opened": []},
+        {"seq": 2, "at": 2, "actor": "t", "verb": "start", "lane": "lane-a", "launch": "launch-1"},
+    ]);
+    let api = StandIn::start(move |_, _| (200, view.to_string()));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let args = [
+        "--epoch", "demo", "--json", "card", "show", "--card", "card-1",
+    ];
+    let out = cm(&api.url, dir.path(), &args);
+    assert!(out.status.success(), "{:?}", text(&out));
+}
+
 /// Every force carries what its caller read of the card: a release and a ship the lineage,
 /// generation and count of submissions, a cancel and a reset the lineage, so one read before
 /// a restore, a new claim or a submit is refused stale and never applied.

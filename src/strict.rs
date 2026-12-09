@@ -6,8 +6,9 @@
 //! (`["accept",[]]` for `{"verdict":"accept","findings":[]}`), and a one-key object holding
 //! `null` into a unit variant (`{"accept":null}` for `"accept"`). So every decode of JSON from
 //! outside cm writes what it read back to JSON and requires the value it was given, by value,
-//! so key order does not count (the service's exact read-back, ruling 172). An absent key and
-//! a `null` are the same value, as an `Option` reads both. [`from_slice`], [`from_value`] and
+//! so key order does not count (the service's exact read-back, ruling 172). An absent key, a
+//! `null` and `[]` are the same value: an `Option` or a list holding none, which the generated
+//! types may leave out. [`from_slice`], [`from_value`] and
 //! [`exact`] also refuse a key the type does not read. [`subset`] is for writers cm does not
 //! control, `gh` and a worker's harness, which may add keys cm never reads; every key cm
 //! does read must still come back as it was given.
@@ -60,12 +61,15 @@ fn differs(read: &Value, given: &Value, open: bool, at: &str) -> Option<String> 
     match (read, given) {
         (Value::Object(read), Value::Object(given)) => (given.keys())
             .chain(read.keys().filter(|key| !given.contains_key(*key)))
-            .find_map(|key| match (read.get(key), given.get(key)) {
-                (None, Some(inner)) if open || inner.is_null() => None,
-                (None, Some(_)) => Some(format!("{at}.{key} is a key cm does not read")),
-                (r, g) => {
-                    let (r, g) = (r.unwrap_or(&Value::Null), g.unwrap_or(&Value::Null));
-                    differs(r, g, open, &format!("{at}.{key}"))
+            .find_map(|key| {
+                let at = format!("{at}.{key}");
+                let none = |v: &Value| v.is_null() || v.as_array().is_some_and(Vec::is_empty);
+                match (read.get(key), given.get(key)) {
+                    (Some(read), Some(given)) => differs(read, given, open, &at),
+                    (None, Some(v)) | (Some(v), None) if none(v) => None,
+                    (None, Some(_)) if open => None,
+                    (None, Some(_)) => Some(format!("{at} is a key cm does not read")),
+                    _ => Some(format!("{at} is absent where cm reads a value")),
                 }
             }),
         (Value::Array(read), Value::Array(given)) if read.len() == given.len() => (read.iter())
@@ -202,6 +206,8 @@ mod tests {
     struct Judged {
         verdict: Word,
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rows: Vec<String>,
     }
 
     /// Review 7's R7-1: the rule is the read-back, whatever lenient form serde takes.
@@ -215,10 +221,11 @@ mod tests {
         let accept = Judged {
             verdict: Word::Accept,
             note: None,
+            rows: Vec::new(),
         };
         for text in [
             r#"{"verdict":"accept"}"#,
-            r#"{"verdict":"accept","note":null}"#,
+            r#"{"verdict":"accept","note":null,"rows":[]}"#,
         ] {
             assert_eq!(
                 from_slice::<Judged>(text.as_bytes()).unwrap(),
