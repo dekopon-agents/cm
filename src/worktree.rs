@@ -346,8 +346,9 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// A scratch worktree is reset, whatever is there. Otherwise each Git operation left in
 /// progress gets its one ordinary ending, once, and changes not on the card's branch are
 /// stashed under a name holding the ended claim's card, so none is carried into this card's
-/// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
-/// the claim back, and the folder waits for a person to clean it.
+/// commit. The stash runs again after the checkout, since the destination's ignore rules can
+/// show a file the ended claim's hid. Where Git refuses either, or a stash leaves anything Git
+/// shows, the error gives the claim back, and the folder waits for a person to clean it.
 pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
     let place = file.place()?;
     let scratch = matches!(place, Place::Detached { scratch: true, .. });
@@ -360,7 +361,10 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
         Place::Branch(target) => git(dir, &["branch", "--show-current"])? == target.branch,
         Place::Detached { scratch, .. } => *scratch,
     };
-    if !here && dirty(dir)? {
+    let aside = || {
+        if here || !dirty(dir)? {
+            return Ok(());
+        }
         let ended = ClaimFile::read(dir).map_or("no claim cm recorded".to_owned(), |f| {
             format!("card {}", f.card)
         });
@@ -373,9 +377,13 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
                 left.replace('\n', ", ")
             )));
         }
-    }
+        Ok(())
+    };
+    aside()?;
     let target = match place {
-        Place::Detached { commit, scratch } => return detach(dir, &commit, scratch),
+        Place::Detached { commit, scratch } => {
+            return detach(dir, &commit, scratch).and_then(|()| aside());
+        }
         Place::Branch(target) => target,
     };
     let name = target.branch.as_str();
@@ -419,7 +427,7 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
             git(dir, &["checkout", "--quiet", "-b", name, base.as_str()])?;
         }
     }
-    Ok(())
+    aside()
 }
 
 /// `commit`, fetched from origin by its id, and read back as that commit.
