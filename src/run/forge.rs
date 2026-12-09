@@ -196,6 +196,12 @@ impl Check {
     }
 }
 
+/// An Actions run as `gh run view --json status` gives it.
+#[derive(Deserialize, Serialize)]
+struct Run {
+    status: String,
+}
+
 /// The repository and pull request every call names, and the checkout `gh` runs in.
 pub struct Forge<'a> {
     pub dir: &'a Path,
@@ -273,6 +279,14 @@ impl Forge<'_> {
             Some(0 | 1 | 8) => read(&String::from_utf8_lossy(&out.stdout), "gh pr checks"),
             _ => Err(Failed::Other(format!("{command}: {said}"))),
         }
+    }
+
+    /// Whether the Actions run `run` has completed: every job of it, required or not. The
+    /// forge refuses a re-run of a run still in progress.
+    pub fn finished(&self, run: &str) -> Result<bool, Failed> {
+        let text = self.gh(&["run", "view", run, "-R", &self.repo, "--json", "status"])?;
+        let run: Run = read(&text, "gh run view")?;
+        Ok(run.status == "completed")
     }
 
     pub fn rerun(&self, run: &str) -> Result<(), Failed> {

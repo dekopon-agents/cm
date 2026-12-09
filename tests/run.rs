@@ -47,6 +47,8 @@ const READ: &str = "api graphql -f query=Pull -f owner=o -f name=r -F number=7";
 const CHECKS: &str = "pr checks 7 -R o/r --required --json name,state,bucket,link";
 const DEQUEUE: &str = "api graphql -f query=Dequeue(id) -f id=PR_7";
 const RERUN: &str = "run rerun 123 -R o/r --failed";
+/// The read of run 123's own status, which every job of it decides, required or not.
+const RUN: &str = "run view 123 -R o/r --json status";
 const CARD: &str = "card-1~ship~1";
 /// The actor the merge queue removes an entry as, the commit of the group it built, and the
 /// reads of that group's run and jobs.
@@ -150,6 +152,10 @@ fn passed() -> Value {
 
 fn timed_out(job: u32) -> Value {
     check("TIMED_OUT", "fail", job)
+}
+
+fn run_is(status: &str) -> Value {
+    ok(json!({"status": status}))
 }
 
 fn entered(id: &str) -> Value {
@@ -808,6 +814,7 @@ fn a_required_check_that_timed_out_is_run_again_once() {
     c[0].1.splice(0..0, [ok(pr(&w.r)), ok(pr(&w.r))]);
     c[1].1 = vec![timed_out(9), passed()];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
+    c.push((RUN.to_owned(), vec![run_is("completed")]));
     let s = ship(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(w.count(RERUN), 1);
@@ -828,6 +835,7 @@ fn a_required_check_that_times_out_twice_is_an_ask() {
         (READ, vec![ok(pr(&w.r))]),
         (CHECKS, vec![timed_out(9), timed_out(10)]),
         (RERUN, vec![ok(json!({}))]),
+        (RUN, vec![run_is("completed")]),
     ];
     let s = ship(&w, &[], &c);
     s.asked("timed out or was cancelled");
@@ -844,6 +852,7 @@ fn the_first_attempts_timeout_still_shown_after_the_rerun_is_waited_out() {
         .splice(0..0, [ok(pr(&w.r)), ok(pr(&w.r)), ok(pr(&w.r))]);
     c[1].1 = vec![timed_out(9), timed_out(9), passed()];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
+    c.push((RUN.to_owned(), vec![run_is("completed")]));
     let s = ship(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(w.count(RERUN), 1);
@@ -857,6 +866,7 @@ fn no_rerun_reaches_the_forge_before_its_note() {
         (READ, vec![ok(pr(&w.r))]),
         (CHECKS, vec![timed_out(9)]),
         (RERUN, vec![ok(json!({}))]),
+        (RUN, vec![run_is("completed")]),
     ];
     let s = ship_with(&w, &[], &c, |api| api.notes_fail = true);
     s.released("the ship script failed");
@@ -871,6 +881,7 @@ fn a_rerun_whose_reply_is_lost_is_noted_as_the_retry() {
         (READ, vec![ok(pr(&w.r))]),
         (CHECKS, vec![timed_out(9)]),
         (RERUN, vec![refused(1, "HTTP 502: Bad Gateway")]),
+        (RUN, vec![run_is("completed")]),
     ];
     let s = ship(&w, &[], &c);
     s.asked("two hours ran out");
@@ -1173,6 +1184,7 @@ fn a_drop_after_the_rerun_is_an_ask() {
     ];
     c[1].1 = vec![timed_out(9), passed()];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
+    c.push((RUN.to_owned(), vec![run_is("completed")]));
     let s = ship(&w, &[], &calls(&c));
     s.asked("(failed_checks, by github-merge-queue)");
     assert_eq!(w.count(&enqueue(&w.r)), 1);
@@ -2156,6 +2168,7 @@ fn a_timed_out_check_is_rerun_only_once_no_required_job_is_pending() {
         passed(),
     ];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
+    c.push((RUN.to_owned(), vec![run_is("completed")]));
     let s = ship(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     let log = w.log("log");
@@ -2181,4 +2194,37 @@ fn a_forge_answer_with_an_array_for_an_object_reads_as_no_answer() {
     let s = ship(&w, &[], &calls(&c));
     s.asked("gh pr checks answered what does not read: $[0] is an array where an object belongs");
     assert_eq!(w.count(&enqueue(&w.r)), 0);
+}
+
+/// Review 6's R6-3: the required checks show only `test`, timed out, while an optional job of
+/// the same run is still going. The forge refuses a re-run of a run in progress, so the retry
+/// note and the re-run wait until the run itself reads `completed`.
+#[test]
+fn a_timed_out_check_is_rerun_only_once_its_run_has_completed() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 4));
+    c[1].1 = vec![timed_out(9), timed_out(9), passed()];
+    c.push((RERUN.to_owned(), vec![ok(json!({}))]));
+    c.push((
+        RUN.to_owned(),
+        vec![run_is("in_progress"), run_is("completed")],
+    ));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    let log = w.log("log");
+    let rerun = log.iter().position(|l| l == RERUN);
+    let done = log.iter().enumerate().filter(|(_, l)| *l == RUN).nth(1);
+    assert!(
+        rerun
+            .zip(done)
+            .is_some_and(|(rerun, (done, _))| rerun > done),
+        "re-ran a run still in progress: {log:?}"
+    );
+    assert_eq!(w.count(RERUN), 1);
+    let noted = s
+        .notes
+        .iter()
+        .position(|n| n.starts_with("retry used for "));
+    assert_eq!(noted, Some(0), "{:?}", s.notes);
 }

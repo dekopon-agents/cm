@@ -551,6 +551,13 @@ impl<'a> Pass<'a> {
                     ids.iter().map(|(r, j)| (r.as_str(), j.as_str())).unzip();
                 runs.sort_unstable();
                 runs.dedup();
+                // The forge refuses a re-run while any job of the run is going, and the
+                // required checks do not show the others: wait for the run itself to complete.
+                for run in &runs {
+                    if !self.patient(|f| f.finished(run)).await? {
+                        return Ok(Flow::Wait);
+                    }
+                }
                 let what = format!("{RERAN}{}, jobs {}", runs.join(" "), jobs.join(" "));
                 self.note(format!("{RETRY}{}: {what}", self.reviewed))
                     .await?;
@@ -722,8 +729,8 @@ impl<'a> Pass<'a> {
 }
 
 /// Step 4's reading of the required checks: a failure first, then one still running, then one
-/// that timed out or was cancelled. A re-run waits for every required job to finish, since the
-/// forge refuses one for a run still in progress.
+/// that timed out or was cancelled. A re-run waits for every required job to finish, and then
+/// for each run it re-runs to complete, since the forge refuses one for a run still in progress.
 fn classify(checks: &[forge::Check]) -> Checks {
     let late = |c: &&forge::Check| c.bucket == "cancel" || c.state == "TIMED_OUT";
     if let Some(failed) = checks.iter().find(|c| c.bucket == "fail" && !late(c)) {
