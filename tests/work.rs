@@ -149,6 +149,18 @@ fn last_line(out: &Output) -> String {
     text(out).1.lines().last().unwrap_or_default().to_owned()
 }
 
+/// Whether the process `pid` still ran, killing it if it did, so a test leaves nothing running.
+fn ended(pid: &str) -> bool {
+    let still = alive(pid);
+    if still {
+        Command::new("kill")
+            .args(["-9", pid.trim()])
+            .status()
+            .unwrap();
+    }
+    still
+}
+
 /// Whether a process still runs: `kill -0` succeeds.
 fn alive(pid: &str) -> bool {
     Command::new("kill")
@@ -176,7 +188,7 @@ fn a_work_card_is_claimed_worked_and_submitted() {
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
     let bin = forge(dir.path(), OPENS_ONE);
     let script = r#"cat > .cm/seen
-(sleep 60 & echo $! > .cm/left)
+(sleep 60 2>/dev/null & echo $! > .cm/left)
 echo 'the card'"'"'s work' > src.txt
 echo '{"usage":{"input_tokens":9,"cached_input_tokens":9,"output_tokens":9}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":5,"cached_input_tokens":2,"output_tokens":3,"reasoning_output_tokens":1}}'
@@ -197,7 +209,7 @@ printf '{"summary":"Change src\\n\\nTested by hand."}' > .cm/result.json"#;
         "Do the work.\n"
     );
     let left = std::fs::read_to_string(work.join(".cm/left")).unwrap();
-    assert!(!alive(&left), "what the command left was not killed");
+    assert!(!ended(&left), "what the command left was not killed");
     assert!(
         text(&out).0.contains("\"turn.completed\""),
         "{:?}",
@@ -317,7 +329,10 @@ fn no_result_or_a_failing_command_gives_the_claim_back_after_the_cleanup() {
 #[test]
 fn a_command_that_outlives_its_lease_is_killed_with_its_group() {
     for (row, script) in [
-        ("in the group", "sleep 60 & echo $! > .cm/left; sleep 60"),
+        (
+            "in the group",
+            "sleep 60 2>/dev/null & echo $! > .cm/left; sleep 60",
+        ),
         (
             "out of the group",
             "perl -MPOSIX -e 'POSIX::setsid(); open(F, \">.cm/left\"); print F $$; close F; sleep 60' 2>/dev/null & sleep 60",
@@ -331,13 +346,7 @@ fn a_command_that_outlives_its_lease_is_killed_with_its_group() {
         let start = std::time::Instant::now();
         let out = run((&api.url, &tokens), &work, "lane-a", &[], script, &[], None);
         let left = std::fs::read_to_string(work.join(".cm/left")).unwrap_or_default();
-        let still = alive(&left);
-        if row == "out of the group" && still {
-            Command::new("kill")
-                .args(["-9", left.trim()])
-                .status()
-                .unwrap();
-        }
+        let still = ended(&left);
         assert!(out.status.success(), "{row}: {:?}", text(&out));
         assert!(
             start.elapsed().as_secs() < 30,
