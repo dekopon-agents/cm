@@ -2865,6 +2865,94 @@ fn a_repeated_claim_the_folder_holds_moves_nothing() {
     assert_eq!(again.requests().len(), 1, "nothing was given back");
 }
 
+/// R16-1: a layout cut short between its writes (here at the schema) leaves no claim file
+/// naming the claim, so the same launch's repeated answer lays the folder out whole: the
+/// schema is written and an earlier claim's result is removed, never counted for this one.
+#[test]
+fn a_layout_cut_short_is_laid_out_whole_on_the_repeated_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let exclude = work.join(sh(&work, &["rev-parse", "--git-path", "info/exclude"]));
+    std::fs::write(&exclude, ".cm/\n").unwrap();
+    std::fs::create_dir_all(work.join(".cm/result.schema.json")).unwrap();
+    std::fs::write(
+        work.join(".cm/result.json"),
+        r#"{"summary": "an earlier card's"}"#,
+    )
+    .unwrap();
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let mut reply = work_reply(&base, "card/demo/card-1");
+    reply["repeated"] = json!(true);
+    let api = work_api_replying(reply, None);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(!out.status.success(), "the schema's write fails");
+    std::fs::remove_dir(work.join(".cm/result.schema.json")).unwrap();
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(
+        !work.join(".cm/result.json").exists(),
+        "an earlier claim's result is left for this one"
+    );
+    assert!(work.join(".cm/result.schema.json").is_file());
+}
+
+/// R16-2: the API took the claim while main was at M1 and cm died before writing the file;
+/// the card's earlier pull request then merged as M2. The repeated answer's client base is
+/// M1, the first request's tip, so M2 is beyond the floor and is submitted. A bug card's
+/// base may be its work card's, so it is still put at main's tip.
+#[test]
+fn a_repeated_claim_keeps_the_floor_its_first_request_sent() {
+    for kind in ["work", "bug"] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(dir.path(), &[("src.txt", "a\n")]);
+        let first = sh(&work, &["rev-parse", "HEAD"]);
+        let merged = commit(
+            &work,
+            &[("src.txt", "b\n")],
+            "the card's earlier pull request",
+        );
+        sh(&work, &["checkout", "-q", "--detach", &first]);
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "work", Some("lane-a"));
+        let mut reply = work_reply(&first, "card/demo/card-1");
+        reply["repeated"] = json!(true);
+        reply["card_kind"] = json!(kind);
+        let api = work_api_replying(reply, None);
+        let out = claim_work(&api, &tokens, &work, &[]);
+        assert!(out.status.success(), "{kind}: {:?}", text(&out));
+        if kind == "bug" {
+            assert_eq!(
+                sh(&work, &["rev-parse", "HEAD"]),
+                merged,
+                "a bug card at main's tip"
+            );
+            continue;
+        }
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[
+                "submit",
+                "--worktree",
+                work.to_str().unwrap(),
+                "--launch",
+                "launch-1",
+                "--commit",
+                &merged,
+            ],
+        );
+        assert!(out.status.success(), "{:?}", text(&out));
+        let sent = api.requests();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].json()["revision"]["commit"], merged.as_str());
+    }
+}
+
 /// A stand-in `gh` that answers a read of pull request 7 by its number as `state` from the
 /// branch `card/adopted`, any read by address as open at `HEAD`, and logs every call.
 fn adopted_gh(bin: &std::path::Path, state: &str, log: &std::path::Path) {
@@ -3385,6 +3473,7 @@ fn a_lapse_cuts_the_lease_and_leaves_the_worktree() {
         let token = std::fs::read_to_string(tokens.join(format!("demo/{name}.jwt"))).unwrap();
         format!("Bearer {}", token.trim())
     };
+    assert_eq!(sent.len(), 3, "the claim and then two lapses");
     for (request, name) in sent[1..].iter().zip(["review", "run"]) {
         assert_eq!(request.path, "/v1/epochs/demo/claims/claim-1/lapse");
         assert_eq!(request.header("authorization"), Some(bearer(name).as_str()));

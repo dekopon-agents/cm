@@ -38,7 +38,8 @@ pub struct ClaimFile {
     pub launch: Id,
     pub reap: Vec<String>,
     /// Main's tip as cm fetched it for the claim: where a direct work card and a bug card are
-    /// put, and what a commit named for a work card must be beyond. Never the target's base.
+    /// put, and what a commit named for a work card must be beyond. Never a preflight's base;
+    /// on a repeated work claim, its client base, which is the tip its first request sent.
     pub tip: Oid,
     pub direct: bool,
     pub card: String,
@@ -435,7 +436,7 @@ fn schema(kind: CardKind) -> serde_json::Value {
 }
 
 /// Step 4: `.cm/` after the checkout, ignored through `info/exclude`, holding the
-/// packet, the claim and the result's schema, and no result from an earlier run.
+/// packet, the result's schema and the claim, and no result from an earlier run.
 pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> {
     let exclude = PathBuf::from(git(
         dir,
@@ -474,14 +475,15 @@ pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> 
         std::fs::write(&path, text).map_err(|e| Error::io(&path, e))
     };
     put(PACKET, packet.to_owned())?;
-    put(CLAIM, pretty(file)?)?;
     put(SCHEMA, pretty(&schema(file.card_kind))?)?;
     let result = dir.join(RESULT);
     match std::fs::remove_file(&result) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::io(&result, e)),
-    }
+    }?;
+    // Last, since a repeated answer skips the setup when this file names its claim.
+    put(CLAIM, pretty(file)?)
 }
 
 fn pretty(value: &impl Serialize) -> Result<String, Error> {

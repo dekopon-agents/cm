@@ -257,6 +257,15 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
     };
     if let (Some(dir), Some(tip)) = (&args.worktree, tip) {
         let laid = ClaimFile::read(dir).is_ok_and(|file| file.claim == claimed.claim);
+        // A repeated work claim's client base is the tip its first request sent, which main
+        // may have passed since: that stays the floor.
+        let base = claimed.target.as_ref().and_then(|t| t.base.as_ref());
+        let tip = match (claimed.repeated, claimed.card_kind, base) {
+            (true, CardKind::Work, Some(types::TargetBase::ClientBase(base))) => {
+                Oid::parse(&base.commit).unwrap_or(tip)
+            }
+            _ => tip,
+        };
         let file = ClaimFile {
             epoch: epoch.clone(),
             lane: args.lane.clone(),
