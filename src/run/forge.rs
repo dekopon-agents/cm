@@ -31,8 +31,8 @@ const PULL: &str = "query Pull($owner: String!, $name: String!, $number: Int!) {
 repository(owner: $owner, name: $name) { pullRequest(number: $number) { id state mergeable \
 baseRefName headRefOid isMergeQueueEnabled mergeCommit { oid } mergeQueueEntry { id state \
 headCommit { oid } enqueuer { login } } timelineItems(last: 1, itemTypes: \
-[REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { id reason actor { login } \
-beforeCommit { oid } } } } } } }";
+[REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { id reason \
+actor { login } } } } } } }";
 
 const ENQUEUE: &str = "mutation Enqueue($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: \
 {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { id } } }";
@@ -79,15 +79,13 @@ pub struct Entry {
 }
 
 /// The newest removal of the pull request from the queue: the forge's id for it, its reason
-/// in the forge's words (`merged`, `failed_checks`, `merge_conflict`), who removed it, and the
-/// commit of the group the queue built, whose runs hold the checks.
+/// in the forge's words (`merged`, `failed_checks`, `merge_conflict`), and who removed it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Removal {
     pub id: String,
     pub reason: Option<String>,
     pub actor: Option<Login>,
-    pub before_commit: Option<Commit>,
 }
 
 #[derive(Deserialize)]
@@ -196,24 +194,6 @@ impl Check {
         let job = job.split(['/', '?', '#']).next()?;
         (number(run) && number(job)).then_some((run, job))
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Run {
-    database_id: u64,
-}
-
-#[derive(Deserialize)]
-struct Jobs {
-    jobs: Vec<Job>,
-}
-
-/// One job of a merge-group run and how it concluded.
-#[derive(Deserialize)]
-pub struct Job {
-    pub name: String,
-    pub conclusion: Option<String>,
 }
 
 /// The repository and pull request every call names, and the checkout `gh` runs in.
@@ -334,29 +314,5 @@ impl Forge<'_> {
     /// Takes the pull request out of the queue: the call names the pull request, not an entry.
     pub fn dequeue(&self, pull: &str) -> Result<(), Failed> {
         self.graphql(DEQUEUE, &[("id", pull)]).map(drop)
-    }
-
-    /// The jobs of the group the queue built at `commit`, a removal's `beforeCommit`: its runs,
-    /// each as its newest attempt.
-    pub fn group_jobs(&self, commit: &str) -> Result<Vec<Job>, Failed> {
-        let list = self.gh(&[
-            "run",
-            "list",
-            "-R",
-            &self.repo,
-            "-c",
-            commit,
-            "--event",
-            "merge_group",
-            "--json",
-            "databaseId",
-        ])?;
-        let mut jobs = Vec::new();
-        for run in read::<Vec<Run>>(&list, "gh run list")? {
-            let id = run.database_id.to_string();
-            let view = self.gh(&["run", "view", &id, "-R", &self.repo, "--json", "jobs"])?;
-            jobs.extend(read::<Jobs>(&view, "gh run view")?.jobs);
-        }
-        Ok(jobs)
     }
 }

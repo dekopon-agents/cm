@@ -54,9 +54,6 @@ const CONFLICTS: &str = "conflicts with the base";
 const MOVED: &str = "the branch changed after review";
 const CLOSED: &str = "the pull request was closed without a merge";
 
-/// The actor the merge queue removes an entry as.
-const QUEUE: &str = "github-merge-queue";
-
 /// What the claim names: the repository, the pull request's number and `R`.
 pub struct Named {
     repo: String,
@@ -116,8 +113,7 @@ enum Note<'a> {
         head: &'a str,
         entry: &'a str,
     },
-    /// The one retry for a head, before the forge write it buys: a re-run naming its jobs, or
-    /// a new entry naming the removal it answers.
+    /// Step 4's one re-run for a head, before the forge write: the runs and jobs it re-runs.
     Retry {
         head: &'a str,
         what: &'a str,
@@ -201,11 +197,6 @@ enum Next {
     Adopt(String),
     /// Take this script's entry out of the queue: the head moved.
     TakeOut(String),
-    /// The queue removed the entry for its checks: read the jobs of the group at this commit.
-    Group {
-        removal: String,
-        commit: String,
-    },
     /// Read the required checks on `R`, then arm or re-run.
     Checks,
 }
@@ -324,7 +315,7 @@ impl<'a> Pass<'a> {
             })
     }
 
-    /// What the open retry for `R` bought, if one is open.
+    /// What step 4's open re-run for `R` re-ran, if one is open.
     fn retry(&self) -> Option<&str> {
         self.open().iter().find_map(|n| match note(n) {
             Note::Retry { head, what } if head == self.head() => Some(what),
@@ -430,7 +421,6 @@ impl<'a> Pass<'a> {
                 ))),
                 Err(why) => Flow::Failed(why),
             },
-            Next::Group { removal, commit } => self.group(&removal, &commit).await?,
             Next::Checks => self.checks().await?,
         })
     }
@@ -500,7 +490,8 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// A removal after the open arming note: why the entry is gone, from the forge's words.
+    /// A removal after the open arming note: why the entry is gone, from the forge's words. The
+    /// script never buys a second entry, so a drop that is not a merge or a conflict is an ask.
     fn dropped(&self, pull: &Pull, removal: &Removal, since: &[String]) -> Next {
         let reason = removal.reason.as_deref().unwrap_or("no reason given");
         let actor = removal
@@ -519,65 +510,9 @@ impl<'a> Pass<'a> {
         if pull.mergeable == Mergeable::Conflicting || reason == "merge_conflict" {
             return Next::End(End::Fix(CONFLICTS.to_owned()));
         }
-        let paid = format!("removal {}", removal.id);
-        if self.retry().is_some_and(|what| what.ends_with(&paid)) {
-            return Next::Checks;
-        }
-        match (reason, actor, &removal.before_commit) {
-            ("failed_checks", QUEUE, Some(commit)) => Next::Group {
-                removal: removal.id.clone(),
-                commit: commit.oid.clone(),
-            },
-            _ => Next::End(End::Ask(format!(
-                "the merge queue dropped the pull request ({reason}, by {actor}), which is not a removal this script reads as a check's"
-            ))),
-        }
-    }
-
-    /// Step 6: the queue removed the entry for its checks. A required job of its group that
-    /// timed out or was cancelled, with none failed, buys the head's one retry: a new entry.
-    /// With no required check named, no job is evidence of one, and the drop is an ask.
-    async fn group(&mut self, removal: &str, commit: &str) -> Result<Flow, Halt> {
-        let required = self.patient(Forge::checks).await?;
-        let required: Vec<String> = required.into_iter().map(|c| c.name).collect();
-        let jobs = self.patient(|f| f.group_jobs(commit)).await?;
-        let jobs: Vec<_> = jobs.iter().filter(|j| required.contains(&j.name)).collect();
-        let ended = |how: &[&str]| {
-            jobs.iter()
-                .find(|j| how.contains(&j.conclusion.as_deref().unwrap_or_default()))
-        };
-        let (failed, late) = (ended(&["failure"]), ended(&["timed_out", "cancelled"]));
-        if let (None, Some(_), None) = (failed, late, self.retry()) {
-            let entry = self.arming().and_then(|(_, since)| {
-                since.iter().rev().find_map(|n| match note(n) {
-                    Note::Armed { entry, .. } => Some(entry.to_owned()),
-                    _ => None,
-                })
-            });
-            let entry = entry.unwrap_or_else(|| "unnamed".to_owned());
-            let what = format!("entry {entry} dropped, removal {removal}");
-            self.note(format!("{RETRY}{}: {what}", self.reviewed))
-                .await?;
-            return self.checks().await;
-        }
-        let check =
-            failed
-                .or(late)
-                .map_or("no required check of its group ended so".to_owned(), |j| {
-                    format!(
-                        "{} {}",
-                        j.name,
-                        j.conclusion.as_deref().unwrap_or("unknown")
-                    )
-                });
-        let used = if self.retry().is_some() {
-            "; the retry for this head is used"
-        } else {
-            ""
-        };
-        Ok(Flow::End(End::Ask(format!(
-            "the merge queue dropped the pull request (failed_checks): {check}{used}"
-        ))))
+        Next::End(End::Ask(format!(
+            "the merge queue dropped the pull request ({reason}, by {actor}), and this script never enqueues a head twice"
+        )))
     }
 
     /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so

@@ -46,12 +46,14 @@ sys.exit(1)
 const READ: &str = "api graphql -f query=Pull -f owner=o -f name=r -F number=7";
 const CHECKS: &str = "pr checks 7 -R o/r --required --json name,state,bucket,link";
 const DEQUEUE: &str = "api graphql -f query=Dequeue(id) -f id=PR_7";
-const QUEUE_RUN: &str = "run view 555 -R o/r --json jobs";
 const RERUN: &str = "run rerun 123 -R o/r --failed";
 const CARD: &str = "card-1~ship~1";
-/// The actor the merge queue removes an entry as, and the commit of the group it built.
+/// The actor the merge queue removes an entry as, the commit of the group it built, and the
+/// reads of that group's run and jobs.
 const QUEUE: &str = "github-merge-queue";
 const GROUP: &str = "0123456789abcdef0123456789abcdef01234567";
+const QUEUE_RUNS: &str = "run list -R o/r -c 0123456789abcdef0123456789abcdef01234567 --event merge_group --json databaseId";
+const QUEUE_JOBS: &str = "run view 555 -R o/r --json jobs";
 
 fn enqueue(r: &str) -> String {
     format!("api graphql -f query=Enqueue(pullRequestId,expectedHeadOid) -f id=PR_7 -f head={r}")
@@ -61,11 +63,6 @@ fn status(r: &str) -> String {
     format!(
         "api -X POST repos/o/r/statuses/{r} -f state=success -f context=cm/ship -f description=The head both reviews accepted, put in the merge queue"
     )
-}
-
-/// The runs of the group the queue built at `GROUP`.
-fn group_runs() -> String {
-    format!("run list -R o/r -c {GROUP} --event merge_group --json databaseId")
 }
 
 /// The notes the script writes before and after its enqueue.
@@ -114,15 +111,31 @@ fn merged(head: &str, merge: &str) -> Value {
 
 /// The pull request open with no entry, its newest removal `id` in the forge's words.
 fn removed(head: &str, id: &str, reason: Option<&str>, actor: &str) -> Value {
-    let before = (reason == Some("failed_checks")).then(|| json!({"oid": GROUP}));
     let removal = json!({"id": id, "reason": reason, "actor": {"login": actor},
-        "beforeCommit": before, "createdAt": "2099-01-01T00:00:00Z"});
+        "createdAt": "2099-01-01T00:00:00Z"});
     set(pr(head), "timelineItems", json!({"nodes": [removal]}))
 }
 
-/// The queue removed the entry for its group's checks.
+/// The queue removed the entry for its group's checks. The forge's event names the group's
+/// commit too, which the script does not read.
 fn dropped(head: &str, id: &str) -> Value {
-    removed(head, id, Some("failed_checks"), QUEUE)
+    let mut pull = removed(head, id, Some("failed_checks"), QUEUE);
+    let removal = &mut pull["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"][0];
+    removal["beforeCommit"] = json!({"oid": GROUP});
+    pull
+}
+
+/// The queue's own run for the group at `GROUP`, its required job timed out: the forge answers
+/// it, and the script never asks.
+fn queue_timeout() -> [(String, Vec<Value>); 2] {
+    let jobs = json!({"jobs": [{"name": "test", "conclusion": "timed_out"}]});
+    [
+        (
+            QUEUE_RUNS.to_owned(),
+            vec![ok(json!([{"databaseId": 555}]))],
+        ),
+        (QUEUE_JOBS.to_owned(), vec![ok(jobs)]),
+    ]
 }
 
 /// One required check, `test`, as job `job` of run 123.
@@ -137,18 +150,6 @@ fn passed() -> Value {
 
 fn timed_out(job: u32) -> Value {
     check("TIMED_OUT", "fail", job)
-}
-
-fn group_jobs(conclusion: &str) -> [(String, Vec<Value>); 2] {
-    [
-        (group_runs(), vec![ok(json!([{"databaseId": 555}]))]),
-        (
-            QUEUE_RUN.to_owned(),
-            vec![ok(
-                json!({"jobs": [{"name": "test", "conclusion": conclusion}]}),
-            )],
-        ),
-    ]
 }
 
 fn entered(id: &str) -> Value {
@@ -1090,8 +1091,12 @@ fn a_fetch_that_fails_once_is_read_again() {
     assert!(w.path("fetched-once").exists(), "no fetch failed");
 }
 
+/// Ruling 156's check on class E: a queue's own `failed_checks` removal for a required check
+/// that timed out, with the head's retry unused, is one delivered ask naming the reason. The
+/// stand-in still answers the queue's runs and jobs, which the script no longer reads, and a
+/// second enqueue that would merge: neither is called.
 #[test]
-fn a_drop_for_a_timed_out_check_buys_one_new_entry() {
+fn a_genuine_queue_timeout_is_one_ask_and_never_a_second_entry() {
     let w = world();
     let mut c = arms(&w, 1);
     c[0].1 = vec![
@@ -1103,53 +1108,24 @@ fn a_drop_for_a_timed_out_check_buys_one_new_entry() {
         ok(merged(&w.r, &w.merge)),
     ];
     c[3].1 = vec![entered("E1"), entered("E2")];
-    c.extend(group_jobs("timed_out"));
+    c.extend(queue_timeout());
     let s = ship(&w, &[], &calls(&c));
-    s.accepted(&w.merge);
-    assert_eq!(w.count(&enqueue(&w.r)), 2);
-    let retry = format!("retry used for {}: entry E1 dropped, removal M1", w.r);
+    s.asked("dropped the pull request (failed_checks, by github-merge-queue)");
+    assert_eq!(w.count(&enqueue(&w.r)), 1);
+    assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
     assert_eq!(
         s.notes,
         [
             arming(&w.r, "none"),
             armed(&w.r, "E1"),
-            retry,
-            arming(&w.r, "M1"),
-            armed(&w.r, "E2")
+            format!("closed: {}", s.report.1["reason"].as_str().unwrap()),
         ]
     );
 }
 
-/// S6.3: the retry is noted, then the head's checks are pending that minute: the next
-/// minute arms again, and the drop is not read as a second one.
+/// A drop after step 4's re-run is the same ask.
 #[test]
-fn a_retry_noted_before_its_entry_is_spent_on_that_entry() {
-    let w = world();
-    let mut c = arms(&w, 1);
-    c[0].1 = vec![
-        ok(pr(&w.r)),
-        ok(pr(&w.r)),
-        ok(dropped(&w.r, "M1")),
-        ok(dropped(&w.r, "M1")),
-        ok(dropped(&w.r, "M1")),
-        ok(queued(&w.r, "E2")),
-        ok(merged(&w.r, &w.merge)),
-    ];
-    c[1].1 = vec![
-        passed(),
-        passed(),
-        check("IN_PROGRESS", "pending", 9),
-        passed(),
-    ];
-    c[3].1 = vec![entered("E1"), entered("E2")];
-    c.extend(group_jobs("timed_out"));
-    let s = ship(&w, &[], &calls(&c));
-    s.accepted(&w.merge);
-    assert_eq!(w.count(&enqueue(&w.r)), 2);
-}
-
-#[test]
-fn a_drop_for_a_timed_out_check_after_the_retry_is_used_is_an_ask() {
+fn a_drop_after_the_rerun_is_an_ask() {
     let w = world();
     let mut c = arms(&w, 1);
     c[0].1 = vec![
@@ -1161,39 +1137,9 @@ fn a_drop_for_a_timed_out_check_after_the_retry_is_used_is_an_ask() {
     ];
     c[1].1 = vec![timed_out(9), passed()];
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
-    c.extend(group_jobs("timed_out"));
     let s = ship(&w, &[], &calls(&c));
-    s.asked("the retry for this head is used");
+    s.asked("(failed_checks, by github-merge-queue)");
     assert_eq!(w.count(&enqueue(&w.r)), 1);
-}
-
-#[test]
-fn a_second_drop_files_the_bug_card() {
-    let w = world();
-    let mut c = arms(&w, 1);
-    c[0].1 = vec![
-        ok(pr(&w.r)),
-        ok(pr(&w.r)),
-        ok(dropped(&w.r, "M1")),
-        ok(dropped(&w.r, "M1")),
-        ok(dropped(&w.r, "M2")),
-    ];
-    c[3].1 = vec![entered("E1"), entered("E2")];
-    c.extend(group_jobs("timed_out"));
-    let s = ship(&w, &[], &calls(&c));
-    s.asked("dropped the pull request (failed_checks): test timed_out");
-    assert_eq!(w.count(&enqueue(&w.r)), 2);
-}
-
-#[test]
-fn a_drop_for_a_failed_check_files_the_bug_card() {
-    let w = world();
-    let mut c = arms(&w, 0);
-    c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(dropped(&w.r, "M1"))];
-    c.extend(group_jobs("failure"));
-    let s = ship(&w, &[], &calls(&c));
-    s.asked("test failure");
-    assert!(!s.notes.iter().any(|n| n.starts_with("retry")));
 }
 
 /// S6.9: the forge's `merge_conflict` is a `fix` whatever `mergeable` reads yet.
@@ -1218,9 +1164,7 @@ fn a_removal_for_the_merge_waits_for_the_merged_state() {
     let w = world();
     let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
     let removal = removed(&w.r, "M1", Some("merged"), QUEUE);
-    let mut c = vec![(READ, vec![ok(removal), ok(merged(&w.r, &w.merge))])];
-    let jobs = group_jobs("success");
-    c.extend(jobs.iter().map(|(k, v)| (k.as_str(), v.clone())));
+    let c = [(READ, vec![ok(removal), ok(merged(&w.r, &w.merge))])];
     let s = ship(&w, &notes, &c);
     s.accepted(&w.merge);
 }
@@ -1236,7 +1180,6 @@ fn a_removal_by_a_person_is_an_ask_and_never_a_retry() {
             ok(pr(&w.r)),
             ok(removed(&w.r, "M1", reason, "someone")),
         ];
-        c.extend(group_jobs("cancelled"));
         let s = ship(&w, &[], &calls(&c));
         s.asked("by someone");
         assert_eq!(w.count(&enqueue(&w.r)), 1, "{reason:?}");
@@ -1252,11 +1195,8 @@ fn the_scripts_own_dequeue_is_never_read_as_a_cancellation() {
         armed(&w.r, "E1"),
         "taking entry E1 out of the merge queue".to_owned(),
     ];
-    let jobs = group_jobs("cancelled");
-    let mut c = calls(&jobs);
     let read = ok(removed(&w.r, "M1", None, "shipper"));
-    c.push((READ, vec![read]));
-    let s = ship(&w, &notes, &c);
+    let s = ship(&w, &notes, &[(READ, vec![read])]);
     s.asked("this script took its entry out");
     assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
@@ -1287,8 +1227,7 @@ fn ship_gate(w: &World, gate: Value, calls: &[(&str, Vec<Value>)]) -> Shipped {
     })
 }
 
-const FAILED_GROUP: &str =
-    "closed: the merge queue dropped the pull request (failed_checks): test failure";
+const FAILED_GROUP: &str = "closed: the merge queue dropped the pull request (failed_checks, by github-merge-queue), and this script never enqueues a head twice";
 
 /// S9.3: a gate resumed after an ask does not ask again for the drop it already reported.
 #[test]
@@ -1307,15 +1246,9 @@ fn a_gate_resumed_after_an_ask_arms_afresh() {
         ok(merged(&w.r, &w.merge)),
     ];
     c[3].1 = vec![entered("E2")];
-    c.extend(group_jobs("failure"));
     let s = ship_gate(&w, gate(&notes, &[1]), &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(s.notes[0], arming(&w.r, "M1"));
-    assert_eq!(
-        w.count(&group_runs()),
-        0,
-        "the reported drop was read again"
-    );
 }
 
 #[test]
@@ -1391,10 +1324,9 @@ fn a_closing_note_whose_ask_never_landed_leaves_the_drop_open() {
     ];
     let mut c = arms(&w, 1);
     c[0].1 = vec![ok(dropped(&w.r, "M1"))];
-    c.extend(group_jobs("failure"));
     let s = ship_gate(&w, gate(&notes, &[]), &calls(&c));
-    s.asked("dropped the pull request (failed_checks): test failure");
-    assert_eq!(writes(&w), [group_runs(), QUEUE_RUN.to_owned()]);
+    s.asked("dropped the pull request (failed_checks");
+    assert!(writes(&w).is_empty(), "{:?}", writes(&w));
 }
 
 /// S2 with the same words closing two claims: only the first one's ask was applied, so the
@@ -1412,9 +1344,8 @@ fn a_closing_note_counts_by_the_claim_whose_ask_was_applied() {
     ];
     let mut c = arms(&w, 1);
     c[0].1 = vec![ok(dropped(&w.r, "M2"))];
-    c.extend(group_jobs("failure"));
     let s = ship_gate(&w, gate(&notes, &[1]), &calls(&c));
-    s.asked("test failure");
+    s.asked("dropped the pull request (failed_checks");
     assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
 
@@ -1541,10 +1472,10 @@ fn a_lost_enqueue_is_not_followed_by_a_second_however_the_checks_read() {
     assert_eq!(w.count(CHECKS), 1);
 }
 
-/// S3: a removal the read after a lost enqueue shows is evidence the enqueue landed, and the
-/// retry rules decide what follows: a required timeout buys the head's one new entry.
+/// S3: a removal the read after a lost enqueue shows is evidence the enqueue landed, and it
+/// is decided as any drop: an ask, with one enqueue in all.
 #[test]
-fn a_lost_enqueue_accounted_for_by_its_removal_spends_the_retry() {
+fn a_lost_enqueue_accounted_for_by_its_removal_asks() {
     let w = world();
     let mut c = arms(&w, 1);
     c[0].1 = vec![
@@ -1556,20 +1487,10 @@ fn a_lost_enqueue_accounted_for_by_its_removal_spends_the_retry() {
         ok(merged(&w.r, &w.merge)),
     ];
     c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway"), entered("E2")];
-    c.extend(group_jobs("timed_out"));
+    c.extend(queue_timeout());
     let s = ship(&w, &[], &calls(&c));
-    s.accepted(&w.merge);
-    assert_eq!(w.count(&enqueue(&w.r)), 2);
-    let retry = format!("retry used for {}: entry unnamed dropped, removal M1", w.r);
-    assert_eq!(
-        s.notes,
-        [
-            arming(&w.r, "none"),
-            retry,
-            arming(&w.r, "M1"),
-            armed(&w.r, "E2")
-        ]
-    );
+    s.asked("dropped the pull request (failed_checks");
+    assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
 }
 
 /// Review 2's S4: the read after green checks decides on all it holds. A conflict, a queue
@@ -1637,54 +1558,6 @@ fn step_8s_read_after_its_dequeue_decides_on_every_field() {
             _ => s.released("refused gh's login"),
         }
         assert_eq!(writes(&w), [DEQUEUE, DEQUEUE], "{case}");
-    }
-}
-
-/// The runs of the group the queue built at `GROUP`, holding `jobs`.
-fn group_of(jobs: Value) -> [(String, Vec<Value>); 2] {
-    [
-        (group_runs(), vec![ok(json!([{"databaseId": 555}]))]),
-        (QUEUE_RUN.to_owned(), vec![ok(json!({ "jobs": jobs }))]),
-    ]
-}
-
-/// Review 2's S5: a queue's `failed_checks` removal buys the retry only on a required job that
-/// timed out or was cancelled, with no required job failed. With no required check, an
-/// optional job is no evidence; neither is an optional job beside a required one that passed.
-#[test]
-fn only_a_required_jobs_timeout_buys_the_queue_retry() {
-    let none_required = refused(1, "no required checks reported on the 'card' branch");
-    let job = |name: &str, how: &str| json!({"name": name, "conclusion": how});
-    for (checks, jobs, says) in [
-        (
-            none_required,
-            json!([job("lint", "cancelled")]),
-            "no required check of its group ended so",
-        ),
-        (
-            passed(),
-            json!([job("test", "success"), job("lint", "timed_out")]),
-            "no required check of its group ended so",
-        ),
-        (
-            passed(),
-            json!([job("test", "failure"), job("test", "timed_out")]),
-            "test failure",
-        ),
-    ] {
-        let w = world();
-        let mut c = arms(&w, 0);
-        c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(dropped(&w.r, "M1"))];
-        c[1].1 = vec![checks];
-        c.extend(group_of(jobs));
-        let s = ship(&w, &[], &calls(&c));
-        s.asked(says);
-        assert_eq!(w.count(&enqueue(&w.r)), 1, "{says}");
-        assert!(
-            !s.notes.iter().any(|n| n.starts_with("retry")),
-            "{:?}",
-            s.notes
-        );
     }
 }
 
