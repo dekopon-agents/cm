@@ -4,7 +4,7 @@ mod common;
 
 use std::process::Command;
 
-use common::StandIn;
+use common::{StandIn, copy_executable};
 
 fn target() -> &'static str {
     match (std::env::consts::ARCH, std::env::consts::OS) {
@@ -58,7 +58,7 @@ fn serve(archive: Vec<u8>, name: String, listed: String) -> StandIn {
 fn installed() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("cm");
-    std::fs::copy(env!("CARGO_BIN_EXE_cm"), &binary).unwrap();
+    copy_executable(std::path::Path::new(env!("CARGO_BIN_EXE_cm")), &binary);
     (dir, binary)
 }
 

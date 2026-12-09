@@ -6,7 +6,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
@@ -132,11 +132,35 @@ pub fn cm_with_path(url: &str, tokens: &Path, bin: &Path, args: &[&str]) -> Outp
 
 /// Writes an executable shell script `name` into `bin`.
 pub fn tool(bin: &Path, name: &str, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(bin).unwrap();
-    let path = bin.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable(&bin.join(name), &format!("#!/bin/sh\n{script}\n"));
+}
+
+/// Writes `text` to `path` as an executable, in a child process. Tests run in parallel
+/// threads, and a file this process held open for writing is inherited by every child
+/// another thread forks until that child execs: running the file in that window fails
+/// with ETXTBSY on Linux. A file only a child ever opened for writing has no such window.
+pub fn executable(path: &Path, text: &str) {
+    let mut child = Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success(), "writing {path:?}");
+}
+
+/// Copies the executable `from` to `to` in a child process, for the reason `executable`
+/// gives.
+pub fn copy_executable(from: &Path, to: &Path) {
+    let status = Command::new("cp").arg(from).arg(to).status().unwrap();
+    assert!(status.success(), "copying {from:?}");
 }
 
 pub fn text(out: &Output) -> (String, String) {

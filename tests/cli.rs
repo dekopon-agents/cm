@@ -2653,21 +2653,14 @@ fn a_direct_push_git_rejects_because_main_moved_is_tried_again_on_the_new_tip() 
     let hooks = work.join(".git/hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     let mark = dir.path().join("moved");
-    std::fs::write(
-        hooks.join("pre-rebase"),
-        format!(
+    executable(
+        &hooks.join("pre-rebase"),
+        &format!(
             "#!/bin/sh\n[ -e '{m}' ] && exit 0\ntouch '{m}'\ngit -C '{o}' push -q origin HEAD:refs/heads/main\n",
             m = mark.display(),
             o = other.display()
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        hooks.join("pre-rebase"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    );
     let out = cm(
         &api.url,
         &tokens,
@@ -2713,17 +2706,10 @@ fn a_claim_taken_during_the_rebase_is_not_pushed_as_this_card() {
     let moved = origin_main(&work);
     let hooks = work.join(".git/hooks");
     std::fs::create_dir_all(&hooks).unwrap();
-    std::fs::write(
-        hooks.join("post-rewrite"),
+    executable(
+        &hooks.join("post-rewrite"),
         "#!/bin/sh\nsed 's/\"launch-1\"/\"launch-2\"/' .cm/claim.json > .cm/b.json && mv .cm/b.json .cm/claim.json\necho 'B, not done' > b.txt\ngit add b.txt && git commit -q -m \"B's unfinished work\"\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        hooks.join("post-rewrite"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    );
     let out = cm(
         &api.url,
         &tokens,

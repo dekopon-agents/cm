@@ -615,7 +615,7 @@ fn run(row: &Row) -> Result<(), String> {
     let mut command = match row.before {
         Before::AncestorCargo => {
             let cargo = bin.join("cargo");
-            std::fs::copy(real("bash").unwrap(), &cargo).unwrap();
+            copy_executable(&real("bash").unwrap(), &cargo);
             let mut c = Command::new(&cargo);
             c.current_dir(&deep)
                 .arg("-c")

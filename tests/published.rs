@@ -579,7 +579,6 @@ impl Scene {
 
     /// A hook in `at` that runs `body` the first time only.
     fn hook_once(&self, at: &Path, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let hooks = PathBuf::from(sh(
             at,
             &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
@@ -591,8 +590,7 @@ impl Scene {
             mark.display(),
             mark.display()
         );
-        std::fs::write(hooks.join(name), script).unwrap();
-        std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&hooks.join(name), &script);
     }
 
     /// Makes the shape in `at`, a checkout of this scene. `local` is the commit only
@@ -790,13 +788,10 @@ impl Scene {
                     sh(at, &["commit", "-q", "-m", "more of the card"]);
                 }
                 let edit = self.root.join("edit-first");
-                std::fs::write(
+                executable(
                     &edit,
                     "#!/bin/sh\nsed '1s/^pick/edit/' \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
-                )
-                .unwrap();
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&edit, std::fs::Permissions::from_mode(0o755)).unwrap();
+                );
                 let paused = std::process::Command::new("git")
                     .current_dir(at)
                     .env("GIT_SEQUENCE_EDITOR", &edit)
