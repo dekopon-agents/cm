@@ -85,7 +85,8 @@ const NO_GRAFTS: &str = "/dev/null/grafts";
 
 /// Every Git cm starts: it reads the repository `-C` names, with its objects as stored
 /// (no replacement refs, no grafts), looks at the disk itself (no file-system monitor or
-/// untracked cache), and never waits on a prompt nobody can answer.
+/// untracked cache), and never waits on a prompt nobody can answer. Under a folder lock it
+/// keeps the lock as its standard input ([`crate::worktree::holding`]).
 pub fn command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     for name in REMOVED {
@@ -103,6 +104,9 @@ pub fn command(dir: &Path) -> Command {
             "-c",
             "core.untrackedCache=false",
         ]);
+    if let Some(folder) = crate::worktree::holding() {
+        command.stdin(folder);
+    }
     command
 }
 
@@ -384,8 +388,16 @@ pub fn merge_base(dir: &Path, one: &Oid, other: &Oid) -> Result<Oid, Error> {
 /// The commit `at` names, once the remote's main holds it: fetched first, then resolved,
 /// then judged by two ids. The only way cm says "published".
 pub fn published(dir: &Path, at: &str) -> Result<Oid, Error> {
+    published_as(dir, || commit(dir, at))
+}
+
+/// [`published`], with the commit given by `resolve` once the fetch is done.
+pub fn published_as(
+    dir: &Path,
+    resolve: impl FnOnce() -> Result<Oid, Error>,
+) -> Result<Oid, Error> {
     let tip = main_tip(dir)?;
-    let commit = commit(dir, at)?;
+    let commit = resolve()?;
     match ancestor(dir, &commit, &tip)? {
         true => Ok(commit),
         false => Err(Error::Input(format!(

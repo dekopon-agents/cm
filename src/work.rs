@@ -699,8 +699,7 @@ fn worked(
             let name = target.branch.as_str();
             crate::git::resets_push_urls(dir)?;
             let repo = worktree::forge_repo(dir)?;
-            committed(dir, file, summary)?;
-            let head = file.head(dir)?;
+            let head = committed(dir, file, summary)?;
             let tip = crate::git::main_tip(dir)?;
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
             let patch = worktree::patch_id(dir, &merge_base, &head)?;
@@ -723,8 +722,7 @@ fn worked(
         }
         Place::Detached { commit, .. } => {
             worktree::direct_destination(dir)?;
-            committed(dir, file, summary)?;
-            if file.head(dir)? == commit {
+            if committed(dir, file, summary)? == commit {
                 return Err(Error::Input(
                     "the worktree has no commit beyond origin/main to submit".to_owned(),
                 )
@@ -738,12 +736,25 @@ fn worked(
     }
 }
 
-/// Commits what the worker left, while the folder is this claim's ([`ClaimFile::owned`]). A
-/// push after it names the commit, so a later claim that takes the folder meanwhile has
-/// nothing of its own pushed.
-fn committed(dir: &Path, file: &ClaimFile, summary: &str) -> Result<bool, Error> {
+/// Commits what the worker left and takes `HEAD`'s commit, both while the folder is this
+/// claim's ([`ClaimFile::owned`]). A push after it names that commit, so a later claim that
+/// takes the folder meanwhile has nothing of its own pushed.
+fn committed(dir: &Path, file: &ClaimFile, summary: &str) -> Result<Oid, Error> {
     let _folder = file.owned(dir)?;
-    worktree::commit_all(dir, summary)
+    worktree::commit_all(dir, summary)?;
+    file.head(dir)
+}
+
+/// The commit `at` names once origin's main holds it. A name other than a full id (`HEAD`, a
+/// branch) is resolved while the folder is this claim's, since a later claim's setup moves it.
+fn published(dir: &Path, file: &ClaimFile, at: &str) -> Result<Oid, Error> {
+    crate::git::published_as(dir, || {
+        let _folder = Oid::parse(at)
+            .is_err()
+            .then(|| file.owned(dir))
+            .transpose()?;
+        crate::git::commit(dir, at)
+    })
 }
 
 /// Text `cm` puts on the public forge (a commit message, a pull request's title and body) never
@@ -806,6 +817,7 @@ fn push_to_main(
 ) -> Result<Oid, Pushing> {
     for _ in 0..3 {
         let tip = crate::git::main_tip(dir)?;
+        let folder = file.owned(dir)?;
         let head = file.head(dir)?;
         if crate::git::ancestor(dir, &head, &tip)? {
             return Err(Error::Input(format!(
@@ -813,7 +825,6 @@ fn push_to_main(
                 finishing(dir, file, &head, args)
             )).into());
         }
-        let folder = file.owned(dir)?;
         git(
             dir,
             &[
@@ -831,8 +842,8 @@ fn push_to_main(
                 "{error}\nthe rebase onto main's {tip} stopped: finish it with Git (`git rebase --continue` or `git rebase --abort`), then submit again"
             ))
         })?;
-        drop(folder);
         let head = file.head(dir)?;
+        drop(folder);
         if head == tip {
             return Err(Error::Input(format!(
                 "nothing of the card's is left to push: main already holds every change. If main's {tip} holds the card's work, this finishes the submit:\n{}",
@@ -892,7 +903,7 @@ fn prepared(held: &Held, args: &SubmitArgs, usage: Option<types::Usage>) -> Resu
         }
         (Held::Worktree { dir, file }, Some(commit)) => {
             let adopts = adoptions(file, &args.adopt)?;
-            let at = crate::git::published(dir, commit)?;
+            let at = published(dir, file, commit)?;
             beyond(dir, &file.tip, &at)?;
             (
                 commit_revision(at.to_string()),
@@ -1069,8 +1080,8 @@ fn remedied(
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
     let commit = match (held, commit) {
-        (Held::Worktree { dir, .. }, commit) => {
-            crate::git::published(dir, commit.as_deref().unwrap_or("HEAD"))?.to_string()
+        (Held::Worktree { dir, file }, commit) => {
+            published(dir, file, commit.as_deref().unwrap_or("HEAD"))?.to_string()
         }
         (Held::Bare { .. }, Some(commit)) => commit,
         (Held::Bare { .. }, None) => {

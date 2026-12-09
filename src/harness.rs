@@ -18,7 +18,8 @@ use crate::worktree::{PACKET, RESULT};
 const LEFT: u64 = 10 * 60;
 
 /// How long, once the command has ended, its output may take to drain: a process that left
-/// the group holding its standard output does not hold the report up.
+/// the group holding its standard output, or a slow reader of cm's, does not hold the report
+/// up.
 const DRAIN: Duration = Duration::from_secs(10);
 
 /// The longest output line read for usage. A usage line is short; an output line can be
@@ -83,14 +84,24 @@ pub fn ran(
             let _ = stdin.write_all(&packet);
         });
     }
+    // Read and parsed apart from the passing on: a slow reader of cm's standard output holds up
+    // the writer alone, so the usage is whatever the command printed, read as it printed it.
     let (said, heard) = std::sync::mpsc::channel();
+    let (pass, passed) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (shown, written) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (_shown, mut out) = (shown, std::io::stdout());
+        for chunk in passed {
+            let _ = out.write_all(&chunk).and_then(|()| out.flush());
+        }
+    });
     let out = child.stdout.take();
     std::thread::spawn(move || {
         let Some(mut out) = out else { return };
-        let (mut buffer, mut shown) = ([0u8; 8192], std::io::stdout());
+        let mut buffer = [0u8; 8192];
         let (mut line, mut long) = (Vec::new(), false);
         while let Ok(n @ 1..) = out.read(&mut buffer) {
-            let _ = shown.write_all(&buffer[..n]).and_then(|()| shown.flush());
+            let _ = pass.send(buffer[..n].to_vec());
             for part in buffer[..n].split_inclusive(|b| *b == b'\n') {
                 long = long || line.len() + part.len() > LINE;
                 match long {
@@ -126,9 +137,12 @@ pub fn ran(
         child.wait().map_err(&waited)?;
     }
     let (end, mut last) = (Instant::now() + DRAIN, None);
-    while let Ok(usage) = heard.recv_timeout(end.saturating_duration_since(Instant::now())) {
+    let left = || end.saturating_duration_since(Instant::now());
+    while let Ok(usage) = heard.recv_timeout(left()) {
         last = Some(usage);
     }
+    // What was read is passed on before cm says anything of its own, within the same wait.
+    let _ = written.recv_timeout(left());
     Ok((ran, last))
 }
 

@@ -1898,3 +1898,490 @@ open my $m, ">", $locked or die; close $m; sleep 3; system("cp", ".cm/claim.json
     let now = std::fs::read_to_string(work.join(".cm/claim.json")).unwrap();
     assert!(now.contains("\"claim-2\""), "{now}");
 }
+
+/// The `git` this machine runs, for a stand-in that hands on to it.
+fn real_git() -> String {
+    let found = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    String::from_utf8(found.stdout).unwrap().trim().to_owned()
+}
+
+/// A commit beside main, on origin's branch `theirs`, holding `theirs.txt`: what a later
+/// claim's checkout puts in the folder.
+fn theirs(work: &Path) -> String {
+    sh(work, &["checkout", "-q", "-b", "theirs"]);
+    std::fs::write(work.join("theirs.txt"), "theirs\n").unwrap();
+    sh(work, &["add", "theirs.txt"]);
+    sh(work, &["commit", "-q", "-m", "theirs"]);
+    sh(work, &["push", "-q", "origin", "theirs"]);
+    let at = sh(work, &["rev-parse", "HEAD"]);
+    sh(work, &["checkout", "-q", "main"]);
+    at
+}
+
+/// The folder's lock file, as cm names it.
+fn lock_file(work: &Path) -> String {
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "cm.lock",
+    ];
+    sh(work, &args)
+}
+
+/// Whether some process holds the folder's lock now: a try that does not wait.
+fn locked(lock: &str) -> bool {
+    let tried = Command::new("perl")
+        .args([
+            "-MFcntl=:flock",
+            "-e",
+            r#"open my $l, ">>", shift or die; exit(flock($l, LOCK_EX | LOCK_NB) ? 0 : 1)"#,
+            lock,
+        ])
+        .status()
+        .unwrap();
+    tried.code() == Some(1)
+}
+
+/// Waits up to `seconds` for `done`.
+fn wait_for(seconds: u64, done: impl Fn() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while !done() && start.elapsed().as_secs() < seconds {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    done()
+}
+
+/// The `gh` stand-in for a pull-request card that reads the pull request's head from what
+/// origin's branch holds, not from the folder.
+const OPENS_ON_ORIGIN: &str = r#"case "$1 $2" in
+"pr list") echo '[]' ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git ls-remote origin refs/heads/card/demo/card-1 | cut -f1)" ;;
+*) exit 1 ;;
+esac"#;
+
+/// Review 3's W1: the commit a finisher pushes is the one it made, taken while the folder is
+/// its claim's. A setup that takes the lock as setup does and moves the checkout, but leaves
+/// the claim file as it found it (as an older cm's setup did until it wrote its own), comes the
+/// moment the finisher lets go after its commit (on a branch, through `cm work`) or its rebase
+/// (detached, through `cm submit --worktree`), and the finisher's look at `HEAD` waits for it.
+#[test]
+fn a_finisher_pushes_the_commit_it_made_when_a_later_setup_moves_the_folder() {
+    for direct in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+        let other = theirs(&work);
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let real = real_git();
+        let (fired, moved) = (dir.path().join("fired"), dir.path().join("moved"));
+        let mover = format!(
+            "cd '{}' && '{real}' checkout -q --detach {other} && touch '{}'",
+            work.display(),
+            moved.display()
+        );
+        let bin = forge(dir.path(), OPENS_ON_ORIGIN);
+        tool(
+            &bin,
+            "git",
+            &format!(
+                r#"case " $* " in
+*" {on} "*)
+  '{real}' "$@"; s=$?
+  if [ ! -e '{fired}' ]; then
+    touch '{fired}'
+    lock=$('{real}' -C '{w}' rev-parse --path-format=absolute --git-path cm.lock)
+    perl -MFcntl=:flock -e 'open my $l, ">>", shift or die; flock $l, LOCK_EX or die; system @ARGV' "$lock" sh -c "$MOVER" </dev/null >/dev/null 2>&1 &
+  fi
+  exit $s ;;
+*"HEAD^{{commit}}"*)
+  i=0
+  while [ -e '{fired}' ] && [ ! -e '{moved}' ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done ;;
+esac
+exec '{real}' "$@""#,
+                on = if direct { "rebase" } else { "commit" },
+                fired = fired.display(),
+                moved = moved.display(),
+                w = work.display()
+            ),
+        );
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let out = match direct {
+            false => {
+                let script =
+                    r#"echo mine > src.txt; printf '{"summary":"My work"}' > .cm/result.json"#;
+                let api_at = (api.url.as_str(), tokens.as_path());
+                run(
+                    api_at,
+                    &work,
+                    "lane-a",
+                    &[],
+                    script,
+                    &[("MOVER", &mover)],
+                    Some(&bin),
+                )
+            }
+            true => {
+                let w = work.to_str().unwrap();
+                let claim = [
+                    "--epoch", "demo", "claim", "--lane", "lane-a", "--launch", "launch-1",
+                ];
+                let more = ["--card", "card-1", "--worktree", w, "--direct"];
+                let out = cm(&api.url, &tokens, &[&claim[..], &more[..]].concat());
+                assert!(out.status.success(), "{:?}", text(&out));
+                std::fs::write(work.join("src.txt"), "mine\n").unwrap();
+                Command::new(env!("CARGO_BIN_EXE_cm"))
+                    .env("CM_API", &api.url)
+                    .env("CM_TOKEN_DIR", &tokens)
+                    .env("PATH", &path)
+                    .env("MOVER", &mover)
+                    .args(["submit", "--worktree", w, "--launch", "launch-1"])
+                    .args(["--summary", "My work"])
+                    .output()
+                    .unwrap()
+            }
+        };
+        assert!(
+            wait_for(10, || moved.exists()),
+            "{direct}: {:?}",
+            text(&out)
+        );
+        let origin = dir.path().join("origin.git");
+        let pushed = match direct {
+            false => "refs/heads/card/demo/card-1",
+            true => "refs/heads/main",
+        };
+        let files = sh(&origin, &["log", "--name-only", "--format=", pushed]);
+        assert!(!files.contains("theirs.txt"), "{direct}: {files}");
+        assert_eq!(
+            sh(&origin, &["show", &format!("{pushed}:src.txt")]),
+            "mine",
+            "{direct}: {:?}",
+            text(&out)
+        );
+        let sent = results(&api);
+        let revision = &sent.last().unwrap().json()["revision"];
+        let at = sh(&origin, &["rev-parse", pushed]);
+        let named = match direct {
+            false => &revision["head"],
+            true => &revision["commit"],
+        };
+        assert_eq!(named, &json!(at), "{direct}: {:?}", text(&out));
+    }
+}
+
+/// Review 3's W1, its crash: a later claim's setup killed between its checkout and its claim
+/// file leaves no claim file an earlier finisher can act under. Here the later claim is a
+/// gate's, whose checkout is forced to the commit it judges, and the earlier submit is
+/// detached: it pushes nothing and reports nothing.
+#[test]
+fn a_setup_killed_after_its_checkout_leaves_nothing_an_earlier_finisher_can_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let other = theirs(&work);
+    let mut second = reply("review", "claim-2", &other, FAR);
+    second["generation"] = json!(2);
+    let replies = [reply("work", "claim-1", &base, FAR), second];
+    let claims = std::sync::atomic::AtomicUsize::new(0);
+    let api = StandIn::start(move |req, _| match req.path.ends_with("/claims") {
+        true => {
+            let n = claims.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (200, replies[n.min(1)].to_string())
+        }
+        false => (200, receipt("released")),
+    });
+    let w = work.to_str().unwrap();
+    let claim = |launch: &str, path: Option<&Path>| {
+        let args = [
+            "--epoch", "demo", "claim", "--lane", "lane-a", "--card", "card-1",
+        ];
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cm"));
+        command
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", &tokens)
+            .args(args)
+            .args(["--launch", launch, "--worktree", w, "--direct"]);
+        if let Some(bin) = path {
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            command.env("PATH", path);
+        }
+        command.output().unwrap()
+    };
+    let out = claim("launch-1", None);
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("src.txt"), "mine\n").unwrap();
+    let real = real_git();
+    let crash = dir.path().join("crash");
+    tool(
+        &crash,
+        "git",
+        &format!(
+            r#"case " $* " in *" checkout "*" --detach "*)
+  '{real}' "$@"; kill -9 $PPID; exit 0 ;;
+esac
+exec '{real}' "$@""#
+        ),
+    );
+    let out = claim("launch-2", Some(&crash));
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), other);
+    let bin = forge(dir.path(), OPENS_ONE);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", &tokens)
+        .env("PATH", path)
+        .args(["submit", "--worktree", w, "--launch", "launch-1"])
+        .args(["--summary", "My work"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(origin_main(&work), base, "{:?}", text(&out));
+    let sent: Vec<String> = results(&api).into_iter().map(|r| r.path).collect();
+    assert!(sent.iter().all(|p| !p.ends_with("/result")), "{sent:?}");
+}
+
+/// Review 3's R2 P1: a finisher killed while its Git writes leaves the folder locked until that
+/// Git ends, so no later claim's setup comes between the dead finisher's staging and the folder.
+#[test]
+fn a_finisher_killed_mid_write_keeps_the_folder_locked_until_its_git_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let w = work.to_str().unwrap();
+    let claim = [
+        "--epoch", "demo", "claim", "--lane", "lane-a", "--launch", "launch-1",
+    ];
+    let more = ["--card", "card-1", "--worktree", w];
+    let out = cm(&api.url, &tokens, &[&claim[..], &more[..]].concat());
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("src.txt"), "mine\n").unwrap();
+    let (adding, added) = (dir.path().join("adding"), dir.path().join("added"));
+    let real = real_git();
+    let bin = forge(dir.path(), OPENS_ONE);
+    tool(
+        &bin,
+        "git",
+        &format!(
+            r#"case " $* " in *" add --all "*)
+  touch '{}'; sleep 2; '{real}' "$@"; s=$?; touch '{}'; exit $s ;;
+esac
+exec '{real}' "$@""#,
+            adding.display(),
+            added.display()
+        ),
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let mut finisher = Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", &tokens)
+        .env("PATH", path)
+        .args(["submit", "--worktree", w, "--launch", "launch-1"])
+        .args(["--summary", "My work"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(10, || adding.exists()));
+    finisher.kill().unwrap();
+    finisher.wait().unwrap();
+    let lock = lock_file(&work);
+    let held = locked(&lock);
+    assert!(wait_for(10, || added.exists()));
+    assert!(
+        held,
+        "the lock went with the finisher while its git add ran"
+    );
+    assert!(wait_for(5, || !locked(&lock)), "the lock outlived the Git");
+}
+
+/// Review 3's W2: a cleanup holds the folder from its look at the claim file through its last
+/// delete. A later claim's setup that comes while the delete runs gets the folder only once it
+/// is done, so what its worker puts in the reap path stays; and a cleanup that comes after a
+/// later setup took the folder skips, and its report is still sent.
+#[test]
+fn a_later_claim_gets_the_folder_only_after_a_cleanup_has_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let server = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let target = work.join("target");
+    for d in 0..100 {
+        let sub = target.join(format!("d{d}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..300 {
+            std::fs::write(sub.join(format!("f{f}")), "").unwrap();
+        }
+    }
+    let lock = lock_file(&work);
+    let seen = dir.path().join("seen");
+    let successor = format!(
+        r#"open my $l, ">>", "{lock}" or die; flock $l, LOCK_EX or die;
+open my $s, ">", "{seen}" or die; print $s (-e "target" ? "there" : "gone"); close $s;
+system("perl", "-0pi", "-e", 's/"claim-1"/"claim-2"/', ".cm/claim.json") == 0 or die;
+mkdir "target"; open my $t, ">", "target/theirs.txt" or die; close $t"#,
+        seen = seen.display()
+    );
+    let child = cm_work(
+        &[],
+        (&server.url, &tokens),
+        &work,
+        "lane-a",
+        &["--reap", "target"],
+    )
+    .args(["sh", "-c", "exit 3"])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+    let deleting = || std::fs::read_dir(&target).map_or(true, |d| d.count() < 100);
+    assert!(wait_for(30, deleting));
+    let mut later = Command::new("perl")
+        .current_dir(&work)
+        .args(["-MFcntl=:flock", "-e", &successor])
+        .spawn()
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(later.wait().unwrap().success());
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "gone");
+    assert!(target.join("theirs.txt").exists(), "{:?}", text(&out));
+    assert!(!text(&out).1.contains("reap-failed"), "{:?}", text(&out));
+    // The other order: a later setup has taken the folder when the cleanup comes.
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let server = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    std::fs::create_dir_all(work.join("target/d")).unwrap();
+    let (lock, started) = (lock_file(&work), dir.path().join("started"));
+    let setup = format!(
+        r#"open my $l, ">>", "{lock}" or die; flock $l, LOCK_EX or die;
+system("perl", "-0pi", "-e", 's/"claim-1"/"claim-2"/', ".cm/claim.json") == 0 or die;
+open my $s, ">", "{started}" or die; close $s; sleep 2"#,
+        started = started.display()
+    );
+    let script = format!(
+        "perl -MFcntl=:flock -e '{}' </dev/null >/dev/null 2>&1 & sleep 1; exit 3",
+        setup.replace('\'', r"'\''")
+    );
+    let out = cm_work(
+        &[],
+        (&server.url, &tokens),
+        &work,
+        "lane-a",
+        &["--reap", "target"],
+    )
+    .args(["sh", "-c", &script])
+    .output()
+    .unwrap();
+    assert!(started.exists(), "{:?}", text(&out));
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(work.join("target/d").exists());
+    assert!(text(&out).1.contains("reap-skipped"), "{:?}", text(&out));
+    let sent: Vec<String> = results(&server).into_iter().map(|r| r.path).collect();
+    assert_eq!(sent, ["/v1/epochs/demo/claims/claim-1/release"]);
+}
+
+/// Review 3's U1: once the worker has exited, a slow reader of cm's standard output changes
+/// neither the usage sent nor the order of what is passed on. The worker prints a usage line,
+/// more than the pipes hold while nobody reads, and a last usage line with no newline, and
+/// fails; nobody reads cm's output until its report is in.
+#[test]
+fn a_slow_reader_of_cms_output_changes_no_usage() {
+    let line = |n: u64| {
+        format!(
+            r#"{{"usage":{{"input_tokens":{n},"cached_input_tokens":{n},"output_tokens":{n}}}}}"#
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let server = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let script = format!(
+        "echo '{}'; head -c 100000 /dev/zero | tr '\\0' x; echo; printf '%s' '{}'; exit 3",
+        line(1),
+        line(2)
+    );
+    let mut child = cm_work(&[], (&server.url, &tokens), &work, "lane-a", &[])
+        .args(["sh", "-c", &script])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(60, || !results(&server).is_empty()));
+    let mut shown = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut shown).unwrap();
+    assert!(child.wait().unwrap().success());
+    let sent = results(&server);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].json()["usage"]["output_tokens"],
+        2,
+        "{}",
+        sent[0].json()
+    );
+    let at = |what: &str| shown.find(what).unwrap_or(usize::MAX);
+    let (a, x, b) = (at(&line(1)), at(&"x".repeat(100_000)), at(&line(2)));
+    assert!(a < x && x < b && b < usize::MAX, "{a} {x} {b}");
+}
+
+/// Review 3's W1 at the bug card's implicit `HEAD`: a later claim that takes the folder and
+/// moves it to a newer commit on main while the finisher fetches (its claim file already
+/// written) has nothing of its own posted as the bug card's result.
+#[test]
+fn a_bug_result_names_no_commit_a_later_claim_checked_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "triage", FILES);
+    let api = api(reply("bug", "claim-1", &base, FAR), |_, _| None);
+    let origin = dir.path().join("origin.git");
+    sh(
+        dir.path(),
+        &["clone", "-q", origin.to_str().unwrap(), "other"],
+    );
+    let other = dir.path().join("other");
+    sh(&other, &["config", "user.email", "o@example.invalid"]);
+    sh(&other, &["config", "user.name", "o"]);
+    let real = real_git();
+    let (worked, fired) = (dir.path().join("worked"), dir.path().join("fired"));
+    let mover = format!(
+        r#"cd '{o}' && echo newer > newer.txt && '{real}' add newer.txt && '{real}' commit -q -m newer && '{real}' push -q origin HEAD:main
+cd '{w}' && '{real}' fetch -q origin main && '{real}' checkout -q --detach FETCH_HEAD && perl -0pi -e 's/"claim-1"/"claim-2"/' .cm/claim.json"#,
+        o = other.display(),
+        w = work.display()
+    );
+    let bin = dir.path().join("bin");
+    tool(
+        &bin,
+        "git",
+        &format!(
+            r#"case " $* " in *" fetch "*)
+  if [ -e '{worked}' ] && [ ! -e '{fired}' ]; then touch '{fired}'; sh -c "$MOVER" </dev/null >/dev/null 2>&1; fi ;;
+esac
+exec '{real}' "$@""#,
+            worked = worked.display(),
+            fired = fired.display()
+        ),
+    );
+    let script = format!(
+        r#"printf '{{"result":"none"}}' > .cm/result.json; touch '{}'"#,
+        worked.display()
+    );
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "triage",
+        &[],
+        &script,
+        &[("MOVER", &mover)],
+        Some(&bin),
+    );
+    assert!(fired.exists(), "{:?}", text(&out));
+    assert_ne!(sh(&work, &["rev-parse", "HEAD"]), base);
+    let sent: Vec<String> = results(&api).into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        sent,
+        ["/v1/epochs/demo/claims/claim-1/release"],
+        "{:?}",
+        text(&out)
+    );
+}
