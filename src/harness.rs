@@ -89,10 +89,16 @@ pub fn ran(
     let (said, heard) = std::sync::mpsc::channel();
     let (pass, passed) = std::sync::mpsc::channel::<Vec<u8>>();
     let (shown, written) = std::sync::mpsc::channel::<()>();
+    // Standard output stays locked while chunks are waiting, so nothing cm says of its own
+    // comes inside what was read; it is let go when none is, so an idle pipe holds nothing up.
     std::thread::spawn(move || {
-        let (_shown, mut out) = (shown, std::io::stdout());
-        for chunk in passed {
-            let _ = out.write_all(&chunk).and_then(|()| out.flush());
+        let _shown = shown;
+        while let Ok(chunk) = passed.recv() {
+            let (mut out, mut next) = (std::io::stdout().lock(), Some(chunk));
+            while let Some(chunk) = next {
+                let _ = out.write_all(&chunk).and_then(|()| out.flush());
+                next = passed.try_recv().ok();
+            }
         }
     });
     let out = child.stdout.take();
