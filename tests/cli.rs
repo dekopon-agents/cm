@@ -2505,6 +2505,7 @@ fn the_help_says_cm_wraps_git_for_a_card() {
         if args[0] == "submit" {
             for line in [
                 "after it the API gives no answer, refuses the token or asks for a newer cm",
+                "After a direct push: when cm cannot tell whether it landed",
                 "Any other refusal after the push is final",
                 "names no command",
             ] {
