@@ -2097,3 +2097,17 @@ fn the_help_says_the_pass_can_wait_two_hours() {
         "{help}"
     );
 }
+
+/// Class H, the forge: `gh` answering the required checks as arrays in place of objects reads
+/// as no answer, so nothing is armed on it, and the two hours end in an ask that says why.
+#[test]
+fn a_forge_answer_with_an_array_for_an_object_reads_as_no_answer() {
+    let w = world();
+    let link = "https://forge.example.invalid/o/r/actions/runs/123/job/9";
+    let mut c = arms(&w, 1);
+    c[0].1 = vec![ok(pr(&w.r))];
+    c[1].1 = vec![ok(json!([["test", "SUCCESS", "pass", link]]))];
+    let s = ship(&w, &[], &calls(&c));
+    s.asked("gh pr checks answered what does not read: $[0] is an array where an object belongs");
+    assert_eq!(w.count(&enqueue(&w.r)), 0);
+}

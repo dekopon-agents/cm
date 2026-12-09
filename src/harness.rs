@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
 use crate::error::Error;
@@ -154,17 +154,17 @@ pub fn ran(
 
 /// A line's usage, when it is a JSON object whose top-level `usage` holds the three counts.
 fn usage(line: &[u8]) -> Option<Usage> {
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Serialize)]
     struct Line {
         usage: Counts,
     }
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Serialize)]
     struct Counts {
         input_tokens: u64,
         cached_input_tokens: u64,
         output_tokens: u64,
     }
-    let Line { usage } = serde_json::from_slice(line).ok()?;
+    let Line { usage } = crate::strict::from_slice(line).ok()?;
     Some(Usage {
         input_tokens: usage.input_tokens,
         cached_input_tokens: usage.cached_input_tokens,
@@ -207,21 +207,21 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
 }
 
 /// A work card's result: exactly one of the two.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Worked {
     summary: Option<String>,
     ask: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Judged {
     pub verdict: VerdictWord,
     pub findings: Vec<FindingBody>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Word {
     Resume,
@@ -230,7 +230,7 @@ enum Word {
 }
 
 /// A bug card's result: exactly one of the two.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Remedied {
     result: Option<Word>,
@@ -263,7 +263,7 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
     let neither =
         |pair: &str| Outcome::Release(format!("{RESULT} sets both of {pair}, or neither"));
     match kind {
-        CardKind::Work => match serde_json::from_slice(&text) {
+        CardKind::Work => match crate::strict::from_slice(&text) {
             Ok(Worked { summary, ask }) => match (summary, ask) {
                 (Some(summary), None) => Outcome::Submit(summary),
                 (None, Some(ask)) => Outcome::Ask(ask),
@@ -271,7 +271,7 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
             },
             Err(e) => unmatched(e),
         },
-        CardKind::Bug => match serde_json::from_slice(&text) {
+        CardKind::Bug => match crate::strict::from_slice(&text) {
             Ok(Remedied { result, ask }) => match (result, ask) {
                 (Some(Word::Resume), None) => Outcome::Result(Some(RemedyWord::Resume)),
                 (Some(Word::Replace), None) => Outcome::Result(Some(RemedyWord::Replace)),
@@ -282,7 +282,7 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
             Err(e) => unmatched(e),
         },
         CardKind::Preflight | CardKind::Review | CardKind::Ship => {
-            serde_json::from_slice(&text).map_or_else(unmatched, Outcome::Verdict)
+            crate::strict::from_slice(&text).map_or_else(unmatched, Outcome::Verdict)
         }
     }
 }

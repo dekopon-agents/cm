@@ -5,8 +5,8 @@
 
 use std::path::Path;
 
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::git::Oid;
 use crate::worktree::gh_output;
@@ -42,7 +42,7 @@ const DEQUEUE: &str = "mutation Dequeue($id: ID!) { dequeuePullRequest(input: {i
 /// The one status the ship script writes, on the reviewed head, before it enqueues it.
 const STATUS: &str = "cm/ship";
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum State {
     Open,
@@ -50,7 +50,7 @@ pub enum State {
     Merged,
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Mergeable {
     #[serde(rename = "MERGEABLE")]
@@ -59,17 +59,17 @@ pub enum Mergeable {
     Unknown,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Login {
     pub login: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Commit {
     pub oid: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
     pub id: String,
@@ -80,7 +80,7 @@ pub struct Entry {
 
 /// The newest removal of the pull request from the queue: the forge's id for it, its reason
 /// in the forge's words (`merged`, `failed_checks`, `merge_conflict`), and who removed it.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Removal {
     pub id: String,
@@ -88,13 +88,13 @@ pub struct Removal {
     pub actor: Option<Login>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Nodes<T> {
     nodes: Vec<T>,
 }
 
 /// The pull request as one GraphQL read gives it, with the account `gh` is signed in as.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pull {
     pub id: String,
@@ -137,43 +137,43 @@ impl Pull {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PullData {
     viewer: Login,
     repository: Repository,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Repository {
     pull_request: Pull,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Data<T> {
     data: T,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Enqueued {
     enqueue_pull_request: Option<Queued>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Queued {
     merge_queue_entry: Option<EntryId>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct EntryId {
     id: String,
 }
 
 /// One required check of the pull request's head, as `gh pr checks` gives it.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Check {
     pub name: String,
     pub state: String,
@@ -203,8 +203,8 @@ pub struct Forge<'a> {
     pub number: u64,
 }
 
-fn read<T: DeserializeOwned>(text: &str, what: &str) -> Result<T, Failed> {
-    serde_json::from_str(text)
+fn read<T: DeserializeOwned + Serialize>(text: &str, what: &str) -> Result<T, Failed> {
+    crate::strict::from_slice(text.as_bytes())
         .map_err(|e| Failed::Other(format!("{what} answered what does not read: {e}")))
 }
 

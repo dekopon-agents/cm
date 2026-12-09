@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use progenitor_client::{ClientHooks, ClientInfo, Error as Sent, OperationInfo, ResponseValue};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use serde::Serialize;
 
 use crate::error::Error;
 use crate::tokens::Token;
@@ -44,9 +45,17 @@ pub fn patience() -> Duration {
     Duration::from_secs(30 * 60)
 }
 
-/// A 5xx is the API failing, whatever its body: one that holds no `Problem`, as a
-/// gateway's empty or HTML page, is turned into the status error it is, so the call is
-/// sent again like any 5xx and never read as an answer outside the document.
+tokio::task_local! {
+    /// The body of the answer to the call [`call`] is making, kept by `exec`: the generated
+    /// client decodes it with serde alone, which reads an array into a struct, so `call`
+    /// checks what was decoded against it.
+    static BODY: std::cell::RefCell<Vec<u8>>;
+}
+
+/// Every answer's body is kept for [`call`]. A 5xx is the API failing, whatever its body:
+/// one that holds no `Problem`, as a gateway's empty or HTML page, is turned into the status
+/// error it is, so the call is sent again like any 5xx and never read as an answer outside
+/// the document.
 impl ClientHooks for Client {
     async fn exec(
         &self,
@@ -54,17 +63,15 @@ impl ClientHooks for Client {
         _info: &OperationInfo,
     ) -> reqwest::Result<reqwest::Response> {
         let answer = self.client().execute(request).await?;
-        if !answer.status().is_server_error() {
-            return Ok(answer);
-        }
         let (status, headers) = (answer.status(), answer.headers().clone());
         let body = answer.bytes().await?.to_vec();
-        let problem = serde_json::from_slice::<types::Problem>(&body).is_ok();
+        let _ = BODY.try_with(|kept| kept.replace(body.clone()));
+        let problem = crate::strict::from_slice::<types::Problem>(&body).is_ok();
         let mut kept = http::Response::new(body);
         *kept.status_mut() = status;
         *kept.headers_mut() = headers;
         let kept = reqwest::Response::from(kept);
-        match problem {
+        match problem || !status.is_server_error() {
             true => Ok(kept),
             false => kept.error_for_status(),
         }
@@ -108,16 +115,25 @@ impl std::fmt::Display for types::Problem {
     }
 }
 
-/// One call's answer, or the error it comes to.
-pub async fn call<T>(
+/// One call's answer, or the error it comes to. An answer or a refusal that holds an array
+/// where the document has an object is no answer.
+pub async fn call<T: Serialize>(
     operation: &'static str,
     sent: impl Future<Output = Result<ResponseValue<T>, Sent<types::Problem>>>,
 ) -> Result<T, Error> {
-    match sent.await {
-        Ok(value) => Ok(value.into_inner()),
+    let kept = async { (sent.await, BODY.with(std::cell::RefCell::take)) };
+    let (sent, body) = BODY.scope(Default::default(), kept).await;
+    let given = serde_json::from_slice(&body).unwrap_or_default();
+    let unshaped = |e: serde_json::Error| Error::BadReply {
+        operation,
+        why: e.to_string(),
+    };
+    match sent {
+        Ok(value) => crate::strict::objects(value.into_inner(), &given).map_err(unshaped),
         Err(Sent::ErrorResponse(answer)) => {
             let status = answer.status();
-            Err(match answer.into_inner() {
+            let problem = crate::strict::objects(answer.into_inner(), &given).map_err(unshaped)?;
+            Err(match problem {
                 types::Problem::UpgradeRequired(p) => Error::Upgrade {
                     min: p.min_client,
                     sentence: p.sentence,

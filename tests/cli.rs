@@ -2953,6 +2953,59 @@ fn a_launch_id_is_compared_without_regard_to_case() {
     assert_eq!(api.requests().len(), 2, "the claim and its release");
 }
 
+/// Class H, `.cm/claim.json`: a claim file rewritten as the array of its fields is refused,
+/// so no report is sent from it.
+#[test]
+fn a_claim_file_written_as_an_array_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let api = work_api(&base);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let path = work.join(".cm/claim.json");
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let fields = [
+        "epoch",
+        "lane",
+        "launch",
+        "reap",
+        "tip",
+        "direct",
+        "card",
+        "claim",
+        "card_kind",
+        "generation",
+        "lease_until",
+        "target",
+        "judges",
+        "pins",
+    ];
+    let array: serde_json::Value = fields.iter().map(|k| file[k].clone()).collect();
+    std::fs::write(&path, array.to_string()).unwrap();
+    let w = work.to_str().unwrap();
+    let args = [
+        "release",
+        "--worktree",
+        w,
+        "--launch",
+        "launch-1",
+        "--reason",
+        "r",
+    ];
+    let out = cm(&api.url, &tokens, &args);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("is an array where an object belongs"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.requests().len(), 1, "the claim alone");
+}
+
 /// R16-2: the API took the claim while main was at M1 and cm died before writing the file;
 /// the card's earlier pull request then merged as M2. The repeated answer's client base is
 /// M1, the first request's tip, so M2 is beyond the floor and is submitted. A bug card's

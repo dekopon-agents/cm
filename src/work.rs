@@ -188,7 +188,8 @@ impl Unsent {
     fn read(dir: &Path) -> Result<Self, Error> {
         let path = dir.join(worktree::UNSENT);
         let text = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
-        serde_json::from_slice(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+        crate::strict::from_slice(&text)
+            .map_err(|e| Error::Input(format!("{}: {e}", path.display())))
     }
 
     /// Writes the kept report whole or not at all: beside its place, synced, then renamed, so

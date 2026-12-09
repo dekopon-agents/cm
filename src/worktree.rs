@@ -69,7 +69,8 @@ impl ClaimFile {
 
     fn at(path: &Path) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-        serde_json::from_str(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+        crate::strict::from_slice(text.as_bytes())
+            .map_err(|e| Error::Input(format!("{}: {e}", path.display())))
     }
 
     /// The claim file in `dir`, refused when it was written for another launch.
@@ -723,7 +724,7 @@ pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Pull {
     url: String,
@@ -734,8 +735,8 @@ struct Pull {
 
 const PULL_FIELDS: &str = "url,headRefOid,isCrossRepository,state";
 
-fn pulls<T: serde::de::DeserializeOwned>(text: &str, args: &str) -> Result<T, Error> {
-    serde_json::from_str(text).map_err(|e| Error::Tool {
+fn pulls<T: serde::de::DeserializeOwned + Serialize>(text: &str, args: &str) -> Result<T, Error> {
+    crate::strict::from_slice(text.as_bytes()).map_err(|e| Error::Tool {
         command: format!("gh {args}"),
         why: format!("its answer does not read: {e}"),
     })
@@ -845,7 +846,7 @@ pub fn proposed(dir: &Path, repo: &str, name: &str, head: &Oid) -> Result<Option
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Named {
     #[serde(flatten)]

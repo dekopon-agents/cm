@@ -299,7 +299,7 @@ fn verified(key: &SigningKey, token: &str) -> Result<Claims, String> {
         return Err("not a compact JWT".to_owned());
     };
     let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).map_err(|e| e.to_string());
-    let head: Head = serde_json::from_slice(&decode(head)?).map_err(|e| e.to_string())?;
+    let head: Head = crate::strict::from_slice(&decode(head)?).map_err(|e| e.to_string())?;
     if head.alg != "EdDSA" || head.typ != "JWT" {
         return Err(format!("signed with {}, not EdDSA", head.alg));
     }
@@ -308,7 +308,7 @@ fn verified(key: &SigningKey, token: &str) -> Result<Claims, String> {
     key.verifying_key()
         .verify(signed.as_bytes(), &signature)
         .map_err(|_| "not signed by this key".to_owned())?;
-    serde_json::from_slice(&decode(body)?).map_err(|e| e.to_string())
+    crate::strict::from_slice(&decode(body)?).map_err(|e| e.to_string())
 }
 
 /// Mints a token for `grant`, good for `by` seconds from now, into `epoch`'s folder.
@@ -431,6 +431,25 @@ mod tests {
             let sent: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
             assert_eq!(sent, keys, "{grant:?}");
             assert_eq!(verified(&key(1), &token).unwrap().grant().unwrap(), grant);
+        }
+    }
+
+    /// Class H: a head or a body written as an array, though signed, is no token.
+    #[test]
+    fn a_token_written_as_arrays_does_not_verify() {
+        use ed25519_dalek::Signer;
+        let part = |text: &str| URL_SAFE_NO_PAD.encode(text);
+        let head = part(r#"{"alg":"EdDSA","typ":"JWT"}"#);
+        let body = part(r#"{"scope":"read","sub":"tester","exp":10}"#);
+        for (head, body) in [
+            (head.clone(), part(r#"["read",null,null,"tester",10]"#)),
+            (part(r#"["EdDSA","JWT"]"#), body),
+        ] {
+            let signed = format!("{head}.{body}");
+            let signature = key(7).sign(signed.as_bytes()).to_bytes();
+            let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature));
+            let refused = verified(&key(7), &token).err().unwrap_or_default();
+            assert!(refused.contains("is an array"), "{signed}: {refused:?}");
         }
     }
 

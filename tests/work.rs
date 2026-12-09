@@ -2385,3 +2385,161 @@ exec '{real}' "$@""#,
         text(&out)
     );
 }
+
+/// `value`'s fields in the order `keys` gives: the array serde would read into the same struct.
+fn positional(value: &Value, keys: &[&str]) -> Value {
+    keys.iter().map(|k| value[k].clone()).collect()
+}
+
+/// Review 5's R5-4, class H: a usage line whose counts are an array is no usage line. After a
+/// real usage line it changes nothing, and alone, or as a bare array, it sends no usage.
+#[test]
+fn usage_written_as_an_array_is_no_usage() {
+    let line = r#"{"usage":{"input_tokens":7,"cached_input_tokens":7,"output_tokens":7}}"#;
+    for (row, printed, sent) in [
+        (
+            "after a real line",
+            format!("{line}\n{{\"usage\":[90,0,12]}}"),
+            Some(7),
+        ),
+        ("alone", r#"{"usage":[90,0,12]}"#.to_owned(), None),
+        ("a bare array", "[[90,0,12]]".to_owned(), None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let script = format!(
+            "printf '%s\\n' '{}'\nprintf '{{\"ask\":\"q\"}}' > .cm/result.json",
+            printed.replace('\n', "' '")
+        );
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "lane-a",
+            &[],
+            &script,
+            &[],
+            None,
+        );
+        assert!(out.status.success(), "{row}: {:?}", text(&out));
+        let body = results(&api)[0].json();
+        assert_eq!(
+            body["usage"]["output_tokens"].as_u64(),
+            sent,
+            "{row}: {body}"
+        );
+    }
+}
+
+/// Review 5's R5-1, class H: a result written as an array, at its root or in a finding, does
+/// not match its schema, so the claim is given back and nothing is posted for it.
+#[test]
+fn a_result_written_as_an_array_is_no_result() {
+    for (lane, kind, result) in [
+        ("review", "review", r#"["accept",[]]"#),
+        (
+            "review",
+            "review",
+            r#"{"verdict":"fix","findings":[["r1","t"]]}"#,
+        ),
+        ("lane-a", "work", r#"["s",null]"#),
+        ("triage", "bug", r#"["none",null]"#),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), lane, FILES);
+        let api = api(reply(kind, "claim-1", &base, FAR), |_, _| None);
+        let script = format!("printf '%s' '{result}' > .cm/result.json");
+        let out = run((&api.url, &tokens), &work, lane, &[], &script, &[], None);
+        assert!(out.status.success(), "{result}: {:?}", text(&out));
+        let sent = results(&api);
+        let paths: Vec<&str> = sent.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["/v1/epochs/demo/claims/claim-1/release"],
+            "{result}"
+        );
+        let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
+        assert!(
+            reason.contains("is an array where an object belongs"),
+            "{result}: {reason}"
+        );
+    }
+}
+
+/// A review gate's report kept unsent, and the kept file's text.
+fn kept_verdict(dir: &Path) -> (PathBuf, PathBuf, String) {
+    let (work, tokens, base) = scene(dir, "review", FILES);
+    let down = api(reply("review", "claim-1", &base, FAR), |req, _| {
+        req.path
+            .ends_with("/result")
+            .then(|| (503, problem("store", "down")))
+    });
+    let out = run(
+        (&down.url, &tokens),
+        &work,
+        "review",
+        &[],
+        r#"printf '{"verdict":"accept","findings":[]}' > .cm/result.json"#,
+        &[("CM_PATIENCE_SECONDS", "0")],
+        None,
+    );
+    assert!(last_line(&out).starts_with("unsent: "), "{:?}", text(&out));
+    let kept = std::fs::read_to_string(work.join(".cm/unsent.json")).unwrap();
+    (work, tokens, kept)
+}
+
+/// Class H, `.cm/unsent.json`: a kept report written as an array is refused and kept, and
+/// nothing is sent for it.
+#[test]
+fn a_kept_report_written_as_an_array_is_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, kept) = kept_verdict(dir.path());
+    let fields = [
+        "signer", "epoch", "lane", "claim", "launch", "card", "report",
+    ];
+    let array = positional(&serde_json::from_str(&kept).unwrap(), &fields);
+    std::fs::write(work.join(".cm/unsent.json"), array.to_string()).unwrap();
+    let api = StandIn::start(|_, _| (200, receipt("judged")));
+    let out = resend(&api.url, &tokens, &work);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("is an array where an object belongs"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(api.requests().is_empty());
+    assert!(work.join(".cm/unsent.json").exists());
+}
+
+/// Class H, the API's answers through the generated client: a receipt or a refusal written as
+/// an array is no answer, so `--resend` keeps the report. Read positionally, the receipt
+/// would have been taken and the refusal read as final, and the file removed either way.
+#[test]
+fn an_answer_written_as_an_array_is_no_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, kept) = kept_verdict(dir.path());
+    let sorted = |v: Value| -> Value { v.as_object().unwrap().values().cloned().collect() };
+    let closed =
+        json!({"code": "claim_closed", "sentence": "the claim is closed", "card": "card-1"});
+    let judged: Value = serde_json::from_str(&receipt("judged")).unwrap();
+    for (row, status, answer) in [
+        ("receipt", 200, sorted(judged)),
+        ("refusal", 409, sorted(closed)),
+    ] {
+        std::fs::write(work.join(".cm/unsent.json"), &kept).unwrap();
+        let api = StandIn::start(move |_, _| (status, answer.to_string()));
+        let out = resend(&api.url, &tokens, &work);
+        assert!(!out.status.success(), "{row}: {:?}", text(&out));
+        assert!(
+            last_line(&out).starts_with("unsent: "),
+            "{row}: {:?}",
+            text(&out)
+        );
+        assert!(
+            text(&out).1.contains("is an array where an object belongs"),
+            "{row}: {:?}",
+            text(&out)
+        );
+        assert!(work.join(".cm/unsent.json").exists(), "{row}");
+    }
+}

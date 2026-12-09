@@ -1,10 +1,52 @@
 //! The generated types refuse a key the document does not give, but serde's error for
 //! a union names no key. This walks an answer against the document itself and names
 //! the first key it does not know, with its path.
+//!
+//! serde also reads a JSON array into a struct by field order, so a decode that wants
+//! `{"verdict":"accept","findings":[]}` takes `["accept",[]]` as well. Every decode of JSON
+//! from outside cm goes through [`from_slice`], [`from_value`] or [`objects`], which refuse
+//! an array wherever what was read, written back, is an object.
 
+use serde::Serialize;
+use serde::de::{DeserializeOwned, Error as _};
 use serde_json::Value;
 
 use crate::api::DOCUMENT;
+
+/// `serde_json::from_slice`, refusing an array where `T` holds an object.
+pub fn from_slice<T: DeserializeOwned + Serialize>(text: &[u8]) -> serde_json::Result<T> {
+    let read = serde_json::from_slice(text)?;
+    objects(read, &serde_json::from_slice(text)?)
+}
+
+/// `serde_json::from_value`, refusing an array where `T` holds an object.
+pub fn from_value<T: DeserializeOwned + Serialize>(given: Value) -> serde_json::Result<T> {
+    objects(T::deserialize(&given)?, &given)
+}
+
+/// `read`, unless `given`, the JSON it was read from, holds an array where `read` written back
+/// holds an object.
+pub fn objects<T: Serialize>(read: T, given: &Value) -> serde_json::Result<T> {
+    match array(&serde_json::to_value(&read)?, given, "$") {
+        Some(at) => Err(serde_json::Error::custom(format!(
+            "{at} is an array where an object belongs"
+        ))),
+        None => Ok(read),
+    }
+}
+
+/// The first place `given` holds an array where `read` holds an object.
+fn array(read: &Value, given: &Value, at: &str) -> Option<String> {
+    match (read, given) {
+        (Value::Object(_), Value::Array(_)) => Some(at.to_owned()),
+        (Value::Object(read), Value::Object(given)) => read
+            .iter()
+            .find_map(|(key, inner)| array(inner, given.get(key)?, &format!("{at}.{key}"))),
+        (Value::Array(read), Value::Array(given)) => (read.iter().zip(given).enumerate())
+            .find_map(|(i, (inner, given))| array(inner, given, &format!("{at}[{i}]"))),
+        _ => None,
+    }
+}
 
 const JSON: &str = "application/json; charset=utf-8";
 

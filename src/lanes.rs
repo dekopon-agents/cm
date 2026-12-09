@@ -80,13 +80,13 @@ fn row(document: &Value, raw: toml::Value, n: usize) -> Result<LaneRow, Error> {
     let worker = value["worker"].as_str().unwrap_or_default().to_owned();
     let read = |e: serde_json::Error| bad(e.to_string());
     match worker.as_str() {
-        "model" => serde_json::from_value::<LaneRowModelLane>(value)
+        "model" => crate::strict::from_value::<LaneRowModelLane>(value)
             .map(LaneRow::from)
             .map_err(read),
-        "script" => serde_json::from_value::<LaneRowScriptLane>(value)
+        "script" => crate::strict::from_value::<LaneRowScriptLane>(value)
             .map(LaneRow::from)
             .map_err(read),
-        "person" => serde_json::from_value::<LaneRowPersonLane>(value)
+        "person" => crate::strict::from_value::<LaneRowPersonLane>(value)
             .map(LaneRow::from)
             .map_err(read),
         _ => Err(bad("worker is model, script or person".to_owned())),
@@ -204,6 +204,17 @@ lane = { name = "owner", asks = 0, preflight = false, after = [], adopts = false
         );
         let error = read(&table).unwrap_err().to_string();
         assert!(error.contains("after"), "{error}");
+    }
+
+    /// Class H: a row's table written as the array of its values is refused.
+    #[test]
+    fn a_table_written_as_an_array_is_refused() {
+        let table = TABLE.replace(
+            "limits = { capacity = 1, lease = 3600, attempts = 3 }",
+            "limits = [3, 1, 3600]",
+        );
+        let error = read(&table).unwrap_err().to_string();
+        assert!(error.contains("$.limits is an array"), "{error}");
     }
 
     #[test]
