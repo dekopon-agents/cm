@@ -180,10 +180,11 @@ enum Checks {
 }
 
 /// Whether the entry the queue holds is this script's: named by an open note, "armed" or
-/// "taking"; or made by the account `gh` is signed in as while the newest open note is an
-/// "arming" for `R`, which the script writes only after a read that showed no entry, and
-/// which the next note it writes then names. Ownership and the arming read the same open
-/// notes, and no ask closes them while an entry of the script's may still be live.
+/// "taking"; or made by the account `gh` is signed in as under the newest open "arming" for
+/// `R` while no note since names an entry. The script writes that note only after a read that
+/// showed no entry, and the next note naming an entry names the one it made. Ownership and the
+/// arming read the same open notes, and no ask closes them while an entry of the script's may
+/// still be live or may yet show.
 enum Whose {
     Noted,
     Unnoted,
@@ -311,14 +312,19 @@ impl<'a> Pass<'a> {
         &self.notes[closed.map_or(0, |at| at + 1)..]
     }
 
-    /// The newest open "arming" note for `R`: the removal it names, and the notes from it on.
-    fn arming(&self) -> Option<(&str, &[String])> {
+    /// The newest open "arming" note for `R`: the removal it names, and whether a note since
+    /// names the entry its enqueue made, armed or being taken out. With none, the enqueue's
+    /// outcome is unknown until the forge shows an entry, a removal or a merge.
+    fn arming(&self) -> Option<(&str, bool)> {
         let open = self.open();
+        let named = |n: &String| matches!(note(n), Note::Armed { .. } | Note::Taking { .. });
         open.iter()
             .enumerate()
             .rev()
             .find_map(|(at, n)| match note(n) {
-                Note::Arming { head, after } if head == self.head() => Some((after, &open[at..])),
+                Note::Arming { head, after } if head == self.head() => {
+                    Some((after, open[at..].iter().any(named)))
+                }
                 _ => None,
             })
     }
@@ -462,13 +468,12 @@ impl<'a> Pass<'a> {
                 pull.base_ref_name
             )));
         }
-        if let Some((after, since)) = self.arming() {
-            let named = |n: &String| matches!(note(n), Note::Armed { .. } | Note::Taking { .. });
+        if let Some((after, named)) = self.arming() {
             match pull.removal().filter(|r| r.id != after) {
                 Some(removal) => return self.dropped(pull, removal),
                 // An entry a note since names, armed or being taken out, gone with no removal
                 // and no merge: the forge has not caught up. Never a reason to arm.
-                None if since.iter().any(named) => return Next::Wait,
+                None if named => return Next::Wait,
                 None => {}
             }
         }
@@ -487,12 +492,8 @@ impl<'a> Pass<'a> {
         if self.open().iter().any(named) {
             return Whose::Noted;
         }
-        match self.open().last().map(|n| note(n)) {
-            Some(Note::Arming { head, .. })
-                if head == self.head() && entry.enqueuer.login == viewer =>
-            {
-                Whose::Unnoted
-            }
+        match self.arming() {
+            Some((_, false)) if entry.enqueuer.login == viewer => Whose::Unnoted,
             _ => Whose::Other,
         }
     }
@@ -520,7 +521,9 @@ impl<'a> Pass<'a> {
 
     /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so
     /// they are `R`'s; then the arm, the one re-run, or an ask. That read decides on all it
-    /// holds, as any read does, and the checks count only when it still calls for them.
+    /// holds, as any read does, and the checks count only when it still calls for them. Its
+    /// ask is step 8's, since that read shows no entry: an open arming note's enqueue may
+    /// still show one, and only step 8 decides what the ask closes.
     async fn checks(&mut self) -> Result<Flow, Halt> {
         let checks = classify(&self.patient(Forge::checks).await?);
         let ran = self.retry().and_then(|what| what.strip_prefix(RERAN));
@@ -543,7 +546,7 @@ impl<'a> Pass<'a> {
         if !matches!(self.decide(&pull), Next::Checks) {
             return Ok(Flow::Decide(Box::new(pull)));
         }
-        let ask = |why: String| Ok(Flow::End(End::Ask(why)));
+        let ask = |why: String| -> Result<Flow, Halt> { Err(Halt::Out(why)) };
         match checks {
             Checks::Passed => self.arm(&pull).await,
             Checks::Late(_, Some(ids)) if self.retry().is_none() => {
@@ -662,12 +665,13 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// Step 8, reached when time runs out or a failed write leaves nothing decisive. The last
-    /// read decides like any other; then it takes out only this script's own entry, and the
-    /// read back decides again, with no write after it. Its ask closes the notes only on a
-    /// read that decides, or shows nothing of the script's in the queue or on its way out:
-    /// an entry still live, or one not read, stays the next claim's to watch, so its drop is
-    /// asked about and never armed past.
+    /// Step 8, reached when time runs out, a failed write leaves nothing decisive, or step 4
+    /// asks. The last read decides like any other; then it takes out only this script's own
+    /// entry, and the read back decides again, with no write after it. Its ask closes the
+    /// notes only on a read that decides, or shows nothing of the script's in the queue, on
+    /// its way out or still to show: an entry still live, one not read, or an open arming
+    /// note no entry, removal or merge has answered stays the next claim's to watch, so its
+    /// drop is asked about and never armed past.
     async fn out(&mut self, why: String) -> Result<End, Halt> {
         let pull = match self.forge.pull() {
             Ok(pull) => pull,
@@ -688,9 +692,9 @@ impl<'a> Pass<'a> {
         let Some((entry, Whose::Noted | Whose::Unnoted)) = mine else {
             let ask = End::Ask(format!("{why}; {}", pull.described()));
             // A wait here is on the script's own entry: gone with no removal read yet, or
-            // removed for the merge.
+            // removed for the merge. A read that merely shows no entry settles no enqueue.
             return match self.decide(&pull) {
-                Next::Checks => self.close(ask).await,
+                Next::Checks if self.arming().is_none() => self.close(ask).await,
                 _ => Ok(ask),
             };
         };

@@ -2196,6 +2196,77 @@ fn a_forge_answer_with_an_array_for_an_object_reads_as_no_answer() {
     assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
 
+/// Review 6's R6-2. The enqueue's reply is lost and no read in the pass shows an entry, so
+/// step 8 asks; that read settles nothing, and the arming note stays open. The entry then
+/// shows and the queue drops it. Whether the resumed gate first sees it live or already
+/// dropped, the drop is an ask naming `failed_checks`, and nothing is enqueued again.
+#[test]
+fn a_lost_enqueue_whose_entry_shows_after_the_ask_is_asked_about_when_dropped() {
+    for first in [true, false] {
+        let w = world();
+        let mut c = arms(&w, 0);
+        c[0].1 = vec![ok(pr(&w.r))];
+        c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway")];
+        let s = ship(&w, &[], &calls(&c));
+        s.asked("the enqueue failed");
+        let notes: Vec<(u64, String)> = s.notes.iter().map(|n| (1, n.clone())).collect();
+        std::fs::remove_dir_all(w.path("gh")).unwrap();
+        let mut c = arms(&w, 0);
+        c[0].1 = vec![ok(dropped(&w.r, "M1"))];
+        if first {
+            c[0].1.insert(0, ok(queued(&w.r, "E1")));
+        }
+        c[3].1 = vec![entered("E2")];
+        let again = ship_gate(&w, gate(&notes, &[1]), &calls(&c));
+        again.asked("dropped the pull request (failed_checks, by github-merge-queue)");
+        assert_eq!(w.count(&enqueue(&w.r)), 0, "live first: {first}");
+        assert_eq!(s.notes, [arming(&w.r, "none")], "live first: {first}");
+    }
+}
+
+/// R6-2 at step 4: a killed pass's arming note has no entry, removal or merge to answer it,
+/// and the required check now fails. The ask leaves that note open, so the entry it may have
+/// made, dropped before the next claim, is still asked about and never armed past.
+#[test]
+fn a_failed_check_under_an_unanswered_arming_note_leaves_it_open() {
+    let w = world();
+    let killed = [arming(&w.r, "none")];
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![check("FAILURE", "fail", 9)]),
+    ];
+    let s = ship(&w, &killed, &c);
+    s.asked("the required check test");
+    let notes: Vec<(u64, String)> = killed
+        .iter()
+        .chain(&s.notes)
+        .map(|n| (1, n.clone()))
+        .collect();
+    std::fs::remove_dir_all(w.path("gh")).unwrap();
+    let mut c = arms(&w, 0);
+    c[0].1 = vec![ok(dropped(&w.r, "M1"))];
+    c[3].1 = vec![entered("E2")];
+    let again = ship_gate(&w, gate(&notes, &[1]), &calls(&c));
+    again.asked("dropped the pull request (failed_checks, by github-merge-queue)");
+    assert_eq!(w.count(&enqueue(&w.r)), 0);
+}
+
+/// R6-2's one notion in ownership: a retry note written after an arming note names no entry,
+/// so an entry gh's account made under that arming note is still the script's.
+#[test]
+fn an_entry_made_under_an_arming_note_a_retry_note_follows_is_the_scripts() {
+    let w = world();
+    let notes = [
+        arming(&w.r, "none"),
+        format!("retry used for {}: rerun of runs 123, jobs 9", w.r),
+    ];
+    let mine = set(pr(&w.r), "mergeQueueEntry", entry("E1", "shipper", &w.r));
+    let c = [(READ, vec![ok(mine), ok(merged(&w.r, &w.merge))])];
+    let s = ship(&w, &notes, &c);
+    s.accepted(&w.merge);
+    assert_eq!(s.notes, [armed(&w.r, "E1")]);
+}
+
 /// Review 6's R6-3: the required checks show only `test`, timed out, while an optional job of
 /// the same run is still going. The forge refuses a re-run of a run in progress, so the retry
 /// note and the re-run wait until the run itself reads `completed`.
