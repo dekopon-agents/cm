@@ -875,9 +875,9 @@ fn api_failing(claimed: serde_json::Value, first: Option<(u16, String)>) -> Stan
         } else if path == "/v1/epochs/demo" {
             json!({"epoch": "demo", "lanes": ["lane-a"]})
         } else if path.contains("/cards/") {
-            json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"}})
+            json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"}, "opened": []})
         } else {
-            json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1", "submission": 1, "gates": []}})
+            json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1", "submission": 1}, "opened": []})
         };
         (200, answer.to_string())
     })

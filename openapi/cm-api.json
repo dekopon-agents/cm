@@ -459,107 +459,6 @@
         "title": "Closing",
         "type": "object"
       },
-      "Code": {
-        "enum": [
-          "no_such_card",
-          "no_such_lane",
-          "other_epoch",
-          "not_utf8",
-          "no_header",
-          "header_fields",
-          "header_pinned",
-          "name_mismatch",
-          "key_reused",
-          "nothing_claimable",
-          "card_exists",
-          "hash_mismatch",
-          "slot_kind",
-          "parent_is_gate",
-          "front_needs_subject",
-          "rely_on_work",
-          "rely_on_missing",
-          "rely_on_cancelled",
-          "rely_on_child",
-          "cycle",
-          "ring",
-          "no_open_claim",
-          "stale_call",
-          "wrong_lane",
-          "lane_full",
-          "no_live_lease",
-          "lease_open",
-          "gate_submits",
-          "not_gate",
-          "target",
-          "merge",
-          "no_findings",
-          "result_word",
-          "subject_at_cap",
-          "nothing_to_hand_on",
-          "adoption_not_allowed",
-          "not_work",
-          "not_live",
-          "not_planned",
-          "ship_in_flight",
-          "relied_on",
-          "left_behind",
-          "child_of_taken",
-          "last_in_front",
-          "no_move",
-          "cap_would_change",
-          "other_belt",
-          "stale_edit",
-          "not_newer",
-          "idea_changed",
-          "not_claimable",
-          "person_lane",
-          "not_held",
-          "verdict_needed",
-          "waited_on",
-          "pauses_lane",
-          "already_zero",
-          "blank",
-          "epoch_closed",
-          "epoch_live",
-          "no_such_epoch",
-          "epoch_exists",
-          "no_such_claim",
-          "no_such_start",
-          "no_such_copy",
-          "unregistered",
-          "no_path",
-          "bad_name",
-          "bad_lanes",
-          "bad_request",
-          "upgrade_required",
-          "store",
-          "bad_template",
-          "bad_rubric",
-          "unaccepted",
-          "unknown_class",
-          "other_lane",
-          "unknown_row",
-          "not_closed",
-          "stale_accept",
-          "bad_copy",
-          "no_base",
-          "no_token",
-          "bad_token",
-          "unsigned_token",
-          "token_alg",
-          "token_expired",
-          "no_expiry",
-          "wrong_scope",
-          "wrong_epoch",
-          "not_holder",
-          "no_open_epoch",
-          "no_receiving_epoch",
-          "claim_closed",
-          "other_packet",
-          "triaging"
-        ],
-        "type": "string"
-      },
       "Copied": {
         "additionalProperties": false,
         "properties": {
@@ -2304,7 +2203,7 @@
       },
       "Logged": {
         "additionalProperties": false,
-        "description": "One event. A write has its verb, the event as `step` applied it, without a card file's\nbytes and with no claim id, and the receipt; a start has the verb `start`, its lane and\nits launch id; an epoch's close has the verb `close`; the\nrow that took the place of a pruned epoch's events has the verb `prune`. `actor` is the\n`sub` of the token that wrote it.",
+        "description": "One event. A write has its verb, the event as `step` applied it, without a card file's\nbytes and with no claim id, the receipt, and `opened`, every card the write made (`[]`\nfor none); a start has the verb `start`, its lane and\nits launch id; an epoch's close has the verb `close`; the\nrow that took the place of a pruned epoch's events has the verb `prune`. `actor` is the\n`sub` of the token that wrote it.",
         "properties": {
           "actor": {
             "type": "string"
@@ -2321,6 +2220,12 @@
           },
           "launch": {
             "type": "string"
+          },
+          "opened": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "receipt": {
             "$ref": "#/components/schemas/Receipt"
@@ -2484,16 +2389,248 @@
         "type": "object"
       },
       "Problem": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Problem_Plain"
+          },
+          {
+            "$ref": "#/components/schemas/Problem_ClaimClosed"
+          },
+          {
+            "$ref": "#/components/schemas/Problem_UpgradeRequired"
+          }
+        ],
+        "description": "A refusal: `code` is what a client matches on and `sentence` is for a person, a variant for each code that carries a field beside them.",
+        "discriminator": {
+          "mapping": {
+            "adoption_not_allowed": "#/components/schemas/Problem_Plain",
+            "already_zero": "#/components/schemas/Problem_Plain",
+            "bad_copy": "#/components/schemas/Problem_Plain",
+            "bad_lanes": "#/components/schemas/Problem_Plain",
+            "bad_name": "#/components/schemas/Problem_Plain",
+            "bad_request": "#/components/schemas/Problem_Plain",
+            "bad_rubric": "#/components/schemas/Problem_Plain",
+            "bad_template": "#/components/schemas/Problem_Plain",
+            "bad_token": "#/components/schemas/Problem_Plain",
+            "blank": "#/components/schemas/Problem_Plain",
+            "cap_would_change": "#/components/schemas/Problem_Plain",
+            "card_exists": "#/components/schemas/Problem_Plain",
+            "child_of_taken": "#/components/schemas/Problem_Plain",
+            "claim_closed": "#/components/schemas/Problem_ClaimClosed",
+            "cycle": "#/components/schemas/Problem_Plain",
+            "epoch_closed": "#/components/schemas/Problem_Plain",
+            "epoch_exists": "#/components/schemas/Problem_Plain",
+            "epoch_live": "#/components/schemas/Problem_Plain",
+            "front_needs_subject": "#/components/schemas/Problem_Plain",
+            "gate_submits": "#/components/schemas/Problem_Plain",
+            "hash_mismatch": "#/components/schemas/Problem_Plain",
+            "header_fields": "#/components/schemas/Problem_Plain",
+            "header_pinned": "#/components/schemas/Problem_Plain",
+            "idea_changed": "#/components/schemas/Problem_Plain",
+            "key_reused": "#/components/schemas/Problem_Plain",
+            "lane_full": "#/components/schemas/Problem_Plain",
+            "last_in_front": "#/components/schemas/Problem_Plain",
+            "lease_open": "#/components/schemas/Problem_Plain",
+            "left_behind": "#/components/schemas/Problem_Plain",
+            "merge": "#/components/schemas/Problem_Plain",
+            "name_mismatch": "#/components/schemas/Problem_Plain",
+            "no_base": "#/components/schemas/Problem_Plain",
+            "no_expiry": "#/components/schemas/Problem_Plain",
+            "no_findings": "#/components/schemas/Problem_Plain",
+            "no_header": "#/components/schemas/Problem_Plain",
+            "no_live_lease": "#/components/schemas/Problem_Plain",
+            "no_move": "#/components/schemas/Problem_Plain",
+            "no_open_claim": "#/components/schemas/Problem_Plain",
+            "no_open_epoch": "#/components/schemas/Problem_Plain",
+            "no_path": "#/components/schemas/Problem_Plain",
+            "no_receiving_epoch": "#/components/schemas/Problem_Plain",
+            "no_such_card": "#/components/schemas/Problem_Plain",
+            "no_such_claim": "#/components/schemas/Problem_Plain",
+            "no_such_copy": "#/components/schemas/Problem_Plain",
+            "no_such_epoch": "#/components/schemas/Problem_Plain",
+            "no_such_lane": "#/components/schemas/Problem_Plain",
+            "no_such_start": "#/components/schemas/Problem_Plain",
+            "no_token": "#/components/schemas/Problem_Plain",
+            "not_claimable": "#/components/schemas/Problem_Plain",
+            "not_closed": "#/components/schemas/Problem_Plain",
+            "not_gate": "#/components/schemas/Problem_Plain",
+            "not_held": "#/components/schemas/Problem_Plain",
+            "not_holder": "#/components/schemas/Problem_Plain",
+            "not_live": "#/components/schemas/Problem_Plain",
+            "not_newer": "#/components/schemas/Problem_Plain",
+            "not_planned": "#/components/schemas/Problem_Plain",
+            "not_utf8": "#/components/schemas/Problem_Plain",
+            "not_work": "#/components/schemas/Problem_Plain",
+            "nothing_claimable": "#/components/schemas/Problem_Plain",
+            "nothing_to_hand_on": "#/components/schemas/Problem_Plain",
+            "other_belt": "#/components/schemas/Problem_Plain",
+            "other_epoch": "#/components/schemas/Problem_Plain",
+            "other_lane": "#/components/schemas/Problem_Plain",
+            "other_packet": "#/components/schemas/Problem_Plain",
+            "parent_is_gate": "#/components/schemas/Problem_Plain",
+            "pauses_lane": "#/components/schemas/Problem_Plain",
+            "person_lane": "#/components/schemas/Problem_Plain",
+            "relied_on": "#/components/schemas/Problem_Plain",
+            "rely_on_cancelled": "#/components/schemas/Problem_Plain",
+            "rely_on_child": "#/components/schemas/Problem_Plain",
+            "rely_on_missing": "#/components/schemas/Problem_Plain",
+            "rely_on_work": "#/components/schemas/Problem_Plain",
+            "result_word": "#/components/schemas/Problem_Plain",
+            "ring": "#/components/schemas/Problem_Plain",
+            "ship_in_flight": "#/components/schemas/Problem_Plain",
+            "slot_kind": "#/components/schemas/Problem_Plain",
+            "stale_accept": "#/components/schemas/Problem_Plain",
+            "stale_call": "#/components/schemas/Problem_Plain",
+            "stale_edit": "#/components/schemas/Problem_Plain",
+            "store": "#/components/schemas/Problem_Plain",
+            "subject_at_cap": "#/components/schemas/Problem_Plain",
+            "target": "#/components/schemas/Problem_Plain",
+            "token_alg": "#/components/schemas/Problem_Plain",
+            "token_expired": "#/components/schemas/Problem_Plain",
+            "triaging": "#/components/schemas/Problem_Plain",
+            "unaccepted": "#/components/schemas/Problem_Plain",
+            "unknown_class": "#/components/schemas/Problem_Plain",
+            "unknown_row": "#/components/schemas/Problem_Plain",
+            "unregistered": "#/components/schemas/Problem_Plain",
+            "unsigned_token": "#/components/schemas/Problem_Plain",
+            "upgrade_required": "#/components/schemas/Problem_UpgradeRequired",
+            "verdict_needed": "#/components/schemas/Problem_Plain",
+            "waited_on": "#/components/schemas/Problem_Plain",
+            "wrong_epoch": "#/components/schemas/Problem_Plain",
+            "wrong_lane": "#/components/schemas/Problem_Plain",
+            "wrong_scope": "#/components/schemas/Problem_Plain"
+          },
+          "propertyName": "code"
+        },
+        "type": "object"
+      },
+      "Problem_ClaimClosed": {
         "additionalProperties": false,
-        "description": "A refusal. `code` is what a client matches on; `sentence` is for a person.\n`min_client`, given with `upgrade_required` and only with it, is the oldest `cm` the\nAPI accepts, `major.minor.patch`, and the sentence gives the command that installs it.\n`card`, given with `claim_closed` and only with it, is the card of the closed claim the\nlaunch held, where the runner records the orphan's work.",
+        "description": "`claim_closed`: `card` is the card of the closed claim the launch held, where the runner records the orphan's work.",
         "properties": {
           "card": {
             "type": "string"
           },
           "code": {
-            "$ref": "#/components/schemas/Code"
+            "enum": [
+              "claim_closed"
+            ],
+            "example": "claim_closed",
+            "type": "string"
           },
-          "min_client": {
+          "sentence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "sentence",
+          "card"
+        ],
+        "title": "Problem_ClaimClosed",
+        "type": "object"
+      },
+      "Problem_Plain": {
+        "additionalProperties": false,
+        "description": "A refusal whose code carries nothing beside its sentence.",
+        "properties": {
+          "code": {
+            "enum": [
+              "no_such_card",
+              "no_such_lane",
+              "other_epoch",
+              "not_utf8",
+              "no_header",
+              "header_fields",
+              "header_pinned",
+              "name_mismatch",
+              "key_reused",
+              "nothing_claimable",
+              "card_exists",
+              "hash_mismatch",
+              "slot_kind",
+              "parent_is_gate",
+              "front_needs_subject",
+              "rely_on_work",
+              "rely_on_missing",
+              "rely_on_cancelled",
+              "rely_on_child",
+              "cycle",
+              "ring",
+              "no_open_claim",
+              "stale_call",
+              "wrong_lane",
+              "lane_full",
+              "no_live_lease",
+              "lease_open",
+              "gate_submits",
+              "not_gate",
+              "target",
+              "merge",
+              "no_findings",
+              "result_word",
+              "subject_at_cap",
+              "nothing_to_hand_on",
+              "adoption_not_allowed",
+              "not_work",
+              "not_live",
+              "not_planned",
+              "ship_in_flight",
+              "relied_on",
+              "left_behind",
+              "child_of_taken",
+              "last_in_front",
+              "no_move",
+              "cap_would_change",
+              "other_belt",
+              "stale_edit",
+              "not_newer",
+              "idea_changed",
+              "not_claimable",
+              "person_lane",
+              "not_held",
+              "verdict_needed",
+              "waited_on",
+              "pauses_lane",
+              "already_zero",
+              "blank",
+              "epoch_closed",
+              "epoch_live",
+              "no_such_epoch",
+              "epoch_exists",
+              "no_such_claim",
+              "no_such_start",
+              "no_such_copy",
+              "unregistered",
+              "no_path",
+              "bad_name",
+              "bad_lanes",
+              "bad_request",
+              "store",
+              "bad_template",
+              "bad_rubric",
+              "unaccepted",
+              "unknown_class",
+              "other_lane",
+              "unknown_row",
+              "not_closed",
+              "stale_accept",
+              "bad_copy",
+              "no_base",
+              "no_token",
+              "bad_token",
+              "unsigned_token",
+              "token_alg",
+              "token_expired",
+              "no_expiry",
+              "wrong_scope",
+              "wrong_epoch",
+              "not_holder",
+              "no_open_epoch",
+              "no_receiving_epoch",
+              "other_packet",
+              "triaging"
+            ],
             "type": "string"
           },
           "sentence": {
@@ -2504,7 +2641,33 @@
           "code",
           "sentence"
         ],
-        "title": "Problem",
+        "title": "Problem_Plain",
+        "type": "object"
+      },
+      "Problem_UpgradeRequired": {
+        "additionalProperties": false,
+        "description": "`upgrade_required`: `min_client` is the oldest `cm` the API accepts, `major.minor.patch`, and the sentence gives the command that installs it.",
+        "properties": {
+          "code": {
+            "enum": [
+              "upgrade_required"
+            ],
+            "example": "upgrade_required",
+            "type": "string"
+          },
+          "min_client": {
+            "type": "string"
+          },
+          "sentence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "sentence",
+          "min_client"
+        ],
+        "title": "Problem_UpgradeRequired",
         "type": "object"
       },
       "Pruned": {
@@ -2927,16 +3090,10 @@
       },
       "Receipt_Judged": {
         "additionalProperties": false,
-        "description": "The gate card, its verdict, and the gate cards of the next stage the verdict opened,\n`[]` for none.",
+        "description": "The gate card, and its verdict.",
         "properties": {
           "card": {
             "type": "string"
-          },
-          "gates": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
           },
           "kind": {
             "enum": [
@@ -2952,8 +3109,7 @@
         "required": [
           "kind",
           "card",
-          "verdict",
-          "gates"
+          "verdict"
         ],
         "title": "Receipt_Judged",
         "type": "object"
@@ -3067,16 +3223,10 @@
       },
       "Receipt_Submitted": {
         "additionalProperties": false,
-        "description": "The card, the number of its submission, and the review and ship gate cards the submit\nopened, `[]` for none.",
+        "description": "The card, and the number of its submission.",
         "properties": {
           "card": {
             "type": "string"
-          },
-          "gates": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
           },
           "kind": {
             "enum": [
@@ -3093,8 +3243,7 @@
         "required": [
           "kind",
           "card",
-          "submission",
-          "gates"
+          "submission"
         ],
         "title": "Receipt_Submitted",
         "type": "object"
@@ -4368,8 +4517,14 @@
       },
       "Written": {
         "additionalProperties": false,
-        "description": "A write's answer: the receipt, and whether this request was answered before.",
+        "description": "A write's answer: the receipt, whether this request was answered before, and\n`opened`, every card this request's write made: `[]` for a repeat, which wrote nothing.",
         "properties": {
+          "opened": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "receipt": {
             "$ref": "#/components/schemas/Receipt"
           },
@@ -4379,7 +4534,8 @@
         },
         "required": [
           "repeated",
-          "receipt"
+          "receipt",
+          "opened"
         ],
         "title": "Written",
         "type": "object"
@@ -4597,7 +4753,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "One card, with the writes whose receipts name it.",
+        "summary": "One card, with the write that opened it and the writes whose receipts name it.",
         "tags": [
           "Read"
         ]

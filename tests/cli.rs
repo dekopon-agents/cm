@@ -376,7 +376,7 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
     let api = StandIn::start(|_, _| {
         (
             200,
-            json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"}})
+            json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"}, "opened": []})
                 .to_string(),
         )
     });
@@ -422,7 +422,7 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(
         text(&out).0.trim(),
-        "receipt.card=card-1 receipt.kind=created repeated=false"
+        "opened=[] receipt.card=card-1 receipt.kind=created repeated=false"
     );
     let sent = api.requests()[0].clone();
     assert_eq!(sent.path, "/v1/epochs/demo/cards/card-1");
@@ -448,7 +448,7 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
     let api = StandIn::start(move |req, _| {
         match req.path.ends_with("/claims") {
         true => (200, reply.to_string()),
-        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept", "gates": []}}).to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept"}, "opened": []}).to_string()),
     }
     });
     std::fs::create_dir_all(work.join("target/debug")).unwrap();
@@ -697,7 +697,7 @@ fn gate_claimed(dir: &std::path::Path) -> (StandIn, std::path::PathBuf, std::pat
     let api = StandIn::start(move |req, _| {
         match req.path.ends_with("/claims") {
         true => (200, reply.to_string()),
-        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept", "gates": []}}).to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept"}, "opened": []}).to_string()),
     }
     });
     let out = cm(
@@ -836,7 +836,7 @@ fn work_api_replying(reply: serde_json::Value, refused: Option<(u16, String)>) -
         }
         match req.path.ends_with("/claims") {
         true => (200, reply.to_string()),
-        false => (200, json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1", "submission": 1, "gates": []}}).to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1", "submission": 1}, "opened": []}).to_string()),
     }
     })
 }
@@ -1001,13 +1001,15 @@ fn gate_claim(
         "card_kind": "review", "target": {"repository": "o/r", "branch": "card/demo/card-1"},
         "generation": 1, "lease_until": 4_000_000_000u64, "packet": "Review it.\n", "pins": [],
         "judges": {"kind": "commit", "commit": judged}});
-    let api = StandIn::start(move |req, _| match req.path.ends_with("/claims") {
+    let api = StandIn::start(move |req, _| {
+        match req.path.ends_with("/claims") {
         true => (200, reply.to_string()),
         false => (
             200,
-            json!({"repeated": false, "receipt": {"kind": "released", "card": "card-1~review~1"}})
+            json!({"repeated": false, "receipt": {"kind": "released", "card": "card-1~review~1"}, "opened": []})
                 .to_string(),
         ),
+    }
     });
     let reaps: &[&str] = match reap {
         true => &["--reap", "target"],
@@ -3309,6 +3311,15 @@ fn a_closed_claim_s_refusal_names_its_card_and_touches_nothing() {
     );
     assert_eq!(api.requests().len(), 1, "nothing was given back");
     assert!(!work.join(".cm").exists(), "the worktree was laid out");
+    let bare = json!({"code": "claim_closed", "sentence": "closed"});
+    let api = StandIn::start(move |_, _| (409, bare.to_string()));
+    let out = claim_work(&api, &tokens, &work, &[]);
+    assert!(!out.status.success());
+    assert!(
+        !text(&out).1.contains("refused"),
+        "a claim_closed with no card read as a refusal: {:?}",
+        text(&out)
+    );
 }
 
 /// Ruling 177: each touched claim is listed by where it stands, a report with its verb and,
@@ -3399,7 +3410,7 @@ fn stale_references_and_opened_gates_are_shown() {
         _ => (
             200,
             json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1",
-            "submission": 1, "gates": ["card-1~review~1", "card-1~review~2"]}})
+            "submission": 1}, "opened": ["card-1~review~1", "card-1~review~2"]})
             .to_string(),
         ),
     });
@@ -3434,7 +3445,7 @@ fn stale_references_and_opened_gates_are_shown() {
     assert!(
         text(&out)
             .0
-            .contains("receipt.gates=[card-1~review~1,card-1~review~2]"),
+            .contains("opened=[card-1~review~1,card-1~review~2]"),
         "{:?}",
         text(&out)
     );

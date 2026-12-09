@@ -65,8 +65,16 @@ pub fn variant<'a>(document: &'a Value, schema: &'a Value, value: &Value) -> Opt
 fn unknown(document: &Value, schema: &Value, value: &Value, at: &str, keys: &mut Vec<String>) {
     let schema = resolve(document, schema);
     if schema.get("anyOf").is_some() {
-        if let Some(variant) = variant(document, schema, value) {
-            unknown(document, variant, value, at, keys);
+        match variant(document, schema, value) {
+            Some(variant) => unknown(document, variant, value, at, keys),
+            // No variant for its tag, so the union gives none of its keys.
+            None => keys.extend(
+                value
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, _)| format!("{at}.{key}")),
+            ),
         }
         return;
     }

@@ -236,7 +236,9 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
     })
     .await;
     let reply = match reply {
-        Err(Error::Refused(problem)) if problem.code == types::Code::NothingClaimable => {
+        Err(Error::Refused(types::Problem::Plain(problem)))
+            if problem.code == types::ProblemPlainCode::NothingClaimable =>
+        {
             return ctx.show(
                 &serde_json::json!({"claimed": null, "launch": launch}),
                 || format!("nothing claimable on {}", args.lane),

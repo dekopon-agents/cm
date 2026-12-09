@@ -484,7 +484,7 @@ fn run(row: &Row) -> Result<(), String> {
     let api = StandIn::start(move |req, _| {
         match req.path.ends_with("/claims") {
         true => (200, reply.to_string()),
-        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept", "gates": []}}).to_string()),
+        false => (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~review~1", "verdict": "accept"}, "opened": []}).to_string()),
     }
     });
     let mut args = vec![

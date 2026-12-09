@@ -86,6 +86,17 @@ pub fn client(token: Option<&Token>) -> Result<Client, Error> {
     Ok(Client::new_with_client(&base()?, http))
 }
 
+/// A refusal as a person reads it: its code and sentence, and a closed claim's card.
+impl std::fmt::Display for types::Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(p) => write!(f, "{}: {}", p.code, p.sentence),
+            Self::ClaimClosed(p) => write!(f, "{}: {} (card {})", p.code, p.sentence, p.card),
+            Self::UpgradeRequired(p) => write!(f, "{}: {}", p.code, p.sentence),
+        }
+    }
+}
+
 /// One call's answer, or the error it comes to.
 pub async fn call<T>(
     operation: &'static str,
@@ -95,16 +106,13 @@ pub async fn call<T>(
         Ok(value) => Ok(value.into_inner()),
         Err(Sent::ErrorResponse(answer)) => {
             let failed = answer.status().is_server_error();
-            let problem = answer.into_inner();
-            Err(match (problem.code, problem.min_client.clone(), failed) {
-                (types::Code::UpgradeRequired, Some(min), _) => Error::Upgrade {
-                    min,
-                    sentence: problem.sentence,
+            Err(match (answer.into_inner(), failed) {
+                (types::Problem::UpgradeRequired(p), _) => Error::Upgrade {
+                    min: p.min_client,
+                    sentence: p.sentence,
                 },
-                (_, _, true) => {
-                    Error::Unavailable(format!("{}: {}", problem.code, problem.sentence))
-                }
-                (_, _, false) => Error::Refused(problem),
+                (problem, true) => Error::Unavailable(problem.to_string()),
+                (problem, false) => Error::Refused(problem),
             })
         }
         Err(Sent::InvalidResponsePayload(bytes, why)) => {
