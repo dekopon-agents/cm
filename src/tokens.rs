@@ -411,11 +411,27 @@ mod tests {
         assert!(verified(&key(7), &parts.join(".")).is_err());
     }
 
+    /// A binding a scope lacks is left out of the token, never sent as `null`: the API refuses
+    /// a `plan`, `read` or `admin` token carrying an epoch, and an explicit `null` binding.
     #[test]
     fn unbound_scopes_carry_no_epoch() {
-        let token = sign(&key(1), &Claims::new(&Grant::Plan, "tester", 10)).unwrap();
-        let claims = verified(&key(1), &token).unwrap();
-        assert_eq!((claims.epoch, claims.lane), (None, None));
+        let run = Grant::Run {
+            epoch: "demo".parse().unwrap(),
+        };
+        for (grant, keys) in [
+            (Grant::Plan, &["exp", "scope", "sub"][..]),
+            (Grant::Read, &["exp", "scope", "sub"][..]),
+            (Grant::Admin, &["exp", "scope", "sub"][..]),
+            (run, &["epoch", "exp", "scope", "sub"][..]),
+        ] {
+            let token = sign(&key(1), &Claims::new(&grant, "tester", 10)).unwrap();
+            let body = token.split('.').nth(1).unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap();
+            let sent: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+            assert_eq!(sent, keys, "{grant:?}");
+            assert_eq!(verified(&key(1), &token).unwrap().grant().unwrap(), grant);
+        }
     }
 
     #[test]

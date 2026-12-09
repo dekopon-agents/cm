@@ -183,7 +183,7 @@
       },
       "CardView": {
         "additionalProperties": false,
-        "description": "`merge_commit` is the merge commit of the ship gate that shipped the card. `lineage`\nis the epoch's lineage the view was read in, which an edit sends with the card's count\nof edits, and a force's release or reset with what it read.",
+        "description": "`merge_commit` is the merge commit of the ship gate that shipped the card. `lineage`\nis the epoch's lineage the view was read in. An edit sends it with the card's count of\nedits, a forced release or ship with its generation and count of submissions, a forced\ncancel or reset alone, and a packet fault's claim selector with its card and generation.",
         "properties": {
           "detail": {
             "$ref": "#/components/schemas/Detail"
