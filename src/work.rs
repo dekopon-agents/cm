@@ -447,7 +447,9 @@ fn pin((adopt, body): &Adopted) -> types::Pin {
 
 /// Sends the submission. The API answers `unregistered` only to the card's open claim, and
 /// writes nothing then: each adopted file is registered under the claim, sending each again
-/// while the API gives no answer, and the same body is sent again.
+/// while the API gives no answer, and the same body is sent again. A registration refused
+/// `not_holder` means the claim closed in between, perhaps on another finisher's same report,
+/// so the body is sent once more then and its answer is the answer.
 async fn reported(
     held: &Held,
     files: &[Adopted],
@@ -458,7 +460,7 @@ async fn reported(
             if problem.code == types::ProblemPlainCode::Unregistered && !files.is_empty() =>
         {
             for (adopt, file) in files {
-                api::patiently(api::PATIENCE, || {
+                let registered = api::patiently(api::PATIENCE, || {
                     let work = held.client(Signer::Lane)?;
                     let (kind, id, claim, file) = (
                         adopt.kind,
@@ -477,7 +479,15 @@ async fn reported(
                         )
                     })
                 })
-                .await?;
+                .await;
+                match registered {
+                    Err(Error::Refused(types::Problem::Plain(problem)))
+                        if problem.code == types::ProblemPlainCode::NotHolder =>
+                    {
+                        break;
+                    }
+                    registered => registered?,
+                };
             }
             report!(held, submit_result, body)
         }
@@ -557,11 +567,13 @@ fn worked(
 
 /// A failure after a direct push put `pushed` on main. Where the same call sent again may be
 /// answered otherwise (no answer, a token or an upgrade refusal), it ends with the one command
-/// that finishes the submit; after a final refusal it says what is true and names none.
+/// that finishes the submit; after a final refusal it says what is true and names none. It
+/// never says the claim has not reported: an earlier send whose reply was lost may have
+/// landed, and the store refuses a closed epoch before it looks for that send's receipt.
 fn on_main(error: Error, dir: &Path, file: &ClaimFile, pushed: &Oid, args: &SubmitArgs) -> Error {
     let then = match error {
         Error::Refused(_) => format!(
-            "{pushed} is on main, and this claim has not reported it: the refusal is final, so sending the same report again cannot change it"
+            "{pushed} is on main, and the API refused this attempt to report it: the refusal is final, so sending the same report again cannot change it"
         ),
         _ => format!(
             "{pushed} is on main; this finishes the submit:\n{}",

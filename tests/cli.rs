@@ -2485,7 +2485,8 @@ fn a_pull_request_card_is_worked_on_the_branch_its_target_names() {
 }
 
 /// Ruling 165: the help says plainly that cm wraps Git for a card and that Git by hand is
-/// for what cm stops on.
+/// for what cm stops on. `submit`'s says when it prints the command that finishes as item
+/// 76's default built it, and that it names none after a final refusal (round 24's note 2).
 #[test]
 fn the_help_says_cm_wraps_git_for_a_card() {
     let dir = tempfile::tempdir().unwrap();
@@ -2501,6 +2502,15 @@ fn the_help_says_cm_wraps_git_for_a_card() {
             said.contains("Git by hand only for what cm stops on"),
             "{args:?}: {said}"
         );
+        if args[0] == "submit" {
+            for line in [
+                "after it the API gives no answer, refuses the token or asks for a newer cm",
+                "Any other refusal after the push is final",
+                "names no command",
+            ] {
+                assert!(said.contains(line), "{line}: {said}");
+            }
+        }
     }
 }
 
@@ -3219,11 +3229,14 @@ fn a_direct_rebase_keeps_a_card_commit_main_made_with_other_spacing() {
 
 /// Case table 23, W14, W15 and W17 (design P3, owner item 76's default): a final refusal
 /// after a direct push, of the report (a runner's release came first, the claim was taken,
-/// the epoch closed) or of a registration (the file's content, or the claim ended during the
-/// push), names no command, since sending the same call again cannot change it. It says what
-/// is true: the commit is on main and this claim has not reported it. N1's row asserted the
-/// line was printed after every refusal; ruling 160's "an API refusal after the push" is read
-/// as a refusal a repeat can change.
+/// the epoch closed, or closed after a send that landed lost its reply), of a registration's
+/// content, or of the report sent once more after the claim ended during the push and its
+/// registration was refused `not_holder` (R24-2), names no command, since sending the same
+/// call again cannot change it. It says what is true: the commit is on main and the API
+/// refused this attempt to report it, and never that the claim has not reported (round 24's
+/// note 1: the landed arm's claim did). N1's row asserted the line was printed after every
+/// refusal; ruling 160's "an API refusal after the push" is read as a refusal a repeat can
+/// change.
 #[test]
 fn a_final_refusal_after_a_direct_push_names_no_command() {
     for (refused, status, code) in [
@@ -3231,8 +3244,9 @@ fn a_final_refusal_after_a_direct_push_names_no_command() {
         ("report", 409, "key_reused"),
         ("report", 409, "no_open_claim"),
         ("report", 409, "epoch_closed"),
+        ("landed", 409, "epoch_closed"),
         ("registration", 422, "bad_rubric"),
-        ("registration", 403, "not_holder"),
+        ("ended", 409, "no_open_claim"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let work = repository(
@@ -3244,23 +3258,34 @@ fn a_final_refusal_after_a_direct_push_names_no_command() {
         token(&tokens, "demo", "work", Some("lane-a"));
         let reply = work_reply(&base, "card/demo/card-1");
         let store = std::sync::Mutex::new(Store::default());
+        let after = std::sync::atomic::AtomicBool::new(false);
         let api = StandIn::start(move |req, _| {
+            use std::sync::atomic::Ordering::SeqCst;
             let path = req.path.as_str();
-            match (
-                refused,
-                path.starts_with("/v1/revisions/"),
-                path.ends_with("/result"),
-            ) {
+            let result = path.ends_with("/result");
+            match (refused, path.starts_with("/v1/revisions/"), result) {
                 ("registration", true, _) | ("report", _, true) => {
+                    return (status, problem(code, "no"));
+                }
+                ("ended", true, _) => {
+                    after.store(true, SeqCst);
+                    return (403, problem("not_holder", "the claim ended"));
+                }
+                ("ended" | "landed", _, true) if after.load(SeqCst) => {
                     return (status, problem(code, "no"));
                 }
                 _ => {}
             }
-            store
+            let answer = store
                 .lock()
                 .unwrap()
                 .answer(req)
-                .unwrap_or((200, reply.to_string()))
+                .unwrap_or((200, reply.to_string()));
+            if (refused, result, answer.0) == ("landed", true, 200) {
+                after.store(true, SeqCst);
+                return (503, problem("store", "the reply was lost"));
+            }
+            answer
         });
         let out = claim_work(&api, &tokens, &work, &["--direct"]);
         assert!(out.status.success(), "{code}: {:?}", text(&out));
@@ -3298,10 +3323,84 @@ fn a_final_refusal_after_a_direct_push_names_no_command() {
         );
         assert_eq!(
             said.lines().last(),
-            Some(format!("{pushed} is on main, and this claim has not reported it: the refusal is final, so sending the same report again cannot change it").as_str()),
-            "{code}: {said}"
+            Some(format!("{pushed} is on main, and the API refused this attempt to report it: the refusal is final, so sending the same report again cannot change it").as_str()),
+            "{refused} {code}: {said}"
         );
     }
+}
+
+/// R24-2: two finishers of one direct claim send the same adopting report. The first is
+/// refused `unregistered`, and before it registers, the other registers the file and sends
+/// that report, which closes the claim. The first's registration is refused `not_holder`, and
+/// it sends the report it built once more and is answered the first receipt: the claim
+/// reported, and the run says so.
+#[test]
+fn a_registration_a_racing_same_report_refused_sends_the_report_once_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repository(
+        dir.path(),
+        &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+    );
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "work", Some("lane-a"));
+    let reply = work_reply(&base, "card/demo/card-1");
+    let store = std::sync::Mutex::new(Store::default());
+    let raced = std::sync::atomic::AtomicBool::new(false);
+    let api = StandIn::start(move |req, _| {
+        let mut store = store.lock().unwrap();
+        let answer = store.answer(req).unwrap_or((200, reply.to_string()));
+        if req.path.ends_with("/result")
+            && answer.1.contains("unregistered")
+            && !raced.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            for pin in req.json()["adopts"].as_array().unwrap() {
+                let named = pin["reference"].as_str().unwrap();
+                let (name, commit) = named["cmrn::".len()..].split_once('@').unwrap();
+                store.answer(&Request {
+                    method: "POST".to_owned(),
+                    path: format!("/v1/revisions/{name}?claim=claim-1"),
+                    headers: Vec::new(),
+                    body: json!({"commit": commit, "hash": pin["hash"]}).to_string(),
+                });
+            }
+            store.answer(req);
+        }
+        answer
+    });
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    local(
+        &work,
+        &[("rules/r.md", "a rule, edited\n")],
+        "the card's work",
+    );
+    let w = work.to_str().unwrap();
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            w,
+            "--launch",
+            "launch-1",
+            "--summary",
+            "s",
+            "--adopt",
+            "rule/r=rules/r.md",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).0.contains("repeated=true"), "{:?}", text(&out));
+    let seen = api.requests();
+    let reports: Vec<_> = seen
+        .iter()
+        .filter(|r| r.path.ends_with("/result"))
+        .collect();
+    assert_eq!(reports.len(), 2, "{seen:?}");
+    assert_eq!(reports[0].body, reports[1].body);
+    assert!(seen.last().unwrap().path.ends_with("/result"));
 }
 
 /// Ruling 184: a card that adopts no pull request, whose branch has a closed pull request that

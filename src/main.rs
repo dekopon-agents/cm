@@ -95,9 +95,12 @@ enum Command {
     /// hand. In a worktree it commits what you left. On a direct card it rebases onto origin's
     /// main and pushes, and pushes again only when Git refuses because main moved. On a
     /// pull-request card it pushes the branch and opens the pull request. When cm cannot tell
-    /// whether its push landed, or the API refuses after it, it stops, leaves HEAD where it is
-    /// and prints, as its last line, the one `cm submit ... --commit <sha>` that finishes. Use
-    /// Git by hand only for what cm stops on.
+    /// whether its push landed, or after it the API gives no answer, refuses the token or asks
+    /// for a newer cm, it stops, leaves HEAD where it is and prints, as its last line, the one
+    /// `cm submit ... --commit <sha>` that finishes; a report that gets no answer is kept in
+    /// .cm/unsent.json instead. Any other refusal after the push is final: cm prints it, says
+    /// the commit is on main and names no command, since the same report sent again cannot
+    /// change it. Use Git by hand only for what cm stops on.
     Submit(work::SubmitArgs),
     /// A gate card's verdict (work token).
     Verdict(work::VerdictArgs),
