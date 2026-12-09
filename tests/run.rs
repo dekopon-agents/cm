@@ -627,6 +627,21 @@ fn a_squash_merge_of_the_reviewed_head_is_accepted() {
     );
 }
 
+/// Review 4's B3: `R` is on no ref the base and pull request fetches bring, so step 7
+/// fetches it by its id before reading the merge.
+#[test]
+fn a_reviewed_head_no_fetched_ref_holds_is_fetched_by_its_id() {
+    let w = world();
+    let origin = w.path("forge/o/r.git");
+    sh(&origin, &["update-ref", "refs/keep/r", &w.r]);
+    sh(&origin, &["update-ref", "refs/pull/7/head", &w.other]);
+    std::fs::remove_dir_all(&w.checkout).unwrap();
+    let (from, to) = (origin.to_str().unwrap(), w.checkout.to_str().unwrap());
+    sh(w.dir.path(), &["clone", "-q", "--no-local", from, to]);
+    let s = ship(&w, &[], &calls(&arms(&w, 1)));
+    s.accepted(&w.merge);
+}
+
 #[test]
 fn a_checkout_of_another_repository_gives_the_claim_back() {
     let w = world();
@@ -941,6 +956,27 @@ fn a_known_entry_gone_with_no_removal_is_waited_for() {
     let s = ship(&w, &notes, &c);
     s.accepted(&w.merge);
     assert_eq!(w.count(&enqueue(&w.r)), 0);
+}
+
+/// Review 4's B1: a lost enqueue's entry taken out by step 8, the pass killed before its
+/// closing note, and the forge not yet showing the removal. The taking note names the entry
+/// as an "armed" note would: wait for the removal, never arm a second time.
+#[test]
+fn an_entry_a_taking_note_names_gone_with_no_removal_is_waited_for() {
+    let w = world();
+    let notes = [
+        arming(&w.r, "none"),
+        "taking entry E1 out of the merge queue".to_owned(),
+    ];
+    let mut c = arms(&w, 0);
+    c[0].1 = vec![
+        ok(pr(&w.r)),
+        ok(pr(&w.r)),
+        ok(removed(&w.r, "M1", None, "shipper")),
+    ];
+    let s = ship(&w, &notes, &calls(&c));
+    s.asked("this script took its entry out");
+    assert_eq!(writes(&w), Vec::<String>::new(), "armed a second time");
 }
 
 #[test]

@@ -455,13 +455,12 @@ impl<'a> Pass<'a> {
             )));
         }
         if let Some((after, since)) = self.arming() {
-            let armed =
-                |n: &String| matches!(note(n), Note::Armed { head, .. } if head == self.head());
+            let named = |n: &String| matches!(note(n), Note::Armed { .. } | Note::Taking { .. });
             match pull.removal().filter(|r| r.id != after) {
                 Some(removal) => return self.dropped(pull, removal, since),
-                // An entry an "armed" note names that is gone with no removal and no merge:
-                // the forge has not caught up. Never a reason to arm.
-                None if since.iter().any(armed) => return Next::Wait,
+                // An entry a note since names, armed or being taken out, gone with no removal
+                // and no merge: the forge has not caught up. Never a reason to arm.
+                None if since.iter().any(named) => return Next::Wait,
                 None => {}
             }
         }
@@ -624,7 +623,8 @@ impl<'a> Pass<'a> {
         let base = git::remote_tip(dir, &pull.base_ref_name).map_err(read)?;
         git::fetch(dir, &format!("refs/pull/{}/head", self.forge.number)).map_err(read)?;
         let object = format!("{}^{{commit}}", self.reviewed);
-        if !git::holds(dir, &["cat-file", "-e", &object]).map_err(read)? {
+        // `cat-file -e` exits 128 for a missing `R^{commit}`; `rev-parse --verify` exits 1.
+        if !git::holds(dir, &["rev-parse", "--verify", "--quiet", &object]).map_err(read)? {
             git::fetch(dir, self.head()).map_err(read)?;
         }
         let parent = git::commit(dir, &format!("{merge}^")).map_err(read)?;
