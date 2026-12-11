@@ -151,12 +151,11 @@ enum Command {
     },
     /// Write the daily copy of the store (run token).
     Copy,
-    /// One pass of the runner's duties, then exit (run, read and `ship` tokens): per model
-    /// lane, how many workers to start and for which cards; faults and stalls; the daily copy;
-    /// then the script lanes, `ship` alone in 0.1.0, which merges only through the merge queue.
-    /// One duty's failure does not stop the others, and the pass exits non-zero naming each that
-    /// failed. The ship script can wait two hours, so run the pass in the background or with no
-    /// timeout shorter than that.
+    /// Run the starts, faults, stalls and daily copy duties (run and read tokens).
+    /// With --loop, renew tokens and launch workers on every pass. With --once, print the
+    /// start counts and exit non-zero if a duty failed. Only --once with --checkout can work
+    /// the ship lane (ship token). The ship script can wait two hours, so run that pass in the
+    /// background or with no timeout shorter than that.
     Run(run::RunArgs),
     /// Every live card, the lanes, the costs (read token).
     Board,

@@ -10,3 +10,38 @@ the release the API asks for in place of this binary, after checking its sha256 
 
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
 `main` merges through a merge queue.
+
+## Runner
+
+`cm run --once` prints model lane start counts, files faults and stalls, and checks the daily
+copy. Add `--checkout <dir>` to work the ship lane.
+
+**Wait for the weekly allowance check before using the loop live.** In testing, start the
+runner with `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
+Each pass renews tokens due within six hours and rereads both configuration files. The lane
+table uses the same format as `cm epoch apply` and supplies each lane's harness, model and
+effort. The runner settings map each harness to its command and each lane to its repository
+and directories. Model lanes use either `codex-exec` or `claude-print`. Lanes with
+`adopts = true` require a manually started worker.
+
+```toml
+[harnesses]
+codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
+
+[lanes.example-worker]
+origin = "/path/to/repository.git"
+worktrees = "/path/to/worktrees"
+logs = "/path/to/logs"
+```
+
+Use an absolute local path or a network address for `origin`. Each lane fetches and pushes
+through that address. The `worktrees` and `logs` directories can be relative to the runner's
+working directory. A `claude-print` lane requires a `profile` that names an existing
+`~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
+that lane receive the profile through `CLAUDE_CONFIG_DIR`.
+
+Each confirmed start gets an independent clone at `<worktrees>/<launch>` and appends output to
+`<logs>/<launch>.log`. A new attempt picks up the card's published branch in its own clone.
+Earlier attempts keep their clones and unpublished changes.
+Ctrl-C lets an in-flight start finish through its API retries and launches its worker if
+confirmed. Workers already launched finish independently.
