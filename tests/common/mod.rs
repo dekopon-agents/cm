@@ -40,6 +40,13 @@ impl StandIn {
     pub fn start<B: Into<Vec<u8>>>(
         answer: impl Fn(&Request, usize) -> (u16, B) + Send + 'static,
     ) -> Self {
+        Self::start_until(move |req, n| Some(answer(req, n)))
+    }
+
+    /// A request answered with None closes the connection and takes the listener down.
+    pub fn start_until<B: Into<Vec<u8>>>(
+        answer: impl Fn(&Request, usize) -> Option<(u16, B)> + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -84,7 +91,9 @@ impl StandIn {
                 };
                 let n = kept.lock().unwrap().len();
                 kept.lock().unwrap().push(request.clone());
-                let (status, body) = answer(&request, n);
+                let Some((status, body)) = answer(&request, n) else {
+                    return;
+                };
                 let body: Vec<u8> = body.into();
                 let head = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",

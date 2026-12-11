@@ -10,3 +10,30 @@ the release the API asks for in place of this binary, after checking its sha256 
 
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
 `main` merges through a merge queue.
+
+## Runner
+
+`cm run --once` prints model lane start counts, files faults and stalls, and checks the daily
+copy. Add `--checkout <dir>` to work the ship lane.
+
+**Wait for the weekly allowance check before using the loop live.** In testing, start the
+runner with `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
+Each pass renews tokens due within six hours and rereads both configuration files. The lane
+table uses the same format as `cm epoch apply` and supplies each lane's harness, model and
+effort. The runner settings map each harness to its command and each lane to its directories.
+
+```toml
+[harnesses]
+codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
+
+[lanes.example-worker]
+checkout = "/path/to/clone"
+worktrees = "/path/to/worktrees"
+logs = "/path/to/logs"
+```
+
+Paths can be relative to the runner's working directory. Lanes with a `claude`, `claude-code`
+or `claude-p` harness also take a `profile` that names an existing `~/.claude-<profile>`
+directory. Each confirmed start gets a detached worktree and a log named after its launch.
+Ctrl-C lets an in-flight start finish through its API retries and launches its worker if
+confirmed. Workers already launched finish independently.
