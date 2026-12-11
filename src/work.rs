@@ -575,8 +575,8 @@ struct Adopt {
     path: String,
 }
 
-/// Every `--adopt`, read whole before anything is written: its kind a recipe kind, its id
-/// an id, and no name given twice, ids compared regardless of ASCII case as the API does.
+/// Parses every adoption before any commit: its kind a recipe kind, its id an id, and no name
+/// given twice, ids compared regardless of ASCII case as the API does.
 fn adoptions(file: &ClaimFile, given: &[String]) -> Result<Vec<Adopt>, Error> {
     if !given.is_empty() && !file.direct {
         return Err(Error::Input(
@@ -1281,7 +1281,9 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             body: closing(note),
         }),
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
-        Outcome::Submit(summary) => return submitted(ctx, &held, summary, usage).await,
+        Outcome::Submit { summary, adopt } => {
+            return submitted(ctx, &held, summary, adopt, usage).await;
+        }
         Outcome::Verdict(verdict) => judged(
             &held,
             verdict.verdict,
@@ -1305,12 +1307,13 @@ async fn submitted(
     ctx: &Ctx,
     held: &Held,
     summary: String,
+    adopt: Vec<String>,
     usage: Option<types::Usage>,
 ) -> Result<(), Error> {
     let mut args = SubmitArgs {
         holder: Holder::default(),
         summary: Some(summary),
-        adopt: Vec::new(),
+        adopt,
         commit: None,
         usage: usage.as_ref().map(|u| {
             format!(

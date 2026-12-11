@@ -310,6 +310,16 @@ fn no_result_or_a_failing_command_gives_the_claim_back_after_the_cleanup() {
             "sets both of summary and ask, or neither",
         ),
         (
+            "adoption with an ask",
+            r#"printf '{"ask":"q","adopt":["rule/r=rule.md"]}' > .cm/result.json"#,
+            "sets adopt with an ask",
+        ),
+        (
+            "adoption of the wrong JSON type",
+            r#"printf '{"summary":"s","adopt":[42]}' > .cm/result.json"#,
+            "does not match a work card's result",
+        ),
+        (
             "a failing command",
             r#"printf '{"summary":"s"}' > .cm/result.json; exit 3"#,
             "the worker's command failed: exit status: 3",
@@ -795,8 +805,6 @@ fn a_resend_removes_the_file_on_every_final_answer_and_keeps_it_otherwise() {
 
 /// An adopting direct submit whose reply was lost keeps the files it adopts: the resend is
 /// answered `unregistered`, registers each under the claim, and sends the same body once more.
-/// `cm work` runs no adopting card (its result names no file), so the worker's own
-/// `cm submit --adopt` keeps it.
 #[test]
 fn an_adopting_submit_kept_unsent_registers_on_its_resend() {
     let dir = tempfile::tempdir().unwrap();
@@ -864,6 +872,181 @@ fn an_adopting_submit_kept_unsent_registers_on_its_resend() {
     assert_eq!(seen[2].json(), lost);
     assert_eq!(seen[1].json()["text"], "a better rule\n");
     assert!(!work.join(".cm/unsent.json").exists());
+}
+
+const ADOPTING_RESULT: &str =
+    r#"{"summary":"Update recipes","ask":null,"adopt":["rule/r=rule.md","skill/s=skill.md"]}"#;
+
+#[test]
+fn a_direct_work_result_submits_both_adoptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "rules", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let script = format!(
+        "printf 'A rule.\\nSecond line.\\n' > rule.md\n\
+         printf 'A skill.\\nLast line.\\n' > skill.md\n\
+         printf '%s' '{ADOPTING_RESULT}' > .cm/result.json"
+    );
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "rules",
+        &["--direct"],
+        &script,
+        &[],
+        None,
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let pushed = origin_main(&work);
+    assert_ne!(pushed, base);
+    let sent = results(&api);
+    assert_eq!(
+        sent.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        [
+            "/v1/epochs/demo/claims/claim-1/result",
+            "/v1/revisions/rule/r?claim=claim-1",
+            "/v1/revisions/skill/s?claim=claim-1",
+            "/v1/epochs/demo/claims/claim-1/result",
+        ]
+    );
+    let submitted = sent[3].json();
+    assert_eq!(sent[0].json(), submitted);
+    assert_eq!(
+        submitted["revision"],
+        json!({"kind": "commit", "commit": pushed})
+    );
+    let files = &sent[1..3];
+    for (i, (name, path, contents)) in [
+        ("rule/r", "rule.md", "A rule.\nSecond line.\n"),
+        ("skill/s", "skill.md", "A skill.\nLast line.\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = files[i].json();
+        assert_eq!(file["commit"], pushed);
+        assert_eq!(file["path"], path);
+        assert_eq!(file["text"], contents);
+        assert_eq!(
+            submitted["adopts"][i],
+            json!({
+                "reference": format!("cmrn::{name}@{pushed}"), "hash": file["hash"],
+            })
+        );
+    }
+    assert_eq!(submitted["adopts"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_work_result_checks_adoptions_before_commit() {
+    let input = serde_json::from_str::<Value>(ADOPTING_RESULT).unwrap();
+    let valid = input["adopt"][1].as_str().unwrap();
+    for (direct, entry, message) in [
+        (
+            false,
+            valid,
+            "--adopt needs a repository that takes no pull requests",
+        ),
+        (
+            false,
+            "skill/s",
+            "--adopt needs a repository that takes no pull requests",
+        ),
+        (true, "skill/s", "--adopt skill/s: <kind>/<id>=<path>"),
+        (
+            true,
+            "idea/s=skill.md",
+            "--adopt idea/s=skill.md: the kind is template, rule or skill",
+        ),
+        (
+            true,
+            "skill/bad id=skill.md",
+            "--adopt skill/bad id=skill.md: \"bad id\" is not an id",
+        ),
+        (
+            true,
+            "rule/R=skill.md",
+            "--adopt rule/R=skill.md: that name is adopted twice",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "rules", FILES);
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let bin = forge(dir.path(), OPENS_ONE);
+        let mut result = input.clone();
+        result["adopt"][1] = json!(entry);
+        let script = format!("echo change > src.txt\nprintf '%s' '{result}' > .cm/result.json");
+        let args: &[&str] = if direct { &["--direct"] } else { &[] };
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "rules",
+            args,
+            &script,
+            &[],
+            Some(&bin),
+        );
+        assert!(!out.status.success(), "{entry}: {:?}", text(&out));
+        assert!(text(&out).1.contains(message), "{entry}: {:?}", text(&out));
+        assert_eq!(
+            sh(&work, &["rev-parse", "HEAD"]),
+            base,
+            "{entry}: committed"
+        );
+        let origin = dir.path().join("origin.git");
+        assert_eq!(origin_main(&work), base, "{entry}: main moved");
+        assert_eq!(
+            sh(&origin, &["for-each-ref", "refs/heads/card/"]),
+            "",
+            "{entry}: pushed a branch"
+        );
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1, "{entry}");
+        assert!(
+            sent[0].path.ends_with("/release"),
+            "{entry}: {}",
+            sent[0].path
+        );
+        assert!(
+            sent[0].json()["reason"].as_str().unwrap().contains(message),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn a_work_result_reads_all_adopted_files_before_push() {
+    for (script, message) in [
+        ("", "holds no file skill.md"),
+        (r"printf '\377' > skill.md", "is not UTF-8"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "rules", FILES);
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let script = format!(
+            "echo rule > rule.md\n{script}\nprintf '%s' '{ADOPTING_RESULT}' > .cm/result.json"
+        );
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "rules",
+            &["--direct"],
+            &script,
+            &[],
+            None,
+        );
+        assert!(!out.status.success(), "{:?}", text(&out));
+        assert_ne!(sh(&work, &["rev-parse", "HEAD"]), base);
+        assert_eq!(origin_main(&work), base);
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].path.ends_with("/release"));
+        let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
+        assert!(
+            reason.contains("skill.md") && reason.contains(message),
+            "{reason}"
+        );
+    }
 }
 
 fn origin_main(work: &Path) -> String {
@@ -1095,7 +1278,7 @@ fn a_direct_push_that_may_have_landed_is_reported_by_cm_work_itself() {
             real.trim()
         ),
     );
-    let script = r#"echo change > src.txt; printf '{"summary":"Change"}' > .cm/result.json"#;
+    let script = r#"echo rule > rule.md; printf '{"summary":"Change","adopt":["rule/r=rule.md"]}' > .cm/result.json"#;
     let out = run(
         (&api.url, &tokens),
         &work,
@@ -1107,7 +1290,10 @@ fn a_direct_push_that_may_have_landed_is_reported_by_cm_work_itself() {
     );
     assert!(out.status.success(), "{:?}", text(&out));
     let sent = results(&api);
-    assert_eq!(sent.len(), 1);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1].path, "/v1/revisions/rule/r?claim=claim-1");
+    assert_eq!(sent[1].json()["text"], "rule\n");
+    assert_eq!(sent[0].json(), sent[2].json());
     assert_eq!(
         sent[0].json()["revision"]["commit"],
         origin_main(&work).as_str()
@@ -1569,6 +1755,22 @@ fn every_result_schema_is_a_strict_structured_output() {
         let text = std::fs::read_to_string(work.join(".cm/result.schema.json")).unwrap();
         let schema: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(strict(&schema, true), Ok(()), "{kind}: {schema}");
+        if kind == "work" {
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("adopt"))
+            );
+            let adopt = &schema["properties"]["adopt"];
+            assert_eq!(adopt["type"], json!(["array", "null"]));
+            assert_eq!(adopt["items"], json!({"type": "string"}));
+        } else {
+            assert!(
+                schema["properties"].get("adopt").is_none(),
+                "{kind}: {schema}"
+            );
+        }
     }
 }
 
@@ -1580,14 +1782,14 @@ fn each_result_reads_in_its_strict_form() {
         (
             "summary",
             "work",
-            r#"{"summary":"Change","ask":null}"#,
+            r#"{"summary":"Change","ask":null,"adopt":null}"#,
             "/result",
             "submission",
         ),
         (
             "work ask",
             "work",
-            r#"{"summary":null,"ask":"q"}"#,
+            r#"{"summary":null,"ask":"q","adopt":null}"#,
             "/asks",
             "",
         ),
@@ -1630,6 +1832,9 @@ fn each_result_reads_in_its_strict_form() {
         assert!(sent[0].path.ends_with(route), "{row}: {}", sent[0].path);
         if !kind_sent.is_empty() {
             assert_eq!(sent[0].json()["kind"], kind_sent, "{row}");
+        }
+        if kind_sent == "submission" {
+            assert_eq!(sent[0].json()["adopts"], json!([]));
         }
     }
 }
