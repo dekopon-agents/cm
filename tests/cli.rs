@@ -923,7 +923,11 @@ fn a_layout_failure_gives_the_claim_back_and_names_it() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(
         dir.path(),
-        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+        &[
+            DIRECT_GRANT,
+            (".gitignore", "/target/\n"),
+            ("src.txt", "a\n"),
+        ],
     );
     let base = sh(&work, &["rev-parse", "HEAD"]);
     std::fs::create_dir_all(work.join(".cm/packet.md")).unwrap();
@@ -947,7 +951,11 @@ fn a_worktree_submits_a_named_commit_only_once_origin_main_holds_it() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(
         dir.path(),
-        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+        &[
+            DIRECT_GRANT,
+            (".gitignore", "/target/\n"),
+            ("src.txt", "a\n"),
+        ],
     );
     let base = sh(&work, &["rev-parse", "HEAD"]);
     let tokens = dir.path().join("tokens");
@@ -1175,6 +1183,7 @@ fn direct_claimed(
     let work = repository(
         dir,
         &[
+            DIRECT_GRANT,
             (".gitignore", "/target/\n"),
             ("src.txt", "a\n"),
             ("rules/r.md", "a rule\n"),
@@ -2567,7 +2576,11 @@ fn every_uncertain_outcome_of_a_direct_submit_prints_the_one_command_and_leaves_
         let dir = tempfile::tempdir().unwrap();
         let work = repository(
             dir.path(),
-            &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+            &[
+                DIRECT_GRANT,
+                (".gitignore", "/target/\n"),
+                ("rules/r.md", "a rule\n"),
+            ],
         );
         let base = sh(&work, &["rev-parse", "HEAD"]);
         let tokens = dir.path().join("tokens");
@@ -2657,6 +2670,15 @@ fn every_uncertain_outcome_of_a_direct_submit_prints_the_one_command_and_leaves_
 /// main's new tip.
 #[test]
 fn a_direct_push_git_rejects_because_main_moved_is_tried_again_on_the_new_tip() {
+    direct_push_after_main_moves(false);
+}
+
+#[test]
+fn a_direct_push_retry_checks_the_grant_at_the_new_tip() {
+    direct_push_after_main_moves(true);
+}
+
+fn direct_push_after_main_moves(revoke: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (api, work, tokens, _) = direct_claimed(dir.path(), &[("src.txt", "work\n")]);
     let origin = dir.path().join("origin.git");
@@ -2674,6 +2696,9 @@ fn a_direct_push_git_rejects_because_main_moved_is_tried_again_on_the_new_tip() 
     );
     sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
     std::fs::write(other.join("second.txt"), "2\n").unwrap();
+    if revoke {
+        sh(&other, &["rm", "-q", DIRECT_GRANT.0]);
+    }
     sh(&other, &["add", "--all"]);
     sh(
         &other,
@@ -2704,9 +2729,19 @@ fn a_direct_push_git_rejects_because_main_moved_is_tried_again_on_the_new_tip() 
             "s",
         ],
     );
-    assert!(out.status.success(), "{:?}", text(&out));
     assert!(mark.exists(), "main never moved during the submit");
     let main = origin_main(&work);
+    if revoke {
+        assert!(!out.status.success(), "{:?}", text(&out));
+        let (_, err) = text(&out);
+        assert!(
+            err.contains("o/r") && err.contains("no file .cm-direct.toml"),
+            "{err}"
+        );
+        assert_eq!(main, moved);
+        return;
+    }
+    assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(sh(&origin, &["rev-parse", &format!("{main}^")]), moved);
     assert_eq!(sh(&origin, &["show", &format!("{main}:src.txt")]), "work");
     assert_eq!(sh(&work, &["rev-parse", "HEAD"]), main);
@@ -2873,7 +2908,11 @@ fn an_answer_for_the_claim_the_folder_holds_moves_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let work = repository(
             dir.path(),
-            &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+            &[
+                DIRECT_GRANT,
+                (".gitignore", "/target/\n"),
+                ("rules/r.md", "a rule\n"),
+            ],
         );
         let base = sh(&work, &["rev-parse", "HEAD"]);
         let tokens = dir.path().join("tokens");
@@ -2911,7 +2950,11 @@ fn a_layout_cut_short_is_laid_out_whole_on_the_repeated_answer() {
         let dir = tempfile::tempdir().unwrap();
         let work = repository(
             dir.path(),
-            &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+            &[
+                DIRECT_GRANT,
+                (".gitignore", "/target/\n"),
+                ("src.txt", "a\n"),
+            ],
         );
         let base = sh(&work, &["rev-parse", "HEAD"]);
         let exclude = work.join(sh(&work, &["rev-parse", "--git-path", "info/exclude"]));
@@ -2956,7 +2999,7 @@ fn a_layout_cut_short_is_laid_out_whole_on_the_repeated_answer() {
 #[test]
 fn a_launch_id_is_compared_without_regard_to_case() {
     let dir = tempfile::tempdir().unwrap();
-    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let work = repository(dir.path(), &[DIRECT_GRANT, ("src.txt", "a\n")]);
     let base = sh(&work, &["rev-parse", "HEAD"]);
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "work", Some("lane-a"));
@@ -2988,7 +3031,7 @@ fn a_launch_id_is_compared_without_regard_to_case() {
 #[test]
 fn a_claim_file_written_as_an_array_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let work = repository(dir.path(), &[DIRECT_GRANT, ("src.txt", "a\n")]);
     let base = sh(&work, &["rev-parse", "HEAD"]);
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "work", Some("lane-a"));
@@ -3041,7 +3084,7 @@ fn a_claim_file_written_as_an_array_is_refused() {
 #[test]
 fn a_claim_file_with_a_word_written_as_an_object_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let work = repository(dir.path(), &[("src.txt", "a\n")]);
+    let work = repository(dir.path(), &[DIRECT_GRANT, ("src.txt", "a\n")]);
     let base = sh(&work, &["rev-parse", "HEAD"]);
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "work", Some("lane-a"));
@@ -3294,7 +3337,11 @@ fn a_direct_rebase_keeps_a_card_commit_main_made_with_other_spacing() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(
         dir.path(),
-        &[("rules/r.md", "x = a\n"), ("other.md", "one\n")],
+        &[
+            DIRECT_GRANT,
+            ("rules/r.md", "x = a\n"),
+            ("other.md", "one\n"),
+        ],
     );
     let base = sh(&work, &["rev-parse", "HEAD"]);
     let tokens = dir.path().join("tokens");
@@ -3361,7 +3408,11 @@ fn a_final_refusal_after_a_direct_push_names_no_command() {
         let dir = tempfile::tempdir().unwrap();
         let work = repository(
             dir.path(),
-            &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+            &[
+                DIRECT_GRANT,
+                (".gitignore", "/target/\n"),
+                ("rules/r.md", "a rule\n"),
+            ],
         );
         let base = sh(&work, &["rev-parse", "HEAD"]);
         let tokens = dir.path().join("tokens");
@@ -3453,7 +3504,11 @@ fn a_registration_a_racing_same_report_refused_sends_the_report_once_more() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(
         dir.path(),
-        &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+        &[
+            DIRECT_GRANT,
+            (".gitignore", "/target/\n"),
+            ("rules/r.md", "a rule\n"),
+        ],
     );
     let base = sh(&work, &["rev-parse", "HEAD"]);
     let tokens = dir.path().join("tokens");
@@ -3956,10 +4011,11 @@ fn an_ended_claims_changes_in_a_detached_folder_are_stashed_before_the_next_clai
 fn an_ended_claims_merge_or_changes_do_not_give_a_pull_request_card_back() {
     for left in ["merge", "changes"] {
         let dir = tempfile::tempdir().unwrap();
-        let work = repository(
-            dir.path(),
-            &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
-        );
+        let mut files = vec![(".gitignore", "/target/\n"), ("src.txt", "a\n")];
+        if left == "changes" {
+            files.push(DIRECT_GRANT);
+        }
+        let work = repository(dir.path(), &files);
         let base = sh(&work, &["rev-parse", "HEAD"]);
         let tokens = dir.path().join("tokens");
         token(&tokens, "demo", "work", Some("lane-a"));
@@ -4011,7 +4067,11 @@ fn a_setup_failures_release_reaps_nothing_and_says_nothing_untrue() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(
         dir.path(),
-        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+        &[
+            DIRECT_GRANT,
+            (".gitignore", "/target/\n"),
+            ("src.txt", "a\n"),
+        ],
     );
     let base = sh(&work, &["rev-parse", "HEAD"]);
     std::fs::create_dir_all(work.join(".cm/packet.md")).unwrap();
@@ -4083,7 +4143,11 @@ fn a_commit_main_held_before_the_claim_is_refused_naming_cm_ask() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(
         dir.path(),
-        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+        &[
+            DIRECT_GRANT,
+            (".gitignore", "/target/\n"),
+            ("src.txt", "a\n"),
+        ],
     );
     let pushed = commit(&work, &[("src.txt", "card one\n")], "an ended claim's push");
     let tokens = dir.path().join("tokens");
@@ -4348,7 +4412,11 @@ fn a_claim_ignores_only_the_top_cm_folder_in_every_worktree_of_the_clone() {
         let dir = tempfile::tempdir().unwrap();
         let work = repository(
             dir.path(),
-            &[(".gitignore", "/target/\n"), ("a/.cm/x", "tracked\n")],
+            &[
+                DIRECT_GRANT,
+                (".gitignore", "/target/\n"),
+                ("a/.cm/x", "tracked\n"),
+            ],
         );
         let base = sh(&work, &["rev-parse", "HEAD"]);
         let lane = dir.path().join("lane");
@@ -4410,7 +4478,11 @@ fn a_packet_that_is_not_the_one_its_hash_names_is_never_worked() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(
         dir.path(),
-        &[(".gitignore", "/target/\n"), ("src.txt", "a\n")],
+        &[
+            DIRECT_GRANT,
+            (".gitignore", "/target/\n"),
+            ("src.txt", "a\n"),
+        ],
     );
     let base = sh(&work, &["rev-parse", "HEAD"]);
     let tokens = dir.path().join("tokens");

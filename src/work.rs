@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::api::{self, Client, types};
-use crate::error::Error;
+use crate::error::{DIRECT_GRANT, Error, GrantProblem};
 use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::Id;
@@ -38,8 +38,8 @@ pub struct ClaimArgs {
     /// A folder inside the worktree to delete when the claim ends. Repeatable.
     #[arg(long, requires = "worktree")]
     reap: Vec<String>,
-    /// The repository takes no pull requests: a work card works detached at origin/main
-    /// and its result is committed straight to main.
+    /// For a work card, work detached and commit straight to main. Requires a matching
+    /// .cm-direct.toml on origin/main.
     #[arg(long, requires = "worktree")]
     direct: bool,
 }
@@ -367,6 +367,51 @@ pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
     take(ctx, args, Error::retried).await.map(drop)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectGrant {
+    repository: String,
+}
+
+/// Read the grant from the fetched commit's root, before trusting the worktree or its changes.
+fn direct_grant(dir: &Path, file: &ClaimFile, main: &Oid) -> Result<(), Error> {
+    let target = file.target.as_ref().ok_or_else(|| Error::BadReply {
+        operation: "claim",
+        why: "a direct work card's claim names no target".to_owned(),
+    })?;
+    let refusal = |why| Error::DirectGrant {
+        repository: target.repository.clone(),
+        why,
+    };
+    let unreadable = |error| refusal(GrantProblem::Read(Box::new(error)));
+    let entry = crate::git::literal(
+        dir,
+        &[
+            "ls-tree",
+            "--full-tree",
+            "--format=%(objectmode)",
+            main.as_str(),
+            "--",
+            DIRECT_GRANT,
+        ],
+    )
+    .map_err(unreadable)?;
+    if !matches!(entry.as_slice(), b"100644\n" | b"100755\n") {
+        return Err(refusal(GrantProblem::Missing));
+    }
+    let text = crate::git::bytes(
+        dir,
+        &["cat-file", "blob", &format!("{main}:{DIRECT_GRANT}")],
+    )
+    .map_err(unreadable)?;
+    let grant: DirectGrant =
+        toml::from_slice(&text).map_err(|error| refusal(GrantProblem::Invalid(Box::new(error))))?;
+    if grant.repository != target.repository {
+        return Err(refusal(GrantProblem::OtherRepository(grant.repository)));
+    }
+    Ok(())
+}
+
 /// Steps 1 to 4: claims, and given a worktree puts it on the card's commit and lays out
 /// `.cm/` there, giving the claim back if it cannot. Prints what it claimed, or that it
 /// claimed nothing, and says whether it holds a claim. A give-back is kept on each failure
@@ -443,16 +488,16 @@ async fn take(ctx: &Ctx, args: ClaimArgs, kept: fn(&Error) -> bool) -> Result<bo
                 .map(|()| false);
         }
     };
-    if let (Some(dir), Some(tip)) = (&args.worktree, tip) {
+    if let (Some(dir), Some(main)) = (&args.worktree, tip) {
         let laid = ClaimFile::read(dir).is_ok_and(|file| file.claim == claimed.claim);
         // A repeated work claim's client base is the tip its first request sent, which main
         // may have passed since: that stays the floor.
         let base = claimed.target.as_ref().and_then(|t| t.base.as_ref());
         let tip = match (claimed.repeated, claimed.card_kind, base) {
             (true, CardKind::Work, Some(types::TargetBase::ClientBase(base))) => {
-                Oid::parse(&base.commit).unwrap_or(tip)
+                Oid::parse(&base.commit).unwrap_or(main.clone())
             }
-            _ => tip,
+            _ => main.clone(),
         };
         let mut file = ClaimFile {
             epoch: epoch.clone(),
@@ -478,18 +523,25 @@ async fn take(ctx: &Ctx, args: ClaimArgs, kept: fn(&Error) -> bool) -> Result<bo
             let text = std::fs::read_to_string(&held).map_err(|e| Error::io(&held, e))?;
             handed(&text, hash, &held.display().to_string())?;
         }
-        let set_up = match laid {
-            true => Ok(()),
-            false => handed(packet, hash, "the claim's packet")
-                .and_then(|()| worktree::check_out(dir, &file))
-                .and_then(|()| worktree::lay_out(dir, &file, packet)),
-        };
+        let set_up: Result<(), Error> = (|| {
+            if !laid {
+                handed(packet, hash, "the claim's packet")?;
+            }
+            if args.direct && file.card_kind == CardKind::Work {
+                direct_grant(dir, &file, &main)?;
+            }
+            if !laid {
+                worktree::check_out(dir, &file)?;
+                worktree::lay_out(dir, &file, packet)?;
+            }
+            Ok(())
+        })();
         if let Err(error) = set_up {
             eprintln!(
                 "cm: claim {} of launch {launch}: the worktree could not be set up, so it is given back: {error}",
                 claimed.claim
             );
-            // Nothing to reap: the claim file is written last, so it never named this claim.
+            // Setup may not have written the claim file. Leave any existing work alone.
             file.reap.clear();
             let held = Held::Worktree {
                 dir: dir.clone(),
@@ -806,6 +858,7 @@ fn push_to_main(
                 finishing(dir, file, &head, args)
             )).into());
         }
+        direct_grant(dir, file, &tip)?;
         git(
             dir,
             &[
@@ -1220,8 +1273,8 @@ pub struct Worker {
     /// A folder inside the worktree to delete when the claim ends. Repeatable.
     #[arg(long)]
     reap: Vec<String>,
-    /// The repository takes no pull requests: a work card works detached at origin/main
-    /// and its result is committed straight to main.
+    /// For a work card, work detached and commit straight to main. Requires a matching
+    /// .cm-direct.toml on origin/main.
     #[arg(long)]
     direct: bool,
     /// The lane's harness, run in the worktree with the packet on its standard input. It
