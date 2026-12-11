@@ -953,6 +953,7 @@ fn a_work_result_checks_adoptions_before_commit() {
             "--adopt needs a repository that takes no pull requests",
         ),
         (true, "skill/s", "--adopt skill/s: <kind>/<id>=<path>"),
+        (true, "skill/s=", "--adopt skill/s=: <kind>/<id>=<path>"),
         (
             true,
             "idea/s=skill.md",
@@ -975,7 +976,7 @@ fn a_work_result_checks_adoptions_before_commit() {
         let bin = forge(dir.path(), OPENS_ONE);
         let mut result = input.clone();
         result["adopt"][1] = json!(entry);
-        let script = format!("echo change > src.txt\nprintf '%s' '{result}' > .cm/result.json");
+        let script = format!("echo rule > rule.md\nprintf '%s' '{result}' > .cm/result.json");
         let args: &[&str] = if direct { &["--direct"] } else { &[] };
         let out = run(
             (&api.url, &tokens),

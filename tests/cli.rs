@@ -1204,6 +1204,36 @@ fn origin_main(work: &std::path::Path) -> String {
     )
 }
 
+#[test]
+fn a_submit_with_an_empty_adoption_path_stops_before_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, work, tokens, base) = direct_claimed(dir.path(), &[]);
+    let head = sh(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("src.txt"), "pending work\n").unwrap();
+
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            "launch-1",
+            "--summary",
+            "Update a rule",
+            "--adopt",
+            "rule/r=",
+        ],
+    );
+
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), head, "{:?}", text(&out));
+    assert!(text(&out).1.contains("--adopt rule/r=: <kind>/<id>=<path>"));
+    assert_eq!(origin_main(&work), base);
+    assert_eq!(api.requests().len(), 1);
+}
+
 /// Case table 6, Su7 and Su8 (G2): every `--adopt` is split, and its file read, before the
 /// push, so a typo leaves main as it was.
 #[test]

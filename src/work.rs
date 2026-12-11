@@ -575,8 +575,8 @@ struct Adopt {
     path: String,
 }
 
-/// Parses every adoption before any commit: its kind a recipe kind, its id an id, and no name
-/// given twice, ids compared regardless of ASCII case as the API does.
+/// Parses every adoption before any commit: a recipe kind, an id and a nonempty path.
+/// No name is given twice, with ids compared regardless of ASCII case as the API does.
 fn adoptions(file: &ClaimFile, given: &[String]) -> Result<Vec<Adopt>, Error> {
     if !given.is_empty() && !file.direct {
         return Err(Error::Input(
@@ -588,6 +588,9 @@ fn adoptions(file: &ClaimFile, given: &[String]) -> Result<Vec<Adopt>, Error> {
         let bad = |why: &str| Error::Input(format!("--adopt {adopt}: {why}"));
         let form = "<kind>/<id>=<path>";
         let (name, path) = adopt.split_once('=').ok_or_else(|| bad(form))?;
+        if path.is_empty() {
+            return Err(bad(form));
+        }
         let (kind, id) = name.split_once('/').ok_or_else(|| bad(form))?;
         let kind: RecipeKind = kind
             .parse()
@@ -869,8 +872,8 @@ fn beyond(dir: &Path, tip: &Oid, at: &Oid) -> Result<(), Error> {
     }
 }
 
-/// Everything the command is given is read, and the claim's kind checked, before either arm
-/// writes anything: a commit, a push, a pull request or a report.
+/// Checks the claim's kind and parses adoptions before committing. Each adopted file is read
+/// from the rebased commit before pushing and from the published commit before reporting.
 fn prepared(held: &Held, args: &SubmitArgs, usage: Option<types::Usage>) -> Result<Ready, Pushing> {
     let (revision, files, pushed) = match (held, &args.commit) {
         (Held::Worktree { file, .. }, _) if file.card_kind != CardKind::Work => {
