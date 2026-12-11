@@ -227,6 +227,8 @@ pub fn repository(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
     work
 }
 
+pub const DIRECT_GRANT: (&str, &str) = (".cm-direct.toml", "repository = \"o/r\"\n");
+
 pub fn commit(work: &Path, files: &[(&str, &str)], message: &str) -> String {
     for (path, text) in files {
         let path = work.join(path);

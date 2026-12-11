@@ -74,6 +74,10 @@ fn scene(dir: &Path, lane: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, S
 
 const FILES: &[(&str, &str)] = &[(".gitignore", "/target/\n"), ("src.txt", "a\n")];
 
+fn direct_scene(dir: &Path, lane: &str) -> (PathBuf, PathBuf, String) {
+    scene(dir, lane, &[FILES, &[DIRECT_GRANT]].concat())
+}
+
 /// `cm work` on `lane` for card-1 as launch-1 in `work`, with `more` options, up to the `--`
 /// before the worker's command, run by `wrapper` (a program that runs its arguments) when it
 /// names one. The call names the API and the token folder as `(url, tokens)`.
@@ -158,6 +162,19 @@ fn forge(dir: &Path, script: &str) -> PathBuf {
     bin
 }
 
+fn log_grant_reads(dir: &Path, bin: &Path) {
+    let log = dir.join("grant-read");
+    tool(
+        bin,
+        "git",
+        &format!(
+            "case \"$*\" in *{}*) touch '{}' ;; esac\nPATH=\"${{PATH#*:}}\" exec git \"$@\"",
+            DIRECT_GRANT.0,
+            log.display()
+        ),
+    );
+}
+
 fn results(api: &StandIn) -> Vec<Request> {
     api.requests()
         .into_iter()
@@ -213,6 +230,7 @@ fn a_work_card_is_claimed_worked_and_submitted() {
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
     let bin = forge(dir.path(), OPENS_ONE);
+    log_grant_reads(dir.path(), &bin);
     let script = r#"cat > .cm/seen
 (sleep 60 2>/dev/null & echo $! > .cm/left)
 echo 'the card'"'"'s work' > src.txt
@@ -230,6 +248,7 @@ printf '{"summary":"Change src\\n\\nTested by hand."}' > .cm/result.json"#;
         Some(&bin),
     );
     assert!(out.status.success(), "{:?}", text(&out));
+    assert!(!dir.path().join("grant-read").exists());
     assert_eq!(
         std::fs::read_to_string(work.join(".cm/seen")).unwrap(),
         "Do the work.\n"
@@ -255,6 +274,7 @@ printf '{"summary":"Change src\\n\\nTested by hand."}' > .cm/result.json"#;
         &dir.path().join("origin.git"),
         &["rev-parse", "refs/heads/card/demo/card-1"],
     );
+    assert_eq!(origin_main(&work), base);
     assert_eq!(body["revision"]["head"], pushed.as_str());
     assert_eq!(
         body["revision"]["pull"],
@@ -515,8 +535,19 @@ fn a_verdict_is_posted_and_a_fix_is_a_success() {
             .then(|| (200, receipt("judged")))
     });
     let script = r#"printf '{"verdict":"fix","findings":[{"row":"r1","text":"the test = missing"}]}' > .cm/result.json"#;
-    let out = run((&api.url, &tokens), &work, "review", &[], script, &[], None);
+    let bin = dir.path().join("bin");
+    log_grant_reads(dir.path(), &bin);
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "review",
+        &["--direct"],
+        script,
+        &[],
+        Some(&bin),
+    );
     assert!(out.status.success(), "{:?}", text(&out));
+    assert!(!dir.path().join("grant-read").exists());
     let sent = results(&api);
     assert_eq!(sent.len(), 1);
     let body = sent[0].json();
@@ -536,16 +567,19 @@ fn a_bug_cards_result_is_posted() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "triage", FILES);
     let api = api(reply("bug", "claim-1", &base, FAR), |_, _| None);
+    let bin = dir.path().join("bin");
+    log_grant_reads(dir.path(), &bin);
     let out = run(
         (&api.url, &tokens),
         &work,
         "triage",
-        &[],
+        &["--direct"],
         r#"printf '{"result":"none"}' > .cm/result.json"#,
         &[],
-        None,
+        Some(&bin),
     );
     assert!(out.status.success(), "{:?}", text(&out));
+    assert!(!dir.path().join("grant-read").exists());
     let body = results(&api)[0].json();
     assert_eq!(body["kind"], "result");
     assert_eq!(body["revision"]["commit"], base.as_str());
@@ -905,7 +939,11 @@ fn an_adopting_submit_kept_unsent_registers_on_its_resend() {
     let (work, tokens, base) = scene(
         dir.path(),
         "rules",
-        &[(".gitignore", "/target/\n"), ("rules/r.md", "a rule\n")],
+        &[
+            DIRECT_GRANT,
+            (".gitignore", "/target/\n"),
+            ("rules/r.md", "a rule\n"),
+        ],
     );
     let down = api(reply("work", "claim-1", &base, FAR), |req, _| {
         req.path
@@ -971,10 +1009,163 @@ fn an_adopting_submit_kept_unsent_registers_on_its_resend() {
 const ADOPTING_RESULT: &str =
     r#"{"summary":"Update recipes","ask":null,"adopt":["rule/r=rule.md","skill/s=skill.md"]}"#;
 
+const MARK_AND_SUBMIT: &str = r#"touch .cm/harness-ran
+echo changed > src.txt
+printf '{"summary":"Change src"}' > .cm/result.json"#;
+
+fn assert_grant_refusal(api: &StandIn, out: &Output, why: &str) -> String {
+    let last = last_line(out);
+    assert!(!out.status.success(), "{:?}", text(out));
+    for expected in ["o/r", DIRECT_GRANT.0, why] {
+        assert!(last.contains(expected), "{:?}", text(out));
+    }
+    let sent = results(api);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/claims/claim-1/release"));
+    let body = sent[0].json();
+    let reason = body["reason"].as_str().unwrap();
+    assert!(
+        reason.ends_with(last.strip_prefix("cm: ").unwrap()),
+        "{reason}"
+    );
+    reason.to_owned()
+}
+
+#[test]
+fn a_direct_grant_has_to_come_from_fetched_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let first = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let bin = forge(dir.path(), "exit 99");
+    std::fs::write(work.join(DIRECT_GRANT.0), DIRECT_GRANT.1).unwrap();
+    let direct_work = |api: &StandIn| {
+        run(
+            (&api.url, &tokens),
+            &work,
+            "lane-a",
+            &["--direct"],
+            MARK_AND_SUBMIT,
+            &[],
+            Some(&bin),
+        )
+    };
+    let out = direct_work(&first);
+    let reason = assert_grant_refusal(&first, &out, "no file");
+    assert!(reason.starts_with("the worktree could not be set up for the claim"));
+    assert!(!work.join(".cm/harness-ran").exists());
+    assert!(!work.join(".cm/claim.json").exists());
+    assert_eq!(origin_main(&work), base);
+    assert_eq!(sh(&work, &["branch", "--show-current"]), "main");
+    assert_eq!(sh(&work, &["status", "--porcelain"]), "?? .cm-direct.toml");
+
+    let granted = commit(&work, &[DIRECT_GRANT], "Allow direct commits");
+    // The checked-out revision lacks the grant, but origin's newly fetched main has it.
+    sh(&work, &["checkout", "-q", "--detach", &base]);
+    let mut repeated = reply("work", "claim-2", &base, FAR);
+    repeated["repeated"] = json!(true);
+    let second = api(repeated, |_, _| None);
+    let out = direct_work(&second);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(work.join(".cm/harness-ran").exists());
+    let pushed = origin_main(&work);
+    assert_eq!(sh(&work, &["rev-parse", &format!("{pushed}^")]), granted);
+    assert_eq!(
+        sh(&work, &["show", &format!("{pushed}:src.txt")]),
+        "changed"
+    );
+    assert_eq!(results(&second)[0].json()["revision"]["commit"], pushed);
+    assert!(!dir.path().join("gh.log").exists());
+}
+
+#[test]
+fn an_invalid_direct_grant_gives_the_claim_back_before_checkout() {
+    refuse_direct_grant(
+        "repository = 'elsewhere/repo'\n",
+        "names \"elsewhere/repo\"",
+    );
+}
+
+#[test]
+fn a_malformed_direct_grant_gives_the_claim_back_before_checkout() {
+    refuse_direct_grant("repository = [\n", "cannot parse");
+    refuse_direct_grant("repository = 'o/r'\nextra = true\n", "cannot parse");
+}
+
+fn refuse_direct_grant(grant: &str, why: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let files = [FILES, &[(DIRECT_GRANT.0, grant)]].concat();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", &files);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let bin = forge(dir.path(), "exit 99");
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "lane-a",
+        &["--direct"],
+        MARK_AND_SUBMIT,
+        &[],
+        Some(&bin),
+    );
+    let reason = assert_grant_refusal(&api, &out, why);
+    assert!(reason.starts_with("the worktree could not be set up for the claim"));
+    assert!(!work.join(".cm/harness-ran").exists());
+    assert!(!work.join(".cm/claim.json").exists());
+    assert_eq!(origin_main(&work), base);
+    assert_eq!(sh(&work, &["branch", "--show-current"]), "main");
+    assert!(!dir.path().join("gh.log").exists());
+}
+
+#[test]
+fn a_direct_grant_removed_or_reassigned_during_work_stops_the_push() {
+    for (edit, why) in [
+        ("git -C ../other rm -q .cm-direct.toml", "no file"),
+        (
+            "echo \"repository = 'elsewhere/repo'\" > ../other/.cm-direct.toml",
+            "names \"elsewhere/repo\"",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
+        sh(dir.path(), &["clone", "-q", "origin.git", "other"]);
+        let other = dir.path().join("other");
+        sh(&other, &["config", "user.email", "t@example.invalid"]);
+        sh(&other, &["config", "user.name", "t"]);
+        executable(
+            &work.join(".git/hooks/pre-push"),
+            "#!/bin/sh\ntouch ../push-attempted\n",
+        );
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let bin = forge(dir.path(), "exit 99");
+        let script = format!(
+            "set -e\n{edit}\n git -C ../other commit -qam 'Revoke grant'\n\
+             git -C ../other push -q origin HEAD:main\n{MARK_AND_SUBMIT}"
+        );
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "lane-a",
+            &["--direct"],
+            &script,
+            &[],
+            Some(&bin),
+        );
+        assert_grant_refusal(&api, &out, why);
+        assert!(work.join(".cm/harness-ran").exists());
+        assert!(!dir.path().join("push-attempted").exists());
+        assert!(!dir.path().join("gh.log").exists());
+        let revoked = sh(&other, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            sh(&other, &["diff", "--name-only", &base, &revoked]),
+            DIRECT_GRANT.0
+        );
+        assert_eq!(origin_main(&work), revoked);
+    }
+}
+
 #[test]
 fn a_direct_work_result_submits_both_adoptions() {
     let dir = tempfile::tempdir().unwrap();
-    let (work, tokens, base) = scene(dir.path(), "rules", FILES);
+    let (work, tokens, base) = direct_scene(dir.path(), "rules");
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
     let script = format!(
         "printf 'A rule.\\nSecond line.\\n' > rule.md\n\
@@ -1065,7 +1256,11 @@ fn a_work_result_checks_adoptions_before_commit() {
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (work, tokens, base) = scene(dir.path(), "rules", FILES);
+        let (work, tokens, base) = if direct {
+            direct_scene(dir.path(), "rules")
+        } else {
+            scene(dir.path(), "rules", FILES)
+        };
         let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
         let bin = forge(dir.path(), OPENS_ONE);
         let mut result = input.clone();
@@ -1116,7 +1311,7 @@ fn a_work_result_reads_all_adopted_files_before_push() {
         (r"printf '\377' > skill.md", "is not UTF-8"),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (work, tokens, base) = scene(dir.path(), "rules", FILES);
+        let (work, tokens, base) = direct_scene(dir.path(), "rules");
         let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
         let script = format!(
             "echo rule > rule.md\n{script}\nprintf '%s' '{ADOPTING_RESULT}' > .cm/result.json"
@@ -1353,7 +1548,7 @@ printf '{"summary":"Change"}' > .cm/result.json"#;
 #[test]
 fn a_direct_push_that_may_have_landed_is_reported_by_cm_work_itself() {
     let dir = tempfile::tempdir().unwrap();
-    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
     let real = String::from_utf8(
         Command::new("sh")
@@ -1625,7 +1820,7 @@ fn an_undelivered_report_says_what_it_leaves() {
     );
     // REF-6b: a direct card's submission refused after its push.
     let dir = tempfile::tempdir().unwrap();
-    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
     let server = api(reply("work", "claim-1", &base, FAR), refuse("/result", 404));
     let out = run(
         (&server.url, &tokens),
@@ -1646,7 +1841,7 @@ fn an_undelivered_report_says_what_it_leaves() {
     );
     // REF-6c: a direct push that may have landed, sent again with --commit, then refused.
     let dir = tempfile::tempdir().unwrap();
-    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
     let server = api(reply("work", "claim-1", &base, FAR), refuse("/result", 404));
     let real = Command::new("sh")
         .args(["-c", "command -v git"])

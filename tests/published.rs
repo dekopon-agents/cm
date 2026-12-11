@@ -346,18 +346,19 @@ struct Scene {
 }
 
 impl Scene {
-    fn new() -> Self {
+    fn new(direct: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        let work = repository(
-            &root,
-            &[
-                (".gitignore", "/target/\n"),
-                ("cards/card-1.md", "one\n"),
-                ("epochs/demo.toml", LANES),
-                ("recipes/frame.md", "{{card}}\n"),
-            ],
-        );
+        let mut files = vec![
+            (".gitignore", "/target/\n"),
+            ("cards/card-1.md", "one\n"),
+            ("epochs/demo.toml", LANES),
+            ("recipes/frame.md", "{{card}}\n"),
+        ];
+        if direct {
+            files.push(DIRECT_GRANT);
+        }
+        let work = repository(&root, &files);
         let start = sh(&work, &["rev-parse", "HEAD"]);
         let tokens = root.join("tokens");
         for scope in ["plan", "admin", "run"] {
@@ -955,7 +956,7 @@ fn sent(api: &StandIn, before: usize, out: &Output) -> Option<serde_json::Value>
 
 /// Runs one row and says what was observed: `Accept` with the right commit, or `Refuse`.
 fn observe(place: Place, shape: Shape, g: Given) -> Want {
-    let scene = Scene::new();
+    let scene = Scene::new(matches!(place, P::DirectPush | P::SubmitCommit));
     scene.prepare(place, shape);
     let w = scene.work.to_str().unwrap().to_owned();
     match place {
@@ -1595,7 +1596,7 @@ fn a_commit_is_published_only_when_the_remote_main_holds_it_by_id() {
 #[test]
 fn a_report_whose_reply_was_lost_is_finished_by_sending_it_again() {
     for row in ["W16", "W7", "W9", "W21"] {
-        let scene = Scene::new();
+        let scene = Scene::new(true);
         let api = api_failing(work_card(&scene.start), None, true);
         let out = claim(&scene, &api, &["--launch", "launch-1", "--direct"]);
         assert!(out.status.success(), "{row}: {:?}", text(&out));

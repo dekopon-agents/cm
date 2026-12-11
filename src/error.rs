@@ -4,6 +4,16 @@ use std::fmt;
 
 use crate::api::types::Problem;
 
+pub(crate) const DIRECT_GRANT: &str = ".cm-direct.toml";
+
+#[derive(Debug)]
+pub enum GrantProblem {
+    Missing,
+    Read(Box<Error>),
+    Invalid(Box<toml::de::Error>),
+    OtherRepository(String),
+}
+
 #[derive(Debug)]
 pub enum Error {
     /// The API refused the call; nothing was written.
@@ -32,6 +42,11 @@ pub enum Error {
     Io { path: String, why: std::io::Error },
     /// What the command was given does not hold.
     Input(String),
+    /// The destination's main does not grant direct commits for the work card.
+    DirectGrant {
+        repository: String,
+        why: GrantProblem,
+    },
     /// `.cm/claim.json` was written for another launch.
     Stale(String),
     /// A report never reached the API and was kept in `.cm/unsent.json`.
@@ -58,6 +73,7 @@ impl Error {
             | Self::Tool { .. }
             | Self::Io { .. }
             | Self::Input(_)
+            | Self::DirectGrant { .. }
             | Self::Stale(_)
             | Self::Unsent(_) => false,
         }
@@ -91,6 +107,28 @@ impl fmt::Display for Error {
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
             Self::Input(why) => f.write_str(why),
+            Self::DirectGrant { repository, why } => {
+                write!(
+                    f,
+                    "{repository} does not grant direct commits: origin/main "
+                )?;
+                match why {
+                    GrantProblem::Missing => write!(f, "has no file {DIRECT_GRANT}"),
+                    GrantProblem::Read(error) => write!(
+                        f,
+                        "could not be read for {DIRECT_GRANT}: {}",
+                        error.to_string().escape_debug()
+                    ),
+                    GrantProblem::Invalid(error) => write!(
+                        f,
+                        "has a {DIRECT_GRANT} that cm cannot parse: {}",
+                        error.message().escape_debug()
+                    ),
+                    GrantProblem::OtherRepository(other) => {
+                        write!(f, "has a {DIRECT_GRANT} that names {other:?}")
+                    }
+                }
+            }
             Self::Stale(why) => write!(f, "stale: {why}"),
             Self::Unsent(why) => write!(f, "unsent: {why}"),
         }
