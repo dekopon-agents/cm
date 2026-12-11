@@ -20,26 +20,28 @@ copy. Add `--checkout <dir>` to work the ship lane.
 runner with `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
 Each pass renews tokens due within six hours and rereads both configuration files. The lane
 table uses the same format as `cm epoch apply` and supplies each lane's harness, model and
-effort. The runner settings map each harness to its command and each lane to its directories.
+effort. The runner settings map each harness to its command and each lane to its repository
+and directories. Model lanes use either `codex-exec` or `claude-print`. Lanes with
+`adopts = true` require a manually started worker.
 
 ```toml
 [harnesses]
 codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
 
 [lanes.example-worker]
-checkout = "/path/to/clone"
+origin = "/path/to/repository.git"
 worktrees = "/path/to/worktrees"
 logs = "/path/to/logs"
 ```
 
-Paths can be relative to the runner's working directory. A Claude lane requires a `profile`
-that names an existing `~/.claude-<profile>` directory. The runner rejects `memory` and names
-with a slash. Only workers on that lane receive the profile through `CLAUDE_CONFIG_DIR`.
-Each confirmed start gets a detached worktree and a log named after its launch. Git
-resolves the effective origin in the configured checkout, including relative URLs and
-conditional includes. Before launching the worker, the runner verifies that these URLs
-apply in its linked worktree. A later attempt can take over the branch of a finished
-`cm work` that recorded its worktree ownership. The runner can free a branch held by
-an abandoned rebase or bisect while preserving the earlier worktree's files and index.
+Use an absolute local path or a network address for `origin`. Each lane fetches and pushes
+through that address. The `worktrees` and `logs` directories can be relative to the runner's
+working directory. A `claude-print` lane requires a `profile` that names an existing
+`~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
+that lane receive the profile through `CLAUDE_CONFIG_DIR`.
+
+Each confirmed start gets an independent clone at `<worktrees>/<launch>` and appends output to
+`<logs>/<launch>.log`. A new attempt picks up the card's published branch in its own clone.
+Earlier attempts keep their clones and unpublished changes.
 Ctrl-C lets an in-flight start finish through its API retries and launches its worker if
 confirmed. Workers already launched finish independently.

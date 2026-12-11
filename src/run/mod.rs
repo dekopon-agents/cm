@@ -160,6 +160,9 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
         }
         None => Err("the demand could not be read".to_owned()),
     };
+    if mode.interrupted().await {
+        return Ok(());
+    }
     let unread = |why: &String| Error::Input(format!("the events could not be read: {why}"));
     let lanes = demand.as_ref().map_or(&[][..], |d| d.lanes.as_slice());
     let mut faulted: Vec<String> = Vec::new();
@@ -175,9 +178,6 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             fail("stalls", unread(why));
         }
         (Some(_), Ok(events)) => {
-            if mode.interrupted().await {
-                return Ok(());
-            }
             mode.starts(ctx, epoch, lanes, Some(events), now).await?;
             if mode.interrupted().await {
                 return Ok(());

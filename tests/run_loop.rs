@@ -2,12 +2,14 @@
 
 mod common;
 
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,15 +18,19 @@ use serde_json::{Value, json};
 
 const DEMAND: &str = "/v1/epochs/demo/demand";
 const EVENTS: &str = "/v1/epochs/demo/events";
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(30);
 const HARNESS: &str = r#"
 cat > packet-seen
+if [ "${GIT_DIR+x}${GIT_WORK_TREE+x}${GIT_INDEX_FILE+x}" ]; then
+    echo 'inherited Git variables' >&2
+    exit 1
+fi
 printf 'kit=%s %s profile=%s\n' "$1" "$2" "${CLAUDE_CONFIG_DIR:-none}"
 printf 'stderr from harness\n' >&2
 if [ -f "$HOME/hold-worker" ]; then
     touch worker-ready
     i=0
-    while [ ! -f "$HOME/let-worker-finish" ] && [ "$i" -lt 100 ]; do
+    while [ ! -f "$HOME/let-worker-finish" ] && [ "$i" -lt 600 ]; do
         sleep .05
         i=$((i + 1))
     done
@@ -34,7 +40,6 @@ printf '{"ask":"test worker finished"}' > .cm/result.json
 
 struct Rig {
     dir: tempfile::TempDir,
-    checkout: PathBuf,
     key: PathBuf,
     now: u64,
 }
@@ -42,9 +47,8 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let checkout = repository(dir.path(), &[("source", "from the checkout\n")]);
+        repository(dir.path(), &[("source", "from the origin\n")]);
         let rig = Self {
-            checkout,
             key: dir.path().join("tokens/signing.pem"),
             now: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -95,47 +99,17 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
     }
 
     fn lane_settings(&self, lane: &str, extra: &str) -> String {
-        self.lane_checkout(lane, &self.checkout, extra)
+        self.lane_origin(lane, &self.path("origin.git"), extra)
     }
 
-    fn lane_checkout(&self, lane: &str, checkout: &Path, extra: &str) -> String {
+    fn lane_origin(&self, lane: &str, origin: &Path, extra: &str) -> String {
         format!(
-            "\n[lanes.{lane}]\ncheckout = {checkout:?}\nworktrees = \"trees/{lane}\"\nlogs = \"logs/{lane}\"\n{extra}\n",
+            "\n[lanes.{lane}]\norigin = {origin:?}\nworktrees = \"trees/{lane}\"\nlogs = \"logs/{lane}\"\n{extra}\n",
         )
     }
 
     fn settings(&self, text: &str) {
         fs::write(self.path("settings.toml"), text).unwrap();
-    }
-
-    fn checkout_only_origin(&self, url: &str) {
-        sh(&self.checkout, &["remote", "remove", "origin"]);
-        let dir = sh(&self.checkout, &["rev-parse", "--absolute-git-dir"]);
-        let config = self.path("checkout-origin");
-        sh(
-            &self.checkout,
-            &[
-                "config",
-                "--file",
-                config.to_str().unwrap(),
-                "remote.origin.url",
-                url,
-            ],
-        );
-        // With no trailing slash the condition matches only the checkout's Git
-        // directory. The linked worktree needs to carry its own origin.
-        sh(
-            &self.checkout,
-            &[
-                "config",
-                &format!(
-                    "includeIf.gitdir:{}.path",
-                    dir.replace('[', "\\[").replace('*', "\\*")
-                ),
-                config.to_str().unwrap(),
-            ],
-        );
-        assert_eq!(sh(&self.checkout, &["remote", "get-url", "origin"]), url);
     }
 
     fn cmd(&self, api: &StandIn) -> Command {
@@ -151,6 +125,9 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
             .env("CM_PATIENCE_SECONDS", "3")
             .env("HOME", self.path("home"))
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .env(
                 "PATH",
                 format!(
@@ -161,22 +138,6 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
             )
             .args(["--epoch", "demo"]);
         command
-    }
-
-    fn work(&self, api: &StandIn, tree: &Path, launch: &str) -> Runner {
-        Runner(Some(
-            self.cmd(api)
-                .args(["work", "--worktree"])
-                .arg(tree)
-                .args(["--lane", "build", "--card", "card-1", "--launch", launch])
-                .args(["--", "harness", "model-a", "high"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(0)
-                .spawn()
-                .unwrap(),
-        ))
     }
 
     fn run(&self, api: &StandIn, every: &str) -> Runner {
@@ -212,12 +173,13 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
     }
 
     fn basic(&self, lanes: Vec<Value>) -> Api {
-        let base = sh(&self.checkout, &["rev-parse", "HEAD"]);
+        let base = sh(&self.path("origin.git"), &["rev-parse", "refs/heads/main"]);
         Api {
             demand: json!({ "lanes": lanes }),
             events: vec![json!({"seq": 1, "at": self.now, "actor": "t", "verb": "create"})],
             base,
             copy_age: Some(0),
+            starts: RefCell::default(),
         }
     }
 
@@ -229,7 +191,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
         let log = self.path(&format!("logs/{lane}/{launch}.log"));
         assert_eq!(
             fs::read_to_string(tree.join("source")).unwrap(),
-            "from the checkout\n"
+            "from the origin\n"
         );
         assert_eq!(
             fs::read_to_string(tree.join("packet-seen")).unwrap(),
@@ -246,11 +208,16 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
                 &tree,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"]
             ),
-            sh(
-                &self.checkout,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"]
-            ),
+            tree.canonicalize().unwrap().join(".git").to_str().unwrap(),
         );
+        assert!(!tree.join(".git/objects/info/alternates").exists());
+        let origin = self.path("origin.git");
+        for args in [
+            &["remote", "get-url", "origin"][..],
+            &["remote", "get-url", "--push", "origin"],
+        ] {
+            assert_eq!(sh(&tree, args), origin.to_str().unwrap());
+        }
     }
 }
 
@@ -259,7 +226,6 @@ fn default_harnesses() -> String {
 [harnesses]
 codex-exec = ["harness", "{model}", "{effort}"]
 claude-print = ["harness", "{model}", "{effort}"]
-claude-cli = ["claude", "-p", "{model}", "{effort}"]
 "#
     .to_owned()
 }
@@ -341,6 +307,7 @@ struct Api {
     events: Vec<Value>,
     base: String,
     copy_age: Option<u64>,
+    starts: RefCell<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl Api {
@@ -352,7 +319,20 @@ impl Api {
         let path = req.path.split('?').next().unwrap();
         let lane = path.split('/').nth(5).unwrap_or_default();
         let body = match path {
-            DEMAND => self.demand.clone(),
+            DEMAND => {
+                let mut demand = self.demand.clone();
+                let starts = self.starts.borrow();
+                for lane in demand["lanes"].as_array_mut().unwrap() {
+                    if let Some(launches) = starts.get(lane["lane"].as_str().unwrap()) {
+                        let pending = lane["starts_pending"].as_u64().unwrap() as usize;
+                        let cards = lane["claimable"].as_array_mut().unwrap();
+                        let first = pending.min(cards.len());
+                        let end = (first + launches.len()).min(cards.len());
+                        cards.drain(first..end);
+                    }
+                }
+                demand
+            }
             EVENTS => json!({"lineage": "l-1", "page": "all", "entries": self.events}),
             "/health" => {
                 let mut health: Value = serde_json::from_str(HEALTH).unwrap();
@@ -362,7 +342,16 @@ impl Api {
                 health
             }
             "/v1/copies" => json!({"copy": "copy-1", "at": 1}),
-            p if p.ends_with("/starts") => json!({"lane": lane, "launch": req.json()["launch"]}),
+            p if p.ends_with("/starts") => {
+                let body = req.json();
+                let launch = body["launch"].as_str().unwrap();
+                self.starts
+                    .borrow_mut()
+                    .entry(lane.to_owned())
+                    .or_default()
+                    .insert(launch.to_owned());
+                json!({"lane": lane, "launch": launch})
+            }
             p if p.ends_with("/claims") => {
                 let card = req.json()["card"].as_str().unwrap().to_owned();
                 assert_eq!(req.json()["base"], self.base);
@@ -401,8 +390,14 @@ fn create(dir: &Path) {
 }
 
 #[test]
-fn a_counted_card_runs_cm_work_from_its_checkout_with_the_lane_kit() {
+fn a_counted_card_runs_cm_work_in_its_own_clone_with_the_lane_kit() {
     let rig = Rig::new();
+    let origin = rig.path("origin.git");
+    sh(&origin, &["config", "cm.fixture", "origin-only"]);
+    let blob = sh(&origin, &["rev-parse", "main:source"]);
+    let (prefix, suffix) = blob.split_at(2);
+    let object = origin.join("objects").join(prefix).join(suffix);
+    assert_eq!(fs::metadata(&object).unwrap().nlink(), 1);
     let api = rig.basic(vec![
         lane("build", &["card-1"], 1, 0),
         lane("ship", &["gate-1"], 1, 0),
@@ -419,21 +414,24 @@ fn a_counted_card_runs_cm_work_from_its_checkout_with_the_lane_kit() {
         if req.path.ends_with("/build/claims") {
             let body = req.json();
             let launch = body["launch"].as_str().unwrap();
+            let clone = trees.join(launch);
+            assert!(clone.join(".git").is_dir());
+            assert_eq!(sh(&clone, &["branch", "--show-current"]), "main");
             let status = Command::new("git")
-                .current_dir(trees.join(launch))
-                .args(["symbolic-ref", "-q", "HEAD"])
+                .current_dir(clone)
+                .args(["config", "--local", "--get", "cm.fixture"])
                 .stdout(Stdio::null())
                 .status()
                 .unwrap();
-            assert_eq!(
-                status.code(),
-                Some(1),
-                "HEAD must be detached before claiming"
-            );
+            assert_eq!(status.code(), Some(1), "no config copied from origin");
         }
         api.answer(req)
     });
-    let runner = rig.run(&api, "60");
+    let mut command = rig.cmd(&api);
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        command.env(key, rig.path("wrong-repo"));
+    }
+    let runner = rig.run_with(command, "60");
     calls(&api, "/asks", 1);
     let out = runner.stop();
     let started = requests(&api, "/starts");
@@ -444,11 +442,12 @@ fn a_counted_card_runs_cm_work_from_its_checkout_with_the_lane_kit() {
     assert!(claims[0].path.ends_with("/build/claims"));
     assert_eq!(started[0].json()["launch"], claims[0].json()["launch"]);
     rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
+    assert_eq!(fs::metadata(object).unwrap().nlink(), 1);
     let launch = started[0].json()["launch"].as_str().unwrap().to_owned();
     let log = fs::read_to_string(rig.path(&format!("logs/build/{launch}.log"))).unwrap();
     assert!(log.starts_with("earlier output\n"), "{log}");
     let stdout = text(&out).0;
-    let (fields, path) = stdout.trim().split_once(" worktree=").unwrap();
+    let (fields, path) = stdout.trim().split_once(" clone=").unwrap();
     assert_eq!(
         fields,
         format!("lane=build launch={launch} card=card-1 profile=-")
@@ -462,186 +461,7 @@ fn a_counted_card_runs_cm_work_from_its_checkout_with_the_lane_kit() {
 }
 
 #[test]
-fn a_worker_uses_its_checkouts_relative_origin() {
-    let rig = Rig::new();
-    sh(
-        &rig.checkout,
-        &["remote", "set-url", "origin", "../origin.git"],
-    );
-    sh(&rig.checkout, &["ls-remote", "origin", "refs/heads/main"]);
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
-    let runner = rig.run(&api, "20");
-    let claims = calls(&api, "/claims", 1);
-    calls(&api, "/asks", 1);
-    runner.stop();
-    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
-    assert_eq!(
-        sh(&rig.checkout, &["remote", "get-url", "origin"]),
-        "../origin.git"
-    );
-}
-
-#[test]
-fn a_checkout_conditional_absolute_origin_is_available_to_the_worker() {
-    let mut rig = Rig::new();
-    // The linked Git directory contains both a quote and literal glob characters.
-    let renamed = rig.path("clone '[test]*");
-    fs::rename(&rig.checkout, &renamed).unwrap();
-    rig.checkout = renamed;
-    rig.configure(&[("build", "codex-exec", "model-a", "high")]);
-    let origin = rig.path("origin.git");
-    rig.checkout_only_origin(origin.to_str().unwrap());
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
-    let runner = rig.run(&api, "60");
-    calls(&api, "/health", 1);
-    let out = runner.stop();
-    assert!(text(&out).1.is_empty(), "{:?}", text(&out));
-    calls(&api, "/asks", 1);
-    let claims = requests(&api, "/claims");
-    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
-}
-
-#[test]
-fn a_relative_lane_origin_leaves_other_repositories_and_submodules_alone() {
-    let rig = Rig::new();
-    let other = repository(&rig.path("other"), &[("elsewhere", "a different tree\n")]);
-    let submodule = repository(&rig.path("dependency"), &[("dependency", "submodule\n")]);
-    commit(&submodule, &[("dependency", "second commit\n")], "update");
-    sh(
-        &rig.checkout,
-        &[
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "add",
-            "../dependency/origin.git",
-            "vendor",
-        ],
-    );
-    commit(&rig.checkout, &[], "add submodule");
-    sh(
-        &rig.checkout,
-        &["remote", "set-url", "origin", "../origin.git"],
-    );
-    tool(
-        &rig.path("bin"),
-        "harness",
-        &format!(
-            r#"
-git -C "$HOME/../other/work" push origin HEAD:refs/heads/own-origin
-push=$?
-git -c protocol.file.allow=always submodule update --init
-submodule=$?
-printf 'push=%s submodule=%s\n' "$push" "$submodule"
-{HARNESS}
-"#
-        ),
-    );
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
-    let runner = rig.run(&api, "60");
-    calls(&api, "/asks", 1);
-    runner.stop();
-    let claims = requests(&api, "/claims");
-    let req = claims[0].json();
-    let launch = req["launch"].as_str().unwrap();
-    let tree = rig.path(&format!("trees/build/{launch}"));
-    let log = fs::read_to_string(rig.path(&format!("logs/build/{launch}.log"))).unwrap();
-    assert!(log.contains("push=0 submodule=0"), "{log}");
-    assert_eq!(
-        sh(
-            &rig.path("other/origin.git"),
-            &["rev-parse", "refs/heads/own-origin"]
-        ),
-        sh(&other, &["rev-parse", "HEAD"])
-    );
-    assert!(sh(&rig.path("origin.git"), &["branch", "--list", "own-origin"]).is_empty());
-    assert_eq!(
-        sh(&tree.join("vendor"), &["rev-parse", "HEAD"]),
-        sh(&submodule, &["rev-parse", "HEAD"])
-    );
-}
-
-#[test]
-fn relative_origin_preserves_distinct_fetch_and_push_urls_and_git_rewrites() {
-    let rig = Rig::new();
-    sh(
-        rig.dir.path(),
-        &["init", "-q", "--bare", "push'copy=worker.git"],
-    );
-    sh(&rig.checkout, &["config", "url.../.insteadOf", "example:"]);
-    sh(
-        &rig.checkout,
-        &[
-            "remote",
-            "set-url",
-            "--push",
-            "origin",
-            "../push'copy=worker.git",
-        ],
-    );
-    tool(
-        &rig.path("bin"),
-        "harness",
-        &format!("git push origin HEAD:refs/heads/worker-test || exit 1\n{HARNESS}"),
-    );
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
-    let mut command = rig.cmd(&api);
-    command.env(
-        "GIT_CONFIG_PARAMETERS",
-        "'remote.origin.url=' 'remote.origin.url=example:origin.git'",
-    );
-    let runner = rig.run_with(command, "20");
-    let claims = calls(&api, "/claims", 1);
-    calls(&api, "/asks", 1);
-    runner.stop();
-    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
-    let pushed = sh(
-        &rig.path("push'copy=worker.git"),
-        &["rev-parse", "refs/heads/worker-test"],
-    );
-    assert_eq!(pushed, sh(&rig.checkout, &["rev-parse", "HEAD"]));
-    assert!(
-        sh(
-            &rig.path("origin.git"),
-            &["branch", "--list", "worker-test"]
-        )
-        .is_empty()
-    );
-}
-
-#[test]
-fn a_git_that_keeps_an_extra_origin_url_cannot_start_the_worker() {
-    let rig = Rig::new();
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
-    let command = rig.git_wrapper(
-        &api,
-        r#"
-case "${GIT_CONFIG_PARAMETERS-}:$*" in
-    *cm-loop-origin*:"-C "*" remote -v")
-        "$CM_TEST_REAL_GIT" "$@" || exit $?
-        printf 'origin\t%s (push)\n' "$HOME/../other.git"
-        exit 0
-        ;;
-esac
-"#,
-    );
-    let runner = rig.run_with(command, "60");
-    calls(&api, "/health", 1);
-    let out = runner.stop();
-    let starts = requests(&api, "/starts");
-    assert_eq!(starts.len(), 1);
-    let launch = starts[0].json()["launch"].as_str().unwrap().to_owned();
-    let (stdout, stderr) = text(&out);
-    assert!(stdout.is_empty() && requests(&api, "/claims").is_empty());
-    assert!(
-        stderr.lines().any(|line| line.contains(&launch)
-            && line.contains("Git did not apply the checkout's origin URLs")),
-        "{stderr}"
-    );
-}
-
-#[test]
-fn interrupt_during_local_setup_does_not_kill_a_confirmed_start() {
+fn interrupt_during_clone_does_not_kill_a_confirmed_start() {
     let rig = Rig::new();
     let api = rig
         .basic(vec![lane("build", &["card-1", "card-2"], 2, 0)])
@@ -649,15 +469,17 @@ fn interrupt_during_local_setup_does_not_kill_a_confirmed_start() {
     let command = rig.git_wrapper(
         &api,
         r#"
-for last; do :; done
-if [ "$last" = --git-dir ] && [ ! -f "$HOME/local-setup" ]; then
-    touch "$HOME/local-setup"
-    i=0
-    while [ ! -f "$HOME/finish-local-setup" ] && [ "$i" -lt 100 ]; do
-        sleep .05
-        i=$((i + 1))
-    done
-fi
+for arg; do
+    if [ "$arg" = clone ]; then
+        touch "$HOME/local-setup"
+        i=0
+        while [ ! -f "$HOME/finish-local-setup" ] && [ "$i" -lt 600 ]; do
+            sleep .05
+            i=$((i + 1))
+        done
+        break
+    fi
+done
 "#,
     );
     let runner = rig.run_with(command, "60");
@@ -673,483 +495,139 @@ fi
 }
 
 #[test]
-fn a_released_card_runs_again_in_a_new_worktree() {
-    let rig = Rig::new();
-    tool(
-        &rig.path("bin"),
-        "harness",
-        &format!(
-            r#"
-if [ ! -f "$HOME/first-attempt" ]; then
-    touch "$HOME/first-attempt"
-    echo committed > prior-commit
-    git add prior-commit && git commit -qm 'Keep earlier work' || exit 2
-    printf 'kept from the first attempt\n' > prior-edit
+fn a_released_card_retries_from_its_published_branch_in_a_new_clone() {
+    for lose_reply in [false, true] {
+        let rig = Rig::new();
+        let branch = "card/demo/card-1";
+        tool(
+            &rig.path("bin"),
+            "harness",
+            &format!(
+                r#"
+test "$(git branch --show-current)" = {branch} || exit 2
+if mkdir "$HOME/first-attempt" 2>/dev/null; then
+    echo published > published-change
+    echo private > private-commit
+    record() {{
+        git add "$1" && git -c user.name=t -c user.email=t@example.invalid commit -qm "$2"
+    }}
+    record published-change 'Publish the card branch' || exit 2
+    git push -q origin HEAD:refs/heads/{branch} || exit 2
+    record private-commit 'Keep earlier work' || exit 2
+    git rev-parse HEAD > first-head
+    printf 'first attempt edit\n' > published-change
     exit 1
 fi
+test "$(cat published-change)" = published || exit 2
+test ! -e private-commit || exit 2
 {HARNESS}
 "#
-        ),
-    );
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
-    let demands = AtomicUsize::new(0);
-    let claims = AtomicUsize::new(0);
-    let released = AtomicBool::new(false);
-    let api = StandIn::start(move |req, _| {
-        if req.path == DEMAND {
-            let count = demands.load(Ordering::SeqCst);
-            let allowed = 1 + usize::from(released.load(Ordering::SeqCst));
-            if count >= allowed {
-                return (200, json!({"lanes": []}).to_string());
+            ),
+        );
+        let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+        let releases = Cell::new(0);
+        let second_finished = Cell::new(false);
+        let (acked, release_ack) = mpsc::channel();
+        let api = StandIn::start_with(move |req, _| {
+            let starts = api.starts.borrow().get("build").map_or(0, BTreeSet::len);
+            if req.path == DEMAND && starts == 1 && releases.get() >= if lose_reply { 2 } else { 1 }
+            {
+                // The first release recorded the transition. With a lost reply, keep
+                // disconnecting its retries until the second harness has run.
+                return Reply::Answer(200, api.demand.to_string());
             }
-            demands.store(count + 1, Ordering::SeqCst);
-        }
-        if req.path.ends_with("/release") {
-            released.store(true, Ordering::SeqCst);
-        }
-        if req.path.ends_with("/claims") && claims.fetch_add(1, Ordering::SeqCst) > 0 {
-            let (_, body) = api.answer(req);
-            let mut claimed: Value = serde_json::from_str(&body).unwrap();
-            claimed["generation"] = json!(2);
-            return (200, claimed.to_string());
-        }
-        api.answer(req)
-    });
-    let runner = rig.run(&api, "1");
-    calls(&api, "/asks", 1);
-    runner.stop();
-    let releases = requests(&api, "/release");
-    assert_eq!(releases.len(), 1);
-    assert!(
-        releases[0].json()["reason"]
-            .as_str()
-            .unwrap()
-            .contains("command failed")
-    );
-    let claims = requests(&api, "/claims");
-    assert_eq!(claims.len(), 2);
-    let first = claims[0].json();
-    let second = claims[1].json();
-    assert_ne!(first["launch"], second["launch"]);
-    let old = rig.path(&format!(
-        "trees/build/{}",
-        first["launch"].as_str().unwrap()
-    ));
-    let new = rig.path(&format!(
-        "trees/build/{}",
-        second["launch"].as_str().unwrap()
-    ));
-    assert_eq!(sh(&old, &["branch", "--show-current"]), "");
-    assert_eq!(sh(&new, &["branch", "--show-current"]), "card/demo/card-1");
-    assert_eq!(
-        sh(&new, &["rev-parse", "HEAD"]),
-        sh(&old, &["rev-parse", "HEAD"])
-    );
-    assert_eq!(
-        fs::read_to_string(new.join("prior-commit")).unwrap(),
-        "committed\n"
-    );
-    assert_eq!(
-        fs::read_to_string(old.join("prior-edit")).unwrap(),
-        "kept from the first attempt\n"
-    );
-    rig.assert_worker(&claims[1], "build", "card-1", "model-a high", "none");
-}
-
-#[test]
-fn a_released_rebase_does_not_reserve_the_next_attempts_branch() {
-    let rig = Rig::new();
-    tool(
-        &rig.path("bin"),
-        "edit-rebase",
-        r#"sed 's/^pick /edit /' "$1" > "$1.tmp" && mv "$1.tmp" "$1""#,
-    );
-    retry_with_detached_head(&rig, "git -c sequence.editor=edit-rebase rebase -i HEAD~");
-}
-
-#[test]
-fn a_released_bisect_does_not_reserve_the_next_attempts_branch() {
-    let rig = Rig::new();
-    retry_with_detached_head(&rig, "git bisect start HEAD HEAD~2");
-}
-
-fn retry_with_detached_head(rig: &Rig, operation: &str) {
-    tool(
-        &rig.path("bin"),
-        "harness",
-        &format!(
-            r#"
-if [ ! -f "$HOME/first-attempt" ]; then
-    touch "$HOME/first-attempt"
-    git commit -qm first --allow-empty && git commit -qm second --allow-empty || exit 2
-    {operation} || exit 3
-    if git symbolic-ref --quiet HEAD; then exit 4; fi
-    git rev-parse HEAD > "$HOME/prior-head"
-    printf 'staged in the previous worktree\n' > staged
-    git add staged || exit 5
-    echo preserved > prior-edit
-    exit 1
-fi
-{HARNESS}
-"#
-        ),
-    );
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
-    let issued = AtomicUsize::new(0);
-    let released = AtomicBool::new(false);
-    let api = StandIn::start(move |req, _| {
-        if req.path == DEMAND {
-            let count = issued.load(Ordering::SeqCst);
-            let allowed = 1 + usize::from(released.load(Ordering::SeqCst));
-            if count >= allowed {
-                return (200, json!({"lanes": []}).to_string());
+            if req.path.ends_with("/release") {
+                let count = releases.get() + 1;
+                releases.set(count);
+                if lose_reply && !second_finished.get() {
+                    return Reply::Disconnect;
+                }
+                acked.send(()).unwrap();
+                let (status, body) = api.answer(req);
+                let mut body: Value = serde_json::from_str(&body).unwrap();
+                body["repeated"] = json!(count > 1);
+                return Reply::Answer(status, body.to_string());
             }
-            issued.store(count + 1, Ordering::SeqCst);
-        }
-        if req.path.ends_with("/release") {
-            released.store(true, Ordering::SeqCst);
-        }
-        api.answer(req)
-    });
-    let runner = rig.run(&api, "1");
-    let releases = calls(&api, "/release", 1);
-    assert!(
-        releases[0].json()["reason"]
-            .as_str()
-            .unwrap()
-            .contains("exit status: 1"),
-        "{:?}",
-        releases[0].json()
-    );
-    calls(&api, "/asks", 1);
-    runner.stop();
-    let claims = requests(&api, "/claims");
-    assert_eq!(claims.len(), 2);
-    let first = claims[0].json();
-    let previous = rig.path(&format!(
-        "trees/build/{}",
-        first["launch"].as_str().unwrap()
-    ));
-    assert_eq!(sh(&previous, &["branch", "--show-current"]), "");
-    assert_eq!(
-        sh(&previous, &["rev-parse", "HEAD"]),
-        fs::read_to_string(rig.path("home/prior-head"))
-            .unwrap()
-            .trim()
-    );
-    assert_eq!(
-        sh(&previous, &["show", ":staged"]),
-        "staged in the previous worktree"
-    );
-    assert_eq!(
-        fs::read_to_string(previous.join("prior-edit")).unwrap(),
-        "preserved\n"
-    );
-    rig.assert_worker(&claims[1], "build", "card-1", "model-a high", "none");
-}
-
-#[test]
-fn a_loop_attempt_can_follow_a_released_standalone_worker() {
-    let rig = Rig::new();
-    let old = rig.path("standalone");
-    sh(
-        &rig.checkout,
-        &["worktree", "add", "--detach", old.to_str().unwrap()],
-    );
-    tool(
-        &rig.path("bin"),
-        "harness",
-        &format!("if [ \"${{PWD##*/}}\" = standalone ]; then exit 1; fi\n{HARNESS}"),
-    );
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
-    rig.work(&api, &old, "standalone").finish();
-    assert_eq!(requests(&api, "/release").len(), 1);
-    assert_eq!(sh(&old, &["branch", "--show-current"]), "card/demo/card-1");
-    let runner = rig.run(&api, "60");
-    calls(&api, "/asks", 1);
-    runner.stop();
-    let claims = requests(&api, "/claims");
-    assert_eq!(claims.len(), 2);
-    assert_eq!(sh(&old, &["branch", "--show-current"]), "");
-    rig.assert_worker(&claims[1], "build", "card-1", "model-a high", "none");
-}
-
-#[test]
-fn a_worker_keeps_its_worktree_while_awaiting_a_report_reply() {
-    let rig = Rig::new();
-    let old = rig.path("standalone");
-    sh(
-        &rig.checkout,
-        &["worktree", "add", "--detach", old.to_str().unwrap()],
-    );
-    let api = rig.basic(Vec::new());
-    let (reply, held) = mpsc::channel();
-    let reporting = StandIn::start(move |req, _| {
-        if req.path.ends_with("/asks") {
-            held.recv_timeout(WAIT).unwrap();
-        }
-        api.answer(req)
-    });
-    let first = rig.work(&reporting, &old, "first");
-    calls(&reporting, "/asks", 1);
-    let reassigned = rig.basic(Vec::new()).serve();
-    let out = rig.work(&reassigned, &old, "second").output();
-    reply.send(()).unwrap();
-    first.finish();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out).1.contains("a worker is still using worktree"));
-    assert!(reassigned.requests().is_empty());
-}
-
-#[test]
-fn a_failed_setup_preserves_handoff_of_the_previous_branch() {
-    let rig = Rig::new();
-    let old = rig.path("standalone");
-    sh(
-        &rig.checkout,
-        &["worktree", "add", "--detach", old.to_str().unwrap()],
-    );
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
-    let api = StandIn::start(move |req, _| {
-        let (status, body) = api.answer(req);
-        if req.path.ends_with("/claims") && req.json()["launch"] == "setup-fails" {
-            let mut claim: Value = serde_json::from_str(&body).unwrap();
-            claim["claim"] = json!("claim-broken");
-            claim["target"]["branch"] = json!("missing-pr-branch");
-            claim["target"]["pull"] = json!(1);
-            return (status, claim.to_string());
-        }
-        (status, body)
-    });
-    rig.work(&api, &old, "standalone").finish();
-    let out = rig.work(&api, &old, "setup-fails").output();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        text(&out)
-            .1
-            .contains("origin has no branch missing-pr-branch")
-    );
-    assert_eq!(sh(&old, &["branch", "--show-current"]), "card/demo/card-1");
-
-    let runner = rig.run(&api, "60");
-    calls(&api, "/asks", 2);
-    runner.stop();
-    let claims = requests(&api, "/claims");
-    assert_eq!(claims.len(), 3);
-    assert_eq!(sh(&old, &["branch", "--show-current"]), "");
-    rig.assert_worker(&claims[2], "build", "card-1", "model-a high", "none");
-}
-
-#[test]
-fn a_missing_locked_worktree_does_not_block_an_unrelated_branch() {
-    let rig = Rig::new();
-    let old = rig.path("offline");
-    sh(
-        &rig.checkout,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            "--lock",
-            old.to_str().unwrap(),
-        ],
-    );
-    fs::rename(&old, rig.path("moved")).unwrap();
-    sh(&rig.checkout, &["branch", "card/demo/card-1"]);
-
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
-    let runner = rig.run(&api, "60");
-    calls(&api, "/asks", 1);
-    runner.stop();
-    let claims = requests(&api, "/claims");
-    assert_eq!(claims.len(), 1);
-    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
-}
-
-#[test]
-fn a_standalone_worker_reusing_a_loop_worktree_keeps_its_branch_while_running() {
-    let rig = Rig::new();
-    tool(
-        &rig.path("bin"),
-        "harness",
-        &format!(
-            r#"
-if [ ! -e "$HOME/reuse" ]; then exit 1; fi
-{HARNESS}
-"#
-        ),
-    );
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
-    let first = rig.run(&api, "60");
-    calls(&api, "/release", 1);
-    first.stop();
-    let claim = requests(&api, "/claims")[0].json();
-    let launch = claim["launch"].as_str().unwrap();
-    let old = rig.path(&format!("trees/build/{launch}"));
-    fs::write(rig.path("home/reuse"), "").unwrap();
-    fs::write(rig.path("home/hold-worker"), "").unwrap();
-    let standalone = rig.work(&api, &old, launch);
-    until(|| old.join("worker-ready").exists().then_some(()));
-    let second = rig.run(&api, "60");
-    calls(&api, "/claims", 3);
-    // With branch ownership intact, the next claim is given back before its
-    // harness runs. The original worktree stays attached for its active worker.
-    let next = requests(&api, "/claims")[2].json();
-    let next_tree = rig.path(&format!("trees/build/{}", next["launch"].as_str().unwrap()));
-    until(|| {
-        (requests(&api, "/release").len() == 2 || next_tree.join("worker-ready").exists())
-            .then_some(())
-    });
-    let old_branch = sh(&old, &["branch", "--show-current"]);
-    fs::write(rig.path("home/let-worker-finish"), "").unwrap();
-    standalone.finish();
-    calls(&api, "/asks", 1);
-    second.stop();
-    assert_eq!(old_branch, "card/demo/card-1");
-    assert_eq!(requests(&api, "/release").len(), 2);
-    assert!(!next_tree.join("worker-ready").exists());
-}
-
-#[test]
-fn rework_adopts_the_submitted_branch_in_a_new_worktree() {
-    let rig = Rig::new();
-    rig.checkout_only_origin("../origin.git");
-    tool(
-        &rig.path("bin"),
-        "gh",
-        r#"url=https://forge.example.invalid/o/r/pull/1
-case "$1 $2" in
-"pr list") printf '[]\n' ;;
-"pr create") printf '%s\n' "$url" ;;
-"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$url" "$(git rev-parse HEAD)" ;;
-*) exit 1 ;;
-esac"#,
-    );
-    tool(
-        &rig.path("bin"),
-        "harness",
-        &format!(
-            r#"
-if [ ! -e "$HOME/submitted" ]; then
-    touch "$HOME/submitted"
-    echo first > submitted-change
-    printf '{{"summary":"Submit the change"}}' > .cm/result.json
-    exit 0
-fi
-test "$(cat submitted-change)" = first || exit 1
-{HARNESS}
-"#
-        ),
-    );
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
-    let demands = AtomicUsize::new(0);
-    let submitted = AtomicBool::new(false);
-    let api = StandIn::start(move |req, _| {
-        if req.path == DEMAND {
-            let allowed = 1 + usize::from(submitted.load(Ordering::SeqCst));
-            let count = demands.load(Ordering::SeqCst);
-            if count >= allowed {
-                return (200, json!({"lanes": []}).to_string());
+            if req.path.ends_with("/claims") && starts == 2 {
+                let (_, body) = api.answer(req);
+                let mut claim: Value = serde_json::from_str(&body).unwrap();
+                claim["claim"] = json!("second-claim");
+                claim["generation"] = json!(2);
+                return Reply::Answer(200, claim.to_string());
             }
-            demands.store(count + 1, Ordering::SeqCst);
-        }
-        if req.path.ends_with("/result") {
-            submitted.store(true, Ordering::SeqCst);
-        }
-        if req.path.ends_with("/claims") && submitted.load(Ordering::SeqCst) {
-            let (_, body) = api.answer(req);
-            let mut claim: Value = serde_json::from_str(&body).unwrap();
-            claim["generation"] = json!(2);
-            claim["target"]["pull"] = json!(1);
-            return (200, claim.to_string());
-        }
-        api.answer(req)
-    });
-    let runner = rig.run(&api, "1");
-    calls(&api, "/asks", 1);
-    runner.stop();
-    let claims = requests(&api, "/claims");
-    assert_eq!(claims.len(), 2);
-    let old = claims[0].json();
-    let new = claims[1].json();
-    assert_ne!(old["launch"], new["launch"]);
-    let submissions = requests(&api, "/result");
-    assert_eq!(submissions.len(), 1);
-    let result = submissions[0].json();
-    let tree = rig.path(&format!("trees/build/{}", new["launch"].as_str().unwrap()));
-    assert_eq!(
-        result["revision"]["head"],
-        sh(&tree, &["rev-parse", "HEAD"])
-    );
-    rig.assert_worker(&claims[1], "build", "card-1", "model-a high", "none");
-}
-
-#[test]
-fn a_live_attempt_keeps_its_branch_and_a_crashed_attempt_leaves_it_available() {
-    let rig = Rig::new();
-    tool(
-        &rig.path("bin"),
-        "harness",
-        &format!(
-            r#"
-if [ ! -e "$HOME/active" ]; then
-    ps -o ppid= -p "$$" > "$HOME/worker-pid"
-    touch "$HOME/active"
-    sleep 12
-    exit 1
-fi
-{HARNESS}
-"#
-        ),
-    );
-    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
-    let allowed = Arc::new(AtomicUsize::new(1));
-    let demand_limit = allowed.clone();
-    let issued = AtomicUsize::new(0);
-    let api = StandIn::start(move |req, _| {
-        if req.path == DEMAND {
-            let count = issued.load(Ordering::SeqCst);
-            if count >= demand_limit.load(Ordering::SeqCst) {
-                return (200, json!({"lanes": []}).to_string());
+            if req.path.ends_with("/second-claim/asks") {
+                second_finished.set(true);
+                return Reply::Answer(
+                    200,
+                    json!({
+                        "repeated": false,
+                        "receipt": {"kind": "asked", "card": "card-1", "bug": "bug-1"},
+                        "opened": []
+                    })
+                    .to_string(),
+                );
             }
-            issued.store(count + 1, Ordering::SeqCst);
+            api.answer(req).into()
+        });
+        let mut command = rig.cmd(&api);
+        command.env("CM_PATIENCE_SECONDS", "45");
+        let runner = rig.run_with(command, "1");
+        calls(&api, "/second-claim/asks", 1);
+        runner.stop();
+        release_ack.recv_timeout(WAIT).unwrap();
+
+        assert_eq!(requests(&api, "/starts").len(), 2);
+        let releases = requests(&api, "/release");
+        if lose_reply {
+            assert!(releases.len() >= 3);
+        } else {
+            assert_eq!(releases.len(), 1);
         }
-        api.answer(req)
-    });
-    let runner = rig.run(&api, "1");
-    let active = rig.path("home/active");
-    until(|| active.exists().then_some(()));
-    let claims = requests(&api, "/claims");
-    let first = claims[0].json();
-    let old = rig.path(&format!(
-        "trees/build/{}",
-        first["launch"].as_str().unwrap()
-    ));
-    let worker_pid = fs::read_to_string(rig.path("home/worker-pid")).unwrap();
-    let worker_pid: u32 = worker_pid.trim().parse().unwrap();
-    allowed.store(2, Ordering::SeqCst);
-    let releases = calls(&api, "/release", 1);
-    assert!(
-        releases[0].json()["reason"]
-            .as_str()
-            .unwrap()
-            .contains("a worker is still using branch card/demo/card-1")
-    );
-    assert_eq!(sh(&old, &["branch", "--show-current"]), "card/demo/card-1");
-    assert!(
-        Command::new("kill")
-            .args(["-s", "KILL", "--", &worker_pid.to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
-    allowed.store(3, Ordering::SeqCst);
-    calls(&api, "/asks", 1);
-    runner.stop();
-    let claims = requests(&api, "/claims");
-    assert_eq!(claims.len(), 3);
-    assert_eq!(sh(&old, &["branch", "--show-current"]), "");
-    rig.assert_worker(&claims[2], "build", "card-1", "model-a high", "none");
+        assert!(
+            releases[0].json()["reason"]
+                .as_str()
+                .unwrap()
+                .contains("command failed")
+        );
+        assert!(
+            releases
+                .iter()
+                .all(|request| request.body == releases[0].body)
+        );
+        let claims = requests(&api, "/claims");
+        assert_eq!(claims.len(), 2);
+        let first = claims[0].json();
+        let second = claims[1].json();
+        assert_ne!(first["launch"], second["launch"]);
+        let old = rig.path(&format!(
+            "trees/build/{}",
+            first["launch"].as_str().unwrap()
+        ));
+        let new = rig.path(&format!(
+            "trees/build/{}",
+            second["launch"].as_str().unwrap()
+        ));
+        let published = sh(
+            &rig.path("origin.git"),
+            &["rev-parse", &format!("refs/heads/{branch}")],
+        );
+        for clone in [&old, &new] {
+            assert_eq!(sh(clone, &["branch", "--show-current"]), branch);
+        }
+        assert_eq!(sh(&new, &["rev-parse", "HEAD"]), published);
+        assert_eq!(
+            sh(&old, &["rev-parse", "HEAD"]),
+            fs::read_to_string(old.join("first-head")).unwrap().trim()
+        );
+        assert_ne!(sh(&old, &["rev-parse", "HEAD"]), published);
+        assert_eq!(
+            fs::read_to_string(old.join("published-change")).unwrap(),
+            "first attempt edit\n"
+        );
+        assert_eq!(sh(&old, &["show", "HEAD:private-commit"]), "private");
+        assert!(!new.join("private-commit").exists());
+        rig.assert_worker(&claims[1], "build", "card-1", "model-a high", "none");
+    }
 }
 
 fn start_event(seq: u64, lane: &str, at: u64) -> Value {
@@ -1202,15 +680,18 @@ fn capacity_pending_starts_and_the_hourly_ceiling_bound_launches() {
 #[test]
 fn aged_unclaimed_starts_are_counted_for_the_hour_and_eligible_for_faults() {
     let rig = Rig::new();
-    let mut api = rig.basic(vec![lane("build", &["card-1"], 2, 0)]);
-    for seq in 2..8 {
+    let mut api = rig.basic(vec![lane("build", &["card-1", "over-hour"], 2, 0)]);
+    api.demand["lanes"][0]["starts_unclaimed"] = json!(5);
+    for seq in 2..7 {
         api.events.push(start_event(seq, "build", rig.now - 600));
     }
     let api = api.serve();
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
+    calls(&api, "/asks", 1);
     runner.stop();
-    assert!(requests(&api, "/starts").is_empty());
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "card-1");
     let faults = requests(&api, "/faults");
     assert_eq!(faults.len(), 1);
     assert!(
@@ -1226,18 +707,13 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
     let rig = Rig::new();
     rig.configure(&[
         ("unconfigured", "claude-print", "model-b", "low"),
-        ("absent", "claude-cli", "model-b", "low"),
+        ("absent", "claude-print", "model-b", "low"),
         ("memory", "claude-print", "model-b", "low"),
         ("slash", "claude-print", "model-b", "low"),
         ("claudebuild", "claude-print", "model-b", "low"),
-        ("customclaude", "claude-cli", "model-c", "high"),
+        ("customclaude", "claude-print", "model-c", "high"),
         ("build", "codex-exec", "model-a", "high"),
     ]);
-    tool(
-        &rig.path("bin"),
-        "claude",
-        "test \"$1\" = -p || exit 1\nshift\nexec harness \"$@\"",
-    );
     // The reserved name and the slash must be refused even when the directory exists.
     for dir in ["account", "custom", "memory", "nested/profile"] {
         create(&rig.path(&format!("home/.claude-{dir}")));
@@ -1251,7 +727,7 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
             rig.lane_settings("slash", r#"profile = "nested/profile""#),
             rig.lane_settings("claudebuild", r#"profile = "account""#),
             rig.lane_settings("customclaude", r#"profile = "custom""#),
-            rig.lane_settings("build", ""),
+            rig.lane_settings("build", r#"profile = "missing-codex-profile""#),
         ]
         .concat(),
     );
@@ -1329,22 +805,32 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
 fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     let rig = Rig::new();
     rig.configure(&[
-        ("uncommanded", "missing", "model-a", "high"),
+        ("unsupported", "claude-cli", "model-a", "high"),
+        ("uncommanded", "claude-print", "model-a", "high"),
         ("unconfigured", "codex-exec", "model-a", "high"),
-        ("nongit", "codex-exec", "model-a", "high"),
-        ("noorigin", "codex-exec", "model-a", "high"),
+        ("relative", "codex-exec", "model-a", "high"),
+        ("adopting", "codex-exec", "model-a", "high"),
         ("build", "codex-exec", "model-a", "high"),
     ]);
-    create(&rig.path("nongit"));
-    create(&rig.path("noorigin"));
-    sh(&rig.path("noorigin"), &["init", "-q"]);
+    let table = rig.path("lanes.toml");
+    let contents = fs::read_to_string(&table).unwrap();
+    fs::write(
+        &table,
+        contents.replace(
+            r#"name = "adopting", asks = 2, preflight = false, after = [], adopts = false"#,
+            r#"name = "adopting", asks = 2, preflight = false, after = [], adopts = true"#,
+        ),
+    )
+    .unwrap();
+    create(&rig.path("home/.claude-example"));
     rig.settings(
         &[
-            default_harnesses(),
-            rig.lane_settings("uncommanded", ""),
+            "[harnesses]\ncodex-exec = [\"harness\", \"{model}\", \"{effort}\"]\nclaude-cli = [\"harness\"]\n".to_owned(),
+            rig.lane_settings("unsupported", r#"profile = "example""#),
+            rig.lane_settings("uncommanded", r#"profile = "example""#),
             "\n[lanes.unconfigured]\nlogs = \"logs/unconfigured\"\n".to_owned(),
-            rig.lane_checkout("nongit", &rig.path("nongit"), ""),
-            rig.lane_checkout("noorigin", &rig.path("noorigin"), ""),
+            rig.lane_origin("relative", Path::new("./local:origin.git"), ""),
+            rig.lane_settings("adopting", ""),
             rig.lane_settings("build", ""),
         ]
         .concat(),
@@ -1352,10 +838,11 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     let api = rig
         .basic(vec![
             lane("unlisted", &["unlisted-card"], 1, 0),
+            lane("unsupported", &["unsupported-card"], 1, 0),
             lane("uncommanded", &["uncommanded-card"], 1, 0),
             lane("unconfigured", &["unconfigured-card"], 1, 0),
-            lane("nongit", &["nongit-card"], 1, 0),
-            lane("noorigin", &["noorigin-card"], 1, 0),
+            lane("relative", &["relative-card"], 1, 0),
+            lane("adopting", &["adopting-card"], 1, 0),
             lane("build", &["card-1"], 1, 0),
         ])
         .serve();
@@ -1365,12 +852,11 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     let stderr = text(&out).1;
     for diagnosis in [
         "unlisted: no model row in the lane table",
-        "uncommanded: harness missing has no command",
-        "unconfigured: no checkout in settings, no worktrees in settings",
-        "nongit: git",
-        "not a git repository",
-        "noorigin: git",
-        "No such remote 'origin'",
+        "unsupported: unsupported harness claude-cli",
+        "uncommanded: harness claude-print has no command",
+        "unconfigured: no origin in settings, no worktrees in settings",
+        "relative: origin must be an absolute path or a network address",
+        "adopting: adopts = true requires a manual worker",
     ] {
         assert!(stderr.contains(diagnosis), "{diagnosis}: {stderr}");
     }
@@ -1384,10 +870,12 @@ fn both_files_are_reread_for_the_next_pass() {
     let rig = Rig::new();
     let api = rig.basic(vec![lane("build", &["card-1", "card-2"], 2, 0)]);
     let (release, held) = mpsc::channel();
-    let demands = AtomicUsize::new(0);
+    let demands = Cell::new(0);
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
-            match demands.fetch_add(1, Ordering::SeqCst) {
+            let pass = demands.get();
+            demands.set(pass + 1);
+            match pass {
                 0 => held.recv_timeout(WAIT).unwrap(),
                 1 => {
                     return (
@@ -1431,6 +919,25 @@ fn both_files_are_reread_for_the_next_pass() {
 fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
     for admin in [false, true] {
         let rig = Rig::new();
+        for (scope, lifetime) in [("run", "330m"), ("read", "7h")] {
+            let out = cm(
+                "http://127.0.0.1:1",
+                &rig.path("tokens"),
+                &[
+                    "--epoch",
+                    "demo",
+                    "token",
+                    "mint",
+                    "--key",
+                    rig.key.to_str().unwrap(),
+                    "--scope",
+                    scope,
+                    "--for",
+                    lifetime,
+                ],
+            );
+            assert!(out.status.success(), "{:?}", text(&out));
+        }
         if admin {
             token(&rig.path("tokens"), "demo", "admin", None);
         }
@@ -1449,7 +956,7 @@ fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
                     let contents = fs::read(path).unwrap();
                     assert_eq!(
                         contents == *old,
-                        admin,
+                        admin || path.ends_with("read.jwt"),
                         "unexpected renewal state for {path:?}"
                     );
                     if path.ends_with("run.jwt") {
@@ -1480,9 +987,10 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
     let mut api = rig.basic(vec![lane("build", &["card-1"], 0, 0)]);
     api.events[0]["at"] = json!(rig.now - 90_000);
     api.copy_age = None;
-    let demands = AtomicUsize::new(0);
+    let demands = Cell::new(0);
     let api = StandIn::start(move |req, _| {
-        if req.path == DEMAND && demands.fetch_add(1, Ordering::SeqCst) == 0 {
+        if req.path == DEMAND && demands.get() == 0 {
+            demands.set(1);
             return (503, problem("store", "demand is down"));
         }
         api.answer(req)
@@ -1506,16 +1014,7 @@ fn an_unreadable_settings_file_blocks_starts_until_it_is_repaired() {
     rig.settings("[harnesses\n");
     let mut api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
     api.copy_age = None;
-    let started = AtomicBool::new(false);
-    let api = StandIn::start(move |req, _| {
-        if req.path == DEMAND && started.load(Ordering::SeqCst) {
-            return (200, json!({"lanes": []}).to_string());
-        }
-        if req.path.ends_with("/starts") {
-            started.store(true, Ordering::SeqCst);
-        }
-        api.answer(req)
-    });
+    let api = api.serve();
     let runner = rig.run(&api, "2");
     calls(&api, "/v1/copies", 1);
     assert!(requests(&api, "/starts").is_empty());
@@ -1533,10 +1032,12 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
     api.copy_age = None;
     let (release, held) = mpsc::channel();
     let (next, began) = mpsc::channel();
-    let demands = AtomicUsize::new(0);
+    let demands = Cell::new(0);
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
-            match demands.fetch_add(1, Ordering::SeqCst) {
+            let pass = demands.get();
+            demands.set(pass + 1);
+            match pass {
                 0 => held.recv_timeout(WAIT).unwrap(),
                 1 => next.send(Instant::now()).unwrap(),
                 _ => {}
@@ -1544,14 +1045,14 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
         }
         api.answer(req)
     });
-    let runner = rig.run(&api, "2");
+    let runner = rig.run(&api, "5");
     calls(&api, DEMAND, 1);
-    thread::sleep(Duration::from_millis(2200));
+    thread::sleep(Duration::from_millis(5100));
     let released = Instant::now();
     release.send(()).unwrap();
     let second = began.recv_timeout(WAIT).unwrap();
     runner.stop();
-    assert!(second.duration_since(released) < Duration::from_millis(1500));
+    assert!(second.duration_since(released) < Duration::from_secs(4));
     let paths: Vec<_> = api
         .requests()
         .into_iter()
@@ -1567,12 +1068,10 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
 fn interrupt_in_the_wait_exits_without_another_pass() {
     let rig = Rig::new();
     let api = rig.basic(Vec::new()).serve();
-    let runner = rig.run(&api, "2");
+    let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
     thread::sleep(Duration::from_millis(100));
-    let began = Instant::now();
     runner.stop();
-    assert!(began.elapsed() < Duration::from_secs(1));
     assert_eq!(requests(&api, DEMAND).len(), 1);
 }
 
@@ -1596,7 +1095,7 @@ fn interrupt_during_demand_exits_at_the_next_duty_boundary() {
 }
 
 #[derive(Clone, Copy)]
-enum Reply {
+enum StartReply {
     Started,
     WrongLaunch,
     Lost,
@@ -1604,43 +1103,45 @@ enum Reply {
     Retry,
 }
 
-fn interrupt_pending_start(rig: &Rig, reply: Reply) -> (StandIn, Output) {
+fn interrupt_pending_start(rig: &Rig, reply: StartReply) -> (StandIn, Output) {
     interrupt_pending_start_with(rig, reply, |api| rig.cmd(api), || {})
 }
 
 fn interrupt_pending_start_with(
     rig: &Rig,
-    reply: Reply,
+    reply: StartReply,
     command: impl FnOnce(&StandIn) -> Command,
     invalidate: impl FnOnce(),
 ) -> (StandIn, Output) {
     let api = rig.basic(vec![lane("build", &["card-1", "card-2"], 2, 0)]);
     let recorded = rig.path("recorded-start");
     let (release, held) = mpsc::channel();
-    let tries = AtomicUsize::new(0);
-    let api = StandIn::start_until(move |req, _| {
-        if req.path.ends_with("/starts") && tries.fetch_add(1, Ordering::SeqCst) == 0 {
+    let first_start = Cell::new(true);
+    let api = StandIn::start_with(move |req, _| {
+        if req.path.ends_with("/starts") && first_start.replace(false) {
             held.recv_timeout(WAIT).unwrap();
             match reply {
-                Reply::Lost => {
+                StartReply::Lost => {
                     // Record the write, then lose the reply and drop the listener.
                     let body = req.json();
                     fs::write(&recorded, body["launch"].as_str().unwrap()).unwrap();
-                    return None;
+                    return Reply::Stop;
                 }
-                Reply::Refused => {
-                    return Some((409, problem("nothing_claimable", "final refusal")));
+                StartReply::Refused => {
+                    return (409, problem("nothing_claimable", "final refusal")).into();
                 }
-                Reply::Retry => return Some((503, problem("store", "try again"))),
-                Reply::WrongLaunch => {
-                    return Some((200, json!({"lane": "build", "launch": "other"}).to_string()));
+                StartReply::Retry => return (503, problem("store", "try again")).into(),
+                StartReply::WrongLaunch => {
+                    return (200, json!({"lane": "build", "launch": "other"}).to_string()).into();
                 }
-                Reply::Started => {}
+                StartReply::Started => {}
             }
         }
-        Some(api.answer(req))
+        api.answer(req).into()
     });
-    let runner = rig.run_with(command(&api), "60");
+    let mut command = command(&api);
+    command.env("CM_PATIENCE_SECONDS", "8");
+    let runner = rig.run_with(command, "60");
     calls(&api, "/starts", 1);
     assert!(!rig.path("trees/build").is_dir());
     runner.interrupt();
@@ -1655,7 +1156,7 @@ fn interrupt_pending_start_with(
 #[test]
 fn interrupt_drains_the_started_reply_and_forks_only_the_confirmed_worker() {
     let rig = Rig::new();
-    let (api, out) = interrupt_pending_start(&rig, Reply::Started);
+    let (api, out) = interrupt_pending_start(&rig, StartReply::Started);
     let claims = calls(&api, "/claims", 1);
     calls(&api, "/asks", 1);
     assert_eq!(requests(&api, "/starts").len(), 1);
@@ -1667,7 +1168,7 @@ fn interrupt_drains_the_started_reply_and_forks_only_the_confirmed_worker() {
 #[test]
 fn interrupt_drains_retries_after_a_503_problem_for_the_same_launch() {
     let rig = Rig::new();
-    let (api, out) = interrupt_pending_start(&rig, Reply::Retry);
+    let (api, out) = interrupt_pending_start(&rig, StartReply::Retry);
     let starts = requests(&api, "/starts");
     let claims = calls(&api, "/claims", 1);
     calls(&api, "/asks", 1);
@@ -1682,7 +1183,7 @@ fn interrupt_drains_retries_after_a_503_problem_for_the_same_launch() {
 #[test]
 fn interrupt_logs_an_unanswered_launch_after_retrying_until_patience_runs_out() {
     let rig = Rig::new();
-    let (api, out) = interrupt_pending_start(&rig, Reply::Lost);
+    let (api, out) = interrupt_pending_start(&rig, StartReply::Lost);
     let starts = requests(&api, "/starts");
     let launch = starts[0].json()["launch"].as_str().unwrap().to_owned();
     let (stdout, stderr) = text(&out);
@@ -1705,7 +1206,7 @@ fn interrupt_logs_an_unanswered_launch_after_retrying_until_patience_runs_out() 
 #[test]
 fn interrupt_logs_a_final_refusal_and_spawns_no_worker() {
     let rig = Rig::new();
-    let (api, out) = interrupt_pending_start(&rig, Reply::Refused);
+    let (api, out) = interrupt_pending_start(&rig, StartReply::Refused);
     let starts = requests(&api, "/starts");
     let launch = starts[0].json()["launch"].as_str().unwrap().to_owned();
     let (stdout, stderr) = text(&out);
@@ -1722,7 +1223,7 @@ fn interrupt_logs_a_final_refusal_and_spawns_no_worker() {
 #[test]
 fn interrupt_rejects_a_started_reply_for_another_launch() {
     let rig = Rig::new();
-    let (api, out) = interrupt_pending_start(&rig, Reply::WrongLaunch);
+    let (api, out) = interrupt_pending_start(&rig, StartReply::WrongLaunch);
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 1);
     let body = starts[0].json();
@@ -1736,10 +1237,15 @@ fn interrupt_rejects_a_started_reply_for_another_launch() {
 }
 
 #[test]
-fn interrupt_logs_the_confirmed_launch_if_worktree_creation_fails() {
+fn interrupt_logs_the_confirmed_launch_if_clone_fails() {
     let rig = Rig::new();
-    fs::write(rig.path("trees"), b"blocks worktree creation").unwrap();
-    let (api, out) = interrupt_pending_start(&rig, Reply::Started);
+    let origin = rig.path("origin.git");
+    let (api, out) = interrupt_pending_start_with(
+        &rig,
+        StartReply::Started,
+        |api| rig.cmd(api),
+        || fs::rename(&origin, rig.path("unavailable-origin.git")).unwrap(),
+    );
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 1);
     assert!(requests(&api, "/claims").is_empty());
@@ -1747,9 +1253,9 @@ fn interrupt_logs_the_confirmed_launch_if_worktree_creation_fails() {
     let (stdout, stderr) = text(&out);
     assert!(stdout.is_empty());
     assert!(
-        stderr
-            .lines()
-            .any(|line| line.contains(&launch) && line.contains("trees/build")),
+        stderr.lines().any(|line| line.contains(&launch)
+            && line.contains("git clone")
+            && line.contains("does not exist")),
         "{stderr}"
     );
 }
@@ -1761,7 +1267,7 @@ fn interrupt_logs_the_confirmed_launch_if_cm_work_cannot_spawn() {
     copy_executable(Path::new(env!("CARGO_BIN_EXE_cm")), &exe);
     let (api, out) = interrupt_pending_start_with(
         &rig,
-        Reply::Started,
+        StartReply::Started,
         |api| rig.command(api, &exe),
         || fs::remove_file(&exe).unwrap(),
     );

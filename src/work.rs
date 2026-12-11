@@ -364,20 +364,14 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 }
 
 pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
-    take(ctx, args, Error::retried, None, false).await.map(drop)
+    take(ctx, args, Error::retried).await.map(drop)
 }
 
 /// Steps 1 to 4: claims, and given a worktree puts it on the card's commit and lays out
 /// `.cm/` there, giving the claim back if it cannot. Prints what it claimed, or that it
 /// claimed nothing, and says whether it holds a claim. A give-back is kept on each failure
 /// `kept` names.
-async fn take(
-    ctx: &Ctx,
-    args: ClaimArgs,
-    kept: fn(&Error) -> bool,
-    worker_tree: Option<&mut worktree::WorkerWorktree>,
-    handoff: bool,
-) -> Result<bool, Error> {
+async fn take(ctx: &Ctx, args: ClaimArgs, kept: fn(&Error) -> bool) -> Result<bool, Error> {
     let epoch = ctx.epoch()?;
     if let Some(dir) = &args.worktree {
         worktree::ready(dir, &args.reap)?;
@@ -479,26 +473,16 @@ async fn take(
         // Laid out for this claim already, so a worker may be in it: never set up again, and
         // never give it back for a packet there that is not the claim's.
         let (packet, hash) = (claimed.packet.as_deref().unwrap_or_default(), &claimed.hash);
-        let set_up = if laid {
+        if laid {
             let held = dir.join(worktree::PACKET);
             let text = std::fs::read_to_string(&held).map_err(|e| Error::io(&held, e))?;
             handed(&text, hash, &held.display().to_string())?;
-            if let Some(tree) = worker_tree {
-                tree.reserve(dir, &file)?;
-            }
-            Ok(())
-        } else {
-            handed(packet, hash, "the claim's packet")
-                .and_then(|()| {
-                    if let Some(tree) = worker_tree {
-                        tree.reserve(dir, &file)?;
-                        if handoff {
-                            tree.handoff(dir, &file)?;
-                        }
-                    }
-                    worktree::check_out(dir, &file)
-                })
-                .and_then(|()| worktree::lay_out(dir, &file, packet))
+        }
+        let set_up = match laid {
+            true => Ok(()),
+            false => handed(packet, hash, "the claim's packet")
+                .and_then(|()| worktree::check_out(dir, &file))
+                .and_then(|()| worktree::lay_out(dir, &file, packet)),
         };
         if let Err(error) = set_up {
             eprintln!(
@@ -1237,9 +1221,6 @@ pub struct Worker {
     /// and its result is committed straight to main.
     #[arg(long)]
     direct: bool,
-    /// Allow a fresh loop worktree to take a finished worker's branch.
-    #[arg(long, hide = true)]
-    loop_worktree: bool,
     /// The lane's harness, run in the worktree with the packet on its standard input. It
     /// leaves its result in `.cm/result.json`, as `.cm/result.schema.json` describes it.
     #[arg(last = true, required = true)]
@@ -1258,9 +1239,6 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }
     };
     let dir = args.worktree;
-    // A report can still reap files or keep an unsent result in this worktree.
-    // Keep ownership until reporting has finished as well.
-    let mut worker_tree = worktree::WorkerWorktree::own(&dir)?;
     let claim = ClaimArgs {
         lane: worker.lane,
         launch: Some(worker.launch.clone()),
@@ -1270,15 +1248,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         reap: worker.reap,
         direct: worker.direct,
     };
-    if !take(
-        ctx,
-        claim,
-        Error::unfinal,
-        Some(&mut worker_tree),
-        worker.loop_worktree,
-    )
-    .await?
-    {
+    if !take(ctx, claim, Error::unfinal).await? {
         return Ok(());
     }
     let file = ClaimFile::held(&dir, &worker.launch)?;

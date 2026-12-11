@@ -35,17 +35,28 @@ pub struct StandIn {
     pub seen: Arc<Mutex<Vec<Request>>>,
 }
 
+pub enum Reply<B> {
+    Answer(u16, B),
+    Disconnect,
+    Stop,
+}
+
+impl<B> From<(u16, B)> for Reply<B> {
+    fn from((status, body): (u16, B)) -> Self {
+        Self::Answer(status, body)
+    }
+}
+
 impl StandIn {
     /// Serves on 127.0.0.1:0, answering each request with `answer`.
     pub fn start<B: Into<Vec<u8>>>(
         answer: impl Fn(&Request, usize) -> (u16, B) + Send + 'static,
     ) -> Self {
-        Self::start_until(move |req, n| Some(answer(req, n)))
+        Self::start_with(move |req, n| answer(req, n).into())
     }
 
-    /// A request answered with None closes the connection and takes the listener down.
-    pub fn start_until<B: Into<Vec<u8>>>(
-        answer: impl Fn(&Request, usize) -> Option<(u16, B)> + Send + 'static,
+    pub fn start_with<B: Into<Vec<u8>>>(
+        answer: impl Fn(&Request, usize) -> Reply<B> + Send + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -91,8 +102,10 @@ impl StandIn {
                 };
                 let n = kept.lock().unwrap().len();
                 kept.lock().unwrap().push(request.clone());
-                let Some((status, body)) = answer(&request, n) else {
-                    return;
+                let (status, body) = match answer(&request, n) {
+                    Reply::Answer(status, body) => (status, body),
+                    Reply::Disconnect => continue,
+                    Reply::Stop => return,
                 };
                 let body: Vec<u8> = body.into();
                 let head = format!(

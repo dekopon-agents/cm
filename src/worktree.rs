@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{File, TryLockError};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -205,208 +204,6 @@ pub fn ready(dir: &Path, reap: &[String]) -> Result<(), Error> {
     crate::git::top(dir)?;
     waiting(dir)?;
     reap.iter().try_for_each(|path| reapable(dir, path))
-}
-
-/// Both standalone and loop workers own their worktree until they finish reporting.
-/// A per-branch lock in the common Git directory covers even the time before checkout.
-pub(crate) struct WorkerWorktree {
-    lock: File,
-    lock_path: PathBuf,
-    branch_lock: Option<File>,
-}
-
-const WORKER_LOCK: &str = "cm-loop-worker";
-
-impl WorkerWorktree {
-    fn lock(file: &File, path: &Path, what: &str) -> Result<(), Error> {
-        file.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => Error::Input(format!("a worker is still using {what}")),
-            TryLockError::Error(error) => Error::io(path, error),
-        })
-    }
-
-    fn open(path: &Path) -> Result<File, Error> {
-        File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|e| Error::io(path, e))
-    }
-
-    pub(crate) fn own(dir: &Path) -> Result<Self, Error> {
-        crate::git::top(dir)?;
-        let lock_path = crate::git::path(dir, &["--git-path", WORKER_LOCK])?;
-        let lock = Self::open(&lock_path)?;
-        Self::lock(&lock, &lock_path, &format!("worktree {}", dir.display()))?;
-        Ok(Self {
-            lock,
-            lock_path,
-            branch_lock: None,
-        })
-    }
-
-    /// Record which branch cm is putting here before checkout, so a crash during
-    /// setup still leaves a reservation that another loop attempt can identify.
-    pub(crate) fn reserve(&mut self, dir: &Path, file: &ClaimFile) -> Result<(), Error> {
-        if let Place::Branch(target) = file.place()? {
-            let branch = &target.branch;
-            let common = crate::git::path(dir, &["--git-common-dir"])?;
-            let locks = common.join("cm-worker-branches");
-            std::fs::create_dir_all(&locks).map_err(|e| Error::io(&locks, e))?;
-            let path = locks.join(crate::git::sha256(branch.as_bytes()));
-            let lock = Self::open(&path)?;
-            Self::lock(&lock, &path, &format!("branch {branch}"))?;
-            self.branch_lock = Some(lock);
-            self.lock
-                .set_len(0)
-                .and_then(|()| self.lock.write_all(branch.as_bytes()))
-                .map_err(|e| Error::io(&self.lock_path, e))?;
-        }
-        Ok(())
-    }
-
-    /// Only loop launches take a branch from another worktree. Keep Git's checks
-    /// for manual worktrees. For an ended worker, leave the checkout and edits intact.
-    pub(crate) fn handoff(&self, dir: &Path, file: &ClaimFile) -> Result<(), Error> {
-        let Place::Branch(target) = file.place()? else {
-            return Ok(());
-        };
-        let branch = &target.branch;
-        let full = format!("refs/heads/{branch}");
-        if !holds(dir, &["show-ref", "--verify", "--quiet", &full])? {
-            return Ok(());
-        }
-        let here = dir.canonicalize().map_err(|e| Error::io(dir, e))?;
-        let common = crate::git::path(dir, &["--git-common-dir"])?;
-        let list = crate::git::bytes(dir, &["worktree", "list", "--porcelain", "-z"])?;
-        let attached = format!("branch {full}");
-        for entry in list
-            .split(|byte| *byte == 0)
-            .collect::<Vec<_>>()
-            .split(|line| line.is_empty())
-        {
-            if let [first, rest @ ..] = entry
-                && (rest.contains(&attached.as_bytes()) || rest.contains(&b"detached".as_slice()))
-                && !rest.iter().any(|line| line.starts_with(b"prunable"))
-                && let Some(path) = first.strip_prefix(b"worktree ")
-            {
-                let old = Path::new(OsStr::from_bytes(path));
-                if old != here {
-                    Self::free_branch(old, &common, branch, &full)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn free_branch(dir: &Path, common: &Path, branch: &str, full: &str) -> Result<(), Error> {
-        let dot_git = dir.join(".git");
-        // A locked but missing worktree still appears in the list. Skip it here,
-        // and let normal checkout report a conflict if it reserves this branch.
-        if !dot_git.try_exists().map_err(|e| Error::io(&dot_git, e))?
-            || crate::git::path(dir, &["--git-common-dir"])? != common
-        {
-            return Ok(());
-        }
-        let git_dir = crate::git::path(dir, &["--git-dir"])?;
-        let path = git_dir.join(WORKER_LOCK);
-        let Some(mut lock) = present(&path, |path| {
-            File::options().read(true).write(true).open(path)
-        })?
-        else {
-            return Ok(());
-        };
-        // A detached HEAD can still reserve a branch. Check before taking the
-        // lock so an unrelated worker in a detached worktree does not block setup.
-        if BranchUse::read(dir, &git_dir, branch, full)?.is_empty() {
-            return Ok(());
-        }
-        Self::lock(&lock, &path, &format!("worktree {}", dir.display()))?;
-        let mut owner = String::new();
-        lock.read_to_string(&mut owner)
-            .map_err(|e| Error::io(&path, e))?;
-        let owned = if owner == branch {
-            true
-        } else {
-            // The last completed setup still identifies its branch if a later
-            // setup failed before switching, or an older cm left an empty lock.
-            match ClaimFile::read(dir) {
-                Ok(file) => {
-                    matches!(file.place()?, Place::Branch(target) if target.branch == branch)
-                }
-                Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => return Err(error),
-            }
-        };
-        if owned {
-            for used in BranchUse::read(dir, &git_dir, branch, full)? {
-                used.free(dir)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn present<T>(
-    path: &Path,
-    read: impl FnOnce(&Path) -> std::io::Result<T>,
-) -> Result<Option<T>, Error> {
-    match read(path) {
-        Ok(found) => Ok(Some(found)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::io(path, error)),
-    }
-}
-
-enum BranchUse {
-    Rebase,
-    Bisect,
-    Attached,
-}
-
-impl BranchUse {
-    fn read(dir: &Path, git_dir: &Path, branch: &str, full: &str) -> Result<Vec<Self>, Error> {
-        let mut uses = Vec::new();
-        let matches = |name: &str, expected: &str| -> Result<bool, Error> {
-            let state = present(&git_dir.join(name), |path| std::fs::read(path))?;
-            Ok(state.is_some_and(|state| {
-                state.strip_suffix(b"\n").unwrap_or(&state) == expected.as_bytes()
-            }))
-        };
-        if matches("rebase-merge/head-name", full)? || matches("rebase-apply/head-name", full)? {
-            uses.push(Self::Rebase);
-        }
-        if matches("BISECT_START", branch)? {
-            uses.push(Self::Bisect);
-        }
-        if git(dir, &["branch", "--show-current"])? == branch {
-            uses.push(Self::Attached);
-        }
-        Ok(uses)
-    }
-
-    fn free(self, dir: &Path) -> Result<(), Error> {
-        let head;
-        let args: &[&str] = match self {
-            // Quit with the same HEAD and index. Aborting a rebase or resetting
-            // the bisect to its starting branch would change the old checkout.
-            Self::Rebase => &["rebase", "--quit"],
-            Self::Bisect => &["bisect", "reset", "HEAD"],
-            Self::Attached => {
-                head = crate::git::head(dir)?;
-                &[
-                    "update-ref",
-                    "--no-deref",
-                    "HEAD",
-                    head.as_str(),
-                    head.as_str(),
-                ]
-            }
-        };
-        git(dir, args).map(drop)
-    }
 }
 
 /// Whether the worktree differs from `HEAD`. An unresolved conflict is refused, and so is
@@ -883,13 +680,11 @@ pub fn uncredentialed(url: &str) -> String {
 /// Where `origin` pushes: its one push URL as Git prints it, `insteadOf` applied, and that
 /// URL without credentials, the only form cm prints or hands to another program. Asked
 /// before anything is pushed; two push URLs name no one repository.
-fn destination(urls: &[String]) -> Result<Destination, Error> {
-    match urls {
-        [url] => Ok(Destination {
-            url: url.clone(),
-            shown: uncredentialed(url),
-        }),
-        urls => Err(Error::Input(format!(
+fn destination(dir: &Path) -> Result<(String, String), Error> {
+    let urls = git(dir, &["remote", "get-url", "--push", "--all", "origin"])?;
+    match urls.lines().collect::<Vec<_>>()[..] {
+        [url] => Ok((url.to_owned(), uncredentialed(url))),
+        ref urls => Err(Error::Input(format!(
             "origin has {} push URLs ({}): cm pushes to one repository",
             urls.len(),
             urls.iter()
@@ -909,7 +704,7 @@ pub struct Destination {
 
 /// The repository a card branch is pushed to and every forge call names.
 pub fn forge_repo(dir: &Path) -> Result<Destination, Error> {
-    destination(&crate::git::origin_urls(dir, crate::git::command(dir))?.push)
+    destination(dir).map(|(url, shown)| Destination { url, shown })
 }
 
 /// Pushes `refspec` to `to` and nowhere else, however origin's push URLs have changed since
@@ -921,14 +716,13 @@ pub fn push_to(dir: &Path, to: &Destination, refspec: &str) -> Result<(), Error>
 /// A direct card's push goes where cm reads main back from: origin's one push URL is its
 /// fetch URL.
 pub fn direct_destination(dir: &Path) -> Result<(), Error> {
-    let urls = crate::git::origin_urls(dir, crate::git::command(dir))?;
-    let push = destination(&urls.push)?;
-    match push.url == urls.fetch {
+    let (push, shown) = destination(dir)?;
+    let fetch = git(dir, &["remote", "get-url", "origin"])?;
+    match push == fetch {
         true => Ok(()),
         false => Err(Error::Input(format!(
-            "origin pushes to {} and fetches from {}: a direct card's commit is read back from where it was pushed, so give origin one URL",
-            push.shown,
-            uncredentialed(&urls.fetch)
+            "origin pushes to {shown} and fetches from {}: a direct card's commit is read back from where it was pushed, so give origin one URL",
+            uncredentialed(&fetch)
         ))),
     }
 }

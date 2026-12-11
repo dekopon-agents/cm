@@ -150,7 +150,7 @@ struct Settings {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lane {
-    checkout: Option<PathBuf>,
+    origin: Option<String>,
     worktrees: Option<PathBuf>,
     logs: Option<PathBuf>,
     profile: Option<String>,
@@ -191,114 +191,11 @@ impl<'a> Profile<'a> {
     }
 }
 
-/// The effective origin, with local paths resolved from the lane checkout.
-struct Origin(git::OriginUrls);
-
-impl Origin {
-    fn read(checkout: &Path) -> Result<Self, Error> {
-        let urls = git::origin_urls(checkout, git::command(checkout))?;
-        let relative = |url: &str| {
-            // Git treats a colon before the first slash as a scheme, remote helper
-            // or scp-style address. A path can contain colons after its first slash.
-            !Path::new(url).is_absolute() && !url.split('/').next().is_some_and(|s| s.contains(':'))
-        };
-        let root = std::path::absolute(checkout).map_err(|e| Error::io(checkout, e))?;
-        let rebase = |url: String| {
-            if relative(&url) {
-                let absolute = root.join(url);
-                absolute
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|path| Error::Input(format!("origin path {path:?} is not UTF-8")))
-            } else {
-                Ok(url)
-            }
-        };
-        Ok(Self(git::OriginUrls {
-            fetch: rebase(urls.fetch)?,
-            push: urls
-                .push
-                .into_iter()
-                .map(rebase)
-                .collect::<Result<_, _>>()?,
-        }))
-    }
-
-    fn set(
-        &self,
-        command: &mut tokio::process::Command,
-        worktree: &Path,
-        launch: &Id,
-    ) -> Result<(), Error> {
-        // This is part of a confirmed start. Like worktree add, these Git
-        // commands have to finish even if the loop receives Ctrl-C.
-        let git = || {
-            let mut git = git::command(worktree);
-            git.process_group(0);
-            git
-        };
-        let git_dir = git::text_from(
-            worktree,
-            &["rev-parse", "--path-format=absolute", "--git-dir"],
-            git(),
-        )?;
-        // Match the exact Git directory, even with a glob character in its name.
-        // The condition excludes other repositories, including nested submodules.
-        let mut condition = String::new();
-        for ch in git_dir.chars() {
-            if matches!(ch, '[' | ']' | '?' | '*' | '\\') {
-                condition.push('\\');
-            }
-            condition.push(ch);
-        }
-        // Git reads these as -c options, after GIT_CONFIG_COUNT. Append to any
-        // inherited options so the checkout's effective origin wins in this tree.
-        let mut parameters = std::env::var_os("GIT_CONFIG_PARAMETERS").unwrap_or_default();
-        let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
-        let mut config = |key: &str, value: &str| {
-            // Git parses its own single-quoted format. No shell reads this string.
-            if !parameters.is_empty() {
-                parameters.push(" ");
-            }
-            parameters.push(format!("{}={}", quote(key), quote(value)));
-        };
-        let config_path = format!("{git_dir}/cm-loop-origin");
-        config(&format!("includeIf.gitdir:{condition}.path"), &config_path);
-        let mut local = "[remote \"origin\"]\n".to_owned();
-        for (key, urls) in [
-            ("url", std::slice::from_ref(&self.0.fetch)),
-            ("pushurl", self.0.push.as_slice()),
-        ] {
-            local.push_str(&format!("\t{key} =\n"));
-            for (i, url) in urls.iter().enumerate() {
-                // Store only placeholders on disk. Git applies one rewrite to them
-                // using the resolved URLs, which stay in the worker's environment.
-                let name = format!("cm-origin-{launch}-{key}-{i}");
-                local.push_str(&format!("\t{key} = {name}\n"));
-                config(&format!("url.{url}.insteadOf"), &name);
-            }
-        }
-        fs::write(&config_path, local).map_err(|e| Error::io(Path::new(&config_path), e))?;
-        // Older Git can keep earlier remote URLs when asked to clear them.
-        // Check what the worker will use before letting it fetch or push.
-        let mut scoped = git();
-        scoped.env("GIT_CONFIG_PARAMETERS", &parameters);
-        if git::origin_urls(worktree, scoped)? != self.0 {
-            return Err(Error::Input(
-                "Git did not apply the checkout's origin URLs to the worker worktree".to_owned(),
-            ));
-        }
-        command.env("GIT_CONFIG_PARAMETERS", parameters);
-        Ok(())
-    }
-}
-
 struct Ready<'a> {
-    checkout: &'a Path,
+    origin: &'a str,
     worktrees: &'a Path,
     logs: &'a Path,
     profile: Option<Profile<'a>>,
-    origin: Origin,
     command: Vec<String>,
 }
 
@@ -308,11 +205,12 @@ impl<'a> Ready<'a> {
         settings: &'a Settings,
         lane: &str,
     ) -> Result<Self, Error> {
-        let kit = table.body.lanes.iter().find_map(|row| match row {
-            types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(&row.kit),
+        let row = table.body.lanes.iter().find_map(|row| match row {
+            types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
             _ => None,
         });
-        let kit = kit.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
+        let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
+        let kit = &row.kit;
         let config = settings
             .lanes
             .iter()
@@ -321,9 +219,9 @@ impl<'a> Ready<'a> {
             .harnesses
             .get(&kit.harness)
             .filter(|args| args.first().is_some_and(|program| !program.is_empty()));
-        let checkout = config
-            .and_then(|c| c.checkout.as_deref())
-            .filter(|p| !p.as_os_str().is_empty());
+        let origin = config
+            .and_then(|c| c.origin.as_deref())
+            .filter(|s| !s.trim().is_empty());
         let worktrees = config
             .and_then(|c| c.worktrees.as_deref())
             .filter(|p| !p.as_os_str().is_empty());
@@ -331,40 +229,49 @@ impl<'a> Ready<'a> {
             .and_then(|c| c.logs.as_deref())
             .filter(|p| !p.as_os_str().is_empty());
         let profile = config.and_then(|c| c.profile.as_deref());
-        let needs_profile = matches!(kit.harness.as_str(), "claude-cli" | "claude-print");
-        let missing_profile = needs_profile && profile.is_none();
-        let (Some(command), Some(checkout), Some(worktrees), Some(logs), false) =
-            (command, checkout, worktrees, logs, missing_profile)
-        else {
-            let missing = [
-                command
-                    .is_none()
-                    .then(|| format!("harness {} has no command in settings", kit.harness)),
-                checkout
-                    .is_none()
-                    .then(|| "no checkout in settings".to_owned()),
-                worktrees
-                    .is_none()
-                    .then(|| "no worktrees in settings".to_owned()),
-                logs.is_none().then(|| "no logs in settings".to_owned()),
-                missing_profile.then(|| "no Claude profile in settings".to_owned()),
-            ];
-            return Err(Error::Input(
-                missing.into_iter().flatten().collect::<Vec<_>>().join(", "),
-            ));
+        let profile = match kit.harness.as_str() {
+            "codex-exec" => Ok(None),
+            "claude-print" => profile
+                .ok_or_else(|| Error::Input("no Claude profile in settings".to_owned()))
+                .and_then(Profile::read)
+                .map(Some),
+            harness => Err(Error::Input(format!("unsupported harness {harness}"))),
         };
-        git::top(checkout)?;
-        let origin = Origin::read(checkout)?;
-        let profile = profile.map(Profile::read).transpose()?;
-        let command = command.iter().map(|arg| fill(arg, kit)).collect();
-        Ok(Self {
-            checkout,
-            worktrees,
-            logs,
-            profile,
-            origin,
-            command,
-        })
+        let origin = match origin {
+            None => Err("no origin in settings"),
+            Some(origin) if absolute_or_remote(origin) => Ok(origin),
+            Some(_) => Err("origin must be an absolute path or a network address"),
+        };
+        match (command, origin, worktrees, logs, profile, row.lane.adopts) {
+            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile), false) => Ok(Self {
+                origin,
+                worktrees,
+                logs,
+                profile,
+                command: args.iter().map(|arg| fill(arg, kit)).collect(),
+            }),
+            (command, origin, worktrees, logs, profile, adopts) => {
+                let problems = [
+                    command
+                        .is_none()
+                        .then(|| format!("harness {} has no command in settings", kit.harness)),
+                    origin.err().map(str::to_owned),
+                    worktrees
+                        .is_none()
+                        .then(|| "no worktrees in settings".to_owned()),
+                    logs.is_none().then(|| "no logs in settings".to_owned()),
+                    profile.err().map(|error| error.to_string()),
+                    adopts.then(|| "adopts = true requires a manual worker".to_owned()),
+                ];
+                Err(Error::Input(
+                    problems
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ))
+            }
+        }
     }
 
     fn spawn(
@@ -373,19 +280,21 @@ impl<'a> Ready<'a> {
         lane: &str,
         card: &str,
         launch: &Id,
-        worktree: &Path,
+        clone: &Path,
     ) -> Result<(), Error> {
         fs::create_dir_all(self.worktrees).map_err(|e| Error::io(self.worktrees, e))?;
-        let mut git = git::command(self.checkout);
+        let mut git = git::command(self.worktrees);
         let failed = |why| Error::Tool {
-            command: format!("git worktree add --detach {}", worktree.display()),
+            command: format!("git clone into {}", clone.display()),
             why,
         };
         let output = git
-            // Ctrl-C on the loop must let even a just-confirmed worktree finish.
+            // Ctrl-C on the loop must let a confirmed start finish cloning.
             .process_group(0)
-            .args(["worktree", "add", "--detach", "--"])
-            .arg(worktree)
+            // Use Git's transport for local paths too, so attempts share no objects on disk.
+            .args(["clone", "--no-local", "--"])
+            .arg(self.origin)
+            .arg(clone)
             .output()
             .map_err(|e| failed(e.to_string()))?;
         if !output.status.success() {
@@ -407,7 +316,7 @@ impl<'a> Ready<'a> {
         let mut command = tokio::process::Command::new(cm);
         command
             .args(["--epoch", epoch.as_str(), "work", "--worktree"])
-            .arg(worktree)
+            .arg(clone)
             .args([
                 "--lane",
                 lane,
@@ -415,12 +324,14 @@ impl<'a> Ready<'a> {
                 launch.as_str(),
                 "--card",
                 card,
-                "--loop-worktree",
                 "--",
             ])
             .args(&self.command)
-            .current_dir(worktree)
+            .current_dir(clone)
             .env("CM_TOKEN_DIR", tokens)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr))
@@ -430,7 +341,6 @@ impl<'a> Ready<'a> {
         } else {
             command.env_remove("CLAUDE_CONFIG_DIR");
         }
-        self.origin.set(&mut command, worktree, launch)?;
         // Dropping Tokio's child handle leaves the process running and lets the runtime
         // reap it if it exits while the loop is still alive. No task waits for a worker.
         drop(command.spawn().map_err(|e| Error::Tool {
@@ -439,6 +349,15 @@ impl<'a> Ready<'a> {
         })?);
         Ok(())
     }
+}
+
+/// Git accepts both URLs and SSH addresses of the form `[user@]host:path`.
+/// A slash before the first colon makes a relative argument a local path.
+fn absolute_or_remote(origin: &str) -> bool {
+    Path::new(origin).is_absolute()
+        || origin
+            .split_once(':')
+            .is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && !path.is_empty())
 }
 
 fn fill(arg: &str, kit: &types::KitRow) -> String {
@@ -483,13 +402,13 @@ async fn start(
             ),
         });
     }
-    let worktree = ready.worktrees.join(launch.as_str());
-    let worktree = std::path::absolute(&worktree).map_err(|e| Error::io(&worktree, e))?;
-    ready.spawn(epoch, lane, card, launch, &worktree)?;
+    let clone = ready.worktrees.join(launch.as_str());
+    let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
+    ready.spawn(epoch, lane, card, launch, &clone)?;
     let profile = ready.profile.as_ref().map(|profile| profile.name);
-    let worktree = worktree.display().to_string();
+    let clone = clone.display().to_string();
     ctx.show(
-        &serde_json::json!({"lane": lane, "launch": launch, "card": card, "profile": profile, "worktree": worktree}),
-        || format!("lane={lane} launch={launch} card={card} profile={} worktree={worktree}", profile.unwrap_or("-")),
+        &serde_json::json!({"lane": lane, "launch": launch, "card": card, "profile": profile, "clone": clone}),
+        || format!("lane={lane} launch={launch} card={card} profile={} clone={clone}", profile.unwrap_or("-")),
     )
 }
