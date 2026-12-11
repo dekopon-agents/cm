@@ -32,9 +32,11 @@ worktrees = "/path/to/worktrees"
 logs = "/path/to/logs"
 ```
 
-Paths can be relative to the runner's working directory. Lanes with a `claude`, `claude-code`
-or `claude-p` harness also take a `profile` that names an existing `~/.claude-<profile>`
-directory. Only that lane's worker receives the profile through `CLAUDE_CONFIG_DIR`.
-Each confirmed start gets a detached worktree and a log named after its launch.
+Paths can be relative to the runner's working directory. Set `profile` for a Claude lane to
+name an existing `~/.claude-<profile>` directory. The runner rejects `memory` and names with
+a slash. Only workers on that lane receive the profile through `CLAUDE_CONFIG_DIR`.
+Each confirmed start gets a detached worktree and a log named after its launch. Relative
+origin URLs resolve from the configured checkout. A later attempt can take over its branch
+from a finished loop worker while the earlier worktree and its files remain on disk.
 Ctrl-C lets an in-flight start finish through its API retries and launches its worker if
 confirmed. Workers already launched finish independently.

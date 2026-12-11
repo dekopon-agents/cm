@@ -6,8 +6,8 @@ use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -198,7 +198,8 @@ fn default_harnesses() -> String {
     r#"
 [harnesses]
 codex-exec = ["harness", "{model}", "{effort}"]
-claude-p = ["harness", "{model}", "{effort}"]
+claude-print = ["harness", "{model}", "{effort}"]
+claude-cli = ["claude", "-p", "{model}", "{effort}"]
 "#
     .to_owned()
 }
@@ -312,6 +313,16 @@ impl Api {
                 let card = claim.strip_prefix("claim-").unwrap();
                 json!({"repeated": false, "receipt": {"kind": "asked", "card": card, "bug": "bug-1"}, "opened": []})
             }
+            p if p.ends_with("/release") => {
+                let claim = p.split('/').nth(5).unwrap();
+                let card = claim.strip_prefix("claim-").unwrap();
+                json!({"repeated": false, "receipt": {"kind": "released", "card": card}, "opened": []})
+            }
+            p if p.ends_with("/result") => {
+                let claim = p.split('/').nth(5).unwrap();
+                let card = claim.strip_prefix("claim-").unwrap();
+                json!({"repeated": false, "receipt": {"kind": "submitted", "card": card, "submission": 1}, "opened": []})
+            }
             p if p.ends_with("/faults") || p.ends_with("/stalls") => {
                 json!({"repeated": false, "receipt": {"kind": "filed", "bug": "bug-1"}, "opened": []})
             }
@@ -384,6 +395,301 @@ fn a_counted_card_runs_cm_work_from_its_checkout_with_the_lane_kit() {
             .canonicalize()
             .unwrap()
     );
+}
+
+#[test]
+fn a_worker_uses_its_checkouts_relative_origin() {
+    let rig = Rig::new();
+    sh(
+        &rig.checkout,
+        &["remote", "set-url", "origin", "../origin.git"],
+    );
+    sh(&rig.checkout, &["ls-remote", "origin", "refs/heads/main"]);
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let runner = rig.run(&api, "20");
+    let claims = calls(&api, "/claims", 1);
+    calls(&api, "/asks", 1);
+    runner.stop();
+    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
+    assert_eq!(
+        sh(&rig.checkout, &["remote", "get-url", "origin"]),
+        "../origin.git"
+    );
+}
+
+#[test]
+fn relative_origin_preserves_distinct_fetch_and_push_urls_and_git_rewrites() {
+    let rig = Rig::new();
+    sh(
+        rig.dir.path(),
+        &["init", "-q", "--bare", "push'copy=worker.git"],
+    );
+    sh(&rig.checkout, &["config", "url.../.insteadOf", "example:"]);
+    sh(
+        &rig.checkout,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "../push'copy=worker.git",
+        ],
+    );
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!("git push origin HEAD:refs/heads/worker-test || exit 1\n{HARNESS}"),
+    );
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let mut command = rig.cmd(&api);
+    command.env(
+        "GIT_CONFIG_PARAMETERS",
+        "'remote.origin.url=' 'remote.origin.url=example:origin.git'",
+    );
+    let runner = rig.run_with(command, "20");
+    let claims = calls(&api, "/claims", 1);
+    calls(&api, "/asks", 1);
+    runner.stop();
+    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
+    let pushed = sh(
+        &rig.path("push'copy=worker.git"),
+        &["rev-parse", "refs/heads/worker-test"],
+    );
+    assert_eq!(pushed, sh(&rig.checkout, &["rev-parse", "HEAD"]));
+    assert!(
+        sh(
+            &rig.path("origin.git"),
+            &["branch", "--list", "worker-test"]
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_released_card_runs_again_in_a_new_worktree() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+if [ ! -f "$HOME/first-attempt" ]; then
+    touch "$HOME/first-attempt"
+    echo committed > prior-commit
+    git add prior-commit && git commit -qm 'Keep earlier work' || exit 2
+    printf 'kept from the first attempt\n' > prior-edit
+    exit 1
+fi
+{HARNESS}
+"#
+        ),
+    );
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+    let demands = AtomicUsize::new(0);
+    let claims = AtomicUsize::new(0);
+    let released = AtomicBool::new(false);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            let first = demands.fetch_add(1, Ordering::SeqCst) == 0;
+            if (!first && !released.load(Ordering::SeqCst)) || claims.load(Ordering::SeqCst) >= 2 {
+                return (200, json!({"lanes": []}).to_string());
+            }
+        }
+        if req.path.ends_with("/release") {
+            released.store(true, Ordering::SeqCst);
+        }
+        if req.path.ends_with("/claims") && claims.fetch_add(1, Ordering::SeqCst) > 0 {
+            let (_, body) = api.answer(req);
+            let mut claimed: Value = serde_json::from_str(&body).unwrap();
+            claimed["generation"] = json!(2);
+            return (200, claimed.to_string());
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let releases = requests(&api, "/release");
+    assert_eq!(releases.len(), 1);
+    assert!(
+        releases[0].json()["reason"]
+            .as_str()
+            .unwrap()
+            .contains("command failed")
+    );
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 2);
+    let first = claims[0].json();
+    let second = claims[1].json();
+    assert_ne!(first["launch"], second["launch"]);
+    let old = rig.path(&format!(
+        "trees/build/{}",
+        first["launch"].as_str().unwrap()
+    ));
+    let new = rig.path(&format!(
+        "trees/build/{}",
+        second["launch"].as_str().unwrap()
+    ));
+    assert_eq!(sh(&old, &["branch", "--show-current"]), "");
+    assert_eq!(sh(&new, &["branch", "--show-current"]), "card/demo/card-1");
+    assert_eq!(
+        sh(&new, &["rev-parse", "HEAD"]),
+        sh(&old, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        fs::read_to_string(new.join("prior-commit")).unwrap(),
+        "committed\n"
+    );
+    assert_eq!(
+        fs::read_to_string(old.join("prior-edit")).unwrap(),
+        "kept from the first attempt\n"
+    );
+    rig.assert_worker(&claims[1], "build", "card-1", "model-a high", "none");
+}
+
+#[test]
+fn rework_adopts_the_submitted_branch_in_a_new_worktree() {
+    let rig = Rig::new();
+    sh(
+        &rig.checkout,
+        &["remote", "set-url", "origin", "../origin.git"],
+    );
+    tool(
+        &rig.path("bin"),
+        "gh",
+        r#"url=https://forge.example.invalid/o/r/pull/1
+case "$1 $2" in
+"pr list") printf '[]\n' ;;
+"pr create") printf '%s\n' "$url" ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$url" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac"#,
+    );
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+if [ ! -e "$HOME/submitted" ]; then
+    touch "$HOME/submitted"
+    echo first > submitted-change
+    printf '{{"summary":"Submit the change"}}' > .cm/result.json
+    exit 0
+fi
+test "$(cat submitted-change)" = first || exit 1
+{HARNESS}
+"#
+        ),
+    );
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+    let demands = AtomicUsize::new(0);
+    let submitted = AtomicBool::new(false);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            let allowed = 1 + usize::from(submitted.load(Ordering::SeqCst));
+            let count = demands.load(Ordering::SeqCst);
+            if count >= allowed {
+                return (200, json!({"lanes": []}).to_string());
+            }
+            demands.store(count + 1, Ordering::SeqCst);
+        }
+        if req.path.ends_with("/result") {
+            submitted.store(true, Ordering::SeqCst);
+        }
+        if req.path.ends_with("/claims") && submitted.load(Ordering::SeqCst) {
+            let (_, body) = api.answer(req);
+            let mut claim: Value = serde_json::from_str(&body).unwrap();
+            claim["generation"] = json!(2);
+            claim["target"]["pull"] = json!(1);
+            return (200, claim.to_string());
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 2);
+    let old = claims[0].json();
+    let new = claims[1].json();
+    assert_ne!(old["launch"], new["launch"]);
+    let submissions = requests(&api, "/result");
+    assert_eq!(submissions.len(), 1);
+    let result = submissions[0].json();
+    let tree = rig.path(&format!("trees/build/{}", new["launch"].as_str().unwrap()));
+    assert_eq!(
+        result["revision"]["head"],
+        sh(&tree, &["rev-parse", "HEAD"])
+    );
+    rig.assert_worker(&claims[1], "build", "card-1", "model-a high", "none");
+}
+
+#[test]
+fn a_live_attempt_keeps_its_branch_and_a_crashed_attempt_leaves_it_available() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+if [ ! -e "$HOME/active" ]; then
+    ps -o ppid= -p "$$" > "$HOME/worker-pid"
+    touch "$HOME/active"
+    sleep 12
+    exit 1
+fi
+{HARNESS}
+"#
+        ),
+    );
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+    let allowed = Arc::new(AtomicUsize::new(1));
+    let demand_limit = allowed.clone();
+    let issued = AtomicUsize::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            let count = issued.load(Ordering::SeqCst);
+            if count >= demand_limit.load(Ordering::SeqCst) {
+                return (200, json!({"lanes": []}).to_string());
+            }
+            issued.store(count + 1, Ordering::SeqCst);
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    let active = rig.path("home/active");
+    until(|| active.exists().then_some(()));
+    let claims = requests(&api, "/claims");
+    let first = claims[0].json();
+    let old = rig.path(&format!(
+        "trees/build/{}",
+        first["launch"].as_str().unwrap()
+    ));
+    let worker_pid = fs::read_to_string(rig.path("home/worker-pid")).unwrap();
+    let worker_pid: u32 = worker_pid.trim().parse().unwrap();
+    allowed.store(2, Ordering::SeqCst);
+    let releases = calls(&api, "/release", 1);
+    assert!(
+        releases[0].json()["reason"]
+            .as_str()
+            .unwrap()
+            .contains("a loop worker is still using this worktree")
+    );
+    assert_eq!(sh(&old, &["branch", "--show-current"]), "card/demo/card-1");
+    assert!(
+        Command::new("kill")
+            .args(["-s", "KILL", "--", &worker_pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    allowed.store(3, Ordering::SeqCst);
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 3);
+    assert_eq!(sh(&old, &["branch", "--show-current"]), "");
+    rig.assert_worker(&claims[2], "build", "card-1", "model-a high", "none");
 }
 
 fn start_event(seq: u64, lane: &str, at: u64) -> Value {
@@ -459,14 +765,20 @@ fn aged_unclaimed_starts_are_counted_for_the_hour_and_eligible_for_faults() {
 fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() {
     let rig = Rig::new();
     rig.configure(&[
-        ("absent", "claude-p", "model-b", "low"),
-        ("memory", "claude-p", "model-b", "low"),
-        ("slash", "claude-p", "model-b", "low"),
-        ("claudebuild", "claude-p", "model-b", "low"),
+        ("absent", "claude-cli", "model-b", "low"),
+        ("memory", "claude-print", "model-b", "low"),
+        ("slash", "claude-print", "model-b", "low"),
+        ("claudebuild", "claude-print", "model-b", "low"),
+        ("customclaude", "claude-cli", "model-c", "high"),
         ("build", "codex-exec", "model-a", "high"),
     ]);
+    tool(
+        &rig.path("bin"),
+        "claude",
+        "test \"$1\" = -p || exit 1\nshift\nexec harness \"$@\"",
+    );
     // The reserved name and the slash must be refused even when the directory exists.
-    for dir in ["account", "memory", "nested/profile"] {
+    for dir in ["account", "custom", "memory", "nested/profile"] {
         create(&rig.path(&format!("home/.claude-{dir}")));
     }
     rig.settings(
@@ -476,6 +788,7 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
             rig.lane_settings("memory", r#"profile = "memory""#),
             rig.lane_settings("slash", r#"profile = "nested/profile""#),
             rig.lane_settings("claudebuild", r#"profile = "account""#),
+            rig.lane_settings("customclaude", r#"profile = "custom""#),
             rig.lane_settings("build", ""),
         ]
         .concat(),
@@ -486,13 +799,14 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
             lane("memory", &["memory-card"], 1, 0),
             lane("slash", &["slash-card"], 1, 0),
             lane("claudebuild", &["claude-card"], 1, 0),
+            lane("customclaude", &["custom-card"], 1, 0),
             lane("build", &["card-1"], 1, 0),
         ])
         .serve();
     let mut command = rig.cmd(&api);
     command.env("CLAUDE_CONFIG_DIR", rig.path("home/.claude-parent"));
     let runner = rig.run_with(command, "60");
-    calls(&api, "/asks", 2);
+    calls(&api, "/asks", 3);
     let out = runner.stop();
     let (stdout, stderr) = text(&out);
     assert!(
@@ -515,22 +829,32 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
     assert!(
         stdout
             .lines()
+            .any(|line| line.contains("card=custom-card profile=custom"))
+    );
+    assert!(
+        stdout
+            .lines()
             .any(|line| line.contains("card=card-1 profile=-"))
     );
-    assert_eq!(requests(&api, "/starts").len(), 2);
-    let profile = std::path::absolute(rig.path("home/.claude-account")).unwrap();
+    assert_eq!(requests(&api, "/starts").len(), 3);
     for req in requests(&api, "/claims") {
-        if req.path.ends_with("/claudebuild/claims") {
-            rig.assert_worker(
-                &req,
-                "claudebuild",
-                "claude-card",
-                "model-b low",
-                profile.to_str().unwrap(),
-            );
+        let lane = req.path.split('/').nth(5).unwrap();
+        let (card, kit, profile) = match lane {
+            "claudebuild" => ("claude-card", "model-b low", "account"),
+            "customclaude" => ("custom-card", "model-c high", "custom"),
+            "build" => ("card-1", "model-a high", "none"),
+            _ => panic!("unexpected claim on {lane}"),
+        };
+        let profile = if profile == "none" {
+            profile.to_owned()
         } else {
-            rig.assert_worker(&req, "build", "card-1", "model-a high", "none");
-        }
+            std::path::absolute(rig.path(&format!("home/.claude-{profile}")))
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        rig.assert_worker(&req, lane, card, kit, &profile);
     }
 }
 
