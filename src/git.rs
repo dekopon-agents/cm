@@ -116,8 +116,11 @@ fn failed(dir: &Path, args: &[&str], why: String) -> Error {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
-    command(dir)
-        .args(args)
+    run_from(dir, args, command(dir))
+}
+
+fn run_from(dir: &Path, args: &[&str], mut git: Command) -> Result<Output, Error> {
+    git.args(args)
         .output()
         .map_err(|e| failed(dir, args, e.to_string()))
 }
@@ -222,7 +225,11 @@ fn new_enough(said: &str) -> Result<(), Error> {
 
 /// `git -C <dir> <args>`, its standard output's bytes when it exits 0.
 pub fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
-    let out = run(dir, args)?;
+    bytes_from(dir, args, command(dir))
+}
+
+fn bytes_from(dir: &Path, args: &[&str], git: Command) -> Result<Vec<u8>, Error> {
+    let out = run_from(dir, args, git)?;
     match out.status.success() {
         true => Ok(out.stdout),
         false => Err(failed(dir, args, stderr(&out))),
@@ -243,12 +250,52 @@ pub(crate) fn path(dir: &Path, options: &[&str]) -> Result<PathBuf, Error> {
 /// `git -C <dir> <args>`, its standard output when it exits 0: UTF-8, or an error that
 /// says it is not, and one final newline taken off.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, Error> {
-    let mut text = String::from_utf8(bytes(dir, args)?)
-        .map_err(|_| failed(dir, args, "its output is not UTF-8".to_owned()))?;
+    text_from(dir, args, command(dir))
+}
+
+pub(crate) fn text_from(dir: &Path, args: &[&str], git: Command) -> Result<String, Error> {
+    let mut text = String::from_utf8(bytes_from(dir, args, git)?)
+        .map_err(|error| failed(dir, args, format!("its output is not UTF-8: {error}")))?;
     if text.ends_with('\n') {
         text.pop();
     }
     Ok(text)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct OriginUrls {
+    pub(crate) fetch: String,
+    pub(crate) push: Vec<String>,
+}
+
+/// The URL Git fetches from and every URL it pushes to. Unlike `remote get-url`,
+/// `remote -v` also lists an origin set through command-scope configuration.
+pub(crate) fn origin_urls(dir: &Path, git: Command) -> Result<OriginUrls, Error> {
+    let args = ["remote", "-v"];
+    let text = text_from(dir, &args, git)?;
+    let mut fetch = None;
+    let mut push = Vec::new();
+    for url in text
+        .lines()
+        .filter_map(|line| line.strip_prefix("origin\t"))
+    {
+        if let Some(url) = url.strip_suffix(" (fetch)") {
+            fetch = Some(url);
+        } else if let Some(url) = url.strip_suffix(" (push)") {
+            push.push(url.to_owned());
+        }
+    }
+    let fetch = fetch.filter(|url| !url.is_empty()).ok_or_else(|| {
+        failed(
+            dir,
+            &args,
+            "No such remote 'origin' with a fetch URL".to_owned(),
+        )
+    })?;
+    Ok(OriginUrls {
+        fetch: fetch.to_owned(),
+        push,
+    })
 }
 
 /// Whether `git -C <dir> <args>` exits 0; 1 is no; anything else is an error.

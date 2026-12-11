@@ -108,6 +108,36 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
         fs::write(self.path("settings.toml"), text).unwrap();
     }
 
+    fn checkout_only_origin(&self, url: &str) {
+        sh(&self.checkout, &["remote", "remove", "origin"]);
+        let dir = sh(&self.checkout, &["rev-parse", "--absolute-git-dir"]);
+        let config = self.path("checkout-origin");
+        sh(
+            &self.checkout,
+            &[
+                "config",
+                "--file",
+                config.to_str().unwrap(),
+                "remote.origin.url",
+                url,
+            ],
+        );
+        // With no trailing slash the condition matches only the checkout's Git
+        // directory. The linked worktree needs to carry its own origin.
+        sh(
+            &self.checkout,
+            &[
+                "config",
+                &format!(
+                    "includeIf.gitdir:{}.path",
+                    dir.replace('[', "\\[").replace('*', "\\*")
+                ),
+                config.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(sh(&self.checkout, &["remote", "get-url", "origin"]), url);
+    }
+
     fn cmd(&self, api: &StandIn) -> Command {
         self.command(api, Path::new(env!("CARGO_BIN_EXE_cm")))
     }
@@ -151,6 +181,20 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
 
     fn run(&self, api: &StandIn, every: &str) -> Runner {
         self.run_with(self.cmd(api), every)
+    }
+
+    fn git_wrapper(&self, api: &StandIn, script: &str) -> Command {
+        let real = Command::new("which").arg("git").output().unwrap();
+        assert!(real.status.success());
+        let real = std::str::from_utf8(&real.stdout).unwrap().trim();
+        tool(
+            &self.path("bin"),
+            "git",
+            &format!("{script}\nexec \"$CM_TEST_REAL_GIT\" \"$@\""),
+        );
+        let mut command = self.cmd(api);
+        command.env("CM_TEST_REAL_GIT", real);
+        command
     }
 
     fn run_with(&self, mut command: Command, every: &str) -> Runner {
@@ -235,10 +279,14 @@ impl Runner {
         );
     }
 
-    fn finish(mut self) -> Output {
+    fn output(mut self) -> Output {
         let child = self.0.as_mut().unwrap();
         until(|| child.try_wait().unwrap().is_some().then_some(()));
-        let out = self.0.take().unwrap().wait_with_output().unwrap();
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+
+    fn finish(self) -> Output {
+        let out = self.output();
         assert_eq!(out.status.code(), Some(0), "{:?}", text(&out));
         out
     }
@@ -441,36 +489,14 @@ fn a_checkout_conditional_absolute_origin_is_available_to_the_worker() {
     fs::rename(&rig.checkout, &renamed).unwrap();
     rig.checkout = renamed;
     rig.configure(&[("build", "codex-exec", "model-a", "high")]);
-    sh(&rig.checkout, &["remote", "remove", "origin"]);
-    let dir = sh(&rig.checkout, &["rev-parse", "--absolute-git-dir"]);
     let origin = rig.path("origin.git");
-    let config = rig.path("checkout-origin");
-    fs::write(
-        &config,
-        format!("[remote \"origin\"]\nurl = {}\n", origin.display()),
-    )
-    .unwrap();
-    // Git matches this include in the checkout only. The trailing slash is not
-    // used because that would also match the linked worktree's Git directory.
-    sh(
-        &rig.checkout,
-        &[
-            "config",
-            &format!(
-                "includeIf.gitdir:{}.path",
-                dir.replace('[', "\\[").replace('*', "\\*")
-            ),
-            config.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(
-        sh(&rig.checkout, &["remote", "get-url", "origin"]),
-        origin.to_str().unwrap()
-    );
+    rig.checkout_only_origin(origin.to_str().unwrap());
     let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
     let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let out = runner.stop();
+    assert!(text(&out).1.is_empty(), "{:?}", text(&out));
     calls(&api, "/asks", 1);
-    runner.stop();
     let claims = requests(&api, "/claims");
     rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
 }
@@ -584,6 +610,69 @@ fn relative_origin_preserves_distinct_fetch_and_push_urls_and_git_rewrites() {
 }
 
 #[test]
+fn a_git_that_keeps_an_extra_origin_url_cannot_start_the_worker() {
+    let rig = Rig::new();
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+case "${GIT_CONFIG_PARAMETERS-}:$*" in
+    *cm-loop-origin*:"-C "*" remote -v")
+        "$CM_TEST_REAL_GIT" "$@" || exit $?
+        printf 'origin\t%s (push)\n' "$HOME/../other.git"
+        exit 0
+        ;;
+esac
+"#,
+    );
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/health", 1);
+    let out = runner.stop();
+    let starts = requests(&api, "/starts");
+    assert_eq!(starts.len(), 1);
+    let launch = starts[0].json()["launch"].as_str().unwrap().to_owned();
+    let (stdout, stderr) = text(&out);
+    assert!(stdout.is_empty() && requests(&api, "/claims").is_empty());
+    assert!(
+        stderr.lines().any(|line| line.contains(&launch)
+            && line.contains("Git did not apply the checkout's origin URLs")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn interrupt_during_local_setup_does_not_kill_a_confirmed_start() {
+    let rig = Rig::new();
+    let api = rig
+        .basic(vec![lane("build", &["card-1", "card-2"], 2, 0)])
+        .serve();
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+for last; do :; done
+if [ "$last" = --git-dir ] && [ ! -f "$HOME/local-setup" ]; then
+    touch "$HOME/local-setup"
+    i=0
+    while [ ! -f "$HOME/finish-local-setup" ] && [ "$i" -lt 100 ]; do
+        sleep .05
+        i=$((i + 1))
+    done
+fi
+"#,
+    );
+    let runner = rig.run_with(command, "60");
+    until(|| rig.path("home/local-setup").exists().then_some(()));
+    runner.interrupt();
+    fs::write(rig.path("home/finish-local-setup"), "").unwrap();
+    runner.finish();
+    calls(&api, "/asks", 1);
+    let claims = requests(&api, "/claims");
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert_eq!(claims.len(), 1);
+    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
+}
+
+#[test]
 fn a_released_card_runs_again_in_a_new_worktree() {
     let rig = Rig::new();
     tool(
@@ -608,10 +697,12 @@ fi
     let released = AtomicBool::new(false);
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
-            let first = demands.fetch_add(1, Ordering::SeqCst) == 0;
-            if (!first && !released.load(Ordering::SeqCst)) || claims.load(Ordering::SeqCst) >= 2 {
+            let count = demands.load(Ordering::SeqCst);
+            let allowed = 1 + usize::from(released.load(Ordering::SeqCst));
+            if count >= allowed {
                 return (200, json!({"lanes": []}).to_string());
             }
+            demands.store(count + 1, Ordering::SeqCst);
         }
         if req.path.ends_with("/release") {
             released.store(true, Ordering::SeqCst);
@@ -784,6 +875,98 @@ fn a_loop_attempt_can_follow_a_released_standalone_worker() {
 }
 
 #[test]
+fn a_worker_keeps_its_worktree_while_awaiting_a_report_reply() {
+    let rig = Rig::new();
+    let old = rig.path("standalone");
+    sh(
+        &rig.checkout,
+        &["worktree", "add", "--detach", old.to_str().unwrap()],
+    );
+    let api = rig.basic(Vec::new());
+    let (reply, held) = mpsc::channel();
+    let reporting = StandIn::start(move |req, _| {
+        if req.path.ends_with("/asks") {
+            held.recv_timeout(WAIT).unwrap();
+        }
+        api.answer(req)
+    });
+    let first = rig.work(&reporting, &old, "first");
+    calls(&reporting, "/asks", 1);
+    let reassigned = rig.basic(Vec::new()).serve();
+    let out = rig.work(&reassigned, &old, "second").output();
+    reply.send(()).unwrap();
+    first.finish();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).1.contains("a worker is still using worktree"));
+    assert!(reassigned.requests().is_empty());
+}
+
+#[test]
+fn a_failed_setup_preserves_handoff_of_the_previous_branch() {
+    let rig = Rig::new();
+    let old = rig.path("standalone");
+    sh(
+        &rig.checkout,
+        &["worktree", "add", "--detach", old.to_str().unwrap()],
+    );
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        let (status, body) = api.answer(req);
+        if req.path.ends_with("/claims") && req.json()["launch"] == "setup-fails" {
+            let mut claim: Value = serde_json::from_str(&body).unwrap();
+            claim["claim"] = json!("claim-broken");
+            claim["target"]["branch"] = json!("missing-pr-branch");
+            claim["target"]["pull"] = json!(1);
+            return (status, claim.to_string());
+        }
+        (status, body)
+    });
+    rig.work(&api, &old, "standalone").finish();
+    let out = rig.work(&api, &old, "setup-fails").output();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out)
+            .1
+            .contains("origin has no branch missing-pr-branch")
+    );
+    assert_eq!(sh(&old, &["branch", "--show-current"]), "card/demo/card-1");
+
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 2);
+    runner.stop();
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 3);
+    assert_eq!(sh(&old, &["branch", "--show-current"]), "");
+    rig.assert_worker(&claims[2], "build", "card-1", "model-a high", "none");
+}
+
+#[test]
+fn a_missing_locked_worktree_does_not_block_an_unrelated_branch() {
+    let rig = Rig::new();
+    let old = rig.path("offline");
+    sh(
+        &rig.checkout,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--lock",
+            old.to_str().unwrap(),
+        ],
+    );
+    fs::rename(&old, rig.path("moved")).unwrap();
+    sh(&rig.checkout, &["branch", "card/demo/card-1"]);
+
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 1);
+    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
+}
+
+#[test]
 fn a_standalone_worker_reusing_a_loop_worktree_keeps_its_branch_while_running() {
     let rig = Rig::new();
     tool(
@@ -830,10 +1013,7 @@ if [ ! -e "$HOME/reuse" ]; then exit 1; fi
 #[test]
 fn rework_adopts_the_submitted_branch_in_a_new_worktree() {
     let rig = Rig::new();
-    sh(
-        &rig.checkout,
-        &["remote", "set-url", "origin", "../origin.git"],
-    );
+    rig.checkout_only_origin("../origin.git");
     tool(
         &rig.path("bin"),
         "gh",
@@ -1207,13 +1387,15 @@ fn both_files_are_reread_for_the_next_pass() {
     let demands = AtomicUsize::new(0);
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
-            if demands.fetch_add(1, Ordering::SeqCst) == 0 {
-                held.recv_timeout(WAIT).unwrap();
-            } else {
-                return (
-                    200,
-                    json!({"lanes": [lane("build", &["card-3"], 1, 0)]}).to_string(),
-                );
+            match demands.fetch_add(1, Ordering::SeqCst) {
+                0 => held.recv_timeout(WAIT).unwrap(),
+                1 => {
+                    return (
+                        200,
+                        json!({"lanes": [lane("build", &["card-3"], 1, 0)]}).to_string(),
+                    );
+                }
+                _ => return (200, json!({"lanes": []}).to_string()),
             }
         }
         api.answer(req)
@@ -1324,7 +1506,16 @@ fn an_unreadable_settings_file_blocks_starts_until_it_is_repaired() {
     rig.settings("[harnesses\n");
     let mut api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
     api.copy_age = None;
-    let api = api.serve();
+    let started = AtomicBool::new(false);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND && started.load(Ordering::SeqCst) {
+            return (200, json!({"lanes": []}).to_string());
+        }
+        if req.path.ends_with("/starts") {
+            started.store(true, Ordering::SeqCst);
+        }
+        api.answer(req)
+    });
     let runner = rig.run(&api, "2");
     calls(&api, "/v1/copies", 1);
     assert!(requests(&api, "/starts").is_empty());

@@ -191,44 +191,37 @@ impl<'a> Profile<'a> {
     }
 }
 
-/// Read both sets of origin URLs in the configured checkout, where relative paths
-/// and checkout-specific config includes are resolved in the right context.
-struct Origin {
-    fetch: Vec<String>,
-    push: Vec<String>,
-}
+/// The effective origin, with local paths resolved from the lane checkout.
+struct Origin(git::OriginUrls);
 
 impl Origin {
     fn read(checkout: &Path) -> Result<Self, Error> {
-        let fetch = git::git(checkout, &["remote", "get-url", "--all", "origin"])?;
-        let push = git::git(
-            checkout,
-            &["remote", "get-url", "--push", "--all", "origin"],
-        )?;
+        let urls = git::origin_urls(checkout, git::command(checkout))?;
         let relative = |url: &str| {
             // Git treats a colon before the first slash as a scheme, remote helper
             // or scp-style address. A path can contain colons after its first slash.
             !Path::new(url).is_absolute() && !url.split('/').next().is_some_and(|s| s.contains(':'))
         };
         let root = std::path::absolute(checkout).map_err(|e| Error::io(checkout, e))?;
-        let rebase = |urls: &str| {
-            urls.lines()
-                .map(|url| {
-                    if relative(url) {
-                        let absolute = root.join(url);
-                        absolute.into_os_string().into_string().map_err(|path| {
-                            Error::Input(format!("origin path {path:?} is not UTF-8"))
-                        })
-                    } else {
-                        Ok(url.to_owned())
-                    }
-                })
-                .collect::<Result<_, Error>>()
+        let rebase = |url: String| {
+            if relative(&url) {
+                let absolute = root.join(url);
+                absolute
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|path| Error::Input(format!("origin path {path:?} is not UTF-8")))
+            } else {
+                Ok(url)
+            }
         };
-        Ok(Self {
-            fetch: rebase(&fetch)?,
-            push: rebase(&push)?,
-        })
+        Ok(Self(git::OriginUrls {
+            fetch: rebase(urls.fetch)?,
+            push: urls
+                .push
+                .into_iter()
+                .map(rebase)
+                .collect::<Result<_, _>>()?,
+        }))
     }
 
     fn set(
@@ -237,10 +230,18 @@ impl Origin {
         worktree: &Path,
         launch: &Id,
     ) -> Result<(), Error> {
-        let git_dir = git::path(worktree, &["--git-dir"])?;
-        let git_dir = git_dir
-            .to_str()
-            .ok_or_else(|| Error::Input(format!("Git directory {git_dir:?} is not UTF-8")))?;
+        // This is part of a confirmed start. Like worktree add, these Git
+        // commands have to finish even if the loop receives Ctrl-C.
+        let git = || {
+            let mut git = git::command(worktree);
+            git.process_group(0);
+            git
+        };
+        let git_dir = git::text_from(
+            worktree,
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+            git(),
+        )?;
         // Match the exact Git directory, even with a glob character in its name.
         // The condition excludes other repositories, including nested submodules.
         let mut condition = String::new();
@@ -264,7 +265,10 @@ impl Origin {
         let config_path = format!("{git_dir}/cm-loop-origin");
         config(&format!("includeIf.gitdir:{condition}.path"), &config_path);
         let mut local = "[remote \"origin\"]\n".to_owned();
-        for (key, urls) in [("url", &self.fetch), ("pushurl", &self.push)] {
+        for (key, urls) in [
+            ("url", std::slice::from_ref(&self.0.fetch)),
+            ("pushurl", self.0.push.as_slice()),
+        ] {
             local.push_str(&format!("\t{key} =\n"));
             for (i, url) in urls.iter().enumerate() {
                 // Store only placeholders on disk. Git applies one rewrite to them
@@ -275,6 +279,15 @@ impl Origin {
             }
         }
         fs::write(&config_path, local).map_err(|e| Error::io(Path::new(&config_path), e))?;
+        // Older Git can keep earlier remote URLs when asked to clear them.
+        // Check what the worker will use before letting it fetch or push.
+        let mut scoped = git();
+        scoped.env("GIT_CONFIG_PARAMETERS", &parameters);
+        if git::origin_urls(worktree, scoped)? != self.0 {
+            return Err(Error::Input(
+                "Git did not apply the checkout's origin URLs to the worker worktree".to_owned(),
+            ));
+        }
         command.env("GIT_CONFIG_PARAMETERS", parameters);
         Ok(())
     }

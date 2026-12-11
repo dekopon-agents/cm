@@ -207,7 +207,7 @@ pub fn ready(dir: &Path, reap: &[String]) -> Result<(), Error> {
     reap.iter().try_for_each(|path| reapable(dir, path))
 }
 
-/// Both standalone and loop workers own their worktree until they finish using Git.
+/// Both standalone and loop workers own their worktree until they finish reporting.
 /// A per-branch lock in the common Git directory covers even the time before checkout.
 pub(crate) struct WorkerWorktree {
     lock: File,
@@ -279,6 +279,7 @@ impl WorkerWorktree {
             return Ok(());
         }
         let here = dir.canonicalize().map_err(|e| Error::io(dir, e))?;
+        let common = crate::git::path(dir, &["--git-common-dir"])?;
         let list = crate::git::bytes(dir, &["worktree", "list", "--porcelain", "-z"])?;
         let attached = format!("branch {full}");
         for entry in list
@@ -293,14 +294,22 @@ impl WorkerWorktree {
             {
                 let old = Path::new(OsStr::from_bytes(path));
                 if old != here {
-                    Self::free_branch(old, branch, &full)?;
+                    Self::free_branch(old, &common, branch, &full)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn free_branch(dir: &Path, branch: &str, full: &str) -> Result<(), Error> {
+    fn free_branch(dir: &Path, common: &Path, branch: &str, full: &str) -> Result<(), Error> {
+        let dot_git = dir.join(".git");
+        // A locked but missing worktree still appears in the list. Skip it here,
+        // and let normal checkout report a conflict if it reserves this branch.
+        if !dot_git.try_exists().map_err(|e| Error::io(&dot_git, e))?
+            || crate::git::path(dir, &["--git-common-dir"])? != common
+        {
+            return Ok(());
+        }
         let git_dir = crate::git::path(dir, &["--git-dir"])?;
         let path = git_dir.join(WORKER_LOCK);
         let Some(mut lock) = present(&path, |path| {
@@ -318,21 +327,20 @@ impl WorkerWorktree {
         let mut owner = String::new();
         lock.read_to_string(&mut owner)
             .map_err(|e| Error::io(&path, e))?;
-        if owner.is_empty() {
-            // Existing loop worktrees used an empty lock file. Their laid-out
-            // claim, when present, identifies the branch they were working on.
-            let file = match ClaimFile::read(dir) {
-                Ok(file) => file,
-                Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(());
+        let owned = if owner == branch {
+            true
+        } else {
+            // The last completed setup still identifies its branch if a later
+            // setup failed before switching, or an older cm left an empty lock.
+            match ClaimFile::read(dir) {
+                Ok(file) => {
+                    matches!(file.place()?, Place::Branch(target) if target.branch == branch)
                 }
+                Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error),
-            };
-            if let Place::Branch(target) = file.place()? {
-                owner = target.branch.clone();
             }
-        }
-        if owner == branch {
+        };
+        if owned {
             for used in BranchUse::read(dir, &git_dir, branch, full)? {
                 used.free(dir)?;
             }
@@ -875,11 +883,13 @@ pub fn uncredentialed(url: &str) -> String {
 /// Where `origin` pushes: its one push URL as Git prints it, `insteadOf` applied, and that
 /// URL without credentials, the only form cm prints or hands to another program. Asked
 /// before anything is pushed; two push URLs name no one repository.
-fn destination(dir: &Path) -> Result<(String, String), Error> {
-    let urls = git(dir, &["remote", "get-url", "--push", "--all", "origin"])?;
-    match urls.lines().collect::<Vec<_>>()[..] {
-        [url] => Ok((url.to_owned(), uncredentialed(url))),
-        ref urls => Err(Error::Input(format!(
+fn destination(urls: &[String]) -> Result<Destination, Error> {
+    match urls {
+        [url] => Ok(Destination {
+            url: url.clone(),
+            shown: uncredentialed(url),
+        }),
+        urls => Err(Error::Input(format!(
             "origin has {} push URLs ({}): cm pushes to one repository",
             urls.len(),
             urls.iter()
@@ -899,7 +909,7 @@ pub struct Destination {
 
 /// The repository a card branch is pushed to and every forge call names.
 pub fn forge_repo(dir: &Path) -> Result<Destination, Error> {
-    destination(dir).map(|(url, shown)| Destination { url, shown })
+    destination(&crate::git::origin_urls(dir, crate::git::command(dir))?.push)
 }
 
 /// Pushes `refspec` to `to` and nowhere else, however origin's push URLs have changed since
@@ -911,13 +921,14 @@ pub fn push_to(dir: &Path, to: &Destination, refspec: &str) -> Result<(), Error>
 /// A direct card's push goes where cm reads main back from: origin's one push URL is its
 /// fetch URL.
 pub fn direct_destination(dir: &Path) -> Result<(), Error> {
-    let (push, shown) = destination(dir)?;
-    let fetch = git(dir, &["remote", "get-url", "origin"])?;
-    match push == fetch {
+    let urls = crate::git::origin_urls(dir, crate::git::command(dir))?;
+    let push = destination(&urls.push)?;
+    match push.url == urls.fetch {
         true => Ok(()),
         false => Err(Error::Input(format!(
-            "origin pushes to {shown} and fetches from {}: a direct card's commit is read back from where it was pushed, so give origin one URL",
-            uncredentialed(&fetch)
+            "origin pushes to {} and fetches from {}: a direct card's commit is read back from where it was pushed, so give origin one URL",
+            push.shown,
+            uncredentialed(&urls.fetch)
         ))),
     }
 }
