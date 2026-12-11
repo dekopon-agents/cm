@@ -4307,6 +4307,34 @@ fn what_the_stash_leaves_gives_the_claim_back_naming_it() {
     }
 }
 
+/// An ended claim leaves a file its ignore rules hide, and main then drops the rule. The next
+/// claim, another card's, detached or on its branch, stashes what Git shows after its checkout
+/// too, so the folder is clean and the next worker's submit puts only its own change on main.
+#[test]
+fn a_file_main_stops_ignoring_is_put_aside_before_the_next_claim() {
+    for direct in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, work, tokens, _) = direct_claimed(dir.path(), &[]);
+        std::fs::create_dir_all(work.join("target")).unwrap();
+        std::fs::write(work.join("target/out.log"), "card one's\n").unwrap();
+        let tip = elsewhere(dir.path(), &[(".gitignore", "")], "main drops the rule");
+        let later = ("claim-2", "card-2", tip.as_str(), "card/demo/card-2");
+        let more: &[&str] = if direct { &["--direct"] } else { &[] };
+        let (next, out) = claimed_later(&work, &tokens, later, more);
+        assert!(out.status.success(), "{direct}: {:?}", text(&out));
+        assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{direct}");
+        let stashed = sh(&work, &["stash", "list"]);
+        assert!(stashed.contains("put aside for claim claim-2"), "{direct}");
+        if direct {
+            std::fs::write(work.join("two.txt"), "card two\n").unwrap();
+            let out = submit_as(&next, &tokens, &work, "launch-2", "two");
+            assert!(out.status.success(), "{:?}", text(&out));
+            let changed = sh(&work, &["diff", "--name-only", &tip, &origin_main(&work)]);
+            assert_eq!(changed, "two.txt");
+        }
+    }
+}
+
 /// Fable 26c note 4, ruling 156's check: `info/exclude` is every worktree's of the clone, so
 /// a claim anchors its line, `/.cm/`, and replaces the unanchored `.cm/` an earlier cm wrote,
 /// keeping every other line. In a repository that tracks a nested `a/.cm/x`, a new file
