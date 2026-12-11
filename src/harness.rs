@@ -6,8 +6,9 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
 
 use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
@@ -22,9 +23,9 @@ const LEFT: u64 = 10 * 60;
 /// up.
 const DRAIN: Duration = Duration::from_secs(10);
 
-/// The longest output line read for usage. A usage line is short; an output line can be
-/// megabytes, and is passed through without being kept.
-const LINE: usize = 64 * 1024;
+/// The longest output line read for usage, including its newline if present. Longer lines
+/// are passed through without being parsed.
+const LINE: usize = 16 * 1024 * 1024;
 
 /// The leader of the command's process group: it waits for its standard input to close, then
 /// kills the group, itself included. Only `cm work` holds that pipe's other end, so the group
@@ -44,8 +45,7 @@ pub enum Ran {
 /// input and its standard output passed through. With ten minutes of the lease left (none on
 /// a person's lane) the group is killed; once the command ends, whatever remains of the group
 /// is killed too. Returns how it ended and step 6's usage: the last line it printed that is a
-/// JSON object whose top-level `usage` holds the three counts, as `codex exec --json` ends.
-/// None is no usage, never a guess.
+/// JSON object with usage counts from `codex exec --json` or `claude -p --output-format json`.
 pub fn ran(
     dir: &Path,
     command: &[String],
@@ -86,7 +86,7 @@ pub fn ran(
     }
     // Read and parsed apart from the passing on: a slow reader of cm's standard output holds up
     // the writer alone, so the usage is whatever the command printed, read as it printed it.
-    let (said, heard) = std::sync::mpsc::channel();
+    let (said, heard) = tokio::sync::watch::channel(None);
     let (pass, passed) = std::sync::mpsc::channel::<Vec<u8>>();
     let (shown, written) = std::sync::mpsc::channel::<()>();
     // Standard output stays locked while chunks are waiting, so nothing cm says of its own
@@ -104,28 +104,35 @@ pub fn ran(
     let out = child.stdout.take();
     std::thread::spawn(move || {
         let Some(mut out) = out else { return };
+        let keep_usage = |line: &[u8]| {
+            if let Some(usage) = usage(line) {
+                said.send_modify(|last| *last = Some(usage));
+            }
+        };
         let mut buffer = [0u8; 8192];
         let (mut line, mut long) = (Vec::new(), false);
         while let Ok(n @ 1..) = out.read(&mut buffer) {
             let _ = pass.send(buffer[..n].to_vec());
             for part in buffer[..n].split_inclusive(|b| *b == b'\n') {
-                long = long || line.len() + part.len() > LINE;
-                match long {
-                    true => line.clear(),
-                    false => line.extend_from_slice(part),
+                let needed = line.len() + part.len();
+                long |= needed > LINE;
+                if long {
+                    line.clear();
+                } else {
+                    if needed > line.capacity() {
+                        let capacity = needed.max(2 * line.capacity()).min(LINE);
+                        line.reserve_exact(capacity - line.len());
+                    }
+                    line.extend_from_slice(part);
                 }
                 if part.ends_with(b"\n") {
-                    if let Some(usage) = usage(&line) {
-                        let _ = said.send(usage);
-                    }
+                    keep_usage(&line);
                     line.clear();
                     long = false;
                 }
             }
         }
-        if let Some(usage) = usage(&line) {
-            let _ = said.send(usage);
-        }
+        keep_usage(&line);
     });
     let waited = |e| failed(program, e);
     let ran = loop {
@@ -142,34 +149,142 @@ pub fn ran(
     if let Ran::Cut = ran {
         child.wait().map_err(&waited)?;
     }
-    let (end, mut last) = (Instant::now() + DRAIN, None);
-    let left = || end.saturating_duration_since(Instant::now());
-    while let Ok(usage) = heard.recv_timeout(left()) {
-        last = Some(usage);
-    }
-    // What was read is passed on before cm says anything of its own, within the same wait.
-    let _ = written.recv_timeout(left());
+    // The writer finishes after the reader closes its channel and the last chunk is passed on.
+    let _ = written.recv_timeout(DRAIN);
+    let last = heard.borrow().clone();
     Ok((ran, last))
 }
 
-/// A line's usage, when it is a JSON object whose top-level `usage` holds the three counts.
+/// A line's usage, with Claude's uncached input and both cache counts added together.
 fn usage(line: &[u8]) -> Option<Usage> {
-    #[derive(Deserialize, Serialize)]
-    struct Line {
-        usage: Counts,
+    #[derive(Deserialize)]
+    struct Line<T> {
+        #[serde(
+            deserialize_with = "object",
+            bound(deserialize = "T: Deserialize<'de>")
+        )]
+        usage: T,
     }
-    #[derive(Deserialize, Serialize)]
-    struct Counts {
+
+    #[derive(Deserialize)]
+    struct CodexCounts {
         input_tokens: u64,
         cached_input_tokens: u64,
         output_tokens: u64,
     }
-    let Line { usage } = crate::strict::subset(line).ok()?;
+
+    #[derive(Deserialize)]
+    struct ClaudeCounts {
+        input_tokens: u64,
+        cache_creation_input_tokens: u64,
+        cache_read_input_tokens: u64,
+        output_tokens: u64,
+    }
+
+    fn counts<'de, T: Deserialize<'de>>(line: &'de str) -> serde_json::Result<T> {
+        let mut json = serde_json::Deserializer::from_str(line);
+        let Line { usage } = object(&mut json)?;
+        json.end()?;
+        Ok(usage)
+    }
+
+    let line = std::str::from_utf8(line).ok()?;
+    if let Ok(usage) = counts::<CodexCounts>(line) {
+        return Some(Usage {
+            input_tokens: usage.input_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            output_tokens: usage.output_tokens,
+        });
+    }
+    let usage = counts::<ClaudeCounts>(line).ok()?;
     Some(Usage {
-        input_tokens: usage.input_tokens,
-        cached_input_tokens: usage.cached_input_tokens,
+        input_tokens: usage
+            .input_tokens
+            .checked_add(usage.cache_creation_input_tokens)?
+            .checked_add(usage.cache_read_input_tokens)?,
+        cached_input_tokens: usage.cache_read_input_tokens,
         output_tokens: usage.output_tokens,
     })
+}
+
+/// Require an object before decoding a struct. Serde also accepts positional arrays by
+/// default. Unused keys such as Claude's `result` are skipped without building a JSON tree.
+fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(json: D) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    json.deserialize_map(Object(std::marker::PhantomData))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usage;
+    use serde_json::json;
+
+    #[test]
+    fn reads_only_complete_codex_and_claude_usage() {
+        ignores_lines_without_complete_usage();
+        let codex = br#"{"type":"turn.completed","usage":{"input_tokens":21,"cached_input_tokens":8,"output_tokens":4,"reasoning_output_tokens":1}}"#;
+        let claude = br#"{"type":"result","usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":8,"output_tokens":4,"service_tier":"standard"},"result":"Done"}"#;
+        for (harness, line) in [("codex", &codex[..]), ("claude", &claude[..])] {
+            let counts = usage(line).unwrap_or_else(|| panic!("no usage for {harness}"));
+            assert_eq!(counts.input_tokens, 21, "{harness}");
+            assert_eq!(counts.cached_input_tokens, 8, "{harness}");
+            assert_eq!(counts.output_tokens, 4, "{harness}");
+        }
+    }
+
+    fn ignores_lines_without_complete_usage() {
+        let claude = json!({"usage": {"input_tokens": 3, "cache_creation_input_tokens": 10,
+            "cache_read_input_tokens": 8, "output_tokens": 4}});
+        for key in claude["usage"].as_object().unwrap().keys() {
+            let mut incomplete = claude.clone();
+            incomplete["usage"].as_object_mut().unwrap().remove(key);
+            assert!(usage(incomplete.to_string().as_bytes()).is_none(), "{key}");
+        }
+        for line in [
+            "",
+            "\n",
+            "not json",
+            r#"{"result":"Done"}"#,
+            r#"{"usage":{"input_tokens":3,"output_tokens":4}}"#,
+            r#"{"usage":[3,10,8,4]}"#,
+            r#"[{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":8,"output_tokens":4}]"#,
+            r#"{"usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":-8,"output_tokens":4}}"#,
+            r#"{"usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":8,"output_tokens":4}} trailing"#,
+        ] {
+            assert!(usage(line.as_bytes()).is_none(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn claude_input_total_must_fit_the_usage_record() {
+        for (input, created, read, expected) in [
+            (0, 0, 0, Some(0)),
+            (u64::MAX - 2, 1, 1, Some(u64::MAX)),
+            (u64::MAX, 1, 0, None),
+            (u64::MAX - 1, 1, 1, None),
+        ] {
+            let line = json!({"usage": {"input_tokens": input,
+                "cache_creation_input_tokens": created, "cache_read_input_tokens": read,
+                "output_tokens": 0}});
+            assert_eq!(
+                usage(line.to_string().as_bytes()).map(|u| u.input_tokens),
+                expected
+            );
+        }
+    }
 }
 
 /// The JSON Schema of the result a kind of card reports, in the form a strict structured

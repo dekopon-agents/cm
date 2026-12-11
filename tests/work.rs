@@ -270,6 +270,100 @@ printf '{"summary":"Change src\\n\\nTested by hand."}' > .cm/result.json"#;
     );
 }
 
+#[test]
+fn a_long_claude_result_submits_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let bin = forge(dir.path(), OPENS_ONE);
+    let line = json!({"type": "result", "result": "x".repeat(100_000), "usage": {
+        "input_tokens": 2, "cache_creation_input_tokens": 7775,
+        "cache_read_input_tokens": 12003, "output_tokens": 4, "service_tier": "standard"
+    }});
+    let fixture = dir.path().join("worker-output");
+    std::fs::write(&fixture, format!("{line}\n")).unwrap();
+    let script = r#"cat "$FIXTURE" || exit 1
+echo changed > src.txt
+printf '{"summary":"Change src"}' > .cm/result.json"#;
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        script,
+        &[("FIXTURE", fixture.to_str().unwrap())],
+        Some(&bin),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1);
+    let body = sent[0].json();
+    assert_eq!(body["kind"], "submission");
+    assert_eq!(
+        body["usage"],
+        json!({"input_tokens": 19780, "cached_input_tokens": 12003, "output_tokens": 4})
+    );
+}
+
+#[test]
+fn usage_lines_at_and_over_the_limit_are_passed_through() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let prefix =
+        r#"{"usage":{"input_tokens":3,"cached_input_tokens":2,"output_tokens":1},"result":""#;
+    let suffix = "\"}\n";
+    for (size, expected) in [(LIMIT, Some(3)), (LIMIT + 1, None)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let fixture = dir.path().join("worker-output");
+        let mut line = Vec::with_capacity(size);
+        line.extend_from_slice(prefix.as_bytes());
+        line.resize(size - suffix.len(), b'x');
+        line.extend_from_slice(suffix.as_bytes());
+        std::fs::write(&fixture, &line).unwrap();
+        let script = r#"cat "$FIXTURE" || exit 1
+printf '{"ask":"What next?"}' > .cm/result.json"#;
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "lane-a",
+            &[],
+            script,
+            &[("FIXTURE", fixture.to_str().unwrap())],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let printed = out
+            .stdout
+            .split_inclusive(|b| *b == b'\n')
+            .find(|part| part.starts_with(prefix.as_bytes()));
+        assert!(
+            printed == Some(line.as_slice()),
+            "the {size}-byte line changed"
+        );
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].path.ends_with("/asks"));
+        let body = sent[0].json();
+        assert_eq!(
+            body["usage"]["input_tokens"].as_u64(),
+            expected,
+            "{size} bytes"
+        );
+        if expected.is_none() {
+            assert!(body.get("usage").is_none());
+        }
+    }
+}
+
 /// A work card's ask is filed with what the worker said, and its usage.
 #[test]
 fn an_ask_is_filed() {
