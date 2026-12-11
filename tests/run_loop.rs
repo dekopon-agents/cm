@@ -129,8 +129,24 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
                     std::env::var("PATH").unwrap()
                 ),
             )
-            .args(["--epoch", "demo", "run"]);
+            .args(["--epoch", "demo"]);
         command
+    }
+
+    fn work(&self, api: &StandIn, tree: &Path, launch: &str) -> Runner {
+        Runner(Some(
+            self.cmd(api)
+                .args(["work", "--worktree"])
+                .arg(tree)
+                .args(["--lane", "build", "--card", "card-1", "--launch", launch])
+                .args(["--", "harness", "model-a", "high"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        ))
     }
 
     fn run(&self, api: &StandIn, every: &str) -> Runner {
@@ -139,7 +155,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
 
     fn run_with(&self, mut command: Command, every: &str) -> Runner {
         let child = command
-            .args(["--loop", "--every", every, "--key"])
+            .args(["run", "--loop", "--every", every, "--key"])
             .arg(&self.key)
             .args(["--lanes", "lanes.toml", "--settings", "settings.toml"])
             .stdin(Stdio::null())
@@ -418,6 +434,108 @@ fn a_worker_uses_its_checkouts_relative_origin() {
 }
 
 #[test]
+fn a_checkout_conditional_absolute_origin_is_available_to_the_worker() {
+    let mut rig = Rig::new();
+    // The linked Git directory contains both a quote and literal glob characters.
+    let renamed = rig.path("clone '[test]*");
+    fs::rename(&rig.checkout, &renamed).unwrap();
+    rig.checkout = renamed;
+    rig.configure(&[("build", "codex-exec", "model-a", "high")]);
+    sh(&rig.checkout, &["remote", "remove", "origin"]);
+    let dir = sh(&rig.checkout, &["rev-parse", "--absolute-git-dir"]);
+    let origin = rig.path("origin.git");
+    let config = rig.path("checkout-origin");
+    fs::write(
+        &config,
+        format!("[remote \"origin\"]\nurl = {}\n", origin.display()),
+    )
+    .unwrap();
+    // Git matches this include in the checkout only. The trailing slash is not
+    // used because that would also match the linked worktree's Git directory.
+    sh(
+        &rig.checkout,
+        &[
+            "config",
+            &format!(
+                "includeIf.gitdir:{}.path",
+                dir.replace('[', "\\[").replace('*', "\\*")
+            ),
+            config.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        sh(&rig.checkout, &["remote", "get-url", "origin"]),
+        origin.to_str().unwrap()
+    );
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let claims = requests(&api, "/claims");
+    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
+}
+
+#[test]
+fn a_relative_lane_origin_leaves_other_repositories_and_submodules_alone() {
+    let rig = Rig::new();
+    let other = repository(&rig.path("other"), &[("elsewhere", "a different tree\n")]);
+    let submodule = repository(&rig.path("dependency"), &[("dependency", "submodule\n")]);
+    commit(&submodule, &[("dependency", "second commit\n")], "update");
+    sh(
+        &rig.checkout,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "../dependency/origin.git",
+            "vendor",
+        ],
+    );
+    commit(&rig.checkout, &[], "add submodule");
+    sh(
+        &rig.checkout,
+        &["remote", "set-url", "origin", "../origin.git"],
+    );
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+git -C "$HOME/../other/work" push origin HEAD:refs/heads/own-origin
+push=$?
+git -c protocol.file.allow=always submodule update --init
+submodule=$?
+printf 'push=%s submodule=%s\n' "$push" "$submodule"
+{HARNESS}
+"#
+        ),
+    );
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let claims = requests(&api, "/claims");
+    let req = claims[0].json();
+    let launch = req["launch"].as_str().unwrap();
+    let tree = rig.path(&format!("trees/build/{launch}"));
+    let log = fs::read_to_string(rig.path(&format!("logs/build/{launch}.log"))).unwrap();
+    assert!(log.contains("push=0 submodule=0"), "{log}");
+    assert_eq!(
+        sh(
+            &rig.path("other/origin.git"),
+            &["rev-parse", "refs/heads/own-origin"]
+        ),
+        sh(&other, &["rev-parse", "HEAD"])
+    );
+    assert!(sh(&rig.path("origin.git"), &["branch", "--list", "own-origin"]).is_empty());
+    assert_eq!(
+        sh(&tree.join("vendor"), &["rev-parse", "HEAD"]),
+        sh(&submodule, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
 fn relative_origin_preserves_distinct_fetch_and_push_urls_and_git_rewrites() {
     let rig = Rig::new();
     sh(
@@ -548,6 +666,168 @@ fi
 }
 
 #[test]
+fn a_released_rebase_does_not_reserve_the_next_attempts_branch() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "edit-rebase",
+        r#"sed 's/^pick /edit /' "$1" > "$1.tmp" && mv "$1.tmp" "$1""#,
+    );
+    retry_with_detached_head(&rig, "git -c sequence.editor=edit-rebase rebase -i HEAD~");
+}
+
+#[test]
+fn a_released_bisect_does_not_reserve_the_next_attempts_branch() {
+    let rig = Rig::new();
+    retry_with_detached_head(&rig, "git bisect start HEAD HEAD~2");
+}
+
+fn retry_with_detached_head(rig: &Rig, operation: &str) {
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+if [ ! -f "$HOME/first-attempt" ]; then
+    touch "$HOME/first-attempt"
+    git commit -qm first --allow-empty && git commit -qm second --allow-empty || exit 2
+    {operation} || exit 3
+    if git symbolic-ref --quiet HEAD; then exit 4; fi
+    git rev-parse HEAD > "$HOME/prior-head"
+    printf 'staged in the previous worktree\n' > staged
+    git add staged || exit 5
+    echo preserved > prior-edit
+    exit 1
+fi
+{HARNESS}
+"#
+        ),
+    );
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+    let issued = AtomicUsize::new(0);
+    let released = AtomicBool::new(false);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            let count = issued.load(Ordering::SeqCst);
+            let allowed = 1 + usize::from(released.load(Ordering::SeqCst));
+            if count >= allowed {
+                return (200, json!({"lanes": []}).to_string());
+            }
+            issued.store(count + 1, Ordering::SeqCst);
+        }
+        if req.path.ends_with("/release") {
+            released.store(true, Ordering::SeqCst);
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    let releases = calls(&api, "/release", 1);
+    assert!(
+        releases[0].json()["reason"]
+            .as_str()
+            .unwrap()
+            .contains("exit status: 1"),
+        "{:?}",
+        releases[0].json()
+    );
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 2);
+    let first = claims[0].json();
+    let previous = rig.path(&format!(
+        "trees/build/{}",
+        first["launch"].as_str().unwrap()
+    ));
+    assert_eq!(sh(&previous, &["branch", "--show-current"]), "");
+    assert_eq!(
+        sh(&previous, &["rev-parse", "HEAD"]),
+        fs::read_to_string(rig.path("home/prior-head"))
+            .unwrap()
+            .trim()
+    );
+    assert_eq!(
+        sh(&previous, &["show", ":staged"]),
+        "staged in the previous worktree"
+    );
+    assert_eq!(
+        fs::read_to_string(previous.join("prior-edit")).unwrap(),
+        "preserved\n"
+    );
+    rig.assert_worker(&claims[1], "build", "card-1", "model-a high", "none");
+}
+
+#[test]
+fn a_loop_attempt_can_follow_a_released_standalone_worker() {
+    let rig = Rig::new();
+    let old = rig.path("standalone");
+    sh(
+        &rig.checkout,
+        &["worktree", "add", "--detach", old.to_str().unwrap()],
+    );
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!("if [ \"${{PWD##*/}}\" = standalone ]; then exit 1; fi\n{HARNESS}"),
+    );
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    rig.work(&api, &old, "standalone").finish();
+    assert_eq!(requests(&api, "/release").len(), 1);
+    assert_eq!(sh(&old, &["branch", "--show-current"]), "card/demo/card-1");
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 2);
+    assert_eq!(sh(&old, &["branch", "--show-current"]), "");
+    rig.assert_worker(&claims[1], "build", "card-1", "model-a high", "none");
+}
+
+#[test]
+fn a_standalone_worker_reusing_a_loop_worktree_keeps_its_branch_while_running() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+if [ ! -e "$HOME/reuse" ]; then exit 1; fi
+{HARNESS}
+"#
+        ),
+    );
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let first = rig.run(&api, "60");
+    calls(&api, "/release", 1);
+    first.stop();
+    let claim = requests(&api, "/claims")[0].json();
+    let launch = claim["launch"].as_str().unwrap();
+    let old = rig.path(&format!("trees/build/{launch}"));
+    fs::write(rig.path("home/reuse"), "").unwrap();
+    fs::write(rig.path("home/hold-worker"), "").unwrap();
+    let standalone = rig.work(&api, &old, launch);
+    until(|| old.join("worker-ready").exists().then_some(()));
+    let second = rig.run(&api, "60");
+    calls(&api, "/claims", 3);
+    // With branch ownership intact, the next claim is given back before its
+    // harness runs. The original worktree stays attached for its active worker.
+    let next = requests(&api, "/claims")[2].json();
+    let next_tree = rig.path(&format!("trees/build/{}", next["launch"].as_str().unwrap()));
+    until(|| {
+        (requests(&api, "/release").len() == 2 || next_tree.join("worker-ready").exists())
+            .then_some(())
+    });
+    let old_branch = sh(&old, &["branch", "--show-current"]);
+    fs::write(rig.path("home/let-worker-finish"), "").unwrap();
+    standalone.finish();
+    calls(&api, "/asks", 1);
+    second.stop();
+    assert_eq!(old_branch, "card/demo/card-1");
+    assert_eq!(requests(&api, "/release").len(), 2);
+    assert!(!next_tree.join("worker-ready").exists());
+}
+
+#[test]
 fn rework_adopts_the_submitted_branch_in_a_new_worktree() {
     let rig = Rig::new();
     sh(
@@ -673,7 +953,7 @@ fi
         releases[0].json()["reason"]
             .as_str()
             .unwrap()
-            .contains("a loop worker is still using this worktree")
+            .contains("a worker is still using branch card/demo/card-1")
     );
     assert_eq!(sh(&old, &["branch", "--show-current"]), "card/demo/card-1");
     assert!(
@@ -765,6 +1045,7 @@ fn aged_unclaimed_starts_are_counted_for_the_hour_and_eligible_for_faults() {
 fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() {
     let rig = Rig::new();
     rig.configure(&[
+        ("unconfigured", "claude-print", "model-b", "low"),
         ("absent", "claude-cli", "model-b", "low"),
         ("memory", "claude-print", "model-b", "low"),
         ("slash", "claude-print", "model-b", "low"),
@@ -784,6 +1065,7 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
     rig.settings(
         &[
             default_harnesses(),
+            rig.lane_settings("unconfigured", ""),
             rig.lane_settings("absent", r#"profile = "missing""#),
             rig.lane_settings("memory", r#"profile = "memory""#),
             rig.lane_settings("slash", r#"profile = "nested/profile""#),
@@ -795,6 +1077,7 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
     );
     let api = rig
         .basic(vec![
+            lane("unconfigured", &["unconfigured-card"], 1, 0),
             lane("absent", &["absent-card"], 1, 0),
             lane("memory", &["memory-card"], 1, 0),
             lane("slash", &["slash-card"], 1, 0),
@@ -809,6 +1092,10 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
     calls(&api, "/asks", 3);
     let out = runner.stop();
     let (stdout, stderr) = text(&out);
+    assert!(
+        stderr.contains("unconfigured: no Claude profile in settings"),
+        "{stderr}"
+    );
     assert!(
         stderr.contains("absent:") && stderr.contains(".claude-missing"),
         "{stderr}"
@@ -1351,12 +1638,16 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         (vec![], "--once"),
         (vec!["--loop"], "--every"),
     ] {
-        let out = rig.cmd(&api).args(flags).output().unwrap();
+        let out = rig.cmd(&api).arg("run").args(flags).output().unwrap();
         let stderr = text(&out).1;
         assert_eq!(out.status.code(), Some(2), "{stderr}");
         assert!(stderr.contains(why), "{stderr}");
     }
-    let out = rig.cmd(&api).args(["--loop", "--help"]).output().unwrap();
+    let out = rig
+        .cmd(&api)
+        .args(["run", "--loop", "--help"])
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let help = text(&out).0;
     for flag in [

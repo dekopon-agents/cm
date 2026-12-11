@@ -2,7 +2,9 @@
 //! <commit>:<path>`, and only a commit the remote's main holds, fetched by its full name
 //! and compared by id, is read.
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -225,6 +227,17 @@ pub fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
         true => Ok(out.stdout),
         false => Err(failed(dir, args, stderr(&out))),
     }
+}
+
+/// Read one absolute Git path as filesystem bytes, dropping Git's final newline.
+pub(crate) fn path(dir: &Path, options: &[&str]) -> Result<PathBuf, Error> {
+    let mut args = vec!["rev-parse", "--path-format=absolute"];
+    args.extend_from_slice(options);
+    let mut bytes = self::bytes(dir, &args)?;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(&bytes)))
 }
 
 /// `git -C <dir> <args>`, its standard output when it exits 0: UTF-8, or an error that

@@ -364,7 +364,9 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 }
 
 pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
-    take(ctx, args, Error::retried, &mut None).await.map(drop)
+    take(ctx, args, Error::retried, &mut None, false)
+        .await
+        .map(drop)
 }
 
 /// Steps 1 to 4: claims, and given a worktree puts it on the card's commit and lays out
@@ -375,7 +377,8 @@ async fn take(
     ctx: &Ctx,
     args: ClaimArgs,
     kept: fn(&Error) -> bool,
-    loop_worktree: &mut Option<worktree::LoopWorktree>,
+    worker_tree: &mut Option<worktree::WorkerWorktree>,
+    handoff: bool,
 ) -> Result<bool, Error> {
     let epoch = ctx.epoch()?;
     if let Some(dir) = &args.worktree {
@@ -482,13 +485,21 @@ async fn take(
             let held = dir.join(worktree::PACKET);
             let text = std::fs::read_to_string(&held).map_err(|e| Error::io(&held, e))?;
             handed(&text, hash, &held.display().to_string())?;
+            if let Some(tree) = worker_tree.as_mut() {
+                tree.reserve(dir, &file)?;
+            }
         }
         let set_up = match laid {
             true => Ok(()),
             false => handed(packet, hash, "the claim's packet")
-                .and_then(|()| match loop_worktree.as_ref() {
-                    Some(tree) => tree.check_out(dir, &file),
-                    None => worktree::check_out(dir, &file),
+                .and_then(|()| {
+                    if let Some(tree) = worker_tree.as_mut() {
+                        tree.reserve(dir, &file)?;
+                        if handoff {
+                            tree.handoff(dir, &file)?;
+                        }
+                    }
+                    worktree::check_out(dir, &file)
                 })
                 .and_then(|()| worktree::lay_out(dir, &file, packet)),
         };
@@ -507,7 +518,7 @@ async fn take(
                 reason: format!("the worktree could not be set up for the claim: {error}"),
                 usage: None,
             };
-            drop(loop_worktree.take());
+            drop(worker_tree.take());
             delivered(&held, Signer::Lane, Report::Release { body }, kept).await?;
             return Err(error);
         }
@@ -1230,7 +1241,7 @@ pub struct Worker {
     /// and its result is committed straight to main.
     #[arg(long)]
     direct: bool,
-    /// Give the loop exclusive use of the linked worktree's branch while this worker runs.
+    /// Allow a fresh loop worktree to take a finished worker's branch.
     #[arg(long, hide = true)]
     loop_worktree: bool,
     /// The lane's harness, run in the worktree with the packet on its standard input. It
@@ -1251,12 +1262,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }
     };
     let dir = args.worktree;
-    let mut loop_worktree = if worker.loop_worktree {
-        crate::git::top(&dir)?;
-        Some(worktree::LoopWorktree::own(&dir)?)
-    } else {
-        None
-    };
+    let mut worker_tree = Some(worktree::WorkerWorktree::own(&dir)?);
     let claim = ClaimArgs {
         lane: worker.lane,
         launch: Some(worker.launch.clone()),
@@ -1266,7 +1272,15 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         reap: worker.reap,
         direct: worker.direct,
     };
-    if !take(ctx, claim, Error::unfinal, &mut loop_worktree).await? {
+    if !take(
+        ctx,
+        claim,
+        Error::unfinal,
+        &mut worker_tree,
+        worker.loop_worktree,
+    )
+    .await?
+    {
         return Ok(());
     }
     let file = ClaimFile::held(&dir, &worker.launch)?;
@@ -1279,7 +1293,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let (ran, usage) = match ran {
         Ok(ran) => ran,
         Err(error) => {
-            drop(loop_worktree);
+            drop(worker_tree);
             let stop = Error::Input(format!("the worker's command did not run: {error}"));
             return stopped(&held, stop, None).await;
         }
@@ -1301,7 +1315,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }),
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
         Outcome::Submit(summary) => {
-            return submitted(ctx, &held, summary, usage, loop_worktree).await;
+            return submitted(ctx, &held, summary, usage, worker_tree).await;
         }
         Outcome::Verdict(verdict) => judged(
             &held,
@@ -1314,7 +1328,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         .map(Report::result),
         Outcome::Result(result) => remedied(&held, result, None, usage.clone()).map(Report::result),
     };
-    drop(loop_worktree);
+    drop(worker_tree);
     match report {
         Ok(report) => ctx.answer(&delivered(&held, Signer::Lane, report, Error::unfinal).await?),
         Err(stop) => stopped(&held, stop, usage).await,
@@ -1328,7 +1342,7 @@ async fn submitted(
     held: &Held,
     summary: String,
     usage: Option<types::Usage>,
-    loop_worktree: Option<worktree::LoopWorktree>,
+    worker_tree: Option<worktree::WorkerWorktree>,
 ) -> Result<(), Error> {
     let mut args = SubmitArgs {
         holder: Holder::default(),
@@ -1352,7 +1366,7 @@ async fn submitted(
     };
     // All branch reads and writes are finished. Release the lock before a report
     // makes the card available to another attempt.
-    drop(loop_worktree);
+    drop(worker_tree);
     match ready {
         Ok(ready) => ctx.answer(&sent(held, ready, &args, Error::unfinal).await?),
         Err(Pushing::Stop(stop) | Pushing::Unsure { said: stop, .. }) => {

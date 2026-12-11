@@ -191,15 +191,15 @@ impl<'a> Profile<'a> {
     }
 }
 
-/// A linked worktree shares its checkout's remote configuration. Rebase local URLs
-/// for the worker, whose Git commands run from a different directory.
+/// Read both sets of origin URLs in the configured checkout, where relative paths
+/// and checkout-specific config includes are resolved in the right context.
 struct Origin {
     fetch: Vec<String>,
     push: Vec<String>,
 }
 
 impl Origin {
-    fn read(checkout: &Path) -> Result<Option<Self>, Error> {
+    fn read(checkout: &Path) -> Result<Self, Error> {
         let fetch = git::git(checkout, &["remote", "get-url", "--all", "origin"])?;
         let push = git::git(
             checkout,
@@ -210,9 +210,6 @@ impl Origin {
             // or scp-style address. A path can contain colons after its first slash.
             !Path::new(url).is_absolute() && !url.split('/').next().is_some_and(|s| s.contains(':'))
         };
-        if !fetch.lines().chain(push.lines()).any(relative) {
-            return Ok(None);
-        }
         let root = std::path::absolute(checkout).map_err(|e| Error::io(checkout, e))?;
         let rebase = |urls: &str| {
             urls.lines()
@@ -228,15 +225,33 @@ impl Origin {
                 })
                 .collect::<Result<_, Error>>()
         };
-        Ok(Some(Self {
+        Ok(Self {
             fetch: rebase(&fetch)?,
             push: rebase(&push)?,
-        }))
+        })
     }
 
-    fn set(&self, command: &mut tokio::process::Command, launch: &Id) {
+    fn set(
+        &self,
+        command: &mut tokio::process::Command,
+        worktree: &Path,
+        launch: &Id,
+    ) -> Result<(), Error> {
+        let git_dir = git::path(worktree, &["--git-dir"])?;
+        let git_dir = git_dir
+            .to_str()
+            .ok_or_else(|| Error::Input(format!("Git directory {git_dir:?} is not UTF-8")))?;
+        // Match the exact Git directory, even with a glob character in its name.
+        // The condition excludes other repositories, including nested submodules.
+        let mut condition = String::new();
+        for ch in git_dir.chars() {
+            if matches!(ch, '[' | ']' | '?' | '*' | '\\') {
+                condition.push('\\');
+            }
+            condition.push(ch);
+        }
         // Git reads these as -c options, after GIT_CONFIG_COUNT. Append to any
-        // inherited options so the rebased URLs win even if -c supplied origin.
+        // inherited options so the checkout's effective origin wins in this tree.
         let mut parameters = std::env::var_os("GIT_CONFIG_PARAMETERS").unwrap_or_default();
         let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
         let mut config = |key: &str, value: &str| {
@@ -246,20 +261,22 @@ impl Origin {
             }
             parameters.push(format!("{}={}", quote(key), quote(value)));
         };
-        for (key, urls) in [
-            ("remote.origin.url", &self.fetch),
-            ("remote.origin.pushurl", &self.push),
-        ] {
-            config(key, "");
+        let config_path = format!("{git_dir}/cm-loop-origin");
+        config(&format!("includeIf.gitdir:{condition}.path"), &config_path);
+        let mut local = "[remote \"origin\"]\n".to_owned();
+        for (key, urls) in [("url", &self.fetch), ("pushurl", &self.push)] {
+            local.push_str(&format!("\t{key} =\n"));
             for (i, url) in urls.iter().enumerate() {
-                // Like Git's push_to, use a placeholder so Git applies exactly one
-                // insteadOf rewrite to an already-resolved URL.
+                // Store only placeholders on disk. Git applies one rewrite to them
+                // using the resolved URLs, which stay in the worker's environment.
                 let name = format!("cm-origin-{launch}-{key}-{i}");
-                config(key, &name);
+                local.push_str(&format!("\t{key} = {name}\n"));
                 config(&format!("url.{url}.insteadOf"), &name);
             }
         }
+        fs::write(&config_path, local).map_err(|e| Error::io(Path::new(&config_path), e))?;
         command.env("GIT_CONFIG_PARAMETERS", parameters);
+        Ok(())
     }
 }
 
@@ -268,7 +285,7 @@ struct Ready<'a> {
     worktrees: &'a Path,
     logs: &'a Path,
     profile: Option<Profile<'a>>,
-    origin: Option<Origin>,
+    origin: Origin,
     command: Vec<String>,
 }
 
@@ -300,8 +317,11 @@ impl<'a> Ready<'a> {
         let logs = config
             .and_then(|c| c.logs.as_deref())
             .filter(|p| !p.as_os_str().is_empty());
-        let (Some(command), Some(checkout), Some(worktrees), Some(logs)) =
-            (command, checkout, worktrees, logs)
+        let profile = config.and_then(|c| c.profile.as_deref());
+        let needs_profile = matches!(kit.harness.as_str(), "claude-cli" | "claude-print");
+        let missing_profile = needs_profile && profile.is_none();
+        let (Some(command), Some(checkout), Some(worktrees), Some(logs), false) =
+            (command, checkout, worktrees, logs, missing_profile)
         else {
             let missing = [
                 command
@@ -314,6 +334,7 @@ impl<'a> Ready<'a> {
                     .is_none()
                     .then(|| "no worktrees in settings".to_owned()),
                 logs.is_none().then(|| "no logs in settings".to_owned()),
+                missing_profile.then(|| "no Claude profile in settings".to_owned()),
             ];
             return Err(Error::Input(
                 missing.into_iter().flatten().collect::<Vec<_>>().join(", "),
@@ -321,10 +342,7 @@ impl<'a> Ready<'a> {
         };
         git::top(checkout)?;
         let origin = Origin::read(checkout)?;
-        let profile = config
-            .and_then(|c| c.profile.as_deref())
-            .map(Profile::read)
-            .transpose()?;
+        let profile = profile.map(Profile::read).transpose()?;
         let command = command.iter().map(|arg| fill(arg, kit)).collect();
         Ok(Self {
             checkout,
@@ -399,9 +417,7 @@ impl<'a> Ready<'a> {
         } else {
             command.env_remove("CLAUDE_CONFIG_DIR");
         }
-        if let Some(origin) = &self.origin {
-            origin.set(&mut command, launch);
-        }
+        self.origin.set(&mut command, worktree, launch)?;
         // Dropping Tokio's child handle leaves the process running and lets the runtime
         // reap it if it exits while the loop is still alive. No task waits for a worker.
         drop(command.spawn().map_err(|e| Error::Tool {
@@ -458,8 +474,9 @@ async fn start(
     let worktree = std::path::absolute(&worktree).map_err(|e| Error::io(&worktree, e))?;
     ready.spawn(epoch, lane, card, launch, &worktree)?;
     let profile = ready.profile.as_ref().map(|profile| profile.name);
+    let worktree = worktree.display().to_string();
     ctx.show(
         &serde_json::json!({"lane": lane, "launch": launch, "card": card, "profile": profile, "worktree": worktree}),
-        || format!("lane={lane} launch={launch} card={card} profile={} worktree={}", profile.unwrap_or("-"), worktree.display()),
+        || format!("lane={lane} launch={launch} card={card} profile={} worktree={worktree}", profile.unwrap_or("-")),
     )
 }

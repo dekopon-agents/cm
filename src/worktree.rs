@@ -207,100 +207,197 @@ pub fn ready(dir: &Path, reap: &[String]) -> Result<(), Error> {
     reap.iter().try_for_each(|path| reapable(dir, path))
 }
 
-/// The loop gives each attempt a fresh linked worktree. This lock marks its worktree as
-/// runner-owned and protects its checked-out branch until the worker has finished using it.
-pub(crate) struct LoopWorktree {
-    _lock: File,
+/// Both standalone and loop workers own their worktree until they finish using Git.
+/// A per-branch lock in the common Git directory covers even the time before checkout.
+pub(crate) struct WorkerWorktree {
+    lock: File,
+    lock_path: PathBuf,
+    branch_lock: Option<File>,
 }
 
-impl LoopWorktree {
-    fn lock_path(dir: &Path) -> Result<PathBuf, Error> {
-        let name = [
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "cm-loop-worker",
-        ];
-        let mut path = crate::git::bytes(dir, &name)?;
-        if path.last() == Some(&b'\n') {
-            path.pop();
-        }
-        Ok(PathBuf::from(OsStr::from_bytes(&path)))
-    }
+const WORKER_LOCK: &str = "cm-loop-worker";
 
-    fn lock(file: &File, path: &Path) -> Result<(), Error> {
+impl WorkerWorktree {
+    fn lock(file: &File, path: &Path, what: &str) -> Result<(), Error> {
         file.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => Error::Input(format!(
-                "{}: a loop worker is still using this worktree",
-                path.display()
-            )),
+            TryLockError::WouldBlock => Error::Input(format!("a worker is still using {what}")),
             TryLockError::Error(error) => Error::io(path, error),
         })
     }
 
-    pub(crate) fn own(dir: &Path) -> Result<Self, Error> {
-        let path = Self::lock_path(dir)?;
-        let lock = File::options()
+    fn open(path: &Path) -> Result<File, Error> {
+        File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)
-            .map_err(|e| Error::io(&path, e))?;
-        Self::lock(&lock, &path)?;
-        Ok(Self { _lock: lock })
+            .open(path)
+            .map_err(|e| Error::io(path, e))
     }
 
-    /// After the API assigns the card, free its branch in the previous runner worktree
-    /// if that worker has finished or crashed. Keep its index, files and the branch tip.
-    /// Git still checks for branches in use, including those in manual worktrees.
-    pub(crate) fn check_out(&self, dir: &Path, file: &ClaimFile) -> Result<(), Error> {
+    pub(crate) fn own(dir: &Path) -> Result<Self, Error> {
+        crate::git::top(dir)?;
+        let lock_path = crate::git::path(dir, &["--git-path", WORKER_LOCK])?;
+        let lock = Self::open(&lock_path)?;
+        Self::lock(&lock, &lock_path, &format!("worktree {}", dir.display()))?;
+        Ok(Self {
+            lock,
+            lock_path,
+            branch_lock: None,
+        })
+    }
+
+    /// Record which branch cm is putting here before checkout, so a crash during
+    /// setup still leaves a reservation that another loop attempt can identify.
+    pub(crate) fn reserve(&mut self, dir: &Path, file: &ClaimFile) -> Result<(), Error> {
         if let Place::Branch(target) = file.place()? {
-            let list = crate::git::bytes(dir, &["worktree", "list", "--porcelain", "-z"])?;
-            let branch = format!("branch refs/heads/{}", target.branch);
-            for entry in list
-                .split(|byte| *byte == 0)
-                .collect::<Vec<_>>()
-                .split(|line| line.is_empty())
+            let branch = &target.branch;
+            let common = crate::git::path(dir, &["--git-common-dir"])?;
+            let locks = common.join("cm-worker-branches");
+            std::fs::create_dir_all(&locks).map_err(|e| Error::io(&locks, e))?;
+            let path = locks.join(crate::git::sha256(branch.as_bytes()));
+            let lock = Self::open(&path)?;
+            Self::lock(&lock, &path, &format!("branch {branch}"))?;
+            self.branch_lock = Some(lock);
+            self.lock
+                .set_len(0)
+                .and_then(|()| self.lock.write_all(branch.as_bytes()))
+                .map_err(|e| Error::io(&self.lock_path, e))?;
+        }
+        Ok(())
+    }
+
+    /// Only loop launches take a branch from another worktree. Keep Git's checks
+    /// for manual worktrees. For an ended worker, leave the checkout and edits intact.
+    pub(crate) fn handoff(&self, dir: &Path, file: &ClaimFile) -> Result<(), Error> {
+        let Place::Branch(target) = file.place()? else {
+            return Ok(());
+        };
+        let branch = &target.branch;
+        let full = format!("refs/heads/{branch}");
+        if !holds(dir, &["show-ref", "--verify", "--quiet", &full])? {
+            return Ok(());
+        }
+        let here = dir.canonicalize().map_err(|e| Error::io(dir, e))?;
+        let list = crate::git::bytes(dir, &["worktree", "list", "--porcelain", "-z"])?;
+        let attached = format!("branch {full}");
+        for entry in list
+            .split(|byte| *byte == 0)
+            .collect::<Vec<_>>()
+            .split(|line| line.is_empty())
+        {
+            if let [first, rest @ ..] = entry
+                && (rest.contains(&attached.as_bytes()) || rest.contains(&b"detached".as_slice()))
+                && !rest.iter().any(|line| line.starts_with(b"prunable"))
+                && let Some(path) = first.strip_prefix(b"worktree ")
             {
-                if let [first, rest @ ..] = entry
-                    && rest.contains(&branch.as_bytes())
-                    && let Some(path) = first.strip_prefix(b"worktree ")
-                {
-                    let old = Path::new(OsStr::from_bytes(path));
-                    if old != dir {
-                        Self::free_branch(old, &target.branch)?;
-                    }
+                let old = Path::new(OsStr::from_bytes(path));
+                if old != here {
+                    Self::free_branch(old, branch, &full)?;
                 }
             }
         }
-        check_out(dir, file)
+        Ok(())
     }
 
-    fn free_branch(dir: &Path, branch: &str) -> Result<(), Error> {
-        let path = Self::lock_path(dir)?;
-        let lock = match File::options().read(true).write(true).open(&path) {
-            Ok(lock) => lock,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(Error::io(&path, error)),
+    fn free_branch(dir: &Path, branch: &str, full: &str) -> Result<(), Error> {
+        let git_dir = crate::git::path(dir, &["--git-dir"])?;
+        let path = git_dir.join(WORKER_LOCK);
+        let Some(mut lock) = present(&path, |path| {
+            File::options().read(true).write(true).open(path)
+        })?
+        else {
+            return Ok(());
         };
-        Self::lock(&lock, &path)?;
-        // Recheck under the lock. Another claimant may have freed the branch while
-        // this worker was reading the worktree list.
+        // A detached HEAD can still reserve a branch. Check before taking the
+        // lock so an unrelated worker in a detached worktree does not block setup.
+        if BranchUse::read(dir, &git_dir, branch, full)?.is_empty() {
+            return Ok(());
+        }
+        Self::lock(&lock, &path, &format!("worktree {}", dir.display()))?;
+        let mut owner = String::new();
+        lock.read_to_string(&mut owner)
+            .map_err(|e| Error::io(&path, e))?;
+        if owner.is_empty() {
+            // Existing loop worktrees used an empty lock file. Their laid-out
+            // claim, when present, identifies the branch they were working on.
+            let file = match ClaimFile::read(dir) {
+                Ok(file) => file,
+                Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            if let Place::Branch(target) = file.place()? {
+                owner = target.branch.clone();
+            }
+        }
+        if owner == branch {
+            for used in BranchUse::read(dir, &git_dir, branch, full)? {
+                used.free(dir)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn present<T>(
+    path: &Path,
+    read: impl FnOnce(&Path) -> std::io::Result<T>,
+) -> Result<Option<T>, Error> {
+    match read(path) {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::io(path, error)),
+    }
+}
+
+enum BranchUse {
+    Rebase,
+    Bisect,
+    Attached,
+}
+
+impl BranchUse {
+    fn read(dir: &Path, git_dir: &Path, branch: &str, full: &str) -> Result<Vec<Self>, Error> {
+        let mut uses = Vec::new();
+        let matches = |name: &str, expected: &str| -> Result<bool, Error> {
+            let state = present(&git_dir.join(name), |path| std::fs::read(path))?;
+            Ok(state.is_some_and(|state| {
+                state.strip_suffix(b"\n").unwrap_or(&state) == expected.as_bytes()
+            }))
+        };
+        if matches("rebase-merge/head-name", full)? || matches("rebase-apply/head-name", full)? {
+            uses.push(Self::Rebase);
+        }
+        if matches("BISECT_START", branch)? {
+            uses.push(Self::Bisect);
+        }
         if git(dir, &["branch", "--show-current"])? == branch {
-            let head = crate::git::head(dir)?;
-            git(
-                dir,
+            uses.push(Self::Attached);
+        }
+        Ok(uses)
+    }
+
+    fn free(self, dir: &Path) -> Result<(), Error> {
+        let head;
+        let args: &[&str] = match self {
+            // Quit with the same HEAD and index. Aborting a rebase or resetting
+            // the bisect to its starting branch would change the old checkout.
+            Self::Rebase => &["rebase", "--quit"],
+            Self::Bisect => &["bisect", "reset", "HEAD"],
+            Self::Attached => {
+                head = crate::git::head(dir)?;
                 &[
                     "update-ref",
                     "--no-deref",
                     "HEAD",
                     head.as_str(),
                     head.as_str(),
-                ],
-            )?;
-        }
-        Ok(())
+                ]
+            }
+        };
+        git(dir, args).map(drop)
     }
 }
 
