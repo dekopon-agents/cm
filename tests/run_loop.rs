@@ -1094,6 +1094,31 @@ fn interrupt_during_demand_exits_at_the_next_duty_boundary() {
     assert_eq!(api.requests().len(), 1);
 }
 
+#[test]
+fn interrupt_during_events_reports_the_read_failure_before_exiting() {
+    let rig = Rig::new();
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+    let (release, held) = mpsc::channel();
+    let api = StandIn::start(move |req, _| {
+        if req.path.split('?').next() == Some(EVENTS) {
+            held.recv_timeout(WAIT).unwrap();
+            return (503, problem("store", "events unavailable"));
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, EVENTS, 1);
+    runner.interrupt();
+    release.send(()).unwrap();
+    let out = runner.finish();
+    let (_, stderr) = text(&out);
+    assert_eq!(
+        stderr,
+        "cm run: demand: the events could not be read: the API failed: store: events unavailable\n"
+    );
+    assert_eq!(api.requests().len(), 2);
+}
+
 #[derive(Clone, Copy)]
 enum StartReply {
     Started,
