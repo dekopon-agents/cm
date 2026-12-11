@@ -324,6 +324,8 @@ impl<'a> Ready<'a> {
             .process_group(0);
         if let Some(profile) = &self.profile {
             command.env("CLAUDE_CONFIG_DIR", &profile.path);
+        } else {
+            command.env_remove("CLAUDE_CONFIG_DIR");
         }
         // Dropping Tokio's child handle leaves the process running and lets the runtime
         // reap it if it exits while the loop is still alive. No task waits for a worker.

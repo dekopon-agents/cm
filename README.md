@@ -34,6 +34,7 @@ logs = "/path/to/logs"
 
 Paths can be relative to the runner's working directory. Lanes with a `claude`, `claude-code`
 or `claude-p` harness also take a `profile` that names an existing `~/.claude-<profile>`
-directory. Each confirmed start gets a detached worktree and a log named after its launch.
+directory. Only that lane's worker receives the profile through `CLAUDE_CONFIG_DIR`.
+Each confirmed start gets a detached worktree and a log named after its launch.
 Ctrl-C lets an in-flight start finish through its API retries and launches its worker if
 confirmed. Workers already launched finish independently.

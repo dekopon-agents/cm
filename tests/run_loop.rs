@@ -489,7 +489,9 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
             lane("build", &["card-1"], 1, 0),
         ])
         .serve();
-    let runner = rig.run(&api, "60");
+    let mut command = rig.cmd(&api);
+    command.env("CLAUDE_CONFIG_DIR", rig.path("home/.claude-parent"));
+    let runner = rig.run_with(command, "60");
     calls(&api, "/asks", 2);
     let out = runner.stop();
     let (stdout, stderr) = text(&out);
@@ -705,6 +707,24 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
 }
 
 #[test]
+fn an_unreadable_settings_file_blocks_starts_until_it_is_repaired() {
+    let rig = Rig::new();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings("[harnesses\n");
+    let mut api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+    api.copy_age = None;
+    let api = api.serve();
+    let runner = rig.run(&api, "2");
+    calls(&api, "/v1/copies", 1);
+    assert!(requests(&api, "/starts").is_empty());
+    rig.settings(&settings);
+    calls(&api, "/asks", 1);
+    let out = runner.stop();
+    assert!(text(&out).1.contains("settings: settings.toml"));
+    assert_eq!(requests(&api, "/starts").len(), 1);
+}
+
+#[test]
 fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
     let rig = Rig::new();
     let mut api = rig.basic(Vec::new());
@@ -776,6 +796,7 @@ fn interrupt_during_demand_exits_at_the_next_duty_boundary() {
 #[derive(Clone, Copy)]
 enum Reply {
     Started,
+    WrongLaunch,
     Lost,
     Refused,
     Retry,
@@ -809,6 +830,9 @@ fn interrupt_pending_start_with(
                     return Some((409, problem("nothing_claimable", "final refusal")));
                 }
                 Reply::Retry => return Some((503, problem("store", "try again"))),
+                Reply::WrongLaunch => {
+                    return Some((200, json!({"lane": "build", "launch": "other"}).to_string()));
+                }
                 Reply::Started => {}
             }
         }
@@ -891,6 +915,22 @@ fn interrupt_logs_a_final_refusal_and_spawns_no_worker() {
             && line.contains("refused nothing_claimable: final refusal")),
         "{stderr}"
     );
+}
+
+#[test]
+fn interrupt_rejects_a_started_reply_for_another_launch() {
+    let rig = Rig::new();
+    let (api, out) = interrupt_pending_start(&rig, Reply::WrongLaunch);
+    let starts = requests(&api, "/starts");
+    assert_eq!(starts.len(), 1);
+    let body = starts[0].json();
+    let launch = body["launch"].as_str().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(requests(&api, "/claims").is_empty());
+    assert!(stdout.is_empty() && !rig.path("trees").exists());
+    assert!(stderr.contains(&format!(
+        "confirmed launch other on lane build, expected {launch}"
+    )));
 }
 
 #[test]
