@@ -178,20 +178,22 @@ fn usage(line: &[u8]) -> Option<Usage> {
 /// null keys.
 pub fn schema(kind: CardKind) -> serde_json::Value {
     let text = |what: &str| serde_json::json!({"type": ["string", "null"], "description": what});
-    let (properties, required) = match kind {
+    let (properties, required): (_, &[&str]) = match kind {
         CardKind::Work => (
             serde_json::json!({
                 "summary": text("What changed and how it was tested, for the repository's readers: the commit message, and the pull request's title (its first line) and body. Never a cmrn: reference. Null with an ask."),
                 "ask": text("A question only a person can answer, in place of a summary. Null with a summary."),
+                "adopt": {"type": ["array", "null"], "items": {"type": "string"},
+                    "description": "Template, rule or skill files the submission makes the accepted revisions, each as <kind>/<id>=<path>. For direct claims only. Null when unused."},
             }),
-            ["summary", "ask"],
+            &["summary", "ask", "adopt"],
         ),
         CardKind::Bug => (
             serde_json::json!({
                 "result": {"type": ["string", "null"], "enum": ["resume", "replace", "none", null]},
                 "ask": text("A question only a person can answer, in place of a result. Null with a result."),
             }),
-            ["result", "ask"],
+            &["result", "ask"],
         ),
         CardKind::Preflight | CardKind::Review | CardKind::Ship => (
             serde_json::json!({
@@ -199,19 +201,21 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
                 "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                     "required": ["row", "text"], "properties": {"row": {"type": "string"}, "text": {"type": "string"}}}},
             }),
-            ["verdict", "findings"],
+            &["verdict", "findings"],
         ),
     };
     serde_json::json!({"type": "object", "additionalProperties": false,
         "required": required, "properties": properties})
 }
 
-/// A work card's result: exactly one of the two.
+/// A work card's result: a summary with optional adoptions, or an ask.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Worked {
     summary: Option<String>,
     ask: Option<String>,
+    #[serde(default)]
+    adopt: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -242,7 +246,10 @@ pub enum Outcome {
     /// Nothing the card's kind takes: the claim is given back with this note.
     Release(String),
     Ask(String),
-    Submit(String),
+    Submit {
+        summary: String,
+        adopt: Vec<String>,
+    },
     Verdict(Judged),
     Result(Option<RemedyWord>),
 }
@@ -264,9 +271,19 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
         |pair: &str| Outcome::Release(format!("{RESULT} sets both of {pair}, or neither"));
     match kind {
         CardKind::Work => match crate::strict::from_slice(&text) {
-            Ok(Worked { summary, ask }) => match (summary, ask) {
-                (Some(summary), None) => Outcome::Submit(summary),
-                (None, Some(ask)) => Outcome::Ask(ask),
+            Ok(Worked {
+                summary,
+                ask,
+                adopt,
+            }) => match (summary, ask) {
+                (Some(summary), None) => Outcome::Submit {
+                    summary,
+                    adopt: adopt.unwrap_or_default(),
+                },
+                (None, Some(ask)) if adopt.is_none_or(|entries| entries.is_empty()) => {
+                    Outcome::Ask(ask)
+                }
+                (None, Some(_)) => Outcome::Release(format!("{RESULT} sets adopt with an ask")),
                 _ => neither("summary and ask"),
             },
             Err(e) => unmatched(e),
