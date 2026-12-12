@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
-use super::{Mode, reviews, wanted};
+use super::{DEFAULT_CEILING, Mode, reviews, stamp, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -56,6 +56,7 @@ pub(super) async fn run(
     let every = Duration::from_secs(every);
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
+        eprintln!("cm run: pass at {}", stamp(tokens::now()));
         if let Err(error) =
             tokens::read_key(key).and_then(|key| tokens::renew(&key, epoch, 6 * 3600))
         {
@@ -91,7 +92,7 @@ pub(super) async fn run(
             break;
         }
         let pass = Pass {
-            config,
+            config: config.as_ref(),
             interrupt: &mut interrupt,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
@@ -103,7 +104,7 @@ pub(super) async fn run(
 }
 
 pub(super) struct Pass<'a> {
-    config: Option<Config>,
+    config: Option<&'a Config>,
     interrupt: &'a mut Interrupt,
 }
 
@@ -135,19 +136,31 @@ impl Pass<'_> {
         events: &[types::Logged],
         now: u64,
     ) {
-        let Some(config) = &self.config else {
+        let Some(config) = self.config else {
             return;
         };
         let mut planned = Vec::new();
         for row in lanes {
-            let Some(cards) = wanted(row, Some(events), now).filter(|cards| !cards.is_empty())
-            else {
+            let lane = row.lane.as_str();
+            let (Some(cards), Some(capacity_left)) = (
+                wanted(row, Some(events), now, config.runner.run.ceiling),
+                row.capacity_left,
+            ) else {
                 continue;
             };
+            if cards.is_empty() {
+                if !row.claimable.is_empty() {
+                    eprintln!(
+                        "cm run: hold: {lane} claimable={} capacity_left={capacity_left} starts_pending={} (capacity or hourly ceiling)",
+                        row.claimable.len(),
+                        row.starts_pending,
+                    );
+                }
+                continue;
+            }
             if self.interrupt.wait(Duration::ZERO).await {
                 return;
             }
-            let lane = row.lane.as_str();
             let ready = match Ready::lane(config, lane) {
                 Ok(ready) => ready,
                 Err(error) => {
@@ -189,11 +202,11 @@ impl Pass<'_> {
                 eprintln!("cm run: {account} has no weekly gauge for {lane}");
                 continue;
             };
-            if gauge.held() {
-                continue;
-            }
             let until = config.push_through.get(&account.to_string());
             for card in *cards {
+                if gauge.held() {
+                    break;
+                }
                 if self.interrupt.wait(Duration::ZERO).await {
                     return;
                 }
@@ -239,9 +252,9 @@ impl Pass<'_> {
                 if let Err(error) = started {
                     eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
                 }
-                if gauge.held() {
-                    break;
-                }
+            }
+            if gauge.held() {
+                eprintln!("cm run: hold: {lane}: {account} gauge held");
             }
         }
     }
@@ -251,12 +264,41 @@ impl Pass<'_> {
 #[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(default)]
+    run: RunSettings,
+    #[serde(default)]
     harnesses: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     lanes: BTreeMap<String, Lane>,
     #[serde(default)]
     push_through: Vec<toml::Value>,
     repositories: Option<BTreeMap<String, toml::Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RunSettings {
+    #[serde(deserialize_with = "read_ceiling")]
+    ceiling: usize,
+}
+
+impl Default for RunSettings {
+    fn default() -> Self {
+        Self {
+            ceiling: DEFAULT_CEILING,
+        }
+    }
+}
+
+fn read_ceiling<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let value = toml::Value::deserialize(deserializer)?;
+    let integer = value
+        .as_integer()
+        .ok_or_else(|| serde::de::Error::custom("run.ceiling must be a non-negative integer"))?;
+    usize::try_from(integer).map_err(|error| {
+        serde::de::Error::custom(format_args!(
+            "run.ceiling must be a non-negative integer: {error}"
+        ))
+    })
 }
 
 impl Settings {
