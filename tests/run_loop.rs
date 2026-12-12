@@ -913,14 +913,22 @@ fn missed_claims_file_a_fault_before_another_start() {
     let rig = Rig::new();
     let mut api = rig.basic(vec![lane("build", &["card-1"], 2, 0)]);
     api.demand["lanes"][0]["starts_unclaimed"] = json!(3);
-    for seq in 2..5 {
+    api.events.push(
+        json!({"seq": 2, "at": rig.now - 1800, "actor": "run", "verb": "file",
+        "event": {"verb": "file", "filing": {"kind": "fault", "lane": "build"},
+            "reason": "an old fault"}, "opened": ["bug-fault"]}),
+    );
+    for seq in 3..6 {
         api.events.push(start_event(seq, "build", rig.now - 600));
     }
     let api = api.serve();
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
     let stderr = text(&runner.stop()).1;
-    assert!(stderr.contains("build held (fault:"), "{stderr}");
+    assert!(
+        stderr.contains("build held (fault: 3 starts in a row on build made no claim"),
+        "{stderr}"
+    );
     assert!(requests(&api, "/starts").is_empty());
     let faults = requests(&api, "/faults");
     assert_eq!(faults.len(), 1);
@@ -930,6 +938,86 @@ fn missed_claims_file_a_fault_before_another_start() {
             .unwrap()
             .contains("within ten minutes")
     );
+}
+
+#[test]
+fn a_repaired_lane_starts_on_the_first_pass_with_the_old_miss_count() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["ready"], 2, 0)]);
+    api.demand["lanes"][0]["starts_unclaimed"] = json!(3);
+    for seq in 2..5 {
+        api.events.push(start_event(seq, "build", rig.now - 7200));
+    }
+    api.events.push(
+        json!({"seq": 5, "at": rig.now - 6000, "actor": "run", "verb": "file",
+        "event": {"verb": "file", "filing": {"kind": "fault", "lane": "BUILD"},
+            "reason": "an old fault"}, "opened": ["bug-fault"]}),
+    );
+    api.events
+        .push(release_event(6, rig.now - 60, "unrelated", 1));
+    let api = api.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/starts").len(), 1, "{stderr}");
+    assert_eq!(calls(&api, "/asks", 1).len(), 1);
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "ready");
+    assert!(requests(&api, "/faults").is_empty());
+    assert!(!stderr.contains("old fault"), "{stderr}");
+}
+
+#[test]
+fn a_ship_only_epoch_still_files_a_new_lane_fault() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("ship", &["gate-1"], 1, 0)]);
+    for seq in 2..5 {
+        api.events.push(start_event(seq, "ship", rig.now - 601));
+    }
+    let api = api.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/faults").len(), 1, "{stderr}");
+    assert!(stderr.contains("ship held (fault: 3 starts in a row on ship"));
+    assert!(requests(&api, "/starts").is_empty());
+    assert!(requests(&api, "/stalls").is_empty());
+}
+
+#[test]
+fn a_failed_fault_filing_keeps_all_newly_faulted_lanes_held_until_retry() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("other", "codex-exec", "model-a", "high"),
+    ]);
+    let mut api = rig.basic(vec![
+        lane("build", &["first"], 1, 0),
+        lane("other", &["second"], 1, 0),
+    ]);
+    for lane in ["build", "other"] {
+        for _ in 0..3 {
+            api.events.push(start_event(
+                api.events.len() as u64 + 1,
+                lane,
+                rig.now - 601,
+            ));
+        }
+    }
+    let failed = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/build/faults") && !failed.replace(true) {
+            return (503, problem("store", "fault filing failed"));
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/build/faults").len(), 2, "{stderr}");
+    assert_eq!(requests(&api, "/other/faults").len(), 1, "{stderr}");
+    assert!(requests(&api, "/starts").is_empty(), "{stderr}");
+    assert!(stderr.contains("fault filing failed"), "{stderr}");
+    assert_eq!(stderr.matches("other held (fault:").count(), 1, "{stderr}");
 }
 
 #[test]
@@ -1730,34 +1818,79 @@ fn a_two_start_ceiling_reserves_slots_and_reloads_on_the_next_pass() {
 
 #[test]
 fn a_malformed_ceiling_holds_just_its_lane_until_repaired() {
-    let rig = Rig::new();
-    rig.configure(&[
-        ("build", "codex-exec", "model-a", "high"),
-        ("other", "codex-exec", "model-a", "high"),
-    ]);
-    let settings = |value| {
-        default_harnesses() + &rig.lane_settings("build", value) + &rig.lane_settings("other", "")
-    };
-    rig.settings(&settings("ceiling ="));
-    let api = rig
-        .basic(vec![
-            lane("build", &["held"], 1, 0),
-            lane("other", &["ready"], 1, 0),
-        ])
-        .serve();
-    let runner = rig.run(&api, "1");
-    calls(&api, "/asks", 1);
-    let starts = requests(&api, "/starts");
-    assert_eq!(starts.len(), 1);
-    assert!(starts[0].path.ends_with("/other/starts"));
-    rig.settings(&settings("ceiling = 2"));
-    calls(&api, "/asks", 2);
-    let stderr = text(&runner.stop()).1;
-    assert!(
-        stderr.contains("build held (fault: ceiling on line"),
-        "{stderr}"
-    );
-    assert!(requests(&api, "/starts")[1].path.ends_with("/build/starts"));
+    for value in ["ceiling =", "ceiling 2", "ceiling: 2"] {
+        let rig = Rig::new();
+        rig.configure(&[
+            ("build", "codex-exec", "model-a", "high"),
+            ("other", "codex-exec", "model-a", "high"),
+        ]);
+        let settings = |value| {
+            default_harnesses()
+                + &rig.lane_settings("build", value)
+                + &rig.lane_settings("other", "")
+        };
+        rig.settings(&settings(value));
+        let api = rig
+            .basic(vec![
+                lane("build", &["held"], 1, 0),
+                lane("other", &["ready"], 1, 0),
+            ])
+            .serve();
+        let runner = rig.run(&api, "1");
+        calls(&api, "/asks", 1);
+        let starts = requests(&api, "/starts");
+        assert_eq!(starts.len(), 1);
+        assert!(starts[0].path.ends_with("/other/starts"));
+        rig.settings(&settings("ceiling = 2"));
+        calls(&api, "/asks", 2);
+        let stderr = text(&runner.stop()).1;
+        assert!(
+            stderr.contains("build held (fault: ceiling on line"),
+            "{stderr}"
+        );
+        assert!(requests(&api, "/starts")[1].path.ends_with("/build/starts"));
+    }
+}
+
+#[test]
+fn shared_read_and_configuration_faults_name_all_affected_lanes_once() {
+    for operation in ["events", "board", "configuration"] {
+        let rig = Rig::new();
+        if operation == "configuration" {
+            rig.settings("[harnesses");
+        }
+        let api = rig.basic(vec![
+            lane("build", &["first"], 1, 0),
+            lane("review", &["second"], 1, 0),
+            lane("triage", &["third"], 1, 0),
+        ]);
+        let api = StandIn::start(move |req, _| {
+            if (operation == "events" && req.path == EVENTS)
+                || (operation == "board" && req.path == BOARD)
+            {
+                return (503, problem("store", "shared read failed"));
+            }
+            api.answer(req)
+        });
+        let runner = rig.run(&api, "1");
+        calls(&api, "/health", 2);
+        let stderr = text(&runner.stop()).1;
+        let holds: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains("held (fault:"))
+            .collect();
+        assert_eq!(holds.len(), 1, "{operation}: {stderr}");
+        assert!(holds[0].contains("lanes build, review, triage"), "{stderr}");
+        assert!(
+            holds[0].contains(match operation {
+                "configuration" => "settings",
+                _ => "shared read failed",
+            }),
+            "{stderr}"
+        );
+        assert!(requests(&api, "/starts").is_empty());
+        assert!(requests(&api, "/stalls").is_empty());
+    }
 }
 
 #[test]

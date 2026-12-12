@@ -152,7 +152,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     };
     let unread = |why: &String| Error::Input(format!("the events could not be read: {why}"));
     let lanes = demand.as_ref().map_or(&[][..], |d| d.lanes.as_slice());
-    let mut faulted: Vec<String> = Vec::new();
+    let mut faulted = Vec::new();
     match (&demand, &events) {
         (None, _) => {
             if let Mode::Loop(pass) = &mut mode {
@@ -206,7 +206,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     if let Mode::Once { checkout, no_ship } = mode {
         let ship = lanes.iter().find(|l| same(&l.lane, SHIP));
         let room = ship.is_some_and(|l| l.capacity_left.unwrap_or(0) >= 1)
-            && !faulted.iter().any(|l| same(l, SHIP));
+            && !faulted.iter().any(|fault| same(&fault.lane, SHIP));
         match (no_ship, checkout, &demand, ship) {
             (true, _, _, _) => {}
             (false, None, _, _) => println!("no --checkout: the pass works no script lane"),
@@ -321,8 +321,25 @@ fn alone<T>(what: &str, sent: Result<T, Error>) -> Result<Option<T>, Error> {
     }
 }
 
-fn fault_reason(lane: &str) -> String {
-    format!("{DEAD} starts in a row on {lane} made no claim within ten minutes")
+struct LaneFault {
+    lane: String,
+    reason: String,
+}
+
+fn last_fault<'a>(events: &'a [types::Logged], lane: &str) -> Option<(usize, &'a str)> {
+    events
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, row)| match &row.event {
+            Some(types::EventView::FileView(file))
+                if matches!(&file.filing,
+                    types::FilingView::FaultFiling(fault) if same(&fault.lane, lane)) =>
+            {
+                Some((index, file.reason.as_str()))
+            }
+            _ => None,
+        })
 }
 
 /// Duty 3, from the events alone: after the lane's newest fault, its starts newest first. A
@@ -335,7 +352,7 @@ async fn faults(
     lanes: &[types::LaneDemand],
     events: &[types::Logged],
     now: u64,
-    faulted: &mut Vec<String>,
+    faulted: &mut Vec<LaneFault>,
 ) -> Result<(), Error> {
     let claimed: Vec<&str> = events
         .iter()
@@ -344,17 +361,14 @@ async fn faults(
             _ => None,
         })
         .collect();
+    let first_new = faulted.len();
     for lane in lanes.iter().filter(|l| l.capacity_left.is_some()) {
-        if faulted.iter().any(|name| same(name, &lane.lane)) {
+        let lane = &lane.lane;
+        if faulted.iter().any(|fault| same(&fault.lane, lane)) {
             continue;
         }
-        let since = events.iter().rposition(|e| match &e.event {
-            Some(types::EventView::FileView(file)) => matches!(&file.filing,
-                types::FilingView::FaultFiling(f) if same(&f.lane, &lane.lane)),
-            _ => false,
-        });
-        let after = &events[since.map_or(0, |at| at + 1)..];
-        let unclaimed = started_on(after, &lane.lane)
+        let after = &events[last_fault(events, lane).map_or(0, |(index, _)| index + 1)..];
+        let unclaimed = started_on(after, lane)
             .rev()
             .take_while(|e| {
                 let launch = e.launch.as_deref().unwrap_or_default();
@@ -365,18 +379,24 @@ async fn faults(
         if unclaimed < DEAD {
             continue;
         }
+        faulted.push(LaneFault {
+            lane: lane.clone(),
+            reason: format!("{DEAD} starts in a row on {lane} made no claim within ten minutes"),
+        });
+    }
+    // Hold all lanes whose faults we found, even if a filing fails halfway through.
+    for LaneFault { lane, reason } in &faulted[first_new..] {
         let body = types::Reason {
-            reason: fault_reason(&lane.lane),
+            reason: reason.clone(),
         };
-        faulted.push(lane.lane.clone());
         let sent = call!(
             with(epoch, "run")?,
             report_fault,
             epoch.as_str(),
-            &lane.lane,
+            lane,
             &body
         );
-        if let Some(written) = alone(&format!("the fault on {}", lane.lane), sent)? {
+        if let Some(written) = alone(&format!("the fault on {lane}"), sent)? {
             ctx.answer(&written)?;
         }
     }
@@ -395,7 +415,7 @@ async fn stalls(
     epoch: &Id,
     lanes: &[types::LaneDemand],
     events: &[types::Logged],
-    faulted: &[String],
+    faulted: &[LaneFault],
     now: u64,
 ) -> Result<(), Error> {
     let newest = wait::newest_write(events);
@@ -409,9 +429,9 @@ async fn stalls(
             _ => None,
         })
         .collect();
-    let worked = lanes
-        .iter()
-        .filter(|l| l.capacity_left.is_some() && !faulted.iter().any(|f| same(f, &l.lane)));
+    let worked = lanes.iter().filter(|l| {
+        l.capacity_left.is_some() && !faulted.iter().any(|fault| same(&fault.lane, &l.lane))
+    });
     let history = History::read(events);
     for lane in worked {
         let (pending, _) = candidates(lane, history.pending(events, lane, now));

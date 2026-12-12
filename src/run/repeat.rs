@@ -14,8 +14,8 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::history::{Budget, History};
-use super::wait::{Hold, Wait, Waiting, Waits};
-use super::{CEILING, DEAD, Mode, candidates, model};
+use super::wait::{Hold, SharedFault, Wait, Waiting, Waits};
+use super::{CEILING, LaneFault, Mode, candidates, last_fault, model};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -113,11 +113,43 @@ impl Config {
     }
 }
 
-#[derive(Default)]
 struct Decisions<'a> {
+    row: &'a types::LaneDemand,
     pending: usize,
     hold: Option<Hold>,
     in_flight: BTreeSet<&'a str>,
+}
+
+impl<'a> Decisions<'a> {
+    fn for_demand(
+        lanes: &'a [types::LaneDemand],
+        mut pending: impl FnMut(&types::LaneDemand) -> usize,
+    ) -> impl Iterator<Item = Self> {
+        lanes
+            .iter()
+            .filter(|row| row.capacity_left.is_some())
+            .map(move |row| Self {
+                row,
+                pending: pending(row),
+                hold: None,
+                in_flight: BTreeSet::new(),
+            })
+    }
+
+    fn waiting(&self) -> impl Iterator<Item = Waiting<'_>> {
+        let (pending, _) = candidates(self.row, self.pending);
+        self.row.claimable.iter().map(move |card| Waiting {
+            lane: &self.row.lane,
+            card,
+            wait: if self.in_flight.contains(card.as_str()) || pending.contains(card) {
+                Wait::InFlight
+            } else if let Some(hold) = &self.hold {
+                Wait::Held(hold)
+            } else {
+                Wait::Unexplained
+            },
+        })
+    }
 }
 
 struct PlannedLane<'a, 'c, 'd> {
@@ -141,19 +173,18 @@ impl Pass<'_> {
     }
 
     pub(super) fn events_unread(&mut self, lanes: &[types::LaneDemand], why: &str, now: u64) {
-        let holds: Vec<_> = lanes
+        let hold = Hold::shared_fault(SharedFault::Events, why.to_owned());
+        let waiting = lanes
             .iter()
-            .filter(|lane| model(lane))
-            .map(|lane| (lane, Hold::fault(&lane.lane, why.to_owned())))
-            .collect();
-        let waiting = holds.iter().flat_map(|(lane, hold)| {
-            let (pending, _) = candidates(lane, lane.starts_pending as usize);
-            lane.claimable[pending.len()..].iter().map(|card| Waiting {
-                lane: &lane.lane,
-                card,
-                wait: Wait::Held(hold),
-            })
-        });
+            .filter(|lane| lane.capacity_left.is_some())
+            .flat_map(|lane| {
+                let (pending, _) = candidates(lane, lane.starts_pending as usize);
+                lane.claimable[pending.len()..].iter().map(|card| Waiting {
+                    lane: &lane.lane,
+                    card,
+                    wait: Wait::Held(&hold),
+                })
+            });
         self.waits
             .observe(waiting, None, Instant::now(), now, |line| {
                 eprintln!("{line}")
@@ -169,19 +200,9 @@ impl Pass<'_> {
         now: u64,
     ) -> Result<(), Error> {
         let mut history = History::read(&events.entries);
-        let mut decisions: Vec<_> = lanes
-            .iter()
-            .filter(|lane| model(lane))
-            .map(|lane| {
-                (
-                    lane,
-                    Decisions {
-                        pending: history.pending(&events.entries, lane, now),
-                        ..Decisions::default()
-                    },
-                )
-            })
-            .collect();
+        let mut decisions: Vec<_> =
+            Decisions::for_demand(lanes, |lane| history.pending(&events.entries, lane, now))
+                .collect();
 
         if !decisions.is_empty() {
             let board = async { call!(with(epoch, "read")?, get_board, epoch.as_str()) }.await;
@@ -194,7 +215,12 @@ impl Pass<'_> {
                         .lanes
                         .into_iter()
                         .filter(|lane| lane.paused)
-                        .map(|lane| lane.lane)
+                        .map(|lane| LaneFault {
+                            reason: last_fault(&events.entries, &lane.lane)
+                                .map_or("lane is paused", |(_, reason)| reason)
+                                .to_owned(),
+                            lane: lane.lane,
+                        })
                         .collect();
                     if let Err(error) =
                         super::faults(ctx, epoch, lanes, &events.entries, now, &mut faulted).await
@@ -212,9 +238,12 @@ impl Pass<'_> {
                     .await;
                 }
                 Err(error) => {
-                    let reason = format!("could not read paused lanes: {error}");
-                    for (lane, decision) in &mut decisions {
-                        decision.hold = Some(Hold::fault(&lane.lane, reason.clone()));
+                    let hold = Hold::shared_fault(
+                        SharedFault::Board,
+                        format!("could not read paused lanes: {error}"),
+                    );
+                    for decision in &mut decisions {
+                        decision.hold = Some(hold.clone());
                     }
                 }
             }
@@ -223,30 +252,9 @@ impl Pass<'_> {
             return Ok(());
         }
 
-        let waiting = decisions.iter().flat_map(|(lane, decision)| {
-            let (pending, _) = candidates(lane, decision.pending);
-            lane.claimable.iter().map(move |card| Waiting {
-                lane: &lane.lane,
-                card,
-                wait: if decision.in_flight.contains(card.as_str()) || pending.contains(card) {
-                    Wait::InFlight
-                } else if let Some(hold) = &decision.hold {
-                    Wait::Held(hold)
-                } else {
-                    Wait::Unexplained
-                },
-            })
-        });
-        let newest_write = events
-            .entries
-            .iter()
-            .filter(|row| row.verb != types::VerbWord::Start)
-            .map(|row| row.seq)
-            .max()
-            .unwrap_or(0);
         let stalls = self.waits.observe(
-            waiting,
-            Some((&events.lineage, newest_write)),
+            decisions.iter().flat_map(Decisions::waiting),
+            Some(events),
             Instant::now(),
             tokens::now(),
             |line| eprintln!("{line}"),
@@ -266,13 +274,14 @@ impl Pass<'_> {
         &mut self,
         ctx: &Ctx,
         epoch: &Id,
-        decisions: &mut [(&'a types::LaneDemand, Decisions<'a>)],
+        decisions: &mut [Decisions<'a>],
         (history, events): (&mut History, &types::Events),
         now: u64,
-        faulted: &[String],
+        faulted: &[LaneFault],
     ) {
         let mut planned = Vec::new();
-        for (row, decision) in decisions {
+        for decision in decisions {
+            let row = decision.row;
             let lane = row.lane.as_str();
             if row.claimable.is_empty() {
                 continue;
@@ -280,35 +289,20 @@ impl Pass<'_> {
             if self.interrupt.wait(Duration::ZERO).await {
                 return;
             }
-            if faulted.iter().any(|name| same(name, lane)) || row.starts_unclaimed as usize >= DEAD
-            {
-                let why = events
-                    .entries
-                    .iter()
-                    .rev()
-                    .find_map(|row| match &row.event {
-                        Some(types::EventView::FileView(file))
-                            if matches!(&file.filing,
-                        types::FilingView::FaultFiling(fault) if same(&fault.lane, lane)) =>
-                        {
-                            Some(file.reason.as_str())
-                        }
-                        _ => None,
-                    });
-                decision.hold = Some(Hold::fault(
-                    lane,
-                    match why {
-                        Some(reason) => reason.to_owned(),
-                        None if row.starts_unclaimed as usize >= DEAD => super::fault_reason(lane),
-                        None => "lane is paused".to_owned(),
-                    },
-                ));
+            if let Some(fault) = faulted.iter().find(|fault| same(&fault.lane, lane)) {
+                decision.hold = Some(Hold::fault(lane, fault.reason.clone()));
+                continue;
+            }
+            if !model(row) {
                 continue;
             }
             let config = match &self.config {
                 Ok(config) => config,
                 Err(error) => {
-                    decision.hold = Some(Hold::fault(lane, error.to_string()));
+                    decision.hold = Some(Hold::shared_fault(
+                        SharedFault::Configuration,
+                        error.to_string(),
+                    ));
                     continue;
                 }
             };
@@ -678,14 +672,11 @@ fn ceiling_line(text: &str, offset: usize) -> Option<(String, std::ops::Range<us
 }
 
 fn ceiling_lane(text: &str, start: usize, end: usize) -> Option<String> {
-    let line = &text[start..end];
+    let line = text[start..end].trim_start();
     if !line.contains("ceiling") {
         return None;
     }
-    let key = match line.split_once('=') {
-        Some((key, _)) => key,
-        None => line.split('#').next()?,
-    };
+    let key = line.split_once('=').map_or(line, |(key, _)| key).trim_end();
     let header = text[..start]
         .lines()
         .rev()
@@ -694,13 +685,21 @@ fn ceiling_lane(text: &str, start: usize, end: usize) -> Option<String> {
         .unwrap_or_default();
     // Parse the key in its table's context, so quoted names and dotted keys
     // identify the same lane they would in valid TOML.
-    let key_document = format!("{header}\n{key} = 1");
-    let table = toml::from_str::<toml::Table>(&key_document).ok()?;
-    let (lane, fields) = table.get("lanes")?.as_table()?.iter().next()?;
-    fields
-        .as_table()?
-        .contains_key("ceiling")
-        .then(|| lane.clone())
+    // If a separator is missing or mistyped, also try the leading key on its own.
+    std::iter::once(key)
+        .chain(
+            key.match_indices([' ', '\t', ':', '#'])
+                .map(|(at, _)| &key[..at]),
+        )
+        .find_map(|key| {
+            let key_document = format!("{header}\n{key} = 1");
+            let table = toml::from_str::<toml::Table>(&key_document).ok()?;
+            let (lane, fields) = table.get("lanes")?.as_table()?.iter().next()?;
+            fields
+                .as_table()?
+                .contains_key("ceiling")
+                .then(|| lane.clone())
+        })
 }
 
 struct Profile<'a> {
@@ -974,8 +973,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_claimable_ship_card_without_a_hold_is_due_after_a_day() {
+        let lanes = [
+            types::LaneDemand {
+                lane: "ship".to_owned(),
+                claimable: vec!["gate-1".to_owned()],
+                capacity_left: Some(1),
+                starts_pending: 0,
+                starts_unclaimed: 0,
+            },
+            types::LaneDemand {
+                lane: "owner".to_owned(),
+                claimable: vec!["manual".to_owned()],
+                capacity_left: None,
+                starts_pending: 0,
+                starts_unclaimed: 0,
+            },
+        ];
+        let decisions: Vec<_> = Decisions::for_demand(&lanes, |_| 0).collect();
+        let mut waits = Waits::default();
+        let start = Instant::now();
+        let mut sample = |elapsed| {
+            waits.observe(
+                decisions.iter().flat_map(Decisions::waiting),
+                None,
+                start + Duration::from_secs(elapsed),
+                elapsed,
+                |line| panic!("unexpected hold: {line}"),
+            )
+        };
+        assert!(sample(0).is_empty());
+        assert!(sample(super::super::AGE).is_empty());
+        assert_eq!(sample(super::super::AGE + 1), [("ship", "gate-1", 0)]);
+    }
+
+    #[test]
     fn identifies_bad_ceiling_lines_without_abandoning_other_settings() {
         for line in [
+            "ceiling 2",
+            "ceiling: 2",
+            "'ceiling': 2",
             "ceiling =",
             "ceiling = [",
             "ceiling = 2e",
@@ -996,10 +1033,12 @@ mod tests {
         for text in [
             "lanes.one.ceiling =\n[lanes.two]\nceiling = 4\n",
             "[lanes]\none.ceiling =\n[lanes.two]\nceiling = 4\n",
+            "[lanes]\none.ceiling: 2\n[lanes.two]\nceiling = 4\n",
         ] {
             let settings = parse_settings(text.to_owned()).unwrap();
             assert!(settings.ceiling("one").is_err());
             assert_eq!(settings.ceiling("two").unwrap().get(), 4);
         }
+        assert!(parse_settings("[lanes.one]\nceiling_extra: 2".to_owned()).is_err());
     }
 }

@@ -22,6 +22,27 @@ pub(super) enum Cause {
         lane: String,
         reason: String,
     },
+    SharedFault {
+        operation: SharedFault,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SharedFault {
+    Events,
+    Board,
+    Configuration,
+}
+
+impl SharedFault {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::Board => "board",
+            Self::Configuration => "configuration",
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,6 +58,13 @@ pub(super) struct Hold {
 }
 
 impl Hold {
+    pub(super) fn shared_fault(operation: SharedFault, reason: String) -> Self {
+        Self {
+            detail: format!("fault: {reason}"),
+            cause: Cause::SharedFault { operation, reason },
+        }
+    }
+
     pub(super) fn fault(lane: &str, reason: String) -> Self {
         Self {
             cause: Cause::Fault {
@@ -105,7 +133,7 @@ pub(super) struct Waits {
     lanes: BTreeSet<(String, Cause)>,
     unexplained: BTreeMap<Card, Age>,
     lineage: String,
-    newest_write: u64,
+    last_seq: Option<u64>,
 }
 
 #[derive(Default)]
@@ -118,22 +146,13 @@ impl Waits {
     pub(super) fn observe<'a>(
         &mut self,
         waits: impl IntoIterator<Item = Waiting<'a>>,
-        events: Option<(&str, u64)>,
+        events: Option<&types::Events>,
         observed: Instant,
         now: u64,
         mut emit: impl FnMut(String),
     ) -> Vec<(&'a str, &'a str, u64)> {
-        if let Some((lineage, newest_write)) = events {
-            if self.lineage != lineage {
-                *self = Self {
-                    lineage: lineage.to_owned(),
-                    ..Self::default()
-                };
-            }
-            if self.newest_write != newest_write {
-                self.unexplained.clear();
-                self.newest_write = newest_write;
-            }
+        if let Some(events) = events {
+            self.read_changes(events);
         }
         let start = || Age::Waiting {
             first: observed,
@@ -176,6 +195,7 @@ impl Waits {
             });
             let label = match &cause {
                 Cause::Weekly { account, .. } => account.as_str(),
+                Cause::SharedFault { operation, .. } => operation.label(),
                 Cause::Ceiling { .. } | Cause::Fault { .. } => {
                     lanes.first().copied().unwrap_or_default()
                 }
@@ -200,6 +220,56 @@ impl Waits {
         self.holds = holds;
         self.lanes = new_lanes;
         stalls
+    }
+
+    fn read_changes(&mut self, events: &types::Events) {
+        if self.lineage != events.lineage {
+            *self = Self {
+                lineage: events.lineage.clone(),
+                ..Self::default()
+            };
+        }
+        // A card can be taken and returned between demand snapshots. Age only
+        // through uninterrupted observations of that card.
+        if !self.unexplained.is_empty() {
+            let mut changed = BTreeSet::new();
+            let new = events
+                .entries
+                .iter()
+                .rev()
+                .take_while(|row| self.last_seq.is_none_or(|last| row.seq > last));
+            for row in new {
+                use types::Receipt;
+                let card = match &row.receipt {
+                    Some(Receipt::Created(e)) => Some(&e.card),
+                    Some(Receipt::ClaimedCard(e)) => Some(&e.card),
+                    Some(Receipt::Lapsed(e)) => Some(&e.card),
+                    Some(Receipt::Released(e)) => Some(&e.card),
+                    Some(Receipt::Asked(e)) => Some(&e.card),
+                    Some(Receipt::Submitted(e)) => Some(&e.card),
+                    Some(Receipt::Judged(e)) => Some(&e.card),
+                    Some(Receipt::Edited(e)) => Some(&e.card),
+                    Some(Receipt::Repinned(e)) => Some(&e.card),
+                    Some(Receipt::Forced(e)) => Some(&e.card),
+                    Some(Receipt::Cancelled(e)) => {
+                        changed.extend(e.cards.iter().map(|card| card.to_ascii_lowercase()));
+                        None
+                    }
+                    Some(
+                        Receipt::CappedBugs(_)
+                        | Receipt::Filed(_)
+                        | Receipt::Noted(_)
+                        | Receipt::Restored(_),
+                    )
+                    | None => None,
+                };
+                changed.extend(card.into_iter().map(|card| card.to_ascii_lowercase()));
+                changed.extend(row.opened.iter().map(|card| card.to_ascii_lowercase()));
+            }
+            self.unexplained
+                .retain(|(_, card), _| !changed.contains(card));
+        }
+        self.last_seq = events.entries.last().map(|row| row.seq);
     }
 
     pub(super) fn stalled(&mut self, lane: &str, card: &str) {
@@ -230,6 +300,12 @@ pub(super) fn newest_write(events: &[types::Logged]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn events(lineage: &str, entries: &[Value]) -> types::Events {
+        serde_json::from_value(json!({"lineage": lineage, "page": "all", "entries": entries}))
+            .unwrap()
+    }
 
     #[test]
     fn a_continuous_hold_notifies_the_owner_once_with_all_three_cards() {
@@ -254,7 +330,7 @@ mod tests {
                     card,
                     wait: Wait::Held(&hold),
                 }),
-                Some(("same", elapsed)),
+                None,
                 start + Duration::from_secs(elapsed),
                 elapsed,
                 |line| messages.push(line),
@@ -268,6 +344,40 @@ mod tests {
     }
 
     #[test]
+    fn each_shared_fault_groups_three_lanes_in_one_owner_notice() {
+        for operation in [
+            SharedFault::Events,
+            SharedFault::Board,
+            SharedFault::Configuration,
+        ] {
+            let mut waits = Waits::default();
+            let start = Instant::now();
+            let hold = Hold::shared_fault(operation, "the read failed".to_owned());
+            let mut messages = Vec::new();
+            for elapsed in [0, AGE, AGE + 1, 2 * AGE] {
+                let stalls = waits.observe(
+                    [("build", "first"), ("review", "second"), ("ship", "third")].map(
+                        |(lane, card)| Waiting {
+                            lane,
+                            card,
+                            wait: Wait::Held(&hold),
+                        },
+                    ),
+                    None,
+                    start + Duration::from_secs(elapsed),
+                    elapsed,
+                    |line| messages.push(line),
+                );
+                assert!(stalls.is_empty());
+                assert_eq!(messages.len(), if elapsed <= AGE { 1 } else { 2 });
+            }
+            assert!(messages[1].contains(&format!("owner notice: {} held", operation.label())));
+            assert!(messages[1].contains("fault: the read failed"));
+            assert!(messages[1].contains("lanes build, review, ship. Cards first, second, third"));
+        }
+    }
+
+    #[test]
     fn only_continuous_unexplained_waits_file_and_failed_writes_retry() {
         let mut waits = Waits::default();
         let start = Instant::now();
@@ -278,7 +388,7 @@ mod tests {
                     card: "card",
                     wait: choice,
                 }],
-                Some(("same", 1)),
+                None,
                 start + Duration::from_secs(elapsed),
                 2 * AGE + elapsed,
                 |_| {},
@@ -298,6 +408,65 @@ mod tests {
 
         let mut restarted = Waits::default();
         assert!(sample(&mut restarted, 5 * AGE, Wait::Unexplained).is_empty());
+    }
+
+    #[test]
+    fn unrelated_writes_and_a_successful_stall_leave_other_cards_due() {
+        let mut waits = Waits::default();
+        let start = Instant::now();
+        let sample = |waits: &mut Waits, elapsed, events: &types::Events| {
+            waits.observe(
+                ["first", "second"].map(|card| Waiting {
+                    lane: "build",
+                    card,
+                    wait: Wait::Unexplained,
+                }),
+                Some(events),
+                start + Duration::from_secs(elapsed),
+                elapsed,
+                |_| {},
+            )
+        };
+
+        let mut entries = Vec::new();
+        assert!(sample(&mut waits, 0, &events("same", &entries)).is_empty());
+        for (seq, elapsed) in [(1, AGE / 2), (2, AGE)] {
+            entries.push(
+                json!({"seq": seq, "at": elapsed, "actor": "worker", "verb": "release",
+                "receipt": {"kind": "released", "card": "unrelated"}, "opened": []}),
+            );
+            assert!(sample(&mut waits, elapsed, &events("same", &entries)).is_empty());
+        }
+        assert_eq!(
+            sample(&mut waits, AGE + 1, &events("same", &entries)),
+            [("build", "first", 0), ("build", "second", 0)]
+        );
+        waits.stalled("build", "first");
+        entries.push(
+            json!({"seq": 3, "at": AGE + 1, "actor": "run", "verb": "file",
+            "event": {"verb": "file", "filing": {"kind": "stall", "card": "first"},
+                "reason": "past a day"},
+            "receipt": {"kind": "filed", "bug": "bug-stall"}, "opened": ["bug-stall"]}),
+        );
+        assert_eq!(
+            sample(&mut waits, AGE + 2, &events("same", &entries)),
+            [("build", "second", 0)]
+        );
+        entries.push(
+            json!({"seq": 4, "at": AGE + 3, "actor": "worker", "verb": "claim",
+            "event": {"verb": "claim", "lane": "build", "launch": "by-hand"},
+            "receipt": {"kind": "claimed", "card": "SECOND", "generation": 1}, "opened": []}),
+        );
+        entries.push(
+            json!({"seq": 5, "at": AGE + 3, "actor": "worker", "verb": "release",
+            "receipt": {"kind": "released", "card": "SECOND"}, "opened": []}),
+        );
+        assert!(sample(&mut waits, AGE + 3, &events("same", &entries)).is_empty());
+        assert_eq!(
+            sample(&mut waits, 2 * AGE + 4, &events("same", &entries)),
+            [("build", "second", AGE + 3)]
+        );
+        assert!(sample(&mut waits, 2 * AGE + 5, &events("restored", &[])).is_empty());
     }
 
     #[test]
@@ -321,7 +490,7 @@ mod tests {
                     card: "card",
                     wait,
                 }],
-                Some(("same", 1)),
+                None,
                 start,
                 2,
                 |line| messages.push(line),
