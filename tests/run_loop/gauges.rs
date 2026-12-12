@@ -98,6 +98,21 @@ fn hold_lines(stderr: &str, account: &str) -> Vec<String> {
         .collect()
 }
 
+fn two_passes_with_demand(api: Api, before_answer: impl Fn(&Request) + Send + 'static) -> StandIn {
+    // A slow worker or test thread may let the loop reach another pass before stop().
+    let demands = Cell::new(0);
+    StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            demands.set(demands.get() + 1);
+            if demands.get() > 2 {
+                return (200, json!({"lanes": []}).to_string());
+            }
+        }
+        before_answer(req);
+        api.answer(req)
+    })
+}
+
 #[test]
 fn weekly_ceilings_are_per_account_and_gauges_read_before_any_start() {
     for (codex, shared, expected, held, ceiling, held_lanes) in [
@@ -641,11 +656,10 @@ fn an_edit_to_push_through_is_seen_only_on_the_next_pass() {
     let api = rig.basic(vec![lane_demand("build", 1)]);
     let (release, held) = mpsc::channel();
     let first_pass = Cell::new(true);
-    let api = StandIn::start(move |req, _| {
+    let api = two_passes_with_demand(api, move |req| {
         if req.path == DEMAND && first_pass.replace(false) {
             held.recv_timeout(WAIT).unwrap();
         }
-        api.answer(req)
     });
     let runner = rig.run(&api, "1");
     calls(&api, DEMAND, 1);
@@ -697,16 +711,7 @@ fi
     let mut api = rig.basic(vec![lane_demand("build", 2)]);
     api.demand["lanes"][0]["capacity_left"] = json!(1);
     api.copy_age = None;
-    let demands = Cell::new(0);
-    let api = StandIn::start(move |req, _| {
-        if req.path == DEMAND {
-            demands.set(demands.get() + 1);
-            if demands.get() > 2 {
-                return (200, json!({"lanes": []}).to_string());
-            }
-        }
-        api.answer(req)
-    });
+    let api = two_passes_with_demand(api, |_| {});
     let runner = rig.run(&api, "1");
     let claim = calls(&api, "/claims", 1).remove(0).json();
     let launch = claim["launch"].as_str().unwrap();
@@ -756,11 +761,10 @@ fi
         let api = rig.basic(vec![lane_demand("build", 1)]);
         let recovered = rig.path("home/gauge-recovered");
         let first_pass = Cell::new(true);
-        let api = StandIn::start(move |req, _| {
+        let api = two_passes_with_demand(api, move |req| {
             if req.path == "/health" && first_pass.replace(false) {
                 fs::write(&recovered, b"").unwrap();
             }
-            api.answer(req)
         });
         let runner = rig.run(&api, "1");
         calls(&api, "/asks", 1);
@@ -838,12 +842,11 @@ fi
     let recovered = rig.path("home/gauge-recovered");
     let (done, waited) = mpsc::channel();
     let first_pass = Cell::new(true);
-    let api = StandIn::start(move |req, _| {
+    let api = two_passes_with_demand(api, move |req| {
         if req.path == "/health" && first_pass.replace(false) {
             fs::write(&recovered, b"").unwrap();
             done.send(Instant::now()).unwrap();
         }
-        api.answer(req)
     });
     let began = Instant::now();
     let runner = rig.run(&api, "1");
