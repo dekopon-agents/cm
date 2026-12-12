@@ -2,9 +2,9 @@
 //! the packet, keeps the usage it printed, and reads the result it left in `.cm/`, as the
 //! schema laid out beside the packet describes it.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
 use crate::error::Error;
 pub(crate) use crate::spawn::Ran;
-use crate::spawn::Spec;
+use crate::spawn::{HarnessOutput, Spec};
 use crate::worktree::{PACKET, RESULT};
 
 /// How much of the lease is left at the cutoff: enough to stop the command and report.
@@ -31,15 +31,14 @@ const LINE: usize = 16 * 1024 * 1024;
 /// input and its standard output passed through. With ten minutes of the lease left (none on
 /// a person's lane) the group gets TERM and a grace period before KILL. When the command
 /// ends normally, any remaining group members are killed. Returns how it ended and step 6's
-/// usage: the last line it printed with counts from Codex or Claude's JSON output.
+/// usage: the last line it printed with counts from Codex or Claude's JSON output
+/// before the cutoff, or before normal completion on an uncut run.
 pub fn ran(
     dir: &Path,
-    command: &[String],
+    program: &str,
+    args: &[String],
     lease_until: Option<u64>,
 ) -> Result<(Ran, Option<Usage>), Error> {
-    let [program, args @ ..] = command else {
-        return Err(Error::Input("no command to run".to_owned()));
-    };
     let packet = dir.join(PACKET);
     let packet = std::fs::read(&packet).map_err(|e| Error::io(&packet, e))?;
     let mut child = Spec::new(program)
@@ -51,9 +50,7 @@ pub fn ran(
             let _ = stdin.write_all(&packet);
         });
     }
-    // Read and parsed apart from the passing on: a slow reader of cm's standard output holds up
-    // the writer alone, so the usage is whatever the command printed, read as it printed it.
-    let (said, heard) = tokio::sync::watch::channel(None);
+    // A slow reader of cm's stdout holds up the writer alone.
     let (pass, passed) = std::sync::mpsc::channel::<Vec<u8>>();
     let (shown, written) = std::sync::mpsc::channel::<()>();
     // Standard output stays locked while chunks are waiting, so nothing cm says of its own
@@ -68,19 +65,21 @@ pub fn ran(
             }
         }
     });
-    let out = child.take_stdout();
-    std::thread::spawn(move || {
-        let Some(mut out) = out else { return };
-        let keep_usage = |line: &[u8]| {
-            if let Some(usage) = usage(line) {
-                said.send_modify(|last| *last = Some(usage));
+    let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
+    let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
+    let (ran, drain_end) = child.wait(program, cutoff, DRAIN, |event| match event {
+        HarnessOutput::Cutoff => {
+            last = usage(&line).or(last.take());
+            cut = true;
+        }
+        HarnessOutput::Bytes(bytes) => {
+            if let Err(cause) = pass.send(bytes.to_vec()) {
+                eprintln!("cm work: passing on the worker's stdout: {cause}");
             }
-        };
-        let mut buffer = [0u8; 8192];
-        let (mut line, mut long) = (Vec::new(), false);
-        while let Ok(n @ 1..) = out.read(&mut buffer) {
-            let _ = pass.send(buffer[..n].to_vec());
-            for part in buffer[..n].split_inclusive(|b| *b == b'\n') {
+            if cut {
+                return;
+            }
+            for part in bytes.split_inclusive(|b| *b == b'\n') {
                 let needed = line.len() + part.len();
                 long |= needed > LINE;
                 if long {
@@ -93,19 +92,19 @@ pub fn ran(
                     line.extend_from_slice(part);
                 }
                 if part.ends_with(b"\n") {
-                    keep_usage(&line);
+                    last = usage(&line).or(last.take());
                     line.clear();
                     long = false;
                 }
             }
         }
-        keep_usage(&line);
-    });
-    let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
-    let ran = child.wait(program, cutoff)?;
+    })?;
+    if !cut {
+        last = usage(&line).or(last);
+    }
+    drop(pass);
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
-    let _ = written.recv_timeout(DRAIN);
-    let last = heard.borrow().clone();
+    let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
     Ok((ran, last))
 }
 

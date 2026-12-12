@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
@@ -160,53 +160,125 @@ impl Spec {
     }
 
     pub(crate) fn supervised(&self, shown: &str) -> Result<Supervised, Error> {
-        let watch =
+        let (watch, group) =
             Watcher::start().map_err(|cause| tool_error("the process group's watcher", cause))?;
         let mut command = self.command();
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let child = watch
-            .arm(&mut command)
+            .arm(&mut command, group)
             .and_then(|()| command.spawn())
             .map_err(|cause| tool_error(shown, cause))?;
-        Ok(Supervised { child, watch })
+        Ok(Supervised {
+            child,
+            watch,
+            group,
+        })
     }
 }
 
-/// The watcher is the group leader. It announces readiness after installing its signal
-/// dispositions, then kills the group on EOF, including when the kernel closes cm's pipes.
-const WATCH: &str = "trap '' HUP INT TERM && printf R || exit 1; read -r x; kill -s KILL 0";
+pub(crate) const WATCH_GROUP: &str = "__cm_watch_group";
+const READY: &str = "cm group ";
+
+/// The watcher runs outside the harness group so it can keep sweeping after a KILL.
+/// Its own child leads the harness group and reserves the PGID until cleanup finishes.
+pub(crate) fn watch_group() -> io::Result<()> {
+    protect_watcher()?;
+    // The leader inherits the ignored signals and blocks on stdin. Its
+    // unreaped PID reserves the group ID through the final sweep.
+    let mut leader = Spec::new("/bin/cat")
+        .command()
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let group = ProcessGroup(leader.id() as libc::pid_t);
+    let watched = (|| -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        writeln!(out, "\n{READY}{}", group.0)?;
+        out.flush()?;
+        // cm holds the only writer after exec. Closing it and being killed both
+        // request the same shutdown, without relying on cm running a handler.
+        io::copy(&mut io::stdin().lock(), &mut io::sink())?;
+        Ok(())
+    })();
+    if let Err(cause) = watched
+        && cause.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("cm work: monitoring the process group: {cause}");
+    }
+    let swept = group.sweep();
+    let reaped = leader.wait(); // also closes the leader's stdin on sweep failure
+    if let Err(cause) = reaped {
+        eprintln!("cm work: reaping the process group leader: {cause}");
+        swept?;
+        return Err(cause);
+    }
+    swept
+}
+
+#[allow(
+    unsafe_code,
+    reason = "keep the watcher alive when cm receives a terminal signal"
+)]
+fn protect_watcher() -> io::Result<()> {
+    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: The watcher is single-threaded and SIG_IGN is valid for these signals.
+        if unsafe { libc::signal(signal, libc::SIG_IGN) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 struct Watcher(Child);
 
 impl Watcher {
-    fn start() -> io::Result<Self> {
+    fn start() -> io::Result<(Self, ProcessGroup)> {
+        let mut helper = Spec::new(std::env::current_exe()?);
+        #[cfg(not(test))]
+        helper.arg(WATCH_GROUP);
+        #[cfg(test)]
+        helper
+            .args([
+                "--exact",
+                "spawn::tests::watch_group_fixture",
+                "--nocapture",
+            ])
+            .env(WATCH_GROUP, "1");
         let mut watch = Self(
-            Spec::new("/bin/sh")
-                .args(["-c", WATCH])
+            helper
                 .command()
                 .process_group(0)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
                 .spawn()?,
         );
-        let mut ready = watch.0.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-        let mut byte = [0];
-        ready.read_exact(&mut byte)?;
-        if byte != *b"R" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "watcher readiness",
-            ));
+        let ready = watch.0.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        for line in BufReader::new(ready).lines() {
+            if let Some(pgid) = line?.strip_prefix(READY) {
+                let pgid = pgid
+                    .parse()
+                    .map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))?;
+                if pgid <= 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "watcher group ID",
+                    ));
+                }
+                return Ok((watch, ProcessGroup(pgid)));
+            }
         }
-        Ok(watch)
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "watcher readiness",
+        ))
     }
 
     #[allow(
         unsafe_code,
         reason = "authorize exec after joining the watched process group"
     )]
-    fn arm(&self, command: &mut Command) -> io::Result<()> {
+    fn arm(&self, command: &mut Command, group: ProcessGroup) -> io::Result<()> {
         let hold = self.0.stdin.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
         let hold = hold.as_raw_fd();
         let owner = std::process::id() as libc::pid_t;
@@ -214,40 +286,30 @@ impl Watcher {
         // spawn and close and getppid are async-signal-safe. The forked copy must close
         // its writer so the watcher's read can see cm die even before exec.
         unsafe {
-            command
-                .process_group(self.0.id() as libc::pid_t)
-                .pre_exec(move || {
-                    if libc::close(hold) == -1 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    // The watcher may already have swept the group before this child joined.
-                    // Authorize only while cm is still the parent. After this check, the
-                    // watcher can reach the child in the group even while exec is pending.
-                    if libc::getppid() != owner {
-                        return Err(io::Error::from_raw_os_error(libc::ECANCELED));
-                    }
-                    Ok(())
-                });
+            command.process_group(group.0).pre_exec(move || {
+                if libc::close(hold) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                // The watcher may already have swept the group before this child joined.
+                // Authorize only while cm is still the parent. After this check, the
+                // watcher can reach the child in the group even while exec is pending.
+                if libc::getppid() != owner {
+                    return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+                }
+                Ok(())
+            });
         }
         Ok(())
-    }
-
-    fn signal(&self, signal: Signal) {
-        if let Err(cause) = signal_group(&self.0, signal)
-            && cause.raw_os_error() != Some(libc::ESRCH)
-        {
-            eprintln!("cm work: {}", CleanupError::SentSignal { signal, cause });
-        }
     }
 }
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        // The unreaped watcher reserves the group ID. Kill the group before wait
-        // reaps it and closes the writer, including on a failed startup.
-        self.signal(Signal::Kill);
-        if let Err(cause) = self.0.wait() {
-            eprintln!("cm work: reaping the process group's watcher: {cause}");
+        // Child::wait closes the control pipe before waiting for the sweep.
+        match self.0.wait() {
+            Ok(status) if status.success() => {}
+            Ok(status) => eprintln!("cm work: process group watcher ended with {status}"),
+            Err(cause) => eprintln!("cm work: reaping the process group watcher: {cause}"),
         }
     }
 }
@@ -255,6 +317,7 @@ impl Drop for Watcher {
 pub(crate) struct Supervised {
     child: Child,
     watch: Watcher,
+    group: ProcessGroup,
 }
 
 pub(crate) enum Ran {
@@ -262,45 +325,143 @@ pub(crate) enum Ran {
     Cut { cutoff: u64 },
 }
 
+pub(crate) enum HarnessOutput<'a> {
+    Bytes(&'a [u8]),
+    Cutoff,
+}
+
+const HARNESS_TICK: Duration = Duration::from_millis(20);
+
 impl Supervised {
     pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.child.stdin.take()
     }
 
-    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.stdout.take()
-    }
-
     /// A visible command exit wins over a coincident cutoff. Once cut, the watcher
     /// stays armed through the grace even if the command exits before its descendants.
-    pub(crate) fn wait(self, shown: &str, cutoff: Option<u64>) -> Result<Ran, Error> {
-        let Self { mut child, watch } = self;
-        let observed = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(Ran::Exited(status)),
-                Err(cause) => break Err(cause),
-                Ok(None) => {}
+    pub(crate) fn wait(
+        self,
+        shown: &str,
+        cutoff: Option<u64>,
+        drain: Duration,
+        mut output: impl FnMut(HarnessOutput<'_>),
+    ) -> Result<(Ran, Instant), Error> {
+        let Self {
+            mut child,
+            watch,
+            group,
+        } = self;
+        let mut stdout = HarnessPipe(child.stdout.take());
+        let observed = (|| {
+            if let Some(pipe) = stdout.0.as_ref() {
+                nonblocking(pipe.as_fd())?;
             }
-            if let Some(cutoff) = cutoff.filter(|&cutoff| crate::tokens::now() >= cutoff) {
-                break Ok(Ran::Cut { cutoff });
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    break Ok(Ran::Exited(status));
+                }
+                if let Some(cutoff) = cutoff.filter(|&cutoff| crate::tokens::now() >= cutoff) {
+                    break Ok(Ran::Cut { cutoff });
+                }
+                if stdout.forward(usize::MAX, &mut output) == 0 {
+                    std::thread::sleep(HARNESS_TICK);
+                }
             }
-            std::thread::sleep(Duration::from_millis(100));
-        };
+        })();
         if matches!(observed, Ok(Ran::Cut { .. })) {
-            watch.signal(Signal::Term);
-            std::thread::sleep(GRACE);
+            // Include data already written but still buffered in the pipe. TERM
+            // can add output immediately, so sample before signalling and freeze
+            // the usage after forwarding exactly that many bytes.
+            let queued = match stdout.queued() {
+                Ok(queued) => queued,
+                Err(cause) => {
+                    eprintln!("cm work: checking stdout at cutoff: {cause}");
+                    0
+                }
+            };
+            if let Err(cause) = group.signal(Signal::Term)
+                && cause.raw_os_error() != Some(libc::ESRCH)
+            {
+                let signal = Signal::Term;
+                eprintln!("cm work: {}", CleanupError::SentSignal { signal, cause });
+            }
+            let grace_end = Instant::now() + GRACE;
+            let mut left = queued;
+            while left > 0 {
+                let count = stdout.forward(left, &mut output);
+                if count == 0 {
+                    break;
+                }
+                left -= count;
+            }
+            output(HarnessOutput::Cutoff);
+            stdout.drain(grace_end, true, &mut output);
         }
         drop(watch);
         let reaped = child.wait();
+        let drain_end = Instant::now() + drain;
         match observed {
-            Ok(ran) => reaped
-                .map(|_| ran)
-                .map_err(|cause| tool_error(shown, cause)),
+            Ok(ran) => {
+                reaped.map_err(|cause| tool_error(shown, cause))?;
+                stdout.drain(drain_end, false, &mut output);
+                Ok((ran, drain_end))
+            }
             Err(cause) => {
                 if let Err(reap) = reaped {
                     eprintln!("cm work: {}", CleanupError::Reaping(reap));
                 }
                 Err(tool_error(shown, cause))
+            }
+        }
+    }
+}
+
+struct HarnessPipe(Option<ChildStdout>);
+
+impl HarnessPipe {
+    #[allow(unsafe_code, reason = "snapshot the stdout pipe at the lease cutoff")]
+    fn queued(&self) -> io::Result<usize> {
+        let Some(pipe) = self.0.as_ref() else {
+            return Ok(0);
+        };
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: FIONREAD takes an int pointer and the borrowed pipe is open.
+        if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &raw mut bytes) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        usize::try_from(bytes).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))
+    }
+
+    fn forward(&mut self, limit: usize, output: &mut impl FnMut(HarnessOutput<'_>)) -> usize {
+        let Some(pipe) = self.0.as_mut() else {
+            return 0;
+        };
+        let mut buffer = [0; 8192];
+        let limit = limit.min(buffer.len());
+        loop {
+            match pipe.read(&mut buffer[..limit]) {
+                Ok(0) => self.0 = None,
+                Ok(count) => {
+                    output(HarnessOutput::Bytes(&buffer[..count]));
+                    return count;
+                }
+                Err(cause) if cause.kind() == io::ErrorKind::Interrupted => continue,
+                Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {}
+                Err(cause) => {
+                    eprintln!("cm work: reading the worker's stdout: {cause}");
+                    self.0 = None;
+                }
+            }
+            return 0;
+        }
+    }
+
+    fn drain(&mut self, until: Instant, hold: bool, output: &mut impl FnMut(HarnessOutput<'_>)) {
+        while (hold || self.0.is_some())
+            && let Some(left) = until.checked_duration_since(Instant::now())
+        {
+            if self.forward(usize::MAX, output) == 0 {
+                std::thread::sleep(left.min(HARNESS_TICK));
             }
         }
     }
@@ -714,21 +875,155 @@ fn peek(child: &Child) -> io::Result<Option<ExitStatus>> {
     }
 }
 
-#[allow(
-    unsafe_code,
-    reason = "signal the process group rather than its leader"
-)]
 fn signal_group(child: &Child, signal: Signal) -> io::Result<()> {
-    let signal = match signal {
-        Signal::Term => libc::SIGTERM,
-        Signal::Kill => libc::SIGKILL,
-    };
-    // SAFETY: A child PID is a positive pid_t, and this leader has not been reaped.
-    // The negative value names its process group.
-    if unsafe { libc::kill(-(child.id() as libc::pid_t), signal) } == -1 {
-        return Err(io::Error::last_os_error());
+    // The caller still holds the leader, so this group ID cannot be reused.
+    ProcessGroup(child.id() as libc::pid_t).signal(signal)
+}
+
+#[derive(Clone, Copy)]
+struct ProcessGroup(libc::pid_t);
+
+impl ProcessGroup {
+    #[allow(unsafe_code, reason = "signal every member of an owned process group")]
+    fn signal(self, signal: Signal) -> io::Result<()> {
+        let number = match signal {
+            Signal::Term => libc::SIGTERM,
+            Signal::Kill => libc::SIGKILL,
+        };
+        // SAFETY: The group ID is a positive leader PID reserved by its parent.
+        if unsafe { libc::kill(-self.0, number) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn sweep(self) -> io::Result<()> {
+        // A KILL can race with a member forking. Keep the leader unreaped
+        // to reserve this ID while sweeping from outside the group.
+        loop {
+            match self.signal(Signal::Kill) {
+                Ok(()) => {}
+                Err(cause) if cause.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+                // macOS returns EPERM for a zombie-only group as well as for
+                // a process we cannot signal. Check before dropping the PGID.
+                #[cfg(target_os = "macos")]
+                Err(cause) if cause.raw_os_error() == Some(libc::EPERM) => {
+                    if !self.has_live_members()? {
+                        return Ok(());
+                    }
+                    // A fork may have appeared between the signal and the
+                    // snapshot. If the retry still fails, preserve its cause.
+                    match self.signal(Signal::Kill) {
+                        Ok(()) => {}
+                        Err(cause) if cause.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+                        Err(cause) if cause.raw_os_error() == Some(libc::EPERM) => {
+                            return if self.has_live_members()? {
+                                Err(cause)
+                            } else {
+                                Ok(())
+                            };
+                        }
+                        Err(cause) => return Err(cause),
+                    }
+                }
+                Err(cause) => return Err(cause),
+            }
+            // Linux can still deliver a group signal to zombies, including our
+            // unreaped leader. Wait for live members only.
+            #[cfg(target_os = "linux")]
+            if !self.has_live_members()? {
+                return Ok(());
+            }
+            std::thread::sleep(TICK);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(
+        unsafe_code,
+        reason = "verify a macOS group contains no live member after EPERM"
+    )]
+    fn has_live_members(self) -> io::Result<bool> {
+        let mut capacity = 32;
+        loop {
+            let size = libc::c_int::try_from(capacity * size_of::<libc::pid_t>())
+                .map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))?;
+            let mut pids = vec![0; capacity];
+            // SAFETY: The buffer holds `size` bytes. The watcher still owns the
+            // unreaped leader, which is included even if it is a zombie.
+            let count = unsafe { libc::proc_listpgrppids(self.0, pids.as_mut_ptr().cast(), size) };
+            if count <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for pid in pids.into_iter().take(count as usize) {
+                let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+                let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+                // SAFETY: The buffer can hold one proc_bsdinfo. A zero arg asks
+                // for live processes only. A full return initializes the buffer.
+                let read = unsafe {
+                    libc::proc_pidinfo(
+                        pid,
+                        libc::PROC_PIDTBSDINFO,
+                        0,
+                        info.as_mut_ptr().cast(),
+                        size,
+                    )
+                };
+                if read == size {
+                    // SAFETY: proc_pidinfo wrote the full record. Check the PGID
+                    // in case a PID was reused after taking the snapshot.
+                    if unsafe { info.assume_init() }.pbi_pgid == self.0 as u32 {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                let cause = io::Error::last_os_error();
+                if cause.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(cause);
+                }
+            }
+            if (count as usize) < capacity {
+                return Ok(false);
+            }
+            capacity *= 2;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_live_members(self) -> io::Result<bool> {
+        for entry in std::fs::read_dir("/proc")? {
+            let entry = entry?;
+            if !entry
+                .file_name()
+                .as_encoded_bytes()
+                .iter()
+                .all(u8::is_ascii_digit)
+            {
+                continue;
+            }
+            let stat = match std::fs::read(entry.path().join("stat")) {
+                Ok(stat) => stat,
+                Err(cause) if cause.kind() == io::ErrorKind::NotFound => continue,
+                Err(cause) => return Err(cause),
+            };
+            // The process name may contain spaces or parentheses. After its last
+            // closing parenthesis, stat contains state, parent PID and group ID.
+            let Some(fields) = stat.rsplit(|byte| *byte == b')').next() else {
+                continue;
+            };
+            let mut fields = fields.split(|byte| *byte == b' ').skip(1);
+            let state = fields.next();
+            let group = fields
+                .nth(1)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok());
+            if !matches!(state, Some(b"Z" | b"X"))
+                && group.and_then(|group| group.parse::<libc::pid_t>().ok()) == Some(self.0)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(test)]

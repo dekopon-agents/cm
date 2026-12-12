@@ -424,9 +424,58 @@ fn a_visible_harness_exit_wins_at_an_expired_cutoff() {
         std::thread::sleep(TICK);
     }
     assert!(matches!(
-        supervised.wait("fixture shell", Some(0)).unwrap(),
-        Ran::Exited(status) if status.code() == Some(37)
+        supervised.wait("fixture shell", Some(0), SHORT, |_| {}).unwrap(),
+        (Ran::Exited(status), _) if status.code() == Some(37)
     ));
+}
+
+#[test]
+fn a_cutoff_marks_the_bytes_already_queued_before_term() {
+    let tree = Tree::new();
+    let supervised =
+        shell("trap 'printf after; exit 0' TERM; printf before; touch ready; sleep 30 & wait")
+            .current_dir(tree.path())
+            .supervised("fixture shell")
+            .unwrap();
+    let began = Instant::now();
+    while !tree.path().join("ready").exists() {
+        assert!(began.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(TICK);
+    }
+    let mut passed = Vec::new();
+    let mut cutoff_at = None;
+    let (ran, _) = supervised
+        .wait("fixture shell", Some(0), SHORT, |event| match event {
+            HarnessOutput::Bytes(bytes) => passed.extend_from_slice(bytes),
+            HarnessOutput::Cutoff => cutoff_at = Some(passed.len()),
+        })
+        .unwrap();
+    assert!(matches!(ran, Ran::Cut { cutoff: 0 }));
+    assert_eq!(passed, b"beforeafter");
+    assert_eq!(cutoff_at, Some(b"before".len()));
+}
+
+#[test]
+fn a_failed_harness_start_reaps_the_watcher_and_leader() {
+    let (mut watch, group) = Watcher::start().unwrap();
+    let watcher = watch.0.id().to_string();
+    let mut command = Spec::new("/no-such-harness").command();
+    watch.arm(&mut command, group).unwrap();
+    let error = command.spawn().unwrap_err();
+    assert!(watch.0.wait().unwrap().success());
+    drop(watch);
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(!alive(&watcher));
+    assert!(!alive(&group.0.to_string()));
+}
+
+#[test]
+fn watch_group_fixture() {
+    if std::env::var_os(WATCH_GROUP).is_some() {
+        reset_sigchld().unwrap();
+        watch_group().unwrap();
+        std::process::exit(0);
+    }
 }
 
 /// Hold the forked command inside pre_exec. Suspending the watcher lets the start
@@ -436,12 +485,12 @@ fn cm_killed_before_authorization_cannot_start_the_harness() {
     const TEST: &str = "spawn::tests::cm_killed_before_authorization_cannot_start_the_harness";
     const MARKER: &str = "CM_TEST_HARNESS_MARKER";
     if let Some(marker) = std::env::var_os(MARKER) {
-        let watch = Watcher::start().unwrap();
+        let (watch, group) = Watcher::start().unwrap();
         let mut command = shell("echo ran > \"$1\"")
             .args([OsString::from("sh"), marker])
             .command();
-        pause_before_authorization(&mut command, watch.0.id() as libc::pid_t);
-        watch.arm(&mut command).unwrap();
+        pause_before_authorization(&mut command, watch.0.id() as libc::pid_t, group);
+        watch.arm(&mut command, group).unwrap();
         // The outer test kills this owner before the child's pre_exec can return.
         panic!("owner survived: {:?}", command.spawn());
     }
@@ -458,21 +507,23 @@ fn cm_killed_before_authorization_cannot_start_the_harness() {
             .spawn()
             .unwrap();
         let ready = owner.stderr.as_mut().unwrap();
-        let mut ids = [0; size_of::<[libc::pid_t; 2]>()];
+        let mut ids = [0; size_of::<[libc::pid_t; 3]>()];
         let got_ids = readable(ready.as_raw_fd()).and_then(|()| ready.read_exact(&mut ids));
         if let Err(error) = got_ids {
             owner.kill().unwrap();
             owner.wait().unwrap();
             panic!("the pre-exec gate did not close: {error}");
         }
-        let (watcher, harness) = ids.split_at(size_of::<libc::pid_t>());
-        let watcher = libc::pid_t::from_ne_bytes(watcher.try_into().unwrap()).to_string();
-        let harness = libc::pid_t::from_ne_bytes(harness.try_into().unwrap()).to_string();
+        let ([watcher, harness, leader], []) = ids.as_chunks() else {
+            panic!("expected the watcher, harness and group leader PIDs");
+        };
+        let pid = |bytes| libc::pid_t::from_ne_bytes(bytes).to_string();
+        let (watcher, harness, leader) = (pid(*watcher), pid(*harness), pid(*leader));
         let mut gate = owner.stdin.take().unwrap();
         owner.kill().unwrap();
         let status = owner.wait().unwrap();
-        // A newly orphaned group can receive SIGCONT. Stop the watcher after
-        // reparenting while the pre-exec hook still holds the inherited writer.
+        // Stop the watcher while the pre-exec hook still holds the inherited
+        // writer so the parent check has to deny authorization by itself.
         let stopped = signal_fixture("STOP", &watcher);
         let opened = gate.write_all(b"R");
         let start = Instant::now();
@@ -485,7 +536,7 @@ fn cm_killed_before_authorization_cannot_start_the_harness() {
         while alive(&watcher) && start.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(TICK);
         }
-        let swept = !alive(&watcher) && !alive(&harness);
+        let swept = !alive(&watcher) && !alive(&harness) && !alive(&leader);
         kill_if_alive(&watcher);
         kill_if_alive(&harness);
         assert_eq!(status.signal(), Some(libc::SIGKILL));
@@ -509,12 +560,12 @@ fn signal_fixture(signal: &str, pid: &str) -> bool {
     unsafe_code,
     reason = "exercise the real pre-exec gate in a forked process"
 )]
-fn pause_before_authorization(command: &mut Command, watcher: libc::pid_t) {
+fn pause_before_authorization(command: &mut Command, watcher: libc::pid_t, group: ProcessGroup) {
     // SAFETY: The hook uses only async-signal-safe operations on inherited pipes
     // and stack buffers. The test owner supplies those pipes as fd 0 and 2.
     unsafe {
         command.pre_exec(move || {
-            let ids = [watcher, libc::getpid()];
+            let ids = [watcher, libc::getpid(), group.0];
             let len = size_of_val(&ids);
             if libc::write(2, ids.as_ptr().cast(), len) != len as isize {
                 return Err(io::Error::last_os_error());

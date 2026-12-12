@@ -1498,6 +1498,9 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             ));
         }
     };
+    let Some((program, command_args)) = worker.command.split_first() else {
+        return Err(Error::Input("no command to run".to_owned()));
+    };
     let dir = args.worktree;
     let claim = ClaimArgs {
         lane: worker.lane,
@@ -1530,7 +1533,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             worker.card
         );
     }
-    let (ran, usage) = match harness::ran(&dir, &worker.command, lease_until) {
+    let (ran, usage) = match harness::ran(&dir, program, command_args, lease_until) {
         Ok(ran) => ran,
         Err(error) => {
             let stop = Error::Input(format!("the worker's command did not run: {error}"));
@@ -1551,8 +1554,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                     format!("the worker's command ended with {status}, and {problem}")
                 }
                 Ran::Cut { cutoff } => format!(
-                    "the claim's lease had ten minutes left, so cm killed the worker's command, and {problem}. Command {:?} (cutoff at Unix timestamp {cutoff})",
-                    worker.command
+                    "the claim's lease had ten minutes left, so cm killed the worker's command, and {problem}. Command {program:?} (cutoff at Unix timestamp {cutoff})"
                 ),
             };
             Ok(Report::Release {

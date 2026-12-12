@@ -2,35 +2,89 @@ use super::*;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 
-#[test]
-fn sigkill_repeatedly_removes_the_running_harness_and_grandchild() {
-    let script = r#"
-sleep 30 &
-printf '%s\n%s\n' "$$" "$!" > .cm/pids.part
-mv .cm/pids.part .cm/pids
-wait
+// Keep the group forking when it is swept. Each forker has a bounded number of
+// live children, and those children leave cm's output pipes free to drain.
+const FORKERS: &str = r#"
+fork_workers() {
+    for i in 1 2 3; do
+        (while :; do sleep 12 & sleep 0.05; done) </dev/null >/dev/null 2>&1 &
+    done
+}
 "#;
-    for _ in 0..8 {
+
+fn live_group(group: &str) -> Vec<String> {
+    let out = Command::new("ps")
+        .args(["-axo", "pgid=,stat=,pid="])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (pgid, state, pid) = (fields.next()?, fields.next()?, fields.next()?);
+            (pgid == group && !state.starts_with('Z')).then(|| pid.to_owned())
+        })
+        .collect()
+}
+
+fn group_of(pid: &str) -> String {
+    let out = Command::new("ps")
+        .args(["-o", "pgid=", "-p", pid.trim()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn assert_group_ended(group: &str) {
+    let gone = wait_for(1, || live_group(group).is_empty());
+    let survivors = live_group(group);
+    if !gone || !survivors.is_empty() {
+        // A failing test also needs to sweep, since a forker may still be live.
+        let _ = wait_for(2, || {
+            for pid in live_group(group) {
+                Command::new("kill").args(["-KILL", &pid]).output().unwrap();
+            }
+            live_group(group).is_empty()
+        });
+        panic!("live processes in group {group} after cleanup: {survivors:?}");
+    }
+}
+
+#[test]
+fn sigkill_repeatedly_removes_a_forking_harness_group() {
+    let script = format!(
+        r#"{FORKERS}
+fork_workers
+echo $$ > .cm/harness-pid
+wait
+"#
+    );
+    for trial in 0..32 {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
         let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
         let mut cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
-            .args(["sh", "-c", script])
+            .args(["sh", "-c", &script])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let pids = work.join(".cm/pids");
-        let running = wait_for(15, || pids.exists());
+        let pid = work.join(".cm/harness-pid");
+        let running = wait_for(15, || {
+            std::fs::metadata(&pid).is_ok_and(|file| file.len() > 0)
+        });
+        let group = running.then(|| group_of(&std::fs::read_to_string(pid).unwrap()));
+        let forking = group
+            .as_ref()
+            .is_some_and(|id| wait_for(3, || live_group(id).len() >= 6));
+        std::thread::sleep(std::time::Duration::from_millis(2 * trial));
         cm.kill().unwrap();
         assert_eq!(cm.wait().unwrap().signal(), Some(libc::SIGKILL));
-        assert!(running, "the harness never recorded its process group");
-        let pids = std::fs::read_to_string(pids).unwrap();
-        let survivors: Vec<_> = pids.lines().filter(|pid| ended(pid)).collect();
-        assert!(
-            survivors.is_empty(),
-            "group members survived: {survivors:?}"
-        );
+        assert_group_ended(&group.unwrap());
+        assert!(forking, "the harness never forked grandchildren");
         assert!(results(&api).is_empty());
     }
 }
@@ -41,11 +95,18 @@ fn cutoff_lets_the_harness_handle_term_then_kills_its_group() {
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
     let command = dir.path().join("cutoff-worker");
     let usage = r#"{"usage":{"input_tokens":21,"cached_input_tokens":8,"output_tokens":4}}"#;
+    let grace_usage = r#"{"usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}"#;
     executable(
         &command,
         &format!(
             r#"#!/bin/sh
-trap 'date +%s > .cm/term; echo handled >> .cm/term; exit 0' TERM
+handle_term() {{
+    printf '%s\n' '{grace_usage}'
+    date +%s > .cm/term
+    echo handled >> .cm/term
+    exit 0
+}}
+trap handle_term TERM
 sh -c 'trap "" TERM; echo $$ > .cm/ignores-term; exec sleep 30' &
 while [ ! -s .cm/ignores-term ]; do sleep 0.02; done
 echo $$ > .cm/harness-pid
@@ -86,6 +147,7 @@ sleep 30 & wait
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stderr}");
     assert!(stdout.lines().any(|line| line == usage), "{stdout}");
+    assert!(stdout.lines().any(|line| line == grace_usage), "{stdout}");
     assert!(
         stderr.lines().any(|line| line == "before cutoff"),
         "{stderr}"
@@ -119,10 +181,86 @@ sleep 30 & wait
     assert!(reason.starts_with("the claim's lease had ten minutes left, so cm killed the worker's command, and the worker left no result"), "{reason}");
     assert!(
         reason.ends_with(&format!(
-            "Command [{command:?}, \"one argument\"] (cutoff at Unix timestamp {cutoff})"
+            "Command {command:?} (cutoff at Unix timestamp {cutoff})"
         )),
         "{reason}"
     );
+}
+
+#[test]
+fn cutoff_reaps_a_group_still_forking_during_grace() {
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+                let script = format!(
+                    r#"{FORKERS}
+trap '' TERM
+fork_workers
+echo $$ > .cm/harness-pid
+wait
+"#
+                );
+                let cutoff = now() + 5;
+                let api = api(reply("work", "claim-1", &base, cutoff + 600), |_, _| None);
+                let cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+                    .args(["sh", "-c", &script])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let pid = work.join(".cm/harness-pid");
+                let running = wait_for(4, || {
+                    std::fs::metadata(&pid).is_ok_and(|file| file.len() > 0)
+                });
+                let group = running.then(|| group_of(&std::fs::read_to_string(pid).unwrap()));
+                let out = cm.wait_with_output().unwrap();
+                assert_group_ended(&group.unwrap());
+                assert!(out.status.success(), "{:?}", text(&out));
+                assert!(now() <= cutoff + 8);
+                assert!(results(&api)[0].path.ends_with("/release"));
+            });
+        }
+    });
+}
+
+#[test]
+fn cutoff_release_keeps_worker_arguments_private_even_when_unsent() {
+    const VALUE: &str = "private-fixture-argument";
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let cutoff = now() + 5;
+    let api = api(reply("work", "claim-1", &base, cutoff + 600), |req, _| {
+        req.path.ends_with("/release").then(|| (503, String::new()))
+    });
+    let out = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+        .env("CM_PATIENCE_SECONDS", "0")
+        .arg("/usr/bin/env")
+        .arg(format!("CM_TEST_VALUE={VALUE}"))
+        .args(["sleep", "30"])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    let sent = results(&api);
+    assert!(!sent.is_empty());
+    for release in sent {
+        assert!(release.path.ends_with("/release"));
+        let body = release.json();
+        let reason = body["reason"].as_str().unwrap();
+        assert!(!reason.contains(VALUE));
+        assert!(
+            reason.ends_with(&format!(
+                "Command \"/usr/bin/env\" (cutoff at Unix timestamp {cutoff})"
+            )),
+            "{reason}"
+        );
+    }
+    assert!(!out.status.success());
+    assert!(last_line(&out).starts_with("unsent: "), "{stderr}");
+    assert!(!stdout.contains(VALUE) && !stderr.contains(VALUE));
+    let unsent = std::fs::read_to_string(work.join(".cm/unsent.json")).unwrap();
+    assert!(!unsent.contains(VALUE), "{unsent}");
 }
 
 #[test]
