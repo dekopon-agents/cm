@@ -1321,21 +1321,26 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             return stopped(&held, stop, None).await;
         }
     };
-    let outcome = match ran {
-        Ran::Exited(status) if status.success() => harness::said(&dir, kind),
-        Ran::Exited(status) => Outcome::Release(format!("the worker's command failed: {status}")),
-        Ran::Cut => Outcome::Release(
-            "the claim's lease had ten minutes left, so cm killed the worker's command".to_owned(),
-        ),
-    };
     let closing = |reason: String| types::Closing {
         reason,
         usage: usage.clone(),
     };
-    let report = match outcome {
-        Outcome::Release(note) => Ok(Report::Release {
-            body: closing(note),
-        }),
+    let report = match harness::said(&dir, kind) {
+        Outcome::Release(problem) => {
+            let ended = match ran {
+                Ran::Exited(status) if !status.success() => {
+                    format!("the worker's command failed: {status}")
+                }
+                Ran::Exited(status) => format!("the worker's command ended with {status}"),
+                Ran::Cut => {
+                    "the claim's lease had ten minutes left, so cm killed the worker's command"
+                        .to_owned()
+                }
+            };
+            Ok(Report::Release {
+                body: closing(format!("{ended}, and {problem}")),
+            })
+        }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
         Outcome::Submit { summary, adopt } => {
             return submitted(ctx, &held, summary, adopt, usage).await;
