@@ -460,6 +460,50 @@ fn malformed_entries_hold_only_known_accounts_and_explain_every_fault_each_pass(
 }
 
 #[test]
+fn a_nonexistent_leap_second_in_from_holds_only_the_named_account() {
+    let now = wall_seconds();
+    let from = stamp(now - DAY);
+    let until = stamp(now + DAY);
+    let push_through = format!(
+        r#"push_through = [
+  {{ account = "claude:example", from = "2026-11-30T23:59:60Z", until = "{until}" }},
+  {{ account = "codex", from = "{from}" }},
+]
+"#
+    );
+    assert_entry_isolation(
+        &push_through,
+        99.0,
+        &["build", "other"],
+        1,
+        &[
+            r#"from "2026-11-30T23:59:60Z" must be a date or RFC 3339 time: no leap second at this UTC time"#,
+        ],
+    );
+}
+
+#[test]
+fn a_nonexistent_leap_second_in_until_holds_only_the_named_account() {
+    let from = stamp(wall_seconds() - DAY);
+    let push_through = format!(
+        r#"push_through = [
+  {{ account = "codex", from = "{from}", until = "2026-11-30T18:59:60-05:00" }},
+  {{ account = "claude:example", from = "{from}" }},
+]
+"#
+    );
+    assert_entry_isolation(
+        &push_through,
+        0.0,
+        &["review", "other"],
+        1,
+        &[
+            r#"until "2026-11-30T18:59:60-05:00" must be a date or RFC 3339 time: no leap second at this UTC time"#,
+        ],
+    );
+}
+
+#[test]
 fn a_datetime_marker_key_cannot_hide_a_duplicate_account() {
     let from = stamp(wall_seconds() - DAY);
     let push_through = format!(

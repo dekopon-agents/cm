@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{Month, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
@@ -100,6 +100,14 @@ impl Timestamp {
             return Err(TimeError::Separator);
         }
         let instant = OffsetDateTime::parse(text, &Rfc3339).map_err(TimeError::Parse)?;
+        // The time crate validates the UTC month-end position of :60.
+        if matches!(text.as_bytes().get(17..19), Some(b"60"))
+            && !instant
+                .checked_to_offset(UtcOffset::UTC)
+                .is_some_and(recorded_leap_second)
+        {
+            return Err(TimeError::UnknownLeapSecond);
+        }
         Ok(Self {
             text: text.to_owned(),
             instant,
@@ -133,6 +141,23 @@ impl Timestamp {
     }
 }
 
+fn recorded_leap_second(utc: OffsetDateTime) -> bool {
+    // UTC insertion dates from the IERS leap-second table (Bulletin C 72).
+    // https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat
+    const JUNE: &[i32] = &[
+        1972, 1981, 1982, 1983, 1985, 1992, 1993, 1994, 1997, 2012, 2015,
+    ];
+    const DECEMBER: &[i32] = &[
+        1972, 1973, 1974, 1975, 1976, 1977, 1978, 1979, 1987, 1989, 1990, 1995, 1998, 2005, 2008,
+        2016,
+    ];
+    match (utc.month(), utc.day()) {
+        (Month::June, 30) => JUNE.contains(&utc.year()),
+        (Month::December, 31) => DECEMBER.contains(&utc.year()),
+        _ => false,
+    }
+}
+
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.text)
@@ -142,6 +167,7 @@ impl fmt::Display for Timestamp {
 #[derive(Debug)]
 pub(super) enum TimeError {
     Separator,
+    UnknownLeapSecond,
     Parse(time::error::Parse),
 }
 
@@ -149,6 +175,7 @@ impl fmt::Display for TimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Separator => f.write_str("expected T between the date and time"),
+            Self::UnknownLeapSecond => f.write_str("no leap second at this UTC time"),
             Self::Parse(error) => error.fmt(f),
         }
     }
@@ -552,6 +579,39 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nonexistent_leap_second_in_resets_at_cannot_authorize_codex() {
+        let entry = PushThrough {
+            from: Timestamp::parse("2026-11-29").unwrap(),
+            until: None,
+        };
+        let now = Timestamp::parse("2026-11-30").unwrap().second() as u64;
+        for text in ["2026-11-30T23:59:60Z", "2026-11-30T18:59:60-05:00"] {
+            let stdout = format!(
+                r#"[{{"usage":{{"secondary":{{"usedPercent":99,"resetsAt":"{text}"}}}}}}]"#
+            );
+            let reading =
+                Reading::from_json(stdout.as_bytes()).unwrap_or_else(|error| panic!("{error}"));
+            let decision = check(Account::Codex, &entry, reading.reset.as_ref(), now);
+            assert!(
+                matches!(decision, Err(Hold::NoReset(NoReset::Invalid(_)))),
+                "{text}: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc3339_accepts_recorded_leap_seconds_in_utc_or_with_an_offset() {
+        for text in [
+            "1972-06-30T23:59:60Z",
+            "1990-12-31T15:59:60-08:00",
+            "2017-01-01T00:59:60.5+01:00",
+            "2026-11-30T23:59:59.999999999Z",
+        ] {
+            assert!(Timestamp::parse_rfc3339(text).is_ok(), "{text}");
+        }
+    }
 
     #[test]
     fn from_until_and_reset_boundaries_apply_at_the_whole_second() {
