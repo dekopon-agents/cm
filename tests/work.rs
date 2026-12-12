@@ -145,15 +145,6 @@ fn a_merge_claim_needs_a_pull_request_worktree_and_submits_through_work() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, accepted, _) = merge_scene(dir.path());
     let api = api(merge_reply(&accepted), |_, _| None);
-    let out = cm(
-        &api.url,
-        &tokens,
-        &[
-            "--epoch", "demo", "claim", "--lane", "merge", "--launch", "launch-1",
-        ],
-    );
-    assert!(!out.status.success(), "{:?}", text(&out));
-    assert!(text(&out).1.contains("needs a pull request worktree"));
     let out = run(
         (&api.url, &tokens),
         &work,
@@ -183,6 +174,25 @@ fn a_merge_claim_needs_a_pull_request_worktree_and_submits_through_work() {
 }
 
 #[test]
+fn standalone_merge_claims_are_refused_before_contacting_the_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, accepted, _) = merge_scene(dir.path());
+    let api = api(merge_reply(&accepted), |_, _| None);
+    for placement in [vec!["--worktree", work.to_str().unwrap()], vec![]] {
+        let mut args = vec![
+            "--epoch", "demo", "claim", "--lane", "merge", "--launch", "launch-1", "--card",
+            "card-1",
+        ];
+        args.extend(placement);
+        let out = cm(&api.url, &tokens, &args);
+        assert!(api.requests().is_empty());
+        assert!(!out.status.success(), "{:?}", text(&out));
+        assert!(text(&out).1.contains("use `cm work`"), "{:?}", text(&out));
+        assert!(!work.join(".cm/claim.json").exists());
+    }
+}
+
+#[test]
 fn a_merge_worker_submits_a_fast_forward_of_the_existing_branch() {
     for resolution in ["resolved", "upstream"] {
         let dir = tempfile::tempdir().unwrap();
@@ -193,6 +203,13 @@ fn a_merge_worker_submits_a_fast_forward_of_the_existing_branch() {
         let api = api(merge_reply(&accepted), |_, _| None);
         let bin = forge(dir.path(), MERGE_FORGE);
         let push_log = dir.path().join("push.log");
+        let hook_log = dir.path().join("hook.log");
+        sh(&work, &["config", "core.hooksPath", ".git/test-hooks"]);
+        tool(
+            &work.join(".git/test-hooks"),
+            "pre-push",
+            r#"test "$1" = origin && cat > "$HOOK_LOG""#,
+        );
         tool(
             &bin,
             "git",
@@ -217,6 +234,7 @@ exec git "$@"
                 ("ACCEPTED", &accepted),
                 ("RESOLUTION", resolution),
                 ("PUSH_LOG", push_log.to_str().unwrap()),
+                ("HOOK_LOG", hook_log.to_str().unwrap()),
             ],
             Some(&bin),
         );
@@ -230,6 +248,10 @@ exec git "$@"
             resolution
         );
         let push = std::fs::read_to_string(&push_log).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&hook_log).unwrap(),
+            format!("{head} {head} refs/heads/{MERGE_BRANCH} {accepted}\n")
+        );
         assert!(
             push.lines()
                 .any(|line| line == format!("{head}:refs/heads/{MERGE_BRANCH}")),
@@ -489,6 +511,12 @@ printf '{"summary":"Report the published merge"}' > .cm/result.json
     sh(&work, &["add", "src.txt"]);
     std::fs::write(work.join("src.txt"), "unstaged edit\n").unwrap();
     std::fs::write(work.join("untracked.txt"), "untracked file\n").unwrap();
+    std::fs::write(work.join(".gitignore"), "/target/\n/hidden.log\n").unwrap();
+    std::fs::write(
+        work.join("hidden.log"),
+        "hidden by an unstaged ignore rule\n",
+    )
+    .unwrap();
     let mut third = merge_reply(&accepted);
     third["claim"] = json!("claim-3");
     third["generation"] = json!(3);
@@ -510,11 +538,80 @@ printf '{"summary":"Report the published merge"}' > .cm/result.json
         sh(&work, &["stash", "list"])
             .contains("cm: left by card card-1, put aside for claim claim-3")
     );
-    assert_eq!(sh(&work, &["show", "stash@{0}^2:src.txt"]), "staged edit");
-    assert_eq!(sh(&work, &["show", "stash@{0}:src.txt"]), "unstaged edit");
+    assert_eq!(sh(&work, &["show", "stash@{1}^2:src.txt"]), "staged edit");
+    assert_eq!(sh(&work, &["show", "stash@{1}:src.txt"]), "unstaged edit");
     assert_eq!(
-        sh(&work, &["show", "stash@{0}^3:untracked.txt"]),
+        sh(&work, &["show", "stash@{1}^3:untracked.txt"]),
         "untracked file"
+    );
+    assert_eq!(
+        sh(&work, &["show", "stash@{0}^3:hidden.log"]),
+        "hidden by an unstaged ignore rule"
+    );
+}
+
+#[test]
+fn a_merge_claim_stashes_files_revealed_by_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, accepted, _) = merge_scene(dir.path());
+    let bin = forge(dir.path(), MERGE_FORGE);
+    let origin = dir.path().join("origin.git");
+    let first = api(merge_reply(&accepted), |_, _| None);
+    let out = run(
+        (&first.url, &tokens),
+        &work,
+        "merge",
+        &[],
+        RESOLVE_MERGE,
+        &[("ACCEPTED", &accepted), ("RESOLUTION", "published")],
+        Some(&bin),
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let merged = sh(&origin, &["rev-parse", MERGE_BRANCH]);
+
+    std::fs::write(work.join(".gitignore"), "/target/\n/output.log\n").unwrap();
+    sh(&work, &["commit", "-qam", "ignore local output"]);
+    std::fs::write(work.join("output.log"), "private output\n").unwrap();
+    assert_eq!(sh(&work, &["status", "--porcelain"]), "");
+    let unpublished = sh(&work, &["rev-parse", "HEAD"]);
+    let second = api(next_merge_claim(&accepted), |_, _| None);
+    let out = run(
+        (&second.url, &tokens),
+        &work,
+        "merge",
+        &[],
+        r#"set -eu
+test "$(git rev-parse HEAD)" = "$MERGED"
+test -z "$(git status --porcelain --untracked-files=all)"
+test ! -e output.log
+printf 'review fix\n' > src.txt
+printf '{"summary":"Apply the review fix"}' > .cm/result.json
+"#,
+        &[("MERGED", &merged)],
+        Some(&bin),
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_merge_requests(&second, Some("/result"));
+    assert_eq!(
+        sh(
+            &work,
+            &["rev-parse", &format!("{MERGE_BRANCH}-before-claim-2")]
+        ),
+        unpublished
+    );
+    assert!(
+        sh(&work, &["stash", "list"])
+            .contains("cm: left by card card-1, put aside for claim claim-2")
+    );
+    assert_eq!(
+        sh(&work, &["show", "stash@{0}^3:output.log"]),
+        "private output"
+    );
+    let pushed = sh(&origin, &["rev-parse", MERGE_BRANCH]);
+    assert_eq!(sh(&origin, &["rev-parse", &format!("{pushed}^")]), merged);
+    assert_eq!(
+        sh(&origin, &["diff", "--name-only", &merged, &pushed]),
+        "src.txt"
     );
 }
 
@@ -593,11 +690,17 @@ fn a_merge_worker_rejects_a_non_merge_or_the_wrong_first_parent() {
 
 #[test]
 fn a_merge_worker_cannot_overwrite_a_branch_that_moves_during_work() {
-    for advance in [
+    for (advance, can_fast_forward) in [
         // A non-forced push alone would accept this move.
-        r#"moved=$(git rev-parse HEAD)
+        (
+            r#"moved=$(git rev-parse HEAD)
 git commit -q --allow-empty -m 'worker follow-up'"#,
-        r#"moved=$(git commit-tree "$ACCEPTED^{tree}" -p "$ACCEPTED" -p origin/main -m 'concurrent update')"#,
+            true,
+        ),
+        (
+            r#"moved=$(git commit-tree "$ACCEPTED^{tree}" -p "$ACCEPTED" -p origin/main -m 'concurrent update')"#,
+            false,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, accepted, _) = merge_scene(dir.path());
@@ -624,10 +727,68 @@ git commit -q --allow-empty -m 'worker follow-up'"#,
             .as_str()
             .unwrap()
             .to_owned();
+        if can_fast_forward {
+            assert!(
+                reason.contains("during the merge claim")
+                    && reason.contains(&accepted)
+                    && reason.contains(&moved),
+                "{reason}"
+            );
+        } else {
+            assert!(reason.contains("[rejected] (non-fast-forward)"), "{reason}");
+        }
+    }
+}
+
+#[test]
+fn a_merge_worker_refuses_a_branch_move_at_push() {
+    for position in ["HEAD^", "HEAD"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, accepted, _) = merge_scene(dir.path());
+        let api = api(merge_reply(&accepted), |_, _| None);
+        let bin = forge(dir.path(), MERGE_FORGE);
+        let origin = dir.path().join("origin.git");
+        tool(
+            &bin,
+            "git",
+            r#"
+set -eu
+PATH=${PATH#*:}
+for arg do
+    if [ "$arg" = push ]; then
+        moved=$(git -C "$WORK" rev-parse "$POSITION")
+        git -C "$WORK" push -q origin "$moved:refs/heads/card/demo/card-1"
+        printf '%s' "$moved" > "$WORK/.cm/moved"
+        break
+    fi
+done
+exec git "$@"
+"#,
+        );
+        let script = format!("{RESOLVE_MERGE}\ngit commit -q --allow-empty -m 'worker follow-up'");
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "merge",
+            &[],
+            &script,
+            &[
+                ("ACCEPTED", &accepted),
+                ("RESOLUTION", "resolved"),
+                ("WORK", work.to_str().unwrap()),
+                ("POSITION", position),
+            ],
+            Some(&bin),
+        );
+        assert!(!out.status.success(), "{position}: {:?}", text(&out));
+        let moved = std::fs::read_to_string(work.join(".cm/moved")).unwrap();
+        assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), moved);
+        assert_merge_requests(&api, Some("/release"));
+        let report = results(&api)[0].json();
+        let reason = report["reason"].as_str().unwrap();
+        assert!(reason.contains("during the merge claim"), "{reason}");
         assert!(
-            reason.contains("during the merge claim")
-                && reason.contains(&accepted)
-                && reason.contains(&moved),
+            reason.contains(&accepted) && reason.contains(&moved),
             "{reason}"
         );
     }

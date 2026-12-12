@@ -410,6 +410,12 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 }
 
 pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
+    if same(args.lane.as_str(), worktree::MERGE) {
+        return Err(Error::Input(
+            "use `cm work` for a merge claim so it can keep the starting branch tip through submission"
+                .to_owned(),
+        ));
+    }
     take(ctx, args, None, Error::retried).await.map(drop)
 }
 
@@ -990,22 +996,13 @@ fn worked(
                 Some(number) => Some(worktree::adopted(dir, &repo.shown, number, name)?),
                 None => worktree::proposed(dir, &repo.shown, name, &head)?,
             };
-            if let Some((_, start)) = merge {
-                if listed.is_none() {
-                    return Err(Error::Input(format!(
-                        "the merge branch {name} has no open pull request"
-                    ))
-                    .into());
-                }
-                let remote = crate::git::remote_tip(dir, name)?;
-                if remote != *start {
-                    return Err(Error::Input(format!(
-                        "origin's {name} moved from {start} to {remote} during the merge claim"
-                    ))
-                    .into());
-                }
+            if merge.is_some() && listed.is_none() {
+                return Err(Error::Input(format!(
+                    "the merge branch {name} has no open pull request"
+                ))
+                .into());
             }
-            worktree::push_to(dir, &repo, &format!("{head}:refs/heads/{name}"))?;
+            worktree::push_to(dir, &repo, name, &head, merge.map(|(_, start)| start))?;
             let pull = worktree::opened(dir, &repo.shown, name, &head, listed, title, summary)?;
             Ok((
                 types::RevisionBody::PullBody(types::RevisionBodyPullBody {

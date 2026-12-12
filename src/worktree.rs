@@ -387,19 +387,8 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<Option<Oid>, Error> {
         Place::Merge(..) => false,
         Place::Detached { scratch, .. } => *scratch,
     };
-    if !here && dirty(dir)? {
-        let ended = ClaimFile::read(dir).map_or("no claim cm recorded".to_owned(), |f| {
-            format!("card {}", f.card)
-        });
-        let name = format!("cm: left by {ended}, put aside for claim {}", file.claim);
-        git(dir, &["stash", "push", "--include-untracked", "-m", &name])?;
-        let left = git(dir, &["status", "--porcelain", "--untracked-files=all"])?;
-        if !left.is_empty() {
-            return Err(Error::Input(format!(
-                "Git still shows {} after the stash `{name}` (a repository inside the folder, or files a stashed ignore rule hid): the folder waits for a person to clean it",
-                left.replace('\n', ", ")
-            )));
-        }
+    if !here {
+        stash_leftovers(dir, file, matches!(place, Place::Merge(..)))?;
     }
     let target = match place {
         Place::Detached { commit, scratch } => {
@@ -424,6 +413,8 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<Option<Oid>, Error> {
                 }
             }
             git(dir, &["checkout", "--quiet", "-B", name, tip.as_str()])?;
+            // Origin's ignore rules can reveal files the previous checkout hid.
+            stash_leftovers(dir, file, true)?;
             return Ok(Some(tip));
         }
         Place::Branch(target) => target,
@@ -470,6 +461,32 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<Option<Oid>, Error> {
         }
     }
     Ok(None)
+}
+
+fn stash_leftovers(dir: &Path, file: &ClaimFile, merge: bool) -> Result<(), Error> {
+    if !dirty(dir)? {
+        return Ok(());
+    }
+    let ended = ClaimFile::read(dir).map_or("no claim cm recorded".to_owned(), |f| {
+        format!("card {}", f.card)
+    });
+    let name = format!("cm: left by {ended}, put aside for claim {}", file.claim);
+    let stash = ["stash", "push", "--include-untracked", "-m", &name];
+    let status = ["status", "--porcelain", "--untracked-files=all"];
+    git(dir, &stash)?;
+    let mut left = git(dir, &status)?;
+    if merge && !left.is_empty() {
+        // Stashing a local edit to .gitignore can reveal more untracked files.
+        git(dir, &stash)?;
+        left = git(dir, &status)?;
+    }
+    if !left.is_empty() {
+        return Err(Error::Input(format!(
+            "Git still shows {} after the stash `{name}` (a repository inside the folder, or files a stashed ignore rule hid): the folder waits for a person to clean it",
+            left.replace('\n', ", ")
+        )));
+    }
+    Ok(())
 }
 
 /// The first step beyond the accepted head must merge main into it. Follow only first
@@ -784,10 +801,16 @@ pub fn forge_repo(dir: &Path) -> Result<Destination, Error> {
     destination(dir).map(|(url, shown)| Destination { url, shown })
 }
 
-/// Pushes `refspec` to `to` and nowhere else, however origin's push URLs have changed since
+/// Pushes `head` to `branch` on `to` alone, however origin's push URLs have changed since
 /// `to` was read.
-pub fn push_to(dir: &Path, to: &Destination, refspec: &str) -> Result<(), Error> {
-    crate::git::push_to(dir, &to.url, &to.shown, refspec)
+pub fn push_to(
+    dir: &Path,
+    to: &Destination,
+    branch: &str,
+    head: &Oid,
+    start: Option<&Oid>,
+) -> Result<(), Error> {
+    crate::git::push_to(dir, &to.url, &to.shown, branch, head, start)
 }
 
 /// A direct card's push goes where cm reads main back from: origin's one push URL is its
