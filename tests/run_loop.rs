@@ -3,6 +3,8 @@
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
+#[path = "run_loop/recovery.rs"]
+mod recovery;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -803,6 +805,13 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
             // A release has made the card claimable even if its response never arrived.
             return Reply::Answer(200, api.demand.to_string());
         }
+        if req.path == DEMAND
+            && ending == FirstAttempt::DivergentOrigin
+            && starts == 2
+            && second_finished.get()
+        {
+            return Reply::Answer(200, api.demand.to_string());
+        }
         if req.path.ends_with("/claim-card-1/release") {
             let count = releases.get() + 1;
             releases.set(count);
@@ -833,7 +842,10 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
         if req.path.ends_with("/claims") {
             let (_, body) = api.answer(req);
             let mut claim: Value = serde_json::from_str(&body).unwrap();
-            if starts == 2 {
+            if starts == 3 {
+                claim["claim"] = json!("third-claim");
+                claim["generation"] = json!(3);
+            } else if starts == 2 {
                 claim["claim"] = json!("second-claim");
                 claim["generation"] = json!(2);
             } else if ending == FirstAttempt::LeaseCut {
@@ -845,7 +857,9 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
             }
             return Reply::Answer(200, claim.to_string());
         }
-        if req.path.ends_with("/second-claim/result") || req.path.ends_with("/second-claim/release")
+        if req.path.ends_with("/second-claim/result")
+            || req.path.ends_with("/second-claim/release")
+            || req.path.ends_with("/third-claim/release")
         {
             second_finished.set(true);
             let (kind, receipt) = if req.path.ends_with("/result") {
@@ -888,10 +902,13 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
             .chain(requests(&api, "/second-claim/release"))
             .next()
     });
+    let third = (ending == FirstAttempt::DivergentOrigin)
+        .then(|| calls(&api, "/third-claim/release", 1).remove(0));
     runner.stop();
     release_ack.recv_timeout(WAIT).unwrap();
 
-    assert_eq!(requests(&api, "/starts").len(), 2);
+    let attempts = if third.is_some() { 3 } else { 2 };
+    assert_eq!(requests(&api, "/starts").len(), attempts);
     let releases = requests(&api, "/claim-card-1/release");
     if lose_reply {
         assert!(releases.len() >= 3);
@@ -915,7 +932,7 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
             .all(|request| request.body == releases[0].body)
     );
     let claims = requests(&api, "/claims");
-    assert_eq!(claims.len(), 2);
+    assert_eq!(claims.len(), attempts);
     let tree = |claim: &Request| {
         rig.path("trees/build")
             .join(claim.json()["launch"].as_str().unwrap())
@@ -923,20 +940,30 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
     let old = tree(&claims[0]);
     let new = tree(&claims[1]);
     assert_ne!(old, new);
-    if ending == FirstAttempt::DivergentOrigin {
+    if let Some(third) = third {
         assert!(result.path.ends_with("/release"));
-        assert!(
-            result.json()["reason"]
-                .as_str()
-                .unwrap()
-                .contains("fast-forward")
-        );
+        for report in [result, third] {
+            assert!(
+                report.json()["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fast-forward"),
+                "{}",
+                report.body
+            );
+        }
         assert!(!rig.path("home/retry-head").exists());
         assert_eq!(sh(&old, &["show", "HEAD:private-commit"]), "private");
-        assert_eq!(
-            sh(&new, &["show", "HEAD:published-change"]),
-            "first attempt edit"
-        );
+        let third = tree(&claims[2]);
+        assert_ne!(third, old);
+        assert_ne!(third, new);
+        for clone in [&new, &third] {
+            assert_eq!(
+                sh(clone, &["show", "HEAD:published-change"]),
+                "first attempt edit"
+            );
+            assert!(!clone.join(".cm/claim.json").exists());
+        }
         assert_eq!(
             sh(
                 &rig.path("origin.git"),

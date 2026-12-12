@@ -1,5 +1,6 @@
 //! Transfer a loop attempt's work into its successor's fresh clone.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -17,10 +18,13 @@ pub(super) fn keep(
     target: &Target,
     roots: &[PathBuf],
 ) -> Result<(), Error> {
-    let generation = file.generation.saturating_sub(1);
-    if generation == 0 {
+    if file.generation <= 1 || roots.is_empty() {
         return Ok(());
     }
+    // The harness runs only after layout writes the claim file. A failed or
+    // killed setup can consume a generation without becoming a source of work.
+    let mut generation = 1;
+    let mut sources = BTreeMap::new();
     for root in roots {
         let entries = match fs::read_dir(root) {
             Ok(entries) => entries,
@@ -43,7 +47,7 @@ pub(super) fn keep(
                     continue;
                 }
             };
-            if earlier.generation == generation
+            if (generation..file.generation).contains(&earlier.generation)
                 && earlier.epoch == file.epoch
                 && same(&earlier.card, &file.card)
                 && earlier.card_kind == CardKind::Work
@@ -53,11 +57,28 @@ pub(super) fn keep(
                     t.branch == target.branch && same(&t.repository, &target.repository)
                 })
             {
-                return transfer(dir, &old, &target.branch);
+                if earlier.generation > generation {
+                    generation = earlier.generation;
+                    sources.clear();
+                }
+                sources
+                    .entry(earlier.launch.as_str().to_ascii_lowercase())
+                    .or_insert(old);
             }
         }
     }
-    Ok(())
+    // A restore can reuse a generation. The claim reply has no predecessor
+    // launch, so there is no basis for choosing between these clones.
+    if sources.len() > 1 {
+        return Err(Error::Input(format!(
+            "previous attempt is ambiguous: generation {generation} has launches {}",
+            sources.keys().cloned().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    match sources.into_values().next() {
+        Some(old) => transfer(dir, &old, &target.branch),
+        None => Ok(()),
+    }
 }
 
 enum Snapshot {
@@ -131,47 +152,58 @@ fn capture(dir: &Path, old: &Path, branch: &str, scratch: &Path) -> Result<Snaps
     if !git::holds(old, &["rev-parse", "--verify", "--quiet", &reference])? {
         return Ok(Snapshot::Missing);
     }
-    // Fetch just the card branch. Git's transport imports objects without sharing
-    // the old repository's configuration, object store, or working directory.
-    run(
-        git::command(dir)
-            .args([
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-recurse-submodules",
-                "--",
-            ])
-            .arg(old)
-            .arg(&reference),
-        "git fetch from",
-        old,
-    )?;
-    let tip = Oid::parse(&git::git(
-        dir,
-        &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
-    )?)
-    .map_err(Error::Input)?;
-    if git::git(old, &["branch", "--show-current"])? != branch {
-        // check_out only uses the pending edits when HEAD is on the card branch.
-        return Ok(Snapshot::Commits(tip));
-    }
-    idle(old, Some(branch))?;
-    if !dirty(old)? {
-        return Ok(Snapshot::Commits(tip));
-    }
+    // Allow one recapture if the old worker commits or checks out another
+    // branch while we read. Continued movement gives the claim back.
+    for _ in 0..2 {
+        // Fetch just the card branch through Git's transport so the clones
+        // share no configuration, object store, or working directory.
+        run(
+            git::command(dir)
+                .args([
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--",
+                ])
+                .arg(old)
+                .arg(&reference),
+            "git fetch from",
+            old,
+        )?;
+        let tip = Oid::parse(&git::git(
+            dir,
+            &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+        )?)
+        .map_err(Error::Input)?;
+        let current = git::git(old, &["branch", "--show-current"])?;
+        // check_out only keeps pending edits when HEAD is on the card branch.
+        let patch = if current == branch {
+            idle(old, Some(branch))?;
+            if dirty(old)? {
+                Some(working_patch(dir, old, scratch, &tip)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-    let patch = working_patch(dir, old, scratch, &tip)?;
-    // A concurrent checkout or commit can invalidate the base of the patch.
-    if git::git(old, &["branch", "--show-current"])? != branch
-        || git::git(old, &["rev-parse", "--verify", &reference])? != tip.as_str()
-    {
-        return Err(Error::Input(format!(
-            "{} changed branches or commits while its work was being kept",
-            old.display()
-        )));
+        // A clean or detached source may have just committed the edit we would
+        // otherwise have captured in the patch. Validate those snapshots too.
+        if git::git(old, &["branch", "--show-current"])? == current
+            && git::git(old, &["rev-parse", "--verify", &reference])? == tip.as_str()
+        {
+            return Ok(match patch {
+                Some(patch) => Snapshot::Edits { tip, patch },
+                None => Snapshot::Commits(tip),
+            });
+        }
     }
-    Ok(Snapshot::Edits { tip, patch })
+    Err(Error::Input(format!(
+        "{} changed branches or commits during both attempts to keep its work",
+        old.display()
+    )))
 }
 
 fn checkout(dir: &Path, branch: &str, tip: &Oid) -> Result<(), Error> {
