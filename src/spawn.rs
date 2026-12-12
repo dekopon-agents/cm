@@ -10,7 +10,7 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 mod sample;
-use sample::Sample;
+use sample::{Detail, Sample};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
@@ -33,8 +33,8 @@ impl Class {
         let stall = shorter.stall.map_or(stall, |value| value.min(stall));
         let ceiling = shorter.ceiling.map_or(ceiling, |value| value.min(ceiling));
         let interval = shorter.sample_every.unwrap_or(SAMPLE_EVERY);
-        // Get a baseline before a shortened stall window closes. Keep the
-        // runner's existing tick as the fastest sampling rate, even for zero.
+        // Shorten the interval along with the stall window. Keep the runner's
+        // existing tick as the fastest sampling rate, even for zero.
         let sample_every = interval.min(SAMPLE_EVERY).min(stall / 2).max(TICK);
         Timing {
             stall,
@@ -56,6 +56,18 @@ struct Timing {
     stall: Duration,
     ceiling: Duration,
     sample_every: Duration,
+}
+
+impl Timing {
+    fn sample_detail(self) -> Detail {
+        // A scheduler can update CPU accounting less often than a very short
+        // stall window. Check for runnable work in that case too.
+        if self.stall <= Duration::from_millis(20) && !self.stall.is_zero() {
+            Detail::Scheduling
+        } else {
+            Detail::Counters
+        }
+    }
 }
 
 pub(crate) enum Mode<'a> {
@@ -163,15 +175,9 @@ impl Spec {
             command: shown.to_owned(),
             cause,
         })?;
-        run(
-            &mut child,
-            shown,
-            class,
-            timing,
-            stdin,
-            began,
-            Sample::group,
-        )
+        run(&mut child, shown, class, timing, stdin, began, |group| {
+            Sample::group(group, timing.sample_detail())
+        })
     }
 }
 
@@ -407,7 +413,7 @@ enum Stall {
     Sampling {
         idle_since: Instant,
         next_sample: Instant,
-        last: Option<Sample>,
+        last: Option<(Instant, Sample)>,
     },
     Disabled(Option<Sample>),
 }
@@ -437,14 +443,17 @@ impl Stall {
             match sample() {
                 Ok(current) => {
                     let observed = Instant::now();
-                    if last
-                        .as_ref()
-                        .is_some_and(|previous| current.progressed(previous))
-                    {
+                    if last.as_ref().is_none_or(|(before, previous)| {
+                        // A sample taken just before the stall may cover a
+                        // fraction of a period. A single poll wake-up in
+                        // that fraction must still meet the CPU threshold.
+                        let elapsed = observed.duration_since(*before).max(timing.sample_every);
+                        current.progressed(previous, elapsed)
+                    }) {
                         *idle_since = observed;
                     }
                     *next_sample = observed + timing.sample_every;
-                    *last = Some(current);
+                    *last = Some((observed, current));
                 }
                 Err(cause) => {
                     // A closed stderr must not prevent the run reaching its ceiling.
@@ -452,7 +461,7 @@ impl Stall {
                         io::stderr(),
                         "cm: process group sampling failed; using the ceiling: {cause}"
                     );
-                    *self = Self::Disabled(last.take());
+                    *self = Self::Disabled(last.take().map(|(_, sample)| sample));
                     return None;
                 }
             }
@@ -462,7 +471,8 @@ impl Stall {
 
     fn last(self) -> Option<Sample> {
         match self {
-            Self::Sampling { last, .. } | Self::Disabled(last) => last,
+            Self::Sampling { last, .. } => last.map(|(_, sample)| sample),
+            Self::Disabled(last) => last,
         }
     }
 }
@@ -489,7 +499,9 @@ fn collect(
     let ceiling_at = began + timing.ceiling;
     let mut stall = Stall::Sampling {
         idle_since: began,
-        next_sample: began + timing.sample_every,
+        // Sample on the first pass so CPU spent before the first periodic
+        // sample can renew the stall window.
+        next_sample: began,
         last: None,
     };
     let group = child.id() as libc::pid_t;

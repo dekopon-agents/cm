@@ -299,6 +299,88 @@ fn a_quiet_cpu_bound_child_reaches_the_ceiling() {
 }
 
 #[test]
+fn a_runnable_child_survives_a_stall_shorter_than_a_cpu_update() {
+    let tree = Tree::new();
+    let mut child = tree.started("touch ready; while :; do :; done");
+    let began = Instant::now();
+    let ceiling = Duration::from_millis(100);
+    let timing = Class::Probe.limits(Shorter {
+        stall: Some(TICK),
+        ceiling: Some(ceiling),
+        ..Shorter::default()
+    });
+    let error = run(
+        &mut child,
+        "fixture shell",
+        Class::Probe,
+        timing,
+        None,
+        began,
+        |group| Sample::group(group, timing.sample_detail()),
+    )
+    .unwrap_err();
+    assert_clock(&error, Clock::Ceiling, ceiling, true);
+}
+
+#[test]
+fn cpu_work_before_the_first_periodic_sample_renews_the_stall() {
+    let out = Spec::new("perl")
+        .args([
+            "-MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep",
+            "-e",
+            r#"my $start = clock_gettime(CLOCK_MONOTONIC);
+               1 while clock_gettime(CLOCK_MONOTONIC) < $start + .15;
+               sleep($start + .64 - clock_gettime(CLOCK_MONOTONIC));"#,
+        ])
+        .start(
+            "fixture perl",
+            Mode::Run {
+                class: Class::Probe,
+                shorter: Shorter {
+                    stall: Some(STALL),
+                    ceiling: Some(CEILING),
+                    ..Shorter::default()
+                },
+                stdin: None,
+            },
+        )
+        .unwrap();
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+}
+
+#[test]
+fn an_idle_poll_loop_stalls_despite_using_some_cpu() {
+    let stall = Duration::from_millis(1500);
+    let ceiling = Duration::from_secs(4);
+    let out = Spec::new("perl")
+        .args([
+            "-MTime::HiRes=clock_gettime,CLOCK_PROCESS_CPUTIME_ID,sleep",
+            "-e",
+            r#"while (1) {
+                   my $end = clock_gettime(CLOCK_PROCESS_CPUTIME_ID) + .0012;
+                   1 while clock_gettime(CLOCK_PROCESS_CPUTIME_ID) < $end;
+                   sleep(.04);
+               }"#,
+        ])
+        .start(
+            "fixture perl",
+            Mode::Run {
+                class: Class::Network,
+                shorter: Shorter {
+                    stall: Some(stall),
+                    ceiling: Some(ceiling),
+                    ..Shorter::default()
+                },
+                stdin: None,
+            },
+        )
+        .unwrap_err();
+    assert_clock(&out, Clock::Stall, stall, true);
+    assert!(matches!(out, Failure::TimedOut { stderr, .. } if stderr.is_empty()));
+}
+
+#[test]
 fn a_quiet_cpu_bound_grandchild_keeps_its_group_alive() {
     let tree = Tree::new();
     let start = Instant::now();
@@ -392,7 +474,7 @@ fn sampling_failure_warns_once_and_preserves_the_ceiling_and_last_good_sample() 
                     |group| {
                         calls += 1;
                         if calls <= successful {
-                            Sample::group(group)
+                            Sample::group(group, Detail::Counters)
                         } else {
                             Err(io::Error::other(format!(
                                 "fixture sample {successful} failed"
@@ -443,7 +525,7 @@ fn zero_starts_and_reaps_even_a_child_ready_to_exit() {
             }),
             None,
             start,
-            Sample::group,
+            |group| Sample::group(group, Detail::Counters),
         )
         .unwrap_err();
         check_elapsed(start, Duration::ZERO);
