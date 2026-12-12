@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::types::{CardKind, Pin, RevisionBody, Target, TargetBase};
 use crate::error::Error;
 use crate::git::{Oid, git, holds};
-use crate::id::Id;
+use crate::id::{Id, same};
 use crate::spawn::{Class, Mode, Spec};
 
 pub const CLAIM: &str = ".cm/claim.json";
@@ -25,6 +25,7 @@ pub const UNSENT: &str = ".cm/unsent.json";
 pub const PACKET: &str = ".cm/packet.md";
 const SCHEMA: &str = ".cm/result.schema.json";
 pub const RESULT: &str = ".cm/result.json";
+pub(crate) const MERGE: &str = "merge";
 
 /// The claim a worktree holds: what cm itself knows (the epoch, lane and launch, the reap
 /// paths, main's tip when it claimed, and the caller's word that the repository takes no
@@ -58,7 +59,11 @@ pub struct ClaimFile {
 /// Where a claim puts the worktree.
 pub enum Place<'a> {
     /// A work card in a repository that takes pull requests: on the target's branch.
-    Branch(&'a Target),
+    Branch {
+        target: &'a Target,
+        /// A merge claim starts here and submits a merge with this first parent.
+        accepted: Option<Oid>,
+    },
     /// `HEAD` detached at this commit; a scratch worktree is reset there.
     Detached { commit: Oid, scratch: bool },
 }
@@ -105,10 +110,10 @@ impl ClaimFile {
         }
     }
 
-    /// Where the card's kind puts the worktree: a work card on its target's branch, or at
-    /// main's tip with `--direct`; a preflight at the target's base or at main's tip when
-    /// claimed before cloning without a base; a review or ship card at
-    /// the head it judges; a bug card at main's tip.
+    /// Work cards use the target branch, at the accepted head for a merge claim, or main's
+    /// tip with `--direct`. A preflight uses the target base or main's tip when claimed before
+    /// cloning without a base. Reviews and ship claims use the head they judge. Bug cards use
+    /// main's tip.
     pub fn place(&self) -> Result<Place<'_>, Error> {
         let lacks = |what: &str| Error::BadReply {
             operation: "claim",
@@ -116,7 +121,25 @@ impl ClaimFile {
         };
         let target = || self.target.as_ref().ok_or_else(|| lacks("target"));
         match (self.card_kind, self.direct) {
-            (CardKind::Work, false) => Ok(Place::Branch(target()?)),
+            (CardKind::Work, direct) if same(self.lane.as_str(), MERGE) => {
+                if direct {
+                    return Err(Error::Input(
+                        "a merge claim needs a pull request branch".to_owned(),
+                    ));
+                }
+                let target = target()?;
+                let Some(TargetBase::AcceptedBase(base)) = &target.base else {
+                    return Err(lacks("accepted head"));
+                };
+                Ok(Place::Branch {
+                    target,
+                    accepted: Some(replied(&base.commit, "accepted head")?),
+                })
+            }
+            (CardKind::Work, false) => Ok(Place::Branch {
+                target: target()?,
+                accepted: None,
+            }),
             (CardKind::Work, true) | (CardKind::Bug, _) => Ok(Place::Detached {
                 commit: self.tip.clone(),
                 scratch: false,
@@ -157,6 +180,7 @@ fn based(target: &Target) -> Result<Oid, Error> {
         operation: "claim",
         why: "the claim's target names no base".to_owned(),
     })? {
+        TargetBase::AcceptedBase(base) => &base.commit,
         TargetBase::PreflightBase(base) => &base.commit,
         TargetBase::ClientBase(base) => &base.commit,
     };
@@ -362,6 +386,13 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// the claim back, and the folder waits for a person to clean it.
 pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
     let place = file.place()?;
+    if let Place::Branch {
+        target,
+        accepted: Some(accepted),
+    } = &place
+    {
+        merge_branch(dir, &target.branch, accepted, None)?;
+    }
     let scratch = matches!(place, Place::Detached { scratch: true, .. });
     for (mark, is_ref, _, end) in IN_PROGRESS {
         if !scratch && marked(dir, mark, *is_ref)?.is_some() {
@@ -369,7 +400,7 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
         }
     }
     let here = match &place {
-        Place::Branch(target) => git(dir, &["branch", "--show-current"])? == target.branch,
+        Place::Branch { target, .. } => git(dir, &["branch", "--show-current"])? == target.branch,
         Place::Detached { scratch, .. } => *scratch,
     };
     if !here && dirty(dir)? {
@@ -386,11 +417,14 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
             )));
         }
     }
-    let target = match place {
+    let (target, accepted) = match place {
         Place::Detached { commit, scratch } => return detach(dir, &commit, scratch),
-        Place::Branch(target) => target,
+        Place::Branch { target, accepted } => (target, accepted),
     };
     let name = target.branch.as_str();
+    if let Some(accepted) = accepted {
+        return check_out_merge(dir, name, &accepted, here);
+    }
     let remote = crate::git::remote_has(dir, name)?;
     if let (Some(pull), false) = (target.pull, remote) {
         return Err(Error::Input(format!(
@@ -430,6 +464,88 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
             let base = fetched(dir, &based(target)?)?;
             git(dir, &["checkout", "--quiet", "-b", name, base.as_str()])?;
         }
+    }
+    Ok(())
+}
+
+/// A merge starts at the accepted head. A submission may also see its own already-pushed
+/// commit when it retries. A different remote head belongs to someone else's work.
+pub(crate) fn merge_branch(
+    dir: &Path,
+    name: &str,
+    accepted: &Oid,
+    submitted: Option<&Oid>,
+) -> Result<Oid, Error> {
+    let tip = crate::git::remote_tip(dir, name)?;
+    if tip != *accepted && Some(&tip) != submitted {
+        return Err(Error::Input(format!(
+            "origin's {name} is at {tip}, different from the accepted head {accepted}"
+        )));
+    }
+    Ok(tip)
+}
+
+/// Start the branch at the accepted head, advancing an existing branch by fast-forward.
+fn check_out_merge(dir: &Path, name: &str, accepted: &Oid, here: bool) -> Result<(), Error> {
+    let local = format!("refs/heads/{name}");
+    if holds(dir, &["show-ref", "--verify", "--quiet", &local])? {
+        let head = crate::git::commit(dir, &local)?;
+        if !crate::git::ancestor(dir, &head, accepted)? {
+            return Err(Error::Input(format!(
+                "the local branch {name} is at {head} and cannot fast-forward to the accepted head {accepted}"
+            )));
+        }
+        if !here {
+            git(dir, &["checkout", "--quiet", name])?;
+        }
+        if head != *accepted && !dirty(dir)? {
+            git(dir, &["merge", "--quiet", "--ff-only", accepted.as_str()])?;
+        }
+    } else {
+        git(dir, &["checkout", "--quiet", "-b", name, accepted.as_str()])?;
+    }
+    at_merge_start(dir, name, accepted)
+}
+
+/// A repeated claim is already laid out. Check it without resetting the previous worker's
+/// work or giving back a claim that worker may still hold.
+pub(crate) fn verify_merge_start(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
+    if let Place::Branch {
+        target,
+        accepted: Some(accepted),
+    } = file.place()?
+    {
+        merge_branch(dir, &target.branch, &accepted, None)?;
+        at_merge_start(dir, &target.branch, &accepted)?;
+    }
+    Ok(())
+}
+
+fn at_merge_start(dir: &Path, name: &str, accepted: &Oid) -> Result<(), Error> {
+    idle(dir, Some(name))?;
+    let head = crate::git::head(dir)?;
+    if head != *accepted || dirty(dir)? {
+        return Err(Error::Input(format!(
+            "a merge claim needs a clean {name} worktree at the accepted head {accepted}. HEAD is {head}"
+        )));
+    }
+    Ok(())
+}
+
+/// Only an already-committed resolution can be submitted. An ordinary commit would lose
+/// the accepted head as first parent if it were placed on top of a merge.
+pub(crate) fn check_merge(dir: &Path, head: &Oid, accepted: &Oid) -> Result<(), Error> {
+    let parents = git(dir, &["show", "-s", "--format=%P", head.as_str()])?;
+    let mut parents = parents.split_whitespace();
+    if parents.next() != Some(accepted.as_str()) || parents.next().is_none() {
+        return Err(Error::Input(format!(
+            "{head} must be a merge commit whose first parent is the accepted head {accepted}"
+        )));
+    }
+    if dirty(dir)? {
+        return Err(Error::Input(format!(
+            "the merge worktree has changes outside the merge commit {head}"
+        )));
     }
     Ok(())
 }
@@ -570,7 +686,7 @@ const PATCH_DIFF: &[&str] = &[
 
 /// A change's patch id: the pinned diff from `base`, its merge base, to `head`, through
 /// `git patch-id --verbatim`, since white space is part of the change.
-pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
+pub fn patch_id(dir: &Path, base: &Oid, head: &Oid, merge: bool) -> Result<Oid, Error> {
     let failed = |command: &str, why: String| Error::Tool {
         command: command.to_owned(),
         why,
@@ -579,6 +695,11 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
     args.extend([base.as_str(), head.as_str()]);
     let diff = crate::git::bytes(dir, &args)?;
     if diff.is_empty() {
+        // When a resolution takes the base's version for every conflict, Git emits no
+        // patch id. Use the SHA-1 of an empty input to keep the API's 40-hex format.
+        if merge {
+            return Oid::parse("da39a3ee5e6b4b0d3255bfef95601890afd80709").map_err(Error::Input);
+        }
         return Err(Error::Input(format!("no change between {base} and {head}")));
     }
     let out = crate::git::command(dir)?
@@ -1201,7 +1322,7 @@ mod tests {
         sh(&work, &["checkout", "-q", "-b", "card"]);
         std::fs::write(work.join("a.txt"), "1\n2\n3\n4\n5\n6\nseven\n8\n").unwrap();
         sh(&work, &["commit", "-q", "-am", "card"]);
-        let first = patch_id(&work, &base, &id(&work, "HEAD")).unwrap();
+        let first = patch_id(&work, &base, &id(&work, "HEAD"), false).unwrap();
         sh(&work, &["checkout", "-q", "main"]);
         std::fs::write(work.join("a.txt"), "1\n2\n3\n4\nfive\n6\n7\n8\n").unwrap();
         sh(&work, &["commit", "-q", "-am", "beside"]);
@@ -1209,13 +1330,16 @@ mod tests {
         sh(&work, &["merge", "-q", "--no-edit", "main"]);
         let merged_base = id(&work, "main");
         assert_eq!(
-            patch_id(&work, &merged_base, &id(&work, "HEAD")).unwrap(),
+            patch_id(&work, &merged_base, &id(&work, "HEAD"), false).unwrap(),
             first
         );
         sh(&work, &["checkout", "-q", "-b", "spaced", base.as_str()]);
         std::fs::write(work.join("a.txt"), "1\n2\n3\n4\n5\n6\nse ven\n8\n").unwrap();
         sh(&work, &["commit", "-q", "-am", "spaced"]);
-        assert_ne!(patch_id(&work, &base, &id(&work, "HEAD")).unwrap(), first);
+        assert_ne!(
+            patch_id(&work, &base, &id(&work, "HEAD"), false).unwrap(),
+            first
+        );
     }
 
     #[test]
@@ -1227,7 +1351,7 @@ mod tests {
             sh(&work, &["checkout", "-q", "-b", branch, base.as_str()]);
             std::fs::write(work.join("a.txt"), format!("1\n2\n3\n4\n5\n6\n7\n{last}")).unwrap();
             sh(&work, &["commit", "-q", "-am", branch]);
-            ids.push(patch_id(&work, &base, &id(&work, "HEAD")).unwrap());
+            ids.push(patch_id(&work, &base, &id(&work, "HEAD"), false).unwrap());
         }
         assert_ne!(ids[0], ids[1]);
     }
@@ -1264,7 +1388,7 @@ mod tests {
             sh(&work, &["checkout", "-q", "-b", branch, base.as_str()]);
             std::fs::write(work.join("a.txt"), format!("1\n2\n3\n4\n5\n6\n{line}\n8\n")).unwrap();
             sh(&work, &["commit", "-q", "-am", branch]);
-            ids.push(patch_id(&work, &base, &id(&work, "HEAD")).unwrap());
+            ids.push(patch_id(&work, &base, &id(&work, "HEAD"), false).unwrap());
         }
         assert_ne!(ids[0], ids[1]);
     }
@@ -1324,7 +1448,7 @@ mod tests {
             sh(work, &["checkout", "-q", "-b", which, base.as_str()]);
             change(work, which);
             sh(work, &["commit", "-q", "-m", which]);
-            ids.push(patch_id(work, &base, &id(work, "HEAD")).unwrap());
+            ids.push(patch_id(work, &base, &id(work, "HEAD"), false).unwrap());
         }
         (ids.remove(0), ids.remove(0))
     }

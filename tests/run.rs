@@ -576,6 +576,11 @@ impl Shipped {
         assert!(self.out.status.success(), "{:?}", self.said());
     }
 
+    fn conflicted(&self) {
+        assert_eq!(self.verdict(), ("conflict", ""), "{:?}", self.said());
+        assert!(self.out.status.success(), "{:?}", self.said());
+    }
+
     fn asked(&self, says: &str) {
         assert_eq!(self.report.0, "asks", "{:?}", self.said());
         let reason = self.report.1["reason"].as_str().unwrap();
@@ -708,11 +713,11 @@ fn a_claim_that_is_not_a_ship_gates_is_given_back() {
 }
 
 #[test]
-fn a_pull_request_that_conflicts_before_it_is_armed_is_a_fix() {
+fn a_pull_request_that_conflicts_before_it_is_armed_reports_conflict() {
     let w = world();
     let conflicting = set(pr(&w.r), "mergeable", json!("CONFLICTING"));
     let s = ship(&w, &[], &[(READ, vec![ok(conflicting)])]);
-    s.fixed("conflicts with the base");
+    s.conflicted();
     assert!(s.notes.is_empty());
 }
 
@@ -1192,18 +1197,16 @@ fn a_drop_after_the_rerun_is_an_ask() {
     assert_eq!(w.count(&enqueue(&w.r)), 1);
 }
 
-/// S6.9: the forge's `merge_conflict` is a `fix` whatever `mergeable` reads yet.
+/// The queue's removal reason is enough even if GitHub has not computed mergeability yet.
 #[test]
-fn a_drop_for_a_conflict_is_a_fix() {
-    let w = world();
+fn a_queue_removal_for_a_conflict_reports_conflict() {
     for mergeable in ["CONFLICTING", "UNKNOWN"] {
-        let w2 = world();
-        let w = if mergeable == "UNKNOWN" { &w2 } else { &w };
+        let w = world();
         let conflict = removed(&w.r, "M1", Some("merge_conflict"), QUEUE);
         let conflict = set(conflict, "mergeable", json!(mergeable));
-        let mut c = arms(w, 0);
+        let mut c = arms(&w, 0);
         c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(conflict)];
-        ship(w, &[], &calls(&c)).fixed("conflicts with the base");
+        ship(&w, &[], &calls(&c)).conflicted();
     }
 }
 
@@ -1564,7 +1567,7 @@ fn the_read_after_green_checks_decides_on_every_field() {
         c[0].1 = vec![ok(pr(&w.r)), ok(then)];
         let s = ship(&w, &[arming(&w.r, "none")], &calls(&c));
         match case {
-            "conflict" => s.fixed("conflicts with the base"),
+            "conflict" => s.conflicted(),
             "no queue" => s.released("has no merge queue"),
             "removal" => s.asked("by someone"),
             "moved" => s.fixed("the branch changed after review"),

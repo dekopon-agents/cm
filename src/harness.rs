@@ -314,14 +314,21 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
             }),
             &["result", "ask"],
         ),
-        CardKind::Preflight | CardKind::Review | CardKind::Ship => (
-            serde_json::json!({
-                "verdict": {"type": "string", "enum": ["accept", "fix"]},
-                "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
-                    "required": ["row", "text"], "properties": {"row": {"type": "string"}, "text": {"type": "string"}}}},
-            }),
-            &["verdict", "findings"],
-        ),
+        CardKind::Preflight | CardKind::Review | CardKind::Ship => {
+            let verdicts: &[&str] = if kind == CardKind::Ship {
+                &["accept", "fix", "conflict"]
+            } else {
+                &["accept", "fix"]
+            };
+            (
+                serde_json::json!({
+                    "verdict": {"type": "string", "enum": verdicts},
+                    "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+                        "required": ["row", "text"], "properties": {"row": {"type": "string"}, "text": {"type": "string"}}}},
+                }),
+                &["verdict", "findings"],
+            )
+        }
     };
     serde_json::json!({"type": "object", "additionalProperties": false,
         "required": required, "properties": properties})

@@ -18,7 +18,7 @@ use crate::work::{self, Held, Report, Signer};
 use ship::End;
 
 /// The one script lane 0.1.0 has.
-const SHIP: &str = "ship";
+pub(crate) const SHIP: &str = "ship";
 
 /// A run of starts that made no claim and pauses a lane: three in a row.
 const DEAD: usize = 3;
@@ -551,6 +551,10 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
             };
             (verdict(types::VerdictWord::Fix, vec![finding], None)?, None)
         }
+        End::Conflict => (
+            verdict(types::VerdictWord::Conflict, Vec::new(), None)?,
+            None,
+        ),
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
         End::Release(why) => (
             Report::Release {

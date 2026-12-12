@@ -537,6 +537,40 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
 }
 
 #[test]
+fn a_conflict_verdict_is_only_sent_for_ship() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = StandIn::start(|_, _| {
+        (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~ship~1", "verdict": "conflict"}, "opened": []}).to_string())
+    });
+    let tokens = dir.path();
+    for lane in ["review", "ship"] {
+        token(tokens, "demo", "work", Some(lane));
+        let out = cm(
+            &api.url,
+            tokens,
+            &[
+                "--epoch", "demo", "verdict", "conflict", "--lane", lane, "--claim", "claim-1",
+            ],
+        );
+        if lane == "ship" {
+            assert!(out.status.success(), "{:?}", text(&out));
+        } else {
+            assert!(!out.status.success());
+            assert!(
+                text(&out)
+                    .1
+                    .contains("only a ship claim can give a conflict verdict")
+            );
+            assert!(api.requests().is_empty());
+        }
+    }
+    let sent = api.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/result");
+    assert_eq!(sent[0].json()["verdict"], "conflict");
+}
+
+#[test]
 fn nothing_claimable_exits_zero_and_says_so() {
     let api = StandIn::start(|_, _| (409, problem("nothing_claimable", "nothing on lane-a")));
     let dir = tempfile::tempdir().unwrap();

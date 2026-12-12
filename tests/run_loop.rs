@@ -420,6 +420,41 @@ fn create(dir: &Path) {
 }
 
 #[test]
+fn merge_settings_launch_the_worker_on_the_accepted_branch() {
+    let rig = Rig::new();
+    rig.configure(&[("merge", "codex-exec", "model-a", "high")]);
+    let work = rig.path("work");
+    let branch = "card/demo/card-1";
+    sh(&work, &["checkout", "-qb", branch]);
+    sh(
+        &work,
+        &["commit", "-q", "--allow-empty", "-m", "reviewed change"],
+    );
+    let accepted = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["push", "-q", "origin", branch]);
+    let service = rig.basic(vec![lane("merge", &["card-1"], 1, 0)]);
+    let accepted_at_claim = accepted.clone();
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/merge/claims") {
+            let mut claim = claimed(req, &service.base);
+            claim["target"]["base"] = json!({"from": "accepted", "commit": accepted_at_claim});
+            return (200, claim.to_string());
+        }
+        service.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let claims = requests(&api, "/merge/claims");
+    assert_eq!(claims.len(), 1);
+    rig.assert_worker(&claims[0], "merge", "card-1", "model-a high", "none");
+    let launch = claims[0].json()["launch"].as_str().unwrap().to_owned();
+    let tree = rig.path(&format!("trees/merge/{launch}"));
+    assert_eq!(sh(&tree, &["branch", "--show-current"]), branch);
+    assert_eq!(sh(&tree, &["rev-parse", "HEAD"]), accepted);
+}
+
+#[test]
 fn a_counted_card_runs_cm_work_in_its_own_clone_with_the_lane_kit() {
     let rig = Rig::new();
     let origin = rig.path("origin.git");

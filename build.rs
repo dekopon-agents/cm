@@ -36,6 +36,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         "RecipeKind",
         progenitor::TypePatch::default().with_derive("clap::ValueEnum"),
     );
+    settings.with_patch(
+        "VerdictWord",
+        progenitor::TypePatch::default().with_derive("clap::ValueEnum"),
+    );
     let generator = progenitor::Generator::build(&settings, &spec)?;
     let code = prettyplease::unparse(&syn::parse2(generator.generate_sdk().into_stream())?);
     let out = PathBuf::from(std::env::var("OUT_DIR")?).join("api.rs");

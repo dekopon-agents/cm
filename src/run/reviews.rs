@@ -47,6 +47,7 @@ pub(super) fn warning(card: &str, events: &[Logged]) -> Option<Warning> {
                         let review = match verdict.verdict {
                             VerdictWord::Accept => Review::Accepted,
                             VerdictWord::Fix => Review::Fix(verdict.findings.len()),
+                            VerdictWord::Conflict => continue,
                         };
                         entry.insert((gate, review));
                     }

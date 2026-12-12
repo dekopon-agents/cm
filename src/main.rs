@@ -98,7 +98,9 @@ enum Command {
     /// cm wraps Git for the card, so run this rather than committing, rebasing and pushing by
     /// hand. In a worktree it commits what you left. On a direct card it rebases onto origin's
     /// main and pushes, and pushes again only when Git refuses because main moved. On a
-    /// pull-request card it pushes the branch and opens the pull request. After a direct push:
+    /// pull-request card it pushes the branch and opens the pull request. For a merge claim,
+    /// commit the resolved merge first and cm will push it to the existing pull request.
+    /// After a direct push:
     /// when cm cannot tell whether it landed, or after it the API gives no answer, refuses the
     /// token or asks for a newer cm, it stops, leaves HEAD where it is and prints, as its last
     /// line, the one `cm submit ... --commit <sha>` that finishes; a report that gets no answer

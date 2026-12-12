@@ -14,7 +14,7 @@ use crate::error::{DIRECT_GRANT, Error, GrantProblem};
 use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
-use crate::plan::{Remedy, Verdict, call, with};
+use crate::plan::{Remedy, call, with};
 use crate::worktree::{self, ClaimFile, Place};
 use types::{CardKind, RecipeKind};
 
@@ -621,6 +621,11 @@ async fn take(
     kept: fn(&Error) -> bool,
 ) -> Result<bool, Error> {
     let epoch = ctx.epoch()?;
+    if same(args.lane.as_str(), worktree::MERGE) && (args.worktree.is_none() || args.direct) {
+        return Err(Error::Input(
+            "a merge claim needs a pull request worktree".to_owned(),
+        ));
+    }
     let clone = args.worktree.as_deref().zip(origins);
     let tip = match (&args.worktree, clone) {
         (Some(dir), None) => Some(ready_tip(dir, &args.reap)?),
@@ -729,6 +734,9 @@ async fn take(
             let held = dir.join(worktree::PACKET);
             let text = std::fs::read_to_string(&held).map_err(|e| Error::io(&held, e))?;
             handed(&text, hash, &held.display().to_string())?;
+            if same(file.lane.as_str(), worktree::MERGE) {
+                worktree::verify_merge_start(dir, &file)?;
+            }
         }
         let set_up: Result<(), Error> = (|| {
             if !laid {
@@ -942,25 +950,41 @@ fn worked(
     public(summary)?;
     let place = file.place()?;
     let branch = match &place {
-        Place::Branch(target) => Some(target.branch.as_str()),
+        Place::Branch { target, .. } => Some(target.branch.as_str()),
         Place::Detached { .. } => None,
     };
     worktree::idle(dir, branch)?;
     match place {
-        Place::Branch(target) => {
+        Place::Branch { target, accepted } => {
             let name = target.branch.as_str();
             crate::git::resets_push_urls(dir)?;
             let repo = worktree::forge_repo(dir)?;
-            worktree::commit_all(dir, summary)?;
+            if accepted.is_none() {
+                worktree::commit_all(dir, summary)?;
+            }
             let head = file.head(dir)?;
+            if let Some(accepted) = &accepted {
+                worktree::check_merge(dir, &head, accepted)?;
+            }
             let tip = crate::git::main_tip(dir)?;
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
-            let patch = worktree::patch_id(dir, &merge_base, &head)?;
+            let patch = worktree::patch_id(dir, &merge_base, &head, accepted.is_some())?;
             let listed = match target.pull {
                 Some(number) => Some(worktree::adopted(dir, &repo.shown, number, name)?),
                 None => worktree::proposed(dir, &repo.shown, name, &head)?,
             };
-            worktree::push_to(dir, &repo, &format!("{head}:refs/heads/{name}"))?;
+            let refspec = format!("{head}:refs/heads/{name}");
+            if let Some(accepted) = &accepted {
+                if listed.is_none() {
+                    return Err(Error::Input(format!(
+                        "the merge branch {name} has no open pull request"
+                    ))
+                    .into());
+                }
+                push_merge(dir, &repo, name, &refspec, accepted, &head)?;
+            } else {
+                worktree::push_to(dir, &repo, &refspec)?;
+            }
             let pull = worktree::opened(dir, &repo.shown, name, &head, listed, title, summary)?;
             Ok((
                 types::RevisionBody::PullBody(types::RevisionBodyPullBody {
@@ -988,6 +1012,32 @@ fn worked(
             Ok((commit_revision(pushed.to_string()), files, Some(pushed)))
         }
     }
+}
+
+/// Publish a merge by fast-forward. A push whose reply was lost may have landed already.
+fn push_merge(
+    dir: &Path,
+    repo: &worktree::Destination,
+    branch: &str,
+    refspec: &str,
+    accepted: &Oid,
+    head: &Oid,
+) -> Result<(), Error> {
+    if worktree::merge_branch(dir, branch, accepted, Some(head))? == *head {
+        return Ok(());
+    }
+    if let Err(push) = worktree::push_to(dir, repo, refspec) {
+        match worktree::merge_branch(dir, branch, accepted, Some(head)) {
+            Ok(tip) if tip == *head => eprintln!("cm: {push}. Origin holds the merge {head}"),
+            Ok(_) => return Err(push),
+            Err(read) => {
+                return Err(Error::Input(format!(
+                    "{push}. Could not confirm the push: {read}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Text `cm` puts on the public forge (a commit message, a pull request's title and body) never
@@ -1127,6 +1177,13 @@ fn beyond(dir: &Path, tip: &Oid, at: &Oid) -> Result<(), Error> {
 /// Checks the claim's kind and parses adoptions before committing. Each adopted file is read
 /// from the rebased commit before pushing and from the published commit before reporting.
 fn prepared(held: &Held, args: &SubmitArgs, usage: Option<types::Usage>) -> Result<Ready, Pushing> {
+    if same(held.lane().as_str(), worktree::MERGE)
+        && (args.commit.is_some() || matches!(held, Held::Bare { .. }))
+    {
+        return Err(
+            Error::Input("submit the merge from its worktree with --summary".to_owned()).into(),
+        );
+    }
     let (revision, files, pushed) = match (held, &args.commit) {
         (Held::Worktree { file, .. }, _) if file.card_kind != CardKind::Work => {
             return Err(Pushing::Stop(Error::Input(
@@ -1199,8 +1256,15 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
 pub struct VerdictArgs {
     #[command(flatten)]
     holder: Holder,
-    #[arg(long, value_enum)]
-    verdict: Verdict,
+    /// A conflict verdict is available for a ship claim.
+    #[arg(
+        value_enum,
+        value_name = "VERDICT",
+        required_unless_present = "verdict"
+    )]
+    word: Option<types::VerdictWord>,
+    #[arg(long, value_enum, conflicts_with = "word")]
+    verdict: Option<types::VerdictWord>,
     /// One finding, `<rubric row or new>=<text>`. Repeatable.
     #[arg(long)]
     finding: Vec<String>,
@@ -1243,6 +1307,14 @@ pub(crate) fn judged(
     target: Option<String>,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
+    if verdict == types::VerdictWord::Conflict
+        && (!same(held.lane().as_str(), crate::run::SHIP)
+            || matches!(held, Held::Worktree { file, .. } if file.card_kind != CardKind::Ship))
+    {
+        return Err(Error::Input(
+            "only a ship claim can give a conflict verdict".to_owned(),
+        ));
+    }
     let target = match held {
         Held::Worktree { dir, file } => {
             let on = still_on(dir, file)?;
@@ -1264,6 +1336,10 @@ pub(crate) fn judged(
 
 pub async fn verdict(ctx: &Ctx, args: VerdictArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
+    let verdict = args
+        .word
+        .or(args.verdict)
+        .ok_or_else(|| Error::Input("name a verdict".to_owned()))?;
     let findings = args
         .finding
         .iter()
@@ -1280,7 +1356,7 @@ pub async fn verdict(ctx: &Ctx, args: VerdictArgs) -> Result<(), Error> {
     let usage = usage(&args.usage)?;
     let body = judged(
         &held,
-        args.verdict.into(),
+        verdict,
         findings,
         args.merge_commit,
         args.target,

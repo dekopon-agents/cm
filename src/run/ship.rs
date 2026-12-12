@@ -21,6 +21,7 @@ use crate::work::Held;
 pub enum End {
     Accept(Oid),
     Fix(String),
+    Conflict,
     Ask(String),
     Release(String),
     /// The base branch has no merge queue: given back, and a fault filed on the lane.
@@ -50,7 +51,6 @@ impl From<Failed> for Halt {
     }
 }
 
-const CONFLICTS: &str = "conflicts with the base";
 const MOVED: &str = "the branch changed after review";
 const CLOSED: &str = "the pull request was closed without a merge";
 
@@ -478,7 +478,7 @@ impl<'a> Pass<'a> {
             }
         }
         if pull.mergeable == Mergeable::Conflicting {
-            return Next::End(End::Fix(CONFLICTS.to_owned()));
+            return Next::End(End::Conflict);
         }
         Next::Checks
     }
@@ -512,7 +512,7 @@ impl<'a> Pass<'a> {
             return Next::Wait;
         }
         if pull.mergeable == Mergeable::Conflicting || reason == "merge_conflict" {
-            return Next::End(End::Fix(CONFLICTS.to_owned()));
+            return Next::End(End::Conflict);
         }
         Next::End(End::Ask(format!(
             "the merge queue dropped the pull request ({reason}, by {actor}), and this script never enqueues a head twice"
