@@ -2,6 +2,7 @@
 //! confirmed, its local launch. Interrupts are observed only outside that sequence.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,10 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use toml::Spanned;
+use toml::de::{DeTable, DeValue, Deserializer};
 
-use super::gauge::{Account, Gate, Permission, ResetTime};
+use super::gauge::{Account, Gate, PushThrough, StartPhase, TimeError, Timestamp};
 use super::{Mode, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
@@ -64,25 +67,20 @@ pub(super) async fn run(
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
-        let table = read_lanes(lanes).map_err(|error| eprintln!("cm run: lanes: {error}"));
-        let config = read_settings(settings)
-            .and_then(|runner| {
-                let Some(table) = table.ok() else {
-                    return Ok(None);
-                };
-                let push_through = runner
-                    .push_through(&table)
-                    .map_err(|error| Error::Input(format!("{}: {error}", settings.display())))?;
-                Ok(Some(Config {
-                    table,
-                    runner,
-                    push_through,
-                }))
-            })
-            .unwrap_or_else(|error| {
+        let table = read_lanes(lanes)
+            .map_err(|error| eprintln!("cm run: lanes: {error}"))
+            .ok();
+        let config = match read_settings(settings, table.as_ref()) {
+            Ok((runner, entries)) => table.map(|table| Config {
+                table,
+                runner,
+                entries,
+            }),
+            Err(error) => {
                 eprintln!("cm run: settings: {error}");
                 None
-            });
+            }
+        };
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
@@ -106,7 +104,7 @@ pub(super) struct Pass<'a> {
 struct Config {
     table: crate::lanes::Lanes,
     runner: Settings,
-    push_through: BTreeMap<String, ResetTime>,
+    entries: Entries,
 }
 
 struct PlannedLane<'a> {
@@ -149,6 +147,9 @@ impl Pass<'_> {
                     continue;
                 }
             };
+            if config.entries.held.contains(&ready.account().to_string()) {
+                continue;
+            }
             planned.push(PlannedLane {
                 name: lane,
                 cards,
@@ -183,13 +184,20 @@ impl Pass<'_> {
                 eprintln!("cm run: {account} has no weekly gauge for {lane}");
                 continue;
             };
-            if gauge.held() {
-                continue;
-            }
-            let until = config.push_through.get(&account.to_string());
+            let push_through = config.entries.valid.get(&account.to_string());
             for card in *cards {
                 if self.interrupt.wait(Duration::ZERO).await {
                     return;
+                }
+                let mut can_start = |phase| {
+                    let held_lanes = planned[index..]
+                        .iter()
+                        .filter(|candidate| candidate.ready.account() == account)
+                        .map(|candidate| candidate.name);
+                    gauge.can_start(account, push_through, tokens::now(), held_lanes, phase)
+                };
+                if !can_start(StartPhase::BeforeSetup) {
+                    continue;
                 }
                 let launch = match Id::random() {
                     Ok(launch) => launch,
@@ -198,43 +206,16 @@ impl Pass<'_> {
                         break;
                     }
                 };
-                let mut permission = || {
-                    let held_lanes = planned[index..]
-                        .iter()
-                        .filter(|candidate| candidate.ready.account() == account)
-                        .map(|candidate| candidate.name);
-                    gauge.permission(account, until, tokens::now(), held_lanes)
-                };
-                if matches!(permission(), Permission::Hold) {
-                    break;
-                }
-
-                let mut pushed_through = None;
-                let started = start(
-                    ctx,
-                    epoch,
-                    lane,
-                    card,
-                    &launch,
-                    ready,
-                    || match permission() {
-                        Permission::Start => true,
-                        Permission::PushThrough(until) => {
-                            pushed_through = Some(until);
-                            true
-                        }
-                        Permission::Hold => false,
-                    },
-                )
+                let mut announcement = None;
+                let started = start(ctx, epoch, lane, card, &launch, ready, || {
+                    can_start(StartPhase::BeforeSend(&mut announcement))
+                })
                 .await;
-                if let Some(until) = pushed_through {
-                    gauge.announce(account, until);
+                if let Some(message) = announcement {
+                    eprintln!("{message}");
                 }
                 if let Err(error) = started {
                     eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
-                }
-                if gauge.held() {
-                    break;
                 }
             }
         }
@@ -248,8 +229,12 @@ struct Settings {
     harnesses: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     lanes: BTreeMap<String, Lane>,
-    #[serde(default)]
-    push_through: Vec<toml::Value>,
+}
+
+#[derive(Default)]
+struct Entries {
+    valid: BTreeMap<String, PushThrough>,
+    held: BTreeSet<String>,
 }
 
 impl Settings {
@@ -261,15 +246,20 @@ impl Settings {
 
     fn push_through(
         &self,
-        table: &crate::lanes::Lanes,
-    ) -> Result<BTreeMap<String, ResetTime>, Error> {
-        let mut entries = BTreeMap::new();
-        if self.push_through.is_empty() {
-            return Ok(entries);
+        value: &Spanned<DeValue<'_>>,
+        table: Option<&crate::lanes::Lanes>,
+        path: &Path,
+        input: &str,
+    ) -> Entries {
+        let (entries, array) = match value.get_ref() {
+            DeValue::Array(entries) => (entries.as_ref(), true),
+            _ => (std::slice::from_ref(value), false),
+        };
+        if entries.is_empty() {
+            return Entries::default();
         }
         let mut accounts = BTreeSet::new();
-        let mut unassigned = Vec::new();
-        for row in &table.body.lanes {
+        for row in table.into_iter().flat_map(|table| &table.body.lanes) {
             let (lane, harness) = match row {
                 types::LaneRow::ModelLane(row) => (&row.lane.name, Some(&row.kit.harness)),
                 types::LaneRow::PersonLane(row) => {
@@ -287,69 +277,195 @@ impl Settings {
                 Ok(account) => {
                     accounts.insert(account.to_string());
                 }
-                Err(error) => unassigned.push((lane, error)),
+                Err(error) => eprintln!("cm run: settings: {}: {lane}: {error}", path.display()),
             }
         }
         let mut seen = BTreeSet::new();
-        let mut problems = Vec::new();
-        for (index, entry) in self.push_through.iter().enumerate() {
-            let label = format!("push_through entry {}", index + 1);
-            let Some(fields) = entry.as_table() else {
-                problems.push(format!(
-                    "{label} {entry}: expected a table with account and until"
-                ));
-                continue;
-            };
-            let name = fields.get("account").and_then(toml::Value::as_str);
-            let label = match name {
-                Some(name) => format!("{label} ({name:?})"),
-                None => label,
-            };
-            let mut problem = |why| problems.push(format!("{label}: {why}"));
-            for field in fields
-                .keys()
-                .filter(|key| !matches!(key.as_str(), "account" | "until"))
-            {
-                problem(format!("unknown key {field:?}"));
-            }
-            match name {
-                Some(name) => {
-                    if !accounts.contains(name) {
-                        problem(format!("no lane in the lane table has account {name:?}"));
-                    }
-                    if !seen.insert(name) {
-                        problem(format!("account {name:?} is named twice"));
-                    }
-                }
-                None => problem("account is required and must be a string".to_owned()),
-            }
-            let until = match fields.get("until").and_then(toml::Value::as_str) {
-                Some(value) => match ResetTime::parse(value) {
-                    Ok(until) => Some(until),
-                    Err(error) => {
-                        problem(format!("until {value:?} must be an RFC 3339 time: {error}"));
-                        None
-                    }
-                },
-                None => {
-                    problem("until is required and must be an RFC 3339 time string".to_owned());
-                    None
-                }
-            };
-            if let (Some(name), Some(until)) = (name, until) {
-                entries.insert(name.to_owned(), until);
+        let mut duplicates = BTreeSet::new();
+        for name in entries
+            .iter()
+            .filter_map(|entry| entry.get_ref().get("account")?.get_ref().as_str())
+        {
+            if !seen.insert(name) {
+                duplicates.insert(name);
             }
         }
-        if problems.is_empty() {
-            Ok(entries)
-        } else {
-            // Refusing the settings skips Ready, which normally explains these lane errors.
-            problems.extend(
-                unassigned
-                    .into_iter()
-                    .map(|(lane, error)| format!("{lane}: {error}")),
+        let mut held = BTreeSet::new();
+        let mut valid = BTreeMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let mut faults = Vec::new();
+            if !array {
+                faults.push(EntryError::ExpectedArray);
+            }
+            let mut name = None;
+            let mut from = None;
+            let mut until = None;
+            if let Some(fields) = entry.get_ref().as_table() {
+                for field in fields
+                    .keys()
+                    .map(|key| key.get_ref().as_ref())
+                    .filter(|key| !matches!(*key, "account" | "from" | "until"))
+                {
+                    faults.push(EntryError::UnknownKey(field));
+                }
+                name = fields
+                    .get("account")
+                    .and_then(|value| value.get_ref().as_str());
+                match name {
+                    Some(name) => {
+                        if table.is_some() && !accounts.contains(name) {
+                            faults.push(EntryError::UnknownAccount);
+                        }
+                        if duplicates.contains(name) {
+                            faults.push(EntryError::DuplicateAccount);
+                        }
+                    }
+                    None => faults.push(EntryError::MissingAccount),
+                }
+                if let Some(value) = fields.get("from") {
+                    from = entry_time("from", value.get_ref(), &mut faults);
+                } else {
+                    faults.push(EntryError::MissingFrom);
+                }
+                until = fields
+                    .get("until")
+                    .and_then(|value| entry_time("until", value.get_ref(), &mut faults));
+            } else {
+                faults.push(EntryError::ExpectedTable);
+            }
+            if faults.is_empty()
+                && let (Some(name), Some(from)) = (name, from)
+            {
+                valid.insert(name.to_owned(), PushThrough { from, until });
+                continue;
+            }
+            let label = name.map_or_else(String::new, |name| format!(" ({name:?})"));
+            let action = match name.filter(|name| accounts.contains(*name)) {
+                Some(name) => {
+                    held.insert(name.to_owned());
+                    ". Starts held for this account"
+                }
+                None => "",
+            };
+            let suggestion = if faults
+                .iter()
+                .any(|fault| matches!(fault, EntryError::MissingFrom))
+            {
+                let today = time::OffsetDateTime::now_utc().date().to_string();
+                let account = toml::Value::String(name.unwrap_or("<account>").to_owned());
+                let end = until.map_or_else(String::new, |until| format!(", until = \"{until}\""));
+                format!(
+                    ". Add from, for example {{ account = {account}, from = \"{today}\"{end} }}"
+                )
+            } else {
+                String::new()
+            };
+            let faults = faults
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(". ");
+            let entry = EntryText { entry, input };
+            eprintln!(
+                "cm run: settings: {}: push_through entry {}{label}: {faults}{action}. Got {entry}{suggestion}",
+                path.display(),
+                index + 1
             );
-            Err(Error::Input(problems.join(". ")))
+        }
+        Entries { valid, held }
+    }
+}
+
+enum EntryError<'a> {
+    ExpectedArray,
+    ExpectedTable,
+    UnknownKey(&'a str),
+    MissingAccount,
+    UnknownAccount,
+    DuplicateAccount,
+    MissingFrom,
+    TimeNotString(&'static str),
+    InvalidTime(&'static str, &'a str, TimeError),
+}
+
+impl fmt::Display for EntryError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExpectedArray => f.write_str("push_through must be an array of entries"),
+            Self::ExpectedTable => {
+                f.write_str("expected a table with account, from and optional until")
+            }
+            Self::UnknownKey(key) => write!(f, "unknown key {key:?}"),
+            Self::MissingAccount => f.write_str("account is required and must be a string"),
+            Self::UnknownAccount => f.write_str("no lane in the lane table has this account"),
+            Self::DuplicateAccount => f.write_str("account is named twice"),
+            Self::MissingFrom => f.write_str("from is required"),
+            Self::TimeNotString(field) => {
+                write!(f, "{field} must be a date or RFC 3339 time string")
+            }
+            Self::InvalidTime(field, text, error) => {
+                write!(
+                    f,
+                    "{field} {text:?} must be a date or RFC 3339 time: {error}"
+                )
+            }
+        }
+    }
+}
+
+fn entry_time<'a>(
+    field: &'static str,
+    value: &'a DeValue<'_>,
+    faults: &mut Vec<EntryError<'a>>,
+) -> Option<Timestamp> {
+    let Some(text) = value.as_str() else {
+        faults.push(EntryError::TimeNotString(field));
+        return None;
+    };
+    match Timestamp::parse(text) {
+        Ok(time) => Some(time),
+        Err(error) => {
+            faults.push(EntryError::InvalidTime(field, text, error));
+            None
+        }
+    }
+}
+
+struct EntryText<'a, 'i> {
+    entry: &'a Spanned<DeValue<'i>>,
+    input: &'i str,
+}
+
+impl fmt::Display for EntryText<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let input = self.input;
+        // Table spans can cover only a header or a dotted key. Walk their fields
+        // so the diagnostic includes values declared under those keys.
+        match self.entry.get_ref() {
+            DeValue::Table(table) => {
+                f.write_str("{")?;
+                for (index, (key, entry)) in table.iter().enumerate() {
+                    let separator = if index == 0 { " " } else { ", " };
+                    write!(
+                        f,
+                        "{separator}{} = {}",
+                        &input[key.span()],
+                        Self { entry, input }
+                    )?;
+                }
+                f.write_str(" }")
+            }
+            DeValue::Array(array) => {
+                f.write_str("[")?;
+                for (index, entry) in array.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}", Self { entry, input })?;
+                }
+                f.write_str("]")
+            }
+            _ => f.write_str(&input[self.entry.span()]),
         }
     }
 }
@@ -368,9 +484,24 @@ fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
     crate::lanes::parse(&text, &path.display().to_string())
 }
 
-fn read_settings(path: &Path) -> Result<Settings, Error> {
-    let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    toml::from_str(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+fn read_settings(
+    path: &Path,
+    lanes: Option<&crate::lanes::Lanes>,
+) -> Result<(Settings, Entries), Error> {
+    let input = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+    let at_path = |error| Error::Input(format!("{}: {error}", path.display()));
+    let mut root = DeTable::parse(&input).map_err(at_path)?;
+    // Validate the entries as TOML syntax. Deserializing into toml::Value can
+    // interpret a literal datetime marker key as a datetime and lose the table.
+    let push_through = root.get_mut().remove("push_through");
+    let runner = Settings::deserialize(Deserializer::from(root)).map_err(|mut error| {
+        error.set_input(Some(&input));
+        at_path(error)
+    })?;
+    let entries = push_through.map_or_else(Entries::default, |value| {
+        runner.push_through(&value, lanes, path, &input)
+    });
+    Ok((runner, entries))
 }
 
 struct Profile<'a> {
