@@ -417,11 +417,25 @@ fn a_signal_exit_is_still_an_exit() {
 
 #[test]
 fn a_timeout_is_a_tool_error() {
-    let error = shell("exec sleep 30")
-        .start("git push origin shown", options(SHORT, None))
+    let url = "https://fixture:example-password@example.invalid/repo";
+    let shown = "git push https://example.invalid/repo";
+    let error = shell(r#"printf 'trace: pushing to %s\n' "$1" >&2; exec sleep 30"#)
+        .args(["trace-fixture", url])
+        .start(
+            shown,
+            Mode::Run {
+                class: Class::Network,
+                shorter: Some(SHORT),
+                stdin: None,
+            },
+        )
         .unwrap_err();
-    assert!(matches!(Error::from(error), Error::Tool { command, why }
-            if command == "git push origin shown" && why.contains("timed out after 1s (Probe)")));
+    assert!(matches!(&error, Failure::TimedOut { stderr, .. }
+        if String::from_utf8_lossy(stderr).contains(url)));
+    let error = Error::from(error);
+    assert!(matches!(&error, Error::Tool { command, why }
+        if command == shown && why.contains("timed out after 1s (Network)")));
+    assert!(!error.to_string().contains("example-password"));
 }
 
 #[test]

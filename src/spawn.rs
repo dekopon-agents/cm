@@ -277,7 +277,6 @@ impl fmt::Display for Failure {
             Self::TimedOut {
                 limit: Limit::Run { class, effective },
                 status,
-                stderr,
                 cleanup,
                 ..
             } => {
@@ -285,9 +284,6 @@ impl fmt::Display for Failure {
                 match status {
                     Some(status) => write!(f, "; child exited with {status}")?,
                     None => f.write_str("; child exit not seen at the deadline")?,
-                }
-                if !stderr.is_empty() {
-                    write!(f, "; stderr {:?}", String::from_utf8_lossy(stderr).trim())?;
                 }
                 cleanup
             }
