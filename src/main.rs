@@ -32,6 +32,13 @@ use serde_json::Value;
 use error::Error;
 use id::Id;
 
+const CLI_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("CM_BUILD_REVISION"),
+    ")"
+);
+
 /// Lowercase hex of `bytes`.
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -40,7 +47,7 @@ pub fn hex(bytes: &[u8]) -> String {
 #[derive(Parser)]
 #[command(
     name = "cm",
-    version,
+    version = CLI_VERSION,
     about = "The cm API's command line",
     max_term_width = 100
 )]

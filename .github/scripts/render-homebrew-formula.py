@@ -27,7 +27,7 @@ class Cm < Formula
   end
 
   test do
-    assert_match "cm #{{version}}", shell_output("#{{bin}}/cm --version")
+    assert_equal ["cm", version.to_s], shell_output("#{{bin}}/cm --version").split.first(2)
   end
 end
 '''

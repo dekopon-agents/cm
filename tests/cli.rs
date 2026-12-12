@@ -6,6 +6,31 @@ use common::*;
 use serde_json::json;
 
 #[test]
+fn version_names_the_build_commit() {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let revision = if source.join(".git").exists() {
+        format!(
+            "commit {}",
+            sh(source, &["--git-dir=.git", "rev-parse", "HEAD"])
+        )
+    } else {
+        "no commit".to_owned()
+    };
+    let outside_checkout = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+        .current_dir(outside_checkout.path())
+        .arg("--version")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        stdout,
+        format!("cm {} ({revision})\n", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn an_answer_with_one_extra_key_is_an_error_naming_it() {
     let api = StandIn::start(|_, _| {
         (
