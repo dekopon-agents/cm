@@ -3,6 +3,8 @@
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
+#[path = "run_loop/reviews.rs"]
+mod reviews;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};

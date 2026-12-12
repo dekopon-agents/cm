@@ -248,6 +248,11 @@ printf '{"summary":"Change src\\n\\nTested by hand."}' > .cm/result.json"#;
         Some(&bin),
     );
     assert!(out.status.success(), "{:?}", text(&out));
+    assert!(
+        api.requests()
+            .iter()
+            .all(|req| !req.path.ends_with("/notes"))
+    );
     assert!(!dir.path().join("grant-read").exists());
     assert_eq!(
         std::fs::read_to_string(work.join(".cm/seen")).unwrap(),

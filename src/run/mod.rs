@@ -4,6 +4,7 @@
 mod forge;
 mod gauge;
 mod repeat;
+mod reviews;
 mod ship;
 
 use std::path::{Path, PathBuf};
@@ -116,11 +117,11 @@ impl Mode<'_> {
         ctx: &Ctx,
         epoch: &Id,
         lanes: &[types::LaneDemand],
-        events: Option<&[types::Logged]>,
+        events: &[types::Logged],
         now: u64,
     ) -> Result<(), Error> {
         match self {
-            Self::Once { .. } => starts(ctx, lanes, events, now),
+            Self::Once { .. } => starts(ctx, lanes, Some(events), now),
             Self::Loop(pass) => {
                 pass.starts(ctx, epoch, lanes, events, now).await;
                 Ok(())
@@ -187,7 +188,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             if mode.interrupted().await {
                 return Ok(());
             }
-            mode.starts(ctx, epoch, lanes, Some(events), now).await?;
+            mode.starts(ctx, epoch, lanes, events, now).await?;
             if mode.interrupted().await {
                 return Ok(());
             }
@@ -296,6 +297,13 @@ fn starts(
                 names.join(" ")
             )
         })?;
+        if let Some(events) = events {
+            for card in cards {
+                if let Some(warning) = reviews::warning(card, events) {
+                    eprintln!("{}", warning.line);
+                }
+            }
+        }
     }
     Ok(())
 }
