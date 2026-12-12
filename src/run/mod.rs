@@ -144,7 +144,8 @@ impl Mode<'_> {
         match self {
             Self::Once { setups, .. } => {
                 if let Some(setups) = setups {
-                    setups.refresh(events);
+                    setups.recover(events);
+                    setups.refresh();
                 }
             }
             Self::Loop(pass) => pass.refresh_setups(events),
@@ -205,6 +206,8 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
         }
         None => Err("the demand could not be read".to_owned()),
     };
+    // Confirmed launches can finish setup even when either API read fails.
+    mode.refresh_setups(events.as_deref().unwrap_or_default());
     let unread = |why: &String| Error::Input(format!("the events could not be read: {why}"));
     let lanes = demand.as_ref().map_or(&[][..], |d| d.lanes.as_slice());
     let mut faulted: Vec<String> = Vec::new();
@@ -228,12 +231,11 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             if mode.interrupted().await {
                 return Ok(());
             }
-            mode.refresh_setups(events);
             mode.starts(ctx, epoch, lanes, events, demand_time).await?;
+            mode.refresh_setups(&[]);
             if mode.interrupted().await {
                 return Ok(());
             }
-            mode.refresh_setups(events);
             let setup_failure = |launch: &str| mode.setup_failure(launch).is_some();
             if let Err(error) =
                 faults(ctx, epoch, lanes, events, now, &mut faulted, setup_failure).await

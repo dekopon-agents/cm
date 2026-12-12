@@ -220,6 +220,76 @@ fn record_start(starts: &RefCell<Vec<Value>>, request: &Request, at: u64) {
     starts.push(event);
 }
 
+#[test]
+fn a_third_setup_failure_stops_new_starts_in_the_same_batch() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![lane("build", &["a", "b", "c"], 3, 0)]);
+    let mut history = state.events.clone();
+    seed_failures(&rig, &mut history, 2);
+    let events = RefCell::new(history);
+    let first_launch = rig.path("home/first-launch");
+    let fail_first = rig.path("home/fail-first");
+    let logs = rig.path("logs/build");
+    let api = StandIn::start(move |req, _| {
+        if req.path == EVENTS {
+            return event_page(&events);
+        }
+        if req.path.ends_with("/starts") {
+            record_start(&events, req, seconds());
+            if events.borrow().len() == 4 {
+                fs::write(&first_launch, req.json()["launch"].as_str().unwrap()).unwrap();
+            } else if events.borrow().len() == 5 {
+                // The second start is already in flight. Publish the first worker's
+                // failure before confirming this start, and keep the third slot open.
+                fs::write(&fail_first, "").unwrap();
+                let launch = fs::read_to_string(&first_launch).unwrap();
+                let outcome = logs.join(format!("{launch}.setup.json"));
+                until(|| outcome.exists().then_some(()));
+            }
+        }
+        if req.path.ends_with("/claims") {
+            return (409, problem("nothing_claimable", "another worker took it"));
+        }
+        state.answer(req)
+    });
+    let runner = rig.run_with(
+        rig.git_wrapper(
+            &api,
+            r#"
+if [ -f "$HOME/first-launch" ] && [ "${PWD##*/}" = "$(cat "$HOME/first-launch")" ]; then
+    i=0
+    while [ ! -f "$HOME/fail-first" ] && [ "$i" -lt 1000 ]; do
+        sleep 0.01
+        i=$((i+1))
+    done
+    echo fixture-batch-setup-failure >&2
+    exit 1
+fi
+"#,
+        ),
+        "60",
+    );
+    calls(&api, "/health", 1);
+    calls(&api, "/claims", 1);
+    let out = runner.stop();
+    let stderr = text(&out).1;
+    assert_eq!(requests(&api, "/starts").len(), 2, "{stderr}");
+    assert!(
+        requests(&api, "/claims")
+            .iter()
+            .any(|claim| claim.json()["card"] == "b"),
+        "the in-flight start must finish: {stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| {
+            line.starts_with("cm run: hold: build: setup failing (3 in a row):")
+                && line.contains("fixture-batch-setup-failure")
+        }),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/faults").is_empty());
+}
+
 fn event_page(entries: &RefCell<Vec<Value>>) -> (u16, String) {
     (
         200,
@@ -351,6 +421,125 @@ fn seed_failures(rig: &Rig, events: &mut Vec<Value>, count: u64) {
     }
 }
 
+fn empty_board() -> (u16, String) {
+    let cost = json!({"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"unknown":0});
+    (
+        200,
+        json!({
+            "cards":[], "forces":0, "preflight_rejections":0,
+            "lanes":[{"lane":"build","paused":false,"setup_releases":0}],
+            "costs":{"work":cost,"gate":cost,"preflight":cost,"triage":cost,"waste":cost}
+        })
+        .to_string(),
+    )
+}
+
+#[test]
+fn setup_outcomes_reach_the_board_during_failed_demand_or_event_reads() {
+    for (outage, cause) in [(EVENTS, "git clone"), (DEMAND, "fixture-worker-failure")] {
+        let rig = Rig::new();
+        let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+        let mut history = state.events.clone();
+        seed_failures(&rig, &mut history, 9);
+        force_retry_at(
+            &retry_file(&rig, "old-10"),
+            9,
+            SystemTime::now() - Duration::from_secs(1),
+        );
+        let unavailable = rig.path("unavailable.git");
+        if outage == EVENTS {
+            fs::rename(rig.path("origin.git"), &unavailable).unwrap();
+        } else {
+            repositories::settings(&rig, &format!("\"a/x\" = {unavailable:?}"));
+        }
+        let events = RefCell::new(history);
+        let board_read = Cell::new(false);
+        let unblock = rig.path("home/fail-clone");
+        let logs = rig.path("logs/build");
+        let api = StandIn::start(move |req, _| {
+            if req.path == outage && events.borrow().len() > 10 && !board_read.get() {
+                if outage == DEMAND {
+                    let events = events.borrow();
+                    let launch = events.last().unwrap()["launch"].as_str().unwrap();
+                    fs::write(&unblock, "").unwrap();
+                    let outcome = logs.join(format!("{launch}.setup.json"));
+                    until(|| outcome.exists().then_some(()));
+                }
+                return (503, problem("no_path", "fixture read outage"));
+            }
+            if req.path == EVENTS {
+                return event_page(&events);
+            }
+            if req.path.ends_with("/starts") {
+                record_start(&events, req, seconds());
+            }
+            if req.path.ends_with("/claims") {
+                let target = repositories::target("bug", "a/x");
+                return (
+                    200,
+                    repositories::reply("bug", "bug", Some(target), None).to_string(),
+                );
+            }
+            if req.path == "/v1/epochs/demo/board?setup=true" {
+                board_read.set(true);
+                return empty_board();
+            }
+            state.answer(req)
+        });
+        let runner = rig.run_with(
+            rig.git_wrapper(
+                &api,
+                r#"
+case "$*" in
+    *unavailable.git*)
+        i=0
+        while [ ! -f "$HOME/fail-clone" ] && [ "$i" -lt 1000 ]; do
+            sleep 0.01
+            i=$((i+1))
+        done
+        echo fixture-worker-failure >&2
+        exit 1 ;;
+esac
+"#,
+            ),
+            "1",
+        );
+        calls(&api, "/health", 3);
+        let out = rig.cmd(&api).arg("board").output().unwrap();
+        assert!(out.status.success(), "{outage}: {:?}", text(&out));
+        let board = String::from_utf8(out.stdout).unwrap();
+        // The following pass recovers API history, now including the local launch.
+        let next_pass = requests(&api, "/health").len() + 1;
+        calls(&api, "/health", next_pass);
+        let out = runner.stop();
+        let stderr = text(&out).1;
+        assert!(
+            board.lines().any(|line| {
+                line.starts_with("build: 10 consecutive worktree setup failures:")
+                    && line.contains(cause)
+            }),
+            "{outage}: {board}\n{stderr}"
+        );
+        let holds: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("cm run: hold: build: setup failing"))
+            .collect();
+        assert!(holds.len() >= 4, "{outage}: {stderr}");
+        assert!(
+            holds[1..]
+                .iter()
+                .all(|line| line.contains("(10 in a row):") && line.contains(cause)),
+            "{outage}: {stderr}"
+        );
+        assert_eq!(requests(&api, "/starts").len(), 1, "{outage}: {stderr}");
+        assert!(requests(&api, "/faults").is_empty());
+        if outage == DEMAND {
+            let releases = calls(&api, "/release", 1);
+            assert_eq!(releases[0].json()["setup"], true);
+        }
+    }
+}
+
 #[test]
 fn ten_pre_claim_failures_leave_a_board_alert_and_the_lane_keeps_retrying() {
     for (site, cause) in [
@@ -390,13 +579,7 @@ fn ten_pre_claim_failures_leave_a_board_alert_and_the_lane_keeps_retrying() {
                 return (409, problem("no_base", "a work card needs a base"));
             }
             if req.path == "/v1/epochs/demo/board?setup=true" {
-                let cost =
-                    json!({"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"unknown":0});
-                return (200, json!({
-                    "cards":[], "forces":0, "preflight_rejections":0,
-                    "lanes":[{"lane":"build","paused":false,"setup_releases":0}],
-                    "costs":{"work":cost,"gate":cost,"preflight":cost,"triage":cost,"waste":cost}
-                }).to_string());
+                return empty_board();
             }
             state.answer(req)
         });

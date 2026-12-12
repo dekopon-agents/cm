@@ -92,8 +92,9 @@ API retries and launches its worker if confirmed. Workers already launched finis
 
 After three consecutive setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time, waiting one pass, then two, then four, with a ten-minute
-cap. The six-start hourly limit applies to all recorded starts. A successful setup clears the
-streak. The loop recovers the streak and retry deadline on restart.
+cap. All recorded starts count toward the hourly limit. A successful setup clears the
+streak. The loop checks for completed setups between starts and during API read outages.
+It uses API start history to recover the streak and retry deadline on restart.
 
 The runner registers its log directories under `$XDG_STATE_HOME/cm` (default
 `~/.local/state/cm`). Both run modes check the setup records alongside those logs before

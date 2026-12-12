@@ -168,9 +168,13 @@ impl Pass<'_> {
     }
 
     pub(super) fn refresh_setups(&mut self, events: &[types::Logged]) {
-        self.history.refresh(events);
-        self.setups
-            .refresh(self.history, events, self.began, self.every);
+        self.history.recover(events);
+        self.refresh_outcomes();
+    }
+
+    fn refresh_outcomes(&mut self) {
+        self.history.refresh();
+        self.setups.refresh(self.history, self.began, self.every);
         self.setups.print_holds(self.printed);
     }
 
@@ -265,14 +269,6 @@ impl Pass<'_> {
                 eprintln!("cm run: {account} has no weekly gauge for {lane}");
                 continue;
             };
-            // Gauges and earlier lanes can take time. Honor setups completed
-            // while they ran before sending this lane's starts.
-            self.refresh_setups(events);
-            let retry = match self.setups.starts(self.history, lane, self.began) {
-                Starts::Open => false,
-                Starts::Hold => continue,
-                Starts::Retry => true,
-            };
             let until = config.push_through.get(&account.to_string());
             for card in *cards {
                 if gauge.held() {
@@ -281,6 +277,14 @@ impl Pass<'_> {
                 if self.interrupt.wait(Duration::ZERO).await {
                     return;
                 }
+                // Earlier starts, lanes and gauges can take time. Observe any
+                // setups that finished before authorizing the next start.
+                self.refresh_outcomes();
+                let retry = match self.setups.starts(self.history, lane, self.began) {
+                    Starts::Open => false,
+                    Starts::Hold => break,
+                    Starts::Retry => true,
+                };
                 let launch = match Id::random() {
                     Ok(launch) => launch,
                     Err(error) => {
@@ -300,37 +304,36 @@ impl Pass<'_> {
                 }
 
                 let mut pushed_through = None;
-                let started = start(
-                    ctx,
-                    epoch,
-                    plan,
-                    card,
-                    &launch,
-                    events,
-                    || match permission() {
-                        Permission::Start => true,
-                        Permission::PushThrough(until) => {
-                            pushed_through = Some(until);
-                            true
-                        }
-                        Permission::Hold => false,
-                    },
-                )
+                let confirmed = confirm_start(epoch, lane, &launch, || match permission() {
+                    Permission::Start => true,
+                    Permission::PushThrough(until) => {
+                        pushed_through = Some(until);
+                        true
+                    }
+                    Permission::Hold => false,
+                })
                 .await;
+                let started = match confirmed {
+                    Ok(true) => {
+                        self.history.confirm(lane, &launch, ready.logs);
+                        launch_worker(ctx, epoch, plan, card, &launch, events)
+                    }
+                    Ok(false) => break,
+                    Err(error) => Err(error),
+                };
                 if let Some(until) = pushed_through {
                     gauge.announce(account, until);
                 }
                 match started {
-                    Ok(Some(Launch::SetupFailed { at, outcome })) => {
+                    Ok(Launch::SetupFailed { at, outcome }) => {
                         self.history.record(&launch, at, outcome);
                         break;
                     }
-                    Ok(Some(Launch::Worker)) => {
+                    Ok(Launch::Worker) => {
                         if retry {
                             break;
                         }
                     }
-                    Ok(None) => {}
                     Err(error) => {
                         eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
                     }
@@ -826,17 +829,12 @@ fn fill(arg: &str, kit: &types::KitRow) -> String {
     filled
 }
 
-async fn start(
-    ctx: &Ctx,
+async fn confirm_start(
     epoch: &Id,
-    plan: &PlannedLane<'_>,
-    card: &str,
+    lane: &str,
     launch: &Id,
-    events: &[types::Logged],
     authorize: impl FnOnce() -> bool,
-) -> Result<Option<Launch>, Error> {
-    let lane = plan.name;
-    let ready = &plan.ready;
+) -> Result<bool, Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
     };
@@ -858,7 +856,7 @@ async fn start(
     })
     .await?;
     let Some(started) = started else {
-        return Ok(None);
+        return Ok(false);
     };
     if !same(&started.launch, launch.as_str()) || !same(&started.lane, lane) {
         return Err(Error::BadReply {
@@ -869,6 +867,19 @@ async fn start(
             ),
         });
     }
+    Ok(true)
+}
+
+fn launch_worker(
+    ctx: &Ctx,
+    epoch: &Id,
+    plan: &PlannedLane<'_>,
+    card: &str,
+    launch: &Id,
+    events: &[types::Logged],
+) -> Result<Launch, Error> {
+    let lane = plan.name;
+    let ready = &plan.ready;
     let clone = ready.worktrees.join(launch.as_str());
     let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
     let warning = reviews::warning(card, events);
@@ -883,7 +894,7 @@ async fn start(
     } = &worker
     {
         eprintln!("cm run: starts: {lane} launch={launch} card={card}: {reason}");
-        return Ok(Some(worker));
+        return Ok(worker);
     }
     if let Some(warning) = warning {
         eprintln!("{}", warning.line);
@@ -896,5 +907,5 @@ async fn start(
     ) {
         eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
     }
-    Ok(Some(worker))
+    Ok(worker)
 }

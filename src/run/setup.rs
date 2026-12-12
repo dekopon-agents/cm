@@ -23,9 +23,22 @@ pub(super) enum Launch {
     SetupFailed { at: SystemTime, outcome: Outcome },
 }
 
+struct Start {
+    launch: Id,
+    lane: String,
+    source: Source,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Event(u64),
+    Confirmed { index: usize, logs: PathBuf },
+}
+
 pub(super) struct History {
     root: PathBuf,
     alerts: PathBuf,
+    starts: BTreeMap<String, Start>,
     outcomes: BTreeMap<String, (SystemTime, Outcome)>,
     pending: BTreeSet<String>,
 }
@@ -36,6 +49,7 @@ impl History {
         Ok(Self {
             alerts: Alert::directory(&root)?,
             root,
+            starts: BTreeMap::new(),
             outcomes: BTreeMap::new(),
             pending: BTreeSet::new(),
         })
@@ -75,12 +89,13 @@ impl History {
             .collect()
     }
 
-    pub(super) fn refresh(&mut self, events: &[Logged]) {
-        self.pending.clear();
-        let mut dirs = BTreeMap::new();
-        for (event, lane, launch) in launches(events) {
+    pub(super) fn recover(&mut self, events: &[Logged]) {
+        for event in events.iter().filter(|event| event.verb == VerbWord::Start) {
+            let (Some(lane), Some(launch)) = (&event.lane, &event.launch) else {
+                continue;
+            };
             let key = launch.to_ascii_lowercase();
-            if self.outcomes.contains_key(&key) {
+            if self.starts.contains_key(&key) {
                 continue;
             }
             let launch: Id = match launch.parse() {
@@ -90,21 +105,64 @@ impl History {
                     continue;
                 }
             };
-            let paths = dirs.entry(lane).or_insert_with(|| {
-                self.directories(lane).unwrap_or_else(|error| {
-                    eprintln!("cm run: cannot find worktree setup on {lane}: {error}");
-                    Vec::new()
-                })
-            });
+            self.starts.insert(
+                key,
+                Start {
+                    launch,
+                    lane: lane.clone(),
+                    source: Source::Event(event.seq),
+                },
+            );
+        }
+    }
+
+    pub(super) fn confirm(&mut self, lane: &str, launch: &Id, logs: &Path) {
+        self.starts.insert(
+            launch.as_str().to_ascii_lowercase(),
+            Start {
+                launch: launch.clone(),
+                lane: lane.to_owned(),
+                source: Source::Confirmed {
+                    index: self.starts.len(),
+                    logs: logs.to_owned(),
+                },
+            },
+        );
+    }
+
+    pub(super) fn refresh(&mut self) {
+        self.pending.clear();
+        let mut dirs = BTreeMap::new();
+        for (
+            key,
+            Start {
+                lane,
+                launch,
+                source,
+            },
+        ) in &self.starts
+        {
+            if self.outcomes.contains_key(key) {
+                continue;
+            }
+            let paths = match source {
+                Source::Confirmed { logs, .. } => std::slice::from_ref(logs),
+                Source::Event(_) => dirs.entry(lane).or_insert_with(|| {
+                    self.directories(lane).unwrap_or_else(|error| {
+                        eprintln!("cm run: cannot find worktree setup on {lane}: {error}");
+                        Vec::new()
+                    })
+                }),
+            };
             let mut running = false;
             let record = paths.iter().find_map(|dir| {
                 // Check liveness first. A worker that exits during this check either
                 // published an outcome we can now read or still holds its retry this pass.
-                running |= worker_running(&log_path(dir, &launch));
-                read_outcome(&setup::path(dir, &launch))
+                running |= worker_running(&log_path(dir, launch));
+                read_outcome(&setup::path(dir, launch))
             });
             if let Some(record) = record {
-                self.outcomes.insert(key, record);
+                self.outcomes.insert(key.clone(), record);
             } else if running {
                 self.pending.insert(lane.to_ascii_lowercase());
             }
@@ -123,21 +181,20 @@ impl History {
         }
     }
 
-    fn streaks<'a>(&'a self, events: &'a [Logged]) -> Streaks<'a> {
-        let mut observed: Vec<_> = launches(events)
-            .filter_map(|(event, lane, launch)| {
-                let (at, outcome) = self.outcomes.get(&launch.to_ascii_lowercase())?;
-                Some((*at, event.seq, lane, launch, outcome))
+    fn streaks(&self) -> Streaks<'_> {
+        let mut observed: Vec<_> = self
+            .starts
+            .iter()
+            .filter_map(|(key, start)| {
+                let (at, outcome) = self.outcomes.get(key)?;
+                Some((*at, start, outcome))
             })
             .collect();
-        // Concurrent workers can complete setup in a different order to their starts.
-        observed.sort_unstable_by_key(|(at, seq, ..)| (*at, *seq));
+        // Use completion order. For equal timestamps, break ties by start
+        // order and keep that order when API history catches up.
+        observed.sort_unstable_by_key(|(at, start, _)| (*at, &start.source));
         let mut streaks = Streaks::default();
-        let mut seen = BTreeSet::new();
-        for (at, _, lane, launch, outcome) in observed {
-            if !seen.insert(launch.to_ascii_lowercase()) {
-                continue;
-            }
+        for (at, Start { lane, launch, .. }, outcome) in observed {
             let key = lane.to_ascii_lowercase();
             match outcome {
                 Outcome::Ready => {
@@ -150,7 +207,7 @@ impl History {
                         .map_or(1, |last| last.count.saturating_add(1));
                     let failure = Failure {
                         lane,
-                        launch,
+                        launch: launch.as_str(),
                         count,
                         reason,
                         at,
@@ -223,13 +280,6 @@ fn worker_running(log: &Path) -> bool {
     })
 }
 
-fn launches(events: &[Logged]) -> impl Iterator<Item = (&Logged, &str, &str)> {
-    events
-        .iter()
-        .filter(|event| event.verb == VerbWord::Start)
-        .filter_map(|event| Some((event, event.lane.as_deref()?, event.launch.as_deref()?)))
-}
-
 fn read_outcome(path: &Path) -> Option<(SystemTime, Outcome)> {
     setup::read(path).unwrap_or_else(|error| {
         eprintln!("cm run: cannot read worktree setup: {error}");
@@ -284,15 +334,9 @@ pub(super) struct Lanes {
 }
 
 impl Lanes {
-    pub(super) fn refresh(
-        &mut self,
-        history: &History,
-        events: &[Logged],
-        began: SystemTime,
-        every: Duration,
-    ) {
+    pub(super) fn refresh(&mut self, history: &History, began: SystemTime, every: Duration) {
         let mut old = std::mem::take(&mut self.held);
-        let streaks = history.streaks(events);
+        let streaks = history.streaks();
         for (key, failure) in streaks.alerts {
             if self
                 .alerted
@@ -363,7 +407,7 @@ impl Lanes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::UNIX_EPOCH;
+    use std::time::{Instant, UNIX_EPOCH};
 
     fn event(seq: u64) -> Logged {
         serde_json::from_value(serde_json::json!({
@@ -379,10 +423,10 @@ mod tests {
         let mut history = History {
             root: dir.path().to_owned(),
             alerts: dir.path().join("alerts"),
+            starts: BTreeMap::new(),
             outcomes: BTreeMap::new(),
             pending: BTreeSet::new(),
         };
-        let mut events = Vec::new();
         let mut lanes = Lanes::default();
         let every = Duration::from_secs(60);
         let mut began = UNIX_EPOCH + Duration::from_secs(1000);
@@ -392,6 +436,7 @@ mod tests {
         {
             let event = event(index as u64 + 1);
             let launch = event.launch.as_ref().unwrap().parse().unwrap();
+            history.recover(&[event]);
             history.record(
                 &launch,
                 began,
@@ -400,8 +445,7 @@ mod tests {
                     reason: "clone failed".into(),
                 },
             );
-            events.push(event);
-            lanes.refresh(&history, &events, began, every);
+            lanes.refresh(&history, began, every);
             assert!(matches!(
                 lanes.starts(&history, "review", began),
                 Starts::Open
@@ -421,7 +465,7 @@ mod tests {
             ));
             // A new runner checks at a different cadence and still keeps the original deadline.
             lanes = Lanes::default();
-            lanes.refresh(&history, &events, began + Duration::from_secs(1), every * 2);
+            lanes.refresh(&history, began + Duration::from_secs(1), every * 2);
             assert!(matches!(
                 lanes.starts(&history, "build", retry - Duration::from_secs(1)),
                 Starts::Hold
@@ -433,13 +477,10 @@ mod tests {
             began = retry;
         }
         let success = event(11);
-        history.record(
-            &success.launch.as_ref().unwrap().parse().unwrap(),
-            began,
-            Outcome::Ready,
-        );
-        events.push(success);
-        lanes.refresh(&history, &events, began, every);
+        let launch = success.launch.as_ref().unwrap().parse().unwrap();
+        history.recover(&[success]);
+        history.record(&launch, began, Outcome::Ready);
+        lanes.refresh(&history, began, every);
         assert!(matches!(
             lanes.starts(&history, "build", began),
             Starts::Open
@@ -460,7 +501,16 @@ mod tests {
         assert!(worker_running(&log));
         worker.kill().unwrap();
         worker.wait().unwrap();
-        assert!(!worker_running(&log));
+        // Another test's process can briefly inherit the descriptor between
+        // fork and exec. Wait for that copy to close as well.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while worker_running(&log) {
+            assert!(
+                Instant::now() < deadline,
+                "crashed worker's log stayed locked"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(read_outcome(&setup::path(dir.path(), &launch)).is_none());
     }
 }
