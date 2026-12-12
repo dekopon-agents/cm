@@ -16,8 +16,8 @@ The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0
 `cm run --once` prints model lane start counts, files faults and stalls, and checks the daily
 copy. Add `--checkout <dir>` to work the ship lane.
 
-**Wait for the weekly allowance check before using the loop live.** In testing, start the
-runner with `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
+Start the runner with
+`cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
 Each pass renews tokens due within six hours and rereads both configuration files. The lane
 table uses the same format as `cm epoch apply` and supplies each lane's harness, model and
 effort. The runner settings map each harness to its command and each lane to its repository
@@ -40,6 +40,22 @@ through that address. The `worktrees` and `logs` directories can be relative to 
 working directory. A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.
+
+Before the pass sends any starts, it reads each account needed for those starts with
+`codexbar`. A pass holds an account's starts if its weekly gauge is unavailable or has
+reached the ceiling. The ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
+Workers already running continue.
+
+To authorize starts past a ceiling, add a top-level `push_through` entry to the settings file.
+Use the account's weekly `resetsAt` from `codexbar` as `until`.
+
+```toml
+push_through = [{ account = "codex", until = "2026-12-14T00:00:00Z" }]
+```
+
+The reported reset must be within one hour of `until`. The earlier time ends the authorization,
+even during a pass. Delete the entry to withdraw authorization for the next pass. If the gauge
+supplies no reset, the loop holds starts at the ceiling.
 
 Each confirmed start gets an independent clone at `<worktrees>/<launch>` and appends output to
 `<logs>/<launch>.log`. A new attempt picks up the card's published branch in its own clone.

@@ -2,6 +2,7 @@
 //! the pass counts. A one-off pass prints the counts and optionally works the ship lane.
 
 mod forge;
+mod gauge;
 mod repeat;
 mod ship;
 
@@ -43,8 +44,7 @@ pub struct RunArgs {
     /// One pass, then exit.
     #[arg(long)]
     once: bool,
-    /// Repeat passes and launch model workers until interrupted. Wait for the weekly
-    /// allowance check before live use.
+    /// Repeat passes until interrupted. Read each account's weekly usage gauge before starts.
     #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
     loop_mode: bool,
     /// Seconds between pass starts.
@@ -57,6 +57,10 @@ pub struct RunArgs {
     #[arg(long, requires = "loop")]
     lanes: Option<PathBuf>,
     /// TOML runner settings file with harness commands and lane directories.
+    ///
+    /// To allow starts past a weekly ceiling until the reset, set
+    /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
+    /// Account names are codex and claude:<profile>.
     #[arg(long, requires = "loop")]
     settings: Option<PathBuf>,
     /// A checkout of the card's repository, where the ship script reads commits. Without it
