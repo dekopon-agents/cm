@@ -58,9 +58,12 @@ pub struct RunArgs {
     lanes: Option<PathBuf>,
     /// TOML runner settings file with harness commands and lane directories.
     ///
-    /// To allow starts past a weekly ceiling until the reset, set
-    /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
-    /// Account names are codex and claude:<profile>.
+    /// Allow starts past a weekly ceiling with push_through = [{ account = "codex" }].
+    /// Account names are codex and claude:<profile>. Add until = "<RFC 3339 time>"
+    /// inside an entry to set its end. With no until, it lasts one week from the edit.
+    /// A reported weekly reset can end it earlier. Delete the entry to end it on the next pass.
+    /// A live entry also allows starts with an unreadable gauge. An invalid entry holds
+    /// starts for its account.
     #[arg(long, requires = "loop")]
     settings: Option<PathBuf>,
     /// A checkout of the card's repository, where the ship script reads commits. Without it

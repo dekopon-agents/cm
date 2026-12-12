@@ -1,6 +1,5 @@
-//! Weekly allowances for one loop pass. A push-through binds to the reset the gauge read.
+//! Weekly gauges and start permissions for the runner.
 
-use std::cmp::Ordering;
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -16,7 +15,7 @@ use tokio::process::{Child, Command};
 const CODEX_CEILING: f64 = 95.0;
 const CLAUDE_CEILING: f64 = 90.0;
 const DEADLINE: Duration = Duration::from_secs(30);
-const RESET_TOLERANCE: time::Duration = time::Duration::hours(1);
+const WEEK: i128 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Account<'a> {
@@ -76,7 +75,7 @@ impl fmt::Display for AccountError {
 }
 
 /// Preserve the supplied time for diagnostics, including its offset and fraction.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ResetTime {
     text: String,
     instant: OffsetDateTime,
@@ -95,29 +94,9 @@ impl ResetTime {
         })
     }
 
-    fn reached(&self, now: u64) -> bool {
-        // unix_timestamp floors to a whole second, including before the Unix epoch.
-        i128::from(now) >= i128::from(self.instant.unix_timestamp())
-    }
-
-    fn too_far_from(&self, reset: &Self) -> bool {
-        let difference = self.instant - reset.instant;
-        match difference.abs().cmp(&RESET_TOLERANCE) {
-            Ordering::Less => false,
-            Ordering::Greater => true,
-            // RFC 3339 permits more fractional digits than OffsetDateTime stores.
-            Ordering::Equal if difference.is_positive() => self.fraction() > reset.fraction(),
-            Ordering::Equal => reset.fraction() > self.fraction(),
-        }
-    }
-
-    fn fraction(&self) -> &str {
-        self.text
-            .get(19..)
-            .and_then(|tail| tail.strip_prefix('.'))
-            .and_then(|fraction| fraction.split(|c: char| !c.is_ascii_digit()).next())
-            .unwrap_or_default()
-            .trim_end_matches('0')
+    fn second(&self) -> i128 {
+        // Starts are authorized at whole-second resolution.
+        i128::from(self.instant.unix_timestamp())
     }
 }
 
@@ -142,71 +121,85 @@ impl fmt::Display for TimeError {
     }
 }
 
-enum NoReset {
+pub(super) struct PushThrough {
+    until: Option<ResetTime>,
+    written_at: i128,
+    reset: Option<ResetTime>,
+}
+
+impl PushThrough {
+    pub(super) fn new(until: Option<ResetTime>, written_at: i128) -> Self {
+        Self {
+            until,
+            written_at,
+            reset: None,
+        }
+    }
+
+    pub(super) fn update(&mut self, until: Option<ResetTime>, written_at: i128) {
+        if self.until != until {
+            *self = Self::new(until, written_at);
+        }
+    }
+
+    fn observe(&mut self, reset: &ResetTime) {
+        if self
+            .reset
+            .as_ref()
+            .is_none_or(|prior| reset.instant < prior.instant)
+        {
+            self.reset = Some(reset.clone());
+        }
+    }
+
+    fn end(&self) -> End<'_> {
+        let written_end = match &self.until {
+            Some(until) => End::Until(until),
+            None => End::Week(self.written_at + WEEK),
+        };
+        match &self.reset {
+            Some(reset) if reset.second() < written_end.second() => End::Reset(reset),
+            _ => written_end,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum End<'a> {
+    Until(&'a ResetTime),
+    Week(i128),
+    Reset(&'a ResetTime),
+}
+
+impl End<'_> {
+    fn second(self) -> i128 {
+        match self {
+            Self::Until(time) | Self::Reset(time) => time.second(),
+            Self::Week(second) => second,
+        }
+    }
+}
+
+impl fmt::Display for End<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Until(until) => write!(f, "at the configured end {until}"),
+            Self::Week(_) => f.write_str("one week after the settings edit"),
+            Self::Reset(reset) => write!(f, "at the weekly reset {reset}"),
+        }
+    }
+}
+
+enum Reset {
+    Reported(ResetTime),
     Missing,
     Invalid(TimeError),
     NotString,
-    GaugeUnread,
-}
-
-impl fmt::Display for NoReset {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Missing => f.write_str("codexbar gave no resetsAt"),
-            Self::Invalid(error) => write!(f, "invalid resetsAt: {error}"),
-            Self::NotString => f.write_str("resetsAt is not a time string"),
-            Self::GaugeUnread => f.write_str("the gauge was not read"),
-        }
-    }
-}
-
-enum Hold<'a> {
-    Lapsed(&'a ResetTime),
-    NoReset(&'a NoReset),
-    DifferentWeek {
-        until: &'a ResetTime,
-        reset: &'a ResetTime,
-    },
-    ResetPassed(&'a ResetTime),
-}
-
-impl fmt::Display for Hold<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Lapsed(until) => write!(f, "the entry lapsed at {until}"),
-            Self::NoReset(why) => write!(f, "no reset is known ({why})"),
-            Self::DifferentWeek { until, reset } => {
-                write!(
-                    f,
-                    "until {until} is more than one hour from the reported reset {reset}"
-                )
-            }
-            Self::ResetPassed(reset) => write!(f, "the weekly reset has passed ({reset})"),
-        }
-    }
-}
-
-fn check<'a>(
-    until: &'a ResetTime,
-    reset: Result<&'a ResetTime, &'a NoReset>,
-    now: u64,
-) -> Result<(), Hold<'a>> {
-    if until.reached(now) {
-        return Err(Hold::Lapsed(until));
-    }
-    let reset = reset.map_err(Hold::NoReset)?;
-    if until.too_far_from(reset) {
-        return Err(Hold::DifferentWeek { until, reset });
-    }
-    if reset.reached(now) {
-        return Err(Hold::ResetPassed(reset));
-    }
-    Ok(())
 }
 
 struct Reading {
     used: f64,
-    reset: Result<ResetTime, NoReset>,
+    reset: Reset,
 }
 
 impl Reading {
@@ -221,9 +214,12 @@ impl Reading {
             .as_f64()
             .ok_or(ReadError::MissingPercentage)?;
         let reset = match &weekly["resetsAt"] {
-            Value::Null => Err(NoReset::Missing),
-            Value::String(text) => ResetTime::parse(text).map_err(NoReset::Invalid),
-            _ => Err(NoReset::NotString),
+            Value::Null => Reset::Missing,
+            Value::String(text) => match ResetTime::parse(text) {
+                Ok(reset) => Reset::Reported(reset),
+                Err(error) => Reset::Invalid(error),
+            },
+            _ => Reset::NotString,
         };
         Ok(Self { used, reset })
     }
@@ -354,35 +350,43 @@ pub(super) struct Gate(State);
 
 pub(super) enum Permission<'a> {
     Start,
-    PushThrough(&'a ResetTime),
+    PushThrough(End<'a>),
     Hold,
 }
 
 enum State {
-    BelowCeiling,
-    AtCeiling {
+    Checked {
         reading: Result<Reading, Failure>,
         announced: bool,
+        expiry_reported: bool,
     },
     Held,
 }
 
 impl Gate {
-    pub(super) async fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
+    pub(super) async fn read(
+        account: Account<'_>,
+        profile_dir: Option<&Path>,
+        push_through: Option<&mut PushThrough>,
+    ) -> Self {
         let reading = read(profile_dir).await;
-        Self(
-            if reading
-                .as_ref()
-                .is_ok_and(|reading| reading.used < account.ceiling())
-            {
-                State::BelowCeiling
-            } else {
-                State::AtCeiling {
-                    reading,
-                    announced: false,
+        if let Ok(reading) = &reading {
+            match &reading.reset {
+                Reset::Reported(reset) => {
+                    if let Some(entry) = push_through {
+                        entry.observe(reset);
+                    }
                 }
-            },
-        )
+                Reset::Invalid(error) => eprintln!("cm run: {account}: invalid resetsAt: {error}"),
+                Reset::NotString => eprintln!("cm run: {account}: resetsAt is not a time string"),
+                Reset::Missing => {}
+            }
+        }
+        Self(State::Checked {
+            reading,
+            announced: false,
+            expiry_reported: false,
+        })
     }
 
     pub(super) fn held(&self) -> bool {
@@ -392,45 +396,59 @@ impl Gate {
     pub(super) fn permission<'a>(
         &mut self,
         account: Account<'_>,
-        until: Option<&'a ResetTime>,
+        entry: Option<&'a PushThrough>,
         now: u64,
         lanes: impl Iterator<Item = &'a str>,
     ) -> Permission<'a> {
-        let reading = match &self.0 {
-            State::BelowCeiling => return Permission::Start,
-            State::AtCeiling { reading, .. } => reading,
-            State::Held => return Permission::Hold,
+        let State::Checked {
+            reading,
+            expiry_reported,
+            ..
+        } = &mut self.0
+        else {
+            return Permission::Hold;
         };
-        let reset = match reading {
-            Ok(value) => value.reset.as_ref(),
-            Err(_) => Err(&NoReset::GaugeUnread),
-        };
-        let refusal = match until {
-            Some(until) => match check(until, reset, now) {
-                Ok(()) => return Permission::PushThrough(until),
-                Err(reason) => format!(". push_through until {until} refused ({reason})"),
-            },
-            None => String::new(),
-        };
+        let end = entry.map(PushThrough::end);
+        let ceiling = account.ceiling();
+        if reading.as_ref().is_ok_and(|value| value.used < ceiling) {
+            if let Some(end) = end
+                && i128::from(now) >= end.second()
+                && !std::mem::replace(expiry_reported, true)
+            {
+                eprintln!("cm run: {account}: push_through ended {end}");
+            }
+            return Permission::Start;
+        }
+        if let Some(end) = end
+            && i128::from(now) < end.second()
+        {
+            return Permission::PushThrough(end);
+        }
+        let expiry = end.map_or_else(String::new, |end| format!(". push_through ended {end}"));
         let usage = match reading {
             Ok(value) => match &value.reset {
-                Ok(reset) => format!("{}% weekly, reset {reset}", value.used),
-                Err(_) => format!("{}% weekly", value.used),
+                Reset::Reported(reset) => format!("{}% weekly, reset {reset}", value.used),
+                _ => format!("{}% weekly", value.used),
             },
             Err(error) => format!("weekly gauge unread: {error}"),
         };
         let lanes = lanes.collect::<Vec<_>>().join(", ");
-        let ceiling = account.ceiling();
-        eprintln!("cm run: {account} held ({usage}, ceiling {ceiling}%), lanes {lanes}{refusal}");
+        eprintln!("cm run: {account} held ({usage}, ceiling {ceiling}%), lanes {lanes}{expiry}");
         self.0 = State::Held;
         Permission::Hold
     }
 
-    pub(super) fn announce(&mut self, account: Account<'_>, until: &ResetTime) {
-        if let State::AtCeiling { announced, .. } = &mut self.0
+    pub(super) fn announce(&mut self, account: Account<'_>, end: End<'_>) {
+        if let State::Checked {
+            announced, reading, ..
+        } = &mut self.0
             && !std::mem::replace(announced, true)
         {
-            eprintln!("cm run: {account} pushed through (push_through until {until})");
+            let unread = match reading {
+                Ok(_) => String::new(),
+                Err(error) => format!(" (weekly gauge unread: {error})"),
+            };
+            eprintln!("cm run: {account} pushed through (push_through ends {end}){unread}");
         }
     }
 }
@@ -440,95 +458,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_earlier_boundary_holds_at_the_whole_second() {
-        for (until, reset, reason) in [
-            (
-                "2026-12-14T12:00:00Z",
-                "2026-12-14T12:30:00Z",
-                "entry lapsed",
-            ),
-            (
-                "2026-12-14T12:30:00Z",
-                "2026-12-14T12:00:00Z",
-                "weekly reset has passed",
-            ),
-            (
-                "2026-12-14T12:00:00.500Z",
-                "2026-12-14T12:30:00Z",
-                "entry lapsed",
-            ),
-            (
-                "2026-12-14T12:30:00Z",
-                "2026-12-14T12:00:00.500Z",
-                "weekly reset has passed",
-            ),
+    fn the_first_boundary_holds_at_the_whole_second() {
+        for (until, reset, expected) in [
             (
                 "2026-12-14T07:00:00.500-05:00",
-                "2026-12-14T12:30:00Z",
-                "entry lapsed",
+                "2026-12-15T12:00:00Z",
+                "configured end",
+            ),
+            (
+                "2026-12-15T12:00:00Z",
+                "2026-12-14T12:00:00.500Z",
+                "weekly reset",
             ),
         ] {
             let until = ResetTime::parse(until).unwrap();
             let reset = ResetTime::parse(reset).unwrap();
-            let earlier = if until.instant < reset.instant {
-                &until
-            } else {
-                &reset
-            };
-            let boundary = earlier.instant.unix_timestamp() as u64;
-            assert!(check(&until, Ok(&reset), boundary - 1).is_ok());
-            for now in [boundary, boundary + 1] {
-                let line = match check(&until, Ok(&reset), now) {
-                    Ok(()) => panic!("authorized a start after the earlier boundary {earlier}"),
-                    Err(hold) => hold.to_string(),
-                };
-                assert!(
-                    line.contains(reason) && line.contains(&earlier.text),
-                    "{line}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn refusal_reason_follows_the_documented_precedence() {
-        let reset = ResetTime::parse("2026-12-14T12:00:00.500Z").unwrap();
-        let now = reset.instant.unix_timestamp() as u64;
-        let lapsed = ResetTime::parse("2026-12-14T12:00:00.900Z").unwrap();
-        let wrong_week = ResetTime::parse("2026-12-14T13:00:00.501Z").unwrap();
-        let within_an_hour = ResetTime::parse("2026-12-14T14:00:00.500+01:00").unwrap();
-        assert!(matches!(
-            check(&lapsed, Err(&NoReset::Missing), now),
-            Err(Hold::Lapsed(_))
-        ));
-        assert!(matches!(
-            check(&wrong_week, Err(&NoReset::Missing), now),
-            Err(Hold::NoReset(_))
-        ));
-        assert!(matches!(
-            check(&wrong_week, Ok(&reset), now),
-            Err(Hold::DifferentWeek { .. })
-        ));
-        assert!(check(&within_an_hour, Ok(&reset), now - 1).is_ok());
-        assert!(matches!(
-            check(&within_an_hour, Ok(&reset), now),
-            Err(Hold::ResetPassed(_))
-        ));
-    }
-
-    #[test]
-    fn subsecond_precision_applies_to_the_one_hour_tolerance() {
-        let reset = ResetTime::parse("2026-12-14T12:00:00.5000000001Z").unwrap();
-        for (until, too_far) in [
-            ("2026-12-14T13:00:00.5000000001Z", false),
-            ("2026-12-14T13:00:00.5000000002Z", true),
-            ("2026-12-14T11:00:00.500000000100Z", false),
-            ("2026-12-14T11:00:00.5000000000Z", true),
-        ] {
-            assert_eq!(
-                ResetTime::parse(until).unwrap().too_far_from(&reset),
-                too_far
+            let boundary = u64::try_from(until.second().min(reset.second())).unwrap();
+            let mut entry = PushThrough::new(Some(until), 0);
+            entry.observe(&reset);
+            let mut gate = Gate(State::Checked {
+                reading: Ok(Reading {
+                    used: 99.0,
+                    reset: Reset::Reported(reset),
+                }),
+                announced: false,
+                expiry_reported: false,
+            });
+            let permission = gate.permission(
+                Account::Codex,
+                Some(&entry),
+                boundary - 1,
+                ["build"].into_iter(),
             );
+            let Permission::PushThrough(end) = permission else {
+                panic!("start held before the boundary");
+            };
+            assert!(end.to_string().contains(expected));
+            assert!(matches!(
+                gate.permission(
+                    Account::Codex,
+                    Some(&entry),
+                    boundary,
+                    ["build"].into_iter()
+                ),
+                Permission::Hold
+            ));
         }
+    }
+
+    #[test]
+    fn a_reset_can_shorten_an_unchanged_entry_and_an_edited_end_gets_a_new_reset() {
+        let later = ResetTime::parse("2026-12-18T12:00:00Z").unwrap();
+        let earlier = ResetTime::parse("2026-12-15T12:00:00Z").unwrap();
+        let mut entry = PushThrough::new(None, earlier.second() - 86_400);
+        for reading in [&later, &earlier, &later] {
+            entry.observe(reading);
+        }
+        entry.update(None, later.second());
+        assert!(matches!(entry.end(), End::Reset(reset) if reset == &earlier));
+        entry.update(Some(later.clone()), later.second());
+        assert!(matches!(entry.end(), End::Until(until) if until == &later));
     }
 }

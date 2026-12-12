@@ -46,16 +46,21 @@ Before the pass sends any starts, it reads each account needed for those starts 
 reached the ceiling. The ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
 Workers already running continue.
 
-To authorize starts past a ceiling, add a top-level `push_through` entry to the settings file.
-Use the account's weekly `resetsAt` from `codexbar` as `until`.
+To authorize starts past a ceiling or with an unreadable gauge, add a top-level
+`push_through` entry to the settings file.
 
 ```toml
-push_through = [{ account = "codex", until = "2026-12-14T00:00:00Z" }]
+push_through = [{ account = "codex" }, { account = "claude:review", until = "2026-12-14T00:00:00Z" }]
 ```
 
-The reported reset must be within one hour of `until`. The earlier time ends the authorization,
-even during a pass. Delete the entry to withdraw authorization for the next pass. If the gauge
-supplies no reset, the loop holds starts at the ceiling.
+The optional `until` is an RFC 3339 time string. An entry without `until` lasts one week
+from the settings file's modification time when the runner first sees it. While the runner
+is running, an unrelated save keeps the original deadline for each unchanged entry. The
+earliest weekly reset the runner reads for that entry can end it sooner, even during a pass.
+A restart uses the current file modification time and the resets it reads after startup.
+Delete an entry to withdraw authorization on the next pass. A bad entry holds starts for
+its account and is reported each pass. Entries with no known account are reported and
+hold no lanes.
 
 Each confirmed start gets an independent clone at `<worktrees>/<launch>` and appends output to
 `<logs>/<launch>.log`. A new attempt picks up the card's published branch in its own clone.
