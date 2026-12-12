@@ -67,6 +67,9 @@ pub(super) async fn run(
         let table = read_lanes(lanes).map_err(|error| eprintln!("cm run: lanes: {error}"));
         let config = read_settings(settings)
             .and_then(|runner| {
+                let repositories = runner
+                    .repository_origins()
+                    .map_err(|error| Error::Input(format!("{}: {error}", settings.display())))?;
                 let Some(table) = table.ok() else {
                     return Ok(None);
                 };
@@ -76,6 +79,7 @@ pub(super) async fn run(
                 Ok(Some(Config {
                     table,
                     runner,
+                    repositories,
                     push_through,
                 }))
             })
@@ -106,6 +110,7 @@ pub(super) struct Pass<'a> {
 struct Config {
     table: crate::lanes::Lanes,
     runner: Settings,
+    repositories: Option<BTreeMap<String, String>>,
     push_through: BTreeMap<String, ResetTime>,
 }
 
@@ -142,7 +147,7 @@ impl Pass<'_> {
                 return;
             }
             let lane = row.lane.as_str();
-            let ready = match Ready::lane(&config.table, &config.runner, lane) {
+            let ready = match Ready::lane(config, lane) {
                 Ok(ready) => ready,
                 Err(error) => {
                     eprintln!("cm run: starts: {lane}: {error}");
@@ -250,42 +255,55 @@ struct Settings {
     lanes: BTreeMap<String, Lane>,
     #[serde(default)]
     push_through: Vec<toml::Value>,
-    #[serde(default, deserialize_with = "repository_origins")]
-    repositories: Option<BTreeMap<String, String>>,
-}
-
-fn repository_origins<'de, D>(input: D) -> Result<Option<BTreeMap<String, String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let entries = BTreeMap::<String, toml::Value>::deserialize(input)?;
-    let mut origins = BTreeMap::new();
-    let mut seen = BTreeMap::new();
-    let mut problems = Vec::new();
-    for (repository, origin) in &entries {
-        let key = repository.to_ascii_lowercase();
-        if let Some(first) = seen.insert(key.clone(), repository) {
-            problems.push(format!(
-                "repositories entry {repository:?} names the same repository as {first:?}"
-            ));
-        }
-        match origin.as_str() {
-            Some(origin) if absolute_or_remote(origin) => {
-                origins.insert(key, origin.to_owned());
-            }
-            _ => problems.push(format!(
-                "repositories entry {repository:?}: origin must be an absolute path or a network address"
-            )),
-        }
-    }
-    if problems.is_empty() {
-        Ok(Some(origins))
-    } else {
-        Err(serde::de::Error::custom(problems.join(". ")))
-    }
+    repositories: Option<BTreeMap<String, toml::Value>>,
 }
 
 impl Settings {
+    fn repository_origins(&self) -> Result<Option<BTreeMap<String, String>>, Error> {
+        let Some(entries) = &self.repositories else {
+            return Ok(None);
+        };
+        let mut origins = BTreeMap::new();
+        let mut seen = BTreeMap::new();
+        let mut problems = Vec::new();
+        for (repository, origin) in entries {
+            let key = repository.to_ascii_lowercase();
+            if let Some(first) = seen.insert(key.clone(), repository) {
+                problems.push(format!(
+                    "repositories entry {repository:?} names the same repository as {first:?}"
+                ));
+            }
+            match origin.as_str() {
+                Some(origin) if has_inline_credentials(origin) => problems.push(format!(
+                    "repositories entry {repository:?}: origin must not contain inline credentials"
+                )),
+                Some(origin) if absolute_or_remote(origin) => {
+                    origins.insert(key, origin.to_owned());
+                }
+                _ => problems.push(format!(
+                    "repositories entry {repository:?}: origin must be an absolute path or a network address"
+                )),
+            }
+        }
+        // The worker receives the entire map and its fallback in its process arguments.
+        for (lane, settings) in &self.lanes {
+            if settings
+                .origin
+                .as_deref()
+                .is_some_and(has_inline_credentials)
+            {
+                problems.push(format!(
+                    "lane {lane:?}: origin must not contain inline credentials"
+                ));
+            }
+        }
+        if problems.is_empty() {
+            Ok(Some(origins))
+        } else {
+            Err(Error::Input(problems.join(". ")))
+        }
+    }
+
     fn lane(&self, lane: &str) -> Option<&Lane> {
         self.lanes
             .iter()
@@ -403,7 +421,24 @@ fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
 
 fn read_settings(path: &Path) -> Result<Settings, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    toml::from_str(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+    toml::from_str(&text).map_err(|error: toml::de::Error| {
+        // TOML's display includes the entire source line, which may contain an origin URL.
+        let message = error.message();
+        if message == "duplicate key"
+            && let Some(key) = error.span().and_then(|span| text.get(span))
+        {
+            return Error::Input(format!("{}: {message} {key}", path.display()));
+        }
+        // Serde's type errors can quote the unexpected value even without the source line.
+        if let Some(detail) = message.strip_prefix("invalid type: ") {
+            let message = match detail.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("invalid type, expected {expected}"),
+                None => "invalid type".to_owned(),
+            };
+            return Error::Input(format!("{}: {message}", path.display()));
+        }
+        Error::Input(format!("{}: {message}", path.display()))
+    })
 }
 
 struct Profile<'a> {
@@ -439,17 +474,15 @@ struct Ready<'a> {
 }
 
 impl<'a> Ready<'a> {
-    fn lane(
-        table: &crate::lanes::Lanes,
-        settings: &'a Settings,
-        lane: &str,
-    ) -> Result<Self, Error> {
-        let row = table.body.lanes.iter().find_map(|row| match row {
+    fn lane(config: &'a Config, lane: &str) -> Result<Self, Error> {
+        let row = config.table.body.lanes.iter().find_map(|row| match row {
             types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
             _ => None,
         });
         let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
         let kit = &row.kit;
+        let repositories = config.repositories.as_ref();
+        let settings = &config.runner;
         let config = settings.lane(lane);
         let command = settings
             .harnesses
@@ -479,7 +512,7 @@ impl<'a> Ready<'a> {
         match (command, origin, worktrees, logs, profile) {
             (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile)) => Ok(Self {
                 origin,
-                repositories: settings.repositories.as_ref(),
+                repositories,
                 worktrees,
                 logs,
                 profile,
@@ -602,6 +635,30 @@ fn absolute_or_remote(origin: &str) -> bool {
         || origin
             .split_once(':')
             .is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && !path.is_empty())
+}
+
+fn has_inline_credentials(origin: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if scheme.contains('/') {
+        return false;
+    }
+    let scheme = scheme
+        .rsplit("::")
+        .next()
+        .unwrap_or(scheme)
+        .to_ascii_lowercase();
+    let rest = match scheme.as_str() {
+        "http" | "https" => rest.trim_start_matches('/'),
+        _ => rest,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Some((user, _)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    // HTTP can use a token as the username alone. Git's SSH transports use a login name.
+    !matches!(scheme.as_str(), "ssh" | "git+ssh" | "ssh+git") || user.contains(':')
 }
 
 fn fill(arg: &str, kit: &types::KitRow) -> String {

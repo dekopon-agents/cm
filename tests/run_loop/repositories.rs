@@ -61,7 +61,11 @@ fn claims_on_one_lane_select_their_origins_and_checkout_commits() {
     }
     settings(
         &rig,
-        &format!("\"a/x\" = {x_origin:?}\n\"A/Y\" = {y_origin:?}"),
+        &format!(
+            "\"a/x\" = {x_origin:?}\n\"A/Y\" = {y_origin:?}\n\
+             \"a/ssh\" = 'ssh://git@example.invalid/project.git'\n\
+             \"a/scp\" = 'git@example.invalid:project.git'"
+        ),
     );
     tool(
         &rig.path("bin"),
@@ -332,6 +336,124 @@ fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
 }
 
 #[test]
+fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
+    for case in [
+        "wrong-origin",
+        "no-main",
+        "prior-report",
+        "unsafe-folder",
+        "no-clone",
+    ] {
+        let rig = Rig::new();
+        let origin = rig.path("mapped/origin.git");
+        let outside = rig.path("outside");
+        let prior = "{\"kept\":\"prior report\"}";
+        match case {
+            "no-main" => {
+                repository(&rig.path("mapped"), &[("source", "no main\n")]);
+                sh(&origin, &["branch", "-m", "other"]);
+            }
+            "prior-report" => {
+                repository(&rig.path("mapped"), &[(".cm/unsent.json", prior)]);
+            }
+            "unsafe-folder" => {
+                let work = repository(&rig.path("mapped"), &[("source", "no main\n")]);
+                fs::create_dir(&outside).unwrap();
+                std::os::unix::fs::symlink(&outside, work.join(".cm")).unwrap();
+                commit(&work, &[], "link .cm outside the clone");
+                sh(&origin, &["branch", "-m", "other"]);
+            }
+            _ => {}
+        }
+        settings(&rig, &format!("\"a/x\" = {origin:?}"));
+        let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/claims") {
+                let body = req.json();
+                let mut target = target("work", "a/x");
+                if case == "wrong-origin" {
+                    if body.get("base").is_none() {
+                        return (409, problem("no_base", "a work card needs a base"));
+                    }
+                    assert_eq!(body["base"], state.base);
+                    target["base"] = json!({"from": "client", "commit": state.base});
+                }
+                return (200, reply("work", "work", Some(target), None).to_string());
+            }
+            if req.path.ends_with("/release") {
+                return if case == "wrong-origin" {
+                    (503, problem("store", "release is down"))
+                } else {
+                    (401, problem("token_expired", "the token has expired"))
+                };
+            }
+            state.answer(req)
+        });
+        let runner = rig.run(&api, "60");
+        let release = &calls(&api, "/release", 1)[0];
+        runner.stop();
+        let claims = requests(&api, "/claims");
+        let claim = claims.last().unwrap().json();
+        let clone = clone_path(&rig.path("trees/build"), &claim);
+        let path = clone.join(".cm/unsent.json");
+        let log_path = rig.path(&format!(
+            "logs/build/{}.log",
+            claim["launch"].as_str().unwrap()
+        ));
+        let end = match case {
+            "prior-report" => ".cm/unsent.json:",
+            "unsafe-folder" => ".cm is not a directory",
+            "no-clone" => "refused token_expired",
+            _ => "unsent: release got no final answer",
+        };
+        let limit = Instant::now() + Duration::from_secs(8);
+        loop {
+            let log = fs::read_to_string(&log_path).unwrap();
+            if log.lines().last().is_some_and(|line| line.contains(end)) {
+                break;
+            }
+            assert!(Instant::now() < limit, "{case}: {log}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!clone.join("packet-seen").exists());
+        assert!(!clone.join(".cm/claim.json").exists());
+        match case {
+            "prior-report" => {
+                assert_eq!(fs::read_to_string(&path).unwrap(), prior);
+                continue;
+            }
+            "unsafe-folder" => {
+                assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+                continue;
+            }
+            "no-clone" => {
+                assert!(!clone.exists());
+                continue;
+            }
+            _ => {}
+        }
+        let kept: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(kept["signer"], "lane");
+        assert_eq!(kept["claim"], "claim-work");
+        assert_eq!(kept["launch"], claim["launch"]);
+        assert_eq!(kept["report"]["body"], release.json());
+        let ready = rig.basic(Vec::new()).serve();
+        let resent = rig
+            .cmd(&ready)
+            .args(["work", "--resend", "--worktree"])
+            .arg(&clone)
+            .output()
+            .unwrap();
+        assert!(resent.status.success(), "{case}: {:?}", text(&resent));
+        let resent = requests(&ready, "/release");
+        assert_eq!(resent.len(), 1);
+        assert_eq!(resent[0].path, release.path);
+        assert_eq!(resent[0].json(), release.json());
+        assert!(!path.exists());
+    }
+}
+
+#[test]
 fn an_interrupted_loop_leaves_its_worker_to_retry_a_claim_before_cloning() {
     let rig = Rig::new();
     let origin = rig.path("origin.git");
@@ -362,8 +484,10 @@ fn an_interrupted_loop_leaves_its_worker_to_retry_a_claim_before_cloning() {
     });
     let runner = rig.run(&api, "60");
     let first_claim = calls(&api, "/claims", 1);
-    runner.stop();
+    // The single-threaded stand-in may have the runner's next duty queued behind this claim.
+    runner.interrupt();
     disconnect.send(()).unwrap();
+    runner.finish();
     calls(&api, "/asks", 1);
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 1);
@@ -412,5 +536,64 @@ fn invalid_repository_origins_and_duplicate_names_prevent_starts() {
             assert!(stderr.contains(diagnostic), "{stderr}");
         }
         assert!(requests(&api, "/starts").is_empty());
+    }
+}
+
+#[test]
+fn repository_routing_refuses_inline_credentials_without_printing_them() {
+    for case in [
+        "unused-mapping",
+        "selected-mapping",
+        "fallback",
+        "duplicate",
+        "wrong-type",
+    ] {
+        let rig = Rig::new();
+        let origin = rig.path("origin.git");
+        let marker = "SYNTHETIC_USERINFO";
+        let url = format!("http://{marker}@127.0.0.1:1/remote.git");
+        let (entries, lane_config, expected) = match case {
+            "unused-mapping" => (
+                format!("\"a/x\" = {origin:?}\n\"a/y\" = {url:?}"),
+                rig.lane_settings("build", ""),
+                "repositories entry \"a/y\": origin must not contain inline credentials",
+            ),
+            "selected-mapping" => (
+                format!("\"a/x\" = {url:?}"),
+                rig.lane_settings("build", ""),
+                "repositories entry \"a/x\": origin must not contain inline credentials",
+            ),
+            "fallback" => (
+                format!("\"a/x\" = {origin:?}"),
+                format!(
+                    "\n[lanes.build]\norigin = {url:?}\nworktrees = 'trees/build'\nlogs = 'logs/build'\n"
+                ),
+                "lane \"build\": origin must not contain inline credentials",
+            ),
+            "duplicate" => (
+                format!("\"a/x\" = {origin:?}\n\"a/x\" = {url:?}"),
+                rig.lane_settings("build", ""),
+                "duplicate key \"a/x\"",
+            ),
+            _ => (String::new(), String::new(), "invalid type, expected a map"),
+        };
+        if case == "wrong-type" {
+            rig.settings(&format!("repositories = {url:?}"));
+        } else {
+            rig.settings(&format!(
+                "{}{lane_config}\n[repositories]\n{entries}",
+                default_harnesses()
+            ));
+        }
+        let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, EVENTS, 1);
+        let (stdout, stderr) = text(&runner.stop());
+        assert!(!stdout.contains(marker), "{case}: {stdout}");
+        assert!(!stderr.contains(marker), "{case}: printed URL userinfo");
+        assert!(stderr.contains("settings.toml"), "{case}: {stderr}");
+        assert!(stderr.contains(expected), "{case}: {stderr}");
+        assert!(requests(&api, "/starts").is_empty(), "{case}");
+        assert!(!rig.path("logs").exists(), "{case}");
     }
 }

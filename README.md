@@ -40,8 +40,10 @@ logs = "/path/to/logs"
 
 Use an absolute local path or a network address for each origin. The lane's `origin` is
 required. The optional `[repositories]` table uses case-insensitive repository names, with
-one entry per repository. The `worktrees` and `logs` directories can be relative to the runner's
-working directory. A `claude-print` lane requires a `profile` that names an existing
+one entry per repository. With the table present, use Git's credential helpers or SSH keys
+for authentication. Mapped origins and lane fallbacks must omit inline credentials. The
+`worktrees` and `logs` directories can be relative to the runner's working directory.
+A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.
 
@@ -67,7 +69,9 @@ unmapped or the claim has no target. A preflight with no target base reads the s
 origin's main tip and names that commit in its verdict. If the API refuses the claim with
 `no_base`, the worker clones the lane's origin and retries under the same launch with its
 main tip. If that claim maps to a different origin, or if clone setup fails after claiming,
-the worker releases the claim before running the harness.
+the worker releases the claim before running the harness. If the release gets no final
+answer after the clone was created, the worker can keep it in `.cm/unsent.json` for
+`cm work --resend --worktree <clone>`.
 
 Omit `[repositories]` to clone the lane's origin before claiming with its main tip. Workers
 use an independent clone at `<worktrees>/<launch>` and append output to `<logs>/<launch>.log`.

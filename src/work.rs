@@ -193,18 +193,32 @@ impl Unsent {
             .map_err(|e| Error::Input(format!("{}: {e}", path.display())))
     }
 
-    /// Writes the kept report whole or not at all: beside its place, synced, then renamed, so
-    /// a crash or a full disk inside the write leaves no part file to stop the folder.
+    /// Writes the report beside its place, then publishes the synced file without replacing
+    /// a prior report. A partial write does not stop the folder from being used again.
     fn keep(&self, dir: &Path) -> Result<PathBuf, Error> {
+        let cm = dir.join(".cm");
+        match std::fs::create_dir(&cm) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&cm).map_err(|e| Error::io(&cm, e))?;
+                if !meta.is_dir() {
+                    return Err(Error::Input(format!("{} is not a directory", cm.display())));
+                }
+            }
+            Err(error) => return Err(Error::io(&cm, error)),
+        }
         let path = dir.join(worktree::UNSENT);
         let part = path.with_extension(format!("json.cm-{}", std::process::id()));
         let text = serde_json::to_vec_pretty(self).map_err(|e| Error::Input(e.to_string()))?;
-        let mut file = std::fs::File::create(&part).map_err(|e| Error::io(&part, e))?;
-        std::io::Write::write_all(&mut file, &text)
+        let mut file = std::fs::File::create_new(&part).map_err(|e| Error::io(&part, e))?;
+        let saved = std::io::Write::write_all(&mut file, &text)
             .and_then(|()| file.sync_all())
-            .map_err(|e| Error::io(&part, e))?;
-        std::fs::rename(&part, &path).map_err(|e| Error::io(&path, e))?;
-        Ok(path)
+            .map_err(|e| Error::io(&part, e))
+            .and_then(|()| std::fs::hard_link(&part, &path).map_err(|e| Error::io(&path, e)));
+        if let Err(error) = std::fs::remove_file(&part) {
+            eprintln!("cm: {}: {error}", part.display());
+        }
+        saved.map(|()| path)
     }
 }
 
@@ -313,28 +327,48 @@ async fn delivered(
         return answered(held, signer, &report).await;
     };
     worktree::reap(dir, file, crate::tokens::now);
+    let site = ReportSite {
+        dir,
+        launch: &file.launch,
+        card: &file.card,
+    };
+    delivered_in(held, signer, report, kept, site).await
+}
+
+/// A launch can keep its release after cloning, even before checkout or packet layout.
+struct ReportSite<'a> {
+    dir: &'a Path,
+    launch: &'a Id,
+    card: &'a str,
+}
+
+async fn delivered_in(
+    held: &Held,
+    signer: Signer,
+    report: Report,
+    kept: fn(&Error) -> bool,
+    site: ReportSite<'_>,
+) -> Result<types::Written, Error> {
     let error = match answered(held, signer, &report).await {
         Err(error) => error,
         answer => return answer,
     };
-    left(&file.card, &report);
+    left(site.card, &report);
     if !kept(&error) {
         return Err(error);
     }
     let route = report.route();
     let unsent = Unsent {
         signer,
-        epoch: file.epoch.clone(),
-        lane: file.lane.clone(),
-        claim: file.claim.clone(),
-        launch: file.launch.clone(),
-        card: file.card.clone(),
+        epoch: held.epoch().clone(),
+        lane: held.lane().clone(),
+        claim: held.claim().to_owned(),
+        launch: site.launch.clone(),
+        card: site.card.to_owned(),
         report,
     };
-    let cm = dir.join(".cm");
-    std::fs::create_dir_all(&cm).map_err(|e| Error::io(&cm, e))?;
-    let path = unsent.keep(dir)?;
     eprintln!("cm: {error}");
+    let path = unsent.keep(site.dir)?;
     Err(Error::Unsent(format!(
         "{route} got no final answer; kept in {}",
         path.display()
@@ -495,37 +529,48 @@ impl ClaimRequest<'_> {
         let target = claimed.target.as_ref();
         let mapped = target.and_then(|target| origins.mapped(target));
         let origin = mapped.unwrap_or(&origins.fallback);
+        let clone_setup = |why| Error::CloneSetup {
+            destination: match target {
+                Some(target) => format!("repository {}", target.repository),
+                None => format!("lane {}", self.lane),
+            },
+            origin: worktree::uncredentialed(origin),
+            why: Box::new(why),
+        };
         let prepared = match fallback_tip {
             Some(main) => match target {
-                Some(target) if origin != origins.fallback => Err(Error::BaseOriginMismatch {
-                    repository: target.repository.clone(),
-                    base_origin: worktree::uncredentialed(&origins.fallback),
-                    target_origin: worktree::uncredentialed(origin),
-                }),
+                Some(target) if origin != origins.fallback => Err((
+                    Error::BaseOriginMismatch {
+                        repository: target.repository.clone(),
+                        base_origin: worktree::uncredentialed(&origins.fallback),
+                        target_origin: worktree::uncredentialed(origin),
+                    },
+                    Some(dir),
+                )),
                 _ => Ok(CheckoutTip::BeforeClaim(main)),
             },
-            None => crate::git::clone_into(dir, origin)
-                .and_then(|()| ready_tip(dir, reap))
-                .map(CheckoutTip::AfterClaim)
-                .map_err(|why| Error::CloneSetup {
-                    destination: match target {
-                        Some(target) => format!("repository {}", target.repository),
-                        None => format!("lane {}", self.lane),
-                    },
-                    origin: worktree::uncredentialed(origin),
-                    why: Box::new(why),
-                }),
+            None => match crate::git::clone_into(dir, origin) {
+                Ok(()) => ready_tip(dir, reap)
+                    .map(CheckoutTip::AfterClaim)
+                    .map_err(|why| (clone_setup(why), Some(dir))),
+                Err(why) => Err((clone_setup(why), None)),
+            },
         };
         match prepared {
             Ok(main) => Ok((reply, Some(main))),
-            Err(error) => {
+            Err((error, cloned)) => {
                 eprintln!("cm: claim {}: {error}", claimed.claim);
                 let held = Held::Bare {
                     epoch: self.epoch.clone(),
                     lane: self.lane.clone(),
                     claim: claimed.claim.clone(),
                 };
-                stopped(&held, error, None).await
+                let site = cloned.map(|dir| ReportSite {
+                    dir,
+                    launch: self.launch,
+                    card: &claimed.card,
+                });
+                stopped(&held, error, None, site).await
             }
         }
     }
@@ -1453,7 +1498,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         Ok(ran) => ran,
         Err(error) => {
             let stop = Error::Input(format!("the worker's command did not run: {error}"));
-            return stopped(&held, stop, None).await;
+            return stopped(&held, stop, None, None).await;
         }
     };
     let outcome = match ran {
@@ -1488,7 +1533,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     };
     match report {
         Ok(report) => ctx.answer(&delivered(&held, Signer::Lane, report, Error::unfinal).await?),
-        Err(stop) => stopped(&held, stop, usage).await,
+        Err(stop) => stopped(&held, stop, usage, None).await,
     }
 }
 
@@ -1524,19 +1569,29 @@ async fn submitted(
     match ready {
         Ok(ready) => ctx.answer(&sent(held, ready, &args, Error::unfinal).await?),
         Err(Pushing::Stop(stop) | Pushing::Unsure { said: stop, .. }) => {
-            stopped(held, stop, usage).await
+            stopped(held, stop, usage, None).await
         }
     }
 }
 
 /// Step 9: `cm work` has no agent to hand Git to, so a stop before any report is sent gives
 /// the claim back with Git's words rather than holding the lease until it lapses.
-async fn stopped<T>(held: &Held, stop: Error, usage: Option<types::Usage>) -> Result<T, Error> {
-    let body = types::Closing {
-        reason: stop.to_string(),
-        usage,
+async fn stopped<T>(
+    held: &Held,
+    stop: Error,
+    usage: Option<types::Usage>,
+    site: Option<ReportSite<'_>>,
+) -> Result<T, Error> {
+    let report = Report::Release {
+        body: types::Closing {
+            reason: stop.to_string(),
+            usage,
+        },
     };
-    delivered(held, Signer::Lane, Report::Release { body }, Error::unfinal).await?;
+    match site {
+        Some(site) => delivered_in(held, Signer::Lane, report, Error::unfinal, site).await?,
+        None => delivered(held, Signer::Lane, report, Error::unfinal).await?,
+    };
     eprintln!(
         "cm: claim {} is given back with what stopped it",
         held.claim()
