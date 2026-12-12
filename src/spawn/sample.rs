@@ -1,7 +1,6 @@
 //! OS counters for the members of one process group.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 use std::{fmt, io};
 
 #[cfg_attr(target_os = "linux", path = "sample/linux.rs")]
@@ -27,34 +26,34 @@ struct Counters {
     runnable: bool,
 }
 
+#[derive(Default)]
+pub(super) struct Activity {
+    pub(super) cpu_ns: u128,
+    pub(super) immediate: bool,
+}
+
 impl Sample {
     pub(super) fn group(group: libc::pid_t, detail: Detail) -> io::Result<Self> {
         platform::group(group, detail)
     }
 
-    pub(super) fn progressed(&self, previous: &Self, elapsed: Duration) -> bool {
+    pub(super) fn activity(&self, previous: &Self) -> Activity {
         // Match the PID and its start time. An exiting process must not mask
         // activity in another member, and a new member is itself activity.
-        let mut cpu_ns = 0;
+        let mut activity = Activity::default();
         for (id, now) in &self.0 {
             let Some(before) = previous.0.get(id) else {
-                return true;
+                activity.immediate = true;
+                continue;
             };
-            if now.runnable
+            activity.immediate |= now.runnable
                 || now.disk_read > before.disk_read
                 || now.disk_written > before.disk_written
                 || now.read > before.read
-                || now.written > before.written
-            {
-                return true;
-            }
-            cpu_ns += now.cpu_ns.saturating_sub(before.cpu_ns);
+                || now.written > before.written;
+            activity.cpu_ns += now.cpu_ns.saturating_sub(before.cpu_ns);
         }
-        // Count work totaling at least 5% of one core over the observed
-        // interval. A waiting subprocess that periodically polls can use
-        // some CPU without making progress.
-        const CPU_PROGRESS_PERCENT: u128 = 5;
-        cpu_ns > 0 && cpu_ns * 100 >= elapsed.as_nanos() * CPU_PROGRESS_PERCENT
+        activity
     }
 }
 
@@ -87,6 +86,8 @@ impl fmt::Display for Sample {
                 ", I/O read {} B, I/O written {} B",
                 totals.read, totals.written
             )?;
+        } else {
+            write!(f, ", logical writes {} B", totals.written)?;
         }
         Ok(())
     }
@@ -119,41 +120,9 @@ fn member_read_failed(pid: libc::pid_t, group: libc::pid_t, cause: io::Error) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spawn::{SAMPLE_EVERY, Stall, Timing};
-    use std::time::Instant;
 
     #[test]
-    fn a_partial_interval_does_not_count_an_idle_wake_as_progress() {
-        let sample = |cpu_ns| {
-            Sample(BTreeMap::from([(
-                (1, 0),
-                Counters {
-                    cpu_ns,
-                    ..Counters::default()
-                },
-            )]))
-        };
-        let now = Instant::now();
-        let timing = Timing {
-            stall: Duration::from_secs(1),
-            ceiling: Duration::from_secs(10),
-            sample_every: SAMPLE_EVERY,
-        };
-        let mut stall = Stall::Sampling {
-            idle_since: now - timing.stall,
-            next_sample: now + SAMPLE_EVERY,
-            last: Some((now - Duration::from_millis(5), sample(0))),
-        };
-        assert!(
-            stall
-                .sample(timing, false, || Ok(sample(8_000_000)))
-                .unwrap()
-                <= now
-        );
-    }
-
-    #[test]
-    fn cpu_progress_uses_the_groups_combined_share_of_elapsed_time() {
+    fn cpu_activity_combines_member_deltas() {
         let sample = |a, b| {
             Sample(BTreeMap::from([
                 (
@@ -172,12 +141,8 @@ mod tests {
                 ),
             ]))
         };
-        let previous = sample(0, 0);
-        let elapsed = Duration::from_millis(250);
-        assert!(!sample(6_250_000, 6_249_999).progressed(&previous, elapsed));
-        assert!(sample(6_250_000, 6_250_000).progressed(&previous, elapsed));
-        assert!(sample(6_250_000, 6_250_001).progressed(&previous, elapsed));
-        assert!(!sample(0, 0).progressed(&previous, elapsed));
-        assert!(!sample(6_250_000, 6_250_000).progressed(&previous, elapsed * 2));
+        let activity = sample(7_000_000, 6_500_000).activity(&sample(750_000, 250_000));
+        assert_eq!(activity.cpu_ns, 12_500_000);
+        assert!(!activity.immediate);
     }
 }

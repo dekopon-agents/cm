@@ -76,9 +76,9 @@ fn member(
     (numer, denom): (u128, u128),
 ) -> io::Result<(u64, Counters)> {
     // SAFETY: The usage struct is plain C data. The flavor tells libproc
-    // to write the v2 layout into this correctly sized, aligned storage.
-    let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-    if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, (&raw mut usage).cast()) } != 0 {
+    // to write the v4 layout into this correctly sized, aligned storage.
+    let mut usage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut usage).cast()) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let mut runnable = false;
@@ -108,6 +108,8 @@ fn member(
             cpu_ns: cpu_ticks * numer / denom,
             disk_read: usage.ri_diskio_bytesread,
             disk_written: usage.ri_diskio_byteswritten,
+            // A pack file grows in the page cache before it reaches disk.
+            written: usage.ri_logical_writes,
             runnable,
             ..Counters::default()
         },

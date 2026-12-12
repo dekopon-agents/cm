@@ -1,28 +1,11 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::Duration;
 
 use super::{Counters, Detail, Sample, in_group, member_read_failed};
 
 pub(super) fn group(group: libc::pid_t, detail: Detail) -> io::Result<Sample> {
-    retry_permission_denied(|| read_group(group, |pid, dir| member(pid, dir, detail)))
-}
-
-fn retry_permission_denied(mut read: impl FnMut() -> io::Result<Sample>) -> io::Result<Sample> {
-    match read() {
-        Err(cause) if cause.kind() == io::ErrorKind::PermissionDenied => {
-            // Reading /proc/pid/io can be denied while a member is in exec.
-            // Retry the entire sample once, regardless of the group size.
-            std::thread::sleep(Duration::from_millis(1));
-            read().map_err(|retry| {
-                io::Error::other(format!(
-                    "{cause}; retrying the process group sample: {retry}"
-                ))
-            })
-        }
-        result => result,
-    }
+    read_group(group, |pid, dir| member(pid, dir, detail))
 }
 
 fn read_group(
@@ -172,33 +155,9 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+    use std::time::Duration;
 
     use super::*;
-
-    #[test]
-    fn a_permission_denied_sample_is_retried_once() {
-        for recovers in [true, false] {
-            let mut calls = 0;
-            let result = retry_permission_denied(|| {
-                calls += 1;
-                if calls == 1 {
-                    Err(io::Error::from_raw_os_error(libc::EACCES))
-                } else if recovers {
-                    Ok(Sample::default())
-                } else {
-                    Err(io::Error::from_raw_os_error(libc::EPERM))
-                }
-            });
-            assert_eq!(calls, 2);
-            if recovers {
-                assert!(result.is_ok());
-            } else {
-                let error = result.unwrap_err().to_string();
-                assert!(error.contains(&format!("os error {}", libc::EACCES)));
-                assert!(error.contains(&format!("os error {}", libc::EPERM)));
-            }
-        }
-    }
 
     #[test]
     fn a_proc_file_opened_before_reaping_can_report_esrch() {

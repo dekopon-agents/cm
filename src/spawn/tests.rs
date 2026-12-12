@@ -299,27 +299,44 @@ fn a_quiet_cpu_bound_child_reaches_the_ceiling() {
 }
 
 #[test]
-fn a_runnable_child_survives_a_stall_shorter_than_a_cpu_update() {
-    let tree = Tree::new();
-    let mut child = tree.started("touch ready; while :; do :; done");
-    let began = Instant::now();
-    let ceiling = Duration::from_millis(100);
-    let timing = Class::Probe.limits(Shorter {
-        stall: Some(TICK),
-        ceiling: Some(ceiling),
-        ..Shorter::default()
+fn a_tiny_stall_allows_a_quiet_busy_child_to_start() {
+    let ceiling = Duration::from_millis(350);
+    std::thread::scope(|scope| {
+        let mut delayed = Spec::new("perl");
+        delayed.args(["-e", "select undef, undef, undef, .035; 1 while 1"]);
+        for (spec, clock, limit) in [
+            (shell("while :; do :; done"), Clock::Ceiling, ceiling),
+            (delayed, Clock::Ceiling, ceiling),
+            (shell("exec sleep 30"), Clock::Stall, TICK),
+        ] {
+            scope.spawn(move || {
+                let error = spec
+                    .start("fixture short-window child", liveness_mode(TICK, ceiling))
+                    .unwrap_err();
+                assert_clock(&error, clock, limit, true);
+            });
+        }
     });
-    let error = run(
-        &mut child,
-        "fixture shell",
-        Class::Probe,
-        timing,
-        None,
-        began,
-        |group| Sample::group(group, timing.sample_detail()),
-    )
-    .unwrap_err();
-    assert_clock(&error, Clock::Ceiling, ceiling, true);
+}
+
+#[test]
+fn quiet_buffered_file_writes_keep_the_child_alive() {
+    let tree = Tree::new();
+    let error = Spec::new("perl")
+        .args([
+            "-e",
+            r#"open my $f, ">", "pack" or die $!;
+               while (1) {
+                   syswrite($f, "x" x 8192) == 8192 or die $!;
+                   select undef, undef, undef, .05;
+               }"#,
+        ])
+        .current_dir(tree.path())
+        .start("fixture perl", liveness_mode(STALL, CEILING))
+        .unwrap_err();
+    assert_clock(&error, Clock::Ceiling, CEILING, true);
+    assert!(matches!(error, Failure::TimedOut { stderr, .. } if stderr.is_empty()));
+    assert!(std::fs::metadata(tree.path().join("pack")).unwrap().len() > 8192 * 12);
 }
 
 #[test]
@@ -353,31 +370,64 @@ fn cpu_work_before_the_first_periodic_sample_renews_the_stall() {
 fn an_idle_poll_loop_stalls_despite_using_some_cpu() {
     let stall = Duration::from_millis(1500);
     let ceiling = Duration::from_secs(4);
-    let out = Spec::new("perl")
-        .args([
-            "-MTime::HiRes=clock_gettime,CLOCK_PROCESS_CPUTIME_ID,sleep",
-            "-e",
-            r#"while (1) {
-                   my $end = clock_gettime(CLOCK_PROCESS_CPUTIME_ID) + .0012;
-                   1 while clock_gettime(CLOCK_PROCESS_CPUTIME_ID) < $end;
-                   sleep(.04);
-               }"#,
-        ])
-        .start(
-            "fixture perl",
-            Mode::Run {
-                class: Class::Network,
-                shorter: Shorter {
-                    stall: Some(stall),
-                    ceiling: Some(ceiling),
-                    ..Shorter::default()
-                },
-                stdin: None,
-            },
-        )
-        .unwrap_err();
-    assert_clock(&out, Clock::Stall, stall, true);
-    assert!(matches!(out, Failure::TimedOut { stderr, .. } if stderr.is_empty()));
+    std::thread::scope(|scope| {
+        for millis in [250, 50, 20, 10, 2] {
+            scope.spawn(move || {
+                let out = Spec::new("perl")
+                    .args([
+                        "-MTime::HiRes=clock_gettime,CLOCK_PROCESS_CPUTIME_ID,sleep",
+                        "-e",
+                        r#"while (1) {
+                               my $end = clock_gettime(CLOCK_PROCESS_CPUTIME_ID) + .0012;
+                               1 while clock_gettime(CLOCK_PROCESS_CPUTIME_ID) < $end;
+                               sleep(.04);
+                           }"#,
+                    ])
+                    .start(
+                        "fixture perl",
+                        Mode::Run {
+                            class: Class::Network,
+                            shorter: Shorter {
+                                stall: Some(stall),
+                                ceiling: Some(ceiling),
+                                sample_every: Some(Duration::from_millis(millis)),
+                            },
+                            stdin: None,
+                        },
+                    )
+                    .unwrap_err();
+                assert_clock(&out, Clock::Stall, stall, true);
+                assert!(matches!(out, Failure::TimedOut { stderr, .. } if stderr.is_empty()));
+            });
+        }
+    });
+}
+
+#[test]
+fn cpu_progress_has_a_fixed_observation_window() {
+    let began = Instant::now();
+    let timing = Class::Local.limits(Shorter {
+        sample_every: Some(TICK),
+        ..Shorter::default()
+    });
+    let mut cpu = CpuWindow { began, ns: 0 };
+    assert!(!cpu.observe(1_200_000, began + TICK, timing, false));
+    assert!(!cpu.observe(0, began + TICK * 2, timing, true));
+    for (ns, elapsed, busy) in [
+        (0, SAMPLE_EVERY, false),
+        (12_499_999, SAMPLE_EVERY, false),
+        (12_500_000, SAMPLE_EVERY, true),
+        (12_500_001, SAMPLE_EVERY, true),
+        (12_500_000, SAMPLE_EVERY * 2, false),
+    ] {
+        let mut cpu = CpuWindow { began, ns: 0 };
+        assert!(!cpu.observe(ns / 2, began + TICK, timing, false));
+        assert_eq!(
+            cpu.observe(ns - ns / 2, began + elapsed, timing, false),
+            busy
+        );
+        assert!(!cpu.observe(0, began + elapsed + SAMPLE_EVERY, timing, false));
+    }
 }
 
 #[test]
@@ -421,6 +471,40 @@ fn a_ceiling_wins_when_both_clocks_are_due() {
 }
 
 #[test]
+fn stall_expiry_requires_a_fresh_sample() {
+    let began = Instant::now();
+    let timing = Class::Probe.limits(Shorter::default());
+    let mut stall = Stall::Sampling {
+        idle_since: began,
+        first_stall: began,
+        next_sample: began + timing.stall,
+        last: Some(Sample::default()),
+        cpu: CpuWindow { began, ns: 0 },
+        denial: None,
+    };
+    let waiting = stall.sample(timing, false, || panic!("sample taken before it was due"));
+    assert!(matches!(waiting, StallCheck::Waiting(Some(at)) if at == began + timing.stall));
+
+    let Stall::Sampling {
+        idle_since,
+        next_sample,
+        ..
+    } = &mut stall
+    else {
+        panic!("sampling stopped before the deadline");
+    };
+    *idle_since = began - timing.stall;
+    *next_sample = began + timing.stall;
+    let mut sampled = false;
+    let due = stall.sample(timing, false, || {
+        sampled = true;
+        Ok(Sample::default())
+    });
+    assert!(sampled);
+    assert!(matches!(due, StallCheck::Expired));
+}
+
+#[test]
 fn a_zero_stall_still_takes_a_sample() {
     let error = shell("exec sleep 30")
         .start("fixture shell", liveness_mode(Duration::ZERO, CEILING))
@@ -429,30 +513,17 @@ fn a_zero_stall_still_takes_a_sample() {
 }
 
 #[test]
-fn sampling_failure_warns_once_and_preserves_the_ceiling_and_last_good_sample() {
-    let test =
-        "spawn::tests::sampling_failure_warns_once_and_preserves_the_ceiling_and_last_good_sample";
+fn group_sampling_recovers_from_consecutive_permission_denials() {
+    let test = "spawn::tests::group_sampling_recovers_from_consecutive_permission_denials";
     if std::env::var("CM_TEST_ISOLATED_SIGNAL").as_deref() != Ok(test) {
         let out = isolated(test, "exec @ARGV or die $!");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            stderr.matches("process group sampling failed").count(),
-            2,
-            "{stderr}"
-        );
-        assert_eq!(
-            stderr.matches("fixture sample 0 failed").count(),
-            1,
-            "{stderr}"
-        );
-        assert_eq!(
-            stderr.matches("fixture sample 1 failed").count(),
-            1,
+        assert!(
+            !stderr.contains("process group sampling failed"),
             "{stderr}"
         );
         return;
     }
-
     std::thread::scope(|scope| {
         for successful in [0, 1] {
             scope.spawn(move || {
@@ -473,19 +544,95 @@ fn sampling_failure_warns_once_and_preserves_the_ceiling_and_last_good_sample() 
                     began,
                     |group| {
                         calls += 1;
-                        if calls <= successful {
-                            Sample::group(group, Detail::Counters)
+                        if (successful + 1..=successful + 3).contains(&calls) {
+                            Err(io::Error::from_raw_os_error(libc::EACCES))
                         } else {
-                            Err(io::Error::other(format!(
-                                "fixture sample {successful} failed"
-                            )))
+                            Sample::group(group, Detail::Counters)
                         }
                     },
                 )
                 .unwrap_err();
-                assert_eq!(calls, successful + 1);
-                check_elapsed(began, CEILING);
-                assert_clock(&error, Clock::Ceiling, CEILING, successful != 0);
+                assert!(calls > successful + 3);
+                check_elapsed(began, STALL);
+                assert_clock(&error, Clock::Stall, STALL, true);
+            });
+        }
+    });
+}
+
+#[test]
+fn sampling_failure_warns_once_and_preserves_the_ceiling_and_last_good_sample() {
+    let test =
+        "spawn::tests::sampling_failure_warns_once_and_preserves_the_ceiling_and_last_good_sample";
+    let cases = [
+        ("unavailable", io::ErrorKind::NotFound, 0, CEILING),
+        ("failed read", io::ErrorKind::Other, 1, CEILING),
+        (
+            "persistent denial",
+            io::ErrorKind::PermissionDenied,
+            1,
+            CEILING,
+        ),
+        (
+            "denial at ceiling",
+            io::ErrorKind::PermissionDenied,
+            0,
+            Duration::from_millis(200),
+        ),
+    ];
+    if std::env::var("CM_TEST_ISOLATED_SIGNAL").as_deref() != Ok(test) {
+        let out = isolated(test, "exec @ARGV or die $!");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let warnings: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains("process group sampling failed"))
+            .collect();
+        assert_eq!(warnings.len(), cases.len(), "{stderr}");
+        for (case, ..) in cases {
+            assert_eq!(
+                warnings.iter().filter(|line| line.contains(case)).count(),
+                1,
+                "{stderr}"
+            );
+        }
+        return;
+    }
+
+    std::thread::scope(|scope| {
+        for (case, kind, successful, ceiling) in cases {
+            scope.spawn(move || {
+                let tree = Tree::new();
+                let mut child = tree.started("touch ready; exec sleep 30");
+                let began = Instant::now();
+                let mut calls = 0;
+                let error = run(
+                    &mut child,
+                    "fixture shell",
+                    Class::Probe,
+                    Timing {
+                        stall: STALL,
+                        ceiling,
+                        sample_every: INTERVAL,
+                    },
+                    None,
+                    began,
+                    |_| {
+                        calls += 1;
+                        if calls <= successful {
+                            Ok(Sample::default())
+                        } else {
+                            Err(io::Error::new(kind, case))
+                        }
+                    },
+                )
+                .unwrap_err();
+                if kind == io::ErrorKind::PermissionDenied {
+                    assert!(calls > successful + 1);
+                } else {
+                    assert_eq!(calls, successful + 1);
+                }
+                check_elapsed(began, ceiling);
+                assert_clock(&error, Clock::Ceiling, ceiling, successful != 0);
                 assert_eq!(peek(&child).unwrap_err().raw_os_error(), Some(libc::ECHILD));
             });
         }
