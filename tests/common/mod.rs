@@ -39,6 +39,7 @@ pub struct StandIn {
 
 pub enum Reply<B> {
     Answer(u16, B),
+    Redirect(u16, String),
     Disconnect,
     Stop,
 }
@@ -104,14 +105,16 @@ impl StandIn {
                 };
                 let n = kept.lock().unwrap().len();
                 kept.lock().unwrap().push(request.clone());
-                let (status, body) = match answer(&request, n) {
-                    Reply::Answer(status, body) => (status, body),
+                let (status, body, extra) = match answer(&request, n) {
+                    Reply::Answer(status, body) => (status, body.into(), String::new()),
+                    Reply::Redirect(status, to) => {
+                        (status, Vec::new(), format!("location: {to}\r\n"))
+                    }
                     Reply::Disconnect => continue,
                     Reply::Stop => return,
                 };
-                let body: Vec<u8> = body.into();
                 let head = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} X\r\n{extra}content-type: application/json; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes());

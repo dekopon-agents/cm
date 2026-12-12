@@ -79,7 +79,7 @@ pub fn ran(
     let hold = watch.stdin.take();
     let group = i32::try_from(watch.id()).map_err(|e| Error::Input(e.to_string()))?;
     let mut harness = Command::new(program);
-    trace.harness_child(&mut harness, args, launch);
+    trace.harness_child(&mut harness, dir, args, launch);
     let mut child = harness
         .current_dir(dir)
         .process_group(group)

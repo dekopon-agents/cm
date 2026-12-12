@@ -1,10 +1,13 @@
 //! Opt-in traces. Span attributes come from lifecycle identifiers and outcomes, never
 //! from packets, command lines, report bodies or error messages.
 
+mod codex;
+
 use std::env;
 use std::future::Future;
+use std::path::Path;
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use http::Uri;
 use opentelemetry::propagation::TextMapPropagator;
@@ -12,7 +15,9 @@ use opentelemetry::trace::{FutureExt, Status, TraceContextExt, Tracer, TracerPro
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
 use opentelemetry_otlp::{
-    ExporterBuildError, Protocol, SpanExporter, WithExportConfig, WithTonicConfig,
+    ExporterBuildError, OTEL_EXPORTER_OTLP_TIMEOUT, OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT,
+    OTEL_EXPORTER_OTLP_TRACES_TIMEOUT, Protocol, SpanExporter, WithExportConfig, WithHttpConfig,
+    WithTonicConfig,
 };
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
@@ -55,6 +60,7 @@ enum ConfigError {
     EndpointCredentials,
     Protocol,
     Runtime(std::io::Error),
+    HttpClient(reqwest::Error),
     Exporter(ExporterBuildError),
 }
 
@@ -70,6 +76,7 @@ impl std::fmt::Display for ConfigError {
             }
             Self::Protocol => f.write_str("OTLP traces support grpc, http/protobuf and http/json"),
             Self::Runtime(error) => write!(f, "could not start the OTLP runtime: {error}"),
+            Self::HttpClient(error) => write!(f, "could not build the OTLP HTTP client: {error}"),
             // The SDK may include the configured URL in a configuration error.
             Self::Exporter(ExporterBuildError::InvalidConfiguration(_)) => {
                 f.write_str("invalid OTLP exporter configuration")
@@ -169,15 +176,32 @@ impl Target {
                     builder.build()
                 }
             }
-            transport => builder
-                .with_http()
-                .with_protocol(if transport == Transport::HttpJson {
-                    Protocol::HttpJson
-                } else {
-                    Protocol::HttpBinary
-                })
-                .with_endpoint(self.endpoint.to_string())
-                .build(),
+            transport => {
+                // Keep the SDK's request timeout and bind both the trace and any
+                // configured headers to the collector the operator configured.
+                let timeout = [
+                    OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+                    OTEL_EXPORTER_OTLP_TIMEOUT,
+                ]
+                .into_iter()
+                .find_map(|key| env::var(key).ok()?.parse().ok().map(Duration::from_millis))
+                .unwrap_or(OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT);
+                let client = reqwest::Client::builder()
+                    .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(ConfigError::HttpClient)?;
+                builder
+                    .with_http()
+                    .with_http_client(client)
+                    .with_protocol(if transport == Transport::HttpJson {
+                        Protocol::HttpJson
+                    } else {
+                        Protocol::HttpBinary
+                    })
+                    .with_endpoint(self.endpoint.to_string())
+                    .build()
+            }
         }
         .map_err(ConfigError::Exporter)
     }
@@ -185,6 +209,7 @@ impl Target {
 
 struct Tracing {
     tracer: SdkTracer,
+    target: Target,
 }
 
 struct Export {
@@ -220,7 +245,10 @@ fn tracing() -> Result<Option<(Tracing, Export)>, ConfigError> {
         }
     };
     let tracer = provider.tracer("cm");
-    Ok(Some((Tracing { tracer }, Export { runtime, provider })))
+    Ok(Some((
+        Tracing { tracer, target },
+        Export { runtime, provider },
+    )))
 }
 
 pub async fn run<T>(future: impl Future<Output = T>) -> T {
@@ -415,8 +443,15 @@ impl Span {
         result
     }
 
-    pub fn harness_child(&self, command: &mut Command, args: &[String], launch: Launch<'_>) {
+    pub fn harness_child(
+        &self,
+        command: &mut Command,
+        dir: &Path,
+        args: &[String],
+        launch: Launch<'_>,
+    ) {
         if let Some(context) = &self.0
+            && let Some(tracing) = context.get::<Tracing>()
             && let Some(account) = launch.account
         {
             inject(context, command);
@@ -437,15 +472,6 @@ impl Span {
                     .env("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1")
                     .env("ENABLE_BETA_TRACING_DETAILED", "0");
             } else if account == "codex" {
-                // Codex merges exporter overrides with its existing headers and TLS.
-                // Let its config own both the destination and its credentials. Keep
-                // cm's collector settings out of the process, including SDK fallbacks.
-                command.env_remove("OTEL_TRACES_EXPORTER");
-                for (key, _) in env::vars_os() {
-                    if key.as_encoded_bytes().starts_with(b"OTEL_EXPORTER_OTLP_") {
-                        command.env_remove(key);
-                    }
-                }
                 let attributes = toml::Value::Table(toml::Table::from_iter(
                     launch
                         .fields()
@@ -457,6 +483,9 @@ impl Span {
                     .position(|arg| matches!(arg.as_str(), "-" | "--"));
                 let (before, after) = args.split_at(offset.unwrap_or(args.len()));
                 command.args(before);
+                if let Some(exporter) = codex::configure(command, dir, before, &tracing.target) {
+                    command.args(["-c", &exporter]);
+                }
                 command.args([
                     "-c",
                     &format!("otel.span_attributes={attributes}"),

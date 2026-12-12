@@ -912,6 +912,39 @@ fn a_refused_export_does_not_fail_the_pass() {
 }
 
 #[test]
+fn otlp_http_redirects_never_forward_traces_or_headers() {
+    let w = world();
+    let (api, _) = serve(Api::plain(json!({"lanes": []})), &w.path("tokens"));
+    for (status, protocol, header) in [
+        (307, "http/json", "OTEL_EXPORTER_OTLP_HEADERS"),
+        (308, "http/json", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"),
+        (307, "http/protobuf", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"),
+        (308, "http/protobuf", "OTEL_EXPORTER_OTLP_HEADERS"),
+    ] {
+        let destination = telemetry::collector();
+        let location = destination.url.replace("127.0.0.1", "localhost");
+        let source = StandIn::start_with(move |_, _| {
+            common::Reply::<Vec<u8>>::Redirect(status, location.clone())
+        });
+        let out = run_command(&w, &api.url, &["--no-ship"])
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &source.url)
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", protocol)
+            .env(header, "x-api-key=synthetic")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let requests = source.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].header("x-api-key"), Some("synthetic"));
+        assert!(!requests[0].body.is_empty());
+        assert!(
+            destination.requests().is_empty(),
+            "{protocol} followed HTTP {status}"
+        );
+    }
+}
+
+#[test]
 fn a_pull_request_that_conflicts_before_it_is_armed_is_a_fix() {
     let w = world();
     let conflicting = set(pr(&w.r), "mergeable", json!("CONFLICTING"));
