@@ -42,8 +42,8 @@ pub enum Ran {
 }
 
 /// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
-/// input and its standard output passed through. With ten minutes of the lease left (none on
-/// a person's lane) the group is killed; once the command ends, whatever remains of the group
+/// input and, for standalone work, its output passed through. With ten minutes of the lease
+/// left (none on a person's lane) the group is killed; once the command ends, what remains of the group
 /// is killed too. Returns how it ended and step 6's usage: the last line it printed that is a
 /// JSON object with usage counts from `codex exec --json` or `claude -p --output-format json`.
 #[allow(
@@ -76,12 +76,19 @@ pub fn ran(
     let hold = watch.stdin.take();
     let group = i32::try_from(watch.id()).map_err(|e| Error::Input(e.to_string()))?;
     tracing::debug!(command = ?log_command(program, args), "spawning harness");
+    let log_only = crate::work::in_worker_log();
     let mut child = Command::new(program)
         .args(args)
         .current_dir(dir)
         .process_group(group)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(if log_only {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        })
+        .env_remove(crate::work::ACCOUNT_ENV)
         .spawn()
         .map_err(|e| failed(program, e))?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -92,22 +99,27 @@ pub fn ran(
     // Read and parsed apart from the passing on: a slow reader of cm's standard output holds up
     // the writer alone, so the usage is whatever the command printed, read as it printed it.
     let (said, heard) = tokio::sync::watch::channel(None);
-    let (pass, passed) = std::sync::mpsc::channel::<Vec<u8>>();
-    let (shown, written) = std::sync::mpsc::channel::<()>();
-    // Standard output stays locked while chunks are waiting, so nothing cm says of its own
-    // comes inside what was read; it is let go when none is, so an idle pipe holds nothing up.
-    std::thread::spawn(move || {
-        let _shown = shown;
-        while let Ok(chunk) = passed.recv() {
-            let (mut out, mut next) = (std::io::stdout().lock(), Some(chunk));
-            while let Some(chunk) = next {
-                let _ = out.write_all(&chunk).and_then(|()| out.flush());
-                next = passed.try_recv().ok();
+    let (draining, drained) = std::sync::mpsc::channel::<()>();
+    // Loop launch logs are diagnostics. The harness can echo anything it read.
+    let pass = (!log_only).then(|| {
+        let (pass, passed) = std::sync::mpsc::channel::<Vec<u8>>();
+        let draining = draining.clone();
+        // Keep each group of waiting chunks contiguous without locking stdout while idle.
+        std::thread::spawn(move || {
+            let _draining = draining;
+            while let Ok(chunk) = passed.recv() {
+                let (mut out, mut next) = (std::io::stdout().lock(), Some(chunk));
+                while let Some(chunk) = next {
+                    let _ = out.write_all(&chunk).and_then(|()| out.flush());
+                    next = passed.try_recv().ok();
+                }
             }
-        }
+        });
+        pass
     });
     let out = child.stdout.take();
     std::thread::spawn(move || {
+        let _draining = draining;
         let Some(mut out) = out else { return };
         let keep_usage = |line: &[u8]| {
             if let Some(usage) = usage(line) {
@@ -117,7 +129,9 @@ pub fn ran(
         let mut buffer = [0u8; 8192];
         let (mut line, mut long) = (Vec::new(), false);
         while let Ok(n @ 1..) = out.read(&mut buffer) {
-            let _ = pass.send(buffer[..n].to_vec());
+            if let Some(pass) = &pass {
+                let _ = pass.send(buffer[..n].to_vec());
+            }
             for part in buffer[..n].split_inclusive(|b| *b == b'\n') {
                 let needed = line.len() + part.len();
                 long |= needed > LINE;
@@ -154,8 +168,8 @@ pub fn ran(
     if let Ran::Cut = ran {
         child.wait().map_err(&waited)?;
     }
-    // The writer finishes after the reader closes its channel and the last chunk is passed on.
-    let _ = written.recv_timeout(DRAIN);
+    // Usage is ready when the reader finishes. For standalone work, also wait for forwarding.
+    let _ = drained.recv_timeout(DRAIN);
     let last = heard.borrow().clone();
     Ok((ran, last))
 }

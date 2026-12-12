@@ -48,7 +48,7 @@ if [ "${GIT_DIR+x}${GIT_WORK_TREE+x}${GIT_INDEX_FILE+x}" ]; then
     echo 'inherited Git variables' >&2
     exit 1
 fi
-printf 'kit=%s %s profile=%s\n' "$1" "$2" "${CLAUDE_CONFIG_DIR:-none}"
+printf 'kit=%s %s profile=%s\n' "$1" "$2" "${CLAUDE_CONFIG_DIR:-none}" > harness-context
 printf 'stderr from harness\n' >&2
 if [ -f "$HOME/hold-worker" ]; then
     touch worker-ready
@@ -215,7 +215,6 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         assert_eq!(body["card"], card);
         let launch = body["launch"].as_str().unwrap();
         let tree = self.path(&format!("trees/{lane}/{launch}"));
-        let log = self.path(&format!("logs/{lane}/{launch}.log"));
         assert_eq!(
             fs::read_to_string(tree.join("source")).unwrap(),
             "from the origin\n"
@@ -224,12 +223,11 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
             fs::read_to_string(tree.join("packet-seen")).unwrap(),
             "Do the work.\n"
         );
-        let log = fs::read_to_string(log).unwrap();
+        let context = fs::read_to_string(tree.join("harness-context")).unwrap();
         assert!(
-            log.contains(&format!("kit={kit} profile={profile}")),
-            "{log}"
+            context.contains(&format!("kit={kit} profile={profile}")),
+            "{context}"
         );
-        assert!(log.contains("stderr from harness"), "{log}");
         assert_eq!(
             sh(
                 &tree,
@@ -584,11 +582,10 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
                         .unwrap();
                 assert_eq!(held["direct"], direct);
                 if direct {
-                    let log =
-                        fs::read_to_string(rig.path(&format!("logs/{lane}/{launch}.log"))).unwrap();
+                    let context = fs::read_to_string(clone.join("harness-context")).unwrap();
                     assert!(
-                        log.contains(&format!("kit=model-b low profile={}", profile.display())),
-                        "{log}"
+                        context.contains(&format!("kit=model-b low profile={}", profile.display())),
+                        "{context}"
                     );
                 }
             }
@@ -1156,7 +1153,10 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
     assert_eq!(&paths[..4], [DEMAND, "/health", "/v1/copies", DEMAND]);
     let stderr = text(&out).1;
     for (event, detail) in [
-        ("pass duty failed", r#"duty="demand" reason=the API failed"#),
+        (
+            "pass duty failed",
+            r#"duty="demand" reason="the API failed""#,
+        ),
         ("daily copy written", ""),
         ("stall filed", r#"lane="build" card="card-1""#),
     ] {

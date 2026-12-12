@@ -1423,7 +1423,13 @@ async fn stopped(held: &Held, stop: Error, usage: Option<types::Usage>) -> Resul
         reason: stop.to_string(),
         usage,
     };
-    delivered(held, Signer::Lane, Report::Release { body }, Error::unfinal).await?;
+    delivered(held, Signer::Lane, Report::Release { body }, Error::unfinal)
+        .await
+        .inspect_err(|_| {
+            if in_worker_log() {
+                eprintln!("cm: {}", stop.diagnostic());
+            }
+        })?;
     eprintln!(
         "cm: claim {} is given back with what stopped it",
         held.claim()
@@ -1456,7 +1462,8 @@ async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
         Err(Error::Refused(problem)) => {
             remove()?;
             Err(Error::Input(format!(
-                "refused {problem}: the answer is final, so {} is removed",
+                "{}: the answer is final, so {} is removed",
+                Error::Refused(problem).diagnostic(),
                 path.display(),
             )))
         }

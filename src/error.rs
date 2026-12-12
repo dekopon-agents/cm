@@ -36,14 +36,16 @@ pub enum Error {
         operation: &'static str,
         why: String,
     },
+    ApiRequest {
+        operation: &'static str,
+        why: String,
+    },
     /// A Git or `gh` command failed.
     Tool { command: String, why: String },
     /// A file could not be read or written.
     Io { path: String, why: std::io::Error },
     /// What the command was given does not hold.
     Input(String),
-    /// An admin token was due for renewal, which is forbidden for that scope.
-    RenewAdmin(std::path::PathBuf),
     /// The destination's main does not grant direct commits for the work card.
     DirectGrant {
         repository: String,
@@ -64,23 +66,17 @@ impl Error {
     }
 
     /// A worker's stderr is captured in its launch log, even with tracing off.
-    /// Preserve standalone diagnostics and the prefixes of report outcomes.
     pub(crate) fn diagnostic(&self) -> impl fmt::Display + '_ {
         fmt::from_fn(move |f| {
-            if !crate::work::in_worker_log() {
-                return fmt::Display::fmt(self, f);
+            if crate::work::in_worker_log() {
+                fmt::Display::fmt(&self.log_reason(), f)
+            } else {
+                fmt::Display::fmt(self, f)
             }
-            match self {
-                Self::Stale(_) => f.write_str("stale: ")?,
-                Self::Unsent(_) => f.write_str("unsent: ")?,
-                _ => {}
-            }
-            fmt::Display::fmt(&self.log_reason(), f)
         })
     }
 
-    /// Diagnostic for tracing. Server sentences, tool output and parse errors can quote
-    /// arbitrary text from requests, responses or files.
+    /// Server sentences and client decoding errors can quote request or response bodies.
     pub fn log_reason(&self) -> impl fmt::Display + '_ {
         fmt::from_fn(move |f| match self {
             Self::Refused(p) | Self::Token(p) => match p {
@@ -97,13 +93,15 @@ impl Error {
             Self::BadReply { operation, .. } => {
                 write!(f, "{operation} answered outside the document")
             }
-            Self::Tool { .. } => f.write_str("subprocess failed"),
-            Self::Io { why, .. } => write!(f, "{:?}", why.kind()),
-            Self::Input(_) => f.write_str("invalid input"),
-            Self::RenewAdmin(_) => f.write_str("is an admin token, which is never renewed"),
-            Self::DirectGrant { .. } => f.write_str("missing or invalid direct commit grant"),
-            Self::Stale(_) => f.write_str("stale claim"),
-            Self::Unsent(_) => f.write_str("report was not sent"),
+            Self::ApiRequest { operation, .. } => {
+                write!(f, "{operation} could not send the request")
+            }
+            Self::Tool { .. }
+            | Self::Io { .. }
+            | Self::Input(_)
+            | Self::DirectGrant { .. }
+            | Self::Stale(_)
+            | Self::Unsent(_) => fmt::Display::fmt(self, f),
         })
     }
 
@@ -116,10 +114,10 @@ impl Error {
             | Self::Upgrade { .. }
             | Self::UnknownKey { .. }
             | Self::BadReply { .. }
+            | Self::ApiRequest { .. }
             | Self::Tool { .. }
             | Self::Io { .. }
             | Self::Input(_)
-            | Self::RenewAdmin(_)
             | Self::DirectGrant { .. }
             | Self::Stale(_)
             | Self::Unsent(_) => false,
@@ -153,12 +151,7 @@ impl fmt::Display for Error {
             }
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
-            Self::Input(why) => f.write_str(why),
-            Self::RenewAdmin(path) => write!(
-                f,
-                "{} is an admin token, which is never renewed: mint one for the act, and delete it after",
-                path.display()
-            ),
+            Self::Input(why) | Self::ApiRequest { why, .. } => f.write_str(why),
             Self::DirectGrant { repository, why } => {
                 write!(
                     f,

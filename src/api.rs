@@ -181,7 +181,9 @@ pub async fn call<T: Serialize>(
             operation,
             why: format!("status {}", answer.status()),
         }),
-        Err(Sent::InvalidRequest(why) | Sent::Custom(why)) => Err(Error::Input(why)),
+        Err(Sent::InvalidRequest(why) | Sent::Custom(why)) => {
+            Err(Error::ApiRequest { operation, why })
+        }
         Err(Sent::InvalidUpgrade(why)) => Err(Error::BadReply {
             operation,
             why: why.to_string(),

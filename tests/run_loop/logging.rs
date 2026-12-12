@@ -88,7 +88,19 @@ fn one_loop_pass_explains_starts_and_holds_at_the_selected_level() {
             rig.lane_settings("review", r#"profile = "review""#),
             rig.lane_settings("refused", ""),
         ].concat());
-        tool(&rig.path("bin"), "codex", HARNESS);
+        tool(
+            &rig.path("bin"),
+            "codex",
+            &format!(
+                r#"
+cat > packet-seen
+head -n 1 packet-seen >&2
+printf '%s\n' {CARD_BODY:?}
+printf '%s\n' '{{"usage":{{"input_tokens":21,"cached_input_tokens":8,"output_tokens":4}}}}'
+printf '%s' '{{"ask":"test worker finished"}}' > .cm/result.json
+"#
+            ),
+        );
         tool(
             &rig.path("bin"),
             "codexbar",
@@ -111,11 +123,20 @@ printf '%s\n' '[{{"usage":{{"secondary":{{"usedPercent":12}}}},"extra":"{GAUGE_J
         calls(&api, "/health", 1);
         let asks = calls(&api, "/asks", 1);
         assert_eq!(asks.len(), 1);
+        assert_eq!(
+            asks[0].json()["usage"],
+            json!({
+                "input_tokens": 21, "cached_input_tokens": 8, "output_tokens": 4
+            })
+        );
         let claim = &requests(&api, "/claims")[0].json();
         let launch = claim["launch"].as_str().unwrap();
         let relative_log = format!("logs/build/{launch}.log");
         let stderr = text(&runner.stop()).1;
-        let worker_log = fs::read_to_string(rig.path(&relative_log)).unwrap();
+        let worker_log = until(|| {
+            let log = fs::read_to_string(rig.path(&relative_log)).ok()?;
+            log.contains("receipt.kind=asked").then_some(log)
+        });
         assert_eq!(
             fs::read_to_string(rig.path(&format!("trees/build/{launch}/packet-seen"))).unwrap(),
             format!("{PACKET}\n")
@@ -261,6 +282,247 @@ printf '%s\n' '[{{"usage":{{"secondary":{{"usedPercent":12}}}},"extra":"{GAUGE_J
             );
         }
     }
+}
+
+#[test]
+fn one_shot_pass_explains_planned_starts_and_holds_without_changing_default_output() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![
+        lane("build", &["run-me", "pending-card"], 2, 1),
+        lane("hourly", &["wait-for-hour"], 2, 0),
+        lane("full", &["wait-for-capacity"], 0, 0),
+    ]);
+    for index in 0..7 {
+        api.events.push(start_event(
+            index + 2,
+            "hourly",
+            rig.now - 3_540 + index * 10,
+        ));
+    }
+    let api = api.serve();
+    for filter in [None, Some("cm=info"), Some("cm=debug")] {
+        let mut command = rig.cmd(&api);
+        if let Some(filter) = filter {
+            command.env("RUST_LOG", filter);
+        }
+        let out = command
+            .args(["run", "--once", "--no-ship"])
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(
+            stdout,
+            concat!(
+                "build: start 1 for pending-card\nhourly: start 0 for \nfull: start 0 for \n",
+                "opened=[] receipt.bug=bug-1 receipt.kind=filed repeated=false\n"
+            )
+        );
+        if filter.is_none() {
+            assert!(stderr.is_empty(), "{stderr}");
+            continue;
+        }
+        has(&stderr, &["pass began", r#"epoch="demo""#, " INFO "]);
+        has(
+            &stderr,
+            &[
+                "card start planned",
+                r#"lane="build""#,
+                r#"card="pending-card""#,
+            ],
+        );
+        let frees = gauges::stamp(rig.now + 70);
+        has(
+            &stderr,
+            &[
+                "starts held",
+                r#"lane="hourly""#,
+                "hourly ceiling",
+                &format!("frees_at={frees}"),
+            ],
+        );
+        has(
+            &stderr,
+            &["starts held", r#"lane="full""#, r#"reason="capacity""#],
+        );
+        has(
+            &stderr,
+            &["starts held", r#"lane="build""#, "starts already pending"],
+        );
+        has(
+            &stderr,
+            &["fault filed", r#"lane="hourly""#, r#"bug="bug-1""#],
+        );
+        has(&stderr, &["pass ended", "duration_ms=", " INFO "]);
+        if filter == Some("cm=debug") {
+            for route in [
+                "/v1/epochs/{epoch}/demand",
+                "/v1/epochs/{epoch}/events",
+                "/health",
+            ] {
+                has(
+                    &stderr,
+                    &["DEBUG", "API call", route, "status=200", "duration_ms="],
+                );
+            }
+        } else {
+            assert!(!stderr.contains("API call"), "{stderr}");
+        }
+    }
+    assert!(requests(&api, "/starts").is_empty());
+    assert!(requests(&api, "/claims").is_empty());
+}
+
+#[test]
+fn missing_run_token_and_renewal_failures_name_the_file_and_cause() {
+    for bad_key in [false, true] {
+        let rig = Rig::new();
+        let run_token = rig.path("tokens/demo/run.jwt");
+        fs::remove_file(&run_token).unwrap();
+        let (path, cause) = if bad_key {
+            let path = rig.key.clone();
+            fs::remove_file(&path).unwrap();
+            (path, "No such file or directory")
+        } else {
+            let path = rig.path("tokens/demo/read.jwt");
+            let other = rig.path("other-tokens");
+            token(&other, "demo", "read", None);
+            fs::copy(other.join("demo/read.jwt"), &path).unwrap();
+            (path, "not signed by this key")
+        };
+        let api = rig.basic(vec![]).serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let (_, log) = text(&runner.stop());
+        has(
+            &log,
+            &[
+                "pass duty failed",
+                r#"duty="demand""#,
+                "tokens/demo/run.jwt",
+                "No such file or directory",
+            ],
+        );
+        has(
+            &log,
+            &[
+                "renewal failed",
+                path.file_name().unwrap().to_str().unwrap(),
+                cause,
+            ],
+        );
+    }
+}
+
+#[test]
+fn loop_worker_log_names_a_missing_harness() {
+    for refuse_release in [false, true] {
+        let rig = Rig::new();
+        let program = rig.path("missing-harness");
+        rig.settings(&format!(
+            "[harnesses]\ncodex-exec = [{program:?}]\n{}",
+            rig.lane_settings("build", "")
+        ));
+        let api = rig.basic(vec![lane("build", &["run-me"], 1, 0)]);
+        let api = StandIn::start(move |req, _| {
+            if refuse_release && req.path.ends_with("/release") {
+                (409, problem("not_holder", PACKET))
+            } else {
+                api.answer(req)
+            }
+        });
+        let runner = rig.run(&api, "60");
+        let starts = calls(&api, "/starts", 1);
+        let start = starts[0].json();
+        let launch = start["launch"].as_str().unwrap();
+        let releases = calls(&api, "/release", 1);
+        let log = until(|| {
+            let text = fs::read_to_string(rig.path(&format!("logs/build/{launch}.log"))).ok()?;
+            let complete = if refuse_release {
+                text.contains("cm: refused not_holder")
+            } else {
+                text.lines()
+                    .any(|line| line.starts_with("cm: ") && !line.contains(" is given back"))
+            };
+            complete.then_some(text)
+        });
+        runner.stop();
+        for details in [&log, releases[0].json()["reason"].as_str().unwrap()] {
+            has(
+                details,
+                &[
+                    "the worker's command did not run",
+                    "missing-harness",
+                    "No such file or directory",
+                ],
+            );
+        }
+        assert!(!log.contains(PACKET), "{log}");
+    }
+}
+
+#[test]
+fn loop_worker_log_keeps_push_causes_and_harness_cm_keeps_standalone_diagnostics() {
+    let rig = Rig::new();
+    commit(&rig.path("work"), &[DIRECT_GRANT], "Grant direct commits");
+    rig.lane_table(&[("build", "codex-exec", "model-a", "high")], &["build"]);
+    tool(
+        &rig.path("origin.git/hooks"),
+        "pre-receive",
+        "echo 'disk quota exceeded on the forge' >&2; exit 1",
+    );
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+git config user.email 't@example.invalid'
+git config user.name t
+cm={:?}
+launch=${{PWD##*/}}
+"$cm" child --on build --worktree . --launch "$launch" --file missing.md --at HEAD > child-output 2>&1 || :
+"$cm" note --worktree . --launch another-launch --note unused > note-output 2>&1 || :
+"$cm" --epoch demo ask --lane build --claim claim-run-me --reason diagnostic > api-output 2>&1 || :
+cat > change
+printf '%s' '{{"summary":"Make a change"}}' > .cm/result.json
+"#,
+            env!("CARGO_BIN_EXE_cm")
+        ),
+    );
+    let api = rig.basic(vec![lane("build", &["run-me"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/asks") {
+            (
+                409,
+                problem("not_holder", "the claim is held somewhere else"),
+            )
+        } else {
+            api.answer(req)
+        }
+    });
+    let runner = rig.run(&api, "60");
+    let starts = calls(&api, "/starts", 1);
+    let start = starts[0].json();
+    let launch = start["launch"].as_str().unwrap();
+    calls(&api, "/release", 1);
+    let clone = rig.path(&format!("trees/build/{launch}"));
+    let log = fs::read_to_string(rig.path(&format!("logs/build/{launch}.log"))).unwrap();
+    runner.stop();
+    has(&log, &["git", "push --porcelain"]);
+    has(&log, &["disk quota exceeded on the forge"]);
+    has(&log, &["cm submit --worktree", "--commit", launch]);
+    has(
+        &fs::read_to_string(clone.join("child-output")).unwrap(),
+        &["holds no file", "missing.md"],
+    );
+    has(
+        &fs::read_to_string(clone.join("note-output")).unwrap(),
+        &["stale:", "another-launch", launch],
+    );
+    has(
+        &fs::read_to_string(clone.join("api-output")).unwrap(),
+        &["refused not_holder: the claim is held somewhere else"],
+    );
 }
 
 #[test]

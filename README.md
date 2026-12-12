@@ -22,9 +22,11 @@ The loop logs one event per line to stderr at `info` by default. It records pass
 lane starts and holds, worker PIDs and log paths, token renewals, faults, and stalls.
 Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand and
 event counts, and weekly gauge sources and readings. The harness invocation appears in the
-worker's own log with opaque arguments redacted. One-shot commands default to `warn`.
-For workers launched by the loop, `cm` diagnostics use error categories and refusal codes
-so an API error that quotes a request does not copy its contents to the worker log.
+worker's own log with opaque arguments redacted. The log contains `cm` diagnostics and
+omits harness output, which can include the packet. Usage counts still reach the API.
+API failures in the logs show safe error categories and refusal codes.
+One-shot commands default to `warn`. Set `RUST_LOG=cm=info` on `run --once` to see
+the planned starts and capacity or hourly holds.
 
 Each pass renews tokens due within six hours and rereads both configuration files. The lane
 table uses the same format as `cm epoch apply` and supplies each lane's harness, model and

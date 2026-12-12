@@ -239,6 +239,7 @@ echo 'the card'"'"'s work' > src.txt
 echo '{"usage":{"input_tokens":9,"cached_input_tokens":9,"output_tokens":9}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":5,"cached_input_tokens":2,"output_tokens":3,"reasoning_output_tokens":1}}'
 echo 'not json'
+echo 'standalone harness stderr' >&2
 printf '{"summary":"Change src\\n\\nTested by hand."}' > .cm/result.json"#;
     let out = run(
         (&api.url, &tokens),
@@ -263,6 +264,7 @@ printf '{"summary":"Change src\\n\\nTested by hand."}' > .cm/result.json"#;
         text(&out)
     );
     assert!(text(&out).0.contains("\nnot json\n"), "{:?}", text(&out));
+    assert_eq!(text(&out).1, "standalone harness stderr\n");
     assert!(!work.join(".cm/output.jsonl").exists());
     let sent = results(&api);
     assert_eq!(sent.len(), 1);

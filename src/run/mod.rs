@@ -146,7 +146,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     let mut failed: Vec<&str> = Vec::new();
     let mut fail = |duty: &'static str, error: Error| {
         if ctx.looping {
-            tracing::warn!(duty, reason = %error.log_reason(), "pass duty failed");
+            tracing::warn!(duty, reason = ?error.log_reason().to_string(), "pass duty failed");
         } else {
             eprintln!("cm run: {duty}: {error}");
         }
@@ -216,7 +216,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
                 starts(ctx, lanes, None, now)?;
                 fail("demand", unread(why));
             } else {
-                tracing::warn!(reason = %why.log_reason(), "events could not be read");
+                tracing::warn!(reason = ?why.log_reason().to_string(), "events could not be read");
                 for lane in lanes
                     .iter()
                     .filter(|l| model_lane(l) && !l.claimable.is_empty())
@@ -327,6 +327,43 @@ struct HourlyHold {
     frees_at: u64,
 }
 
+impl Starts<'_> {
+    fn log_holds(&self, row: &types::LaneDemand, paused: bool) {
+        let lane = row.lane.as_str();
+        if paused {
+            tracing::info!(
+                lane,
+                held = row.claimable.len(),
+                reason = "lane paused by a fault",
+                "starts held"
+            );
+        } else if self.capacity_held != 0 {
+            tracing::info!(
+                lane,
+                held = self.capacity_held,
+                capacity_left = row.capacity_left,
+                reason = "capacity",
+                "starts held"
+            );
+        }
+        if self.pending != 0 {
+            tracing::info!(
+                lane,
+                held = self.pending,
+                reason = "starts already pending",
+                "starts held"
+            );
+        }
+        if let Some(hold) = &self.hourly_hold {
+            tracing::info!(
+                lane, held = hold.count, ceiling = CEILING, recent_starts = hold.recent,
+                frees_at = %stamp(hold.frees_at), planned_starts = self.cards.len(),
+                estimated = hold.recent == 0, reason = "hourly ceiling", "starts held"
+            );
+        }
+    }
+}
+
 /// Start within capacity after pending claims, up to the remaining hourly allowance.
 fn wanted<'a>(
     lane: &'a types::LaneDemand,
@@ -379,9 +416,14 @@ fn starts(
     now: u64,
 ) -> Result<(), Error> {
     for lane in lanes {
-        let Some(Starts { cards, .. }) = wanted(lane, events, now) else {
+        let Some(starts) = wanted(lane, events, now) else {
             continue;
         };
+        starts.log_holds(lane, false);
+        let cards = starts.cards;
+        for card in cards {
+            tracing::info!(lane = lane.lane, card, "card start planned");
+        }
         let row = serde_json::json!({"lane": lane.lane, "start": cards.len(), "cards": cards});
         ctx.show(&row, || {
             let names: Vec<&str> = cards.iter().map(|c| c.as_str()).collect();
@@ -420,7 +462,7 @@ fn alone<T>(
         Ok(answer) => Ok(Some(answer)),
         Err(Error::Refused(problem)) if !whole(&problem) => {
             if ctx.looping {
-                tracing::warn!(lane, card, duty, reason = %Error::Refused(problem).log_reason(),
+                tracing::warn!(lane, card, duty, reason = ?Error::Refused(problem).log_reason().to_string(),
                     "pass duty refused");
             } else {
                 eprintln!("cm run: {}: refused {problem}", what());

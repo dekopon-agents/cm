@@ -12,7 +12,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::Instrument;
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
-use super::{CEILING, Mode, fault_on, observe_pass, stamp, wanted};
+use super::{Mode, fault_on, observe_pass, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -62,7 +62,9 @@ pub(super) async fn run(
         observe_pass(async {
             match tokens::read_key(key).and_then(|key| tokens::renew(&key, epoch, 6 * 3600)) {
                 Ok(files) => tracing::debug!(renewed = files.len(), "renewal checked"),
-                Err(error) => tracing::warn!(reason = %error.log_reason(), "renewal failed"),
+                Err(error) => {
+                    tracing::warn!(reason = ?error.log_reason().to_string(), "renewal failed")
+                }
             }
             if interrupt.wait(Duration::ZERO).await {
                 return Ok(());
@@ -151,38 +153,11 @@ impl Pass<'_> {
                 continue;
             };
             let lane = row.lane.as_str();
-            if row.capacity_left == Some(0)
-                && paused.iter().any(|row| row.paused && same(&row.lane, lane))
-            {
-                tracing::info!(
-                    lane,
-                    held = row.claimable.len(),
-                    reason = "lane paused by a fault",
-                    "starts held"
-                );
-            } else if starts.capacity_held != 0 {
-                tracing::info!(
-                    lane,
-                    held = starts.capacity_held,
-                    capacity_left = row.capacity_left,
-                    reason = "capacity",
-                    "starts held"
-                );
-            }
-            if starts.pending != 0 {
-                tracing::info!(
-                    lane,
-                    held = starts.pending,
-                    reason = "starts already pending",
-                    "starts held"
-                );
-            }
-            if let Some(hold) = starts.hourly_hold {
-                tracing::info!(lane, held = hold.count, ceiling = CEILING, recent_starts = hold.recent,
-                    frees_at = %stamp(hold.frees_at), planned_starts = starts.cards.len(),
-                    estimated = hold.recent == 0,
-                    reason = "hourly ceiling", "starts held");
-            }
+            starts.log_holds(
+                row,
+                row.capacity_left == Some(0)
+                    && paused.iter().any(|row| row.paused && same(&row.lane, lane)),
+            );
             let cards = starts.cards;
             if cards.is_empty() {
                 if row.claimable.is_empty() {
@@ -327,7 +302,7 @@ async fn paused_lanes(
     match read.await {
         Ok(board) => board.lanes,
         Err(error) => {
-            tracing::warn!(reason = %error.log_reason(), "could not check for paused lanes");
+            tracing::warn!(reason = ?error.log_reason().to_string(), "could not check for paused lanes");
             Vec::new()
         }
     }
@@ -721,7 +696,7 @@ async fn start(
                 call!(run, record_start, epoch.as_str(), lane, body).map(Some)
             })
         },
-        |error, wait| tracing::info!(reason = %error.log_reason(), retry_in_s = wait.as_secs(), "retrying start"),
+        |error, wait| tracing::info!(reason = ?error.log_reason().to_string(), retry_in_s = wait.as_secs(), "retrying start"),
     )
     .await
     .map_err(StartError::Record)?;
@@ -780,6 +755,6 @@ impl StartError {
             Self::Spawn(error) => ("launch cm work", error),
             Self::Output(error) => ("write launch output", error),
         };
-        tracing::info!(stage, reason = %error.log_reason(), "start failed");
+        tracing::info!(stage, reason = ?error.log_reason().to_string(), "start failed");
     }
 }
