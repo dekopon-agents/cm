@@ -10,7 +10,12 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 export CM_TOKEN_DIR="$scratch/tokens"
 
-test "$("$cm" --version)" = "cm $version"
+reported=$("$cm" --version)
+revision='(commit ([0-9a-f]{40}|[0-9a-f]{64})|no commit)'
+if [[ ! $reported =~ ^"cm $version ("$revision")"$ ]]; then
+    printf 'Expected cm %s with a build revision, got %s\n' "$version" "$reported" >&2
+    exit 1
+fi
 public=$("$cm" key new --out "$scratch/key.pem")
 test "${#public}" -eq 43
 "$cm" --epoch demo token mint --key "$scratch/key.pem" --scope read --for -1h > /dev/null

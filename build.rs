@@ -7,14 +7,122 @@
 //! same responses, in the form progenitor takes.
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
 
 use serde_json::Value;
 
 const DOCUMENT: &str = "openapi/cm-api.json";
 
+#[derive(Debug)]
+enum GitError {
+    Io(io::Error),
+    Failed { status: ExitStatus, stderr: String },
+    Utf8(std::string::FromUtf8Error),
+}
+
+impl fmt::Display for GitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::Failed { status, stderr } => write!(f, "git exited with {status}: {stderr}"),
+            Self::Utf8(error) => error.fmt(f),
+        }
+    }
+}
+
+fn git(args: &[&str]) -> Result<String, GitError> {
+    let output = Command::new("git")
+        .arg("--git-dir=.git")
+        .env_remove("GIT_COMMON_DIR")
+        .args(args)
+        .output()
+        .map_err(GitError::Io)?;
+    if !output.status.success() {
+        return Err(GitError::Failed {
+            status: output.status,
+            stderr: String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .replace('\n', " "),
+        });
+    }
+    let mut stdout = String::from_utf8(output.stdout).map_err(GitError::Utf8)?;
+    if stdout.ends_with('\n') {
+        stdout.pop();
+    }
+    Ok(stdout)
+}
+
+fn watch(path: &Path) {
+    println!("cargo:rerun-if-changed={}", path.display());
+}
+
+fn watch_if_present(path: &Path) -> Result<bool, GitError> {
+    let present = path.try_exists().map_err(GitError::Io)?;
+    if present {
+        watch(path);
+    }
+    Ok(present)
+}
+
+fn build_commit() -> Result<Option<String>, GitError> {
+    // Cargo runs this in the crate root. Without its own Git metadata, a source
+    // copy has no commit, even if the directory is inside another checkout.
+    let marker = Path::new(".git");
+    match marker.metadata() {
+        Ok(metadata) if metadata.is_file() => watch(marker),
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(GitError::Io(error)),
+    }
+
+    watch(Path::new(&git(&["rev-parse", "--git-path", "HEAD"])?));
+    let packed = git(&["rev-parse", "--git-path", "packed-refs"])?;
+    watch_if_present(Path::new(&packed))?;
+
+    let common = PathBuf::from(git(&["rev-parse", "--git-common-dir"])?);
+    let tables = common.join("reftable/tables.list");
+    if watch_if_present(&tables)? {
+        // Reftable stores shared branches in the common directory and a
+        // linked worktree's HEAD in its own table.
+        let local = git(&["rev-parse", "--git-path", "reftable/tables.list"])?;
+        if Path::new(&local) != tables {
+            watch_if_present(Path::new(&local))?;
+        }
+    } else {
+        match git(&["symbolic-ref", "--quiet", "HEAD"]) {
+            Ok(branch) => {
+                let loose = git(&["rev-parse", "--git-path", &branch])?;
+                // A packed or unborn branch can gain a loose ref. Watch its
+                // nearest existing parent, since a missing path is always dirty.
+                for path in Path::new(&loose).ancestors() {
+                    if watch_if_present(path)? {
+                        break;
+                    }
+                }
+            }
+            Err(GitError::Failed { status, .. }) if status.code() == Some(1) => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    git(&["rev-parse", "--verify", "HEAD^{commit}"]).map(Some)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed={DOCUMENT}");
+    let revision = match build_commit() {
+        Ok(Some(commit)) => format!("commit {commit}"),
+        Ok(None) => "no commit".to_owned(),
+        Err(error) => {
+            println!("cargo:warning=could not determine the build commit: {error}");
+            "no commit".to_owned()
+        }
+    };
+    println!("cargo:rustc-env=CM_BUILD_REVISION={revision}");
     let mut document: Value = serde_json::from_str(&std::fs::read_to_string(DOCUMENT)?)?;
     let paths = document["paths"].as_object_mut().ok_or("no paths")?;
     for operation in paths.values_mut().filter_map(Value::as_object_mut) {
