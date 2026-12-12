@@ -71,6 +71,7 @@ pub fn ran(
     // The group lives while this is open: every way out of here closes it.
     let hold = watch.stdin.take();
     let group = i32::try_from(watch.id()).map_err(|e| Error::Input(e.to_string()))?;
+    tracing::debug!(command = ?log_command(program, args), "spawning harness");
     let mut child = Command::new(program)
         .args(args)
         .current_dir(dir)
@@ -153,6 +154,69 @@ pub fn ran(
     let _ = written.recv_timeout(DRAIN);
     let last = heard.borrow().clone();
     Ok((ran, last))
+}
+
+/// Harness commands are configurable, so every unrecognized argument might be a prompt
+/// or a shell script. Keep only the known CLI spelling and redact opaque values.
+fn log_command<'a>(program: &'a str, args: &'a [String]) -> Vec<&'a str> {
+    const REDACTED: &str = "<redacted>";
+    let name = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str());
+    let (switches, value_flags): (&[&str], &[&str]) = match name {
+        Some("codex") => (
+            &[
+                "-",
+                "--json",
+                "--skip-git-repo-check",
+                "--full-auto",
+                "--ephemeral",
+            ],
+            &[
+                "-m",
+                "--model",
+                "-c",
+                "--config",
+                "--sandbox",
+                "--output-schema",
+                "--color",
+            ],
+        ),
+        Some("claude") => (
+            &[
+                "-p",
+                "--print",
+                "--verbose",
+                "--dangerously-skip-permissions",
+            ],
+            &[
+                "--model",
+                "--effort",
+                "--output-format",
+                "--permission-mode",
+                "--settings",
+            ],
+        ),
+        _ => (&[], &[]),
+    };
+    let mut command = vec![program];
+    let mut args = args.iter().map(String::as_str).peekable();
+    if name == Some("codex") && args.next_if_eq(&"exec").is_some() {
+        command.push("exec");
+    }
+    while let Some(arg) = args.next() {
+        if switches.contains(&arg) {
+            command.push(arg);
+        } else if value_flags.contains(&arg) {
+            command.push(arg);
+            if args.next().is_some() {
+                command.push(REDACTED);
+            }
+        } else {
+            command.push(REDACTED);
+        }
+    }
+    command
 }
 
 /// A line's usage, with Claude's uncached input and both cache counts added together.

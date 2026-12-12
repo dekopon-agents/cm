@@ -5,14 +5,15 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tracing::Instrument;
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
-use super::{Mode, wanted};
+use super::{CEILING, Mode, fault_on, observe_pass, stamp, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -35,6 +36,7 @@ impl Interrupt {
             biased;
             _ = signal.recv() => {
                 *self = Self::Stopped;
+                tracing::info!("interrupt received");
                 true
             },
             _ = tokio::time::sleep(duration) => false,
@@ -56,41 +58,29 @@ pub(super) async fn run(
     let every = Duration::from_secs(every);
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
-        if let Err(error) =
-            tokens::read_key(key).and_then(|key| tokens::renew(&key, epoch, 6 * 3600))
-        {
-            eprintln!("cm run: renewal: {error}");
-        }
-        if interrupt.wait(Duration::ZERO).await {
-            break;
-        }
-        let table = read_lanes(lanes).map_err(|error| eprintln!("cm run: lanes: {error}"));
-        let config = read_settings(settings)
-            .and_then(|runner| {
-                let Some(table) = table.ok() else {
-                    return Ok(None);
-                };
-                let push_through = runner
-                    .push_through(&table)
-                    .map_err(|error| Error::Input(format!("{}: {error}", settings.display())))?;
-                Ok(Some(Config {
-                    table,
-                    runner,
-                    push_through,
-                }))
-            })
-            .unwrap_or_else(|error| {
-                eprintln!("cm run: settings: {error}");
-                None
-            });
-        if interrupt.wait(Duration::ZERO).await {
-            break;
-        }
-        let pass = Pass {
-            config,
-            interrupt: &mut interrupt,
-        };
-        super::pass(ctx, epoch, Mode::Loop(pass)).await?;
+        observe_pass(async {
+            match tokens::read_key(key).and_then(|key| tokens::renew(&key, epoch, 6 * 3600)) {
+                Ok(files) => tracing::debug!(renewed = files.len(), "renewal checked"),
+                Err(error) => tracing::warn!(reason = %error.log_reason(), "renewal failed"),
+            }
+            if interrupt.wait(Duration::ZERO).await {
+                return Ok(());
+            }
+            let config = Config::read(lanes, settings);
+            if interrupt.wait(Duration::ZERO).await {
+                return Ok(());
+            }
+            super::pass(
+                ctx,
+                epoch,
+                Mode::Loop(Pass {
+                    config,
+                    interrupt: &mut interrupt,
+                }),
+            )
+            .await
+        })
+        .await?;
         if interrupt.wait(every.saturating_sub(began.elapsed())).await {
             break;
         }
@@ -107,6 +97,26 @@ struct Config {
     table: crate::lanes::Lanes,
     runner: Settings,
     push_through: BTreeMap<String, ResetTime>,
+}
+
+impl Config {
+    fn read(lanes: &Path, settings: &Path) -> Option<Self> {
+        let table = read_lanes(lanes).inspect_err(|error| {
+            tracing::warn!(path = ?lanes, reason = ?error.to_string(), "lane table could not be read");
+        });
+        let runner = read_settings(settings).inspect_err(|error| {
+            tracing::warn!(path = ?settings, reason = ?error.to_string(), "runner settings could not be read");
+        });
+        let (table, runner) = (table.ok()?, runner.ok()?);
+        let push_through = runner.push_through(&table).inspect_err(|error| {
+            tracing::warn!(path = ?settings, reason = ?error.to_string(), "runner settings refused");
+        }).ok()?;
+        Some(Self {
+            table,
+            runner,
+            push_through,
+        })
+    }
 }
 
 struct PlannedLane<'a> {
@@ -127,25 +137,71 @@ impl Pass<'_> {
         ctx: &Ctx,
         epoch: &Id,
         lanes: &[types::LaneDemand],
-        events: Option<&[types::Logged]>,
+        events: &[types::Logged],
         now: u64,
     ) {
-        let Some(config) = &self.config else {
+        let paused = paused_lanes(epoch, lanes, events).await;
+        if self.interrupt.wait(Duration::ZERO).await {
             return;
-        };
+        }
         let mut planned = Vec::new();
         for row in lanes {
-            let Some(cards) = wanted(row, events, now).filter(|cards| !cards.is_empty()) else {
+            let Some(starts) = wanted(row, Some(events), now) else {
                 continue;
             };
-            if self.interrupt.wait(Duration::ZERO).await {
-                return;
-            }
             let lane = row.lane.as_str();
+            if row.capacity_left == Some(0)
+                && paused.iter().any(|row| row.paused && same(&row.lane, lane))
+            {
+                tracing::info!(
+                    lane,
+                    held = row.claimable.len(),
+                    reason = "lane paused by a fault",
+                    "starts held"
+                );
+            } else if starts.capacity_held != 0 {
+                tracing::info!(
+                    lane,
+                    held = starts.capacity_held,
+                    capacity_left = row.capacity_left,
+                    reason = "capacity",
+                    "starts held"
+                );
+            }
+            if starts.pending != 0 {
+                tracing::info!(
+                    lane,
+                    held = starts.pending,
+                    reason = "starts already pending",
+                    "starts held"
+                );
+            }
+            if let Some(hold) = starts.hourly_hold {
+                tracing::info!(lane, held = hold.count, ceiling = CEILING, recent_starts = hold.recent,
+                    frees_at = %stamp(hold.frees_at), planned_starts = starts.cards.len(),
+                    estimated = hold.recent == 0,
+                    reason = "hourly ceiling", "starts held");
+            }
+            let cards = starts.cards;
+            if cards.is_empty() {
+                if row.claimable.is_empty() {
+                    tracing::debug!(lane, "no claimable cards");
+                }
+                continue;
+            }
+            let Some(config) = &self.config else {
+                tracing::info!(
+                    lane,
+                    held = cards.len(),
+                    reason = "runner configuration unavailable",
+                    "starts held"
+                );
+                continue;
+            };
             let ready = match Ready::lane(&config.table, &config.runner, lane) {
                 Ok(ready) => ready,
                 Err(error) => {
-                    eprintln!("cm run: starts: {lane}: {error}");
+                    tracing::info!(lane, held = cards.len(), reason = ?error.to_string(), "starts held");
                     continue;
                 }
             };
@@ -156,6 +212,9 @@ impl Pass<'_> {
             });
         }
 
+        let Some(config) = &self.config else {
+            return;
+        };
         let mut gauges = BTreeMap::new();
         for plan in &planned {
             let account = plan.ready.account();
@@ -172,6 +231,7 @@ impl Pass<'_> {
             }
         }
 
+        let pass_span = tracing::Span::current();
         for (index, plan) in planned.iter().enumerate() {
             let PlannedLane {
                 name: lane,
@@ -180,7 +240,12 @@ impl Pass<'_> {
             } = plan;
             let account = ready.account();
             let Some(gauge) = gauges.get_mut(&account) else {
-                eprintln!("cm run: {account} has no weekly gauge for {lane}");
+                tracing::info!(
+                    account = account.to_string(),
+                    lane,
+                    reason = "no weekly gauge",
+                    "starts held"
+                );
                 continue;
             };
             if gauge.held() {
@@ -194,7 +259,7 @@ impl Pass<'_> {
                 let launch = match Id::random() {
                     Ok(launch) => launch,
                     Err(error) => {
-                        eprintln!("cm run: starts: {lane}: no launch randomness: {error}");
+                        tracing::warn!(lane, card, account = account.to_string(), reason = %error, "could not generate launch ID");
                         break;
                     }
                 };
@@ -203,13 +268,14 @@ impl Pass<'_> {
                         .iter()
                         .filter(|candidate| candidate.ready.account() == account)
                         .map(|candidate| candidate.name);
-                    gauge.permission(account, until, tokens::now(), held_lanes)
+                    gauge.permission(account, until, tokens::now(), held_lanes, &pass_span)
                 };
                 if matches!(permission(), Permission::Hold) {
                     break;
                 }
 
                 let mut pushed_through = None;
+                let scope = tracing::info_span!("start", lane, card, %launch, account = account.to_string());
                 let started = start(
                     ctx,
                     epoch,
@@ -226,17 +292,42 @@ impl Pass<'_> {
                         Permission::Hold => false,
                     },
                 )
+                .instrument(scope.clone())
                 .await;
-                if let Some(until) = pushed_through {
-                    gauge.announce(account, until);
-                }
-                if let Err(error) = started {
-                    eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
-                }
+                scope.in_scope(|| {
+                    if let Err(error) = started {
+                        error.log();
+                    }
+                    if let Some(until) = pushed_through {
+                        gauge.announce(until);
+                    }
+                });
                 if gauge.held() {
                     break;
                 }
             }
+        }
+    }
+}
+
+/// Demand gives capacity but does not distinguish a paused lane from a full one.
+/// Check the current pause flags only when a recorded fault could explain zero capacity.
+async fn paused_lanes(
+    epoch: &Id,
+    lanes: &[types::LaneDemand],
+    events: &[types::Logged],
+) -> Vec<types::LaneLine> {
+    if !lanes.iter().any(|row| {
+        row.capacity_left == Some(0) && events.iter().rev().any(|event| fault_on(event, &row.lane))
+    }) {
+        return Vec::new();
+    }
+    let read = async { call!(with(epoch, "read")?, get_board, epoch.as_str()) };
+    match read.await {
+        Ok(board) => board.lanes,
+        Err(error) => {
+            tracing::warn!(reason = %error.log_reason(), "could not check for paused lanes");
+            Vec::new()
         }
     }
 }
@@ -370,7 +461,13 @@ fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
 
 fn read_settings(path: &Path) -> Result<Settings, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    toml::from_str(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+    toml::from_str(&text).map_err(|e| {
+        // The error's formatted excerpt can contain a harness argument.
+        Error::Input(format!(
+            "invalid TOML settings at byte range {:?}",
+            e.span()
+        ))
+    })
 }
 
 struct Profile<'a> {
@@ -481,6 +578,29 @@ impl<'a> Ready<'a> {
         }
     }
 
+    fn clone_for(&self, launch: &Id) -> Result<PathBuf, StartError> {
+        let io = |path: &Path, error| StartError::Clone(Error::io(path, error));
+        let clone = self.worktrees.join(launch.as_str());
+        let clone = std::path::absolute(&clone).map_err(|e| io(&clone, e))?;
+        fs::create_dir_all(self.worktrees).map_err(|e| io(self.worktrees, e))?;
+        let mut git = git::command(self.worktrees);
+        let status = git
+            // Ctrl-C on the loop must let a confirmed start finish cloning.
+            .process_group(0)
+            // Use Git's transport for local paths too, so attempts share no objects on disk.
+            .args(["clone", "--no-local", "--"])
+            .arg(self.origin)
+            .arg(&clone)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| io(&clone, e))?;
+        if !status.success() {
+            return Err(StartError::CloneExited(status));
+        }
+        Ok(clone)
+    }
+
     fn spawn(
         &self,
         epoch: &Id,
@@ -489,25 +609,6 @@ impl<'a> Ready<'a> {
         launch: &Id,
         clone: &Path,
     ) -> Result<(), Error> {
-        fs::create_dir_all(self.worktrees).map_err(|e| Error::io(self.worktrees, e))?;
-        let mut git = git::command(self.worktrees);
-        let failed = |why| Error::Tool {
-            command: format!("git clone into {}", clone.display()),
-            why,
-        };
-        let output = git
-            // Ctrl-C on the loop must let a confirmed start finish cloning.
-            .process_group(0)
-            // Use Git's transport for local paths too, so attempts share no objects on disk.
-            .args(["clone", "--no-local", "--"])
-            .arg(self.origin)
-            .arg(clone)
-            .output()
-            .map_err(|e| failed(e.to_string()))?;
-        if !output.status.success() {
-            let why = String::from_utf8_lossy(&output.stderr);
-            return Err(failed(format!("{}: {}", output.status, why.trim())));
-        }
         fs::create_dir_all(self.logs).map_err(|e| Error::io(self.logs, e))?;
         let log_path = self.logs.join(format!("{launch}.log"));
         let log = OpenOptions::new()
@@ -520,7 +621,7 @@ impl<'a> Ready<'a> {
             std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
         let tokens = tokens::root()?;
         let tokens = std::path::absolute(&tokens).map_err(|e| Error::io(&tokens, e))?;
-        let mut command = tokio::process::Command::new(cm);
+        let mut command = tokio::process::Command::new(&cm);
         command.args(["--epoch", epoch.as_str(), "work"]);
         if self.direct {
             command.arg("--direct");
@@ -540,6 +641,7 @@ impl<'a> Ready<'a> {
             .args(&self.command)
             .current_dir(clone)
             .env("CM_TOKEN_DIR", tokens)
+            .env("CM_WORKER_ACCOUNT", self.account().to_string())
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -554,10 +656,9 @@ impl<'a> Ready<'a> {
         }
         // Dropping Tokio's child handle leaves the process running and lets the runtime
         // reap it if it exits while the loop is still alive. No task waits for a worker.
-        drop(command.spawn().map_err(|e| Error::Tool {
-            command: "cm work".to_owned(),
-            why: e.to_string(),
-        })?);
+        let child = command.spawn().map_err(|e| Error::io(&cm, e))?;
+        tracing::info!(pid = child.id(), log_path = ?log_path, "worker launched");
+        drop(child);
         Ok(())
     }
 }
@@ -595,46 +696,92 @@ async fn start(
     launch: &Id,
     ready: &Ready<'_>,
     authorize: impl FnOnce() -> bool,
-) -> Result<(), Error> {
+) -> Result<(), StartError> {
     let body = types::StartBody {
         launch: launch.to_string(),
     };
     let mut authorize = Some(authorize);
-    let started = api::patiently(|| {
-        let run = with(epoch, "run")?;
-        let body = &body;
-        let authorize = authorize.take();
-        Ok(async move {
-            // Client setup reads the token and can cross the boundary. Authorize
-            // the first send here, then retry that same start even past expiry.
-            if let Some(authorize) = authorize
-                && !authorize()
-            {
-                return Ok(None);
-            }
-            call!(run, record_start, epoch.as_str(), lane, body).map(Some)
-        })
-    })
-    .await?;
+    let started = api::retry(
+        || {
+            let run = with(epoch, "run")?;
+            let body = &body;
+            let authorize = authorize.take();
+            Ok(async move {
+                // Client setup reads the token and can cross the boundary. Authorize
+                // the first send here, then retry that same start even past expiry.
+                if let Some(authorize) = authorize
+                    && !authorize()
+                {
+                    return Ok(None);
+                }
+                call!(run, record_start, epoch.as_str(), lane, body).map(Some)
+            })
+        },
+        |error, wait| tracing::info!(reason = %error.log_reason(), retry_in_s = wait.as_secs(), "retrying start"),
+    )
+    .await
+    .map_err(StartError::Record)?;
     let Some(started) = started else {
         return Ok(());
     };
-    if !same(&started.launch, launch.as_str()) || !same(&started.lane, lane) {
-        return Err(Error::BadReply {
-            operation: "record_start",
-            why: format!(
-                "confirmed launch {} on lane {}, expected {launch} on {lane}",
-                started.launch, started.lane
-            ),
+    let launch_matches = same(&started.launch, launch.as_str());
+    let lane_matches = same(&started.lane, lane);
+    if !launch_matches || !lane_matches {
+        return Err(StartError::MismatchedReceipt {
+            launch_matches,
+            lane_matches,
         });
     }
-    let clone = ready.worktrees.join(launch.as_str());
-    let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
-    ready.spawn(epoch, lane, card, launch, &clone)?;
+    tracing::info!("card start recorded");
+    let clone = ready.clone_for(launch)?;
+    ready
+        .spawn(epoch, lane, card, launch, &clone)
+        .map_err(StartError::Spawn)?;
     let profile = ready.profile.as_ref().map(|profile| profile.name);
     let clone = clone.display().to_string();
     ctx.show(
         &serde_json::json!({"lane": lane, "launch": launch, "card": card, "profile": profile, "clone": clone}),
         || format!("lane={lane} launch={launch} card={card} profile={} clone={clone}", profile.unwrap_or("-")),
-    )
+    ).map_err(StartError::Output)
+}
+
+enum StartError {
+    Record(Error),
+    MismatchedReceipt {
+        launch_matches: bool,
+        lane_matches: bool,
+    },
+    Clone(Error),
+    CloneExited(ExitStatus),
+    Spawn(Error),
+    Output(Error),
+}
+
+impl StartError {
+    fn log(&self) {
+        let (stage, error) = match self {
+            Self::Record(error) => ("record start", error),
+            Self::MismatchedReceipt {
+                launch_matches,
+                lane_matches,
+            } => {
+                return tracing::info!(
+                    stage = "record start",
+                    launch_matches,
+                    lane_matches,
+                    reason = "start receipt identifiers did not match",
+                    "start failed"
+                );
+            }
+            Self::Clone(error) => ("git clone", error),
+            Self::CloneExited(status) => {
+                return tracing::info!(
+                    stage = "git clone", reason = %status, "start failed"
+                );
+            }
+            Self::Spawn(error) => ("launch cm work", error),
+            Self::Output(error) => ("write launch output", error),
+        };
+        tracing::info!(stage, reason = %error.log_reason(), "start failed");
+    }
 }

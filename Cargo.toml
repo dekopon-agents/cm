@@ -29,6 +29,8 @@ tar = "=0.4.46"
 time = { version = "=0.3.55", features = ["parsing"] }
 tokio = { version = "=1.54.1", features = ["rt", "macros", "time", "process", "signal", "sync", "io-util"] }
 toml = "=1.2.3"
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.22", default-features = false, features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
 tempfile = "=3.27.0"

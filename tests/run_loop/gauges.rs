@@ -61,7 +61,7 @@ fn wall_seconds() -> u64 {
         .as_secs()
 }
 
-fn stamp(seconds: u64) -> String {
+pub(super) fn stamp(seconds: u64) -> String {
     let date = OffsetDateTime::from_unix_timestamp(seconds.try_into().unwrap()).unwrap();
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
@@ -89,12 +89,11 @@ fn start_lanes(api: &StandIn) -> Vec<String> {
         .collect()
 }
 
-fn hold_lines(stderr: &str, account: &str) -> Vec<String> {
-    let prefix = format!("cm run: {account} held ");
+fn hold_lines<'a>(stderr: &'a str, account: &str) -> Vec<&'a str> {
+    let account = format!("account={account:?}");
     stderr
         .lines()
-        .filter(|line| line.starts_with(&prefix))
-        .map(str::to_owned)
+        .filter(|line| line.contains("starts held") && line.contains(&account))
         .collect()
 }
 
@@ -122,7 +121,7 @@ fn weekly_ceilings_are_per_account_and_gauges_read_before_any_start() {
             &["build", "other"][..],
             "claude:shared",
             90,
-            "review, test",
+            &["review", "test"][..],
         ),
         (
             95.0,
@@ -130,7 +129,7 @@ fn weekly_ceilings_are_per_account_and_gauges_read_before_any_start() {
             &["review", "other", "test"][..],
             "codex",
             95,
-            "build",
+            &["build"][..],
         ),
     ] {
         let rig = Rig::new();
@@ -177,14 +176,16 @@ fn weekly_ceilings_are_per_account_and_gauges_read_before_any_start() {
         assert_eq!(start_lanes(&api), expected);
         assert_eq!(rig.gauge_calls(), expected_args);
         let lines = hold_lines(&stderr, held);
-        assert_eq!(lines.len(), 1, "{stderr}");
-        for detail in [
-            format!("{ceiling}% weekly"),
-            format!("ceiling {ceiling}%"),
-            reset,
-            format!("lanes {held_lanes}"),
-        ] {
-            assert!(lines[0].contains(&detail), "{detail}: {stderr}");
+        assert_eq!(lines.len(), held_lanes.len(), "{stderr}");
+        for (line, lane) in lines.into_iter().zip(held_lanes) {
+            for detail in [
+                format!("used_percent={ceiling}"),
+                format!("ceiling={ceiling}"),
+                reset.clone(),
+                format!("lane={lane:?}"),
+            ] {
+                assert!(line.contains(&detail), "{detail}: {line}");
+            }
         }
     }
 }
@@ -215,7 +216,9 @@ fn codex_and_claude_profile_named_codex_have_independent_push_throughs() {
         );
         assert_eq!(
             stderr
-                .matches(&format!("cm run: {pushed} pushed through"))
+                .lines()
+                .filter(|line| line.contains("weekly ceiling push-through used")
+                    && line.contains(&format!("account={pushed:?}")))
                 .count(),
             1,
             "{stderr}"
@@ -291,9 +294,9 @@ fn push_through_is_tied_to_the_same_reset_in_both_directions() {
                     reason,
                     &until,
                     &reset_text,
-                    "99% weekly",
-                    "ceiling 95%",
-                    "lanes build",
+                    "used_percent=99",
+                    "ceiling=95",
+                    r#"lane="build""#,
                 ] {
                     assert!(held[0].contains(detail), "{detail}: {stderr}");
                 }
@@ -301,7 +304,10 @@ fn push_through_is_tied_to_the_same_reset_in_both_directions() {
             None => {
                 assert_eq!(start_lanes(&api), ["build"]);
                 assert!(held.is_empty(), "{stderr}");
-                assert!(stderr.contains("codex pushed through"), "{stderr}");
+                assert!(
+                    stderr.contains("weekly ceiling push-through used"),
+                    "{stderr}"
+                );
             }
         }
         assert_eq!(settings(&rig), config);
@@ -383,7 +389,7 @@ fn malformed_push_through_entries_refuse_all_starts_by_name() {
         calls(&api, "/health", 1);
         let stderr = text(&runner.stop()).1;
         assert!(
-            stderr.contains("settings: settings.toml: push_through"),
+            stderr.contains("runner settings refused") && stderr.contains("settings.toml"),
             "{stderr}"
         );
         for detail in details {
@@ -415,8 +421,9 @@ fn rejected_entries_keep_the_reasons_lanes_have_no_account() {
     calls(&api, "/health", 1);
     let stderr = text(&runner.stop()).1;
     for detail in [
-        r#"push_through entry 1 ("claude:memory"): no lane in the lane table has account"#,
-        r#"reserved: refused Claude profile "memory""#,
+        "push_through entry 1",
+        "no lane in the lane table has account",
+        "reserved: refused Claude profile",
         "unconfigured: no Claude profile in settings",
         "unsupported: unsupported harness claude-cli",
     ] {
@@ -503,9 +510,13 @@ fn crossing_boundary_during_client_setup(until_first: bool) {
     let stderr = text(&runner.stop()).1;
     assert!(start_lanes(&api).is_empty(), "{stderr}");
     assert!(!rig.path("trees/build").exists());
-    assert!(!stderr.contains("pushed through"), "{stderr}");
+    assert!(
+        !stderr.contains("weekly ceiling push-through used"),
+        "{stderr}"
+    );
     let lines = hold_lines(&stderr, "codex");
     assert_eq!(lines.len(), 1, "{stderr}");
+    assert_eq!(lines[0].matches("lane=").count(), 1, "{}", lines[0]);
     let (reason, time) = if until_first {
         ("entry lapsed", &entry_end)
     } else {
@@ -584,19 +595,19 @@ fn crossing_boundary(until_first: bool) {
     calls(&api, "/asks", 2);
     let stderr = text(&runner.stop()).1;
     let held = hold_lines(&stderr, "codex");
-    assert_eq!(held.len(), 2, "{stderr}");
+    assert_eq!(held.len(), 4, "{stderr}");
     let (reason, time) = if until_first {
         ("entry lapsed", &until)
     } else {
         ("weekly reset has passed", &reset)
     };
-    for line in held {
-        for detail in [reason, time, "lanes build, second"] {
+    for (line, lane) in held.into_iter().zip(["build", "second", "build", "second"]) {
+        for detail in [reason, time, &format!("lane={lane:?}")] {
             assert!(line.contains(detail), "{detail}: {line}");
         }
     }
     assert_eq!(
-        stderr.matches("codex pushed through").count(),
+        stderr.matches("weekly ceiling push-through used").count(),
         1,
         "{stderr}"
     );
@@ -715,7 +726,7 @@ fn unchanged_entries_cannot_authorize_the_next_week_even_after_restart() {
         );
         if start_first_week {
             assert_eq!(
-                stderr.matches("codex pushed through").count(),
+                stderr.matches("weekly ceiling push-through used").count(),
                 1,
                 "{stderr}"
             );
@@ -752,7 +763,10 @@ fn an_edit_to_push_through_is_seen_only_on_the_next_pass() {
     assert_eq!(start_lanes(&api), ["build"]);
     assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
     assert_eq!(hold_lines(&stderr, "codex").len(), 1, "{stderr}");
-    assert!(stderr.contains("codex pushed through"), "{stderr}");
+    assert!(
+        stderr.contains("weekly ceiling push-through used"),
+        "{stderr}"
+    );
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
     assert_eq!(
         paths
@@ -810,7 +824,7 @@ fi
     assert_eq!(requests(&api, "/claims").len(), 1);
     let held = hold_lines(&stderr, "codex");
     assert_eq!(held.len(), 1, "{stderr}");
-    assert!(held[0].contains("95% weekly"), "{stderr}");
+    assert!(held[0].contains("used_percent=95"), "{stderr}");
     assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
     assert!(requests(&api, "/release").is_empty());
 }
@@ -854,14 +868,16 @@ fi
         assert_eq!(held.len(), 1, "{stderr}");
         for detail in [
             reason,
-            "stand-in stderr",
-            "more stderr",
             "the gauge was not read",
             "no reset is known",
             &reset,
         ] {
             assert!(held[0].contains(detail), "{detail}: {stderr}");
         }
+        assert!(
+            !stderr.contains("stand-in stderr") && !stderr.contains("more stderr"),
+            "{stderr}"
+        );
         assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
         assert_eq!(start_lanes(&api), ["build"]);
         let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
@@ -899,7 +915,7 @@ fn missing_codexbar_holds_instead_of_using_the_entry() {
 }
 
 #[test]
-fn deadline_kills_the_gauge_group_preserves_stderr_and_reads_again() {
+fn deadline_kills_the_gauge_group_and_reads_again_without_echoing_stderr() {
     let rig = Rig::new();
     let reset = stamp(wall_seconds() + 7200);
     rig.settings(&(entry("codex", &reset) + &settings(&rig)));
@@ -962,12 +978,12 @@ fi
     assert_eq!(held.len(), 1, "{stderr}");
     for detail in [
         "30-second deadline",
-        "waiting on provider",
         "no reset is known",
         "the gauge was not read",
     ] {
         assert!(held[0].contains(detail), "{detail}: {stderr}");
     }
+    assert!(!stderr.contains("waiting on provider"), "{stderr}");
     assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
     assert_eq!(start_lanes(&api), ["build"]);
 }
@@ -1017,7 +1033,10 @@ fn once_prints_counts_without_reading_a_weekly_gauge() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
-    assert!(text(&out).0.contains("build: start 1 for build-1"));
+    assert_eq!(
+        text(&out),
+        ("build: start 1 for build-1\n".to_owned(), String::new())
+    );
     assert!(rig.gauge_calls().is_empty());
     assert!(start_lanes(&api).is_empty());
 }

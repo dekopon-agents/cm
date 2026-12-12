@@ -15,6 +15,7 @@ use crate::harness::{self, Outcome, Ran};
 use crate::id::Id;
 use crate::plan::{Remedy, Verdict, call, with};
 use crate::worktree::{self, ClaimFile, Place};
+use tracing::Instrument;
 use types::{CardKind, RecipeKind};
 
 #[derive(clap::Args)]
@@ -1294,7 +1295,20 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             ));
         }
     };
-    let dir = args.worktree;
+    let account = std::env::var("CM_WORKER_ACCOUNT").ok();
+    let scope = tracing::info_span!(
+        "worker",
+        lane = worker.lane.as_str(),
+        card = worker.card.as_str(),
+        launch = worker.launch.as_str(),
+        account = account.as_deref()
+    );
+    run_worker(ctx, args.worktree, worker)
+        .instrument(scope)
+        .await
+}
+
+async fn run_worker(ctx: &Ctx, dir: PathBuf, worker: Worker) -> Result<(), Error> {
     let claim = ClaimArgs {
         lane: worker.lane,
         launch: Some(worker.launch.clone()),

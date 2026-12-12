@@ -28,6 +28,12 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
+use tracing::Instrument;
+use tracing_subscriber::{
+    EnvFilter, Layer,
+    filter::{FilterExt, LevelFilter, filter_fn},
+    prelude::*,
+};
 
 use error::Error;
 use id::Id;
@@ -372,6 +378,7 @@ enum TaintCommand {
 pub struct Ctx {
     epoch: Option<Id>,
     pub json: bool,
+    looping: bool,
 }
 
 impl Ctx {
@@ -449,10 +456,11 @@ pub fn stem(file: &std::path::Path, given: Option<Id>) -> Result<Id, Error> {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), Error> {
+async fn run(cli: Cli, looping: bool) -> Result<(), Error> {
     let ctx = Ctx {
         epoch: cli.epoch,
         json: cli.json,
+        looping,
     };
     match cli.command {
         Command::Key(KeyCommand::New { out }) => {
@@ -566,7 +574,33 @@ async fn run(cli: Cli) -> Result<(), Error> {
 /// Exit 0 on success; 1 when the command failed or the API refused it.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+    let cli = Cli::parse();
+    let looping = matches!(&cli.command, Command::Run(args) if args.loop_mode);
+    let default = if looping {
+        LevelFilter::INFO
+    } else {
+        LevelFilter::WARN
+    };
+    let filter = EnvFilter::builder()
+        .with_regex(false)
+        .with_default_directive(default.into())
+        .from_env_lossy();
+    let _logging = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .compact()
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                // Dependency traces can carry raw request and response data.
+                .with_filter(filter_fn(|meta| {
+                    meta.target().starts_with("cm::") || meta.target() == "cm"
+                }))
+                // Keep context when a filter selects only a specific level or module.
+                .with_filter(filter.or(filter_fn(|meta| meta.is_span()))),
+        )
+        .set_default();
+    let scope = tracing::info_span!("command", epoch = cli.epoch.as_ref().map(Id::as_str));
+    match run(cli, looping).instrument(scope).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error @ (Error::Stale(_) | Error::Unsent(_))) => {
             eprintln!("{error}");

@@ -354,10 +354,7 @@ pub fn renew(key: &SigningKey, epoch: &Id, within: i64) -> Result<Vec<PathBuf>, 
         }
     }
     if let Some((path, _, _)) = due.iter().find(|(_, _, g)| *g == Grant::Admin) {
-        return Err(Error::Input(format!(
-            "{} is an admin token, which is never renewed: mint one for the act, and delete it after",
-            path.display()
-        )));
+        return Err(Error::RenewAdmin(path.clone()));
     }
     let exp = ends(now(), RENEWED)?;
     due.sort_by(|a, b| a.0.cmp(&b.0));
@@ -366,6 +363,16 @@ pub fn renew(key: &SigningKey, epoch: &Id, within: i64) -> Result<Vec<PathBuf>, 
             path,
             sign(key, &Claims::new(grant, &claims.sub, exp))?.as_bytes(),
         )?;
+        let lane = match grant {
+            Grant::Work { lane, .. } => Some(lane.as_str()),
+            _ => None,
+        };
+        tracing::info!(
+            token = grant.name(),
+            lane,
+            expires_at = exp,
+            "token renewed"
+        );
     }
     Ok(due.into_iter().map(|(path, _, _)| path).collect())
 }

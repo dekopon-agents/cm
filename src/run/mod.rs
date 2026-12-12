@@ -7,6 +7,7 @@ mod repeat;
 mod ship;
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::Ctx;
 use crate::api::{self, types};
@@ -40,13 +41,16 @@ const COPY: u64 = 24 * 60 * 60;
 
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("mode").required(true).args(["once", "loop"])))]
+#[command(
+    after_help = "Use RUST_LOG=cm=debug cm run --loop … to include API calls, gauge reads, and harness commands in the stderr logs."
+)]
 pub struct RunArgs {
     /// One pass, then exit.
     #[arg(long)]
     once: bool,
     /// Repeat passes until interrupted. Read each account's weekly usage gauge before starts.
     #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
-    loop_mode: bool,
+    pub(super) loop_mode: bool,
     /// Seconds between pass starts.
     #[arg(long, requires = "loop", value_parser = clap::value_parser!(u64).range(1..))]
     every: Option<u64>,
@@ -84,15 +88,23 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
         };
         return repeat::run(ctx, epoch, every, &key, &lanes, &settings).await;
     }
-    pass(
+    observe_pass(pass(
         ctx,
         epoch,
         Mode::Once {
             checkout: args.checkout.as_deref(),
             no_ship: args.no_ship,
         },
-    )
+    ))
     .await
+}
+
+async fn observe_pass(pass: impl Future<Output = Result<(), Error>>) -> Result<(), Error> {
+    let began = Instant::now();
+    tracing::info!("pass began");
+    let result = pass.await;
+    tracing::info!(duration_ms = began.elapsed().as_millis(), "pass ended");
+    result
 }
 
 enum Mode<'a> {
@@ -116,11 +128,11 @@ impl Mode<'_> {
         ctx: &Ctx,
         epoch: &Id,
         lanes: &[types::LaneDemand],
-        events: Option<&[types::Logged]>,
+        events: &[types::Logged],
         now: u64,
     ) -> Result<(), Error> {
         match self {
-            Self::Once { .. } => starts(ctx, lanes, events, now),
+            Self::Once { .. } => starts(ctx, lanes, Some(events), now),
             Self::Loop(pass) => {
                 pass.starts(ctx, epoch, lanes, events, now).await;
                 Ok(())
@@ -133,12 +145,29 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     let now = crate::tokens::now();
     let mut failed: Vec<&str> = Vec::new();
     let mut fail = |duty: &'static str, error: Error| {
-        eprintln!("cm run: {duty}: {error}");
+        if ctx.looping {
+            tracing::warn!(duty, reason = %error.log_reason(), "pass duty failed");
+        } else {
+            eprintln!("cm run: {duty}: {error}");
+        }
         failed.push(duty);
     };
     let read = async { call!(with(epoch, "run")?, get_demand, epoch.as_str()) };
     let demand = match read.await {
-        Ok(demand) => Some(demand),
+        Ok(demand) => {
+            tracing::debug!(lanes = demand.lanes.len(), "demand read");
+            for lane in &demand.lanes {
+                tracing::debug!(
+                    lane = lane.lane,
+                    capacity_left = lane.capacity_left,
+                    claimable = lane.claimable.len(),
+                    starts_pending = lane.starts_pending,
+                    starts_unclaimed = lane.starts_unclaimed,
+                    "lane demand"
+                );
+            }
+            Some(demand)
+        }
         Err(error) => {
             fail("demand", error);
             None
@@ -160,34 +189,64 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
                     None
                 )
             };
-            read.await.map(|e| e.entries).map_err(|e| e.to_string())
+            read.await.map(|e| {
+                tracing::debug!(count = e.entries.len(), "events read");
+                e.entries
+            })
         }
-        None => Err("the demand could not be read".to_owned()),
+        None => Err(Error::Input("the demand could not be read".to_owned())),
     };
-    let unread = |why: &String| Error::Input(format!("the events could not be read: {why}"));
+    let unread = |why: &Error| Error::Input(format!("the events could not be read: {why}"));
     let lanes = demand.as_ref().map_or(&[][..], |d| d.lanes.as_slice());
     let mut faulted: Vec<String> = Vec::new();
     match (&demand, &events) {
-        (None, _) => {
-            fail("faults", unread(&"the demand could not be read".to_owned()));
-            fail("stalls", unread(&"the demand could not be read".to_owned()));
+        (None, Err(why)) => {
+            if ctx.looping {
+                tracing::info!(
+                    reason = "demand read failed",
+                    "fault and stall checks skipped"
+                );
+            } else {
+                fail("faults", unread(why));
+                fail("stalls", unread(why));
+            }
         }
-        (Some(_), Err(why)) => {
+        (_, Err(why)) => {
             if matches!(mode, Mode::Once { .. }) {
                 starts(ctx, lanes, None, now)?;
+                fail("demand", unread(why));
+            } else {
+                tracing::warn!(reason = %why.log_reason(), "events could not be read");
+                for lane in lanes
+                    .iter()
+                    .filter(|l| model_lane(l) && !l.claimable.is_empty())
+                {
+                    tracing::info!(
+                        lane = lane.lane,
+                        held = lane.claimable.len(),
+                        reason = "event read failed",
+                        "starts held"
+                    );
+                }
             }
-            fail("demand", unread(why));
             if mode.interrupted().await {
                 return Ok(());
             }
-            fail("faults", unread(why));
-            fail("stalls", unread(why));
+            if ctx.looping {
+                tracing::info!(
+                    reason = "event read failed",
+                    "fault and stall checks skipped"
+                );
+            } else {
+                fail("faults", unread(why));
+                fail("stalls", unread(why));
+            }
         }
-        (Some(_), Ok(events)) => {
+        (_, Ok(events)) => {
             if mode.interrupted().await {
                 return Ok(());
             }
-            mode.starts(ctx, epoch, lanes, Some(events), now).await?;
+            mode.starts(ctx, epoch, lanes, events, now).await?;
             if mode.interrupted().await {
                 return Ok(());
             }
@@ -215,9 +274,10 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
         match (no_ship, checkout, &demand, ship) {
             (true, _, _, _) => {}
             (false, None, _, _) => println!("no --checkout: the pass works no script lane"),
-            (false, Some(_), None, _) => {
-                fail("ship", unread(&"the demand could not be read".to_owned()))
-            }
+            (false, Some(_), None, _) => fail(
+                "ship",
+                unread(&Error::Input("the demand could not be read".to_owned())),
+            ),
             (false, Some(_), Some(_), Some(lane)) if !lane.claimable.is_empty() && !room => {
                 println!("{SHIP}: no room on the lane");
             }
@@ -229,7 +289,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             (false, Some(_), Some(_), _) => println!("{SHIP}: nothing claimable"),
         }
     } else {
-        // The loop already printed each failed duty and can try again next pass.
+        // The loop logs failed duties as they fail and can try again next pass.
         return Ok(());
     }
     match failed.is_empty() {
@@ -250,20 +310,35 @@ fn started_on<'a>(
     })
 }
 
-/// Per model lane, how many workers to start and for which cards: the smaller of the
-/// claimable cards and the capacity left, less the starts not yet claimed, and never past the
-/// hourly ceiling less the lane's starts of the last hour. With no events read it is 0. A
-/// person's lane has no capacity, and the script lane is the pass's own.
+fn model_lane(lane: &types::LaneDemand) -> bool {
+    lane.capacity_left.is_some() && !same(&lane.lane, SHIP)
+}
+
+struct Starts<'a> {
+    cards: &'a [String],
+    pending: usize,
+    capacity_held: usize,
+    hourly_hold: Option<HourlyHold>,
+}
+
+struct HourlyHold {
+    count: usize,
+    recent: usize,
+    frees_at: u64,
+}
+
+/// Start within capacity after pending claims, up to the remaining hourly allowance.
 fn wanted<'a>(
     lane: &'a types::LaneDemand,
     events: Option<&[types::Logged]>,
     now: u64,
-) -> Option<&'a [String]> {
+) -> Option<Starts<'a>> {
     let left = lane.capacity_left.filter(|_| !same(&lane.lane, SHIP))?;
-    let hour = events.map_or(CEILING, |events| {
+    let mut recent: Vec<_> = events.map_or_else(Vec::new, |events| {
         started_on(events, &lane.lane)
             .filter(|e| now.saturating_sub(e.at) < HOUR)
-            .count()
+            .map(|e| e.at)
+            .collect()
     });
     let wanted = lane
         .claimable
@@ -272,8 +347,29 @@ fn wanted<'a>(
     let pending = usize::try_from(lane.starts_pending)
         .unwrap_or(usize::MAX)
         .min(wanted);
-    let count = (wanted - pending).min(CEILING.saturating_sub(hour));
-    Some(&lane.claimable[pending..pending + count])
+    let slots = events.map_or(0, |_| CEILING.saturating_sub(recent.len()));
+    let count = (wanted - pending).min(slots);
+    let hourly_hold = (events.is_some() && wanted - pending > count).then(|| {
+        let total = recent.len();
+        let at = if recent.is_empty() {
+            // The planned starts fill the hour. Their timestamps are not in the feed yet.
+            now
+        } else {
+            let index = total.saturating_sub(CEILING);
+            *recent.select_nth_unstable(index).1
+        };
+        HourlyHold {
+            count: wanted - pending - count,
+            recent: total,
+            frees_at: at.saturating_add(HOUR),
+        }
+    });
+    Some(Starts {
+        cards: &lane.claimable[pending..pending + count],
+        pending,
+        capacity_held: lane.claimable.len() - wanted,
+        hourly_hold,
+    })
 }
 
 fn starts(
@@ -283,7 +379,7 @@ fn starts(
     now: u64,
 ) -> Result<(), Error> {
     for lane in lanes {
-        let Some(cards) = wanted(lane, events, now) else {
+        let Some(Starts { cards, .. }) = wanted(lane, events, now) else {
             continue;
         };
         let row = serde_json::json!({"lane": lane.lane, "start": cards.len(), "cards": cards});
@@ -302,7 +398,14 @@ fn starts(
 
 /// One lane's or one card's call: a refusal about that one is printed and the duty goes on to
 /// the next; one about the whole epoch fails the duty. Its answer, if it had one.
-fn alone<T>(what: &str, sent: Result<T, Error>) -> Result<Option<T>, Error> {
+fn alone<T>(
+    ctx: &Ctx,
+    lane: &str,
+    card: Option<&str>,
+    duty: &'static str,
+    what: impl FnOnce() -> String,
+    sent: Result<T, Error>,
+) -> Result<Option<T>, Error> {
     use types::ProblemPlainCode as Code;
     let whole = |problem: &types::Problem| {
         let codes = [
@@ -316,10 +419,27 @@ fn alone<T>(what: &str, sent: Result<T, Error>) -> Result<Option<T>, Error> {
     match sent {
         Ok(answer) => Ok(Some(answer)),
         Err(Error::Refused(problem)) if !whole(&problem) => {
-            eprintln!("cm run: {what}: refused {problem}");
+            if ctx.looping {
+                tracing::warn!(lane, card, duty, reason = %Error::Refused(problem).log_reason(),
+                    "pass duty refused");
+            } else {
+                eprintln!("cm run: {}: refused {problem}", what());
+            }
             Ok(None)
         }
         Err(error) => Err(error),
+    }
+}
+
+fn fault_on(event: &types::Logged, lane: &str) -> bool {
+    matches!(&event.event, Some(types::EventView::FileView(file))
+        if matches!(&file.filing, types::FilingView::FaultFiling(f) if same(&f.lane, lane)))
+}
+
+fn filed_bug(written: &types::Written) -> Option<&str> {
+    match &written.receipt {
+        types::Receipt::Filed(receipt) => Some(&receipt.bug),
+        _ => None,
     }
 }
 
@@ -343,11 +463,7 @@ async fn faults(
         })
         .collect();
     for lane in lanes.iter().filter(|l| l.capacity_left.is_some()) {
-        let since = events.iter().rposition(|e| match &e.event {
-            Some(types::EventView::FileView(file)) => matches!(&file.filing,
-                types::FilingView::FaultFiling(f) if same(&f.lane, &lane.lane)),
-            _ => false,
-        });
+        let since = events.iter().rposition(|e| fault_on(e, &lane.lane));
         let after = &events[since.map_or(0, |at| at + 1)..];
         let unclaimed = started_on(after, &lane.lane)
             .rev()
@@ -373,7 +489,21 @@ async fn faults(
             &lane.lane,
             &body
         );
-        if let Some(written) = alone(&format!("the fault on {}", lane.lane), sent)? {
+        if let Some(written) = alone(
+            ctx,
+            &lane.lane,
+            None,
+            "fault",
+            || format!("the fault on {}", lane.lane),
+            sent,
+        )? {
+            tracing::info!(
+                lane = lane.lane,
+                bug = filed_bug(&written),
+                unclaimed,
+                repeated = written.repeated,
+                "fault filed"
+            );
             ctx.answer(&written)?;
             faulted.push(lane.lane.clone());
         }
@@ -416,7 +546,15 @@ async fn stalls(
             let mut since = newest;
             if held.iter().any(|h| same(h, card)) {
                 let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card);
-                let Some(view) = alone(&format!("the card {card}"), view)? else {
+                let Some(view) = alone(
+                    ctx,
+                    &lane.lane,
+                    Some(card),
+                    "stall check",
+                    || format!("the card {card}"),
+                    view,
+                )?
+                else {
                     continue;
                 };
                 let wrote = view
@@ -446,7 +584,16 @@ async fn stalls(
                 &lane.lane,
                 &body
             );
-            if let Some(written) = alone(&format!("the stall of {card}"), sent)? {
+            if let Some(written) = alone(
+                ctx,
+                &lane.lane,
+                Some(card),
+                "stall",
+                || format!("the stall of {card}"),
+                sent,
+            )? {
+                tracing::info!(lane = lane.lane, card, bug = filed_bug(&written),
+                    claimable_since = %stamp(since), repeated = written.repeated, "stall filed");
                 ctx.answer(&written)?;
             }
         }
@@ -458,9 +605,12 @@ async fn stalls(
 async fn copy(ctx: &Ctx, epoch: &Id) -> Result<(), Error> {
     let health = call!(api::client(None)?, get_health)?;
     if health.copy_age.is_some_and(|age| age <= COPY) {
+        tracing::debug!(copy_age_s = health.copy_age, "daily copy is current");
         return Ok(());
     }
-    ctx.answer(&call!(with(epoch, "run")?, write_copy)?)
+    let written = call!(with(epoch, "run")?, write_copy)?;
+    tracing::info!("daily copy written");
+    ctx.answer(&written)
 }
 
 /// Duty 4, the script lane: a start, a claim on the `ship` lane, the ship script, its report.
