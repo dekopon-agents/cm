@@ -4,28 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use super::{AGE, stamp};
+use super::{AGE, gauge::Weekly, history::CeilingRelease, stamp};
 use crate::api::types;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Cause {
-    Ceiling {
-        lane: String,
-        limit: NonZeroUsize,
-        reserved: bool,
-    },
-    Weekly {
-        account: String,
-        reason: Weekly,
-    },
-    Fault {
-        lane: String,
-        reason: String,
-    },
-    SharedFault {
-        operation: SharedFault,
-        reason: String,
-    },
+    Ceiling { lane: String, limit: NonZeroUsize },
+    Weekly { account: String, reason: Weekly },
+    Fault { lane: String, reason: String },
+    SharedFault(SharedFault),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,23 +32,19 @@ impl SharedFault {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Weekly {
-    Ceiling { reset: Option<i64>, refusal: String },
-    Unread { failure: String, refusal: String },
-}
-
 #[derive(Clone)]
 pub(super) struct Hold {
     pub cause: Cause,
     pub detail: String,
+    pub release: Option<CeilingRelease>,
 }
 
 impl Hold {
     pub(super) fn shared_fault(operation: SharedFault, reason: String) -> Self {
         Self {
             detail: format!("fault: {reason}"),
-            cause: Cause::SharedFault { operation, reason },
+            cause: Cause::SharedFault(operation),
+            release: None,
         }
     }
 
@@ -72,25 +55,38 @@ impl Hold {
                 reason: reason.clone(),
             },
             detail: format!("fault: {reason}"),
+            release: None,
         }
     }
 
-    pub(super) fn ceiling(lane: &str, limit: NonZeroUsize, reserved: bool, until: u64) -> Self {
-        let time = stamp(until);
-        let detail = if reserved {
-            format!(
-                "hourly ceiling {limit}, slots reserved for unresolved starts, frees by {time} or as starts resolve"
-            )
-        } else {
-            format!("hourly ceiling {limit} wasted starts, frees at {time}")
+    pub(super) fn ceiling(lane: &str, limit: NonZeroUsize, release: CeilingRelease) -> Self {
+        let detail = match release {
+            CeilingRelease::Waste { until } => {
+                format!(
+                    "hourly ceiling {limit} wasted starts, frees at {}",
+                    stamp(until)
+                )
+            }
+            CeilingRelease::Reservations { until } => format!(
+                "hourly ceiling {limit}, slots reserved for unresolved starts, frees by {} or as starts resolve",
+                stamp(until)
+            ),
+            CeilingRelease::Mixed {
+                waste_until,
+                reserved_until,
+            } => format!(
+                "hourly ceiling {limit} wasted starts, waste frees at {}, reservations may hold until {}",
+                stamp(waste_until),
+                stamp(reserved_until)
+            ),
         };
         Self {
             cause: Cause::Ceiling {
                 lane: lane.to_ascii_lowercase(),
                 limit,
-                reserved,
             },
             detail,
+            release: Some(release),
         }
     }
 }
@@ -130,7 +126,7 @@ impl Age {
 #[derive(Default)]
 pub(super) struct Waits {
     holds: BTreeMap<Cause, Age>,
-    lanes: BTreeSet<(String, Cause)>,
+    lanes: BTreeMap<(String, Cause), Option<CeilingRelease>>,
     unexplained: BTreeMap<Card, Age>,
     lineage: String,
     last_seq: Option<u64>,
@@ -158,20 +154,21 @@ impl Waits {
             first: observed,
             since: now,
         };
-        let mut held = BTreeMap::<Cause, (&str, Group<'_>)>::new();
-        let mut new_lanes = BTreeSet::new();
+        let mut held = BTreeMap::<Cause, (&Hold, Group<'_>)>::new();
+        let mut new_lanes = BTreeMap::new();
         let mut unexplained = BTreeMap::new();
         let mut stalls = Vec::new();
         for Waiting { lane, card, wait } in waits {
             match wait {
                 Wait::InFlight => {}
                 Wait::Held(hold) => {
+                    let cause = self.hold_cause(&hold.cause);
                     let (_, group) = held
-                        .entry(hold.cause.clone())
-                        .or_insert_with(|| (&hold.detail, Group::default()));
+                        .entry(cause.clone())
+                        .or_insert_with(|| (hold, Group::default()));
                     group.lanes.insert(lane);
                     group.cards.insert(card);
-                    new_lanes.insert((lane.to_ascii_lowercase(), hold.cause.clone()));
+                    new_lanes.insert((lane.to_ascii_lowercase(), cause.clone()), hold.release);
                 }
                 Wait::Unexplained => {
                     let key = card_key(lane, card);
@@ -185,17 +182,20 @@ impl Waits {
         }
         self.unexplained = unexplained;
         let mut holds = BTreeMap::new();
-        for (cause, (detail, group)) in held {
-            let detail = detail.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        for (cause, (hold, group)) in held {
+            let detail = hold
+                .detail
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" ");
             let lanes = group.lanes.into_iter().collect::<Vec<_>>();
             let changed = lanes.iter().any(|lane| {
-                !self
-                    .lanes
-                    .contains(&(lane.to_ascii_lowercase(), cause.clone()))
+                self.lanes.get(&(lane.to_ascii_lowercase(), cause.clone())) != Some(&hold.release)
             });
             let label = match &cause {
                 Cause::Weekly { account, .. } => account.as_str(),
-                Cause::SharedFault { operation, .. } => operation.label(),
+                Cause::SharedFault(operation) => operation.label(),
                 Cause::Ceiling { .. } | Cause::Fault { .. } => {
                     lanes.first().copied().unwrap_or_default()
                 }
@@ -220,6 +220,21 @@ impl Waits {
         self.holds = holds;
         self.lanes = new_lanes;
         stalls
+    }
+
+    fn hold_cause<'a>(&'a self, current: &'a Cause) -> &'a Cause {
+        let Cause::Weekly { account, reason } = current else {
+            return current;
+        };
+        // Use the first reset as the anchor for this hold. A sequence of
+        // small adjustments cannot move the same hold into the next week.
+        self.holds
+            .keys()
+            .find(|cause| {
+                matches!(cause, Cause::Weekly { account: previous, reason: since }
+                if account == previous && reason.continues(since))
+            })
+            .unwrap_or(current)
     }
 
     fn read_changes(&mut self, events: &types::Events) {
@@ -316,10 +331,11 @@ mod tests {
                 account: "codex".to_owned(),
                 reason: Weekly::Ceiling {
                     reset: None,
-                    refusal: String::new(),
+                    refusal: None,
                 },
             },
             detail: "weekly ceiling 95%".to_owned(),
+            release: None,
         };
         let mut messages = Vec::new();
         for elapsed in [0, AGE, AGE + 1, AGE * 2] {
@@ -474,7 +490,11 @@ mod tests {
         let mut waits = Waits::default();
         let start = Instant::now();
         let miss = Hold::fault("build", "paused\nby a recorded fault".to_owned());
-        let ceiling = Hold::ceiling("build", NonZeroUsize::MIN, false, 3600);
+        let ceiling = Hold::ceiling(
+            "build",
+            NonZeroUsize::MIN,
+            CeilingRelease::Waste { until: 3600 },
+        );
         let mut messages = Vec::new();
         for wait in [
             Wait::Held(&miss),

@@ -1853,6 +1853,111 @@ fn a_malformed_ceiling_holds_just_its_lane_until_repaired() {
 }
 
 #[test]
+fn an_unclaimed_launch_reserves_its_card_when_demand_reorders() {
+    let rig = Rig::new();
+    let at = rig.now;
+    let api = rig.basic(vec![]);
+    let passes = Cell::new(0);
+    let first = RefCell::new(None);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            passes.set(passes.get() + 1);
+            let lanes = match passes.get() {
+                1 => vec![lane("build", &["two"], 2, 0)],
+                2 => vec![lane("build", &["one", "two"], 2, 1)],
+                _ => vec![],
+            };
+            return (200, json!({"lanes": lanes}).to_string());
+        }
+        if req.path.ends_with("/starts") && first.borrow().is_none() {
+            first.replace(Some(req.json()["launch"].clone()));
+        }
+        if let Some(launch) = first.borrow().as_ref() {
+            if req.path == EVENTS {
+                let mut start = start_event(2, "build", at);
+                start["launch"] = launch.clone();
+                return (
+                    200,
+                    json!({"lineage": "l-1", "page": "all", "entries": [start]}).to_string(),
+                );
+            }
+            if req.path.ends_with("/claims") && req.json()["launch"] == *launch {
+                return (503, problem("store", "claim temporarily unavailable"));
+            }
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    let reported = calls(&api, "/asks", 1);
+    runner.stop();
+    assert_eq!(requests(&api, "/starts").len(), 2);
+    assert!(
+        reported[0].path.contains("/claim-one/"),
+        "{}",
+        reported[0].path
+    );
+}
+
+#[test]
+fn waste_and_pending_have_separate_expiries_and_resolution_is_said() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
+    let mut api = rig.basic(vec![lane("build", &["next"], 2, 0)]);
+    let waste = rig.now - 50 * 60;
+    let pending = rig.now - 60;
+    wasted_start(&mut api.events, "build", waste, 1);
+    let start = start_event(5, "build", pending);
+    api.events.push(start.clone());
+    let passes = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == EVENTS {
+            passes.set(passes.get() + 1);
+            if passes.get() > 1 {
+                let mut log = api.events.clone();
+                log.push(claim_event(
+                    6,
+                    "build",
+                    pending + 1,
+                    &start["launch"],
+                    "worker",
+                    1,
+                ));
+                let submit = json!({"verb": "submit", "card": "worker", "generation": 1,
+                    "revision": {"kind": "commit", "commit": api.base}, "adopts": []});
+                log.push(json!({"seq": 7, "at": pending + 2, "actor": "worker",
+                    "verb": "submit", "event": submit, "opened": []}));
+                return (
+                    200,
+                    json!({"lineage": "l-1", "page": "all", "entries": log}).to_string(),
+                );
+            }
+        }
+        if req.path == DEMAND && passes.get() == 0 {
+            return (
+                200,
+                json!({"lanes": [lane("build", &["worker", "next"], 2, 1)]}).to_string(),
+            );
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 3);
+    let stderr = text(&runner.stop()).1;
+    let holds: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("build held"))
+        .collect();
+    assert_eq!(holds.len(), 2, "{stderr}");
+    let waste = gauges::stamp(waste + 3600);
+    let pending = gauges::stamp(pending + 3600);
+    for detail in [&waste, &pending, "reservations"] {
+        assert!(holds[0].contains(detail), "{stderr}");
+    }
+    assert!(holds[1].contains(&format!("frees at {waste}")), "{stderr}");
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
 fn shared_read_and_configuration_faults_name_all_affected_lanes_once() {
     for operation in ["events", "board", "configuration"] {
         let rig = Rig::new();
@@ -1864,11 +1969,16 @@ fn shared_read_and_configuration_faults_name_all_affected_lanes_once() {
             lane("review", &["second"], 1, 0),
             lane("triage", &["third"], 1, 0),
         ]);
+        let failures = Cell::new(0);
         let api = StandIn::start(move |req, _| {
             if (operation == "events" && req.path == EVENTS)
                 || (operation == "board" && req.path == BOARD)
             {
-                return (503, problem("store", "shared read failed"));
+                failures.set(failures.get() + 1);
+                return (
+                    503,
+                    problem("store", &format!("shared read failed #{}", failures.get())),
+                );
             }
             api.answer(req)
         });

@@ -64,8 +64,11 @@ The reported reset must be within one hour of `until`. The earlier time ends the
 even during a pass. Delete the entry to withdraw authorization for the next pass. If the gauge
 supplies no reset, the loop holds starts at the ceiling.
 
-The loop logs holds when they begin or change reason. Hourly holds show when a slot
-becomes available. When an explained hold persists for more than a day of observed
+The loop logs holds when they begin or change reason. Hourly holds show when wasted
+starts expire and how long unresolved starts may reserve slots. The loop logs a
+new line if that timing changes. An observed weekly hold covers the account's
+lanes with claimable work, including lanes already at capacity. When an explained
+hold persists for more than a day of observed
 passes, the runner logs one owner notice for that cause with the affected cards. A card
 waiting for a start to claim does not file a stall. An unexplained wait observed for more
 than a day files the usual owner bug. Restarting the loop starts a new observation period.

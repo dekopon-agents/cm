@@ -819,6 +819,73 @@ fi
 }
 
 #[test]
+fn an_observed_weekly_hold_includes_full_lanes_and_respects_lane_faults() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("other", "codex-exec", "model-a", "high"),
+        ("paused", "codex-exec", "model-a", "high"),
+        ("pending", "codex-exec", "model-a", "high"),
+    ]);
+    rig.gauge("codex", 98.0, None);
+    let api = rig.basic(vec![
+        lane("build", &["full"], 0, 0),
+        lane("other", &["ready"], 1, 0),
+        lane("paused", &["fault"], 0, 0),
+        lane("pending", &["in-flight"], 1, 1),
+    ]);
+    let api = StandIn::start(move |req, _| {
+        if req.path == BOARD {
+            return (
+                200,
+                board(json!([{"lane": "paused", "paused": true}])).to_string(),
+            );
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    let holds = hold_lines(&stderr, "codex");
+    assert_eq!(holds.len(), 1, "{stderr}");
+    assert!(holds[0].ends_with("lanes build, other"), "{stderr}");
+    assert!(
+        stderr.contains("paused held (fault: lane is paused)"),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn changing_stderr_keeps_the_same_unread_gauge_hold() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "codexbar",
+        r#"if [ -f "$HOME/gauge-failed-once" ]; then
+    echo 'later: weekly service unavailable' >&2
+else
+    touch "$HOME/gauge-failed-once"
+    echo 'first: weekly service unavailable' >&2
+fi
+exit 1"#,
+    );
+    let api = rig
+        .basic(vec![lane("build", &["one", "two", "three"], 3, 0)])
+        .serve();
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    let holds = hold_lines(&stderr, "codex");
+    assert_eq!(holds.len(), 1, "{stderr}");
+    assert!(
+        holds[0].contains("first: weekly service unavailable"),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
 fn nonzero_exit_and_missing_weekly_number_are_held_and_read_again() {
     for (script, reason) in [
         ("exit 7", "exit status: 7"),

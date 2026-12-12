@@ -15,7 +15,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::history::{Budget, History};
 use super::wait::{Hold, SharedFault, Wait, Waiting, Waits};
-use super::{CEILING, LaneFault, Mode, candidates, last_fault, model};
+use super::{CEILING, CLAIM, LaneFault, Mode, last_fault, model};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -58,6 +58,7 @@ pub(super) async fn run(
     let mut interrupt = Interrupt::Listening(signal);
     let every = Duration::from_secs(every);
     let mut waits = Waits::default();
+    let mut launches = Launches::default();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
         if let Err(error) =
@@ -76,6 +77,7 @@ pub(super) async fn run(
             config,
             interrupt: &mut interrupt,
             waits: &mut waits,
+            launches: &mut launches,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
         if interrupt.wait(every.saturating_sub(began.elapsed())).await {
@@ -89,6 +91,7 @@ pub(super) struct Pass<'a> {
     config: Result<Config, Error>,
     interrupt: &'a mut Interrupt,
     waits: &'a mut Waits,
+    launches: &'a mut Launches,
 }
 
 struct Config {
@@ -113,35 +116,124 @@ impl Config {
     }
 }
 
+struct Launch {
+    lane: String,
+    card: String,
+    at: u64,
+}
+
+#[derive(Default)]
+struct Launches {
+    lineage: String,
+    pending: BTreeMap<String, Launch>,
+}
+
+impl Launches {
+    fn observe(&mut self, events: &types::Events, history: &History, now: u64) {
+        if self.lineage != events.lineage {
+            self.pending.clear();
+            self.lineage.clone_from(&events.lineage);
+        }
+        for event in &events.entries {
+            if event.verb == types::VerbWord::Start
+                && let Some(id) = &event.launch
+                && let Some(launch) = self.pending.get_mut(&id.to_ascii_lowercase())
+            {
+                launch.at = event.at;
+            }
+        }
+        self.pending
+            .retain(|id, launch| now.saturating_sub(launch.at) < CLAIM && !history.claimed(id));
+    }
+
+    fn decisions<'a>(
+        &self,
+        lanes: &'a [types::LaneDemand],
+        now: u64,
+        read: Option<(&History, &types::Events)>,
+    ) -> Vec<Decisions<'a>> {
+        lanes
+            .iter()
+            .filter(|lane| lane.capacity_left.is_some())
+            .map(|lane| self.decide(lane, now, read))
+            .collect()
+    }
+
+    fn decide<'a>(
+        &self,
+        row: &'a types::LaneDemand,
+        now: u64,
+        read: Option<(&History, &types::Events)>,
+    ) -> Decisions<'a> {
+        let mut known = BTreeMap::new();
+        let mut unknown = 0;
+        if let Some((history, events)) = read {
+            for event in history.unclaimed(&events.entries, &row.lane, now) {
+                match event
+                    .launch
+                    .as_ref()
+                    .and_then(|id| self.pending.get_key_value(&id.to_ascii_lowercase()))
+                {
+                    Some((id, launch)) => {
+                        known.insert(id, launch);
+                    }
+                    None => unknown += 1,
+                }
+            }
+        }
+        // The demand count can cover starts missing from an event snapshot.
+        // Use local targets for those when available, then fall back to card order.
+        let mut extra = (row.starts_pending as usize).saturating_sub(known.len() + unknown);
+        for (id, launch) in self.pending.iter().filter(|(_, launch)| {
+            same(&launch.lane, &row.lane) && now.saturating_sub(launch.at) < CLAIM
+        }) {
+            if extra == 0 {
+                break;
+            }
+            if let Entry::Vacant(entry) = known.entry(id) {
+                entry.insert(launch);
+                extra -= 1;
+            }
+        }
+        unknown += extra;
+        let mut room = (row.capacity_left.unwrap_or(0) as usize)
+            .saturating_sub(known.len().saturating_add(unknown));
+        let mut fallback = unknown;
+        let mut in_flight = BTreeSet::new();
+        let mut cards = Vec::new();
+        for card in &row.claimable {
+            if known.values().any(|start| same(&start.card, card)) {
+                in_flight.insert(card.as_str());
+            } else if fallback > 0 {
+                fallback -= 1;
+                in_flight.insert(card.as_str());
+            } else if room > 0 {
+                room -= 1;
+                cards.push(card.as_str());
+            }
+        }
+        Decisions {
+            row,
+            cards,
+            hold: None,
+            in_flight,
+        }
+    }
+}
+
 struct Decisions<'a> {
     row: &'a types::LaneDemand,
-    pending: usize,
+    cards: Vec<&'a str>,
     hold: Option<Hold>,
     in_flight: BTreeSet<&'a str>,
 }
 
-impl<'a> Decisions<'a> {
-    fn for_demand(
-        lanes: &'a [types::LaneDemand],
-        mut pending: impl FnMut(&types::LaneDemand) -> usize,
-    ) -> impl Iterator<Item = Self> {
-        lanes
-            .iter()
-            .filter(|row| row.capacity_left.is_some())
-            .map(move |row| Self {
-                row,
-                pending: pending(row),
-                hold: None,
-                in_flight: BTreeSet::new(),
-            })
-    }
-
+impl Decisions<'_> {
     fn waiting(&self) -> impl Iterator<Item = Waiting<'_>> {
-        let (pending, _) = candidates(self.row, self.pending);
-        self.row.claimable.iter().map(move |card| Waiting {
+        self.row.claimable.iter().map(|card| Waiting {
             lane: &self.row.lane,
             card,
-            wait: if self.in_flight.contains(card.as_str()) || pending.contains(card) {
+            wait: if self.in_flight.contains(card.as_str()) {
                 Wait::InFlight
             } else if let Some(hold) = &self.hold {
                 Wait::Held(hold)
@@ -154,7 +246,6 @@ impl<'a> Decisions<'a> {
 
 struct PlannedLane<'a, 'c, 'd> {
     name: &'a str,
-    cards: &'a [String],
     ready: Ready<'c>,
     until: Option<&'c ResetTime>,
     budget: Budget,
@@ -174,21 +265,17 @@ impl Pass<'_> {
 
     pub(super) fn events_unread(&mut self, lanes: &[types::LaneDemand], why: &str, now: u64) {
         let hold = Hold::shared_fault(SharedFault::Events, why.to_owned());
-        let waiting = lanes
-            .iter()
-            .filter(|lane| lane.capacity_left.is_some())
-            .flat_map(|lane| {
-                let (pending, _) = candidates(lane, lane.starts_pending as usize);
-                lane.claimable[pending.len()..].iter().map(|card| Waiting {
-                    lane: &lane.lane,
-                    card,
-                    wait: Wait::Held(&hold),
-                })
-            });
-        self.waits
-            .observe(waiting, None, Instant::now(), now, |line| {
-                eprintln!("{line}")
-            });
+        let mut decisions = self.launches.decisions(lanes, now, None);
+        for decision in &mut decisions {
+            decision.hold = Some(hold.clone());
+        }
+        self.waits.observe(
+            decisions.iter().flat_map(Decisions::waiting),
+            None,
+            Instant::now(),
+            now,
+            |line| eprintln!("{line}"),
+        );
     }
 
     pub(super) async fn work(
@@ -200,9 +287,10 @@ impl Pass<'_> {
         now: u64,
     ) -> Result<(), Error> {
         let mut history = History::read(&events.entries);
-        let mut decisions: Vec<_> =
-            Decisions::for_demand(lanes, |lane| history.pending(&events.entries, lane, now))
-                .collect();
+        self.launches.observe(events, &history, now);
+        let mut decisions = self
+            .launches
+            .decisions(lanes, now, Some((&history, events)));
 
         if !decisions.is_empty() {
             let board = async { call!(with(epoch, "read")?, get_board, epoch.as_str()) }.await;
@@ -280,7 +368,7 @@ impl Pass<'_> {
         faulted: &[LaneFault],
     ) {
         let mut planned = Vec::new();
-        for decision in decisions {
+        for decision in &mut *decisions {
             let row = decision.row;
             let lane = row.lane.as_str();
             if row.claimable.is_empty() {
@@ -313,8 +401,7 @@ impl Pass<'_> {
                     continue;
                 }
             };
-            let (_, cards) = candidates(row, decision.pending);
-            if cards.is_empty() {
+            if decision.cards.is_empty() {
                 continue;
             }
             history.resolve_leases(epoch, lane, events, now).await;
@@ -333,7 +420,6 @@ impl Pass<'_> {
             let until = config.push_through.get(&ready.account().to_string());
             planned.push(PlannedLane {
                 name: lane,
-                cards,
                 ready,
                 until,
                 budget,
@@ -360,7 +446,6 @@ impl Pass<'_> {
         for plan in planned {
             let PlannedLane {
                 name: lane,
-                cards,
                 ready,
                 until,
                 mut budget,
@@ -371,7 +456,7 @@ impl Pass<'_> {
                 decisions.hold = Some(Hold::fault(lane, format!("{account} has no weekly gauge")));
                 continue;
             };
-            for card in cards.iter().take(budget.slots()) {
+            for &card in decisions.cards.iter().take(budget.slots()) {
                 if self.interrupt.wait(Duration::ZERO).await {
                     return;
                 }
@@ -414,6 +499,14 @@ impl Pass<'_> {
                 {
                     budget.reserve(at);
                     decisions.in_flight.insert(card);
+                    self.launches.pending.insert(
+                        launch.as_str().to_owned(),
+                        Launch {
+                            lane: lane.to_owned(),
+                            card: card.to_owned(),
+                            at,
+                        },
+                    );
                 }
                 if let Err(error) = started {
                     eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
@@ -422,10 +515,38 @@ impl Pass<'_> {
                     break;
                 }
             }
-            if let Some(hold) = gauge.hold() {
-                decisions.hold = Some(hold.clone());
-            } else if decisions.hold.is_none() && decisions.in_flight.len() < cards.len() {
+            if gauge.hold().is_none()
+                && decisions.hold.is_none()
+                && decisions
+                    .cards
+                    .iter()
+                    .any(|card| !decisions.in_flight.contains(card))
+            {
                 decisions.hold = ceiling_hold(lane, budget);
+            }
+        }
+
+        if let Ok(config) = &self.config
+            && gauges.values().any(|gauge| gauge.hold().is_some())
+        {
+            for decision in decisions {
+                let lane = &decision.row.lane;
+                if decision.hold.is_some()
+                    || !model(decision.row)
+                    || decision.in_flight.len() == decision.row.claimable.len()
+                {
+                    continue;
+                }
+                let Some(row) = model_row(&config.table, lane) else {
+                    continue;
+                };
+                let profile = config.runner.lane(lane).and_then(|c| c.profile.as_deref());
+                match Account::for_harness(&row.kit.harness, profile) {
+                    Ok(account) => {
+                        decision.hold = gauges.get(&account).and_then(Gate::hold).cloned();
+                    }
+                    Err(error) => decision.hold = Some(Hold::fault(lane, error.to_string())),
+                }
             }
         }
     }
@@ -434,7 +555,7 @@ impl Pass<'_> {
 fn ceiling_hold(lane: &str, budget: Budget) -> Option<Hold> {
     budget
         .hold()
-        .map(|(limit, reserved, until)| Hold::ceiling(lane, limit, reserved, until))
+        .map(|(limit, release)| Hold::ceiling(lane, limit, release))
 }
 
 #[derive(Deserialize)]
@@ -733,17 +854,24 @@ struct Ready<'a> {
     direct: bool,
 }
 
+fn model_row<'a>(
+    table: &'a crate::lanes::Lanes,
+    lane: &str,
+) -> Option<&'a types::LaneRowModelLane> {
+    table.body.lanes.iter().find_map(|row| match row {
+        types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
+        _ => None,
+    })
+}
+
 impl<'a> Ready<'a> {
     fn lane(
         table: &crate::lanes::Lanes,
         settings: &'a Settings,
         lane: &str,
     ) -> Result<Self, Error> {
-        let row = table.body.lanes.iter().find_map(|row| match row {
-            types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
-            _ => None,
-        });
-        let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
+        let row = model_row(table, lane)
+            .ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
         let kit = &row.kit;
         let config = settings.lane(lane);
         let command = settings
@@ -973,6 +1101,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_launch_target_is_retained_until_claim_timeout_or_store_restore() {
+        use serde_json::json;
+
+        let now = CLAIM * 2;
+        let row = types::LaneDemand {
+            lane: "build".to_owned(),
+            claimable: vec!["first".to_owned(), "target".to_owned(), "next".to_owned()],
+            capacity_left: Some(3),
+            starts_pending: 0,
+            starts_unclaimed: 0,
+        };
+        let recorded_at = now - CLAIM + 1;
+        let start = |seq, launch| {
+            json!({"seq": seq, "at": recorded_at,
+            "actor": "run", "verb": "start", "lane": "build", "launch": launch})
+        };
+        let entries = [start(1, "local"), start(2, "manual")];
+        for condition in ["claim", "timeout", "restore"] {
+            let mut launches = Launches {
+                lineage: "original".to_owned(),
+                ..Launches::default()
+            };
+            launches.pending.insert(
+                "local".to_owned(),
+                Launch {
+                    lane: "BUILD".to_owned(),
+                    card: "Target".to_owned(),
+                    at: recorded_at - 2,
+                },
+            );
+            let mut events: types::Events = serde_json::from_value(
+                json!({"lineage": "original", "page": "all", "entries": entries}),
+            )
+            .unwrap();
+            let history = History::read(&events.entries);
+            launches.observe(&events, &history, now);
+            let decision = launches.decide(&row, now, Some((&history, &events)));
+            assert_eq!(decision.in_flight, BTreeSet::from(["first", "target"]));
+            assert_eq!(decision.cards, ["next"]);
+
+            let mut then = now;
+            match condition {
+                "claim" => events.entries.push(
+                    serde_json::from_value(json!({
+                        "seq": 3, "at": now, "actor": "worker", "verb": "claim",
+                        "event": {"verb": "claim", "lane": "build", "launch": "LOCAL"},
+                        "receipt": {"kind": "claimed", "card": "target", "generation": 1}
+                    }))
+                    .unwrap(),
+                ),
+                "timeout" => then += 1,
+                "restore" => {
+                    events.lineage = "restored".to_owned();
+                    events.entries.clear();
+                }
+                _ => unreachable!(),
+            }
+            let history = History::read(&events.entries);
+            launches.observe(&events, &history, then);
+            let decision = launches.decide(&row, then, Some((&history, &events)));
+            assert!(!decision.in_flight.contains("target"), "{condition}");
+            assert!(decision.cards.contains(&"target"), "{condition}");
+        }
+    }
+
+    #[test]
     fn a_claimable_ship_card_without_a_hold_is_due_after_a_day() {
         let lanes = [
             types::LaneDemand {
@@ -990,7 +1184,8 @@ mod tests {
                 starts_unclaimed: 0,
             },
         ];
-        let decisions: Vec<_> = Decisions::for_demand(&lanes, |_| 0).collect();
+        let launches = Launches::default();
+        let decisions = launches.decisions(&lanes, 0, None);
         let mut waits = Waits::default();
         let start = Instant::now();
         let mut sample = |elapsed| {
