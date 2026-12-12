@@ -197,6 +197,7 @@ struct Ready<'a> {
     logs: &'a Path,
     profile: Option<Profile<'a>>,
     command: Vec<String>,
+    direct: bool,
 }
 
 impl<'a> Ready<'a> {
@@ -242,15 +243,16 @@ impl<'a> Ready<'a> {
             Some(origin) if absolute_or_remote(origin) => Ok(origin),
             Some(_) => Err("origin must be an absolute path or a network address"),
         };
-        match (command, origin, worktrees, logs, profile, row.lane.adopts) {
-            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile), false) => Ok(Self {
+        match (command, origin, worktrees, logs, profile) {
+            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile)) => Ok(Self {
                 origin,
                 worktrees,
                 logs,
                 profile,
                 command: args.iter().map(|arg| fill(arg, kit)).collect(),
+                direct: row.lane.adopts,
             }),
-            (command, origin, worktrees, logs, profile, adopts) => {
+            (command, origin, worktrees, logs, profile) => {
                 let problems = [
                     command
                         .is_none()
@@ -261,7 +263,6 @@ impl<'a> Ready<'a> {
                         .then(|| "no worktrees in settings".to_owned()),
                     logs.is_none().then(|| "no logs in settings".to_owned()),
                     profile.err().map(|error| error.to_string()),
-                    adopts.then(|| "adopts = true requires a manual worker".to_owned()),
                 ];
                 Err(Error::Input(
                     problems
@@ -314,8 +315,12 @@ impl<'a> Ready<'a> {
         let tokens = tokens::root()?;
         let tokens = std::path::absolute(&tokens).map_err(|e| Error::io(&tokens, e))?;
         let mut command = tokio::process::Command::new(cm);
+        command.args(["--epoch", epoch.as_str(), "work"]);
+        if self.direct {
+            command.arg("--direct");
+        }
         command
-            .args(["--epoch", epoch.as_str(), "work", "--worktree"])
+            .arg("--worktree")
             .arg(clone)
             .args([
                 "--lane",

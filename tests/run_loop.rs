@@ -70,7 +70,7 @@ impl Rig {
     }
 
     fn configure(&self, lanes: &[(&str, &str, &str, &str)]) {
-        self.lane_table(lanes);
+        self.lane_table(lanes, &[]);
         let mut settings = default_harnesses();
         for (lane, ..) in lanes {
             let file = self.path(&format!("tokens/demo/{lane}.jwt"));
@@ -82,16 +82,17 @@ impl Rig {
         self.settings(&settings);
     }
 
-    fn lane_table(&self, lanes: &[(&str, &str, &str, &str)]) {
+    fn lane_table(&self, lanes: &[(&str, &str, &str, &str)], adopting: &[&str]) {
         let mut text = "[files]\n\"template/worker\" = \"recipes/worker.md\"\n".to_owned();
         for (lane, harness, model, effort) in lanes {
+            let adopts = adopting.contains(lane);
             text.push_str(&format!(
                 r#"
 [[lanes]]
 worker = "model"
 kit = {{ harness = "{harness}", model = "{model}", effort = "{effort}", recipe = {{ template = "worker", rules = [], skills = [] }} }}
 limits = {{ capacity = 10, lease = 3600, attempts = 3 }}
-lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = false }}
+lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {adopts} }}
 "#
             ));
         }
@@ -352,15 +353,7 @@ impl Api {
                     .insert(launch.to_owned());
                 json!({"lane": lane, "launch": launch})
             }
-            p if p.ends_with("/claims") => {
-                let card = req.json()["card"].as_str().unwrap().to_owned();
-                assert_eq!(req.json()["base"], self.base);
-                json!({"kind": "claimed", "repeated": false, "claim": format!("claim-{card}"),
-                    "card": card, "card_kind": "work", "generation": 1,
-                    "lease_until": 4_000_000_000u64, "packet": "Do the work.\n", "pins": [],
-                    "target": {"repository": "o/r", "branch": format!("card/demo/{card}"),
-                        "base": {"from": "client", "commit": self.base}}})
-            }
+            p if p.ends_with("/claims") => claimed(req, &self.base),
             p if p.ends_with("/asks") => {
                 let claim = p.split('/').nth(5).unwrap();
                 let card = claim.strip_prefix("claim-").unwrap();
@@ -383,6 +376,17 @@ impl Api {
         };
         (200, body.to_string())
     }
+}
+
+fn claimed(req: &Request, base: &str) -> Value {
+    let body = req.json();
+    let card = body["card"].as_str().unwrap();
+    assert_eq!(body["base"], base);
+    json!({"kind": "claimed", "repeated": false, "claim": format!("claim-{card}"),
+        "card": card, "card_kind": "work", "generation": 1,
+        "lease_until": 4_000_000_000u64, "packet": "Do the work.\n", "pins": [],
+        "target": {"repository": "o/r", "branch": format!("card/demo/{card}"),
+            "base": {"from": "client", "commit": base}}})
 }
 
 fn create(dir: &Path) {
@@ -458,6 +462,123 @@ fn a_counted_card_runs_cm_work_in_its_own_clone_with_the_lane_kit() {
             .canonicalize()
             .unwrap()
     );
+}
+
+#[test]
+fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
+    for granted in [true, false] {
+        let rig = Rig::new();
+        let mut files = vec![("source", "from the adopting origin\n")];
+        if granted {
+            files.push(DIRECT_GRANT);
+        }
+        let work = repository(&rig.path("direct"), &files);
+        let direct_base = sh(&work, &["rev-parse", "HEAD"]);
+        let direct_origin = rig.path("direct/origin.git");
+        let ordinary_origin = rig.path("origin.git");
+        let profile = rig.path("home/.claude-account");
+        create(&profile);
+        token(&rig.path("tokens"), "demo", "work", Some("adopting"));
+        rig.lane_table(
+            &[
+                ("adopting", "claude-print", "model-b", "low"),
+                ("build", "codex-exec", "model-a", "high"),
+            ],
+            &["adopting"],
+        );
+        rig.settings(
+            &[
+                default_harnesses(),
+                rig.lane_origin("adopting", &direct_origin, r#"profile = "account""#),
+                rig.lane_settings("build", ""),
+            ]
+            .concat(),
+        );
+        let api = rig.basic(vec![
+            lane("adopting", &["card-1"], 1, 0),
+            lane("build", &["card-2"], 1, 0),
+        ]);
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/adopting/claims") {
+                (200, claimed(req, &direct_base).to_string())
+            } else {
+                api.answer(req)
+            }
+        });
+        let runner = rig.run(&api, "60");
+        calls(&api, "/claim-card-2/asks", 1);
+        let out = runner.stop();
+        let (stdout, stderr) = text(&out);
+        assert!(stderr.is_empty(), "{stderr}");
+        let starts = requests(&api, "/starts");
+        assert_eq!(starts.len(), 2);
+        let direct_report = if granted { "asks" } else { "release" };
+        calls(&api, &format!("/claim-card-1/{direct_report}"), 1);
+        let claims = requests(&api, "/claims");
+        assert_eq!(claims.len(), 2);
+        let expected = [
+            ("adopting", "card-1", "account", direct_origin, true),
+            ("build", "card-2", "-", ordinary_origin, false),
+        ];
+        let mut lines = stdout.lines();
+        for ((lane, card, profile_name, origin, direct), start) in expected.into_iter().zip(starts)
+        {
+            assert!(start.path.ends_with(&format!("/{lane}/starts")));
+            let started = start.json();
+            let launch = started["launch"].as_str().unwrap();
+            let claim = claims
+                .iter()
+                .find(|req| req.path.ends_with(&format!("/{lane}/claims")))
+                .unwrap()
+                .json();
+            assert_eq!(claim["launch"], launch);
+            assert_eq!(claim["card"], card);
+            let clone = rig.path(&format!("trees/{lane}/{launch}"));
+            let (fields, path) = lines.next().unwrap().split_once(" clone=").unwrap();
+            assert_eq!(
+                fields,
+                format!("lane={lane} launch={launch} card={card} profile={profile_name}")
+            );
+            assert_eq!(
+                Path::new(path).canonicalize().unwrap(),
+                clone.canonicalize().unwrap()
+            );
+            assert!(clone.join(".git").is_dir());
+            assert!(!clone.join(".git/objects/info/alternates").exists());
+            assert_eq!(
+                sh(&clone, &["remote", "get-url", "origin"]),
+                origin.to_str().unwrap()
+            );
+            if direct && !granted {
+                assert!(!clone.join(".cm/claim.json").exists());
+                assert!(!clone.join("packet-seen").exists());
+            } else {
+                let held: Value =
+                    serde_json::from_slice(&fs::read(clone.join(".cm/claim.json")).unwrap())
+                        .unwrap();
+                assert_eq!(held["direct"], direct);
+                if direct {
+                    let log =
+                        fs::read_to_string(rig.path(&format!("logs/{lane}/{launch}.log"))).unwrap();
+                    assert!(
+                        log.contains(&format!("kit=model-b low profile={}", profile.display())),
+                        "{log}"
+                    );
+                }
+            }
+        }
+        assert!(lines.next().is_none(), "{stdout}");
+        if !granted {
+            let releases = requests(&api, "/release");
+            assert_eq!(releases.len(), 1);
+            assert!(
+                releases[0].json()["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no file .cm-direct.toml")
+            );
+        }
+    }
 }
 
 #[test]
@@ -809,19 +930,8 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
         ("uncommanded", "claude-print", "model-a", "high"),
         ("unconfigured", "codex-exec", "model-a", "high"),
         ("relative", "codex-exec", "model-a", "high"),
-        ("adopting", "codex-exec", "model-a", "high"),
         ("build", "codex-exec", "model-a", "high"),
     ]);
-    let table = rig.path("lanes.toml");
-    let contents = fs::read_to_string(&table).unwrap();
-    fs::write(
-        &table,
-        contents.replace(
-            r#"name = "adopting", asks = 2, preflight = false, after = [], adopts = false"#,
-            r#"name = "adopting", asks = 2, preflight = false, after = [], adopts = true"#,
-        ),
-    )
-    .unwrap();
     create(&rig.path("home/.claude-example"));
     rig.settings(
         &[
@@ -830,7 +940,6 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
             rig.lane_settings("uncommanded", r#"profile = "example""#),
             "\n[lanes.unconfigured]\nlogs = \"logs/unconfigured\"\n".to_owned(),
             rig.lane_origin("relative", Path::new("./local:origin.git"), ""),
-            rig.lane_settings("adopting", ""),
             rig.lane_settings("build", ""),
         ]
         .concat(),
@@ -842,7 +951,6 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
             lane("uncommanded", &["uncommanded-card"], 1, 0),
             lane("unconfigured", &["unconfigured-card"], 1, 0),
             lane("relative", &["relative-card"], 1, 0),
-            lane("adopting", &["adopting-card"], 1, 0),
             lane("build", &["card-1"], 1, 0),
         ])
         .serve();
@@ -856,7 +964,6 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
         "uncommanded: harness claude-print has no command",
         "unconfigured: no origin in settings, no worktrees in settings",
         "relative: origin must be an absolute path or a network address",
-        "adopting: adopts = true requires a manual worker",
     ] {
         assert!(stderr.contains(diagnosis), "{diagnosis}: {stderr}");
     }
@@ -897,7 +1004,7 @@ fn both_files_are_reread_for_the_next_pass() {
         ]
         .concat(),
     );
-    rig.lane_table(&[("build", "codex-exec", "model-b", "low")]);
+    rig.lane_table(&[("build", "codex-exec", "model-b", "low")], &[]);
     release.send(()).unwrap();
     calls(&api, "/asks", 3);
     runner.stop();

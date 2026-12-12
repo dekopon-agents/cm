@@ -21,8 +21,9 @@ runner with `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lane
 Each pass renews tokens due within six hours and rereads both configuration files. The lane
 table uses the same format as `cm epoch apply` and supplies each lane's harness, model and
 effort. The runner settings map each harness to its command and each lane to its repository
-and directories. Model lanes use either `codex-exec` or `claude-print`. Lanes with
-`adopts = true` require a manually started worker.
+and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
+`adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
+on the origin's `main` grants direct commits for the claim's target repository.
 
 ```toml
 [harnesses]
