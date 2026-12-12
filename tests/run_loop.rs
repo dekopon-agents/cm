@@ -5,6 +5,8 @@
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
+#[path = "run_loop/repositories.rs"]
+mod repositories;
 #[path = "run_loop/reviews.rs"]
 mod reviews;
 #[path = "run_loop/trace.rs"]
