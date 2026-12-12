@@ -72,15 +72,23 @@ The reported reset must be within one hour of `until`. The earlier time ends the
 even during a pass. Delete the entry to withdraw authorization for the next pass. If the gauge
 supplies no reset, the loop holds starts at the ceiling.
 
-With `[repositories]`, the worker claims without a base commit, then clones the origin
-mapped to the claim's target repository. It uses the lane's origin if the repository is
-unmapped or the claim has no target. If a preflight is claimed before cloning and has no
-target base, its verdict names the selected origin's main tip. If the API refuses the claim
-with `no_base`, the worker clones the lane's origin and retries under the same launch with
-its main tip. If that claim maps to a different origin, or if clone setup fails after claiming,
-the worker releases the claim before running the harness. If Git leaves a new launch
-directory, the worker can keep an unanswered release in `.cm/unsent.json` for
-`cm work --resend --worktree <clone>`, even if Git failed to check out files.
+With `[repositories]`, the worker claims without a base commit. For work and gate cards it
+clones the origin mapped to the claim's target repository, falling back to the lane's origin
+if the repository is unmapped or the claim has no target. If a preflight is claimed before
+cloning and has no target base, its verdict names the selected origin's main tip.
+
+A bug worker always starts at the lane origin's `main` tip. Publish child files in this
+worktree (`.`) and give `cm child --worktree .` a `--file` path in it. The bug result uses
+this worktree's `HEAD` by default. If the subject maps to a different origin, the worker
+also gets a clone of its default branch at `.cm/subject/` for reading. The launch prompt
+names both paths. A matching origin, an unmapped subject or no target means just one clone.
+
+If the API refuses the claim with `no_base`, the worker clones the lane's origin and retries
+under the same launch with its main tip. If the claim requires a different worktree origin
+or clone setup fails after claiming, the worker releases the claim before running the
+harness. If Git leaves a new launch directory, the worker can keep an unanswered release
+in `.cm/unsent.json` for `cm work --resend --worktree <clone>`, even if Git failed to check
+out files.
 
 Omit `[repositories]` to clone the lane's origin before claiming with its main tip. Workers
 fetch and push through the origin they cloned. Each worker uses an independent clone at

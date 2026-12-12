@@ -54,12 +54,22 @@ pub fn ran(
     dir: &Path,
     command: &[String],
     lease_until: Option<u64>,
+    subject: Option<&str>,
 ) -> Result<(Ran, Option<Usage>), Error> {
     let [program, args @ ..] = command else {
         return Err(Error::Input("no command to run".to_owned()));
     };
     let packet = dir.join(PACKET);
-    let packet = std::fs::read(&packet).map_err(|e| Error::io(&packet, e))?;
+    let mut packet = std::fs::read(&packet).map_err(|e| Error::io(&packet, e))?;
+    // Keep the saved packet byte-for-byte identical to the claim for retries.
+    if let Some(subject) = subject {
+        let paths = format!(
+            "\n\nPublish child files from the current worktree (`.`). Use `cm child --worktree .` \
+             with `--file` pointing to a file in this worktree. The bug result uses its HEAD. \
+             Read the subject repository at `{subject}/` (read-only).\n"
+        );
+        packet.extend_from_slice(paths.as_bytes());
+    }
     let failed = |command: &str, e: std::io::Error| Error::Tool {
         command: command.to_owned(),
         why: e.to_string(),

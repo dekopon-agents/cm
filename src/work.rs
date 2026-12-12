@@ -196,6 +196,23 @@ struct Unsent {
     report: Report,
 }
 
+/// The checkout may already contain a .cm symlink. Never follow it to save
+/// a report or clone a subject outside this worktree.
+fn ensure_cm_dir(dir: &Path) -> Result<(), Error> {
+    let cm = dir.join(".cm");
+    match std::fs::create_dir(&cm) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&cm).map_err(|e| Error::io(&cm, e))?;
+            if !meta.is_dir() {
+                return Err(Error::Input(format!("{} is not a directory", cm.display())));
+            }
+            Ok(())
+        }
+        Err(error) => Err(Error::io(&cm, error)),
+    }
+}
+
 impl Unsent {
     fn read(dir: &Path) -> Result<Self, Error> {
         let path = dir.join(worktree::UNSENT);
@@ -207,17 +224,7 @@ impl Unsent {
     /// Writes the report beside its place, then publishes the synced file without replacing
     /// a prior report. A partial write does not stop the folder from being used again.
     fn keep(&self, dir: &Path) -> Result<PathBuf, Error> {
-        let cm = dir.join(".cm");
-        match std::fs::create_dir(&cm) {
-            Ok(()) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let meta = std::fs::symlink_metadata(&cm).map_err(|e| Error::io(&cm, e))?;
-                if !meta.is_dir() {
-                    return Err(Error::Input(format!("{} is not a directory", cm.display())));
-                }
-            }
-            Err(error) => return Err(Error::io(&cm, error)),
-        }
+        ensure_cm_dir(dir)?;
         let path = dir.join(worktree::UNSENT);
         let part = path.with_extension(format!("json.cm-{}", std::process::id()));
         let text = serde_json::to_vec_pretty(self).map_err(|e| Error::Input(e.to_string()))?;
@@ -475,6 +482,27 @@ impl CloneOrigins {
             .get(&target.repository.to_ascii_lowercase())
             .map(String::as_str)
     }
+
+    fn subject<'a>(&'a self, file: &'a ClaimFile) -> Option<(&'a str, &'a str)> {
+        let target = file
+            .target
+            .as_ref()
+            .filter(|_| file.card_kind == CardKind::Bug)?;
+        let origin = self.mapped(target)?;
+        (origin != self.fallback).then_some((&target.repository, origin))
+    }
+}
+
+const SUBJECT: &str = ".cm/subject";
+
+fn clone_subject(dir: &Path, origin: &str) -> Result<(), Error> {
+    ensure_cm_dir(dir)?;
+    let path = dir.join(SUBJECT);
+    // Reserve a fresh directory even if the checkout supplied a link to an empty one.
+    std::fs::create_dir(&path).map_err(|e| Error::io(&path, e))?;
+    crate::git::clone_into(&path, origin)?;
+    // Git can report success with no checkout if the remote HEAD is missing.
+    crate::git::head(&path).map(drop)
 }
 
 struct ClaimRequest<'a> {
@@ -537,7 +565,11 @@ impl ClaimRequest<'_> {
         let Some(types::ClaimReply::Claimed(claimed)) = &reply else {
             return Ok((reply, None));
         };
-        let target = claimed.target.as_ref();
+        // A bug's target is the subject it reads. Its children go to the lane origin.
+        let target = claimed
+            .target
+            .as_ref()
+            .filter(|_| claimed.card_kind != CardKind::Bug);
         let mapped = target.and_then(|target| origins.mapped(target));
         let origin = mapped.unwrap_or(&origins.fallback);
         let clone_setup = |why| Error::CloneSetup {
@@ -739,6 +771,13 @@ async fn take(
             }
             if !laid {
                 worktree::check_out(dir, &file)?;
+                if let Some((repository, origin)) = origins.and_then(|o| o.subject(&file)) {
+                    clone_subject(dir, origin).map_err(|why| Error::CloneSetup {
+                        destination: format!("subject repository {repository}"),
+                        origin: worktree::uncredentialed(origin),
+                        why: Box::new(why),
+                    })?;
+                }
                 worktree::lay_out(dir, &file, packet)?;
             }
             Ok(())
@@ -1514,6 +1553,11 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let file = ClaimFile::held(&dir, &worker.launch)?;
     let lease_until = file.lease_until;
     let kind = file.card_kind;
+    let subject = worker
+        .clone_origins
+        .as_ref()
+        .and_then(|o| o.subject(&file))
+        .map(|_| SUBJECT);
     let note = worker
         .start_note
         .filter(|_| kind == CardKind::Work && same(&file.card, worker.card.as_str()));
@@ -1530,7 +1574,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             worker.card
         );
     }
-    let (ran, usage) = match harness::ran(&dir, &worker.command, lease_until) {
+    let (ran, usage) = match harness::ran(&dir, &worker.command, lease_until, subject) {
         Ok(ran) => ran,
         Err(error) => {
             let stop = Error::Input(format!("the worker's command did not run: {error}"));

@@ -46,7 +46,7 @@ fn claims_on_one_lane_select_their_origins_and_checkout_commits() {
     let x_base = sh(&x, &["rev-parse", "HEAD"]);
     let y_base = sh(&y, &["rev-parse", "HEAD"]);
     let x_tip = commit(&x, &[("source", "x updated\n")], "advance x");
-    let y_tip = commit(&y, &[("source", "y updated\n")], "advance y");
+    commit(&y, &[("source", "y updated\n")], "advance y");
     let x_origin = rig.path("x/origin.git");
     let y_origin = rig.path("y/origin.git");
     let fallback = rig.path("origin.git");
@@ -62,7 +62,7 @@ fn claims_on_one_lane_select_their_origins_and_checkout_commits() {
     settings(
         &rig,
         &format!(
-            "\"a/x\" = {x_origin:?}\n\"A/Y\" = {y_origin:?}\n\
+            "\"a/x\" = {x_origin:?}\n\"A/Y\" = {y_origin:?}\n\"a/cards\" = {fallback:?}\n\
              \"a/ssh\" = 'ssh://git@example.invalid/project.git'\n\
              \"a/scp\" = 'git@example.invalid:project.git'"
         ),
@@ -74,7 +74,7 @@ fn claims_on_one_lane_select_their_origins_and_checkout_commits() {
 set -e
 cat > packet-seen
 case "$(cat packet-seen)" in
-    review|preflight) printf '{"verdict":"accept","findings":[]}' ;;
+    review|ship|preflight) printf '{"verdict":"accept","findings":[]}' ;;
     bug) printf '{"result":"none"}' ;;
     work) printf '{"ask":"test worker finished"}' ;;
     *) exit 1 ;;
@@ -84,7 +84,8 @@ esac > .cm/result.json
     let cases = [
         ("review-x", "review", Some("A/X"), &x_origin, &x_base),
         ("review-y", "review", Some("a/y"), &y_origin, &y_base),
-        ("bug-y", "bug", Some("a/y"), &y_origin, &y_tip),
+        ("ship-x", "ship", Some("a/x"), &x_origin, &x_base),
+        ("same", "bug", Some("a/cards"), &fallback, &fallback_tip),
         ("preflight-x", "preflight", Some("a/x"), &x_origin, &x_tip),
         ("work-y", "work", Some("a/y"), &y_origin, &y_base),
         ("unmapped", "bug", Some("a/z"), &fallback, &fallback_tip),
@@ -101,7 +102,7 @@ esac > .cm/result.json
                 }
                 target
             });
-            let judged = (kind == "review").then_some(commit.as_str());
+            let judged = matches!(kind, "review" | "ship").then_some(commit.as_str());
             (card, reply(card, kind, target, judged))
         })
         .collect();
@@ -138,9 +139,9 @@ esac > .cm/result.json
             state.answer(req)
         }
     });
-    // Seven cards on one lane need a second pass because of the hourly start ceiling.
+    // More than six cards need a second pass because of the hourly start ceiling.
     let runner = rig.run(&api, "1");
-    let results = calls(&api, "/result", 6);
+    let results = calls(&api, "/result", cases.len() - 1);
     assert_eq!(calls(&api, "/asks", 1).len(), 1);
     runner.stop();
     assert!(requests(&api, "/release").is_empty());
@@ -160,6 +161,7 @@ esac > .cm/result.json
                 .any(|start| start.json()["launch"] == claim["launch"])
         );
         let clone = clone_path(&trees, &claim);
+        assert!(!clone.join(".cm/subject").exists(), "{card}");
         assert_eq!(
             sh(&clone, &["remote", "get-url", "origin"]),
             origin.to_str().unwrap()
@@ -195,6 +197,100 @@ esac > .cm/result.json
             }
         }
     }
+}
+
+#[test]
+fn a_bug_worker_reads_the_subject_default_branch_and_publishes_from_its_worktree() {
+    let rig = Rig::new();
+    let subject = rig.path("subject/origin.git");
+    repository(&rig.path("subject"), &[("source", "subject\n")]);
+    sh(&subject, &["branch", "-m", "trunk"]);
+    let publisher = rig.path("origin.git");
+    settings(&rig, &format!("\"a/cm\" = {subject:?}"));
+    let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+    let base = state.base.clone();
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            return (
+                200,
+                reply("bug", "bug", Some(target("bug", "A/CM")), None).to_string(),
+            );
+        }
+        if req.path.ends_with("/claim-bug/children/child") {
+            let receipt = json!({"kind": "created", "card": "child"});
+            return (
+                200,
+                json!({"repeated": false, "receipt": receipt, "opened": []}).to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+set -e
+cat > packet-seen
+printf 'child\n' > child.md
+git add child.md
+git -c user.name=t -c user.email=t@example.invalid commit -qm child
+git push -q origin HEAD:main
+"$CM_TEST_CM" child --worktree . --launch "${PWD##*/}" --on build --file child.md --at HEAD
+printf '{"result":"resume"}' > .cm/result.json
+"#,
+    );
+    let mut command = rig.cmd(&api);
+    command.env("CM_TEST_CM", env!("CARGO_BIN_EXE_cm"));
+    let runner = rig.run_with(command, "60");
+    let report = until(|| {
+        requests(&api, "/result")
+            .pop()
+            .or_else(|| requests(&api, "/release").pop())
+    });
+    runner.stop();
+    assert!(report.path.ends_with("/result"), "{}", report.json());
+    let claim = requests(&api, "/claims")[0].json();
+    let root = clone_path(&rig.path("trees/build"), &claim);
+    assert_eq!(
+        sh(&root, &["remote", "get-url", "origin"]),
+        publisher.to_str().unwrap()
+    );
+    let checkout = root.join(".cm/subject");
+    assert_eq!(
+        sh(&checkout, &["remote", "get-url", "origin"]),
+        subject.to_str().unwrap()
+    );
+    assert_eq!(sh(&checkout, &["branch", "--show-current"]), "trunk");
+    assert_eq!(
+        sh(&checkout, &["rev-parse", "HEAD"]),
+        sh(&subject, &["rev-parse", "trunk"])
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("source")).unwrap(),
+        "subject\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".cm/packet.md")).unwrap(),
+        "bug\n"
+    );
+    let prompt = fs::read_to_string(root.join("packet-seen")).unwrap();
+    for expected in [
+        "bug\n",
+        "--worktree .",
+        "--file",
+        ".cm/subject/",
+        "read-only",
+    ] {
+        assert!(prompt.contains(expected), "{prompt}");
+    }
+    let published = sh(&publisher, &["rev-parse", "main"]);
+    assert_eq!(sh(&root, &["rev-parse", "HEAD^"]), base);
+    assert!(sh(&root, &["branch", "--show-current"]).is_empty());
+    assert_eq!(sh(&root, &["rev-parse", "HEAD"]), published);
+    let child = requests(&api, "/claim-bug/children/child")[0].json();
+    assert_eq!(child["file"]["commit"], published);
+    assert_eq!(child["file"]["path"], "child.md");
+    assert_eq!(report.json()["revision"]["commit"], published);
 }
 
 #[test]
@@ -275,13 +371,32 @@ fn no_base_retries_the_same_launch_and_releases_a_base_from_the_wrong_origin() {
 fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
     for (case, expected) in [
         ("missing-origin", "does not exist"),
+        ("missing-head", "HEAD names no commit"),
+        ("linked-cm", ".cm is not a directory"),
+        ("linked-subject", "File exists"),
         ("lane-bug", "does not exist"),
         ("no-main", "couldn't find remote ref refs/heads/main"),
         ("not-ready", "holds a report that never reached the API"),
     ] {
         let rig = Rig::new();
         let origin = rig.path("mapped/origin.git");
+        let outside = rig.path("outside");
         match case {
+            "missing-head" => {
+                repository(&rig.path("mapped"), &[("source", "data\n")]);
+                sh(&origin, &["symbolic-ref", "HEAD", "refs/heads/missing"]);
+            }
+            "linked-cm" | "linked-subject" => {
+                repository(&rig.path("mapped"), &[("source", "data\n")]);
+                fs::create_dir(&outside).unwrap();
+                let mut link = rig.path("work/.cm");
+                if case == "linked-subject" {
+                    fs::create_dir(&link).unwrap();
+                    link.push("subject");
+                }
+                std::os::unix::fs::symlink(&outside, link).unwrap();
+                commit(&rig.path("work"), &[], "link subject outside the clone");
+            }
             "no-main" => {
                 repository(&rig.path("mapped"), &[("source", "no main\n")]);
                 sh(&origin, &["branch", "-m", "other"]);
@@ -291,12 +406,13 @@ fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
             }
             _ => {}
         }
-        let lane_bug = case == "lane-bug";
+        let lane_bug = matches!(case, "lane-bug" | "no-main" | "not-ready");
         if lane_bug {
             rig.settings(&format!(
-                "{}{}\n[repositories]\n",
+                "{}{}\n[repositories]\n\"a/x\" = {:?}\n",
                 default_harnesses(),
-                rig.lane_origin("build", &origin, "")
+                rig.lane_origin("build", &origin, ""),
+                rig.path("origin.git")
             ));
         } else {
             settings(&rig, &format!("\"a/x\" = {origin:?}"));
@@ -305,7 +421,7 @@ fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
         let api = StandIn::start(move |req, _| {
             if req.path.ends_with("/claims") {
                 assert!(req.json().get("base").is_none());
-                let target = (!lane_bug).then(|| target("bug", "a/x"));
+                let target = (case != "lane-bug").then(|| target("bug", "a/x"));
                 return (200, reply("bug", "bug", target, None).to_string());
             }
             state.answer(req)
@@ -323,6 +439,9 @@ fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
         let clone = clone_path(&rig.path("trees/build"), &claims[0].json());
         assert!(!clone.join("packet-seen").exists());
         assert!(!clone.join(".cm/claim.json").exists());
+        if matches!(case, "linked-cm" | "linked-subject") {
+            assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+        }
         let reason = reason(&releases[0]);
         let destination = if lane_bug {
             "lane build"
@@ -339,6 +458,7 @@ fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
 fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
     for case in [
         "wrong-origin",
+        "missing-subject",
         "no-main",
         "failed-checkout",
         "prior-report",
@@ -381,7 +501,12 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
             _ => {}
         }
         settings(&rig, &format!("\"a/x\" = {origin:?}"));
-        let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+        let kind = if case == "missing-subject" {
+            "bug"
+        } else {
+            "work"
+        };
+        let state = rig.basic(vec![lane("build", &[kind], 1, 0)]);
         let trees = rig.path("trees/build");
         let protected = outside.clone();
         let api = StandIn::start(move |req, _| {
@@ -401,7 +526,7 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
                     }
                     _ => {}
                 }
-                let mut target = target("work", "a/x");
+                let mut target = target(kind, "a/x");
                 if case == "wrong-origin" {
                     if body.get("base").is_none() {
                         return (409, problem("no_base", "a work card needs a base"));
@@ -409,7 +534,7 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
                     assert_eq!(body["base"], state.base);
                     target["base"] = json!({"from": "client", "commit": state.base});
                 }
-                return (200, reply("work", "work", Some(target), None).to_string());
+                return (200, reply(kind, kind, Some(target), None).to_string());
             }
             if req.path.ends_with("/release") {
                 return if matches!(case, "wrong-origin" | "failed-checkout") {
@@ -495,7 +620,7 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
         }
         let kept: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(kept["signer"], "lane");
-        assert_eq!(kept["claim"], "claim-work");
+        assert_eq!(kept["claim"], format!("claim-{kind}"));
         assert_eq!(kept["launch"], claim["launch"]);
         assert_eq!(kept["report"]["body"], release.json());
         let ready = rig.basic(Vec::new()).serve();
@@ -522,7 +647,7 @@ fn clone_and_fetch_diagnostics_omit_userinfo_from_logs_and_release_reports() {
         let marker = "SYNTHETIC_USERINFO";
         let origin = rig.path("origin.git");
         settings(&rig, &format!("\"a/x\" = {origin:?}"));
-        let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+        let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
         let api = StandIn::start(move |req, _| {
             if req.path.starts_with("/remote.git/") {
                 return (401, String::new());
@@ -531,7 +656,7 @@ fn clone_and_fetch_diagnostics_omit_userinfo_from_logs_and_release_reports() {
                 assert!(req.json().get("base").is_none());
                 return (
                     200,
-                    reply("bug", "bug", Some(target("bug", "a/x")), None).to_string(),
+                    reply("work", "work", Some(target("work", "a/x")), None).to_string(),
                 );
             }
             if during_fetch && req.path.ends_with("/release") {
@@ -626,7 +751,8 @@ done
 #[test]
 fn an_interrupted_loop_leaves_its_worker_to_retry_a_claim_before_cloning() {
     let rig = Rig::new();
-    let origin = rig.path("origin.git");
+    repository(&rig.path("mapped"), &[("source", "subject\n")]);
+    let origin = rig.path("mapped/origin.git");
     settings(&rig, &format!("\"a/x\" = {origin:?}"));
     let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
     let (disconnect, first_reply) = mpsc::channel();
@@ -665,7 +791,9 @@ fn an_interrupted_loop_leaves_its_worker_to_retry_a_claim_before_cloning() {
     assert_eq!(claims.len(), 2);
     let claim = first_claim[0].json();
     assert_eq!(claim["launch"], starts[0].json()["launch"]);
-    assert!(clone_path(&trees, &claim).join("packet-seen").is_file());
+    let clone = clone_path(&trees, &claim);
+    assert!(clone.join("packet-seen").is_file());
+    assert!(clone.join(".cm/subject/.git").is_dir());
     assert!(requests(&api, "/release").is_empty());
 }
 
