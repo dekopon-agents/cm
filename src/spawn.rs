@@ -1,13 +1,16 @@
-//! Starts short-lived tools and owns their pipes and process groups until they finish.
+//! Starts cm's tools, supervised harnesses and detached workers.
 
 use std::ffi::OsString;
 use std::fmt;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
+
+use crate::error::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
@@ -96,31 +99,13 @@ impl Spec {
         self
     }
 
-    /// `shown` is the caller's command and arguments, with any credentials omitted.
     #[allow(
         clippy::disallowed_methods,
         reason = "construct commands at the process owner"
     )]
-    pub(crate) fn start(&self, shown: &str, mode: Mode<'_>) -> Result<Output, Failure> {
-        let Mode::Run {
-            class,
-            shorter,
-            stdin,
-        } = mode;
-        let bound = class.bound();
-        let effective = shorter.map_or(bound, |shorter| shorter.min(bound));
-        let limit = Limit::Run { class, effective };
+    fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
-        command
-            .args(&self.args)
-            .process_group(0)
-            .stdin(if stdin.is_some_and(|bytes| !bytes.is_empty()) {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.args(&self.args);
         if let Some(dir) = &self.dir {
             command.current_dir(dir);
         }
@@ -130,12 +115,201 @@ impl Spec {
                 None => command.env_remove(key),
             };
         }
+        command
+    }
+
+    /// `shown` is the caller's command and arguments, with any credentials omitted.
+    pub(crate) fn start(&self, shown: &str, mode: Mode<'_>) -> Result<Output, Failure> {
+        let Mode::Run {
+            class,
+            shorter,
+            stdin,
+        } = mode;
+        let bound = class.bound();
+        let effective = shorter.map_or(bound, |shorter| shorter.min(bound));
+        let limit = Limit::Run { class, effective };
+        let mut command = self.command();
+        command
+            .process_group(0)
+            .stdin(if stdin.is_some_and(|bytes| !bytes.is_empty()) {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let began = Instant::now();
         let mut child = command.spawn().map_err(|cause| Failure::CouldNotStart {
             command: shown.to_owned(),
             cause,
         })?;
         run(&mut child, shown, limit, stdin, began)
+    }
+
+    /// The loop may exit while the worker runs. Tokio reaps the child if the loop is still alive.
+    pub(crate) fn detached(&self, out: File, err: File) -> io::Result<()> {
+        let mut command = self.command();
+        command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err);
+        let mut command = tokio::process::Command::from(command);
+        drop(command.spawn()?);
+        Ok(())
+    }
+
+    pub(crate) fn supervised(&self, shown: &str) -> Result<Supervised, Error> {
+        let watch =
+            Watcher::start().map_err(|cause| tool_error("the process group's watcher", cause))?;
+        let mut command = self.command();
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let child = watch
+            .arm(&mut command)
+            .and_then(|()| command.spawn())
+            .map_err(|cause| tool_error(shown, cause))?;
+        Ok(Supervised { child, watch })
+    }
+}
+
+/// The watcher is the group leader. It announces readiness after installing its signal
+/// dispositions, then kills the group on EOF, including when the kernel closes cm's pipes.
+const WATCH: &str = "trap '' HUP INT TERM && printf R || exit 1; read -r x; kill -s KILL 0";
+
+struct Watcher(Child);
+
+impl Watcher {
+    fn start() -> io::Result<Self> {
+        let mut watch = Self(
+            Spec::new("/bin/sh")
+                .args(["-c", WATCH])
+                .command()
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        let mut ready = watch.0.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut byte = [0];
+        ready.read_exact(&mut byte)?;
+        if byte != *b"R" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "watcher readiness",
+            ));
+        }
+        Ok(watch)
+    }
+
+    #[allow(
+        unsafe_code,
+        reason = "authorize exec after joining the watched process group"
+    )]
+    fn arm(&self, command: &mut Command) -> io::Result<()> {
+        let hold = self.0.stdin.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        let hold = hold.as_raw_fd();
+        let owner = std::process::id() as libc::pid_t;
+        // SAFETY: std sets the process group before this hook. `hold` is open during
+        // spawn and close and getppid are async-signal-safe. The forked copy must close
+        // its writer so the watcher's read can see cm die even before exec.
+        unsafe {
+            command
+                .process_group(self.0.id() as libc::pid_t)
+                .pre_exec(move || {
+                    if libc::close(hold) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // The watcher may already have swept the group before this child joined.
+                    // Authorize only while cm is still the parent. After this check, the
+                    // watcher can reach the child in the group even while exec is pending.
+                    if libc::getppid() != owner {
+                        return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+                    }
+                    Ok(())
+                });
+        }
+        Ok(())
+    }
+
+    fn signal(&self, signal: Signal) {
+        if let Err(cause) = signal_group(&self.0, signal)
+            && cause.raw_os_error() != Some(libc::ESRCH)
+        {
+            eprintln!("cm work: {}", CleanupError::SentSignal { signal, cause });
+        }
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        // The unreaped watcher reserves the group ID. Kill the group before wait
+        // reaps it and closes the writer, including on a failed startup.
+        self.signal(Signal::Kill);
+        if let Err(cause) = self.0.wait() {
+            eprintln!("cm work: reaping the process group's watcher: {cause}");
+        }
+    }
+}
+
+pub(crate) struct Supervised {
+    child: Child,
+    watch: Watcher,
+}
+
+pub(crate) enum Ran {
+    Exited(ExitStatus),
+    Cut { cutoff: u64 },
+}
+
+impl Supervised {
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// A visible command exit wins over a coincident cutoff. Once cut, the watcher
+    /// stays armed through the grace even if the command exits before its descendants.
+    pub(crate) fn wait(self, shown: &str, cutoff: Option<u64>) -> Result<Ran, Error> {
+        let Self { mut child, watch } = self;
+        let observed = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Ran::Exited(status)),
+                Err(cause) => break Err(cause),
+                Ok(None) => {}
+            }
+            if let Some(cutoff) = cutoff.filter(|&cutoff| crate::tokens::now() >= cutoff) {
+                break Ok(Ran::Cut { cutoff });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        if matches!(observed, Ok(Ran::Cut { .. })) {
+            watch.signal(Signal::Term);
+            std::thread::sleep(GRACE);
+        }
+        drop(watch);
+        let reaped = child.wait();
+        match observed {
+            Ok(ran) => reaped
+                .map(|_| ran)
+                .map_err(|cause| tool_error(shown, cause)),
+            Err(cause) => {
+                if let Err(reap) = reaped {
+                    eprintln!("cm work: {}", CleanupError::Reaping(reap));
+                }
+                Err(tool_error(shown, cause))
+            }
+        }
+    }
+}
+
+fn tool_error(shown: &str, cause: io::Error) -> Error {
+    Error::Tool {
+        command: shown.to_owned(),
+        why: cause.to_string(),
     }
 }
 

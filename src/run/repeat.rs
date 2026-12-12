@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -18,7 +17,7 @@ use crate::error::Error;
 use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
-use crate::spawn::{Class, Mode as SpawnMode};
+use crate::spawn::{Class, Mode as SpawnMode, Spec};
 use crate::tokens;
 
 enum Interrupt {
@@ -482,10 +481,6 @@ impl<'a> Ready<'a> {
         }
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "spawn-supervised will move the detached cm work launch"
-    )]
     fn spawn(
         &self,
         epoch: &Id,
@@ -521,7 +516,7 @@ impl<'a> Ready<'a> {
             std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
         let tokens = tokens::root()?;
         let tokens = std::path::absolute(&tokens).map_err(|e| Error::io(&tokens, e))?;
-        let mut command = tokio::process::Command::new(cm);
+        let mut command = Spec::new(cm);
         command.args(["--epoch", epoch.as_str(), "work"]);
         if self.direct {
             command.arg("--direct");
@@ -546,23 +541,16 @@ impl<'a> Ready<'a> {
             .env("CM_TOKEN_DIR", tokens)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(stderr))
-            .process_group(0);
+            .env_remove("GIT_INDEX_FILE");
         if let Some(profile) = &self.profile {
             command.env("CLAUDE_CONFIG_DIR", &profile.path);
         } else {
             command.env_remove("CLAUDE_CONFIG_DIR");
         }
-        // Dropping Tokio's child handle leaves the process running and lets the runtime
-        // reap it if it exits while the loop is still alive. No task waits for a worker.
-        drop(command.spawn().map_err(|e| Error::Tool {
+        command.detached(log, stderr).map_err(|e| Error::Tool {
             command: "cm work".to_owned(),
             why: e.to_string(),
-        })?);
-        Ok(())
+        })
     }
 }
 

@@ -3,9 +3,7 @@
 //! schema laid out beside the packet describes it.
 
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
@@ -13,9 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
 use crate::error::Error;
+pub(crate) use crate::spawn::Ran;
+use crate::spawn::Spec;
 use crate::worktree::{PACKET, RESULT};
 
-/// How much of the lease is left when the command is killed: enough to report.
+/// How much of the lease is left at the cutoff: enough to stop the command and report.
 const LEFT: u64 = 10 * 60;
 
 /// How long, once the command has ended, its output may take to drain: a process that left
@@ -27,29 +27,11 @@ const DRAIN: Duration = Duration::from_secs(10);
 /// are passed through without being parsed.
 const LINE: usize = 16 * 1024 * 1024;
 
-/// The leader of the command's process group: it waits for its standard input to close, then
-/// kills the group, itself included. Only `cm work` holds that pipe's other end, so the group
-/// dies when `cm work` closes it, at the cutoff or the command's end, or when the kernel does,
-/// however `cm work` itself ends. It ignores the signals a terminal or a session sends, so
-/// only the pipe ends it. No signal handler is needed, and none could answer SIGKILL.
-const WATCH: &str = "trap '' HUP INT TERM; read -r x; kill -s KILL 0";
-
-/// How the worker's command ended.
-pub enum Ran {
-    Exited(ExitStatus),
-    /// Killed with ten minutes of the lease left.
-    Cut,
-}
-
 /// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
 /// input and its standard output passed through. With ten minutes of the lease left (none on
-/// a person's lane) the group is killed; once the command ends, whatever remains of the group
-/// is killed too. Returns how it ended and step 6's usage: the last line it printed that is a
-/// JSON object with usage counts from `codex exec --json` or `claude -p --output-format json`.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "spawn-supervised will move the harness launches"
-)]
+/// a person's lane) the group gets TERM and a grace period before KILL. When the command
+/// ends normally, any remaining group members are killed. Returns how it ended and step 6's
+/// usage: the last line it printed with counts from Codex or Claude's JSON output.
 pub fn ran(
     dir: &Path,
     command: &[String],
@@ -60,30 +42,11 @@ pub fn ran(
     };
     let packet = dir.join(PACKET);
     let packet = std::fs::read(&packet).map_err(|e| Error::io(&packet, e))?;
-    let failed = |command: &str, e: std::io::Error| Error::Tool {
-        command: command.to_owned(),
-        why: e.to_string(),
-    };
-    let mut watch = Command::new("/bin/sh")
-        .args(["-c", WATCH])
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| failed("the process group's watcher", e))?;
-    // The group lives while this is open: every way out of here closes it.
-    let hold = watch.stdin.take();
-    let group = i32::try_from(watch.id()).map_err(|e| Error::Input(e.to_string()))?;
-    let mut child = Command::new(program)
+    let mut child = Spec::new(program)
         .args(args)
         .current_dir(dir)
-        .process_group(group)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| failed(program, e))?;
-    if let Some(mut stdin) = child.stdin.take() {
+        .supervised(program)?;
+    if let Some(mut stdin) = child.take_stdin() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&packet);
         });
@@ -105,7 +68,7 @@ pub fn ran(
             }
         }
     });
-    let out = child.stdout.take();
+    let out = child.take_stdout();
     std::thread::spawn(move || {
         let Some(mut out) = out else { return };
         let keep_usage = |line: &[u8]| {
@@ -138,21 +101,8 @@ pub fn ran(
         }
         keep_usage(&line);
     });
-    let waited = |e| failed(program, e);
-    let ran = loop {
-        if let Some(status) = child.try_wait().map_err(&waited)? {
-            break Ran::Exited(status);
-        }
-        if lease_until.is_some_and(|end| crate::tokens::now() + LEFT >= end) {
-            break Ran::Cut;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    drop(hold);
-    let _ = watch.wait();
-    if let Ran::Cut = ran {
-        child.wait().map_err(&waited)?;
-    }
+    let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
+    let ran = child.wait(program, cutoff)?;
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
     let _ = written.recv_timeout(DRAIN);
     let last = heard.borrow().clone();

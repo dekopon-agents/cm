@@ -416,6 +416,135 @@ fn a_signal_exit_is_still_an_exit() {
 }
 
 #[test]
+fn a_visible_harness_exit_wins_at_an_expired_cutoff() {
+    let supervised = shell("exit 37").supervised("fixture shell").unwrap();
+    let began = Instant::now();
+    while peek(&supervised.child).unwrap().is_none() {
+        assert!(began.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(TICK);
+    }
+    assert!(matches!(
+        supervised.wait("fixture shell", Some(0)).unwrap(),
+        Ran::Exited(status) if status.code() == Some(37)
+    ));
+}
+
+/// Hold the forked command inside pre_exec. Suspending the watcher lets the start
+/// gate reject an orphan without relying on which process the scheduler runs first.
+#[test]
+fn cm_killed_before_authorization_cannot_start_the_harness() {
+    const TEST: &str = "spawn::tests::cm_killed_before_authorization_cannot_start_the_harness";
+    const MARKER: &str = "CM_TEST_HARNESS_MARKER";
+    if let Some(marker) = std::env::var_os(MARKER) {
+        let watch = Watcher::start().unwrap();
+        let mut command = shell("echo ran > \"$1\"")
+            .args([OsString::from("sh"), marker])
+            .command();
+        pause_before_authorization(&mut command, watch.0.id() as libc::pid_t);
+        watch.arm(&mut command).unwrap();
+        // The outer test kills this owner before the child's pre_exec can return.
+        panic!("owner survived: {:?}", command.spawn());
+    }
+
+    for _ in 0..16 {
+        let tree = Tree::new();
+        let marker = tree.path().join("ran");
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(MARKER, &marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = owner.stderr.as_mut().unwrap();
+        let mut ids = [0; size_of::<[libc::pid_t; 2]>()];
+        let got_ids = readable(ready.as_raw_fd()).and_then(|()| ready.read_exact(&mut ids));
+        if let Err(error) = got_ids {
+            owner.kill().unwrap();
+            owner.wait().unwrap();
+            panic!("the pre-exec gate did not close: {error}");
+        }
+        let (watcher, harness) = ids.split_at(size_of::<libc::pid_t>());
+        let watcher = libc::pid_t::from_ne_bytes(watcher.try_into().unwrap()).to_string();
+        let harness = libc::pid_t::from_ne_bytes(harness.try_into().unwrap()).to_string();
+        let mut gate = owner.stdin.take().unwrap();
+        owner.kill().unwrap();
+        let status = owner.wait().unwrap();
+        // A newly orphaned group can receive SIGCONT. Stop the watcher after
+        // reparenting while the pre-exec hook still holds the inherited writer.
+        let stopped = signal_fixture("STOP", &watcher);
+        let opened = gate.write_all(b"R");
+        let start = Instant::now();
+        while alive(&harness) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(TICK);
+        }
+        let exited_before_sweep = !alive(&harness);
+        let resumed = signal_fixture("CONT", &watcher);
+        let start = Instant::now();
+        while alive(&watcher) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(TICK);
+        }
+        let swept = !alive(&watcher) && !alive(&harness);
+        kill_if_alive(&watcher);
+        kill_if_alive(&harness);
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(stopped && resumed);
+        opened.unwrap();
+        assert!(exited_before_sweep, "the orphaned gate did not close");
+        assert!(!marker.exists(), "the harness ran after its owner died");
+        assert!(swept, "the watcher and its group did not exit");
+    }
+}
+
+fn signal_fixture(signal: &str, pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-s", signal, pid])
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[allow(
+    unsafe_code,
+    reason = "exercise the real pre-exec gate in a forked process"
+)]
+fn pause_before_authorization(command: &mut Command, watcher: libc::pid_t) {
+    // SAFETY: The hook uses only async-signal-safe operations on inherited pipes
+    // and stack buffers. The test owner supplies those pipes as fd 0 and 2.
+    unsafe {
+        command.pre_exec(move || {
+            let ids = [watcher, libc::getpid()];
+            let len = size_of_val(&ids);
+            if libc::write(2, ids.as_ptr().cast(), len) != len as isize {
+                return Err(io::Error::last_os_error());
+            }
+            readable(0)?;
+            let mut byte = 0u8;
+            if libc::read(0, (&raw mut byte).cast(), 1) != 1 || byte != b'R' {
+                return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[allow(unsafe_code, reason = "bound the test's pipe handshake on both sides")]
+fn readable(fd: libc::c_int) -> io::Result<()> {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll has one initialized descriptor and a finite timeout.
+    match unsafe { libc::poll(&mut poll, 1, 10_000) } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => Err(io::ErrorKind::TimedOut.into()),
+        _ => Ok(()),
+    }
+}
+
+#[test]
 fn a_timeout_is_a_tool_error() {
     let url = "https://fixture:example-password@example.invalid/repo";
     let shown = "git push https://example.invalid/repo";

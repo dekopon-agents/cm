@@ -1345,18 +1345,20 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     };
     let report = match harness::said(&dir, kind) {
         Outcome::Release(problem) => {
-            let ended = match ran {
+            let reason = match ran {
                 Ran::Exited(status) if !status.success() => {
-                    format!("the worker's command failed: {status}")
+                    format!("the worker's command failed: {status}, and {problem}")
                 }
-                Ran::Exited(status) => format!("the worker's command ended with {status}"),
-                Ran::Cut => {
-                    "the claim's lease had ten minutes left, so cm killed the worker's command"
-                        .to_owned()
+                Ran::Exited(status) => {
+                    format!("the worker's command ended with {status}, and {problem}")
                 }
+                Ran::Cut { cutoff } => format!(
+                    "the claim's lease had ten minutes left, so cm killed the worker's command, and {problem}. Command {:?} (cutoff at Unix timestamp {cutoff})",
+                    worker.command
+                ),
             };
             Ok(Report::Release {
-                body: closing(format!("{ended}, and {problem}")),
+                body: closing(reason),
             })
         }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),

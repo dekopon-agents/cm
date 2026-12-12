@@ -4,6 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 
 mod common;
+#[path = "work/supervision.rs"]
+mod supervision;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
