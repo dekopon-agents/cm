@@ -13,6 +13,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
+use super::wait::{self, Cause, Weekly};
+
 const CODEX_CEILING: f64 = 95.0;
 const CLAUDE_CEILING: f64 = 90.0;
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -364,7 +366,7 @@ enum State {
         reading: Result<Reading, Failure>,
         announced: bool,
     },
-    Held,
+    Held(wait::Hold),
 }
 
 impl Gate {
@@ -385,8 +387,11 @@ impl Gate {
         )
     }
 
-    pub(super) fn held(&self) -> bool {
-        matches!(self.0, State::Held)
+    pub(super) fn hold(&self) -> Option<&wait::Hold> {
+        match &self.0 {
+            State::Held(hold) => Some(hold),
+            _ => None,
+        }
     }
 
     pub(super) fn permission<'a>(
@@ -394,12 +399,11 @@ impl Gate {
         account: Account<'_>,
         until: Option<&'a ResetTime>,
         now: u64,
-        lanes: impl Iterator<Item = &'a str>,
     ) -> Permission<'a> {
         let reading = match &self.0 {
             State::BelowCeiling => return Permission::Start,
             State::AtCeiling { reading, .. } => reading,
-            State::Held => return Permission::Hold,
+            State::Held(_) => return Permission::Hold,
         };
         let reset = match reading {
             Ok(value) => value.reset.as_ref(),
@@ -415,14 +419,31 @@ impl Gate {
         let usage = match reading {
             Ok(value) => match &value.reset {
                 Ok(reset) => format!("{}% weekly, reset {reset}", value.used),
-                Err(_) => format!("{}% weekly", value.used),
+                Err(why) => format!("{}% weekly, {why}", value.used),
             },
             Err(error) => format!("weekly gauge unread: {error}"),
         };
-        let lanes = lanes.collect::<Vec<_>>().join(", ");
         let ceiling = account.ceiling();
-        eprintln!("cm run: {account} held ({usage}, ceiling {ceiling}%), lanes {lanes}{refusal}");
-        self.0 = State::Held;
+        self.0 = State::Held(wait::Hold {
+            cause: Cause::Weekly {
+                account: account.to_string(),
+                reason: match reading {
+                    Ok(reading) => Weekly::Ceiling {
+                        reset: reading
+                            .reset
+                            .as_ref()
+                            .ok()
+                            .map(|reset| reset.instant.unix_timestamp()),
+                        refusal: refusal.clone(),
+                    },
+                    Err(error) => Weekly::Unread {
+                        failure: error.to_string(),
+                        refusal: refusal.clone(),
+                    },
+                },
+            },
+            detail: format!("{usage}, ceiling {ceiling}%{refusal}"),
+        });
         Permission::Hold
     }
 

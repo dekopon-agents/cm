@@ -3,9 +3,12 @@
 
 mod forge;
 mod gauge;
+mod history;
 mod repeat;
 mod ship;
+mod wait;
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use crate::Ctx;
@@ -14,6 +17,7 @@ use crate::error::Error;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::work::{self, Held, Report, Signer};
+use history::History;
 use ship::End;
 
 /// The one script lane 0.1.0 has.
@@ -26,9 +30,8 @@ const DEAD: usize = 3;
 /// service counts it.
 const CLAIM: u64 = 10 * 60;
 
-/// The most starts a model lane gets in an hour, counted from the starts the API recorded: the
-/// build plan's 6.
-const CEILING: usize = 6;
+/// Default hourly allowance for starts that end without a report.
+const CEILING: NonZeroUsize = NonZeroUsize::MIN.saturating_add(5);
 const HOUR: u64 = 60 * 60;
 
 /// How long a claimable card sits taken by nobody before it is a stall: a day, so a card that
@@ -56,7 +59,7 @@ pub struct RunArgs {
     /// Lane table file, in the same format as cm epoch apply.
     #[arg(long, requires = "loop")]
     lanes: Option<PathBuf>,
-    /// TOML runner settings file with harness commands and lane directories.
+    /// TOML runner settings with harness commands, lane directories and hourly ceilings.
     ///
     /// To allow starts past a weekly ceiling until the reset, set
     /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
@@ -110,23 +113,6 @@ impl Mode<'_> {
             Self::Loop(pass) => pass.interrupted().await,
         }
     }
-
-    async fn starts(
-        &mut self,
-        ctx: &Ctx,
-        epoch: &Id,
-        lanes: &[types::LaneDemand],
-        events: Option<&[types::Logged]>,
-        now: u64,
-    ) -> Result<(), Error> {
-        match self {
-            Self::Once { .. } => starts(ctx, lanes, events, now),
-            Self::Loop(pass) => {
-                pass.starts(ctx, epoch, lanes, events, now).await;
-                Ok(())
-            }
-        }
-    }
 }
 
 async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
@@ -160,7 +146,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
                     None
                 )
             };
-            read.await.map(|e| e.entries).map_err(|e| e.to_string())
+            read.await.map_err(|e| e.to_string())
         }
         None => Err("the demand could not be read".to_owned()),
     };
@@ -169,38 +155,47 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     let mut faulted: Vec<String> = Vec::new();
     match (&demand, &events) {
         (None, _) => {
+            if let Mode::Loop(pass) = &mut mode {
+                pass.unread();
+            }
             fail("faults", unread(&"the demand could not be read".to_owned()));
             fail("stalls", unread(&"the demand could not be read".to_owned()));
         }
-        (Some(_), Err(why)) => {
-            if matches!(mode, Mode::Once { .. }) {
-                starts(ctx, lanes, None, now)?;
+        (Some(_), Err(why)) => match &mut mode {
+            Mode::Once { .. } => {
+                starts(ctx, epoch, lanes, None, now).await?;
+                fail("demand", unread(why));
+                fail("faults", unread(why));
+                fail("stalls", unread(why));
             }
-            fail("demand", unread(why));
-            if mode.interrupted().await {
-                return Ok(());
+            Mode::Loop(pass) => {
+                let why = unread(why);
+                if pass.interrupted().await {
+                    fail("demand", why);
+                    return Ok(());
+                }
+                pass.events_unread(lanes, &why.to_string(), now);
             }
-            fail("faults", unread(why));
-            fail("stalls", unread(why));
-        }
-        (Some(_), Ok(events)) => {
-            if mode.interrupted().await {
-                return Ok(());
+        },
+        (Some(_), Ok(events)) => match &mut mode {
+            Mode::Once { .. } => {
+                starts(ctx, epoch, lanes, Some(events), now).await?;
+                if let Err(error) =
+                    faults(ctx, epoch, lanes, &events.entries, now, &mut faulted).await
+                {
+                    fail("faults", error);
+                }
+                if let Err(error) = stalls(ctx, epoch, lanes, &events.entries, &faulted, now).await
+                {
+                    fail("stalls", error);
+                }
             }
-            mode.starts(ctx, epoch, lanes, Some(events), now).await?;
-            if mode.interrupted().await {
-                return Ok(());
+            Mode::Loop(pass) => {
+                if let Err(error) = pass.work(ctx, epoch, lanes, events, now).await {
+                    fail("stalls", error);
+                }
             }
-            if let Err(error) = faults(ctx, epoch, lanes, events, now, &mut faulted).await {
-                fail("faults", error);
-            }
-            if mode.interrupted().await {
-                return Ok(());
-            }
-            if let Err(error) = stalls(ctx, epoch, lanes, events, &faulted, now).await {
-                fail("stalls", error);
-            }
-        }
+        },
     }
     if mode.interrupted().await {
         return Ok(());
@@ -250,41 +245,44 @@ fn started_on<'a>(
     })
 }
 
-/// Per model lane, how many workers to start and for which cards: the smaller of the
-/// claimable cards and the capacity left, less the starts not yet claimed, and never past the
-/// hourly ceiling less the lane's starts of the last hour. With no events read it is 0. A
-/// person's lane has no capacity, and the script lane is the pass's own.
-fn wanted<'a>(
-    lane: &'a types::LaneDemand,
-    events: Option<&[types::Logged]>,
-    now: u64,
-) -> Option<&'a [String]> {
-    let left = lane.capacity_left.filter(|_| !same(&lane.lane, SHIP))?;
-    let hour = events.map_or(CEILING, |events| {
-        started_on(events, &lane.lane)
-            .filter(|e| now.saturating_sub(e.at) < HOUR)
-            .count()
-    });
+fn model(lane: &types::LaneDemand) -> bool {
+    lane.capacity_left.is_some() && !same(&lane.lane, SHIP)
+}
+
+/// Starts without a named claim can take any of the cards at the front of demand.
+fn candidates(lane: &types::LaneDemand, pending: usize) -> (&[String], &[String]) {
     let wanted = lane
         .claimable
         .len()
-        .min(usize::try_from(left).unwrap_or(usize::MAX));
-    let pending = usize::try_from(lane.starts_pending)
-        .unwrap_or(usize::MAX)
-        .min(wanted);
-    let count = (wanted - pending).min(CEILING.saturating_sub(hour));
-    Some(&lane.claimable[pending..pending + count])
+        .min(lane.capacity_left.unwrap_or(0) as usize);
+    let pending = pending.min(lane.claimable.len());
+    (
+        &lane.claimable[..pending],
+        &lane.claimable[pending..wanted.max(pending)],
+    )
 }
 
-fn starts(
+async fn starts(
     ctx: &Ctx,
+    epoch: &Id,
     lanes: &[types::LaneDemand],
-    events: Option<&[types::Logged]>,
+    events: Option<&types::Events>,
     now: u64,
 ) -> Result<(), Error> {
-    for lane in lanes {
-        let Some(cards) = wanted(lane, events, now) else {
-            continue;
+    let mut history = events.map(|events| History::read(&events.entries));
+    for lane in lanes.iter().filter(|lane| model(lane)) {
+        let cards = match (events, &mut history) {
+            (Some(events), Some(history)) => {
+                let (_, cards) = candidates(lane, history.pending(&events.entries, lane, now));
+                if !cards.is_empty() {
+                    history.resolve_leases(epoch, &lane.lane, events, now).await;
+                }
+                let slots = history
+                    .budget(&events.entries, &lane.lane, now, CEILING)
+                    .slots();
+                &cards[..cards.len().min(slots)]
+            }
+            _ => &[][..],
         };
         let row = serde_json::json!({"lane": lane.lane, "start": cards.len(), "cards": cards});
         ctx.show(&row, || {
@@ -323,6 +321,10 @@ fn alone<T>(what: &str, sent: Result<T, Error>) -> Result<Option<T>, Error> {
     }
 }
 
+fn fault_reason(lane: &str) -> String {
+    format!("{DEAD} starts in a row on {lane} made no claim within ten minutes")
+}
+
 /// Duty 3, from the events alone: after the lane's newest fault, its starts newest first. A
 /// start whose launch made a claim ends the walk; one under ten minutes old neither counts
 /// nor ends it. Three counted pause the lane with a fault, so the three the last fault
@@ -343,6 +345,9 @@ async fn faults(
         })
         .collect();
     for lane in lanes.iter().filter(|l| l.capacity_left.is_some()) {
+        if faulted.iter().any(|name| same(name, &lane.lane)) {
+            continue;
+        }
         let since = events.iter().rposition(|e| match &e.event {
             Some(types::EventView::FileView(file)) => matches!(&file.filing,
                 types::FilingView::FaultFiling(f) if same(&f.lane, &lane.lane)),
@@ -361,11 +366,9 @@ async fn faults(
             continue;
         }
         let body = types::Reason {
-            reason: format!(
-                "{DEAD} starts in a row on {} made no claim within ten minutes",
-                lane.lane
-            ),
+            reason: fault_reason(&lane.lane),
         };
+        faulted.push(lane.lane.clone());
         let sent = call!(
             with(epoch, "run")?,
             report_fault,
@@ -375,7 +378,6 @@ async fn faults(
         );
         if let Some(written) = alone(&format!("the fault on {}", lane.lane), sent)? {
             ctx.answer(&written)?;
-            faulted.push(lane.lane.clone());
         }
     }
     Ok(())
@@ -396,8 +398,7 @@ async fn stalls(
     faulted: &[String],
     now: u64,
 ) -> Result<(), Error> {
-    let written = events.iter().filter(|e| e.verb != types::VerbWord::Start);
-    let newest = written.map(|e| e.at).max().unwrap_or(0);
+    let newest = wait::newest_write(events);
     if now.saturating_sub(newest) <= AGE {
         return Ok(());
     }
@@ -411,8 +412,10 @@ async fn stalls(
     let worked = lanes
         .iter()
         .filter(|l| l.capacity_left.is_some() && !faulted.iter().any(|f| same(f, &l.lane)));
+    let history = History::read(events);
     for lane in worked {
-        for card in &lane.claimable {
+        let (pending, _) = candidates(lane, history.pending(events, lane, now));
+        for card in &lane.claimable[pending.len()..] {
             let mut since = newest;
             if held.iter().any(|h| same(h, card)) {
                 let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card);
@@ -431,27 +434,40 @@ async fn stalls(
             if now.saturating_sub(since) <= AGE {
                 continue;
             }
-            let body = types::StallBody {
-                card: card.clone(),
-                reason: format!(
-                    "{card} has sat claimable on {}, taken by nobody, since {}, past the age limit of a day",
-                    lane.lane,
-                    stamp(since)
-                ),
-            };
-            let sent = call!(
-                with(epoch, "run")?,
-                report_stall,
-                epoch.as_str(),
-                &lane.lane,
-                &body
-            );
-            if let Some(written) = alone(&format!("the stall of {card}"), sent)? {
-                ctx.answer(&written)?;
-            }
+            file_stall(ctx, epoch, &lane.lane, card, since).await?;
         }
     }
     Ok(())
+}
+
+async fn file_stall(
+    ctx: &Ctx,
+    epoch: &Id,
+    lane: &str,
+    card: &str,
+    since: u64,
+) -> Result<bool, Error> {
+    let body = types::StallBody {
+        card: card.to_owned(),
+        reason: format!(
+            "{card} has sat claimable on {lane}, taken by nobody, since {}, past the age limit of a day",
+            stamp(since)
+        ),
+    };
+    let sent = call!(
+        with(epoch, "run")?,
+        report_stall,
+        epoch.as_str(),
+        lane,
+        &body
+    );
+    match alone(&format!("the stall of {card}"), sent)? {
+        Some(written) => {
+            ctx.answer(&written)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 /// Duty 6: the daily copy, when the newest is older than a day or there is none.

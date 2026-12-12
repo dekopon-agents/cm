@@ -19,6 +19,7 @@ use common::*;
 use serde_json::{Value, json};
 
 const DEMAND: &str = "/v1/epochs/demo/demand";
+const BOARD: &str = "/v1/epochs/demo/board";
 const EVENTS: &str = "/v1/epochs/demo/events";
 const WAIT: Duration = Duration::from_secs(30);
 const CODEXBAR: &str = r#"
@@ -323,6 +324,13 @@ fn lane(name: &str, cards: &[&str], room: u32, pending: u32) -> Value {
         "starts_unclaimed": 0})
 }
 
+fn board(lanes: Value) -> Value {
+    let cost =
+        json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "unknown": 0});
+    json!({"cards": [], "lanes": lanes, "costs": {"work": cost, "preflight": cost,
+        "gate": cost, "triage": cost, "waste": cost}, "forces": 0, "preflight_rejections": 0})
+}
+
 struct Api {
     demand: Value,
     events: Vec<Value>,
@@ -354,6 +362,7 @@ impl Api {
                 }
                 demand
             }
+            BOARD => board(json!([])),
             EVENTS => json!({"lineage": "l-1", "page": "all", "entries": self.events}),
             "/health" => {
                 let mut health: Value = serde_json::from_str(HEALTH).unwrap();
@@ -776,8 +785,44 @@ fn start_event(seq: u64, lane: &str, at: u64) -> Value {
         "lane": lane, "launch": format!("old-{seq}")})
 }
 
+fn claim_event(
+    seq: u64,
+    lane: &str,
+    at: u64,
+    launch: &Value,
+    card: &str,
+    generation: u64,
+) -> Value {
+    json!({"seq": seq, "at": at, "actor": "test", "verb": "claim",
+        "event": {"verb": "claim", "lane": lane, "launch": launch},
+        "receipt": {"kind": "claimed", "card": card, "generation": generation}, "opened": []})
+}
+
+fn release_event(seq: u64, at: u64, card: &str, generation: u64) -> Value {
+    json!({"seq": seq, "at": at, "actor": "test", "verb": "release",
+        "event": {"verb": "release", "card": card, "generation": generation, "reason": "empty"},
+        "receipt": {"kind": "released", "card": card}, "opened": []})
+}
+
+fn prior_start(events: &mut Vec<Value>, lane: &str, at: u64, card: &str, generation: u64) {
+    let seq = events.len() as u64 + 1;
+    let start = start_event(seq, lane, at);
+    let claim = claim_event(seq + 1, lane, at + 1, &start["launch"], card, generation);
+    events.extend([start, claim]);
+}
+
+fn wasted_start(events: &mut Vec<Value>, lane: &str, at: u64, generation: u64) {
+    prior_start(events, lane, at, "old", generation);
+    events.push(release_event(
+        events.len() as u64 + 1,
+        at + 2,
+        "OLD",
+        generation,
+    ));
+}
+
 #[test]
-fn capacity_pending_starts_and_the_hourly_ceiling_bound_launches() {
+fn capacity_pending_starts_and_wasted_starts_bound_launches() {
     let rig = Rig::new();
     rig.configure(&[
         ("room", "codex-exec", "model-a", "high"),
@@ -793,19 +838,52 @@ fn capacity_pending_starts_and_the_hourly_ceiling_bound_launches() {
         lane("ceiling", &["at-ceiling"], 8, 0),
         lane("over", &["over-ceiling"], 8, 0),
     ]);
-    let mut seq = 2;
+    wasted_start(&mut api.events, "hour", rig.now - 3600, 1);
+    let mut generation = 2;
     for (name, count) in [("HOUR", 5), ("ceiling", 6), ("over", 7)] {
-        for _ in 0..count {
-            api.events.push(start_event(seq, name, rig.now - 60));
-            seq += 1;
+        for offset in 0..count {
+            wasted_start(
+                &mut api.events,
+                name,
+                rig.now - 120 + offset * 3,
+                generation,
+            );
+            generation += 1;
         }
     }
-    // A start at the hour boundary is out, but the five starts above are in.
-    api.events.push(start_event(seq, "hour", rig.now - 3600));
-    let api = api.serve();
-    let runner = rig.run(&api, "60");
+    let began = rig.now;
+    let api = StandIn::start(move |req, _| {
+        let (status, body) = api.answer(req);
+        if req.path == DEMAND && !api.starts.borrow().is_empty() {
+            let mut demand: Value = serde_json::from_str(&body).unwrap();
+            demand["lanes"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|lane| lane["lane"] != "room");
+            return (status, demand.to_string());
+        }
+        if req.path == EVENTS {
+            // By the next snapshot the start on hour released its card.
+            let launched = api.starts.borrow();
+            if let Some(launch) = launched.get("hour").and_then(|ids| ids.first()) {
+                let mut log: Value = serde_json::from_str(&body).unwrap();
+                let events = log["entries"].as_array_mut().unwrap();
+                let seq = events.len() as u64 + 1;
+                events.extend([
+                    json!({"seq": seq, "at": began, "actor": "run", "verb": "start",
+                        "lane": "hour", "launch": launch}),
+                    claim_event(seq + 1, "hour", began, &json!(launch), "card-2", 1),
+                    release_event(seq + 2, began, "card-2", 1),
+                ]);
+                return (status, log.to_string());
+            }
+        }
+        (status, body)
+    });
+    let runner = rig.run(&api, "1");
     calls(&api, "/asks", 2);
-    runner.stop();
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 2);
     assert!(starts[0].path.ends_with("/room/starts"));
@@ -816,23 +894,34 @@ fn capacity_pending_starts_and_the_hourly_ceiling_bound_launches() {
         .collect();
     cards.sort();
     assert_eq!(cards, ["card-1", "card-2"]);
+    for (lane, frees) in [
+        ("ceiling", rig.now - 120 + 3600),
+        ("over", rig.now - 117 + 3600),
+    ] {
+        let lines: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains(&format!("{lane} held (hourly ceiling 6 wasted starts")))
+            .collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        let frees = gauges::stamp(frees);
+        assert!(lines[0].contains(&format!("frees at {frees}")), "{stderr}");
+    }
 }
 
 #[test]
-fn aged_unclaimed_starts_are_counted_for_the_hour_and_eligible_for_faults() {
+fn missed_claims_file_a_fault_before_another_start() {
     let rig = Rig::new();
-    let mut api = rig.basic(vec![lane("build", &["card-1", "over-hour"], 2, 0)]);
-    api.demand["lanes"][0]["starts_unclaimed"] = json!(5);
-    for seq in 2..7 {
+    let mut api = rig.basic(vec![lane("build", &["card-1"], 2, 0)]);
+    api.demand["lanes"][0]["starts_unclaimed"] = json!(3);
+    for seq in 2..5 {
         api.events.push(start_event(seq, "build", rig.now - 600));
     }
     let api = api.serve();
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
-    calls(&api, "/asks", 1);
-    runner.stop();
-    assert_eq!(requests(&api, "/starts").len(), 1);
-    assert_eq!(requests(&api, "/claims")[0].json()["card"], "card-1");
+    let stderr = text(&runner.stop()).1;
+    assert!(stderr.contains("build held (fault:"), "{stderr}");
+    assert!(requests(&api, "/starts").is_empty());
     let faults = requests(&api, "/faults");
     assert_eq!(faults.len(), 1);
     assert!(
@@ -890,19 +979,19 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
     let out = runner.stop();
     let (stdout, stderr) = text(&out);
     assert!(
-        stderr.contains("unconfigured: no Claude profile in settings"),
+        stderr.contains("unconfigured held (fault: no Claude profile in settings"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("absent:") && stderr.contains(".claude-missing"),
+        stderr.contains("absent held (fault:") && stderr.contains(".claude-missing"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("memory: refused Claude profile \"memory\""),
+        stderr.contains("memory held (fault: refused Claude profile \"memory\""),
         "{stderr}"
     );
     assert!(
-        stderr.contains("slash: refused Claude profile \"nested/profile\""),
+        stderr.contains("slash held (fault: refused Claude profile \"nested/profile\""),
         "{stderr}"
     );
     assert!(
@@ -979,11 +1068,11 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     let out = runner.stop();
     let stderr = text(&out).1;
     for diagnosis in [
-        "unlisted: no model row in the lane table",
-        "unsupported: unsupported harness claude-cli",
-        "uncommanded: harness claude-print has no command",
-        "unconfigured: no origin in settings, no worktrees in settings",
-        "relative: origin must be an absolute path or a network address",
+        "unlisted held (fault: no model row in the lane table",
+        "unsupported held (fault: unsupported harness claude-cli",
+        "uncommanded held (fault: harness claude-print has no command",
+        "unconfigured held (fault: no origin in settings, no worktrees in settings",
+        "relative held (fault: origin must be an absolute path or a network address",
     ] {
         assert!(stderr.contains(diagnosis), "{diagnosis}: {stderr}");
     }
@@ -1123,8 +1212,9 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
         api.answer(req)
     });
     let runner = rig.run(&api, "1");
-    calls(&api, "/stalls", 1);
+    calls(&api, "/health", 2);
     let out = runner.stop();
+    assert!(requests(&api, "/stalls").is_empty());
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
     assert_eq!(&paths[..4], [DEMAND, "/health", "/v1/copies", DEMAND]);
     assert!(
@@ -1522,4 +1612,267 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         assert!(help.contains(detail), "{detail}: {help}");
     }
     assert!(api.requests().is_empty());
+}
+
+#[test]
+fn ten_reported_starts_leave_room_for_a_new_card() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["next"], 1, 0)]);
+    for generation in 1..=10 {
+        let at = rig.now - 300 + 10 * generation;
+        let card = if generation == 1 { "same" } else { "reported" };
+        prior_start(&mut api.events, "BUILD", at, card, generation);
+        let event = match generation % 4 {
+            0 => json!({"verb": "verdict", "card": card, "generation": generation,
+                "verdict": "fix", "findings": []}),
+            1 => {
+                json!({"verb": "ask", "card": card, "generation": generation, "reason": "needs owner"})
+            }
+            _ => {
+                let mut submit = json!({"verb": "submit", "card": card, "generation": generation,
+                    "revision": {"kind": "commit", "commit": api.base}, "adopts": []});
+                if generation % 4 == 2 {
+                    submit["result"] = json!("resume");
+                }
+                submit
+            }
+        };
+        api.events
+            .push(json!({"seq": api.events.len() + 1, "at": at + 2,
+            "actor": "worker", "verb": event["verb"], "event": event, "opened": []}));
+    }
+    let api = api.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert_eq!(
+        calls(&api, "/asks", 1)[0].json()["reason"],
+        "test worker finished"
+    );
+    runner.stop();
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "next");
+}
+
+#[test]
+fn a_two_start_ceiling_reserves_slots_and_reloads_on_the_next_pass() {
+    let rig = Rig::new();
+    let settings = |ceiling| {
+        default_harnesses() + &rig.lane_settings("build", &format!("ceiling = {ceiling}"))
+    };
+    rig.settings(&settings(2));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        "cat > /dev/null\nprintf '{}\\n' > .cm/result.json",
+    );
+    let api = rig.basic(vec![lane("build", &["one", "two", "three"], 3, 0)]);
+    let at = rig.now;
+    let log = RefCell::new(api.events.clone());
+    let released = Cell::new(0);
+    let confirmed_pass = Cell::new(false);
+    let (observed, pass) = mpsc::sync_channel(1);
+    let api = StandIn::start(move |req, _| {
+        if req.path == EVENTS {
+            confirmed_pass.set(released.get() >= 2);
+            return (
+                200,
+                json!({"lineage": "l-1", "page": "all", "entries": log.borrow().as_slice()})
+                    .to_string(),
+            );
+        }
+        let body = api.answer(req);
+        let mut log = log.borrow_mut();
+        let seq = log.len() as u64 + 1;
+        if req.path.ends_with("/starts") {
+            let mut start = start_event(seq, "build", at);
+            start["launch"] = req.json()["launch"].clone();
+            log.push(start);
+        } else if req.path.ends_with("/claims") {
+            let body = req.json();
+            let card = body["card"].as_str().unwrap();
+            log.push(claim_event(seq, "build", at + 1, &body["launch"], card, 1));
+        } else if req.path.ends_with("/release") {
+            let card = req
+                .path
+                .split('/')
+                .nth(5)
+                .unwrap()
+                .strip_prefix("claim-")
+                .unwrap();
+            log.push(release_event(seq, at + 2, card, 1));
+            released.set(released.get() + 1);
+        } else if req.path == "/health" && confirmed_pass.get() {
+            let _receiver_may_have_finished = observed.try_send(());
+        }
+        body
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 1);
+    assert_eq!(requests(&api, "/starts").len(), 2);
+    calls(&api, "/release", 2);
+    pass.recv_timeout(WAIT).unwrap();
+    assert_eq!(requests(&api, "/starts").len(), 2);
+    rig.settings(&settings(3));
+    calls(&api, "/release", 3);
+    let stderr = text(&runner.stop()).1;
+    assert!(stderr.contains("ceiling 2, slots reserved"), "{stderr}");
+    assert!(
+        stderr.contains("ceiling 2 wasted starts, frees at"),
+        "{stderr}"
+    );
+    assert_eq!(requests(&api, "/starts").len(), 3);
+    assert!(
+        requests(&api, "/claims")
+            .iter()
+            .any(|req| req.json()["card"] == "three")
+    );
+}
+
+#[test]
+fn a_malformed_ceiling_holds_just_its_lane_until_repaired() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("other", "codex-exec", "model-a", "high"),
+    ]);
+    let settings = |value| {
+        default_harnesses() + &rig.lane_settings("build", value) + &rig.lane_settings("other", "")
+    };
+    rig.settings(&settings("ceiling ="));
+    let api = rig
+        .basic(vec![
+            lane("build", &["held"], 1, 0),
+            lane("other", &["ready"], 1, 0),
+        ])
+        .serve();
+    let runner = rig.run(&api, "1");
+    calls(&api, "/asks", 1);
+    let starts = requests(&api, "/starts");
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0].path.ends_with("/other/starts"));
+    rig.settings(&settings("ceiling = 2"));
+    calls(&api, "/asks", 2);
+    let stderr = text(&runner.stop()).1;
+    assert!(
+        stderr.contains("build held (fault: ceiling on line"),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/starts")[1].path.ends_with("/build/starts"));
+}
+
+#[test]
+fn a_restart_does_not_turn_old_demand_weekly_holds_or_pending_starts_into_stalls() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("pending", "codex-exec", "model-a", "high"),
+        ("paused", "codex-exec", "model-a", "high"),
+        ("quiet", "codex-exec", "model-a", "high"),
+    ]);
+    fs::write(
+        rig.path("home/gauge-codex.json"),
+        r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#,
+    )
+    .unwrap();
+    let mut api = rig.basic(vec![
+        lane("build", &["weekly"], 1, 0),
+        lane("pending", &["in-flight"], 1, 1),
+        lane("paused", &["blocked"], 1, 0),
+        lane("quiet", &["unexplained"], 0, 0),
+    ]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    api.events.push(start_event(2, "pending", rig.now - 30));
+    let api = StandIn::start(move |req, _| {
+        if req.path == BOARD {
+            return (
+                200,
+                board(json!([{"lane": "PAUSED", "paused": true}])).to_string(),
+            );
+        }
+        api.answer(req)
+    });
+    for count in [2, 4] {
+        let runner = rig.run(&api, "1");
+        calls(&api, "/health", count);
+        let stderr = text(&runner.stop()).1;
+        assert_eq!(stderr.matches("codex held").count(), 1, "{stderr}");
+        assert_eq!(
+            stderr
+                .matches("paused held (fault: lane is paused)")
+                .count(),
+            1,
+            "{stderr}"
+        );
+        assert!(!stderr.contains("owner notice"), "{stderr}");
+    }
+    assert!(requests(&api, "/starts").is_empty());
+    assert!(requests(&api, "/faults").is_empty());
+    assert!(requests(&api, "/stalls").is_empty());
+}
+
+#[test]
+fn expired_and_cut_claims_cost_a_slot_while_a_cancelled_card_does_not() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("expired", "codex-exec", "model-a", "high"),
+        ("cut-short", "codex-exec", "model-a", "high"),
+        ("cancelled", "codex-exec", "model-a", "high"),
+    ]);
+    let settings = ["expired", "cut-short", "cancelled"]
+        .iter()
+        .map(|lane| rig.lane_settings(lane, "ceiling = 1"))
+        .collect::<String>();
+    rig.settings(&(default_harnesses() + &settings));
+    let mut api = rig.basic(vec![
+        lane("expired", &["next-expired"], 1, 0),
+        lane("cut-short", &["next-cut"], 1, 0),
+        lane("cancelled", &["next-cancelled"], 1, 0),
+    ]);
+    let at = rig.now - 90;
+    prior_start(&mut api.events, "expired", at, "older", 3);
+    let launch = api.events[1]["launch"].clone();
+    prior_start(&mut api.events, "cut-short", at, "cut-card", 1);
+    api.events.push(
+        json!({"seq": 6, "at": at + 2, "actor": "test", "verb": "lapse",
+        "event": {"verb": "lapse", "card": "cut-card", "generation": 1}, "opened": []}),
+    );
+    prior_start(&mut api.events, "cancelled", at, "cancelled-card", 1);
+    api.events.push(json!({"seq": 9, "at": at + 2, "actor": "test", "verb": "cancel",
+        "event": {"verb": "cancel", "card": "cancelled-card", "dependents": "keep", "reason": "obsolete"}, "opened": []}));
+    let lease_until = rig.now;
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/cards/older") {
+            let view = json!({
+                "detail": {
+                    "counters": {"asks": 0, "attempts": 3, "replaced": 0, "rounds": 0},
+                    "edits": 0, "generation": 3, "notes": [], "submissions": 0,
+                    "role": {"kind": "work", "file": {"reference": "cmrn:demo:card/older@0", "hash": "00"},
+                        "pin": 1, "moves": 0, "commits": [], "relies_on": []},
+                    "seat": {"band": "gate", "position": 1},
+                    "standing": {"kind": "working", "generation": 3, "cut": false, "launch": launch,
+                        "lease_until": lease_until}
+                },
+                "line": {"card": "older", "lane": "expired", "stale": [], "state": "working", "waits_on": []},
+                "history": [], "lineage": "l-1"
+            });
+            return (200, view.to_string());
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    calls(&api, "/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    for name in ["expired", "cut-short"] {
+        assert!(
+            stderr.contains(&format!(
+                "{name} held (hourly ceiling 1 wasted starts, frees at"
+            )),
+            "{stderr}"
+        );
+    }
+    assert_eq!(requests(&api, "/cards/older").len(), 1);
+    let starts = requests(&api, "/starts");
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0].path.ends_with("/cancelled/starts"));
 }

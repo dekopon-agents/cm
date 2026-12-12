@@ -1825,7 +1825,17 @@ fn demand_names_each_model_lanes_starts_less_those_not_yet_claimed() {
     assert_eq!(starts, ["build: start 1 for c2"]);
 }
 
-/// Dm2, Dm3 and Dm4: never past six starts a lane in the last hour.
+fn wasted(seq: u64, lane: &str, ago: u64) -> [Value; 3] {
+    let launch = format!("l{seq}");
+    let mut closed = write(seq + 2, ago.saturating_sub(2), "release");
+    closed["event"] =
+        json!({"verb": "release", "card": "used", "generation": seq, "reason": "empty"});
+    let mut claimed = claim(seq + 1, ago.saturating_sub(1), &launch, "used");
+    claimed["receipt"]["generation"] = json!(seq);
+    [start(seq, lane, ago, &launch), claimed, closed]
+}
+
+/// Dm2, Dm3 and Dm4: never past six wasted starts a lane in the last hour.
 #[test]
 fn demand_stays_under_the_hourly_ceiling() {
     let cases: [(&[u64], &[&str], u32, &str); 3] = [
@@ -1854,7 +1864,7 @@ fn demand_stays_under_the_hourly_ceiling() {
         api.events = agos
             .iter()
             .enumerate()
-            .map(|(n, ago)| start(n as u64, "build", *ago, &format!("l{n}")))
+            .flat_map(|(n, ago)| wasted(n as u64 * 3 + 1, "build", *ago))
             .collect();
         let (standin, _) = serve(api, &w.path("tokens"));
         let out = run(&w, &standin.url, &["--no-ship"]);
@@ -1874,7 +1884,7 @@ const OLD: u64 = 2 * 24 * 60 * 60;
 fn a_stall_is_a_card_claimable_in_an_epoch_with_no_write_for_a_day() {
     let w = world();
     let mut api = Api::plain(json!({"lanes": [lane("build", &["old"], Some(3), 0, 0)]}));
-    api.events = vec![write(1, OLD, "create"), start(2, "build", 60, "l1")];
+    api.events = vec![write(1, OLD, "create")];
     let (standin, _) = serve(api, &w.path("tokens"));
     for _ in 0..2 {
         assert!(run(&w, &standin.url, &["--no-ship"]).status.success());
@@ -1960,7 +1970,7 @@ fn starts_spelt_in_another_case_count_against_the_hourly_ceiling() {
         let w = world();
         let mut api = Api::plain(json!({"lanes": [lane("build", &["c1"], Some(1), 0, 0)]}));
         api.events = (0..6)
-            .map(|n| start(n, spelt[n as usize % 2], 60 * (n + 1), &format!("l{n}")))
+            .flat_map(|n| wasted(n * 3 + 1, spelt[n as usize % 2], 60 * (n + 1)))
             .collect();
         let (standin, _) = serve(api, &w.path("tokens"));
         let out = run(&w, &standin.url, &["--no-ship"]);
