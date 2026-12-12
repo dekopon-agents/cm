@@ -1,13 +1,13 @@
 //! Answer on the person's lane without a worktree or a card edit.
 
 use super::{
-    ClaimArgs, Held, Report, Signer, bug_report, commit_revision, deliver, shell_word, submission,
-    take,
+    ClaimArgs, Held, Report, Signer, bug_report, commit_revision, shell_word, submission, take,
 };
-use crate::api::types::{self, ClaimReply, RoleView, StateView, StateWord};
+use crate::api::{self, types};
 use crate::error::Error;
 use crate::id::{Id, same};
 use crate::{Ctx, plan};
+use types::{ClaimReply, RoleView, StateView, StateWord};
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -52,12 +52,12 @@ fn selector(
     if !same(&line.lane, lane.as_str()) {
         return Err(refuse("cm answer requires the owner lane".to_owned()));
     }
-    let named = match (line.state, &seen.detail.standing, &args.launch) {
-        (StateWord::Planned, _, _) => Some(args.card.clone()),
+    let (replay, named) = match (line.state, &seen.detail.standing, &args.launch) {
+        (StateWord::Planned, _, _) => (None, Some(args.card.clone())),
         (StateWord::Working, StateView::ClaimView(claim), Some(launch))
             if same(&claim.launch, launch.as_str()) =>
         {
-            claim
+            let named = claim
                 .named
                 .as_deref()
                 .map(str::parse)
@@ -65,7 +65,8 @@ fn selector(
                 .map_err(|why| Error::BadReply {
                     operation: "get_card",
                     why,
-                })?
+                })?;
+            (Some(launch), named)
         }
         _ => {
             return Err(refuse(
@@ -75,11 +76,17 @@ fn selector(
     };
     match (&seen.detail.role, args.word) {
         (RoleView::BugView(_), _) if line.subject_lane.is_some() => {
-            let card = &args.card;
+            let mut claim = format!("cm --epoch {epoch} claim --lane owner");
+            if let Some(launch) = replay {
+                claim.push_str(&format!(" --launch {launch}"));
+            }
+            if let Some(card) = &named {
+                claim.push_str(&format!(" --card {card}"));
+            }
             let commit = shell_word(&args.commit);
             return Err(refuse(format!(
                 "give a lane's bug card a result with the claim ID from the first command:\n\
-                 cm --epoch {epoch} claim --lane owner --card {card}\n\
+                 {claim}\n\
                  cm --epoch {epoch} bug-result --lane owner --claim <claim-id> --commit {commit}"
             )));
         }
@@ -158,11 +165,11 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
             expected: args.card.to_string(),
             claimed: claimed.card,
         };
-        return Err(release(&held, Step::Check, error).await);
+        return Err(release(&held, Step::Check, FailedWrite::from(error)).await);
     }
     let noted = if let Some(summary) = args.summary {
         if let Err(error) = held.add_note(summary).await {
-            return Err(release(&held, Step::Note, error).await);
+            return Err(release(&held, Step::Note, FailedWrite::from(error)).await);
         }
         true
     } else {
@@ -173,7 +180,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         Word::Replace => bug_report(Some(types::RemedyWord::Replace), args.commit, None),
         Word::Ship => submission(commit_revision(args.commit), Vec::new(), None),
     };
-    match deliver(&held, Signer::Lane, Report::result(body)).await {
+    match send_report(&held, Report::result(body)).await {
         Ok(receipt) => ctx.answer(&receipt),
         Err(error) => Err(release(&held, Step::Result { noted }, error).await),
     }
@@ -185,12 +192,49 @@ enum Step {
     Result { noted: bool },
 }
 
-/// A reply outside the document stops retries but gives no usable receipt for the write.
-fn unconfirmed(error: &Error) -> bool {
-    error.retried() || matches!(error, Error::BadReply { .. } | Error::UnknownKey { .. })
+struct FailedWrite {
+    error: Error,
+    confirmation: Confirmation,
 }
 
-async fn release(held: &Held, step: Step, stopped: Error) -> Error {
+enum Confirmation {
+    NoReceipt,
+    NoWrite,
+}
+
+impl From<Error> for FailedWrite {
+    fn from(error: Error) -> Self {
+        // A reply outside the document stops retries but gives no usable receipt.
+        let confirmation = if error.retried()
+            || matches!(error, Error::BadReply { .. } | Error::UnknownKey { .. })
+        {
+            Confirmation::NoReceipt
+        } else {
+            Confirmation::NoWrite
+        };
+        Self {
+            error,
+            confirmation,
+        }
+    }
+}
+
+async fn send_report(held: &Held, report: Report) -> Result<types::Written, FailedWrite> {
+    let mut retried = false;
+    api::patiently_with(|| report.send(held, Signer::Lane), || retried = true)
+        .await
+        .map_err(|error| {
+            let mut failure = FailedWrite::from(error);
+            if retried {
+                failure.confirmation = Confirmation::NoReceipt;
+            }
+            failure
+        })
+}
+
+async fn release(held: &Held, step: Step, failed: FailedWrite) -> Error {
+    let stopped = failed.error;
+    let unconfirmed = matches!(failed.confirmation, Confirmation::NoReceipt);
     let claim = held.claim();
     let step_name = match step {
         Step::Check => "claim check",
@@ -200,7 +244,7 @@ async fn release(held: &Held, step: Step, stopped: Error) -> Error {
     eprintln!("cm: claim {claim}. The {step_name} failed.");
     match step {
         Step::Result { noted: true } => eprintln!("cm: the summary was recorded"),
-        Step::Note if unconfirmed(&stopped) => eprintln!("cm: the summary may have been recorded"),
+        Step::Note if unconfirmed => eprintln!("cm: the summary may have been recorded"),
         _ => (),
     }
     // Keep the same reason in the release and its single-line retry command.
@@ -211,27 +255,33 @@ async fn release(held: &Held, step: Step, stopped: Error) -> Error {
         reason: reason.clone(),
         usage: None,
     };
-    match deliver(held, Signer::Lane, Report::Release { body }).await {
+    match send_report(held, Report::Release { body }).await {
         Ok(_) => {
             eprintln!("cm: released claim {claim}");
             stopped
         }
         Err(release) => {
-            if matches!(step, Step::Result { .. }) && unconfirmed(&stopped) {
+            if matches!(step, Step::Result { .. }) && unconfirmed {
                 eprintln!("cm: the answer may have been recorded");
             }
-            let retry = unconfirmed(&release).then(|| {
-                format!(
-                    "cm --epoch {} release --lane {} --claim {} --reason {}",
-                    held.epoch(),
-                    held.lane(),
-                    shell_word(claim),
-                    shell_word(&reason),
-                )
-            });
+            // A closed claim confirms there is nothing left to release, even after a lost reply.
+            let closed = matches!(
+                release.error,
+                Error::Refused(types::Problem::ClaimClosed(_))
+            );
+            let retry =
+                (matches!(release.confirmation, Confirmation::NoReceipt) && !closed).then(|| {
+                    format!(
+                        "cm --epoch {} release --lane {} --claim {} --reason {}",
+                        held.epoch(),
+                        held.lane(),
+                        shell_word(claim),
+                        shell_word(&reason),
+                    )
+                });
             Error::AnswerRelease {
                 stopped: Box::new(stopped),
-                release: Box::new(release),
+                release: Box::new(release.error),
                 retry,
             }
         }

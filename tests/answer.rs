@@ -84,6 +84,13 @@ fn working(mut view: Value, launch: &str, named: Option<&str>) -> Value {
     view
 }
 
+fn lane_bug() -> Value {
+    let mut seen = view(BUG, "bug");
+    seen["line"].as_object_mut().unwrap().remove("subject");
+    seen["line"]["subject_lane"] = json!("build");
+    seen
+}
+
 fn ok(body: Value) -> (u16, String) {
     (200, body.to_string())
 }
@@ -228,10 +235,12 @@ fn preflight_refusals_only_read_the_card() {
     shipped["line"]["state"] = json!("shipped");
     shipped["detail"]["standing"] = json!({"kind": "done", "submission": {"adopts": []}});
     let gate = view(CARD, "preflight");
-    let mut lane_bug = bug.clone();
-    lane_bug["line"].as_object_mut().unwrap().remove("subject");
-    let missing_subject = lane_bug.clone();
-    lane_bug["line"]["subject_lane"] = json!("build");
+    let lane_bug = lane_bug();
+    let mut missing_subject = bug.clone();
+    missing_subject["line"]
+        .as_object_mut()
+        .unwrap()
+        .remove("subject");
     for (view, word, extra, wanted) in [
         (&bug, "ship", &[][..], "resume or replace"),
         (&question, "resume", &[], "ship"),
@@ -293,6 +302,44 @@ fn preflight_refusals_only_read_the_card() {
             text(&out)
         );
         conversation(&api, tokens.path(), &card, &[]);
+    }
+}
+
+#[test]
+fn held_lane_bug_gives_a_claim_command_that_recovers_its_id() {
+    let tokens = tokens();
+    for named in [Some(BUG), Some("other"), None] {
+        let seen = working(lane_bug(), "launch-1", named);
+        let api = StandIn::start(move |req, _| standard(req, &seen));
+        let out = answer(
+            &api,
+            tokens.path(),
+            BUG,
+            "resume",
+            &["--launch", "launch-1"],
+        );
+        assert!(!out.status.success(), "{:?}", text(&out));
+        conversation(&api, tokens.path(), BUG, &[]);
+        let stderr = text(&out).1;
+        let claim = stderr.lines().find(|line| line.starts_with("cm ")).unwrap();
+        let mut expected = "cm --epoch demo claim --lane owner --launch launch-1".to_owned();
+        if let Some(card) = named {
+            expected.push_str(&format!(" --card {card}"));
+        }
+        assert_eq!(claim, expected, "{stderr}");
+        let cmd: Vec<_> = claim.split_whitespace().skip(1).collect();
+        let recovered = common::cm(&api.url, tokens.path(), &cmd);
+        assert!(recovered.status.success(), "{:?}", text(&recovered));
+        assert!(text(&recovered).0.contains("as claim-1, launch launch-1"));
+        let sent = conversation(&api, tokens.path(), BUG, &[CLAIM]);
+        let mut body = json!({"launch": "launch-1"});
+        if let Some(card) = named {
+            body["card"] = json!(card);
+        }
+        assert_eq!(sent[1].json(), body);
+        assert!(stderr.contains(&format!(
+            "cm --epoch demo bug-result --lane owner --claim <claim-id> --commit {COMMIT}"
+        )));
     }
 }
 
@@ -399,6 +446,41 @@ fn releases_with_the_refusal_and_reports_written_steps() {
 }
 
 #[test]
+fn release_history_keeps_the_transport_diagnostic_without_the_claim_url() {
+    let tokens = tokens();
+    for (path, step, extra) in [
+        (NOTE, "summary note", &["--summary", "Answer"][..]),
+        (RESULT, "answer report", &[]),
+    ] {
+        let api = StandIn::start_with(move |req, _| {
+            if req.path == path {
+                Reply::Disconnect
+            } else {
+                standard(req, &view(BUG, "bug")).into()
+            }
+        });
+        let out = answer(&api, tokens.path(), BUG, "resume", extra);
+        assert!(!out.status.success(), "{:?}", text(&out));
+        let sent = conversation(&api, tokens.path(), BUG, &[START, CLAIM, path, RELEASE]);
+        new_claim(&sent, BUG, &out);
+        let release = sent.last().unwrap().json();
+        let reason = release["reason"].as_str().unwrap();
+        assert!(reason.starts_with(&format!("{step} failed: the API did not answer: ")));
+        assert!(reason.contains("error sending request"), "{reason}");
+        for private in [&api.url, "claim-1", path] {
+            assert!(!reason.contains(private), "{reason}");
+        }
+    }
+}
+
+fn claim_closed() -> (u16, String) {
+    (
+        409,
+        json!({"code": "claim_closed", "card": BUG, "sentence": "the claim is closed"}).to_string(),
+    )
+}
+
+#[test]
 fn lost_or_unusable_result_then_closed_release_reports_uncertainty() {
     let tokens = tokens();
     for result in ["disconnect", "malformed", "unknown key"] {
@@ -411,14 +493,7 @@ fn lost_or_unusable_result_then_closed_release_reports_uncertainty() {
                         .into()
                 }
             },
-            RELEASE => (
-                409,
-                json!({
-                    "code": "claim_closed", "card": BUG, "sentence": "the claim is closed"
-                })
-                .to_string(),
-            )
-                .into(),
+            RELEASE => claim_closed().into(),
             _ => standard(req, &view(BUG, "bug")).into(),
         });
         let mut cmd = command(&api, tokens.path());
@@ -443,6 +518,122 @@ fn lost_or_unusable_result_then_closed_release_reports_uncertainty() {
         );
         assert!(stderr.contains("refused claim_closed"), "{stderr}");
         assert!(!stderr.contains("cm --epoch demo release"), "{stderr}");
+    }
+}
+
+#[test]
+fn lost_result_stays_uncertain_after_a_retry_is_refused() {
+    let tokens = tokens();
+    let api = StandIn::start_with(|req, n| match req.path.as_str() {
+        RESULT if n == 3 => Reply::Disconnect,
+        RESULT => (401, problem("token_expired", "renew the token")).into(),
+        RELEASE => claim_closed().into(),
+        _ => standard(req, &view(BUG, "bug")).into(),
+    });
+    let out = command(&api, tokens.path())
+        .env("CM_PATIENCE_SECONDS", "2")
+        .args(["--card", BUG, "resume", "--commit", COMMIT])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let sent = conversation(
+        &api,
+        tokens.path(),
+        BUG,
+        &[START, CLAIM, RESULT, RESULT, RELEASE],
+    );
+    new_claim(&sent, BUG, &out);
+    assert_eq!(sent[3].json(), sent[4].json());
+    let stderr = text(&out).1;
+    assert!(
+        stderr.contains("the answer may have been recorded"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("refused token_expired"), "{stderr}");
+    assert!(
+        stderr.contains("release failed: refused claim_closed"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cm --epoch demo release"), "{stderr}");
+}
+
+#[test]
+fn lost_release_stays_uncertain_after_a_token_refusal() {
+    let tokens = tokens();
+    let api = StandIn::start_with(|req, n| match req.path.as_str() {
+        RESULT => (409, problem("not_holder", "cannot resume this card")).into(),
+        RELEASE if n == 4 => Reply::Disconnect,
+        RELEASE => (401, problem("token_expired", "renew the token")).into(),
+        _ => standard(req, &view(BUG, "bug")).into(),
+    });
+    let out = command(&api, tokens.path())
+        .env("CM_PATIENCE_SECONDS", "2")
+        .args(["--card", BUG, "resume", "--commit", COMMIT])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let sent = conversation(
+        &api,
+        tokens.path(),
+        BUG,
+        &[START, CLAIM, RESULT, RELEASE, RELEASE],
+    );
+    new_claim(&sent, BUG, &out);
+    let release = sent[4].json();
+    assert_eq!(sent[5].json(), release);
+    let stderr = text(&out).1;
+    assert!(
+        stderr.contains("release failed: refused token_expired"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("the answer may have been recorded"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.lines().last().unwrap(),
+        format!(
+            "cm --epoch demo release --lane owner --claim claim-1 --reason '{}'",
+            release["reason"].as_str().unwrap()
+        )
+    );
+}
+
+#[test]
+fn release_retry_receipt_or_closed_claim_ends_recovery() {
+    let tokens = tokens();
+    for closed in [false, true] {
+        let api = StandIn::start_with(move |req, n| match req.path.as_str() {
+            RESULT => (409, problem("not_holder", "cannot resume this card")).into(),
+            RELEASE if n == 4 => Reply::Disconnect,
+            RELEASE if closed => claim_closed().into(),
+            _ => standard(req, &view(BUG, "bug")).into(),
+        });
+        let out = command(&api, tokens.path())
+            .env("CM_PATIENCE_SECONDS", "2")
+            .args(["--card", BUG, "resume", "--commit", COMMIT])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let sent = conversation(
+            &api,
+            tokens.path(),
+            BUG,
+            &[START, CLAIM, RESULT, RELEASE, RELEASE],
+        );
+        new_claim(&sent, BUG, &out);
+        assert_eq!(sent[4].json(), sent[5].json());
+        let stderr = text(&out).1;
+        assert!(stderr.contains("refused not_holder"), "{stderr}");
+        assert!(!stderr.contains("cm --epoch demo release"), "{stderr}");
+        if closed {
+            assert!(
+                stderr.contains("release failed: refused claim_closed"),
+                "{stderr}"
+            );
+        } else {
+            assert!(stderr.contains("released claim claim-1"), "{stderr}");
+        }
     }
 }
 

@@ -152,7 +152,7 @@ pub enum Signer {
 
 /// A report that ends the claim, whole: a submission keeps the files it adopts, to register
 /// when the API answers `unregistered`.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "route", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Report {
     SubmitResult {
@@ -181,6 +181,22 @@ impl Report {
             Self::Release { .. } => "release",
             Self::Ask { .. } => "ask",
         }
+    }
+
+    fn send<'a>(
+        &'a self,
+        held: &'a Held,
+        signer: Signer,
+    ) -> Result<impl Future<Output = Result<types::Written, Error>> + 'a, Error> {
+        let client = held.client(signer)?;
+        let (epoch, claim) = (held.epoch().as_str(), held.claim());
+        Ok(async move {
+            match self {
+                Self::SubmitResult { body, .. } => call!(client, submit_result, epoch, claim, body),
+                Self::Release { body } => call!(client, release, epoch, claim, body),
+                Self::Ask { body } => call!(client, ask, epoch, claim, body),
+            }
+        })
     }
 }
 
@@ -263,22 +279,7 @@ fn left(card: &str, report: &Report) {
 /// claim closed in between, perhaps on another finisher's same report, so the body is sent
 /// once more then and its answer is the answer.
 async fn answered(held: &Held, signer: Signer, report: &Report) -> Result<types::Written, Error> {
-    let (epoch, claim) = (held.epoch().to_string(), held.claim().to_owned());
-    let once = || {
-        api::patiently(|| {
-            let (client, epoch, claim) = (held.client(signer)?, epoch.clone(), claim.clone());
-            let report = report.clone();
-            Ok(async move {
-                match &report {
-                    Report::SubmitResult { body, .. } => {
-                        call!(client, submit_result, &epoch, &claim, body)
-                    }
-                    Report::Release { body } => call!(client, release, &epoch, &claim, body),
-                    Report::Ask { body } => call!(client, ask, &epoch, &claim, body),
-                }
-            })
-        })
-    };
+    let once = || api::patiently(|| report.send(held, signer));
     let files = match report {
         Report::SubmitResult { files, .. } => files.as_slice(),
         Report::Release { .. } | Report::Ask { .. } => &[],
@@ -290,14 +291,13 @@ async fn answered(held: &Held, signer: Signer, report: &Report) -> Result<types:
             for adopted in files {
                 let registered = api::patiently(|| {
                     let work = held.client(Signer::Lane)?;
-                    let (claim, adopted) = (claim.clone(), adopted.clone());
                     Ok(async move {
                         call!(
                             work,
                             register_revision,
                             adopted.kind,
                             adopted.id.as_str(),
-                            Some(claim.as_str()),
+                            Some(held.claim()),
                             &adopted.file
                         )
                     })
