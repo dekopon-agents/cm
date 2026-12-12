@@ -273,6 +273,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "http",
+ "libc",
  "openapiv3",
  "prettyplease",
  "progenitor",

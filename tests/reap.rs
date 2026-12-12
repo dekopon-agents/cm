@@ -3,6 +3,8 @@
 //! report, and the required outcome. A gate card is claimed into a fresh worktree with
 //! `--reap target` for every row, and its verdict is the report.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::path::{Path, PathBuf};

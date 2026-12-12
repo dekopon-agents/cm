@@ -1,5 +1,7 @@
 //! `cm upgrade` against a local release fixture.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::process::Command;
