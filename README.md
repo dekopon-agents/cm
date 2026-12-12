@@ -55,14 +55,15 @@ push_through = [{ account = "codex" }, { account = "claude:review", until = "202
 
 The optional `until` is an RFC 3339 time string. An entry without `until` lasts one week
 from the settings file's modification time when the runner first sees it. The account's
-weekly reset can end an entry sooner, even during a pass. A reset can be read from the
-gauge even if its usage percentage is missing.
+weekly reset can end an entry sooner, even during a pass. Complete gauge output can
+supply a reset even if the gauge command fails or its usage percentage is missing.
 
 The runner keeps each unchanged entry's original edit time and earliest observed reset
 across saves and restarts. For `settings.toml`, it stores them in
-`settings.toml.push-through.json` and coordinates updates with
-`settings.toml.push-through.lock` beside it. If it cannot load or save that state,
-it reports the error and applies the ordinary weekly ceilings.
+`settings.toml.push-through.json`. The adjacent `settings.toml.push-through.lock`
+also keeps pending updates recoverable if the runner stops during a save. If the
+runner cannot load or save that state, it reports the error and applies the ordinary
+weekly ceilings.
 
 Delete an entry to withdraw authorization on the next pass. To renew an ended entry,
 change its `until`, or leave it out for a pass before adding it again. A bad entry holds

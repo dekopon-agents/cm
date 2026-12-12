@@ -8,12 +8,12 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use super::gauge::{Account, Gate, Permission, ResetTime, TimeError};
+use super::gauge::{Account, EditTime, Gate, Permission, ResetTime, TimeError};
 use super::push_through;
 use super::{Mode, wanted};
 use crate::Ctx;
@@ -58,6 +58,7 @@ pub(super) async fn run(
     let mut interrupt = Interrupt::Listening(signal);
     let every = Duration::from_secs(every);
     let mut push_through = None;
+    let mut deferred = push_through::Deferred::default();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
         if let Err(error) =
@@ -75,8 +76,11 @@ pub(super) async fn run(
             Ok((runner, written_at)) => {
                 let Entries { seen, valid, held } = runner.push_through(table.as_ref(), settings);
                 if let Some(state) = &mut push_through {
-                    state.reconcile(seen, valid, written_at);
+                    state.reconcile(&seen, &valid, written_at);
+                    deferred.reconcile(&seen, &valid, Some(state));
                     save_push_through(state);
+                } else {
+                    deferred.reconcile(&seen, &valid, None);
                 }
                 table.map(|table| Config {
                     table,
@@ -95,6 +99,7 @@ pub(super) async fn run(
         let pass = Pass {
             config,
             push_through: &mut push_through,
+            deferred: &mut deferred,
             interrupt: &mut interrupt,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
@@ -110,7 +115,7 @@ pub(super) async fn run(
 fn refresh_settings(
     path: &Path,
     state: &mut Option<push_through::State>,
-) -> Result<(Settings, i128), Error> {
+) -> Result<(Settings, EditTime), Error> {
     let (settings, written_at) = read_settings(path)?;
     if state.is_none() {
         match push_through::State::open(path, settings.push_through.is_some()) {
@@ -136,6 +141,7 @@ fn save_push_through(state: &mut push_through::State) {
 pub(super) struct Pass<'a> {
     config: Option<Config>,
     push_through: &'a mut Option<push_through::State>,
+    deferred: &'a mut push_through::Deferred,
     interrupt: &'a mut Interrupt,
 }
 
@@ -208,11 +214,14 @@ impl Pass<'_> {
                     .as_ref()
                     .map(|profile| profile.path.as_path());
                 let gate = Gate::read(account, profile_dir).await;
-                if let Some(state) = self.push_through
-                    && let Some(reset) = gate.reset()
-                {
-                    state.observe(&account.to_string(), reset);
-                    save_push_through(state);
+                if let Some(reset) = gate.reset() {
+                    let name = account.to_string();
+                    if let Some(state) = self.push_through {
+                        state.observe(&name, reset);
+                        save_push_through(state);
+                    } else {
+                        self.deferred.observe(&name, reset);
+                    }
                 }
                 entry.insert(gate);
             }
@@ -464,7 +473,7 @@ fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
     crate::lanes::parse(&text, &path.display().to_string())
 }
 
-fn read_settings(path: &Path) -> Result<(Settings, i128), Error> {
+fn read_settings(path: &Path) -> Result<(Settings, EditTime), Error> {
     let mut file = File::open(path).map_err(|e| Error::io(path, e))?;
     let mut text = String::new();
     file.read_to_string(&mut text)
@@ -475,13 +484,12 @@ fn read_settings(path: &Path) -> Result<(Settings, i128), Error> {
         .metadata()
         .and_then(|metadata| metadata.modified())
         .map_err(|e| Error::io(path, e))?;
-    let written_at = match modified.duration_since(UNIX_EPOCH) {
-        Ok(age) => i128::from(age.as_secs()),
-        Err(error) => {
-            let before = error.duration();
-            -i128::from(before.as_secs()) - i128::from(before.subsec_nanos() != 0)
-        }
-    };
+    let written_at = EditTime::try_from(modified).map_err(|e| {
+        Error::Input(format!(
+            "{}: settings modification time: {e}",
+            path.display()
+        ))
+    })?;
     Ok((runner, written_at))
 }
 

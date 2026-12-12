@@ -30,6 +30,14 @@ impl Rig {
         self.weekly_gauge(account, weekly);
     }
 
+    fn push_through_written_at(&self, entries: &str, edit: Duration) {
+        self.settings(&format!("push_through = [{entries}]\n{}", settings(self)));
+        fs::File::open(self.path("settings.toml"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + edit)
+            .unwrap();
+    }
+
     fn weekly_gauge(&self, account: &str, weekly: Value) {
         // The primary window and a second provider element are decoys.
         let stdout = json!([
@@ -962,6 +970,192 @@ fn a_weekly_reset_missed_while_the_runner_was_off_still_ends_the_entry() {
 }
 
 #[test]
+fn a_fractional_reset_in_the_edits_second_ends_the_entry_across_restart() {
+    for (fraction, missed) in [(".900Z", false), (".1000000001Z", true), (".900Z", true)] {
+        let rig = Rig::new();
+        let edit = wall_seconds() - 3_600;
+        rig.push_through_written_at(
+            r#"{ account = "codex" }"#,
+            Duration::from_millis(edit * 1000 + 100),
+        );
+
+        // Read the reset itself, or first read the following week's reset after a restart.
+        for reported in [if missed { edit + WEEK } else { edit }, edit + WEEK] {
+            let reset = stamp(reported).replace('Z', fraction);
+            rig.gauge("codex", 99.0, Some(&reset));
+            let api = rig.basic(vec![lane_demand("build", 1)]).serve();
+            let runner = rig.run(&api, "60");
+            calls(&api, "/health", 1);
+            let stderr = text(&runner.stop()).1;
+            assert!(start_lanes(&api).is_empty(), "{stderr}");
+            assert!(stderr.contains("push_through ended at"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_later_reading_cannot_revive_an_ended_entry_after_restart() {
+    for legacy in [false, true] {
+        let rig = Rig::new();
+        let edit = wall_seconds() - 3_600;
+        rig.push_through_written_at(r#"{ account = "codex" }"#, Duration::from_secs(edit));
+        let later = edit + WEEK + 30;
+        let earlier = edit + WEEK - 30;
+        if legacy {
+            fs::write(
+                rig.path("settings.toml.push-through.json"),
+                json!({"codex": {"until": null, "written_at": edit, "reset": stamp(later)}})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        for reported in [if legacy { earlier } else { later }, earlier, edit + WEEK] {
+            rig.gauge("codex", 99.0, Some(&stamp(reported)));
+            let api = rig.basic(vec![lane_demand("build", 1)]).serve();
+            let runner = rig.run(&api, "60");
+            calls(&api, "/health", 1);
+            let stderr = text(&runner.stop()).1;
+            assert!(start_lanes(&api).is_empty(), "{stderr}");
+            assert!(
+                stderr.contains("push_through ended at a previous weekly reset"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reset_seen_with_the_state_lock_busy_is_replayed_before_authorizing() {
+    for unreadable in [false, true] {
+        let rig = Rig::new();
+        let reset = wall_seconds() - 1;
+        rig.push_through_written_at(
+            r#"{ account = "codex" }"#,
+            Duration::from_secs(reset - 3_600),
+        );
+        let reset = stamp(reset);
+        rig.gauge("codex", 99.0, Some(&reset));
+        let lock = fs::File::create(rig.path("settings.toml.push-through.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let (release, held) = mpsc::channel();
+        let first_pass = Cell::new(true);
+        let api = two_passes_with_demand(rig.basic(vec![lane_demand("build", 1)]), move |req| {
+            if req.path == "/health" && first_pass.replace(false) {
+                held.recv_timeout(WAIT).unwrap();
+            }
+        });
+        let runner = rig.run(&api, "1");
+        calls(&api, "/health", 1);
+        assert!(start_lanes(&api).is_empty());
+        if unreadable {
+            tool(&rig.path("bin"), "codexbar", "printf 'not JSON'");
+        } else {
+            rig.gauge("codex", 99.0, None);
+        }
+        drop(lock);
+        release.send(()).unwrap();
+        calls(&api, "/health", 2);
+        let stderr = text(&runner.stop()).1;
+        assert!(start_lanes(&api).is_empty(), "{stderr}");
+        assert!(stderr.contains("push_through unavailable"), "{stderr}");
+        assert!(
+            stderr.contains(&format!("push_through ended at the weekly reset {reset}")),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn an_observed_reset_survives_failed_replacement_and_a_killed_runner() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example")]);
+    let reset = wall_seconds() - 1;
+    rig.push_through_written_at(
+        r#"{ account = "codex" }, { account = "claude:example" }"#,
+        Duration::from_secs(reset - 3_600),
+    );
+    let reset = stamp(reset);
+    rig.gauge("codex", 99.0, None);
+    rig.gauge("claude:example", 99.0, None);
+    let fresh_api = || {
+        rig.basic(vec![lane_demand("build", 1), lane_demand("review", 1)])
+            .serve()
+    };
+    let api = fresh_api();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(start_lanes(&api), ["build", "review"], "{stderr}");
+
+    let state = rig.path("settings.toml.push-through.json");
+    let backup = state.with_extension("backup");
+    rig.gauge("codex", 99.0, Some(&reset));
+    // Force a replacement failure after the runner has already loaded the old state.
+    let blocked = state.clone();
+    let saved = backup.clone();
+    let api = StandIn::start({
+        let api = rig.basic(vec![lane_demand("build", 1), lane_demand("review", 1)]);
+        move |req, _| {
+            if req.path == DEMAND {
+                fs::rename(&blocked, &saved).unwrap();
+                fs::create_dir(&blocked).unwrap();
+            }
+            api.answer(req)
+        }
+    });
+    let mut runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    runner.0.as_mut().unwrap().kill().unwrap();
+    let stderr = text(&runner.output()).1;
+    assert!(start_lanes(&api).is_empty(), "{stderr}");
+    assert!(stderr.contains("push_through unavailable"), "{stderr}");
+
+    fs::remove_dir(&state).unwrap();
+    fs::rename(&backup, &state).unwrap();
+    rig.gauge("codex", 99.0, None);
+    let api = fresh_api();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(start_lanes(&api), ["review"], "{stderr}");
+    assert!(
+        stderr.contains(&format!("push_through ended at the weekly reset {reset}")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_complete_gauge_response_keeps_its_reset_on_nonzero_exit() {
+    let rig = Rig::new();
+    let reset = wall_seconds() - 1;
+    rig.push_through_written_at(
+        r#"{ account = "codex" }"#,
+        Duration::from_secs(reset - 3_600),
+    );
+    let reset = stamp(reset);
+    rig.gauge("codex", 1.0, Some(&reset));
+    tool(
+        &rig.path("bin"),
+        "codexbar",
+        "cat \"$HOME/gauge-codex.json\"; exit 7",
+    );
+    for reason in ["exit status: 7", "99% weekly"] {
+        let api = rig.basic(vec![lane_demand("build", 1)]).serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let stderr = text(&runner.stop()).1;
+        assert!(start_lanes(&api).is_empty(), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(
+            stderr.contains(&format!("push_through ended at the weekly reset {reset}")),
+            "{stderr}"
+        );
+        tool(&rig.path("bin"), "codexbar", CODEXBAR);
+        rig.gauge("codex", 99.0, None);
+    }
+}
+
+#[test]
 fn an_edit_to_push_through_is_seen_only_on_the_next_pass() {
     let rig = Rig::new();
     let until = stamp(wall_seconds() + 7200);
@@ -1133,6 +1327,12 @@ fn unreadable_gauge_holds_only_when_there_is_no_live_entry() {
 #[test]
 fn deadline_kills_the_gauge_group_preserves_stderr_and_reads_again() {
     let rig = Rig::new();
+    let reset = wall_seconds() - 1;
+    let reset_text = stamp(reset);
+    rig.push_through_written_at(
+        r#"{ account = "codex" }"#,
+        Duration::from_secs(reset - 3_600),
+    );
     tool(
         &rig.path("bin"),
         "codexbar",
@@ -1140,6 +1340,7 @@ fn deadline_kills_the_gauge_group_preserves_stderr_and_reads_again() {
             r#"if [ ! -f "$HOME/gauge-recovered" ]; then
     printf '%s | %s\n' "$*" "${{CLAUDE_CONFIG_DIR:-none}}" >> "$HOME/gauge-calls"
     echo 'waiting on provider' >&2
+    printf '[{{"usage":{{"secondary":{{"usedPercent":1,"resetsAt":"{reset_text}"}}}}}}]\n'
     sleep 38 &
     child=$!
     printf '%s %s\n' "$$" "$child" > "$HOME/gauge-pids"
@@ -1190,7 +1391,11 @@ fi
     let stderr = text(&runner.stop()).1;
     let held = hold_lines(&stderr, "codex");
     assert_eq!(held.len(), 1, "{stderr}");
-    for detail in ["30-second deadline", "waiting on provider"] {
+    for detail in [
+        "30-second deadline",
+        "waiting on provider",
+        &format!("push_through ended at the weekly reset {reset_text}"),
+    ] {
         assert!(held[0].contains(detail), "{detail}: {stderr}");
     }
     assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
