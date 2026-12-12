@@ -486,8 +486,8 @@ pub(crate) struct WorkerGate<'a> {
     gate: Gate,
 }
 
-impl WorkerGate<'_> {
-    pub(crate) fn authorize(mut self, lane: &Id) -> Result<(), Error> {
+impl<'a> WorkerGate<'a> {
+    pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<impl FnOnce() + 'a>, Error> {
         let account = self.account;
         match self.gate.permission(
             account,
@@ -495,16 +495,35 @@ impl WorkerGate<'_> {
             tokens::now(),
             std::iter::once(lane.as_str()),
         ) {
-            Permission::Start => Ok(()),
-            Permission::PushThrough(until) => {
-                self.gate.announce(account, until);
-                Ok(())
-            }
+            Permission::Start => Ok(None),
+            Permission::PushThrough(until) => Ok(Some(move || self.gate.announce(account, until))),
             Permission::Hold => Err(Error::WorkerStartHeld {
                 lane: lane.clone(),
                 account: account.to_string(),
             }),
         }
+    }
+}
+
+/// A recognizable model CLI must use the provider whose weekly gauge authorizes the start.
+fn command_account(command: &[String], account: Option<Account<'_>>) -> Result<(), String> {
+    match command
+        .first()
+        .and_then(|arg| Path::new(arg).file_name())
+        .and_then(|name| name.to_str())
+    {
+        Some(provider @ ("codex" | "claude"))
+            if account.map(Account::provider) != Some(provider) =>
+        {
+            let account = account.map_or_else(
+                || "no model account".to_owned(),
+                |account| account.to_string(),
+            );
+            Err(format!(
+                "command runs {provider}, but the lane has {account}"
+            ))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -617,6 +636,12 @@ pub(crate) fn manual(
         _ => Ok(None),
     };
     let metered = new_start && !matches!(account, Ok(None));
+    let command = command.and_then(|command| {
+        if new_start && let Ok(account) = &account {
+            command_account(&command, *account)?;
+        }
+        Ok(command)
+    });
     let profile = match account {
         Ok(Some(account)) => profile(account).map_err(|error| error.to_string()),
         Ok(None) => Ok(None),

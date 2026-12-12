@@ -417,23 +417,23 @@ fn direct_grant(dir: &Path, target: &types::Target, main: &Oid) -> Result<(), Er
     Ok(())
 }
 
-fn direct_setup(dir: &Path, target: &types::Target, main: &Oid) -> Result<(), Error> {
+fn direct_setup(dir: &Path, target: &types::Target) -> Result<Oid, Error> {
+    let main = crate::git::main_tip(dir).and_then(|main| {
+        direct_grant(dir, target, &main)?;
+        Ok(main)
+    });
     let pull = target.pull.map(|pull| Error::DirectPull {
         repository: target.repository.clone(),
         pull,
     });
-    let problems: Vec<_> = [
-        direct_grant(dir, target, main).err(),
-        pull,
-        worktree::direct_destination(dir).err(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::DirectSetup(problems))
+    match (main, pull, worktree::direct_destination(dir)) {
+        (Ok(main), None, Ok(())) => Ok(main),
+        (main, pull, destination) => Err(Error::DirectSetup(
+            [main.err(), pull, destination.err()]
+                .into_iter()
+                .flatten()
+                .collect(),
+        )),
     }
 }
 
@@ -476,11 +476,6 @@ impl Launch {
             let first = std::mem::replace(&mut first, false);
             let gate = gate.take();
             Ok(async move {
-                // Authorize the first send after setting up the API client. A lost reply
-                // retries this same start even if its push-through expires in the meantime.
-                if let Some(gate) = gate {
-                    gate.authorize(lane)?;
-                }
                 if first {
                     if let Some(retry) = retry {
                         eprintln!("cm: starting launch {launch}. To retry a recorded start:\n{retry}");
@@ -490,7 +485,17 @@ impl Launch {
                         );
                     }
                 }
-                call!(work, record_start, epoch.as_str(), lane.as_str(), body)
+                // Client setup and terminal output can block. Authorize only once, just
+                // before dispatch, so a lost reply can retry the same start after expiry.
+                let announce = match gate {
+                    Some(gate) => gate.authorize(lane)?,
+                    None => None,
+                };
+                let started = call!(work, record_start, epoch.as_str(), lane.as_str(), body);
+                if let Some(announce) = announce {
+                    announce();
+                }
+                started
             })
         })
         .await?;
@@ -510,11 +515,18 @@ impl Launch {
 #[derive(Clone, Copy)]
 enum Take<'a> {
     Claim,
-    Worker,
+    LoopWorker,
+    ExplicitWorker,
     ConfiguredWorker {
         plan: &'a WorkerPlan,
         retry: &'a str,
     },
+}
+
+impl Take<'_> {
+    fn manual(self) -> bool {
+        matches!(self, Self::ExplicitWorker | Self::ConfiguredWorker { .. })
+    }
 }
 
 /// Steps 1 to 4: claims, and given a worktree puts it on the card's commit and lays out
@@ -523,19 +535,25 @@ enum Take<'a> {
 async fn take(ctx: &Ctx, args: ClaimArgs, start: &Launch, mode: Take<'_>) -> Result<bool, Error> {
     let epoch = ctx.epoch()?;
     let worker = !matches!(mode, Take::Claim);
+    let manual = mode.manual();
     let pending = match &args.worktree {
         Some(dir) => worktree::ready(dir, &args.reap, worker)?,
         None => false,
     };
+    if manual {
+        start.record(epoch, &args.lane, mode).await?;
+    }
     let tip = match &args.worktree {
         Some(dir) => Some(crate::git::main_tip(dir)?),
         None => None,
     };
     let base = tip.as_ref().map(Oid::to_string).or(args.base.clone());
-    start.record(epoch, &args.lane, mode).await?;
+    if !manual {
+        start.record(epoch, &args.lane, mode).await?;
+    }
     let launch = start.id();
     let body = types::ClaimBody {
-        base: base.clone(),
+        base,
         card: args.card.as_ref().map(Id::to_string),
         launch: launch.to_string(),
     };
@@ -553,6 +571,13 @@ async fn take(ctx: &Ctx, args: ClaimArgs, start: &Launch, mode: Take<'_>) -> Res
         Err(Error::Refused(types::Problem::Plain(problem)))
             if problem.code == types::ProblemPlainCode::NothingClaimable =>
         {
+            if manual && let Some(card) = &args.card {
+                match check_head(ctx, &args.lane, card).await {
+                    Err(error @ Error::LaneHead { .. }) => return Err(error),
+                    Err(error) => eprintln!("cm: checking the current head for {card}: {error}"),
+                    Ok(()) => {}
+                }
+            }
             return ctx
                 .show(
                     &serde_json::json!({"claimed": null, "launch": launch}),
@@ -626,12 +651,15 @@ async fn take(ctx: &Ctx, args: ClaimArgs, start: &Launch, mode: Take<'_>) -> Res
             }
             let direct_base = if file.direct && file.card_kind == CardKind::Work {
                 let target = direct_target(&file)?;
-                if worker {
-                    direct_setup(dir, target, &main)?;
+                let fresh = if manual {
+                    Some(direct_setup(dir, target)?)
                 } else {
                     direct_grant(dir, target, &main)?;
-                }
-                if !already_laid && (pending || matches!(mode, Take::ConfiguredWorker { .. })) {
+                    None
+                };
+                let base = if !already_laid
+                    && (pending || matches!(mode, Take::ConfiguredWorker { .. }))
+                {
                     let base = worktree::based(target)?;
                     if !pending {
                         worktree::fetched(dir, &base)?;
@@ -639,7 +667,13 @@ async fn take(ctx: &Ctx, args: ClaimArgs, start: &Launch, mode: Take<'_>) -> Res
                     Some(base)
                 } else {
                     None
+                };
+                // The worktree starts at the claim's pin. The submission floor also
+                // excludes work already on main before this launch could run.
+                if !already_laid && let Some(fresh) = fresh {
+                    file.tip = fresh;
                 }
+                base
             } else {
                 None
             };
@@ -1421,8 +1455,8 @@ pub struct Worker {
     command: Vec<String>,
 }
 
-/// Only a new manual launch checks a named card against demand. An existing launch may
-/// already hold a claim, and an unqualified claim lets the API pick the head itself.
+/// Check demand before a new named launch or after a named manual claim was refused.
+/// An existing launch may already hold a claim, so leave its first request alone.
 async fn check_head(ctx: &Ctx, lane: &Id, requested: &Id) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let demand = call!(with(epoch, "run")?, get_demand, epoch.as_str())?;
@@ -1494,6 +1528,7 @@ fn plan(
     worker: &Worker,
     launch: &Launch,
     checkout: Checkout,
+    loop_worker: bool,
 ) -> Result<(WorkerPlan, Option<WorkerConfig>), Error> {
     let new_start = matches!(launch, Launch::New(_));
     let needs_settings = checkout.needs_origin() || worker.command.is_empty();
@@ -1511,7 +1546,7 @@ fn plan(
     // The loop already resolved its lane and authorized its start. Its child uses that
     // configuration even if the user's default lane table differs or cannot be read.
     if let Some(dir) = explicit_checkout
-        && std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.id().as_str())
+        && loop_worker
     {
         return Ok((
             WorkerPlan::explicit(dir.clone(), worker.command.clone()),
@@ -1572,20 +1607,22 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         check_head(ctx, &worker.lane, card).await?;
     }
     let checkout = Checkout::find(args.worktree)?;
-    let (plan, config) = plan(ctx, &worker, &launch, checkout)?;
+    let loop_worker =
+        std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.id().as_str());
+    let (plan, config) = plan(ctx, &worker, &launch, checkout, loop_worker)?;
     let dir = &plan.dir;
     let retry = if let (Launch::New(id), Some(config)) = (&launch, &config) {
         config.retry(ctx, &worker, id, dir)?
     } else {
         String::new()
     };
-    let mode = if config.is_some() {
-        Take::ConfiguredWorker {
+    let mode = match (config, loop_worker) {
+        (Some(_), _) => Take::ConfiguredWorker {
             plan: &plan,
             retry: &retry,
-        }
-    } else {
-        Take::Worker
+        },
+        (None, true) => Take::LoopWorker,
+        (None, false) => Take::ExplicitWorker,
     };
     if let Some(origin) = &plan.origin {
         worktree::clone_for_work(dir, origin)?;

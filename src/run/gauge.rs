@@ -25,6 +25,13 @@ pub(super) enum Account<'a> {
 }
 
 impl<'a> Account<'a> {
+    pub(super) fn provider(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude(_) => "claude",
+        }
+    }
+
     pub(super) fn for_harness(
         harness: &str,
         profile: Option<&'a str>,

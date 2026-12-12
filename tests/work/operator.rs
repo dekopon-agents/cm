@@ -207,24 +207,95 @@ fn manual_model_starts_hold_at_the_weekly_ceiling_or_with_an_unreadable_gauge() 
 }
 
 #[test]
+fn new_manual_starts_require_a_matching_account_for_model_commands() {
+    for (lane, program, expected) in [
+        ("claude", "codex", "claude:testing"),
+        ("codex", "claude", "codex"),
+        ("person", "codex", "no model account"),
+        ("script", "claude", "no model account"),
+    ] {
+        for configured in [false, true] {
+            if configured && matches!(lane, "person" | "script") {
+                continue;
+            }
+            let op = Operator::new(false, FILES);
+            tool(&op.path("bin"), program, ASK);
+            let command = op.path("bin").join(program);
+            let mode = if program == "codex" { "exec" } else { "-p" };
+            if configured {
+                op.settings(&format!("[{command:?}, {mode:?}, '-']"));
+            }
+            match lane {
+                "claude" => {
+                    let profile = op.claude();
+                    op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+                }
+                "person" | "script" => {
+                    let limits = if lane == "script" {
+                        "limits = { capacity = 1, lease = 3600, attempts = 3 }\n"
+                    } else {
+                        ""
+                    };
+                    std::fs::write(
+                        op.path("config/cm/lanes.toml"),
+                        format!(
+                            "[files]\n[[lanes]]\nworker = {lane:?}\nkit = false\n{limits}\
+                             lane = {{ name = 'lane-a', asks = 2, preflight = false, after = [], adopts = false }}\n"
+                        ),
+                    ).unwrap();
+                }
+                _ => {}
+            }
+            let api = work_api(op.claim());
+            let mut cm = op.work(&api);
+            if !configured {
+                cm.arg("--").arg(command).args([mode, "-"]);
+            }
+            let out = cm.output().unwrap();
+            let (stdout, stderr) = text(&out);
+            assert!(!out.status.success(), "{stdout}\n{stderr}");
+            assert!(
+                stderr.contains(&format!("command runs {program}")),
+                "{stderr}"
+            );
+            assert!(stderr.contains(expected), "{stderr}");
+            assert!(api.requests().is_empty(), "{stdout}\n{stderr}");
+            assert!(!op.path("gauge-calls").exists());
+            assert!(!op.path("clones").exists());
+        }
+    }
+}
+
+#[test]
 fn manual_push_through_authorizes_the_start_once_across_api_retries() {
     let op = Operator::new(false, FILES);
-    let date = time::OffsetDateTime::now_utc().date() + time::Duration::days(1);
-    let reset = format!("{date}T00:00:00Z");
+    let boundary = time::OffsetDateTime::now_utc() + time::Duration::seconds(5);
+    let reset = stamp(boundary);
     op.settings_prefix(&format!(
         "push_through = [{{ account = 'codex', until = '{reset}' }}]"
     ));
     op.gauge("codex", None, &weekly(99, Some(&reset)));
     let claim = op.claim();
     let api = StandIn::start(move |req, n| match n {
-        0 => (503, problem("store", "start reply was lost")),
+        0 => {
+            let before_boundary = time::OffsetDateTime::now_utc() < boundary;
+            std::thread::sleep((boundary - time::OffsetDateTime::now_utc()).unsigned_abs());
+            if before_boundary {
+                (503, problem("store", "start reply was lost"))
+            } else {
+                (
+                    409,
+                    problem("nothing_claimable", "first send passed the test boundary"),
+                )
+            }
+        }
         1 => started(req),
         2 => (200, claim.to_string()),
         _ => (200, receipt("asked")),
     });
     let out = op
         .work(&api)
-        .env("CM_PATIENCE_SECONDS", "5")
+        .env("CM_PATIENCE_SECONDS", "12")
         .output()
         .unwrap();
     let (stdout, stderr) = text(&out);
@@ -238,6 +309,101 @@ fn manual_push_through_authorizes_the_start_once_across_api_retries() {
     assert!(seen[3].path.ends_with("/asks"));
     let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
     assert_eq!(calls.lines().count(), 1, "{calls}");
+}
+
+fn stamp(at: time::OffsetDateTime) -> String {
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        at.date(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
+#[test]
+fn manual_push_through_rechecks_the_entry_after_retry_output_blocks() {
+    start_blocked_at_push_through_boundary(false);
+}
+
+#[test]
+fn manual_push_through_rechecks_the_weekly_reset_after_retry_output_blocks() {
+    start_blocked_at_push_through_boundary(true);
+}
+
+fn start_blocked_at_push_through_boundary(reset_first: bool) {
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    let op = Operator::new(false, FILES);
+    let (account, profile) = if reset_first {
+        ("claude:testing", Some(op.claude()))
+    } else {
+        ("codex", None)
+    };
+    let boundary = time::OffsetDateTime::now_utc() + time::Duration::seconds(5);
+    let later = boundary + time::Duration::minutes(30);
+    let (until, reset) = if reset_first {
+        (later, boundary)
+    } else {
+        (boundary, later)
+    };
+    op.settings_prefix(&format!(
+        "push_through = [{{ account = '{account}', until = '{}' }}]",
+        stamp(until)
+    ));
+    op.gauge(
+        account,
+        profile.as_deref(),
+        &weekly(99, Some(&stamp(reset))),
+    );
+    let api = work_api(op.claim());
+    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let padding = [b'x'; 4096];
+    let mut written = 0;
+    loop {
+        match writer.write(&padding) {
+            Ok(n) => written += n,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("filling test stderr: {error}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+    let child = op
+        .work(&api)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(OwnedFd::from(writer)))
+        .spawn()
+        .unwrap();
+    let read_in_time = wait_for(3, || op.path("gauge-calls").is_file());
+    let before = api.requests();
+    let passed = wait_for(8, || time::OffsetDateTime::now_utc() >= boundary);
+    std::thread::scope(|scope| {
+        let drain = scope.spawn(|| {
+            let mut stderr = Vec::new();
+            reader.read_to_end(&mut stderr).unwrap();
+            String::from_utf8(stderr.split_off(written)).unwrap()
+        });
+        let out = child.wait_with_output().unwrap();
+        let stderr = drain.join().unwrap();
+        assert!(
+            read_in_time && passed,
+            "the gauge did not read before the boundary"
+        );
+        assert!(before.is_empty());
+        assert!(!out.status.success(), "{}\n{stderr}", text(&out).0);
+        let why = if reset_first {
+            "weekly reset has passed"
+        } else {
+            "entry lapsed"
+        };
+        assert!(stderr.contains(why), "{stderr}");
+        assert!(!stderr.contains("pushed through"), "{stderr}");
+        assert!(api.requests().is_empty(), "{stderr}");
+    });
 }
 
 #[test]
@@ -292,6 +458,42 @@ fn manual_non_head_is_refused_with_both_cards_before_starting() {
     let seen = api.requests();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].path, "/v1/epochs/demo/demand");
+}
+
+#[test]
+fn a_named_manual_claim_refusal_checks_the_current_head() {
+    for recorded in [false, true] {
+        let op = Operator::new(false, FILES);
+        token(&op.tokens, "demo", "run", None);
+        let api = StandIn::start(move |req, n| {
+            if req.path.ends_with("/demand") {
+                let cards = if !recorded && n == 0 {
+                    ["card-2", "card-1"]
+                } else {
+                    ["card-1", "card-2"]
+                };
+                (200, demand(&cards))
+            } else if req.path.ends_with("/starts") {
+                started(req)
+            } else {
+                (409, problem("nothing_claimable", "nothing for card-2"))
+            }
+        });
+        let mut command = op.work(&api);
+        command.args(["--card", "card-2"]);
+        if recorded {
+            command.args(["--launch", "recorded"]);
+        }
+        let out = command.output().unwrap();
+        let (stdout, stderr) = text(&out);
+        assert!(!out.status.success(), "{stdout}\n{stderr}");
+        assert!(stderr.contains("requested card card-2"), "{stderr}");
+        assert!(stderr.contains("serves card-1 first"), "{stderr}");
+        let seen = api.requests();
+        assert_eq!(seen.len(), if recorded { 2 } else { 4 });
+        assert!(seen[seen.len() - 2].path.ends_with("/claims"));
+        assert!(seen.last().unwrap().path.ends_with("/demand"));
+    }
 }
 
 #[test]
@@ -627,6 +829,31 @@ fn a_recorded_manual_command_checks_adoption_before_running_in_an_existing_check
 }
 
 #[test]
+fn a_loop_worker_can_still_land_direct_when_the_claim_names_a_pull() {
+    let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
+    let mut claim = op.claim();
+    claim["target"]["pull"] = json!(7);
+    let api = work_api(claim);
+    let out = op
+        .work(&api)
+        .env("CM_RUN_WORKER_LAUNCH", "recorded")
+        .args(["--launch", "recorded", "--card", "card-1", "--direct", "--worktree"])
+        .arg(&op.work)
+        .args([
+            "--", "sh", "-c",
+            r#"printf 'change\n' > src.txt; printf '{"summary":"Change the file"}\n' > .cm/result.json"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let seen = api.requests();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].path.ends_with("/result"));
+    assert_eq!(seen[1].json()["revision"]["commit"], origin_main(&op.work));
+    assert!(!op.path("gauge-calls").exists());
+}
+
+#[test]
 fn a_pinned_direct_checkout_cannot_report_a_commit_main_held_before_the_claim() {
     for new_checkout in [false, true] {
         let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
@@ -700,6 +927,111 @@ fn a_pinned_direct_checkout_cannot_report_a_commit_main_held_before_the_claim() 
         let seen = api.requests();
         assert_eq!(seen.len(), 1, "{:?}", text(&out));
         assert!(seen[0].path.ends_with("/claims"));
+    }
+}
+
+#[test]
+fn direct_work_reads_base_after_start_and_keeps_it_as_the_submission_floor() {
+    for missing in [false, true] {
+        let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
+        let source = op.work.clone();
+        let advance = op.path("new-tip");
+        let tip_file = advance.clone();
+        let mut claim = op.claim();
+        claim["target"]["base"]["from"] = json!("preflight");
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/starts") {
+                let tip = commit(
+                    &source,
+                    &[("recipe.md", "Before the claim\n")],
+                    "Advance main",
+                );
+                std::fs::write(&tip_file, tip).unwrap();
+                started(req)
+            } else {
+                (200, claim.to_string())
+            }
+        });
+        let work = if missing {
+            op.path("new checkout")
+        } else {
+            op.work.clone()
+        };
+        let mut child = op
+            .work(&api)
+            .arg("--worktree")
+            .arg(&work)
+            .args(["--", "sh", "-c", "touch .cm/worker-ran; exec sleep 30"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = wait_for(10, || work.join(".cm/worker-ran").is_file());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ready, "the harness did not run");
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
+        assert!(sh(&work, &["branch", "--show-current"]).is_empty());
+        let tip = std::fs::read_to_string(advance).unwrap();
+        let seen = api.requests();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].json()["base"], tip);
+        let start = seen[0].json();
+        let launch = start["launch"].as_str().unwrap();
+        let out = op
+            .cmd(&api)
+            .args(["submit", "--worktree"])
+            .arg(&work)
+            .args([
+                "--launch",
+                launch,
+                "--commit",
+                &tip,
+                "--adopt",
+                "rule/example=recipe.md",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{:?}", text(&out));
+        assert!(
+            text(&out)
+                .1
+                .contains(&format!("is not beyond main's {tip}"))
+        );
+        assert_eq!(api.requests().len(), 2);
+    }
+}
+
+#[test]
+fn direct_work_rechecks_the_grant_on_main_after_the_claim_reply() {
+    for missing in [false, true] {
+        let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
+        let source = op.work.clone();
+        let claim = op.claim();
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/starts") {
+                started(req)
+            } else if req.path.ends_with("/claims") {
+                sh(&source, &["rm", DIRECT_GRANT.0]);
+                commit(&source, &[], "Revoke direct commits");
+                (200, claim.to_string())
+            } else {
+                (200, receipt("released"))
+            }
+        });
+        let work = if missing {
+            op.path("new checkout")
+        } else {
+            op.work.clone()
+        };
+        let out = op.work(&api).arg("--worktree").arg(&work).output().unwrap();
+        assert!(!out.status.success(), "{:?}", text(&out));
+        assert!(text(&out).1.contains("has no file .cm-direct.toml"));
+        assert!(!work.join(".cm/packet-seen").exists());
+        assert!(sh(&work, &["branch", "--list", "card/*"]).is_empty());
+        let seen = api.requests();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].path.ends_with("/release"));
     }
 }
 

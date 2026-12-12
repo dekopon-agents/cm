@@ -37,9 +37,9 @@ pub struct ClaimFile {
     pub lane: Id,
     pub launch: Id,
     pub reap: Vec<String>,
-    /// Main's tip as cm fetched it for the claim, and what a named work commit must be beyond.
-    /// On a repeated work claim with a client base, that base is the tip its first request sent.
-    /// A preflight base can set the worktree's starting point without changing this bound.
+    /// The floor a named work commit must be beyond. For manual direct work this is main
+    /// as fetched before the harness starts, regardless of the checkout pin. Otherwise it
+    /// is the tip fetched for the claim, or the original client base on a repeated claim.
     pub tip: Oid,
     pub direct: bool,
     pub card: String,

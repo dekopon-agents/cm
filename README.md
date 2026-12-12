@@ -25,12 +25,14 @@ runner lane table and settings file. Place them beside `config.toml` as `lanes.t
 The worktree defaults to `<worktrees>/<launch>`. A missing folder, including one named by
 `--worktree`, is cloned from the lane's configured origin. The claim determines its checkout.
 An adopting lane requires a matching direct grant on fetched `origin/main` before its work
-harness starts. A named `--card` on a new manual launch uses the run token to check demand and
-reports the lane's head if it serves a different card. To retry a recorded launch, use the
-command printed when the start was sent.
+harness starts. Before a new named manual launch and after a named manual claim is refused
+as unclaimable, cm uses the run token to check demand. If the lane serves another card first,
+cm names both cards. To retry a recorded launch, use the command printed when cm began
+recording the start.
 
-New model starts use the same weekly gauge and `push_through` settings as the runner, including
-with a command override. Work on a recorded launch does not check the weekly gauge again.
+New model starts use the lane account's weekly gauge and `push_through` settings. If the
+configured command or override invokes `codex` or `claude`, it must match the lane account's
+provider. Work on a recorded launch does not check the weekly gauge again.
 
 A command after `--` overrides the configured harness. Harnesses read the packet from stdin.
 For a `codex exec` command without an explicit last-message option, cm sets
