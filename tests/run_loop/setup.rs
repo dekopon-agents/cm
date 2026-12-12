@@ -11,13 +11,36 @@ fn the_loop_holds_for_setup_failures_then_recovers_after_a_success() {
     let mapped = rig.path("mapped.git");
     repositories::settings(&rig, &format!("\"a/x\" = {mapped:?}"));
     let state = rig.basic(Vec::new());
-    let starts = Cell::new(0);
+    let starts = RefCell::new(state.events.clone());
     let claims = Cell::new(0);
     let releases = Cell::new(0);
     let asks = Cell::new(0);
+    let passes = Cell::new(0);
+    let delayed = rig.path("home/delay-clone");
+    let unblock = rig.path("home/finish-clone");
+    let racing_pass = rig.path("racing-pass");
+    let logs = rig.path("logs/build");
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
-            let cards = if releases.get() < 4 && releases.get() + asks.get() == starts.get() {
+            let pass = passes.get() + 1;
+            passes.set(pass);
+            let third_in_flight = claims.get() == 3 && !unblock.exists();
+            if third_in_flight {
+                // Finish the third setup after the loop has sent this demand request.
+                // Let demand see another claimable card as soon as it has failed.
+                let launches = starts.borrow();
+                let launch = launches.last().unwrap()["launch"].as_str().unwrap();
+                fs::write(&racing_pass, pass.to_string()).unwrap();
+                fs::write(&unblock, "").unwrap();
+                until(|| {
+                    logs.join(format!("{launch}.setup.json"))
+                        .exists()
+                        .then_some(())
+                });
+            }
+            let cards = if third_in_flight
+                || (releases.get() < 4 && releases.get() + asks.get() + 1 == starts.borrow().len())
+            {
                 &["bug"][..]
             } else {
                 &[]
@@ -28,11 +51,17 @@ fn the_loop_holds_for_setup_failures_then_recovers_after_a_success() {
             );
         }
         if req.path.ends_with("/starts") {
-            starts.set(starts.get() + 1);
+            record_start(&starts, req, seconds());
+        }
+        if req.path == EVENTS {
+            return event_page(&starts);
         }
         if req.path.ends_with("/claims") {
             let sequence = claims.get() + 1;
             claims.set(sequence);
+            if sequence == 3 {
+                fs::write(&delayed, "").unwrap();
+            }
             if sequence == 4 {
                 symlink(&origin, &mapped).unwrap();
             }
@@ -51,7 +80,20 @@ fn the_loop_holds_for_setup_failures_then_recovers_after_a_success() {
         }
         state.answer(req)
     });
-    let runner = rig.run(&api, "1");
+    let cmd = rig.git_wrapper(
+        &api,
+        r#"
+case "$*" in
+    *mapped.git*)
+        i=0
+        while [ -f "$HOME/delay-clone" ] && [ ! -f "$HOME/finish-clone" ] && [ "$i" -lt 1000 ]; do
+            sleep 0.01
+            i=$((i+1))
+        done ;;
+esac
+"#,
+    );
+    let runner = rig.run_with(cmd, "1");
     calls(&api, "/release", 4);
     calls(&api, "/asks", 1);
     // The next pass observes the new failure after the successful setup.
@@ -80,45 +122,41 @@ fn the_loop_holds_for_setup_failures_then_recovers_after_a_success() {
         }
     }
     assert_eq!(start_passes.len(), 5, "{start_passes:?}");
-    assert!(start_passes[3] >= start_passes[2] + 2, "{start_passes:?}");
-    // The successful fourth launch ends the streak even though a later launch fails again.
-    assert_eq!(
-        holds.len(),
-        (start_passes[4] - start_passes[2] - 1) as usize,
-        "{stderr}"
+    let race = fs::read_to_string(rig.path("racing-pass"))
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(
+        start_passes[3] > race,
+        "{start_passes:?}, third failure in pass {race}"
     );
+    // The successful fourth launch ends the streak even though a later launch fails again.
+    assert_eq!(holds.len(), start_passes[4] - race, "{stderr}");
 }
 
 #[test]
-fn legacy_clone_failures_leave_pending_slots_and_the_watchdog_alone_after_restart() {
+fn setup_failures_use_the_hourly_budget_and_neither_watchdog_pauses_the_lane() {
     let rig = Rig::new();
     let origin = rig.path("origin.git");
     let unavailable = rig.path("unavailable.git");
     let state = rig.basic(Vec::new());
     fs::rename(&origin, &unavailable).unwrap();
-    let now = rig.now;
-    let starts = RefCell::new(Vec::<Value>::new());
+    let starts = RefCell::new(state.events.clone());
     let api = StandIn::start(move |req, _| {
         if req.path.ends_with("/starts") {
-            let mut starts = starts.borrow_mut();
-            let mut event = start_event(starts.len() as u64 + 2, "build", now);
-            event["launch"] = req.json()["launch"].clone();
-            starts.push(event);
+            record_start(&starts, req, seconds());
         }
         if req.path == DEMAND {
             return (
                 200,
                 json!({"lanes": [
-                    lane("build", &["card-1"], 1, starts.borrow().len() as u32),
+                    lane("build", &["card-1"], 1, starts.borrow().len() as u32 - 1),
                 ]})
                 .to_string(),
             );
         }
         if req.path == EVENTS {
-            return (
-                200,
-                json!({"lineage": "l-1", "page": "all", "entries": *starts.borrow()}).to_string(),
-            );
+            return event_page(&starts);
         }
         state.answer(req)
     });
@@ -130,20 +168,362 @@ fn legacy_clone_failures_leave_pending_slots_and_the_watchdog_alone_after_restar
     assert!(requests(&api, "/claims").is_empty());
     assert!(requests(&api, "/release").is_empty());
 
-    // On restart the API still sees the starts that made no claims. Age them
-    // past the watchdog threshold, within the hourly budget's window, and recover the origin.
+    // The starts have aged out of the API's pending count but still use the hourly budget.
+    // Neither a one-off pass nor a restarted loop may pause the lane for those failures.
     fs::rename(&unavailable, &origin).unwrap();
     let mut restarted = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
     for (index, start) in starts.iter().enumerate() {
-        let mut event = start_event(index as u64 + 2, "build", now - 900);
+        let mut event = start_event(index as u64 + 2, "build", seconds() - 900);
         event["launch"] = start.json()["launch"].clone();
         restarted.events.push(event);
     }
+    let pending_retry = retry_file(
+        &rig,
+        starts.last().unwrap().json()["launch"].as_str().unwrap(),
+    );
+    force_retry_at(
+        &pending_retry,
+        6,
+        SystemTime::now() - Duration::from_secs(1),
+    );
     let api = restarted.serve();
+    let out = rig
+        .cmd(&api)
+        .args(["run", "--once", "--no-ship"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).0.contains("build: start 0"), "{:?}", text(&out));
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 2);
+    let out = runner.stop();
+    assert!(
+        text(&out).1.contains("setup failing (6 in a row)"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(requests(&api, "/faults").is_empty());
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+fn seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn record_start(starts: &RefCell<Vec<Value>>, request: &Request, at: u64) {
+    let mut starts = starts.borrow_mut();
+    let mut event = start_event(starts.len() as u64 + 1, "build", at);
+    event["launch"] = request.json()["launch"].clone();
+    starts.push(event);
+}
+
+fn event_page(entries: &RefCell<Vec<Value>>) -> (u16, String) {
+    (
+        200,
+        json!({"lineage":"l-1", "page":"all", "entries": *entries.borrow()}).to_string(),
+    )
+}
+
+fn retry_file(rig: &Rig, launch: &str) -> PathBuf {
+    rig.path(&format!("state/cm/demo/setup-retries/{launch}.json"))
+}
+
+fn force_retry_at(path: &Path, count: u32, at: SystemTime) {
+    create(path.parent().unwrap());
+    let retry = json!({"count":count, "at": at});
+    fs::write(path, retry.to_string()).unwrap();
+}
+
+#[test]
+fn a_restart_keeps_the_deadline_and_observes_a_retry_worker_that_outlives_its_loop() {
+    let rig = Rig::new();
+    let unavailable = rig.path("unavailable.git");
+    repositories::settings(&rig, &format!("\"a/x\" = {unavailable:?}"));
+    let state = rig.basic(Vec::new());
+    let mut events = state.events.clone();
+    seed_failures(&rig, &mut events, 3);
+    let retry = retry_file(&rig, "old-4");
+    force_retry_at(&retry, 3, SystemTime::now() + Duration::from_secs(300));
+
+    let starts = RefCell::new(events);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/starts") {
+            record_start(&starts, req, seconds());
+        }
+        if req.path == DEMAND {
+            // Another claimable card and capacity are available even while the retry clones.
+            return (
+                200,
+                json!({"lanes":[lane("build", &["bug"], 1, 0)]}).to_string(),
+            );
+        }
+        if req.path == EVENTS {
+            return event_page(&starts);
+        }
+        if req.path.ends_with("/claims") {
+            let target = repositories::target("bug", "a/x");
+            return (
+                200,
+                repositories::reply("bug", "bug", Some(target), None).to_string(),
+            );
+        }
+        if req.path.ends_with("/release") {
+            assert_eq!(req.json()["setup"], true);
+        }
+        state.answer(req)
+    });
+
+    let held = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let out = held.stop();
+    assert!(requests(&api, "/starts").is_empty());
+    assert!(
+        text(&out)
+            .1
+            .contains("setup failing (3 in a row): fixture failure 3")
+    );
+
+    force_retry_at(&retry, 3, SystemTime::now() - Duration::from_secs(1));
+    let git = r#"
+case "$*" in
+    *unavailable.git*)
+        touch "$HOME/clone-entered"
+        i=0
+        while [ ! -f "$HOME/finish-clone" ] && [ "$i" -lt 1000 ]; do
+            sleep 0.02
+            i=$((i+1))
+        done ;;
+esac
+"#;
+    let first = rig.run_with(rig.git_wrapper(&api, git), "60");
+    until(|| rig.path("home/clone-entered").exists().then_some(()));
+    calls(&api, "/health", 2);
+    first.stop();
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert!(requests(&api, "/release").is_empty());
+
+    let second = rig.run_with(rig.git_wrapper(&api, git), "1");
+    calls(&api, "/health", 3);
+    assert_eq!(
+        requests(&api, "/starts").len(),
+        1,
+        "retry worker was still cloning"
+    );
+    fs::write(rig.path("home/finish-clone"), "").unwrap();
+    calls(&api, "/release", 1);
+    calls(&api, "/health", 4);
+    let out = second.stop();
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert!(
+        text(&out)
+            .1
+            .contains("setup failing (3 in a row): fixture failure 3")
+    );
+    assert!(
+        text(&out).1.contains("setup failing (4 in a row):"),
+        "{:?}",
+        text(&out)
+    );
+}
+
+fn seed_failures(rig: &Rig, events: &mut Vec<Value>, count: u64) {
+    let logs = rig.path("logs/build");
+    create(&logs);
+    for n in 1..=count {
+        let seq = n + 1;
+        events.push(start_event(seq, "build", seconds() - 7200 + n));
+        let log = fs::File::create(logs.join(format!("old-{seq}.setup.json"))).unwrap();
+        serde_json::to_writer(
+            &log,
+            &json!({
+                "setup":"failed",
+                "stage":"before_claim",
+                "reason":format!("fixture failure {n}"),
+            }),
+        )
+        .unwrap();
+        let completed = UNIX_EPOCH + Duration::from_secs(seconds() - 7100 + n);
+        log.set_times(fs::FileTimes::new().set_modified(completed))
+            .unwrap();
+    }
+}
+
+#[test]
+fn ten_pre_claim_failures_leave_a_board_alert_and_the_lane_keeps_retrying() {
+    for (site, cause) in [
+        ("runner clone", "git clone"),
+        ("worker fetch", "fixture-fetch-failure"),
+        ("no-base fallback", "git clone"),
+    ] {
+        let rig = Rig::new();
+        let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+        let mut history = state.events.clone();
+        seed_failures(&rig, &mut history, 9);
+        let pending = retry_file(&rig, "old-10");
+        force_retry_at(&pending, 9, SystemTime::now() - Duration::from_secs(1));
+        if site != "worker fetch" {
+            fs::rename(rig.path("origin.git"), rig.path("unavailable.git")).unwrap();
+        }
+        if site == "no-base fallback" {
+            repositories::settings(&rig, "");
+        }
+        let events = RefCell::new(history);
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/starts") {
+                record_start(&events, req, seconds());
+            }
+            if req.path == DEMAND {
+                let pending = (events.borrow().len() - 10) as u32;
+                return (
+                    200,
+                    json!({"lanes":[lane("build", &["bug"], 1, pending)]}).to_string(),
+                );
+            }
+            if req.path == EVENTS {
+                return event_page(&events);
+            }
+            if req.path.ends_with("/claims") {
+                assert_eq!(site, "no-base fallback");
+                return (409, problem("no_base", "a work card needs a base"));
+            }
+            if req.path == "/v1/epochs/demo/board?setup=true" {
+                let cost =
+                    json!({"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"unknown":0});
+                return (200, json!({
+                    "cards":[], "forces":0, "preflight_rejections":0,
+                    "lanes":[{"lane":"build","paused":false,"setup_releases":0}],
+                    "costs":{"work":cost,"gate":cost,"preflight":cost,"triage":cost,"waste":cost}
+                }).to_string());
+            }
+            state.answer(req)
+        });
+        let board = || {
+            let out = rig.cmd(&api).arg("board").output().unwrap();
+            assert!(out.status.success(), "{site}: {:?}", text(&out));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let run = |every| {
+            if site != "worker fetch" {
+                return rig.run(&api, every);
+            }
+            let git = r#"
+case " $* " in
+    *" fetch "*) echo fixture-fetch-failure >&2; exit 1 ;;
+esac
+"#;
+            rig.run_with(rig.git_wrapper(&api, git), every)
+        };
+        let prefix = "build: 10 consecutive worktree setup failures:";
+        assert!(!board().contains(prefix), "{site}");
+        let runner = run("1");
+        let seen = calls(&api, "/starts", 1);
+        let body = seen[0].json();
+        let launch = body["launch"].as_str().unwrap();
+        let tenth = retry_file(&rig, launch);
+        until(|| {
+            rig.path(&format!("logs/build/{launch}.setup.json"))
+                .exists()
+                .then_some(())
+        });
+        // Wait for a pass that reads demand after the outcome was published.
+        let next_pass = requests(&api, DEMAND).len() + 1;
+        calls(&api, DEMAND, next_pass);
+        calls(&api, "/health", next_pass);
+        let out = runner.stop();
+        let view = board();
+        let alerts: Vec<_> = view
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .collect();
+        assert_eq!(alerts.len(), 1, "{site}: {view}");
+        assert!(alerts[0].contains(cause), "{site}: {}", alerts[0]);
+        assert!(
+            text(&out).1.contains("setup failing (10 in a row)"),
+            "{site}: {:?}",
+            text(&out)
+        );
+        // Elapse the saved backoff and retry. The same alert stays on the board.
+        force_retry_at(&tenth, 10, SystemTime::now() - Duration::from_secs(1));
+        let retry = run("60");
+        let seen = calls(&api, "/starts", 2);
+        let next = seen[1].json();
+        let next = next["launch"].as_str().unwrap();
+        until(|| {
+            rig.path(&format!("logs/build/{next}.setup.json"))
+                .exists()
+                .then_some(())
+        });
+        let out = retry.stop();
+        assert!(
+            text(&out).1.contains("setup failing (10 in a row)"),
+            "{site}: {:?}",
+            text(&out)
+        );
+        assert_eq!(board(), view, "{site}");
+        assert!(requests(&api, "/faults").is_empty(), "{site}");
+        assert!(requests(&api, "/release").is_empty(), "{site}");
+    }
+}
+
+#[test]
+fn aged_setup_failure_does_not_erase_another_starts_pending_reservation() {
+    let rig = Rig::new();
+    let state = rig.basic(Vec::new());
+    let mut events = state.events.clone();
+    seed_failures(&rig, &mut events, 1);
+    let events = RefCell::new(events);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            let now = seconds();
+            let mut events = events.borrow_mut();
+            events[1]["at"] = json!(now - 600);
+            events.push(start_event(3, "build", now - 30));
+            return (
+                200,
+                json!({"lanes":[lane("build", &["card"], 1, 1)]}).to_string(),
+            );
+        }
+        if req.path == EVENTS {
+            return event_page(&events);
+        }
+        state.answer(req)
+    });
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
-    calls(&api, "/asks", 1);
     runner.stop();
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn a_one_off_watchdog_uses_the_loops_setup_records() {
+    let rig = Rig::new();
+    let state = rig.basic(Vec::new());
+    let mut events = state.events.clone();
+    seed_failures(&rig, &mut events, 3);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            return (200, json!({"lanes":[lane("build", &[], 1, 0)]}).to_string());
+        }
+        if req.path == EVENTS {
+            return (
+                200,
+                json!({"lineage":"l-1","page":"all","entries":events}).to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    // The loop registers the configured log location before a one-off pass reads it.
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    runner.stop();
+    let out = rig
+        .cmd(&api)
+        .args(["run", "--once", "--no-ship"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
     assert!(requests(&api, "/faults").is_empty());
-    assert_eq!(requests(&api, "/starts").len(), 1);
 }

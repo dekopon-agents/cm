@@ -153,6 +153,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
             .env("CM_TOKEN_DIR", "tokens")
             .env("CM_PATIENCE_SECONDS", "3")
             .env("HOME", self.path("home"))
+            .env("XDG_STATE_HOME", self.path("state"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")

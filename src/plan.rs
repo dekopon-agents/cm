@@ -399,6 +399,10 @@ pub async fn board(ctx: &Ctx) -> Result<(), Error> {
             let total = lane.setup_releases.filter(|&total| total > 0)?;
             Some(format!("{}: {total} setup releases", lane.lane))
         }));
+        match crate::setup::Alert::for_epoch(epoch) {
+            Ok(alerts) => rows.extend(alerts.iter().map(ToString::to_string)),
+            Err(error) => eprintln!("cm board: cannot read local setup alerts: {error}"),
+        }
         rows.join("\n")
     })
 }

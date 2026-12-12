@@ -11,8 +11,8 @@ use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
-use super::setup::{Lanes as SetupLanes, Launch, Starts};
-use super::{Mode, reviews, wanted};
+use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
+use super::{DemandTime, Mode, reviews, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -57,9 +57,11 @@ pub(super) async fn run(
     let mut interrupt = Interrupt::Listening(signal);
     let every = Duration::from_secs(every);
     let mut setups = SetupLanes::default();
-    let mut setup_logs = BTreeMap::<String, BTreeSet<PathBuf>>::new();
+    let mut history = History::open(epoch)?;
+    let mut registered = BTreeSet::new();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
+        let pass_time = SystemTime::now();
         if let Err(error) =
             tokens::read_key(key).and_then(|key| tokens::renew(&key, epoch, 6 * 3600))
         {
@@ -98,23 +100,35 @@ pub(super) async fn run(
         // previously observed clone failures eligible for the watchdog.
         if let Some(config) = &config {
             for (lane, settings) in &config.runner.lanes {
-                if let Some(logs) = &settings.logs {
-                    setup_logs
-                        .entry(lane.to_ascii_lowercase())
-                        .or_default()
-                        .insert(logs.clone());
+                if let Some(logs) = &settings.logs
+                    && !logs.as_os_str().is_empty()
+                {
+                    let location = (lane.to_ascii_lowercase(), logs.clone());
+                    if !registered.contains(&location) {
+                        match history.register(lane, logs) {
+                            Ok(()) => {
+                                registered.insert(location);
+                            }
+                            Err(error) => {
+                                eprintln!("cm run: cannot register setup logs on {lane}: {error}")
+                            }
+                        }
+                    }
                 }
             }
         }
-        setups.begin(began, every);
+        let mut printed = BTreeSet::new();
         let pass = Pass {
             config: config.as_ref(),
             interrupt: &mut interrupt,
             setups: &mut setups,
-            setup_logs: &setup_logs,
-            began,
+            history: &mut history,
+            printed: &mut printed,
+            began: pass_time,
+            every,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
+        setups.print_holds(&mut printed);
         if interrupt.wait(every.saturating_sub(began.elapsed())).await {
             break;
         }
@@ -126,8 +140,10 @@ pub(super) struct Pass<'a> {
     config: Option<&'a Config>,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
-    setup_logs: &'a BTreeMap<String, BTreeSet<PathBuf>>,
-    began: Instant,
+    history: &'a mut History,
+    printed: &'a mut BTreeSet<String>,
+    began: SystemTime,
+    every: Duration,
 }
 
 struct Config {
@@ -141,7 +157,6 @@ struct PlannedLane<'a> {
     name: &'a str,
     cards: &'a [String],
     ready: Ready<'a>,
-    retry: bool,
 }
 
 impl Pass<'_> {
@@ -151,21 +166,15 @@ impl Pass<'_> {
         self.interrupt.wait(Duration::ZERO).await
     }
 
-    pub(super) fn setup_failure(&self, lane: &str, launch: &str) -> Option<Stage> {
-        let dirs = self.setup_logs.get(&lane.to_ascii_lowercase())?;
-        let launch = launch
-            .parse()
-            .inspect_err(|error| eprintln!("cm run: cannot identify worktree setup: {error}"))
-            .ok()?;
-        dirs.iter()
-            .find_map(|logs| match setup::read(&setup::path(logs, &launch)) {
-                Ok(Some((_, Outcome::Failed { stage, .. }))) => Some(stage),
-                Ok(_) => None,
-                Err(error) => {
-                    eprintln!("cm run: cannot read worktree setup: {error}");
-                    None
-                }
-            })
+    pub(super) fn refresh_setups(&mut self, events: &[types::Logged]) {
+        self.history.refresh(events);
+        self.setups
+            .refresh(self.history, events, self.began, self.every);
+        self.setups.print_holds(self.printed);
+    }
+
+    pub(super) fn setup_failure(&self, launch: &str) -> Option<(SystemTime, Stage)> {
+        self.history.failure(launch)
     }
 
     pub(super) async fn starts(
@@ -174,7 +183,7 @@ impl Pass<'_> {
         epoch: &Id,
         lanes: &[types::LaneDemand],
         events: &[types::Logged],
-        now: u64,
+        demand: DemandTime,
     ) {
         let Some(config) = self.config else {
             return;
@@ -182,14 +191,15 @@ impl Pass<'_> {
         let mut planned = Vec::new();
         for row in lanes {
             let lane = row.lane.as_str();
-            let retry = match self.setups.starts(lane, self.began) {
-                Starts::Open => false,
-                Starts::Hold => continue,
-                Starts::Retry => true,
-            };
-            let setup_failure = |launch: &str| self.setup_failure(lane, launch);
+            if matches!(
+                self.setups.starts(self.history, lane, self.began),
+                Starts::Hold
+            ) {
+                continue;
+            }
+            let setup_failure = |launch: &str| self.setup_failure(launch);
             let Some(cards) =
-                wanted(row, Some(events), now, setup_failure).filter(|cards| !cards.is_empty())
+                wanted(row, Some(events), demand, setup_failure).filter(|cards| !cards.is_empty())
             else {
                 continue;
             };
@@ -207,7 +217,6 @@ impl Pass<'_> {
                 name: lane,
                 cards,
                 ready,
-                retry,
             });
         }
 
@@ -232,7 +241,6 @@ impl Pass<'_> {
                 name: lane,
                 cards,
                 ready,
-                retry,
             } = plan;
             let account = ready.account();
             let Some(gauge) = gauges.get_mut(&account) else {
@@ -242,6 +250,14 @@ impl Pass<'_> {
             if gauge.held() {
                 continue;
             }
+            // Gauges and earlier lanes can take time. Honor setups completed
+            // while they ran before sending this lane's starts.
+            self.refresh_setups(events);
+            let retry = match self.setups.starts(self.history, lane, self.began) {
+                Starts::Open => false,
+                Starts::Hold => continue,
+                Starts::Retry => true,
+            };
             let until = config.push_through.get(&account.to_string());
             for card in *cards {
                 if self.interrupt.wait(Duration::ZERO).await {
@@ -287,10 +303,12 @@ impl Pass<'_> {
                     gauge.announce(account, until);
                 }
                 match started {
-                    Ok(Some(worker)) => {
-                        let failed_setup = matches!(worker, Launch::Finished { .. });
-                        self.setups.launched(lane, worker);
-                        if *retry || failed_setup {
+                    Ok(Some(Launch::SetupFailed { at, outcome })) => {
+                        self.history.record(&launch, at, outcome);
+                        break;
+                    }
+                    Ok(Some(Launch::Worker)) => {
+                        if retry {
                             break;
                         }
                     }
@@ -631,17 +649,22 @@ impl<'a> Ready<'a> {
         {
             let outcome = Outcome::failed(Stage::BeforeClaim, &error);
             setup::publish(Some(&status), &outcome);
-            return Ok(Launch::Finished {
+            return Ok(Launch::SetupFailed {
                 at: SystemTime::now(),
                 outcome,
             });
         }
-        let log_path = self.logs.join(format!("{launch}.log"));
+        let log_path = log_path(self.logs, launch);
         let log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log_path)
             .map_err(|e| Error::io(&log_path, e))?;
+        // The worker inherits the lock on its log until it exits. A new loop
+        // process can tell whether the worker is still setting up after a restart.
+        if let Err(error) = log.try_lock() {
+            eprintln!("cm run: cannot track setup worker {launch}: {error}");
+        }
         let stderr = log.try_clone().map_err(|e| Error::io(&log_path, e))?;
         let cm =
             std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
@@ -698,12 +721,12 @@ impl<'a> Ready<'a> {
         } else {
             command.env_remove("CLAUDE_CONFIG_DIR");
         }
-        let child = command.spawn().map_err(|e| Error::Tool {
+        command.spawn().map_err(|e| Error::Tool {
             command: "cm work".to_owned(),
             why: e.to_string(),
         })?;
         // The loop watches setup only. Dropping the handle leaves the worker running.
-        Ok(Launch::Worker { child, status })
+        Ok(Launch::Worker)
     }
 }
 
@@ -807,7 +830,7 @@ async fn start(
         .filter(|warning| !warning.noted)
         .map(|warning| warning.line.as_str());
     let worker = ready.spawn(epoch, lane, card, launch, &clone, note)?;
-    if let Launch::Finished {
+    if let Launch::SetupFailed {
         outcome: Outcome::Failed { reason, .. },
         ..
     } = &worker

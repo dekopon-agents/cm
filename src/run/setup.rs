@@ -1,79 +1,274 @@
-//! Consecutive setup outcomes belong to each lane, across passes of this loop.
+//! The loop and the one-off watchdog read the same per-launch setup outcomes.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions, TryLockError};
+use std::io::ErrorKind;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use tokio::process::Child;
+use serde::{Deserialize, Serialize};
 
-use crate::setup::{self, Outcome};
+use crate::api::types::{Logged, VerbWord};
+use crate::error::Error;
+use crate::id::Id;
+use crate::setup::{self, Alert, Outcome, Stage};
 
 const HOLD: u32 = 3;
 const ALERT: u32 = 10;
 const MAX_WAIT: Duration = Duration::from_secs(10 * 60);
 
 pub(super) enum Launch {
-    Worker { child: Child, status: PathBuf },
-    Finished { at: SystemTime, outcome: Outcome },
+    Worker,
+    SetupFailed { at: SystemTime, outcome: Outcome },
 }
 
-impl Launch {
-    fn poll(self) -> Poll {
-        match self {
-            Self::Finished { at, outcome } => Poll::Outcome(at, outcome),
-            Self::Worker { mut child, status } => {
-                // Check for exit first so an outcome published just before exit
-                // can still be read. Exiting before setup leaves no observation.
-                let exited = match child.try_wait() {
-                    Ok(exit) => exit.is_some(),
-                    Err(error) => {
-                        eprintln!(
-                            "cm run: {}: cannot check cm work: {error}",
-                            status.display()
-                        );
-                        true
-                    }
-                };
-                match setup::read(&status) {
-                    Ok(Some((at, outcome))) => Poll::Outcome(at, outcome),
-                    Ok(None) if !exited => Poll::Pending(Self::Worker { child, status }),
-                    Ok(None) => Poll::Done,
-                    Err(error) => {
-                        eprintln!("cm run: cannot read worktree setup: {error}");
-                        Poll::Done
-                    }
+pub(super) struct History {
+    root: PathBuf,
+    alerts: PathBuf,
+    outcomes: BTreeMap<String, (SystemTime, Outcome)>,
+    pending: BTreeSet<String>,
+}
+
+impl History {
+    pub(super) fn open(epoch: &Id) -> Result<Self, Error> {
+        let root = setup::state_dir(epoch)?;
+        Ok(Self {
+            alerts: Alert::directory(&root)?,
+            root,
+            outcomes: BTreeMap::new(),
+            pending: BTreeSet::new(),
+        })
+    }
+
+    /// Keep the locations readable by a one-off pass and across settings changes.
+    pub(super) fn register(&self, lane: &str, logs: &Path) -> Result<(), Error> {
+        let dirs = self.lane_dirs(lane)?;
+        let target = std::path::absolute(logs).map_err(|e| Error::io(logs, e))?;
+        fs::create_dir_all(&dirs).map_err(|e| Error::io(&dirs, e))?;
+        let link = dirs.join(crate::git::sha256(target.as_os_str().as_encoded_bytes()));
+        match symlink(&target, &link) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(Error::io(&link, error)),
+        }
+    }
+
+    fn lane_dirs(&self, lane: &str) -> Result<PathBuf, Error> {
+        let lane: Id = lane.to_ascii_lowercase().parse().map_err(Error::Input)?;
+        Ok(self.root.join("setup-logs").join(lane.as_str()))
+    }
+
+    fn directories(&self, lane: &str) -> Result<Vec<PathBuf>, Error> {
+        let dirs = self.lane_dirs(lane)?;
+        let entries = match fs::read_dir(&dirs) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(Error::io(&dirs, error)),
+        };
+        entries
+            .map(|entry| {
+                entry
+                    .map(|entry| entry.path())
+                    .map_err(|e| Error::io(&dirs, e))
+            })
+            .collect()
+    }
+
+    pub(super) fn refresh(&mut self, events: &[Logged]) {
+        self.pending.clear();
+        let mut dirs = BTreeMap::new();
+        for (event, lane, launch) in launches(events) {
+            let key = launch.to_ascii_lowercase();
+            if self.outcomes.contains_key(&key) {
+                continue;
+            }
+            let launch: Id = match launch.parse() {
+                Ok(launch) => launch,
+                Err(error) => {
+                    eprintln!("cm run: setup of start {}: {error}", event.seq);
+                    continue;
                 }
+            };
+            let paths = dirs.entry(lane).or_insert_with(|| {
+                self.directories(lane).unwrap_or_else(|error| {
+                    eprintln!("cm run: cannot find worktree setup on {lane}: {error}");
+                    Vec::new()
+                })
+            });
+            let mut running = false;
+            let record = paths.iter().find_map(|dir| {
+                // Check liveness first. A worker that exits during this check either
+                // published an outcome we can now read or still holds its retry this pass.
+                running |= worker_running(&log_path(dir, &launch));
+                read_outcome(&setup::path(dir, &launch))
+            });
+            if let Some(record) = record {
+                self.outcomes.insert(key, record);
+            } else if running {
+                self.pending.insert(lane.to_ascii_lowercase());
             }
         }
     }
+
+    pub(super) fn record(&mut self, launch: &Id, at: SystemTime, outcome: Outcome) {
+        self.outcomes
+            .insert(launch.as_str().to_ascii_lowercase(), (at, outcome));
+    }
+
+    pub(super) fn failure(&self, launch: &str) -> Option<(SystemTime, Stage)> {
+        match self.outcomes.get(&launch.to_ascii_lowercase())? {
+            (at, Outcome::Failed { stage, .. }) => Some((*at, *stage)),
+            (_, Outcome::Ready) => None,
+        }
+    }
+
+    fn streaks<'a>(&'a self, events: &'a [Logged]) -> Streaks<'a> {
+        let mut observed: Vec<_> = launches(events)
+            .filter_map(|(event, lane, launch)| {
+                let (at, outcome) = self.outcomes.get(&launch.to_ascii_lowercase())?;
+                Some((*at, event.seq, lane, launch, outcome))
+            })
+            .collect();
+        // Concurrent workers can complete setup in a different order to their starts.
+        observed.sort_unstable_by_key(|(at, seq, ..)| (*at, *seq));
+        let mut streaks = Streaks::default();
+        let mut seen = BTreeSet::new();
+        for (at, _, lane, launch, outcome) in observed {
+            if !seen.insert(launch.to_ascii_lowercase()) {
+                continue;
+            }
+            let key = lane.to_ascii_lowercase();
+            match outcome {
+                Outcome::Ready => {
+                    streaks.failing.remove(&key);
+                }
+                Outcome::Failed { reason, .. } => {
+                    let count = streaks
+                        .failing
+                        .get(&key)
+                        .map_or(1, |last| last.count.saturating_add(1));
+                    let failure = Failure {
+                        lane,
+                        launch,
+                        count,
+                        reason,
+                        at,
+                    };
+                    if count == ALERT {
+                        streaks.alerts.insert(key.clone(), failure);
+                    }
+                    streaks.failing.insert(key, failure);
+                }
+            }
+        }
+        streaks
+    }
+
+    fn retry_at(&self, failure: &Failure<'_>, began: SystemTime, every: Duration) -> SystemTime {
+        let since = began + wait(failure.count, every);
+        let persist = || -> Result<SystemTime, Error> {
+            let launch: Id = failure
+                .launch
+                .to_ascii_lowercase()
+                .parse()
+                .map_err(Error::Input)?;
+            let dir = self.root.join("setup-retries");
+            let path = dir.join(format!("{launch}.json"));
+            if let Some((_, Retry { count, at })) = setup::read(&path)?
+                && count == failure.count
+            {
+                return Ok(at);
+            }
+            fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
+            setup::write(
+                &path,
+                &Retry {
+                    count: failure.count,
+                    at: since,
+                },
+            )?;
+            Ok(since)
+        };
+        persist().unwrap_or_else(|error| {
+            eprintln!(
+                "cm run: cannot save setup retry on {}: {error}",
+                failure.lane
+            );
+            since
+        })
+    }
 }
 
-enum Poll {
-    Pending(Launch),
-    Done,
-    Outcome(SystemTime, Outcome),
+pub(super) fn log_path(logs: &Path, launch: &Id) -> PathBuf {
+    logs.join(format!("{launch}.log"))
+}
+
+fn worker_running(log: &Path) -> bool {
+    let check = || -> Result<bool, Error> {
+        let file = match OpenOptions::new().read(true).write(true).open(log) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(Error::io(log, error)),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => Err(Error::io(log, error)),
+        }
+    };
+    check().unwrap_or_else(|error| {
+        eprintln!("cm run: cannot check setup worker: {error}");
+        false
+    })
+}
+
+fn launches(events: &[Logged]) -> impl Iterator<Item = (&Logged, &str, &str)> {
+    events
+        .iter()
+        .filter(|event| event.verb == VerbWord::Start)
+        .filter_map(|event| Some((event, event.lane.as_deref()?, event.launch.as_deref()?)))
+}
+
+fn read_outcome(path: &Path) -> Option<(SystemTime, Outcome)> {
+    setup::read(path).unwrap_or_else(|error| {
+        eprintln!("cm run: cannot read worktree setup: {error}");
+        None
+    })
 }
 
 #[derive(Default)]
-pub(super) struct Lanes {
-    waiting: Vec<(String, Launch)>,
-    failing: BTreeMap<String, Streak>,
+struct Streaks<'a> {
+    failing: BTreeMap<String, Failure<'a>>,
+    alerts: BTreeMap<String, Failure<'a>>,
 }
 
-struct Streak {
+#[derive(Clone, Copy)]
+struct Failure<'a> {
+    lane: &'a str,
+    launch: &'a str,
+    count: u32,
+    reason: &'a str,
+    at: SystemTime,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Retry {
+    count: u32,
+    at: SystemTime,
+}
+
+struct Hold {
+    lane: String,
+    launch: String,
     count: u32,
     reason: String,
-    retry_at: Instant,
+    retry_at: SystemTime,
 }
 
-impl Streak {
-    fn wait(count: u32, every: Duration) -> Duration {
-        if count < HOLD {
-            return Duration::ZERO;
-        }
-        let passes = 1 << (count - HOLD).min(10);
-        every.saturating_mul(passes).min(MAX_WAIT)
-    }
+fn wait(count: u32, every: Duration) -> Duration {
+    let passes = 1 << (count - HOLD).min(10);
+    every.saturating_mul(passes).min(MAX_WAIT)
 }
 
 pub(super) enum Starts {
@@ -82,77 +277,85 @@ pub(super) enum Starts {
     Retry,
 }
 
+#[derive(Default)]
+pub(super) struct Lanes {
+    held: BTreeMap<String, Hold>,
+    alerted: BTreeMap<String, String>,
+}
+
 impl Lanes {
-    pub(super) fn launched(&mut self, lane: &str, launch: Launch) {
-        self.waiting.push((lane.to_owned(), launch));
-    }
-
-    pub(super) fn begin(&mut self, now: Instant, every: Duration) {
-        let mut finished = Vec::new();
-        for (lane, launch) in std::mem::take(&mut self.waiting) {
-            match launch.poll() {
-                Poll::Pending(launch) => self.waiting.push((lane, launch)),
-                Poll::Done => {}
-                Poll::Outcome(at, outcome) => finished.push((at, lane, outcome)),
-            }
-        }
-        finished.sort_by_key(|(at, ..)| *at);
-        for (_, lane, outcome) in finished {
-            if let Some(alert) = self.observe(lane, now, every, outcome) {
-                eprintln!("{alert}");
-            }
-        }
-        for (lane, streak) in self.failing.iter().filter(|(_, s)| s.count >= HOLD) {
-            eprintln!(
-                "cm run: hold: {lane}: setup failing ({} in a row): {}",
-                streak.count, streak.reason
-            );
-        }
-    }
-
-    fn observe(
+    pub(super) fn refresh(
         &mut self,
-        lane: String,
-        now: Instant,
+        history: &History,
+        events: &[Logged],
+        began: SystemTime,
         every: Duration,
-        outcome: Outcome,
-    ) -> Option<String> {
-        match outcome {
-            Outcome::Ready => {
-                self.failing.remove(&lane);
-                None
+    ) {
+        let mut old = std::mem::take(&mut self.held);
+        let streaks = history.streaks(events);
+        for (key, failure) in streaks.alerts {
+            if self
+                .alerted
+                .get(&key)
+                .is_some_and(|launch| launch == failure.launch)
+            {
+                continue;
             }
-            Outcome::Failed { reason, .. } => {
-                let count = self
-                    .failing
-                    .get(&lane)
-                    .map_or(1, |s| s.count.saturating_add(1));
-                let alert = (count == ALERT).then(|| {
-                    format!("cm run: {lane}: {ALERT} consecutive worktree setup failures: {reason}")
+            match Alert::record(
+                &history.alerts,
+                failure.launch,
+                failure.lane,
+                failure.count,
+                failure.reason,
+                failure.at,
+            ) {
+                Ok(alert) => {
+                    self.alerted.insert(key, failure.launch.to_owned());
+                    if let Some(alert) = alert {
+                        eprintln!("cm run: {alert}");
+                    }
+                }
+                Err(error) => eprintln!(
+                    "cm run: cannot save setup alert on {}: {error}",
+                    failure.lane
+                ),
+            }
+        }
+        for (key, failure) in streaks.failing {
+            if failure.count < HOLD {
+                continue;
+            }
+            let hold = old
+                .remove(&key)
+                .filter(|hold| hold.launch == failure.launch && hold.count == failure.count)
+                .unwrap_or_else(|| Hold {
+                    lane: failure.lane.to_owned(),
+                    launch: failure.launch.to_owned(),
+                    count: failure.count,
+                    reason: failure.reason.to_owned(),
+                    retry_at: history.retry_at(&failure, began, every),
                 });
-                self.failing.insert(
-                    lane,
-                    Streak {
-                        count,
-                        reason,
-                        retry_at: now + Streak::wait(count, every),
-                    },
+            self.held.insert(key, hold);
+        }
+    }
+
+    pub(super) fn print_holds(&self, printed: &mut BTreeSet<String>) {
+        for (key, hold) in &self.held {
+            if printed.insert(key.clone()) {
+                eprintln!(
+                    "cm run: hold: {}: setup failing ({} in a row): {}",
+                    hold.lane, hold.count, hold.reason
                 );
-                alert
             }
         }
     }
 
-    pub(super) fn starts(&self, lane: &str, now: Instant) -> Starts {
-        match self.failing.get(lane) {
-            Some(streak) if streak.count >= HOLD => {
-                if now < streak.retry_at || self.waiting.iter().any(|(name, _)| name == lane) {
-                    Starts::Hold
-                } else {
-                    Starts::Retry
-                }
-            }
-            _ => Starts::Open,
+    pub(super) fn starts(&self, history: &History, lane: &str, began: SystemTime) -> Starts {
+        let lane = lane.to_ascii_lowercase();
+        match self.held.get(&lane) {
+            Some(hold) if began < hold.retry_at || history.pending.contains(&lane) => Starts::Hold,
+            Some(_) => Starts::Retry,
+            None => Starts::Open,
         }
     }
 }
@@ -160,78 +363,104 @@ impl Lanes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::Stage;
+    use std::time::UNIX_EPOCH;
 
-    fn fail(reason: &str) -> Outcome {
-        Outcome::Failed {
-            stage: Stage::AfterClaim,
-            reason: reason.to_owned(),
-        }
+    fn event(seq: u64) -> Logged {
+        serde_json::from_value(serde_json::json!({
+            "seq": seq, "at": seq, "actor": "run", "verb": "start",
+            "lane": "Build", "launch": format!("launch-{seq}"),
+        }))
+        .unwrap()
     }
 
     #[test]
-    fn a_setup_streak_backs_off_at_three_and_notifies_once_at_ten() {
+    fn retry_deadlines_double_to_ten_minutes_and_survive_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History {
+            root: dir.path().to_owned(),
+            alerts: dir.path().join("alerts"),
+            outcomes: BTreeMap::new(),
+            pending: BTreeSet::new(),
+        };
+        let mut events = Vec::new();
         let mut lanes = Lanes::default();
         let every = Duration::from_secs(60);
-        let mut now = Instant::now();
-        let waits = [0, 0, 60, 120, 240, 480, 600, 600, 600, 600, 600];
-        for (index, seconds) in waits.into_iter().enumerate() {
-            let reason = format!("failure {}", index + 1);
-            let alert = lanes.observe("build".to_owned(), now, every, fail(&reason));
-            assert_eq!(
-                alert.as_deref(),
-                (index + 1 == 10)
-                    .then_some("cm run: build: 10 consecutive worktree setup failures: failure 10")
+        let mut began = UNIX_EPOCH + Duration::from_secs(1000);
+        for (index, seconds) in [0, 0, 60, 120, 240, 480, 600, 600, 600, 600]
+            .into_iter()
+            .enumerate()
+        {
+            let event = event(index as u64 + 1);
+            let launch = event.launch.as_ref().unwrap().parse().unwrap();
+            history.record(
+                &launch,
+                began,
+                Outcome::Failed {
+                    stage: Stage::BeforeClaim,
+                    reason: "clone failed".into(),
+                },
             );
-            assert!(matches!(lanes.starts("review", now), Starts::Open));
+            events.push(event);
+            lanes.refresh(&history, &events, began, every);
+            assert!(matches!(
+                lanes.starts(&history, "review", began),
+                Starts::Open
+            ));
             if seconds == 0 {
-                assert!(matches!(lanes.starts("build", now), Starts::Open));
-            } else {
-                let retry_at = now + Duration::from_secs(seconds);
-                for pass in (0..seconds).step_by(60) {
-                    assert!(matches!(
-                        lanes.starts("build", now + Duration::from_secs(pass)),
-                        Starts::Hold
-                    ));
-                }
-                assert!(matches!(lanes.starts("build", retry_at), Starts::Retry));
-                now = retry_at;
+                assert!(matches!(
+                    lanes.starts(&history, "build", began),
+                    Starts::Open
+                ));
+                began += every;
+                continue;
             }
+            let retry = began + Duration::from_secs(seconds);
+            assert!(matches!(
+                lanes.starts(&history, "build", began),
+                Starts::Hold
+            ));
+            // A new runner checks at a different cadence and still keeps the original deadline.
+            lanes = Lanes::default();
+            lanes.refresh(&history, &events, began + Duration::from_secs(1), every * 2);
+            assert!(matches!(
+                lanes.starts(&history, "build", retry - Duration::from_secs(1)),
+                Starts::Hold
+            ));
+            assert!(matches!(
+                lanes.starts(&history, "build", retry),
+                Starts::Retry
+            ));
+            began = retry;
         }
-        lanes.observe("build".to_owned(), now, every, Outcome::Ready);
-        assert!(matches!(lanes.starts("build", now), Starts::Open));
-        lanes.observe("build".to_owned(), now, every, fail("new failure"));
-        assert!(matches!(lanes.starts("build", now), Starts::Open));
+        let success = event(11);
+        history.record(
+            &success.launch.as_ref().unwrap().parse().unwrap(),
+            began,
+            Outcome::Ready,
+        );
+        events.push(success);
+        lanes.refresh(&history, &events, began, every);
+        assert!(matches!(
+            lanes.starts(&history, "build", began),
+            Starts::Open
+        ));
     }
 
-    #[tokio::test]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "simulate a worker exiting before setup"
-    )]
-    async fn a_worker_that_exits_without_setup_leaves_the_retry_eligible() {
-        let mut lanes = Lanes::default();
-        let every = Duration::from_secs(1);
-        let began = Instant::now();
-        for _ in 0..3 {
-            lanes.observe("build".to_owned(), began, every, fail("clone failed"));
-        }
+    #[test]
+    fn a_worker_crash_releases_its_log_lock_without_recording_a_setup() {
         let dir = tempfile::tempdir().unwrap();
-        let mut child = tokio::process::Command::new("sh")
-            .args(["-c", "kill -9 $$"])
-            .spawn()
-            .unwrap();
-        assert!(!child.wait().await.unwrap().success());
-        let retry = began + every;
-        lanes.launched(
-            "build",
-            Launch::Worker {
-                child,
-                status: dir.path().join("unwritten"),
-            },
-        );
-        assert!(matches!(lanes.starts("build", retry), Starts::Hold));
-        lanes.begin(retry, every);
-        assert!(matches!(lanes.starts("build", retry), Starts::Retry));
+        let launch = "launch-1".parse().unwrap();
+        let log = log_path(dir.path(), &launch);
+        let file = fs::File::create(&log).unwrap();
+        file.try_lock().unwrap();
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30").stdout(file);
+        let mut worker = command.spawn().unwrap();
+        drop(command);
+        assert!(worker_running(&log));
+        worker.kill().unwrap();
+        worker.wait().unwrap();
+        assert!(!worker_running(&log));
+        assert!(read_outcome(&setup::path(dir.path(), &launch)).is_none());
     }
 }

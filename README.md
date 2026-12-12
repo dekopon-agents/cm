@@ -83,6 +83,11 @@ API retries and launches its worker if confirmed. Workers already launched finis
 
 After three consecutive setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time, waiting one pass, then two, then four, with a ten-minute
-cap. A successful setup clears the streak. The loop logs an alert at ten failures. When the
-API has the history, `cm board` shows each lane's total setup releases. Failures before a claim
-are recorded alongside the runner logs and excluded from the loop's unclaimed-start watchdog.
+cap. The six-start hourly limit applies to all recorded starts. A successful setup clears the
+streak. The loop recovers the streak and retry deadline on restart.
+
+The runner registers its log directories under `$XDG_STATE_HOME/cm` (default
+`~/.local/state/cm`). Both run modes check the setup records alongside those logs before
+counting unclaimed starts for the watchdog. At ten consecutive failures, the loop saves an
+alert that `cm board` shows on the runner host, including failures before a claim. When the
+API has the history, the board also shows each lane's total setup releases.
