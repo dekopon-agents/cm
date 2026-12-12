@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
+use std::num::NonZeroUsize;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -12,7 +13,9 @@ use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
-use super::{Mode, wanted};
+use super::history::{Budget, History};
+use super::wait::{Hold, SharedFault, Wait, Waiting, Waits};
+use super::{CEILING, CLAIM, LaneFault, Mode, last_fault, model};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -54,6 +57,8 @@ pub(super) async fn run(
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
     let every = Duration::from_secs(every);
+    let mut waits = Waits::default();
+    let mut launches = Launches::default();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
         if let Err(error) =
@@ -64,31 +69,15 @@ pub(super) async fn run(
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
-        let table = read_lanes(lanes).map_err(|error| eprintln!("cm run: lanes: {error}"));
-        let config = read_settings(settings)
-            .and_then(|runner| {
-                let Some(table) = table.ok() else {
-                    return Ok(None);
-                };
-                let push_through = runner
-                    .push_through(&table)
-                    .map_err(|error| Error::Input(format!("{}: {error}", settings.display())))?;
-                Ok(Some(Config {
-                    table,
-                    runner,
-                    push_through,
-                }))
-            })
-            .unwrap_or_else(|error| {
-                eprintln!("cm run: settings: {error}");
-                None
-            });
+        let config = Config::read(lanes, settings);
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
         let pass = Pass {
             config,
             interrupt: &mut interrupt,
+            waits: &mut waits,
+            launches: &mut launches,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
         if interrupt.wait(every.saturating_sub(began.elapsed())).await {
@@ -99,8 +88,10 @@ pub(super) async fn run(
 }
 
 pub(super) struct Pass<'a> {
-    config: Option<Config>,
+    config: Result<Config, Error>,
     interrupt: &'a mut Interrupt,
+    waits: &'a mut Waits,
+    launches: &'a mut Launches,
 }
 
 struct Config {
@@ -109,10 +100,156 @@ struct Config {
     push_through: BTreeMap<String, ResetTime>,
 }
 
-struct PlannedLane<'a> {
+impl Config {
+    fn read(lanes: &Path, settings: &Path) -> Result<Self, Error> {
+        let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")))?;
+        let runner =
+            read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")))?;
+        let push_through = runner
+            .push_through(&table)
+            .map_err(|error| Error::Input(format!("settings: {}: {error}", settings.display())))?;
+        Ok(Self {
+            table,
+            runner,
+            push_through,
+        })
+    }
+}
+
+struct Launch {
+    lane: String,
+    card: String,
+    at: u64,
+}
+
+#[derive(Default)]
+struct Launches {
+    lineage: String,
+    pending: BTreeMap<String, Launch>,
+}
+
+impl Launches {
+    fn observe(&mut self, events: &types::Events, history: &History, now: u64) {
+        if self.lineage != events.lineage {
+            self.pending.clear();
+            self.lineage.clone_from(&events.lineage);
+        }
+        for event in &events.entries {
+            if event.verb == types::VerbWord::Start
+                && let Some(id) = &event.launch
+                && let Some(launch) = self.pending.get_mut(&id.to_ascii_lowercase())
+            {
+                launch.at = event.at;
+            }
+        }
+        self.pending
+            .retain(|id, launch| now.saturating_sub(launch.at) < CLAIM && !history.claimed(id));
+    }
+
+    fn decisions<'a>(
+        &self,
+        lanes: &'a [types::LaneDemand],
+        now: u64,
+        read: Option<(&History, &types::Events)>,
+    ) -> Vec<Decisions<'a>> {
+        lanes
+            .iter()
+            .filter(|lane| lane.capacity_left.is_some())
+            .map(|lane| self.decide(lane, now, read))
+            .collect()
+    }
+
+    fn decide<'a>(
+        &self,
+        row: &'a types::LaneDemand,
+        now: u64,
+        read: Option<(&History, &types::Events)>,
+    ) -> Decisions<'a> {
+        let mut known = BTreeMap::new();
+        let mut unknown = 0;
+        if let Some((history, events)) = read {
+            for event in history.unclaimed(&events.entries, &row.lane, now) {
+                match event
+                    .launch
+                    .as_ref()
+                    .and_then(|id| self.pending.get_key_value(&id.to_ascii_lowercase()))
+                {
+                    Some((id, launch)) => {
+                        known.insert(id, launch);
+                    }
+                    None => unknown += 1,
+                }
+            }
+        }
+        // The demand count can cover starts missing from an event snapshot.
+        // Use local targets for those when available, then fall back to card order.
+        let mut extra = (row.starts_pending as usize).saturating_sub(known.len() + unknown);
+        for (id, launch) in self.pending.iter().filter(|(_, launch)| {
+            same(&launch.lane, &row.lane) && now.saturating_sub(launch.at) < CLAIM
+        }) {
+            if extra == 0 {
+                break;
+            }
+            if let Entry::Vacant(entry) = known.entry(id) {
+                entry.insert(launch);
+                extra -= 1;
+            }
+        }
+        unknown += extra;
+        let mut room = (row.capacity_left.unwrap_or(0) as usize)
+            .saturating_sub(known.len().saturating_add(unknown));
+        let mut fallback = unknown;
+        let mut in_flight = BTreeSet::new();
+        let mut cards = Vec::new();
+        for card in &row.claimable {
+            if known.values().any(|start| same(&start.card, card)) {
+                in_flight.insert(card.as_str());
+            } else if fallback > 0 {
+                fallback -= 1;
+                in_flight.insert(card.as_str());
+            } else if room > 0 {
+                room -= 1;
+                cards.push(card.as_str());
+            }
+        }
+        Decisions {
+            row,
+            cards,
+            hold: None,
+            in_flight,
+        }
+    }
+}
+
+struct Decisions<'a> {
+    row: &'a types::LaneDemand,
+    cards: Vec<&'a str>,
+    hold: Option<Hold>,
+    in_flight: BTreeSet<&'a str>,
+}
+
+impl Decisions<'_> {
+    fn waiting(&self) -> impl Iterator<Item = Waiting<'_>> {
+        self.row.claimable.iter().map(|card| Waiting {
+            lane: &self.row.lane,
+            card,
+            wait: if self.in_flight.contains(card.as_str()) {
+                Wait::InFlight
+            } else if let Some(hold) = &self.hold {
+                Wait::Held(hold)
+            } else {
+                Wait::Unexplained
+            },
+        })
+    }
+}
+
+struct PlannedLane<'a, 'c, 'd> {
     name: &'a str,
-    cards: &'a [String],
-    ready: Ready<'a>,
+    ready: Ready<'c>,
+    until: Option<&'c ResetTime>,
+    budget: Budget,
+    decisions: &'d mut Decisions<'a>,
 }
 
 impl Pass<'_> {
@@ -122,37 +259,171 @@ impl Pass<'_> {
         self.interrupt.wait(Duration::ZERO).await
     }
 
-    pub(super) async fn starts(
+    pub(super) fn unread(&mut self) {
+        self.waits.unread();
+    }
+
+    pub(super) fn events_unread(&mut self, lanes: &[types::LaneDemand], why: &str, now: u64) {
+        let hold = Hold::shared_fault(SharedFault::Events, why.to_owned());
+        let mut decisions = self.launches.decisions(lanes, now, None);
+        for decision in &mut decisions {
+            decision.hold = Some(hold.clone());
+        }
+        self.waits.observe(
+            decisions.iter().flat_map(Decisions::waiting),
+            None,
+            Instant::now(),
+            now,
+            |line| eprintln!("{line}"),
+        );
+    }
+
+    pub(super) async fn work(
         &mut self,
         ctx: &Ctx,
         epoch: &Id,
         lanes: &[types::LaneDemand],
-        events: Option<&[types::Logged]>,
+        events: &types::Events,
         now: u64,
+    ) -> Result<(), Error> {
+        let mut history = History::read(&events.entries);
+        self.launches.observe(events, &history, now);
+        let mut decisions = self
+            .launches
+            .decisions(lanes, now, Some((&history, events)));
+
+        if !decisions.is_empty() {
+            let board = async { call!(with(epoch, "read")?, get_board, epoch.as_str()) }.await;
+            if self.interrupted().await {
+                return Ok(());
+            }
+            match board {
+                Ok(board) => {
+                    let mut faulted: Vec<_> = board
+                        .lanes
+                        .into_iter()
+                        .filter(|lane| lane.paused)
+                        .map(|lane| LaneFault {
+                            reason: last_fault(&events.entries, &lane.lane)
+                                .map_or("lane is paused", |(_, reason)| reason)
+                                .to_owned(),
+                            lane: lane.lane,
+                        })
+                        .collect();
+                    if let Err(error) =
+                        super::faults(ctx, epoch, lanes, &events.entries, now, &mut faulted).await
+                    {
+                        eprintln!("cm run: faults: {error}");
+                    }
+                    self.starts(
+                        ctx,
+                        epoch,
+                        &mut decisions,
+                        (&mut history, events),
+                        now,
+                        &faulted,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    let hold = Hold::shared_fault(
+                        SharedFault::Board,
+                        format!("could not read paused lanes: {error}"),
+                    );
+                    for decision in &mut decisions {
+                        decision.hold = Some(hold.clone());
+                    }
+                }
+            }
+        }
+        if self.interrupted().await {
+            return Ok(());
+        }
+
+        let stalls = self.waits.observe(
+            decisions.iter().flat_map(Decisions::waiting),
+            Some(events),
+            Instant::now(),
+            tokens::now(),
+            |line| eprintln!("{line}"),
+        );
+        for (lane, card, since) in stalls {
+            if self.interrupted().await {
+                break;
+            }
+            if super::file_stall(ctx, epoch, lane, card, since).await? {
+                self.waits.stalled(lane, card);
+            }
+        }
+        Ok(())
+    }
+
+    async fn starts<'a>(
+        &mut self,
+        ctx: &Ctx,
+        epoch: &Id,
+        decisions: &mut [Decisions<'a>],
+        (history, events): (&mut History, &types::Events),
+        now: u64,
+        faulted: &[LaneFault],
     ) {
-        let Some(config) = &self.config else {
-            return;
-        };
         let mut planned = Vec::new();
-        for row in lanes {
-            let Some(cards) = wanted(row, events, now).filter(|cards| !cards.is_empty()) else {
+        for decision in &mut *decisions {
+            let row = decision.row;
+            let lane = row.lane.as_str();
+            if row.claimable.is_empty() {
                 continue;
-            };
+            }
             if self.interrupt.wait(Duration::ZERO).await {
                 return;
             }
-            let lane = row.lane.as_str();
-            let ready = match Ready::lane(&config.table, &config.runner, lane) {
-                Ok(ready) => ready,
+            if let Some(fault) = faulted.iter().find(|fault| same(&fault.lane, lane)) {
+                decision.hold = Some(Hold::fault(lane, fault.reason.clone()));
+                continue;
+            }
+            if !model(row) {
+                continue;
+            }
+            let config = match &self.config {
+                Ok(config) => config,
                 Err(error) => {
-                    eprintln!("cm run: starts: {lane}: {error}");
+                    decision.hold = Some(Hold::shared_fault(
+                        SharedFault::Configuration,
+                        error.to_string(),
+                    ));
                     continue;
                 }
             };
+            let limit = match config.runner.ceiling(lane) {
+                Ok(limit) => limit,
+                Err(error) => {
+                    decision.hold = Some(Hold::fault(lane, error.to_string()));
+                    continue;
+                }
+            };
+            if decision.cards.is_empty() {
+                continue;
+            }
+            history.resolve_leases(epoch, lane, events, now).await;
+            let budget = history.budget(&events.entries, lane, now, limit);
+            if budget.slots() == 0 {
+                decision.hold = ceiling_hold(lane, budget);
+                continue;
+            }
+            let ready = match Ready::lane(&config.table, &config.runner, lane) {
+                Ok(ready) => ready,
+                Err(error) => {
+                    decision.hold = Some(Hold::fault(lane, error.to_string()));
+                    continue;
+                }
+            };
+            let until = config.push_through.get(&ready.account().to_string());
             planned.push(PlannedLane {
                 name: lane,
-                cards,
                 ready,
+                until,
+                budget,
+                decisions: decision,
             });
         }
 
@@ -172,73 +443,119 @@ impl Pass<'_> {
             }
         }
 
-        for (index, plan) in planned.iter().enumerate() {
+        for plan in planned {
             let PlannedLane {
                 name: lane,
-                cards,
                 ready,
+                until,
+                mut budget,
+                decisions,
             } = plan;
             let account = ready.account();
             let Some(gauge) = gauges.get_mut(&account) else {
-                eprintln!("cm run: {account} has no weekly gauge for {lane}");
+                decisions.hold = Some(Hold::fault(lane, format!("{account} has no weekly gauge")));
                 continue;
             };
-            if gauge.held() {
-                continue;
-            }
-            let until = config.push_through.get(&account.to_string());
-            for card in *cards {
+            for &card in decisions.cards.iter().take(budget.slots()) {
                 if self.interrupt.wait(Duration::ZERO).await {
                     return;
+                }
+                if matches!(
+                    gauge.permission(account, until, tokens::now()),
+                    Permission::Hold
+                ) {
+                    break;
                 }
                 let launch = match Id::random() {
                     Ok(launch) => launch,
                     Err(error) => {
-                        eprintln!("cm run: starts: {lane}: no launch randomness: {error}");
+                        decisions.hold =
+                            Some(Hold::fault(lane, format!("no launch randomness: {error}")));
                         break;
                     }
                 };
-                let mut permission = || {
-                    let held_lanes = planned[index..]
-                        .iter()
-                        .filter(|candidate| candidate.ready.account() == account)
-                        .map(|candidate| candidate.name);
-                    gauge.permission(account, until, tokens::now(), held_lanes)
-                };
-                if matches!(permission(), Permission::Hold) {
-                    break;
-                }
 
                 let mut pushed_through = None;
-                let started = start(
-                    ctx,
-                    epoch,
-                    lane,
-                    card,
-                    &launch,
-                    ready,
-                    || match permission() {
-                        Permission::Start => true,
-                        Permission::PushThrough(until) => {
-                            pushed_through = Some(until);
-                            true
-                        }
-                        Permission::Hold => false,
-                    },
-                )
+                let mut sent_at = None;
+                let started = start(ctx, epoch, lane, card, &launch, &ready, || {
+                    let now = tokens::now();
+                    match gauge.permission(account, until, now) {
+                        Permission::Start => {}
+                        Permission::PushThrough(until) => pushed_through = Some(until),
+                        Permission::Hold => return false,
+                    }
+                    sent_at = Some(now);
+                    true
+                })
                 .await;
                 if let Some(until) = pushed_through {
                     gauge.announce(account, until);
                 }
+                if let Some(at) = sent_at
+                    && !matches!(
+                        &started,
+                        Err(Error::Refused(_) | Error::Token(_) | Error::Upgrade { .. })
+                    )
+                {
+                    budget.reserve(at);
+                    decisions.in_flight.insert(card);
+                    self.launches.pending.insert(
+                        launch.as_str().to_owned(),
+                        Launch {
+                            lane: lane.to_owned(),
+                            card: card.to_owned(),
+                            at,
+                        },
+                    );
+                }
                 if let Err(error) = started {
                     eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
                 }
-                if gauge.held() {
+                if gauge.hold().is_some() {
                     break;
+                }
+            }
+            if gauge.hold().is_none()
+                && decisions.hold.is_none()
+                && decisions
+                    .cards
+                    .iter()
+                    .any(|card| !decisions.in_flight.contains(card))
+            {
+                decisions.hold = ceiling_hold(lane, budget);
+            }
+        }
+
+        if let Ok(config) = &self.config
+            && gauges.values().any(|gauge| gauge.hold().is_some())
+        {
+            for decision in decisions {
+                let lane = &decision.row.lane;
+                if decision.hold.is_some()
+                    || !model(decision.row)
+                    || decision.in_flight.len() == decision.row.claimable.len()
+                {
+                    continue;
+                }
+                let Some(row) = model_row(&config.table, lane) else {
+                    continue;
+                };
+                let profile = config.runner.lane(lane).and_then(|c| c.profile.as_deref());
+                match Account::for_harness(&row.kit.harness, profile) {
+                    Ok(account) => {
+                        decision.hold = gauges.get(&account).and_then(Gate::hold).cloned();
+                    }
+                    Err(error) => decision.hold = Some(Hold::fault(lane, error.to_string())),
                 }
             }
         }
     }
+}
+
+fn ceiling_hold(lane: &str, budget: Budget) -> Option<Hold> {
+    budget
+        .hold()
+        .map(|(limit, release)| Hold::ceiling(lane, limit, release))
 }
 
 #[derive(Deserialize)]
@@ -250,6 +567,8 @@ struct Settings {
     lanes: BTreeMap<String, Lane>,
     #[serde(default)]
     push_through: Vec<toml::Value>,
+    #[serde(skip)]
+    malformed_ceilings: BTreeMap<String, Vec<String>>,
 }
 
 impl Settings {
@@ -257,6 +576,37 @@ impl Settings {
         self.lanes
             .iter()
             .find_map(|(name, config)| same(name, lane).then_some(config))
+    }
+
+    fn ceiling(&self, lane: &str) -> Result<NonZeroUsize, Error> {
+        let mut problems = self
+            .malformed_ceilings
+            .get(&lane.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
+        let mut values = self
+            .lanes
+            .iter()
+            .filter(|(name, _)| same(name, lane))
+            .filter_map(|(_, config)| config.ceiling.as_ref());
+        let mut limit = CEILING;
+        if let Some(value) = values.next() {
+            match ceiling_value(value) {
+                Ok(value) => limit = value,
+                Err(error) => problems.push(error.to_string()),
+            }
+        }
+        for value in values {
+            problems.push(format!("ceiling is specified again as {value}"));
+            if let Err(error) = ceiling_value(value) {
+                problems.push(error.to_string());
+            }
+        }
+        if problems.is_empty() {
+            Ok(limit)
+        } else {
+            Err(Error::Input(problems.join(". ")))
+        }
     }
 
     fn push_through(
@@ -361,6 +711,7 @@ struct Lane {
     worktrees: Option<PathBuf>,
     logs: Option<PathBuf>,
     profile: Option<String>,
+    ceiling: Option<toml::Value>,
 }
 
 fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
@@ -368,9 +719,108 @@ fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
     crate::lanes::parse(&text, &path.display().to_string())
 }
 
+fn ceiling_value(value: &toml::Value) -> Result<NonZeroUsize, Error> {
+    match value {
+        toml::Value::Integer(value) => usize::try_from(*value)
+            .map_err(|error| Error::Input(format!("invalid ceiling {value}: {error}")))
+            .and_then(|limit| {
+                NonZeroUsize::new(limit)
+                    .ok_or_else(|| Error::Input("ceiling must be positive".to_owned()))
+            }),
+        other => Err(Error::Input(format!(
+            "ceiling must be a positive integer, got {other}"
+        ))),
+    }
+}
+
 fn read_settings(path: &Path) -> Result<Settings, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    toml::from_str(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+    parse_settings(text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+}
+
+fn parse_settings(mut text: String) -> Result<Settings, toml::de::Error> {
+    let mut malformed = BTreeMap::<String, Vec<String>>::new();
+    loop {
+        match toml::from_str::<Settings>(&text) {
+            Ok(mut settings) => {
+                settings.malformed_ceilings = malformed;
+                return Ok(settings);
+            }
+            Err(error) => {
+                // Preserve normal TOML validation. Only a diagnostic on a ceiling
+                // line in a named lane table can be recovered lane by lane.
+                let Some((lane, range, line)) = error
+                    .span()
+                    .and_then(|span| ceiling_line(&text, span.start))
+                else {
+                    return Err(error);
+                };
+                malformed
+                    .entry(lane.to_ascii_lowercase())
+                    .or_default()
+                    .push(format!("ceiling on line {line}: {}", error.message()));
+                text.replace_range(range.clone(), &" ".repeat(range.len()));
+            }
+        }
+    }
+}
+
+fn ceiling_line(text: &str, offset: usize) -> Option<(String, std::ops::Range<usize>, usize)> {
+    let before = text.get(..offset)?;
+    let start = before.rfind('\n').map_or(0, |at| at + 1);
+    let end = text
+        .get(offset..)?
+        .find('\n')
+        .map_or(text.len(), |at| offset + at);
+    // An unclosed value can consume later lines before TOML pinpoints the error.
+    // Look back for a ceiling line that itself fails to parse, such as "ceiling = [".
+    let mut next = start;
+    for line in text[..start].split_inclusive('\n').rev() {
+        let line_end = next - 1;
+        let line_start = next - line.len();
+        next = line_start;
+        if let Some(lane) = ceiling_lane(text, line_start, line_end)
+            && toml::from_str::<toml::Table>(line).is_err()
+        {
+            return Some((
+                lane,
+                line_start..line_end,
+                text[..line_start].lines().count() + 1,
+            ));
+        }
+    }
+    ceiling_lane(text, start, end).map(|lane| (lane, start..end, text[..start].lines().count() + 1))
+}
+
+fn ceiling_lane(text: &str, start: usize, end: usize) -> Option<String> {
+    let line = text[start..end].trim_start();
+    if !line.contains("ceiling") {
+        return None;
+    }
+    let key = line.split_once('=').map_or(line, |(key, _)| key).trim_end();
+    let header = text[..start]
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with('['))
+        .unwrap_or_default();
+    // Parse the key in its table's context, so quoted names and dotted keys
+    // identify the same lane they would in valid TOML.
+    // If a separator is missing or mistyped, also try the leading key on its own.
+    std::iter::once(key)
+        .chain(
+            key.match_indices([' ', '\t', ':', '#'])
+                .map(|(at, _)| &key[..at]),
+        )
+        .find_map(|key| {
+            let key_document = format!("{header}\n{key} = 1");
+            let table = toml::from_str::<toml::Table>(&key_document).ok()?;
+            let (lane, fields) = table.get("lanes")?.as_table()?.iter().next()?;
+            fields
+                .as_table()?
+                .contains_key("ceiling")
+                .then(|| lane.clone())
+        })
 }
 
 struct Profile<'a> {
@@ -404,17 +854,24 @@ struct Ready<'a> {
     direct: bool,
 }
 
+fn model_row<'a>(
+    table: &'a crate::lanes::Lanes,
+    lane: &str,
+) -> Option<&'a types::LaneRowModelLane> {
+    table.body.lanes.iter().find_map(|row| match row {
+        types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
+        _ => None,
+    })
+}
+
 impl<'a> Ready<'a> {
     fn lane(
         table: &crate::lanes::Lanes,
         settings: &'a Settings,
         lane: &str,
     ) -> Result<Self, Error> {
-        let row = table.body.lanes.iter().find_map(|row| match row {
-            types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
-            _ => None,
-        });
-        let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
+        let row = model_row(table, lane)
+            .ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
         let kit = &row.kit;
         let config = settings.lane(lane);
         let command = settings
@@ -474,7 +931,7 @@ impl<'a> Ready<'a> {
         }
     }
 
-    fn account(&self) -> Account<'_> {
+    fn account(&self) -> Account<'a> {
         match &self.profile {
             Some(profile) => Account::Claude(profile.name),
             None => Account::Codex,
@@ -637,4 +1094,146 @@ async fn start(
         &serde_json::json!({"lane": lane, "launch": launch, "card": card, "profile": profile, "clone": clone}),
         || format!("lane={lane} launch={launch} card={card} profile={} clone={clone}", profile.unwrap_or("-")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_launch_target_is_retained_until_claim_timeout_or_store_restore() {
+        use serde_json::json;
+
+        let now = CLAIM * 2;
+        let row = types::LaneDemand {
+            lane: "build".to_owned(),
+            claimable: vec!["first".to_owned(), "target".to_owned(), "next".to_owned()],
+            capacity_left: Some(3),
+            starts_pending: 0,
+            starts_unclaimed: 0,
+        };
+        let recorded_at = now - CLAIM + 1;
+        let start = |seq, launch| {
+            json!({"seq": seq, "at": recorded_at,
+            "actor": "run", "verb": "start", "lane": "build", "launch": launch})
+        };
+        let entries = [start(1, "local"), start(2, "manual")];
+        for condition in ["claim", "timeout", "restore"] {
+            let mut launches = Launches {
+                lineage: "original".to_owned(),
+                ..Launches::default()
+            };
+            launches.pending.insert(
+                "local".to_owned(),
+                Launch {
+                    lane: "BUILD".to_owned(),
+                    card: "Target".to_owned(),
+                    at: recorded_at - 2,
+                },
+            );
+            let mut events: types::Events = serde_json::from_value(
+                json!({"lineage": "original", "page": "all", "entries": entries}),
+            )
+            .unwrap();
+            let history = History::read(&events.entries);
+            launches.observe(&events, &history, now);
+            let decision = launches.decide(&row, now, Some((&history, &events)));
+            assert_eq!(decision.in_flight, BTreeSet::from(["first", "target"]));
+            assert_eq!(decision.cards, ["next"]);
+
+            let mut then = now;
+            match condition {
+                "claim" => events.entries.push(
+                    serde_json::from_value(json!({
+                        "seq": 3, "at": now, "actor": "worker", "verb": "claim",
+                        "event": {"verb": "claim", "lane": "build", "launch": "LOCAL"},
+                        "receipt": {"kind": "claimed", "card": "target", "generation": 1}
+                    }))
+                    .unwrap(),
+                ),
+                "timeout" => then += 1,
+                "restore" => {
+                    events.lineage = "restored".to_owned();
+                    events.entries.clear();
+                }
+                _ => unreachable!(),
+            }
+            let history = History::read(&events.entries);
+            launches.observe(&events, &history, then);
+            let decision = launches.decide(&row, then, Some((&history, &events)));
+            assert!(!decision.in_flight.contains("target"), "{condition}");
+            assert!(decision.cards.contains(&"target"), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_claimable_ship_card_without_a_hold_is_due_after_a_day() {
+        let lanes = [
+            types::LaneDemand {
+                lane: "ship".to_owned(),
+                claimable: vec!["gate-1".to_owned()],
+                capacity_left: Some(1),
+                starts_pending: 0,
+                starts_unclaimed: 0,
+            },
+            types::LaneDemand {
+                lane: "owner".to_owned(),
+                claimable: vec!["manual".to_owned()],
+                capacity_left: None,
+                starts_pending: 0,
+                starts_unclaimed: 0,
+            },
+        ];
+        let launches = Launches::default();
+        let decisions = launches.decisions(&lanes, 0, None);
+        let mut waits = Waits::default();
+        let start = Instant::now();
+        let mut sample = |elapsed| {
+            waits.observe(
+                decisions.iter().flat_map(Decisions::waiting),
+                None,
+                start + Duration::from_secs(elapsed),
+                elapsed,
+                |line| panic!("unexpected hold: {line}"),
+            )
+        };
+        assert!(sample(0).is_empty());
+        assert!(sample(super::super::AGE).is_empty());
+        assert_eq!(sample(super::super::AGE + 1), [("ship", "gate-1", 0)]);
+    }
+
+    #[test]
+    fn identifies_bad_ceiling_lines_without_abandoning_other_settings() {
+        for line in [
+            "ceiling 2",
+            "ceiling: 2",
+            "'ceiling': 2",
+            "ceiling =",
+            "ceiling = [",
+            "ceiling = 2e",
+            "ceiling = \"two",
+            "ceiling = 9999999999999999999999",
+            "ceiling = -1",
+            "ceiling = 0",
+            "ceiling = true",
+            "ceiling = \"2\"",
+            "ceiling = 2\nceiling = 3",
+        ] {
+            let text = format!("[lanes.\"one.build\"]\n{line}\n[lanes.two]\nceiling = 4\n");
+            let settings = parse_settings(text).unwrap_or_else(|error| panic!("{line}: {error}"));
+            assert!(settings.ceiling("ONE.build").is_err(), "{line}");
+            assert_eq!(settings.ceiling("two").unwrap().get(), 4, "{line}");
+            assert_eq!(settings.ceiling("default").unwrap().get(), 6, "{line}");
+        }
+        for text in [
+            "lanes.one.ceiling =\n[lanes.two]\nceiling = 4\n",
+            "[lanes]\none.ceiling =\n[lanes.two]\nceiling = 4\n",
+            "[lanes]\none.ceiling: 2\n[lanes.two]\nceiling = 4\n",
+        ] {
+            let settings = parse_settings(text.to_owned()).unwrap();
+            assert!(settings.ceiling("one").is_err());
+            assert_eq!(settings.ceiling("two").unwrap().get(), 4);
+        }
+        assert!(parse_settings("[lanes.one]\nceiling_extra: 2".to_owned()).is_err());
+    }
 }

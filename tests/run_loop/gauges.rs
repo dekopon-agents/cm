@@ -61,7 +61,7 @@ fn wall_seconds() -> u64 {
         .as_secs()
 }
 
-fn stamp(seconds: u64) -> String {
+pub(super) fn stamp(seconds: u64) -> String {
     let date = OffsetDateTime::from_unix_timestamp(seconds.try_into().unwrap()).unwrap();
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
@@ -533,10 +533,12 @@ fn crossing_boundary(until_first: bool) {
         lane_demand("build", 2),
         lane_demand("second", 1),
         lane_demand("review", 1),
+        lane("faulted", &[], 1, 0),
     ]);
     api.events[0]["at"] = json!(rig.now - 90_000);
     for seq in 2..5 {
-        api.events.push(start_event(seq, "build", rig.now - 90_000));
+        api.events
+            .push(start_event(seq, "faulted", rig.now - 90_000));
     }
     api.copy_age = None;
     let (release, held) = mpsc::channel();
@@ -584,7 +586,7 @@ fn crossing_boundary(until_first: bool) {
     calls(&api, "/asks", 2);
     let stderr = text(&runner.stop()).1;
     let held = hold_lines(&stderr, "codex");
-    assert_eq!(held.len(), 2, "{stderr}");
+    assert_eq!(held.len(), 1, "{stderr}");
     let (reason, time) = if until_first {
         ("entry lapsed", &until)
     } else {
@@ -628,7 +630,8 @@ fn crossing_boundary(until_first: bool) {
     rig.assert_worker(build, "build", "build-1", "model-a high", "none");
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
     let first_copy = paths.iter().position(|path| path == "/v1/copies").unwrap();
-    for duty in ["/build/faults", "/second/stalls", "/review/starts"] {
+    assert!(!paths.iter().any(|path| path.ends_with("/stalls")));
+    for duty in ["/faulted/faults", "/review/starts"] {
         assert!(
             paths[..first_copy].iter().any(|path| path.ends_with(duty)),
             "{duty}: {paths:?}"
@@ -813,6 +816,73 @@ fi
     assert!(held[0].contains("95% weekly"), "{stderr}");
     assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
     assert!(requests(&api, "/release").is_empty());
+}
+
+#[test]
+fn an_observed_weekly_hold_includes_full_lanes_and_respects_lane_faults() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("other", "codex-exec", "model-a", "high"),
+        ("paused", "codex-exec", "model-a", "high"),
+        ("pending", "codex-exec", "model-a", "high"),
+    ]);
+    rig.gauge("codex", 98.0, None);
+    let api = rig.basic(vec![
+        lane("build", &["full"], 0, 0),
+        lane("other", &["ready"], 1, 0),
+        lane("paused", &["fault"], 0, 0),
+        lane("pending", &["in-flight"], 1, 1),
+    ]);
+    let api = StandIn::start(move |req, _| {
+        if req.path == BOARD {
+            return (
+                200,
+                board(json!([{"lane": "paused", "paused": true}])).to_string(),
+            );
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    let holds = hold_lines(&stderr, "codex");
+    assert_eq!(holds.len(), 1, "{stderr}");
+    assert!(holds[0].ends_with("lanes build, other"), "{stderr}");
+    assert!(
+        stderr.contains("paused held (fault: lane is paused)"),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn changing_stderr_keeps_the_same_unread_gauge_hold() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "codexbar",
+        r#"if [ -f "$HOME/gauge-failed-once" ]; then
+    echo 'later: weekly service unavailable' >&2
+else
+    touch "$HOME/gauge-failed-once"
+    echo 'first: weekly service unavailable' >&2
+fi
+exit 1"#,
+    );
+    let api = rig
+        .basic(vec![lane("build", &["one", "two", "three"], 3, 0)])
+        .serve();
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    let holds = hold_lines(&stderr, "codex");
+    assert_eq!(holds.len(), 1, "{stderr}");
+    assert!(
+        holds[0].contains("first: weekly service unavailable"),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/starts").is_empty());
 }
 
 #[test]

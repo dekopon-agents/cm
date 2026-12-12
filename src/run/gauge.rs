@@ -13,6 +13,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
+use super::wait::{self, Cause};
+
 const CODEX_CEILING: f64 = 95.0;
 const CLAUDE_CEILING: f64 = 90.0;
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -170,6 +172,25 @@ enum Hold<'a> {
     ResetPassed(&'a ResetTime),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Refusal {
+    Lapsed,
+    NoReset,
+    DifferentWeek,
+    ResetPassed,
+}
+
+impl Hold<'_> {
+    fn reason(&self) -> Refusal {
+        match self {
+            Self::Lapsed(_) => Refusal::Lapsed,
+            Self::NoReset(_) => Refusal::NoReset,
+            Self::DifferentWeek { .. } => Refusal::DifferentWeek,
+            Self::ResetPassed(_) => Refusal::ResetPassed,
+        }
+    }
+}
+
 impl fmt::Display for Hold<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -236,6 +257,29 @@ enum ReadError {
     Json(serde_json::Error),
     MissingPercentage,
     Deadline,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ReadFailure {
+    Spawn,
+    Io,
+    Exit,
+    Json,
+    MissingPercentage,
+    Deadline,
+}
+
+impl ReadError {
+    fn reason(&self) -> ReadFailure {
+        match self {
+            Self::Spawn(_) => ReadFailure::Spawn,
+            Self::Io(_) => ReadFailure::Io,
+            Self::Exit(_) => ReadFailure::Exit,
+            Self::Json(_) => ReadFailure::Json,
+            Self::MissingPercentage => ReadFailure::MissingPercentage,
+            Self::Deadline => ReadFailure::Deadline,
+        }
+    }
 }
 
 impl fmt::Display for ReadError {
@@ -352,6 +396,36 @@ async fn stop_group(child: &mut Child) -> Vec<io::Error> {
 
 pub(super) struct Gate(State);
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Weekly {
+    Ceiling {
+        reset: Option<OffsetDateTime>,
+        refusal: Option<Refusal>,
+    },
+    Unread {
+        failure: ReadFailure,
+        refusal: Option<Refusal>,
+    },
+}
+
+impl Weekly {
+    pub(super) fn continues(&self, previous: &Self) -> bool {
+        match (self, previous) {
+            (
+                Self::Ceiling {
+                    reset: Some(reset),
+                    refusal,
+                },
+                Self::Ceiling {
+                    reset: Some(previous),
+                    refusal: previous_refusal,
+                },
+            ) => refusal == previous_refusal && (*reset - *previous).abs() <= RESET_TOLERANCE,
+            _ => self == previous,
+        }
+    }
+}
+
 pub(super) enum Permission<'a> {
     Start,
     PushThrough(&'a ResetTime),
@@ -364,7 +438,7 @@ enum State {
         reading: Result<Reading, Failure>,
         announced: bool,
     },
-    Held,
+    Held(wait::Hold),
 }
 
 impl Gate {
@@ -385,8 +459,11 @@ impl Gate {
         )
     }
 
-    pub(super) fn held(&self) -> bool {
-        matches!(self.0, State::Held)
+    pub(super) fn hold(&self) -> Option<&wait::Hold> {
+        match &self.0 {
+            State::Held(hold) => Some(hold),
+            _ => None,
+        }
     }
 
     pub(super) fn permission<'a>(
@@ -394,35 +471,54 @@ impl Gate {
         account: Account<'_>,
         until: Option<&'a ResetTime>,
         now: u64,
-        lanes: impl Iterator<Item = &'a str>,
     ) -> Permission<'a> {
         let reading = match &self.0 {
             State::BelowCeiling => return Permission::Start,
             State::AtCeiling { reading, .. } => reading,
-            State::Held => return Permission::Hold,
+            State::Held(_) => return Permission::Hold,
         };
         let reset = match reading {
             Ok(value) => value.reset.as_ref(),
             Err(_) => Err(&NoReset::GaugeUnread),
         };
-        let refusal = match until {
+        let (refusal, refusal_detail) = match until {
             Some(until) => match check(until, reset, now) {
                 Ok(()) => return Permission::PushThrough(until),
-                Err(reason) => format!(". push_through until {until} refused ({reason})"),
+                Err(reason) => (
+                    Some(reason.reason()),
+                    format!(". push_through until {until} refused ({reason})"),
+                ),
             },
-            None => String::new(),
+            None => (None, String::new()),
         };
         let usage = match reading {
             Ok(value) => match &value.reset {
                 Ok(reset) => format!("{}% weekly, reset {reset}", value.used),
-                Err(_) => format!("{}% weekly", value.used),
+                Err(why) => format!("{}% weekly, {why}", value.used),
             },
             Err(error) => format!("weekly gauge unread: {error}"),
         };
-        let lanes = lanes.collect::<Vec<_>>().join(", ");
         let ceiling = account.ceiling();
-        eprintln!("cm run: {account} held ({usage}, ceiling {ceiling}%), lanes {lanes}{refusal}");
-        self.0 = State::Held;
+        self.0 = State::Held(wait::Hold {
+            cause: Cause::Weekly {
+                account: account.to_string(),
+                reason: match reading {
+                    Ok(reading) => Weekly::Ceiling {
+                        reset: match &reading.reset {
+                            Ok(reset) => Some(reset.instant),
+                            Err(_) => None, // The reset error is included in the detail above.
+                        },
+                        refusal,
+                    },
+                    Err(error) => Weekly::Unread {
+                        failure: error.why.reason(),
+                        refusal,
+                    },
+                },
+            },
+            detail: format!("{usage}, ceiling {ceiling}%{refusal_detail}"),
+            release: None,
+        });
         Permission::Hold
     }
 
@@ -437,7 +533,71 @@ impl Gate {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        AGE,
+        wait::{Wait, Waiting, Waits},
+    };
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Instant;
+
+    #[test]
+    fn diagnostic_changes_do_not_postpone_the_owner_notice() {
+        for valid_read in [false, true] {
+            let mut waits = Waits::default();
+            let mut messages = Vec::new();
+            let began = Instant::now();
+            let until = ResetTime::parse("2026-12-15T00:00:00Z").unwrap();
+            for (elapsed, diagnostic) in [(0, "00"), (AGE, "01"), (AGE + 1, "02"), (2 * AGE, "03")]
+            {
+                let reading = if valid_read {
+                    Ok(Reading {
+                        used: 96.0,
+                        reset: ResetTime::parse(&format!("2026-12-14T00:00:{diagnostic}Z"))
+                            .map_err(NoReset::Invalid),
+                    })
+                } else {
+                    Err(Failure {
+                        why: ReadError::Exit(ExitStatus::from_raw(1 << 8)),
+                        stderr: format!("{diagnostic}: weekly service unavailable").into_bytes(),
+                        cleanup: Vec::new(),
+                    })
+                };
+                let mut gate = Gate(State::AtCeiling {
+                    reading,
+                    announced: false,
+                });
+                assert!(matches!(
+                    gate.permission(Account::Codex, Some(&until), elapsed),
+                    Permission::Hold
+                ));
+                let hold = gate.hold().unwrap();
+                let stalls = waits.observe(
+                    [("full", "first"), ("ready", "second"), ("ready", "third")].map(
+                        |(lane, card)| Waiting {
+                            lane,
+                            card,
+                            wait: Wait::Held(hold),
+                        },
+                    ),
+                    None,
+                    began + Duration::from_secs(elapsed),
+                    elapsed,
+                    |line| messages.push(line),
+                );
+                assert!(stalls.is_empty());
+                assert_eq!(messages.len(), if elapsed <= AGE { 1 } else { 2 });
+            }
+            assert!(messages[0].contains("codex held"));
+            assert!(messages[1].contains("owner notice: codex held"));
+            assert!(messages[1].contains("Cards first, second, third"));
+            assert!(messages[1].contains(if valid_read {
+                "T00:00:02Z"
+            } else {
+                "02: weekly"
+            }));
+        }
+    }
 
     #[test]
     fn the_earlier_boundary_holds_at_the_whole_second() {

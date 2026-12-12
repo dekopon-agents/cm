@@ -33,6 +33,7 @@ codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effo
 origin = "/path/to/repository.git"
 worktrees = "/path/to/worktrees"
 logs = "/path/to/logs"
+ceiling = 6
 ```
 
 Use an absolute local path or a network address for `origin`. Each lane fetches and pushes
@@ -40,6 +41,12 @@ through that address. The `worktrees` and `logs` directories can be relative to 
 working directory. A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.
+
+Set `ceiling` in a lane's settings table to a positive integer. It defaults to six per
+rolling hour and takes effect on the next pass. A malformed ceiling line holds its lane
+until repaired. The allowance counts starts whose claims were released or lapsed without a
+report. Submissions, verdicts, bug results, and asks leave the allowance available. Unresolved starts reserve slots while they can still claim
+or report. Three consecutive starts that miss the ten-minute claim window pause the lane.
 
 Before the pass sends any starts, it reads each account needed for those starts with
 `codexbar`. A pass holds an account's starts if its weekly gauge is unavailable or has
@@ -56,6 +63,15 @@ push_through = [{ account = "codex", until = "2026-12-14T00:00:00Z" }]
 The reported reset must be within one hour of `until`. The earlier time ends the authorization,
 even during a pass. Delete the entry to withdraw authorization for the next pass. If the gauge
 supplies no reset, the loop holds starts at the ceiling.
+
+The loop logs holds when they begin or change reason. Hourly holds show when wasted
+starts expire and how long unresolved starts may reserve slots. The loop logs a
+new line if that timing changes. An observed weekly hold covers the account's
+lanes with claimable work, including lanes already at capacity. When an explained
+hold persists for more than a day of observed
+passes, the runner logs one owner notice for that cause with the affected cards. A card
+waiting for a start to claim does not file a stall. An unexplained wait observed for more
+than a day files the usual owner bug. Restarting the loop starts a new observation period.
 
 Each confirmed start gets an independent clone at `<worktrees>/<launch>` and appends output to
 `<logs>/<launch>.log`. A new attempt picks up the card's published branch in its own clone.
