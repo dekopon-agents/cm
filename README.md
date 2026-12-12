@@ -68,9 +68,10 @@ mapped to the claim's target repository. It uses the lane's origin if the reposi
 unmapped or the claim has no target. If a preflight is claimed before cloning and has no
 target base, its verdict names the selected origin's main tip. If the API refuses the claim
 with `no_base`, the worker clones the lane's origin and retries under the same launch with
-its main tip. If that claim maps to a different origin, or if clone setup fails after claiming,
-the worker releases the claim before running the harness. If Git leaves a new launch
-directory, the worker can keep an unanswered release in `.cm/unsent.json` for
+its main tip. A clone, fetch or checkout failure after claiming releases the claim before
+the harness starts, without spending an attempt (API 0.2.2). A claimed target that maps
+to a different origin after the base retry also gets a setup release. If Git leaves a
+new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
 `cm work --resend --worktree <clone>`, even if Git failed to check out files.
 
 Omit `[repositories]` to clone the lane's origin before claiming with its main tip. Workers
@@ -79,3 +80,9 @@ fetch and push through the origin they cloned. Each worker uses an independent c
 A new attempt picks up the card's published branch in its own clone. Earlier attempts keep
 their clones and unpublished changes. Ctrl-C lets an in-flight start finish through its
 API retries and launches its worker if confirmed. Workers already launched finish independently.
+
+After three consecutive setup failures, the loop prints a hold with the latest error on each
+pass. It retries one setup at a time, waiting one pass, then two, then four, with a ten-minute
+cap. A successful setup clears the streak. The loop logs an alert at ten failures. When the
+API has the history, `cm board` shows each lane's total setup releases. Failures before a claim
+are recorded alongside the runner logs and excluded from the loop's unclaimed-start watchdog.

@@ -9,6 +9,8 @@ mod gauges;
 mod repositories;
 #[path = "run_loop/reviews.rs"]
 mod reviews;
+#[path = "run_loop/setup.rs"]
+mod setup;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -736,6 +738,7 @@ test ! -e private-commit || exit 2
                 .unwrap()
                 .contains("command failed")
         );
+        assert!(releases[0].json().get("setup").is_none());
         assert!(
             releases
                 .iter()

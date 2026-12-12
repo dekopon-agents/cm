@@ -5,6 +5,7 @@ mod forge;
 mod gauge;
 mod repeat;
 mod reviews;
+mod setup;
 mod ship;
 
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use crate::api::{self, types};
 use crate::error::Error;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
+use crate::setup::Stage;
 use crate::work::{self, Held, Report, Signer};
 use ship::End;
 
@@ -128,6 +130,13 @@ impl Mode<'_> {
             }
         }
     }
+
+    fn setup_failure(&self, lane: &str, launch: &str) -> Option<Stage> {
+        match self {
+            Self::Once { .. } => None,
+            Self::Loop(pass) => pass.setup_failure(lane, launch),
+        }
+    }
 }
 
 async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
@@ -192,7 +201,10 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             if mode.interrupted().await {
                 return Ok(());
             }
-            if let Err(error) = faults(ctx, epoch, lanes, events, now, &mut faulted).await {
+            let setup_failure = |lane: &str, launch: &str| mode.setup_failure(lane, launch);
+            if let Err(error) =
+                faults(ctx, epoch, lanes, events, now, &mut faulted, setup_failure).await
+            {
                 fail("faults", error);
             }
             if mode.interrupted().await {
@@ -253,17 +265,32 @@ fn started_on<'a>(
 
 /// Per model lane, how many workers to start and for which cards: the smaller of the
 /// claimable cards and the capacity left, less the starts not yet claimed, and never past the
-/// hourly ceiling less the lane's starts of the last hour. With no events read it is 0. A
-/// person's lane has no capacity, and the script lane is the pass's own.
+/// hourly ceiling less the lane's starts of the last hour. A known failed setup uses neither
+/// a pending slot nor the harness start budget. With no events read the count is 0.
 fn wanted<'a>(
     lane: &'a types::LaneDemand,
     events: Option<&[types::Logged]>,
     now: u64,
+    setup_failure: impl Fn(&str) -> Option<Stage>,
 ) -> Option<&'a [String]> {
     let left = lane.capacity_left.filter(|_| !same(&lane.lane, SHIP))?;
+    let mut failed_pending = 0;
     let hour = events.map_or(CEILING, |events| {
         started_on(events, &lane.lane)
-            .filter(|e| now.saturating_sub(e.at) < HOUR)
+            .filter(|e| {
+                let age = now.saturating_sub(e.at);
+                if age >= HOUR {
+                    return false;
+                }
+                match e.launch.as_deref().and_then(&setup_failure) {
+                    Some(Stage::BeforeClaim) => {
+                        failed_pending += usize::from(age <= CLAIM);
+                        false
+                    }
+                    Some(Stage::AfterClaim) => false,
+                    None => true,
+                }
+            })
             .count()
     });
     let wanted = lane
@@ -272,6 +299,7 @@ fn wanted<'a>(
         .min(usize::try_from(left).unwrap_or(usize::MAX));
     let pending = usize::try_from(lane.starts_pending)
         .unwrap_or(usize::MAX)
+        .saturating_sub(failed_pending)
         .min(wanted);
     let count = (wanted - pending).min(CEILING.saturating_sub(hour));
     Some(&lane.claimable[pending..pending + count])
@@ -284,7 +312,7 @@ fn starts(
     now: u64,
 ) -> Result<(), Error> {
     for lane in lanes {
-        let Some(cards) = wanted(lane, events, now) else {
+        let Some(cards) = wanted(lane, events, now, |_| None) else {
             continue;
         };
         let row = serde_json::json!({"lane": lane.lane, "start": cards.len(), "cards": cards});
@@ -332,9 +360,9 @@ fn alone<T>(what: &str, sent: Result<T, Error>) -> Result<Option<T>, Error> {
 }
 
 /// Duty 3, from the events alone: after the lane's newest fault, its starts newest first. A
-/// start whose launch made a claim ends the walk; one under ten minutes old neither counts
-/// nor ends it. Three counted pause the lane with a fault, so the three the last fault
-/// answered, and starts still inside their ten minutes, never file another.
+/// start whose launch made a claim ends the walk. Only aged starts with no known setup
+/// failure count. Three counted pause the lane with a fault, so the starts the last
+/// fault answered never file another.
 async fn faults(
     ctx: &Ctx,
     epoch: &Id,
@@ -342,6 +370,7 @@ async fn faults(
     events: &[types::Logged],
     now: u64,
     faulted: &mut Vec<String>,
+    setup_failure: impl Fn(&str, &str) -> Option<Stage>,
 ) -> Result<(), Error> {
     let claimed: Vec<&str> = events
         .iter()
@@ -363,7 +392,13 @@ async fn faults(
                 let launch = e.launch.as_deref().unwrap_or_default();
                 !claimed.iter().any(|c| same(c, launch))
             })
-            .filter(|e| now.saturating_sub(e.at) >= CLAIM)
+            .filter(|e| {
+                now.saturating_sub(e.at) >= CLAIM
+                    && e.launch
+                        .as_deref()
+                        .and_then(|launch| setup_failure(&lane.lane, launch))
+                        .is_none()
+            })
             .count();
         if unclaimed < DEAD {
             continue;
@@ -552,18 +587,8 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
             (verdict(types::VerdictWord::Fix, vec![finding], None)?, None)
         }
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
-        End::Release(why) => (
-            Report::Release {
-                body: closing(why.clone()),
-            },
-            Some((why, false)),
-        ),
-        End::NoQueue(why) => (
-            Report::Release {
-                body: closing(why.clone()),
-            },
-            Some((why, true)),
-        ),
+        End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
+        End::NoQueue(why) => (Report::release(closing(why.clone())), Some((why, true))),
     };
     // No queue: the fault goes first, so a pass that dies after it still leaves the lane
     // paused, and the release after it makes the gate claimable again.

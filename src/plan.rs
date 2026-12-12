@@ -362,7 +362,7 @@ pub async fn copy(ctx: &Ctx) -> Result<(), Error> {
 
 pub async fn board(ctx: &Ctx) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
-    let board = call!(with(epoch, "read")?, get_board, epoch.as_str())?;
+    let board = call!(with(epoch, "read")?, get_board, epoch.as_str(), Some(true))?;
     ctx.show(&board, || {
         let mut rows: Vec<String> = board
             .cards
@@ -395,6 +395,10 @@ pub async fn board(ctx: &Ctx) -> Result<(), Error> {
             board.forces,
             board.preflight_rejections
         ));
+        rows.extend(board.lanes.iter().filter_map(|lane| {
+            let total = lane.setup_releases.filter(|&total| total > 0)?;
+            Some(format!("{}: {total} setup releases", lane.lane))
+        }));
         rows.join("\n")
     })
 }

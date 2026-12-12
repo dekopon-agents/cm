@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
+use super::setup::{Lanes as SetupLanes, Launch, Starts};
 use super::{Mode, reviews, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
@@ -18,6 +19,7 @@ use crate::error::Error;
 use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
+use crate::setup::{self, Outcome, Stage};
 use crate::tokens;
 use crate::work::CloneOrigins;
 
@@ -54,6 +56,8 @@ pub(super) async fn run(
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
     let every = Duration::from_secs(every);
+    let mut setups = SetupLanes::default();
+    let mut setup_logs = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
         if let Err(error) =
@@ -90,9 +94,25 @@ pub(super) async fn run(
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
+        // A temporary settings error, or a new log directory, does not make
+        // previously observed clone failures eligible for the watchdog.
+        if let Some(config) = &config {
+            for (lane, settings) in &config.runner.lanes {
+                if let Some(logs) = &settings.logs {
+                    setup_logs
+                        .entry(lane.to_ascii_lowercase())
+                        .or_default()
+                        .insert(logs.clone());
+                }
+            }
+        }
+        setups.begin(began, every);
         let pass = Pass {
-            config,
+            config: config.as_ref(),
             interrupt: &mut interrupt,
+            setups: &mut setups,
+            setup_logs: &setup_logs,
+            began,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
         if interrupt.wait(every.saturating_sub(began.elapsed())).await {
@@ -103,8 +123,11 @@ pub(super) async fn run(
 }
 
 pub(super) struct Pass<'a> {
-    config: Option<Config>,
+    config: Option<&'a Config>,
     interrupt: &'a mut Interrupt,
+    setups: &'a mut SetupLanes,
+    setup_logs: &'a BTreeMap<String, BTreeSet<PathBuf>>,
+    began: Instant,
 }
 
 struct Config {
@@ -118,6 +141,7 @@ struct PlannedLane<'a> {
     name: &'a str,
     cards: &'a [String],
     ready: Ready<'a>,
+    retry: bool,
 }
 
 impl Pass<'_> {
@@ -125,6 +149,23 @@ impl Pass<'_> {
         // Give the reactor a turn to deliver signals after synchronous Git and file
         // operations, even when the next API call would otherwise start immediately.
         self.interrupt.wait(Duration::ZERO).await
+    }
+
+    pub(super) fn setup_failure(&self, lane: &str, launch: &str) -> Option<Stage> {
+        let dirs = self.setup_logs.get(&lane.to_ascii_lowercase())?;
+        let launch = launch
+            .parse()
+            .inspect_err(|error| eprintln!("cm run: cannot identify worktree setup: {error}"))
+            .ok()?;
+        dirs.iter()
+            .find_map(|logs| match setup::read(&setup::path(logs, &launch)) {
+                Ok(Some((_, Outcome::Failed { stage, .. }))) => Some(stage),
+                Ok(_) => None,
+                Err(error) => {
+                    eprintln!("cm run: cannot read worktree setup: {error}");
+                    None
+                }
+            })
     }
 
     pub(super) async fn starts(
@@ -135,19 +176,26 @@ impl Pass<'_> {
         events: &[types::Logged],
         now: u64,
     ) {
-        let Some(config) = &self.config else {
+        let Some(config) = self.config else {
             return;
         };
         let mut planned = Vec::new();
         for row in lanes {
-            let Some(cards) = wanted(row, Some(events), now).filter(|cards| !cards.is_empty())
+            let lane = row.lane.as_str();
+            let retry = match self.setups.starts(lane, self.began) {
+                Starts::Open => false,
+                Starts::Hold => continue,
+                Starts::Retry => true,
+            };
+            let setup_failure = |launch: &str| self.setup_failure(lane, launch);
+            let Some(cards) =
+                wanted(row, Some(events), now, setup_failure).filter(|cards| !cards.is_empty())
             else {
                 continue;
             };
             if self.interrupt.wait(Duration::ZERO).await {
                 return;
             }
-            let lane = row.lane.as_str();
             let ready = match Ready::lane(config, lane) {
                 Ok(ready) => ready,
                 Err(error) => {
@@ -159,6 +207,7 @@ impl Pass<'_> {
                 name: lane,
                 cards,
                 ready,
+                retry,
             });
         }
 
@@ -183,6 +232,7 @@ impl Pass<'_> {
                 name: lane,
                 cards,
                 ready,
+                retry,
             } = plan;
             let account = ready.account();
             let Some(gauge) = gauges.get_mut(&account) else {
@@ -236,8 +286,18 @@ impl Pass<'_> {
                 if let Some(until) = pushed_through {
                     gauge.announce(account, until);
                 }
-                if let Err(error) = started {
-                    eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
+                match started {
+                    Ok(Some(worker)) => {
+                        let failed_setup = matches!(worker, Launch::Finished { .. });
+                        self.setups.launched(lane, worker);
+                        if *retry || failed_setup {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
+                    }
                 }
                 if gauge.held() {
                     break;
@@ -562,11 +622,20 @@ impl<'a> Ready<'a> {
         launch: &Id,
         clone: &Path,
         note: Option<&str>,
-    ) -> Result<(), Error> {
-        if self.repositories.is_none() {
-            git::clone_into(clone, self.origin)?;
-        }
+    ) -> Result<Launch, Error> {
         fs::create_dir_all(self.logs).map_err(|e| Error::io(self.logs, e))?;
+        let status = setup::path(self.logs, launch);
+        let status = std::path::absolute(&status).map_err(|e| Error::io(&status, e))?;
+        if self.repositories.is_none()
+            && let Err(error) = git::clone_into(clone, self.origin)
+        {
+            let outcome = Outcome::failed(Stage::BeforeClaim, &error);
+            setup::publish(Some(&status), &outcome);
+            return Ok(Launch::Finished {
+                at: SystemTime::now(),
+                outcome,
+            });
+        }
         let log_path = self.logs.join(format!("{launch}.log"));
         let log = OpenOptions::new()
             .create(true)
@@ -602,6 +671,8 @@ impl<'a> Ready<'a> {
             command.args(["--start-note", note]);
         }
         command
+            .arg("--setup-status")
+            .arg(&status)
             .arg("--worktree")
             .arg(clone)
             .args([
@@ -627,13 +698,12 @@ impl<'a> Ready<'a> {
         } else {
             command.env_remove("CLAUDE_CONFIG_DIR");
         }
-        // Dropping Tokio's child handle leaves the process running and lets the runtime
-        // reap it if it exits while the loop is still alive. No task waits for a worker.
-        drop(command.spawn().map_err(|e| Error::Tool {
+        let child = command.spawn().map_err(|e| Error::Tool {
             command: "cm work".to_owned(),
             why: e.to_string(),
-        })?);
-        Ok(())
+        })?;
+        // The loop watches setup only. Dropping the handle leaves the worker running.
+        Ok(Launch::Worker { child, status })
     }
 }
 
@@ -694,7 +764,7 @@ async fn start(
     launch: &Id,
     events: &[types::Logged],
     authorize: impl FnOnce() -> bool,
-) -> Result<(), Error> {
+) -> Result<Option<Launch>, Error> {
     let lane = plan.name;
     let ready = &plan.ready;
     let body = types::StartBody {
@@ -718,7 +788,7 @@ async fn start(
     })
     .await?;
     let Some(started) = started else {
-        return Ok(());
+        return Ok(None);
     };
     if !same(&started.launch, launch.as_str()) || !same(&started.lane, lane) {
         return Err(Error::BadReply {
@@ -736,14 +806,25 @@ async fn start(
         .as_ref()
         .filter(|warning| !warning.noted)
         .map(|warning| warning.line.as_str());
-    ready.spawn(epoch, lane, card, launch, &clone, note)?;
+    let worker = ready.spawn(epoch, lane, card, launch, &clone, note)?;
+    if let Launch::Finished {
+        outcome: Outcome::Failed { reason, .. },
+        ..
+    } = &worker
+    {
+        eprintln!("cm run: starts: {lane} launch={launch} card={card}: {reason}");
+        return Ok(Some(worker));
+    }
     if let Some(warning) = warning {
         eprintln!("{}", warning.line);
     }
     let profile = ready.profile.as_ref().map(|profile| profile.name);
     let clone = clone.display().to_string();
-    ctx.show(
+    if let Err(error) = ctx.show(
         &serde_json::json!({"lane": lane, "launch": launch, "card": card, "profile": profile, "clone": clone}),
         || format!("lane={lane} launch={launch} card={card} profile={} clone={clone}", profile.unwrap_or("-")),
-    )
+    ) {
+        eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
+    }
+    Ok(Some(worker))
 }
