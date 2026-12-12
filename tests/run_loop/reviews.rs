@@ -1,3 +1,4 @@
+use super::repositories::{reply, settings, target};
 use super::*;
 
 impl Api {
@@ -54,6 +55,79 @@ fn claim_for(api: &StandIn, card: &str) -> Request {
         .into_iter()
         .find(|req| req.json()["card"] == card)
         .unwrap()
+}
+
+#[test]
+fn a_mapped_work_card_gets_its_review_note_before_the_harness() {
+    let rig = Rig::new();
+    let work = repository(
+        &rig.path("mapped"),
+        &[("source", "from the mapped origin\n")],
+    );
+    let origin = rig.path("mapped/origin.git");
+    settings(&rig, &format!("\"a/mapped\" = {origin:?}"));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!("touch harness-started\n{HARNESS}"),
+    );
+
+    let card = "card-1";
+    let mut api = rig.basic(vec![lane("build", &[card], 1, 0)]);
+    api.fixes(card, "review-a", 2, 3);
+    let mut target = target(card, "a/mapped");
+    target["base"] = json!({"from": "preflight", "commit": sh(&work, &["rev-parse", "HEAD"])});
+    let reply = reply(card, "work", Some(target), None);
+    let root = rig.path("trees/build");
+    let launch = RefCell::new(None::<String>);
+    let standin = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let body = req.json();
+            let id = body["launch"].as_str().unwrap();
+            assert!(!root.join(id).exists());
+            launch.replace(Some(id.to_owned()));
+            return (200, reply.to_string());
+        }
+        if req.path.ends_with("/notes") {
+            let launch = launch.borrow();
+            let id = launch.as_deref().unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join(id).join("source")).unwrap(),
+                "from the mapped origin\n"
+            );
+            assert!(!harness_marker(&root, id).exists());
+            return note_reply(card);
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&standin, "60");
+    calls(&standin, "/asks", 1);
+    runner.stop();
+
+    assert_eq!(requests(&standin, "/claims").len(), 1);
+    let claim = claim_for(&standin, card).json();
+    assert!(claim.get("base").is_none(), "{claim}");
+    let launch = claim["launch"].as_str().unwrap();
+    let root = rig.path("trees/build");
+    let clone = root.join(launch);
+    assert_eq!(
+        sh(&clone, &["remote", "get-url", "origin"]),
+        origin.to_str().unwrap()
+    );
+    assert!(harness_marker(&root, launch).is_file());
+
+    let notes = requests(&standin, "/notes");
+    assert_eq!(notes.len(), 1);
+    let note = &notes[0];
+    assert_eq!(note.method, "POST");
+    assert!(note.path.ends_with("/claim-card-1/notes"));
+    assert_eq!(
+        note.json(),
+        json!({"note": "card-1: round 2 reviews are not narrowing: review-a 2, 3"})
+    );
+    let token = fs::read_to_string(rig.path("tokens/demo/build.jwt")).unwrap();
+    let authorization = format!("Bearer {}", token.trim());
+    assert!(note.header("authorization") == Some(authorization.as_str()));
 }
 
 #[test]
