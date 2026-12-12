@@ -575,7 +575,7 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
             "git patch-id --verbatim",
             Mode::Run {
                 class: Class::Local,
-                shorter: None,
+                shorter: Default::default(),
                 stdin: Some(&diff),
             },
         )?;

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use super::repository;
 use crate::error::Error;
 use crate::git::{clone_command, command, git, remote_has, remote_tip_with, run_class, shown};
-use crate::spawn::{Class, Mode, Spec};
+use crate::spawn::{Class, Mode, Shorter, Spec};
 
 fn script(path: &Path, body: &str) {
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -50,7 +50,10 @@ exec sleep 30"#,
                 &shown(&work, args),
                 Mode::Run {
                     class,
-                    shorter: Some(Duration::from_secs(1)),
+                    shorter: Shorter {
+                        ceiling: Some(Duration::from_secs(1)),
+                        ..Shorter::default()
+                    },
                     stdin: None,
                 },
             )?)
@@ -58,7 +61,8 @@ exec sleep 30"#,
     .unwrap_err();
     assert!(marker.exists(), "{error}");
     assert!(matches!(error, Error::Tool { command, why }
-        if command.contains(" fetch ") && why.contains("timed out after 1s (Network)"),
+        if command.contains(" fetch ") && why.contains("ceiling of 1s (Network)")
+            && why.contains("last sample saw"),
     ));
     assert_eq!(git(&work, &["for-each-ref", "refs/cm/tip/"]).unwrap(), "");
 }

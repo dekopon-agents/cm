@@ -8,7 +8,7 @@ use std::process::ExitStatus;
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::spawn::{self, Class, Limit, Mode, Spec};
+use crate::spawn::{self, Class, Mode, Spec};
 
 const CODEX_CEILING: f64 = 95.0;
 const CLAUDE_CEILING: f64 = 90.0;
@@ -252,23 +252,11 @@ impl fmt::Display for Failure {
             Self::Run(spawn::Failure::CouldNotStart { cause, .. }) => {
                 write!(f, "could not run codexbar: {cause}")
             }
-            Self::Run(spawn::Failure::TimedOut {
-                limit: Limit::Run { effective, .. },
-                stderr,
-                cleanup,
-                ..
-            }) => {
-                write!(
-                    f,
-                    "codexbar passed its {}-second deadline (stderr {:?})",
-                    effective.as_secs(),
-                    String::from_utf8_lossy(stderr).trim()
-                )?;
-                for error in cleanup {
-                    write!(f, ". Could not clean up codexbar ({error})")?;
-                }
-                Ok(())
-            }
+            Self::Run(error @ spawn::Failure::TimedOut { stderr, .. }) => write!(
+                f,
+                "codexbar {error} (stderr {:?})",
+                String::from_utf8_lossy(stderr).trim()
+            ),
             Self::Run(error @ spawn::Failure::Broke { .. }) => {
                 write!(f, "could not read codexbar: {error}")
             }

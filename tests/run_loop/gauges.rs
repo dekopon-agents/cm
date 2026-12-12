@@ -899,7 +899,7 @@ fn missing_codexbar_holds_instead_of_using_the_entry() {
 }
 
 #[test]
-fn deadline_kills_the_gauge_group_preserves_stderr_and_reads_again() {
+fn stall_kills_the_gauge_group_preserves_stderr_and_reads_again() {
     let rig = Rig::new();
     let reset = stamp(wall_seconds() + 7200);
     rig.settings(&(entry("codex", &reset) + &settings(&rig)));
@@ -943,7 +943,7 @@ fi
     assert!(pgid.status.success());
     assert_eq!(text(&pgid).0.trim(), pids.0.to_string());
     let time = waited.recv_timeout(Duration::from_secs(40)).unwrap();
-    assert!(time.duration_since(began) >= Duration::from_secs(30));
+    assert!(time.duration_since(began) >= Duration::from_secs(20));
     for pid in [pids.0, pids.1] {
         until(|| {
             let status = Command::new("ps")
@@ -961,7 +961,8 @@ fi
     let held = hold_lines(&stderr, "codex");
     assert_eq!(held.len(), 1, "{stderr}");
     for detail in [
-        "30-second deadline",
+        "stall window of 20s (Gauge)",
+        "last sample saw",
         "waiting on provider",
         "no reset is known",
         "the gauge was not read",

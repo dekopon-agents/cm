@@ -8,7 +8,10 @@ const SHORT: Duration = Duration::from_secs(1);
 fn options(shorter: Duration, stdin: Option<&[u8]>) -> Mode<'_> {
     Mode::Run {
         class: Class::Probe,
-        shorter: Some(shorter),
+        shorter: Shorter {
+            ceiling: Some(shorter),
+            ..Shorter::default()
+        },
         stdin,
     }
 }
@@ -95,11 +98,11 @@ fn check_timeout(error: Failure, bound: Duration, code: Option<i32>) {
     assert!(
         matches!(error, Failure::TimedOut {
             ref command,
-            limit: Limit::Run { class: Class::Probe, effective },
+            timeout: Timeout { class: Class::Probe, clock: Clock::Ceiling, limit, .. },
             status,
             ..
         } if command == "fixture shell"
-            && effective == bound && status.map(|status| status.code()) == code.map(Some)),
+            && limit == bound && status.map(|status| status.code()) == code.map(Some)),
         "{error:?}"
     );
 }
@@ -137,17 +140,271 @@ fn an_exit_just_inside_the_bound_completes() {
 }
 
 #[test]
-fn shorter_equal_and_longer_bounds_are_capped() {
+fn shorter_equal_longer_and_zero_limits_are_capped() {
+    for (class, stall, ceiling) in [
+        (Class::Local, 15, 60),
+        (Class::Network, 60, 600),
+        (Class::Probe, 5, 10),
+        (Class::Gauge, 20, 30),
+    ] {
+        let defaults = Timing {
+            stall: Duration::from_secs(stall),
+            ceiling: Duration::from_secs(ceiling),
+            sample_every: Duration::from_millis(250),
+        };
+        assert_eq!(class.limits(Shorter::default()), defaults);
+        for given in [Duration::ZERO, Duration::from_nanos(1)] {
+            let asked = |bound: Duration| Some(bound + given);
+            assert_eq!(
+                class.limits(Shorter {
+                    stall: asked(defaults.stall),
+                    ceiling: asked(defaults.ceiling),
+                    sample_every: asked(defaults.sample_every),
+                }),
+                defaults
+            );
+        }
+        let shorter = |bound: Duration| Some(bound - Duration::from_millis(1));
+        assert_eq!(
+            class.limits(Shorter {
+                stall: shorter(defaults.stall),
+                ceiling: shorter(defaults.ceiling),
+                sample_every: shorter(defaults.sample_every),
+            }),
+            Timing {
+                stall: shorter(defaults.stall).unwrap(),
+                ceiling: shorter(defaults.ceiling).unwrap(),
+                sample_every: shorter(defaults.sample_every).unwrap(),
+            }
+        );
+        assert_eq!(
+            class.limits(Shorter {
+                stall: Some(Duration::ZERO),
+                ceiling: Some(Duration::ZERO),
+                sample_every: Some(Duration::ZERO),
+            }),
+            Timing {
+                stall: Duration::ZERO,
+                ceiling: Duration::ZERO,
+                sample_every: TICK
+            },
+        );
+    }
+}
+
+const STALL: Duration = Duration::from_millis(500);
+const CEILING: Duration = Duration::from_millis(1750);
+const INTERVAL: Duration = Duration::from_millis(50);
+
+fn liveness_mode(stall: Duration, ceiling: Duration) -> Mode<'static> {
+    Mode::Run {
+        class: Class::Probe,
+        shorter: Shorter {
+            stall: Some(stall),
+            ceiling: Some(ceiling),
+            sample_every: Some(INTERVAL),
+        },
+        stdin: None,
+    }
+}
+
+fn assert_clock(error: &Failure, expected: Clock, limit: Duration, has_sample: bool) {
+    let message = error.to_string();
+    assert!(
+        matches!(error, Failure::TimedOut { timeout, .. }
+            if timeout.clock == expected && timeout.limit == limit
+                && timeout.last_sample.is_some() == has_sample),
+        "{error:?}"
+    );
+    let clock = match expected {
+        Clock::Stall => "stall window",
+        Clock::Ceiling => "ceiling",
+    };
+    assert!(
+        message.contains(&format!("{clock} of {limit:?}")),
+        "{message}"
+    );
+    if has_sample {
+        assert!(
+            message.contains("last sample saw")
+                && message.contains("group members")
+                && message.contains("CPU")
+                && message.contains("disk read"),
+            "{message}"
+        );
+    } else {
+        assert!(message.contains("no group sample available"), "{message}");
+    }
+}
+
+#[test]
+fn an_idle_child_hits_the_stall_window_and_is_reaped() {
+    let tree = Tree::new();
+    let start = Instant::now();
+    let error = tree
+        .run(
+            "echo $$ > leader; exec sleep 30",
+            liveness_mode(STALL, CEILING),
+        )
+        .unwrap_err();
+    check_elapsed(start, STALL);
+    assert_clock(&error, Clock::Stall, STALL, true);
+    let leader = std::fs::read_to_string(tree.path().join("leader")).unwrap();
+    assert!(!alive(leader.trim()));
+}
+
+#[test]
+fn steady_output_renews_stall_until_the_ceiling() {
+    let start = Instant::now();
+    let mut child = Command::new("perl")
+        .args([
+            "-e",
+            r#"while (1) { print STDERR "working\n"; select undef, undef, undef, .04 }"#,
+        ])
+        .process_group(0)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Use flat OS counters so the fixture proves that pipe traffic alone
+    // renews a stall window.
+    let error = run(
+        &mut child,
+        "fixture perl",
+        Class::Probe,
+        Timing {
+            stall: STALL,
+            ceiling: CEILING,
+            sample_every: INTERVAL,
+        },
+        None,
+        start,
+        |_| Ok(Sample::default()),
+    )
+    .unwrap_err();
+    check_elapsed(start, CEILING);
+    assert_clock(&error, Clock::Ceiling, CEILING, true);
+    assert!(matches!(error, Failure::TimedOut { stderr, .. }
+        if stderr.len() > b"working\n".len() * 12));
+}
+
+#[test]
+fn a_quiet_cpu_bound_child_reaches_the_ceiling() {
+    let start = Instant::now();
+    let error = shell("while :; do :; done")
+        .start("fixture shell", liveness_mode(STALL, CEILING))
+        .unwrap_err();
+    check_elapsed(start, CEILING);
+    assert_clock(&error, Clock::Ceiling, CEILING, true);
+    assert!(matches!(error, Failure::TimedOut { stderr, .. } if stderr.is_empty()));
+}
+
+#[test]
+fn a_quiet_cpu_bound_grandchild_keeps_its_group_alive() {
+    let tree = Tree::new();
+    let start = Instant::now();
+    let error = tree
+        .run(
+            "sh -c 'while :; do :; done' </dev/null >/dev/null 2>&1 & echo $! > grandchild; wait",
+            liveness_mode(STALL, CEILING),
+        )
+        .unwrap_err();
+    check_elapsed(start, CEILING);
+    assert_clock(&error, Clock::Ceiling, CEILING, true);
+    assert!(error.to_string().contains("2 group members"), "{error}");
+    assert!(!alive(&tree.grandchild()));
+}
+
+#[test]
+fn a_child_that_stops_progressing_stalls_after_its_last_activity() {
+    let start = Instant::now();
+    let error = Spec::new("perl")
+        .args([
+            "-e",
+            r#"for (1..20) { print STDERR "working\n"; select undef, undef, undef, .04 } sleep 30"#,
+        ])
+        .start("fixture perl", liveness_mode(STALL, Duration::from_secs(3)))
+        .unwrap_err();
+    assert_clock(&error, Clock::Stall, STALL, true);
+    assert!(start.elapsed() >= Duration::from_millis(750) + STALL + GRACE);
+    assert!(matches!(error, Failure::TimedOut { stderr, .. }
+        if stderr == b"working\n".repeat(20)));
+}
+
+#[test]
+fn a_ceiling_wins_when_both_clocks_are_due() {
+    let error = shell("exec sleep 30")
+        .start("fixture shell", liveness_mode(STALL, STALL))
+        .unwrap_err();
+    assert_clock(&error, Clock::Ceiling, STALL, true);
+}
+
+#[test]
+fn a_zero_stall_still_takes_a_sample() {
+    let error = shell("exec sleep 30")
+        .start("fixture shell", liveness_mode(Duration::ZERO, CEILING))
+        .unwrap_err();
+    assert_clock(&error, Clock::Stall, Duration::ZERO, true);
+}
+
+#[test]
+fn sampling_failure_warns_once_and_preserves_the_ceiling_and_last_good_sample() {
+    let test =
+        "spawn::tests::sampling_failure_warns_once_and_preserves_the_ceiling_and_last_good_sample";
+    if std::env::var("CM_TEST_ISOLATED_SIGNAL").as_deref() != Ok(test) {
+        let out = isolated(test, "exec @ARGV or die $!");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.matches("process group sampling failed").count(),
+            2,
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("fixture sample 0 failed").count(),
+            1,
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("fixture sample 1 failed").count(),
+            1,
+            "{stderr}"
+        );
+        return;
+    }
+
     std::thread::scope(|scope| {
-        for (given, effective) in [(9, 9), (10, 10), (11, 10)] {
+        for successful in [0, 1] {
             scope.spawn(move || {
-                let bound = Duration::from_secs(effective);
-                let start = Instant::now();
-                let error = shell("exec sleep 30")
-                    .start("fixture shell", options(Duration::from_secs(given), None))
-                    .unwrap_err();
-                check_elapsed(start, bound);
-                check_timeout(error, bound, None);
+                let tree = Tree::new();
+                let mut child = tree.started("touch ready; exec sleep 30");
+                let began = Instant::now();
+                let mut calls = 0;
+                let error = run(
+                    &mut child,
+                    "fixture shell",
+                    Class::Probe,
+                    Timing {
+                        stall: STALL,
+                        ceiling: CEILING,
+                        sample_every: INTERVAL,
+                    },
+                    None,
+                    began,
+                    |group| {
+                        calls += 1;
+                        if calls <= successful {
+                            Sample::group(group)
+                        } else {
+                            Err(io::Error::other(format!(
+                                "fixture sample {successful} failed"
+                            )))
+                        }
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(calls, successful + 1);
+                check_elapsed(began, CEILING);
+                assert_clock(&error, Clock::Ceiling, CEILING, successful != 0);
+                assert_eq!(peek(&child).unwrap_err().raw_os_error(), Some(libc::ECHILD));
             });
         }
     });
@@ -179,12 +436,14 @@ fn zero_starts_and_reaps_even_a_child_ready_to_exit() {
         let error = run(
             &mut child,
             "fixture shell",
-            Limit::Run {
-                class: Class::Probe,
-                effective: Duration::ZERO,
-            },
+            Class::Probe,
+            Class::Probe.limits(Shorter {
+                ceiling: Some(Duration::ZERO),
+                ..Shorter::default()
+            }),
             None,
             start,
+            Sample::group,
         )
         .unwrap_err();
         check_elapsed(start, Duration::ZERO);
@@ -230,6 +489,7 @@ fn a_grandchild_holding_a_pipe_delays_completion_past_the_bound() {
                     )
                     .unwrap_err();
                 check_elapsed(start, SHORT);
+                assert_clock(&error, Clock::Ceiling, SHORT, true);
                 check_timeout(error, SHORT, Some(code));
                 assert!(!alive(&tree.grandchild()), "{script}");
             });
@@ -282,7 +542,7 @@ fn one_run_drains_both_large_outputs_while_writing_input() {
             "fixture perl",
             Mode::Run {
                 class: Class::Local,
-                shorter: None,
+                shorter: Shorter::default(),
                 stdin: Some(&input),
             },
         )
@@ -425,7 +685,10 @@ fn a_timeout_is_a_tool_error() {
             shown,
             Mode::Run {
                 class: Class::Network,
-                shorter: Some(SHORT),
+                shorter: Shorter {
+                    ceiling: Some(SHORT),
+                    ..Shorter::default()
+                },
                 stdin: None,
             },
         )
@@ -434,7 +697,8 @@ fn a_timeout_is_a_tool_error() {
         if String::from_utf8_lossy(stderr).contains(url)));
     let error = Error::from(error);
     assert!(matches!(&error, Error::Tool { command, why }
-        if command == shown && why.contains("timed out after 1s (Network)")));
+        if command == shown && why.contains("ceiling of 1s (Network)")
+            && why.contains("last sample saw")));
     assert!(!error.to_string().contains("example-password"));
 }
 
@@ -456,7 +720,7 @@ fn timeout_keeps_stderr_and_status_from_its_last_look() {
 
 /// Run signal-disposition tests in a separate executable and group from the rest
 /// of libtest. Perl supplies the inherited disposition before exec.
-fn isolated(test: &str, before_exec: &str) {
+fn isolated(test: &str, before_exec: &str) -> Output {
     let out = Command::new("perl")
         .args(["-e", before_exec])
         .arg(std::env::current_exe().unwrap())
@@ -469,6 +733,7 @@ fn isolated(test: &str, before_exec: &str) {
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
         "{out:?}"
     );
+    out
 }
 
 #[test]

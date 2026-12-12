@@ -9,6 +9,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
+mod sample;
+use sample::Sample;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
     Local,
@@ -18,20 +21,47 @@ pub(crate) enum Class {
 }
 
 impl Class {
-    fn bound(self) -> Duration {
-        Duration::from_secs(match self {
-            Self::Local => 60,
-            Self::Network => 600,
-            Self::Probe => 10,
-            Self::Gauge => 30,
-        })
+    fn limits(self, shorter: Shorter) -> Timing {
+        let (stall, ceiling) = match self {
+            Self::Local => (15, 60),
+            Self::Network => (60, 600),
+            Self::Probe => (5, 10),
+            Self::Gauge => (20, 30),
+        };
+        let stall = Duration::from_secs(stall);
+        let ceiling = Duration::from_secs(ceiling);
+        let stall = shorter.stall.map_or(stall, |value| value.min(stall));
+        let ceiling = shorter.ceiling.map_or(ceiling, |value| value.min(ceiling));
+        let interval = shorter.sample_every.unwrap_or(SAMPLE_EVERY);
+        // Get a baseline before a shortened stall window closes. Keep the
+        // runner's existing tick as the fastest sampling rate, even for zero.
+        let sample_every = interval.min(SAMPLE_EVERY).min(stall / 2).max(TICK);
+        Timing {
+            stall,
+            ceiling,
+            sample_every,
+        }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Shorter {
+    pub(crate) stall: Option<Duration>,
+    pub(crate) ceiling: Option<Duration>,
+    pub(crate) sample_every: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Timing {
+    stall: Duration,
+    ceiling: Duration,
+    sample_every: Duration,
 }
 
 pub(crate) enum Mode<'a> {
     Run {
         class: Class,
-        shorter: Option<Duration>,
+        shorter: Shorter,
         stdin: Option<&'a [u8]>,
     },
 }
@@ -40,7 +70,7 @@ impl Mode<'_> {
     pub(crate) fn run(class: Class) -> Self {
         Self::Run {
             class,
-            shorter: None,
+            shorter: Shorter::default(),
             stdin: None,
         }
     }
@@ -107,9 +137,7 @@ impl Spec {
             shorter,
             stdin,
         } = mode;
-        let bound = class.bound();
-        let effective = shorter.map_or(bound, |shorter| shorter.min(bound));
-        let limit = Limit::Run { class, effective };
+        let timing = class.limits(shorter);
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)
@@ -135,25 +163,36 @@ impl Spec {
             command: shown.to_owned(),
             cause,
         })?;
-        run(&mut child, shown, limit, stdin, began)
+        run(
+            &mut child,
+            shown,
+            class,
+            timing,
+            stdin,
+            began,
+            Sample::group,
+        )
     }
 }
 
 fn run(
     child: &mut Child,
     shown: &str,
-    limit: Limit,
+    class: Class,
+    timing: Timing,
     stdin: Option<&[u8]>,
     began: Instant,
+    sample: impl FnMut(libc::pid_t) -> io::Result<Sample>,
 ) -> Result<Output, Failure> {
-    let Limit::Run { effective, .. } = limit;
-    let end = if effective.is_zero() {
+    let end = if timing.ceiling.is_zero() {
         Ok(Collected::TimedOut {
+            clock: Clock::Ceiling,
+            last_sample: None,
             status: None,
             stderr: Vec::new(),
         })
     } else {
-        collect(child, stdin.unwrap_or_default(), began + effective)
+        collect(child, stdin.unwrap_or_default(), timing, began, sample)
     };
     match end {
         Ok(Collected::Complete(mut output, broken)) => {
@@ -171,9 +210,22 @@ fn run(
             }
             Ok(output)
         }
-        Ok(Collected::TimedOut { status, stderr }) => Err(Failure::TimedOut {
+        Ok(Collected::TimedOut {
+            clock,
+            last_sample,
+            status,
+            stderr,
+        }) => Err(Failure::TimedOut {
             command: shown.to_owned(),
-            limit,
+            timeout: Timeout {
+                class,
+                clock,
+                limit: match clock {
+                    Clock::Stall => timing.stall,
+                    Clock::Ceiling => timing.ceiling,
+                },
+                last_sample: last_sample.map(Box::new),
+            },
             status,
             stderr,
             cleanup: end_group(child),
@@ -201,9 +253,36 @@ impl fmt::Display for Step {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clock {
+    Stall,
+    Ceiling,
+}
+
 #[derive(Debug)]
-pub(crate) enum Limit {
-    Run { class: Class, effective: Duration },
+pub(crate) struct Timeout {
+    class: Class,
+    clock: Clock,
+    limit: Duration,
+    last_sample: Option<Box<Sample>>,
+}
+
+impl fmt::Display for Timeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let clock = match self.clock {
+            Clock::Stall => "stall window",
+            Clock::Ceiling => "ceiling",
+        };
+        write!(
+            f,
+            "timed out at the {clock} of {:?} ({:?}); ",
+            self.limit, self.class
+        )?;
+        match &self.last_sample {
+            Some(sample) => write!(f, "last sample saw {sample}"),
+            None => f.write_str("no group sample available"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -220,7 +299,7 @@ pub(crate) enum Failure {
     },
     TimedOut {
         command: String,
-        limit: Limit,
+        timeout: Timeout,
         status: Option<ExitStatus>,
         stderr: Vec<u8>,
         cleanup: Vec<CleanupError>,
@@ -237,27 +316,7 @@ impl Failure {
     }
 
     pub(crate) fn probe_reason(&self, program: &str) -> String {
-        match self {
-            Self::TimedOut {
-                limit:
-                    Limit::Run {
-                        class: Class::Probe,
-                        effective,
-                    },
-                cleanup,
-                ..
-            } => {
-                let mut why = format!(
-                    "{program} gave no answer in {} seconds",
-                    effective.as_secs()
-                );
-                for error in cleanup {
-                    why.push_str(&format!("; {error}"));
-                }
-                why
-            }
-            _ => format!("{program}: {self}"),
-        }
+        format!("{program}: {self}")
     }
 }
 
@@ -275,12 +334,12 @@ impl fmt::Display for Failure {
                 cleanup
             }
             Self::TimedOut {
-                limit: Limit::Run { class, effective },
+                timeout,
                 status,
                 cleanup,
                 ..
             } => {
-                write!(f, "timed out after {effective:?} ({class:?})")?;
+                write!(f, "{timeout}")?;
                 match status {
                     Some(status) => write!(f, "; child exited with {status}")?,
                     None => f.write_str("; child exit not seen at the deadline")?,
@@ -330,21 +389,90 @@ pub(crate) enum Signal {
 }
 
 const TICK: Duration = Duration::from_millis(2);
+const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 const GRACE: Duration = Duration::from_secs(5);
 const REAP: Duration = Duration::from_secs(1);
 
 enum Collected {
     Complete(Output, Option<io::Error>),
     TimedOut {
+        clock: Clock,
+        last_sample: Option<Sample>,
         status: Option<ExitStatus>,
         stderr: Vec<u8>,
     },
 }
 
+enum Stall {
+    Sampling {
+        idle_since: Instant,
+        next_sample: Instant,
+        last: Option<Sample>,
+    },
+    Disabled(Option<Sample>),
+}
+
+impl Stall {
+    fn sample(
+        &mut self,
+        timing: Timing,
+        progress: bool,
+        sample: impl FnOnce() -> io::Result<Sample>,
+    ) -> Option<Instant> {
+        let Self::Sampling {
+            idle_since,
+            next_sample,
+            last,
+        } = self
+        else {
+            return None;
+        };
+        let now = Instant::now();
+        if progress {
+            *idle_since = now;
+        }
+        // Take a fresh sample before declaring a stall, even if the next
+        // periodic one is later. A failure here also disables the stall.
+        if now >= (*next_sample).min(*idle_since + timing.stall) {
+            match sample() {
+                Ok(current) => {
+                    let observed = Instant::now();
+                    if last
+                        .as_ref()
+                        .is_some_and(|previous| current.progressed(previous))
+                    {
+                        *idle_since = observed;
+                    }
+                    *next_sample = observed + timing.sample_every;
+                    *last = Some(current);
+                }
+                Err(cause) => {
+                    // A closed stderr must not prevent the run reaching its ceiling.
+                    let _ = writeln!(
+                        io::stderr(),
+                        "cm: process group sampling failed; using the ceiling: {cause}"
+                    );
+                    *self = Self::Disabled(last.take());
+                    return None;
+                }
+            }
+        }
+        Some(*idle_since + timing.stall)
+    }
+
+    fn last(self) -> Option<Sample> {
+        match self {
+            Self::Sampling { last, .. } | Self::Disabled(last) => last,
+        }
+    }
+}
+
 fn collect(
     child: &mut Child,
     mut input: &[u8],
-    deadline: Instant,
+    timing: Timing,
+    began: Instant,
+    mut sample: impl FnMut(libc::pid_t) -> io::Result<Sample>,
 ) -> Result<Collected, (Step, io::Error)> {
     for (pipe, step) in [
         (child.stdin.as_ref().map(AsFd::as_fd), Step::WritingStdin),
@@ -358,6 +486,13 @@ fn collect(
     let mut broken = None;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
+    let ceiling_at = began + timing.ceiling;
+    let mut stall = Stall::Sampling {
+        idle_since: began,
+        next_sample: began + timing.sample_every,
+        last: None,
+    };
+    let group = child.id() as libc::pid_t;
     loop {
         // One nonblocking operation per pipe, so sustained traffic on one pipe cannot
         // starve the others or keep this loop from checking the deadline.
@@ -395,11 +530,30 @@ fn collect(
                 broken,
             ));
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Ok(Collected::TimedOut { status, stderr });
+        let stall_at = if Instant::now() < ceiling_at {
+            stall.sample(timing, progress, || sample(group))
+        } else {
+            None
+        };
+        let now = Instant::now();
+        let clock = if now >= ceiling_at {
+            Some(Clock::Ceiling)
+        } else if stall_at.is_some_and(|end| now >= end) {
+            Some(Clock::Stall)
+        } else {
+            None
+        };
+        if let Some(clock) = clock {
+            return Ok(Collected::TimedOut {
+                clock,
+                last_sample: stall.last(),
+                status,
+                stderr,
+            });
         }
         if !progress {
+            let end = stall_at.map_or(ceiling_at, |end| end.min(ceiling_at));
+            let left = end.saturating_duration_since(now);
             std::thread::sleep(TICK.min(left));
         }
     }
@@ -416,12 +570,17 @@ fn read(pipe: &mut Option<impl Read>, out: &mut Vec<u8>) -> io::Result<bool> {
     let Some(reader) = pipe else { return Ok(false) };
     let mut bytes = [0; 16 * 1024];
     match reader.read(&mut bytes) {
-        Ok(0) => *pipe = None,
-        Ok(n) => out.extend_from_slice(&bytes[..n]),
-        Err(e) if pending(&e) => return Ok(false),
-        Err(e) => return Err(e),
+        Ok(0) => {
+            *pipe = None;
+            Ok(false)
+        }
+        Ok(n) => {
+            out.extend_from_slice(&bytes[..n]);
+            Ok(true)
+        }
+        Err(e) if pending(&e) => Ok(false),
+        Err(e) => Err(e),
     }
-    Ok(true)
 }
 
 fn failed(child: &mut Child, command: &str, step: Step, cause: io::Error) -> Failure {

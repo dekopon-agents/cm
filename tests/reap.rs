@@ -304,7 +304,7 @@ fn rows() -> Vec<Row> {
             Real,
             Real,
             Kept(
-                "reap-skipped: could not tell whether a build runs there: pgrep gave no answer in 10 seconds",
+                "reap-skipped: could not tell whether a build runs there: pgrep: timed out at the stall window of 5s (Probe); last sample saw",
             ),
         ),
         row(
@@ -330,7 +330,7 @@ fn rows() -> Vec<Row> {
             Real,
             Real,
             Kept(
-                "reap-skipped: could not tell whether a build runs there: pgrep gave no answer in 10 seconds",
+                "reap-skipped: could not tell whether a build runs there: pgrep: timed out at the stall window of 5s (Probe); last sample saw",
             ),
         ),
         row(
