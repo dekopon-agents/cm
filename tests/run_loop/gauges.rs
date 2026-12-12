@@ -446,54 +446,137 @@ fn malformed_entries_hold_only_known_accounts_and_explain_every_fault_each_pass(
             ],
         ),
     ] {
-        let rig = Rig::new();
-        rig.profiles(&[("review", "example"), ("other", "unlisted")]);
-        rig.gauge("codex", 0.0, None);
-        rig.gauge("claude:example", 99.0, None);
-        rig.settings(&format!(
-            "push_through = [{entries}, {{ account = \"claude:example\", from = {:?} }}]\n{}",
-            stamp(wall_seconds() - DAY),
-            settings(&rig)
-        ));
-        let (release, blocked) = mpsc::channel();
-        let checks = Cell::new(0);
-        let api = two_passes_with_demand(
-            rig.basic(vec![
-                lane("build", &["build-1", "build-2"], 1, 0),
-                lane("review", &["review-1", "review-2"], 1, 0),
-                lane("other", &["other-1", "other-2"], 1, 0),
-            ]),
-            move |req| {
-                if req.path == "/health" {
-                    let pass = checks.get() + 1;
-                    checks.set(pass);
-                    if pass == 2 {
-                        blocked.recv_timeout(WAIT).unwrap();
-                    }
-                }
-            },
-        );
-        let runner = rig.run(&api, "1");
-        calls(&api, "/health", 2);
-        runner.interrupt();
-        release.send(()).unwrap();
-        let stderr = text(&runner.finish()).1;
         let expected = if held_entries > 0 {
-            ["review", "other"].repeat(2)
+            &["review", "other"][..]
         } else {
-            ["build", "review", "other"].repeat(2)
+            &["build", "review", "other"][..]
         };
-        calls(&api, "/asks", expected.len());
-        for detail in details {
-            assert_eq!(stderr.matches(detail).count(), 2, "{detail}: {stderr}");
-        }
-        assert_eq!(
-            stderr.matches("Starts held for this account").count(),
-            2 * held_entries,
-            "{stderr}"
+        let from = stamp(wall_seconds() - DAY);
+        let push_through = format!(
+            "push_through = [{entries}, {{ account = \"claude:example\", from = {from:?} }}]\n"
         );
-        assert_eq!(start_lanes(&api), expected);
+        assert_entry_isolation(&push_through, 0.0, expected, held_entries, details);
     }
+}
+
+#[test]
+fn a_datetime_marker_key_cannot_hide_a_duplicate_account() {
+    let from = stamp(wall_seconds() - DAY);
+    let push_through = format!(
+        r#"push_through = [
+  {{ account = "claude:example", "$__toml_private_datetime" = "2026-12-12" }},
+  {{ account = "claude:example", from = "{from}" }},
+  {{ account = "codex", from = "{from}" }},
+]
+"#
+    );
+    assert_entry_isolation(
+        &push_through,
+        99.0,
+        &["build", "other"],
+        2,
+        &[
+            r#"entry 1 ("claude:example"): unknown key "$__toml_private_datetime""#,
+            r#"entry 2 ("claude:example"): account is named twice"#,
+            "account is named twice. from is required",
+            r#"Got { "$__toml_private_datetime" = "2026-12-12", account = "claude:example" }"#,
+        ],
+    );
+}
+
+#[test]
+fn an_invalid_datetime_marker_key_holds_only_its_account() {
+    let from = stamp(wall_seconds() - DAY);
+    let push_through = format!(
+        r#"push_through = [
+  {{ account = "codex", from = "{from}", "$__toml_private_datetime" = "oops" }},
+  {{ account = "claude:example", from = "{from}" }},
+]
+"#
+    );
+    assert_entry_isolation(
+        &push_through,
+        0.0,
+        &["review", "other"],
+        1,
+        &[r#"entry 1 ("codex"): unknown key "$__toml_private_datetime""#],
+    );
+}
+
+#[test]
+fn a_datetime_marker_key_inside_until_holds_only_its_account() {
+    let from = stamp(wall_seconds() - DAY);
+    let push_through = format!(
+        r#"[[push_through]]
+account = "codex"
+from = "{from}"
+[push_through.until]
+"$__toml_private_datetime" = false
+
+[[push_through]]
+account = "claude:example"
+from = "{from}"
+"#
+    );
+    assert_entry_isolation(
+        &push_through,
+        0.0,
+        &["review", "other"],
+        1,
+        &[
+            r#"entry 1 ("codex"): until must be a date or RFC 3339 time string"#,
+            r#"until = { "$__toml_private_datetime" = false }"#,
+        ],
+    );
+}
+
+fn assert_entry_isolation(
+    push_through: &str,
+    codex_usage: f64,
+    expected_lanes: &[&str],
+    held_entries: usize,
+    details: &[&str],
+) {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example"), ("other", "unlisted")]);
+    let reset = stamp(wall_seconds() + DAY);
+    rig.gauge("codex", codex_usage, Some(&reset));
+    rig.gauge("claude:example", 99.0, None);
+    rig.settings(&format!("{push_through}{}", settings(&rig)));
+    let (release, blocked) = mpsc::channel();
+    let checks = Cell::new(0);
+    let api = two_passes_with_demand(
+        rig.basic(vec![
+            lane("build", &["build-1", "build-2"], 1, 0),
+            lane("review", &["review-1", "review-2"], 1, 0),
+            lane("other", &["other-1", "other-2"], 1, 0),
+        ]),
+        move |req| {
+            if req.path == "/health" {
+                let pass = checks.get() + 1;
+                checks.set(pass);
+                if pass == 2 {
+                    blocked.recv_timeout(WAIT).unwrap();
+                }
+            }
+        },
+    );
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    runner.interrupt();
+    release.send(()).unwrap();
+    let stderr = text(&runner.finish()).1;
+    let expected = expected_lanes.repeat(2);
+    assert_eq!(start_lanes(&api), expected, "{stderr}");
+    calls(&api, "/asks", expected.len());
+    for detail in details {
+        assert_eq!(stderr.matches(detail).count(), 2, "{detail}: {stderr}");
+    }
+    assert_eq!(
+        stderr.matches("Starts held for this account").count(),
+        2 * held_entries,
+        "{stderr}"
+    );
 }
 
 #[test]

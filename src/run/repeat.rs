@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use toml::Spanned;
+use toml::de::{DeTable, DeValue, Deserializer};
 
 use super::gauge::{Account, Gate, PushThrough, StartPhase, TimeError, Timestamp};
 use super::{Mode, wanted};
@@ -68,15 +70,12 @@ pub(super) async fn run(
         let table = read_lanes(lanes)
             .map_err(|error| eprintln!("cm run: lanes: {error}"))
             .ok();
-        let config = match read_settings(settings) {
-            Ok(runner) => {
-                let entries = runner.push_through(table.as_ref(), settings);
-                table.map(|table| Config {
-                    table,
-                    runner,
-                    entries,
-                })
-            }
+        let config = match read_settings(settings, table.as_ref()) {
+            Ok((runner, entries)) => table.map(|table| Config {
+                table,
+                runner,
+                entries,
+            }),
             Err(error) => {
                 eprintln!("cm run: settings: {error}");
                 None
@@ -230,8 +229,6 @@ struct Settings {
     harnesses: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     lanes: BTreeMap<String, Lane>,
-    #[serde(default)]
-    push_through: Option<toml::Value>,
 }
 
 #[derive(Default)]
@@ -247,11 +244,16 @@ impl Settings {
             .find_map(|(name, config)| same(name, lane).then_some(config))
     }
 
-    fn push_through(&self, table: Option<&crate::lanes::Lanes>, path: &Path) -> Entries {
-        let (entries, array) = match &self.push_through {
-            Some(toml::Value::Array(entries)) => (entries.as_slice(), true),
-            Some(value) => (std::slice::from_ref(value), false),
-            None => (&[][..], true),
+    fn push_through(
+        &self,
+        value: &Spanned<DeValue<'_>>,
+        table: Option<&crate::lanes::Lanes>,
+        path: &Path,
+        input: &str,
+    ) -> Entries {
+        let (entries, array) = match value.get_ref() {
+            DeValue::Array(entries) => (entries.as_ref(), true),
+            _ => (std::slice::from_ref(value), false),
         };
         if entries.is_empty() {
             return Entries::default();
@@ -282,7 +284,7 @@ impl Settings {
         let mut duplicates = BTreeSet::new();
         for name in entries
             .iter()
-            .filter_map(|entry| entry.as_table()?.get("account")?.as_str())
+            .filter_map(|entry| entry.get_ref().get("account")?.get_ref().as_str())
         {
             if !seen.insert(name) {
                 duplicates.insert(name);
@@ -298,14 +300,17 @@ impl Settings {
             let mut name = None;
             let mut from = None;
             let mut until = None;
-            if let Some(fields) = entry.as_table() {
+            if let Some(fields) = entry.get_ref().as_table() {
                 for field in fields
                     .keys()
-                    .filter(|key| !matches!(key.as_str(), "account" | "from" | "until"))
+                    .map(|key| key.get_ref().as_ref())
+                    .filter(|key| !matches!(*key, "account" | "from" | "until"))
                 {
                     faults.push(EntryError::UnknownKey(field));
                 }
-                name = fields.get("account").and_then(toml::Value::as_str);
+                name = fields
+                    .get("account")
+                    .and_then(|value| value.get_ref().as_str());
                 match name {
                     Some(name) => {
                         if table.is_some() && !accounts.contains(name) {
@@ -318,13 +323,13 @@ impl Settings {
                     None => faults.push(EntryError::MissingAccount),
                 }
                 if let Some(value) = fields.get("from") {
-                    from = entry_time("from", value, &mut faults);
+                    from = entry_time("from", value.get_ref(), &mut faults);
                 } else {
                     faults.push(EntryError::MissingFrom);
                 }
                 until = fields
                     .get("until")
-                    .and_then(|value| entry_time("until", value, &mut faults));
+                    .and_then(|value| entry_time("until", value.get_ref(), &mut faults));
             } else {
                 faults.push(EntryError::ExpectedTable);
             }
@@ -360,6 +365,7 @@ impl Settings {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(". ");
+            let entry = EntryText { entry, input };
             eprintln!(
                 "cm run: settings: {}: push_through entry {}{label}: {faults}{action}. Got {entry}{suggestion}",
                 path.display(),
@@ -409,7 +415,7 @@ impl fmt::Display for EntryError<'_> {
 
 fn entry_time<'a>(
     field: &'static str,
-    value: &'a toml::Value,
+    value: &'a DeValue<'_>,
     faults: &mut Vec<EntryError<'a>>,
 ) -> Option<Timestamp> {
     let Some(text) = value.as_str() else {
@@ -421,6 +427,45 @@ fn entry_time<'a>(
         Err(error) => {
             faults.push(EntryError::InvalidTime(field, text, error));
             None
+        }
+    }
+}
+
+struct EntryText<'a, 'i> {
+    entry: &'a Spanned<DeValue<'i>>,
+    input: &'i str,
+}
+
+impl fmt::Display for EntryText<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let input = self.input;
+        // Table spans can cover only a header or a dotted key. Walk their fields
+        // so the diagnostic includes values declared under those keys.
+        match self.entry.get_ref() {
+            DeValue::Table(table) => {
+                f.write_str("{")?;
+                for (index, (key, entry)) in table.iter().enumerate() {
+                    let separator = if index == 0 { " " } else { ", " };
+                    write!(
+                        f,
+                        "{separator}{} = {}",
+                        &input[key.span()],
+                        Self { entry, input }
+                    )?;
+                }
+                f.write_str(" }")
+            }
+            DeValue::Array(array) => {
+                f.write_str("[")?;
+                for (index, entry) in array.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}", Self { entry, input })?;
+                }
+                f.write_str("]")
+            }
+            _ => f.write_str(&input[self.entry.span()]),
         }
     }
 }
@@ -439,9 +484,24 @@ fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
     crate::lanes::parse(&text, &path.display().to_string())
 }
 
-fn read_settings(path: &Path) -> Result<Settings, Error> {
-    let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    toml::from_str(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+fn read_settings(
+    path: &Path,
+    lanes: Option<&crate::lanes::Lanes>,
+) -> Result<(Settings, Entries), Error> {
+    let input = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+    let at_path = |error| Error::Input(format!("{}: {error}", path.display()));
+    let mut root = DeTable::parse(&input).map_err(at_path)?;
+    // Validate the entries as TOML syntax. Deserializing into toml::Value can
+    // interpret a literal datetime marker key as a datetime and lose the table.
+    let push_through = root.get_mut().remove("push_through");
+    let runner = Settings::deserialize(Deserializer::from(root)).map_err(|mut error| {
+        error.set_input(Some(&input));
+        at_path(error)
+    })?;
+    let entries = push_through.map_or_else(Entries::default, |value| {
+        runner.push_through(&value, lanes, path, &input)
+    });
+    Ok((runner, entries))
 }
 
 struct Profile<'a> {
