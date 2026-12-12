@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::{ClaimFile, dirty, idle};
+use super::{ClaimFile, changes, idle};
 use crate::api::types::{CardKind, Target};
 use crate::error::Error;
 use crate::git::{self, Oid};
@@ -23,8 +23,7 @@ pub(super) fn keep(
     }
     // The harness runs only after layout writes the claim file. A failed or
     // killed setup can consume a generation without becoming a source of work.
-    let mut generation = 1;
-    let mut sources = BTreeMap::new();
+    let mut sources: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
     for root in roots {
         let entries = match fs::read_dir(root) {
             Ok(entries) => entries,
@@ -47,7 +46,7 @@ pub(super) fn keep(
                     continue;
                 }
             };
-            if (generation..file.generation).contains(&earlier.generation)
+            if (1..file.generation).contains(&earlier.generation)
                 && earlier.epoch == file.epoch
                 && same(&earlier.card, &file.card)
                 && earlier.card_kind == CardKind::Work
@@ -57,25 +56,35 @@ pub(super) fn keep(
                     t.branch == target.branch && same(&t.repository, &target.repository)
                 })
             {
-                if earlier.generation > generation {
-                    generation = earlier.generation;
-                    sources.clear();
-                }
                 sources
+                    .entry(earlier.generation)
+                    .or_default()
                     .entry(earlier.launch.as_str().to_ascii_lowercase())
                     .or_insert(old);
             }
         }
     }
-    // A restore can reuse a generation. The claim reply has no predecessor
-    // launch, so there is no basis for choosing between these clones.
-    if sources.len() > 1 {
+    // A restore can reuse a generation. Without a predecessor launch in the
+    // claim reply, a newer clone can still belong to the pre-restore history.
+    let conflicts: Vec<_> = sources
+        .iter()
+        .filter(|(_, launches)| launches.len() > 1)
+        .map(|(generation, launches)| {
+            let ids = launches.keys().cloned().collect::<Vec<_>>().join(", ");
+            format!("generation {generation} has launches {ids}")
+        })
+        .collect();
+    if !conflicts.is_empty() {
         return Err(Error::Input(format!(
-            "previous attempt is ambiguous: generation {generation} has launches {}",
-            sources.keys().cloned().collect::<Vec<_>>().join(", ")
+            "previous attempt is ambiguous: {}",
+            conflicts.join("; ")
         )));
     }
-    match sources.into_values().next() {
+    match sources
+        .into_values()
+        .next_back()
+        .and_then(|launches| launches.into_values().next())
+    {
         Some(old) => transfer(dir, &old, &target.branch),
         None => Ok(()),
     }
@@ -152,8 +161,8 @@ fn capture(dir: &Path, old: &Path, branch: &str, scratch: &Path) -> Result<Snaps
     if !git::holds(old, &["rev-parse", "--verify", "--quiet", &reference])? {
         return Ok(Snapshot::Missing);
     }
-    // Allow one recapture if the old worker commits or checks out another
-    // branch while we read. Continued movement gives the claim back.
+    // Allow one recapture if the old worker changes paths, commits or checks
+    // out another branch while we read. Continued movement gives the claim back.
     for _ in 0..2 {
         // Fetch just the card branch through Git's transport so the clones
         // share no configuration, object store, or working directory.
@@ -180,11 +189,18 @@ fn capture(dir: &Path, old: &Path, branch: &str, scratch: &Path) -> Result<Snaps
         // check_out only keeps pending edits when HEAD is on the card branch.
         let patch = if current == branch {
             idle(old, Some(branch))?;
-            if dirty(old)? {
-                Some(working_patch(dir, old, scratch, &tip)?)
-            } else {
+            let before = changes(old)?;
+            let patch = if before.is_empty() {
                 None
+            } else {
+                Some(working_patch(dir, old, scratch, &tip)?)
+            };
+            // A file renamed after intent-to-add can be missing from the patch
+            // under both names. Check status even if the first read was clean.
+            if changes(old)? != before {
+                continue;
             }
+            patch
         } else {
             None
         };
@@ -201,7 +217,7 @@ fn capture(dir: &Path, old: &Path, branch: &str, scratch: &Path) -> Result<Snaps
         }
     }
     Err(Error::Input(format!(
-        "{} changed branches or commits during both attempts to keep its work",
+        "{} changed branches, commits or pending paths during both attempts to keep its work",
         old.display()
     )))
 }
@@ -216,7 +232,17 @@ fn checkout(dir: &Path, branch: &str, tip: &Oid) -> Result<(), Error> {
 fn working_patch(dir: &Path, old: &Path, scratch: &Path, tip: &Oid) -> Result<PathBuf, Error> {
     let index = scratch.join("index");
     let source_index = old.join(".git/index");
-    fs::copy(&source_index, &index).map_err(|e| Error::io(&source_index, e))?;
+    let mut source = File::open(&source_index).map_err(|e| Error::io(&source_index, e))?;
+    // Git uses the index mtime to decide when cached file stats are too close
+    // to trust. Copy the timestamp from the same open index, which Git may replace.
+    let modified = source
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .map_err(|e| Error::io(&source_index, e))?;
+    let mut copy = File::create(&index).map_err(|e| Error::io(&index, e))?;
+    io::copy(&mut source, &mut copy).map_err(|e| Error::io(&index, e))?;
+    copy.set_modified(modified)
+        .map_err(|e| Error::io(&index, e))?;
     run(
         git::command(old)
             .env("GIT_INDEX_FILE", &index)

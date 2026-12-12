@@ -23,6 +23,21 @@ fn retry_releases_when_the_source_moves_during_both_captures() {
 }
 
 #[test]
+fn retry_recaptures_a_renamed_pending_file() {
+    recover("rename");
+}
+
+#[test]
+fn retry_releases_when_pending_paths_change_during_both_captures() {
+    recover("renaming");
+}
+
+#[test]
+fn retry_keeps_a_same_size_edit_with_the_indexes_timestamp() {
+    recover("racy");
+}
+
+#[test]
 fn retry_retains_work_after_a_worker_is_killed_before_layout() {
     recover("kill");
 }
@@ -47,21 +62,41 @@ fn retry_refuses_ambiguous_source_launches_after_restore() {
     recover("restore");
 }
 
+#[test]
+fn retry_refuses_ambiguous_source_launches_after_a_partial_restore() {
+    recover("restore-partial");
+}
+
 fn recover(scenario: &str) {
     let rig = Rig::new();
-    let attempts = match scenario {
-        "commit" | "detach" | "dirty" | "moving" => 2,
-        "latest" => 4,
-        _ => 3,
+    let generations: &[u64] = match scenario {
+        "commit" | "detach" | "dirty" | "moving" | "rename" | "renaming" | "racy" => &[1, 2],
+        "latest" => &[1, 2, 3, 4],
+        "restore" => &[1, 2, 1, 2, 3],
+        "restore-partial" => &[1, 2, 3, 2, 3, 4],
+        _ => &[1, 2, 3],
     };
+    let attempts = generations.len();
     tool(
         &rig.path("bin"),
         "harness",
         r#"
 set -eu
 launch=${PWD##*/}
-if [ "$launch" = "$(cat "$HOME/launch-1")" ] ||
-   { [ "$RECOVERY_SCENARIO" = restore ] && [ "$launch" = "$(cat "$HOME/launch-2")" ]; }; then
+case "$RECOVERY_SCENARIO" in
+restore|restore-partial)
+    first_refusal=4
+    if [ "$RECOVERY_SCENARIO" = restore-partial ]; then first_refusal=5; fi
+    if [ ! -f "$HOME/launch-$first_refusal" ]; then
+        printf '%s\n' "$launch" > "committed-$launch"
+        git add "committed-$launch"
+        git commit -qm 'Private commit before or after restore'
+        printf '%s\n' "$launch" > "pending-$launch"
+        exit 1
+    fi
+    ;;
+esac
+if [ "$launch" = "$(cat "$HOME/launch-1")" ]; then
     echo private > private-commit
     git add private-commit
     git commit -qm 'Private commit'
@@ -73,7 +108,23 @@ if [ "$launch" = "$(cat "$HOME/launch-1")" ] ||
         git checkout -q -
         git merge --no-ff --no-commit side
     fi
-    echo "$launch" > pending
+    if [ "$RECOVERY_SCENARIO" = racy ]; then
+        # Keep both mtimes equal, far enough back that a fresh index copy is newer.
+        git config core.trustctime false
+        printf 'aaaa\n' > pending
+        touch -t 202001010000 pending
+        git add pending
+        git commit -qm 'Track pending before the rewrite'
+        touch -r pending .git/index
+        cp -p pending "$HOME/pending-stat"
+        printf 'bbbb\n' > pending
+        touch -r "$HOME/pending-stat" pending
+        echo untracked > extra
+        test "$(git --no-optional-locks status --porcelain -- pending)" = ' M pending'
+        touch "$HOME/racy-ready"
+    else
+        echo "$launch" > pending
+    fi
     exit 1
 fi
 if [ "$RECOVERY_SCENARIO" = latest ] && [ "$launch" = "$(cat "$HOME/launch-2")" ]; then
@@ -108,11 +159,7 @@ printf '{"ask":"Retry reached its harness"}' > .cm/result.json
             fs::write(home.join(format!("launch-{starts}")), launch).unwrap();
             let mut body: Value = serde_json::from_str(&body).unwrap();
             body["claim"] = json!(format!("claim-attempt-{starts}"));
-            body["generation"] = json!(if case == "restore" {
-                starts.saturating_sub(1).max(1)
-            } else {
-                starts
-            });
+            body["generation"] = json!(generations[starts - 1]);
             return (status, body.to_string());
         }
         if req.path.ends_with("/release") {
@@ -136,6 +183,19 @@ printf '{"ask":"Retry reached its harness"}' > .cm/result.json
         &api,
         r#"
 set -eu
+if [ -n "${GIT_INDEX_FILE:-}" ] && [ "${9-}" = add ] && [ "${10-}" = --intent-to-add ]; then
+    case "$RECOVERY_SCENARIO" in
+    rename|renaming)
+        "$CM_TEST_REAL_GIT" "$@"
+        if [ -f "$2/pending" ]; then
+            mv "$2/pending" "$2/renamed"
+        elif [ "$RECOVERY_SCENARIO" = renaming ]; then
+            mv "$2/renamed" "$2/pending"
+        fi
+        exit 0
+        ;;
+    esac
+fi
 intervening=2
 if [ "$RECOVERY_SCENARIO" = latest ]; then intervening=3; fi
 if [ "$#" -ge 2 ] && [ -f "$HOME/launch-$intervening" ] &&
@@ -195,19 +255,60 @@ fi
     let new = tree(attempts);
     assert_ne!(old, new);
     assert_eq!(requests(&api, "/claims").len(), attempts);
-    if scenario == "restore" {
+    if scenario.starts_with("restore") {
+        for n in [attempts - 1, attempts] {
+            let route = format!("/claim-attempt-{n}/release");
+            let reports = requests(&api, &route);
+            assert_eq!(reports.len(), 1, "missing {route}: {}", result.body);
+            let body = reports[0].json();
+            let reason = body["reason"].as_str().unwrap();
+            assert!(reason.contains("ambiguous"), "{reason}");
+            for launch_number in [attempts - 4, attempts - 2] {
+                assert!(reason.contains(&launch(launch_number)), "{reason}");
+            }
+            assert!(!tree(n).join(".cm/claim.json").exists());
+        }
+        for n in 1..=(attempts - 2) {
+            let id = launch(n);
+            assert_eq!(sh(&tree(n), &["show", &format!("HEAD:committed-{id}")]), id);
+            assert_eq!(
+                fs::read_to_string(tree(n).join(format!("pending-{id}")))
+                    .unwrap()
+                    .trim(),
+                id
+            );
+        }
+        return;
+    }
+    if scenario == "renaming" {
         assert!(result.path.ends_with(&release), "{}", result.body);
         let body = result.json();
         let reason = body["reason"].as_str().unwrap();
-        assert!(reason.contains("ambiguous"), "{reason}");
-        for n in 1..=2 {
-            assert!(reason.contains(&launch(n)), "{reason}");
-            assert_eq!(
-                fs::read_to_string(tree(n).join("pending")).unwrap().trim(),
-                launch(n)
-            );
-        }
+        assert!(reason.contains("during both attempts"), "{reason}");
+        assert_eq!(
+            fs::read_to_string(old.join("pending")).unwrap().trim(),
+            launch(1)
+        );
         assert!(!new.join(".cm/claim.json").exists());
+        return;
+    }
+    if scenario == "rename" {
+        assert!(result.path.ends_with(&ask), "{}", result.body);
+        assert_eq!(sh(&new, &["show", "HEAD:renamed"]), launch(1));
+        assert!(!new.join("pending").exists());
+        assert_eq!(
+            fs::read_to_string(old.join("renamed")).unwrap().trim(),
+            launch(1)
+        );
+        return;
+    }
+    if scenario == "racy" {
+        assert!(rig.path("home/racy-ready").is_file());
+        assert!(result.path.ends_with(&ask), "{}", result.body);
+        assert_eq!(sh(&new, &["show", "HEAD:pending"]), "bbbb");
+        assert_eq!(sh(&new, &["show", "HEAD:extra"]), "untracked");
+        assert_eq!(sh(&old, &["show", "HEAD:pending"]), "aaaa");
+        assert_eq!(fs::read_to_string(old.join("pending")).unwrap(), "bbbb\n");
         return;
     }
     if scenario == "moving" {
