@@ -6,6 +6,9 @@
 //! type and `default` with `Problem`, so `default` is read as `4XX` and `5XX` here: the
 //! same responses, in the form progenitor takes.
 
+// Build scripts cannot use the application process runner in src/spawn.rs.
+#![allow(clippy::disallowed_methods)]
+
 use std::error::Error;
 use std::path::PathBuf;
 
