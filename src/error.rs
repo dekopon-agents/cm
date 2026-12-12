@@ -47,6 +47,18 @@ pub enum Error {
         repository: String,
         why: GrantProblem,
     },
+    /// The destination clone could not be made ready after claiming.
+    CloneSetup {
+        destination: String,
+        origin: String,
+        why: Box<Error>,
+    },
+    /// A claim retried with the lane's main tip names a different mapped origin.
+    BaseOriginMismatch {
+        repository: String,
+        base_origin: String,
+        target_origin: String,
+    },
     /// `.cm/claim.json` was written for another launch.
     Stale(String),
     /// A report never reached the API and was kept in `.cm/unsent.json`.
@@ -74,6 +86,8 @@ impl Error {
             | Self::Io { .. }
             | Self::Input(_)
             | Self::DirectGrant { .. }
+            | Self::CloneSetup { .. }
+            | Self::BaseOriginMismatch { .. }
             | Self::Stale(_)
             | Self::Unsent(_) => false,
         }
@@ -129,6 +143,19 @@ impl fmt::Display for Error {
                     }
                 }
             }
+            Self::CloneSetup {
+                destination,
+                origin,
+                why,
+            } => write!(f, "could not prepare {destination} from {origin:?}: {why}"),
+            Self::BaseOriginMismatch {
+                repository,
+                base_origin,
+                target_origin,
+            } => write!(
+                f,
+                "repository {repository} maps to {target_origin:?}, but the claim's base came from the lane origin {base_origin:?}"
+            ),
             Self::Stale(why) => write!(f, "stale: {why}"),
             Self::Unsent(why) => write!(f, "unsent: {why}"),
         }

@@ -50,6 +50,9 @@ pub struct ClaimFile {
     pub target: Option<Target>,
     pub judges: Option<RevisionBody>,
     pub pins: Vec<Pin>,
+    /// A preflight claimed before cloning reads main's tip if the claim had no base.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) preflight_at_tip: bool,
 }
 
 /// Where a claim puts the worktree.
@@ -103,7 +106,8 @@ impl ClaimFile {
     }
 
     /// Where the card's kind puts the worktree: a work card on its target's branch, or at
-    /// main's tip with `--direct`; a preflight at the target's base; a review or ship card at
+    /// main's tip with `--direct`; a preflight at the target's base or at main's tip when
+    /// claimed before cloning without a base; a review or ship card at
     /// the head it judges; a bug card at main's tip.
     pub fn place(&self) -> Result<Place<'_>, Error> {
         let lacks = |what: &str| Error::BadReply {
@@ -117,10 +121,18 @@ impl ClaimFile {
                 commit: self.tip.clone(),
                 scratch: false,
             }),
-            (CardKind::Preflight, _) => Ok(Place::Detached {
-                commit: based(target()?)?,
-                scratch: true,
-            }),
+            (CardKind::Preflight, _) => {
+                let target = target()?;
+                let commit = if self.preflight_at_tip && target.base.is_none() {
+                    self.tip.clone()
+                } else {
+                    based(target)?
+                };
+                Ok(Place::Detached {
+                    commit,
+                    scratch: true,
+                })
+            }
             (CardKind::Review | CardKind::Ship, _) => {
                 let text = match self
                     .judges
@@ -585,10 +597,7 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
         .wait_with_output()
         .map_err(|e| failed("git patch-id", e.to_string()))?;
     if !out.status.success() {
-        return Err(failed(
-            "git patch-id --verbatim",
-            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        ));
+        return Err(failed("git patch-id --verbatim", crate::git::stderr(&out)));
     }
     let printed = String::from_utf8_lossy(&out.stdout);
     let id = printed.split_whitespace().next().unwrap_or_default();
@@ -1337,6 +1346,7 @@ mod tests {
             target: None,
             judges: None,
             pins: Vec::new(),
+            preflight_at_tip: false,
         };
         std::fs::create_dir_all(work.join(".cm")).unwrap();
         std::fs::write(
