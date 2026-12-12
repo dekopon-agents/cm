@@ -327,6 +327,18 @@ fn requests(api: &StandIn, suffix: &str) -> Vec<Request> {
         .collect()
 }
 
+const PASS_LINE: &str = "cm run: pass at ";
+
+fn pass_time(line: &str) -> u64 {
+    let timestamp = line.strip_prefix(PASS_LINE).expect(line);
+    assert!(timestamp.ends_with('Z'), "{line}");
+    time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+        .unwrap()
+        .unix_timestamp()
+        .try_into()
+        .unwrap()
+}
+
 fn lane(name: &str, cards: &[&str], room: u32, pending: u32) -> Value {
     json!({"lane": name, "claimable": cards, "capacity_left": room, "starts_pending": pending,
         "starts_unclaimed": 0})
@@ -538,7 +550,9 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         calls(&api, "/claim-card-2/asks", 1);
         let out = runner.stop();
         let (stdout, stderr) = text(&out);
-        assert!(stderr.is_empty(), "{stderr}");
+        let lines: Vec<_> = stderr.lines().collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        pass_time(lines[0]);
         let starts = requests(&api, "/starts");
         assert_eq!(starts.len(), 2);
         let direct_report = if granted { "asks" } else { "release" };
@@ -802,6 +816,11 @@ fn capacity_pending_starts_and_the_hourly_ceiling_bound_launches() {
         lane("full", &["no-room"], 0, 0),
         lane("ceiling", &["at-ceiling"], 8, 0),
         lane("over", &["over-ceiling"], 8, 0),
+        lane("pending", &["card-a", "card-b"], 1, 9),
+        lane("empty", &[], 0, 0),
+        lane("ship", &["ready-to-ship"], 0, 0),
+        json!({"lane": "human", "claimable": ["for-a-person"], "starts_pending": 0,
+            "starts_unclaimed": 0}),
     ]);
     let mut seq = 2;
     for (name, count) in [("HOUR", 5), ("ceiling", 6), ("over", 7)] {
@@ -815,7 +834,22 @@ fn capacity_pending_starts_and_the_hourly_ceiling_bound_launches() {
     let api = api.serve();
     let runner = rig.run(&api, "60");
     calls(&api, "/asks", 2);
-    runner.stop();
+    let out = runner.stop();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("cm run: hold: "))
+            .collect::<Vec<_>>(),
+        [
+            "cm run: hold: full claimable=1 capacity_left=0 starts_pending=0 (capacity or hourly ceiling)",
+            "cm run: hold: ceiling claimable=1 capacity_left=8 starts_pending=0 (capacity or hourly ceiling)",
+            "cm run: hold: over claimable=1 capacity_left=8 starts_pending=0 (capacity or hourly ceiling)",
+            "cm run: hold: pending claimable=2 capacity_left=1 starts_pending=9 (capacity or hourly ceiling)",
+        ],
+        "{stderr}"
+    );
+    assert!(!stdout.contains("cm run: hold: "), "{stdout}");
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 2);
     assert!(starts[0].path.ends_with("/room/starts"));
@@ -826,6 +860,77 @@ fn capacity_pending_starts_and_the_hourly_ceiling_bound_launches() {
         .collect();
     cards.sort();
     assert_eq!(cards, ["card-1", "card-2"]);
+}
+
+#[test]
+fn run_ceiling_is_reread_and_bounds_launches() {
+    let rig = Rig::new();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&format!("{settings}\n[run]\nceiling = 0\n"));
+    let mut api = rig.basic(vec![lane("build", &["card-1", "over-hour"], 2, 0)]);
+    for seq in 2..31 {
+        api.events.push(start_event(seq, "build", rig.now - 60));
+    }
+    api.events.push(start_event(31, "build", rig.now - 3600));
+    let demands = Cell::new(0);
+    let (release, held) = mpsc::channel();
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            demands.set(demands.get() + 1);
+            if demands.get() > 2 {
+                return (200, json!({"lanes": []}).to_string());
+            }
+        }
+        if req.path == EVENTS && demands.get() == 1 {
+            return (
+                200,
+                json!({"lineage": "l-1", "page": "all", "entries": &api.events[..1]}).to_string(),
+            );
+        }
+        if req.path == "/health" && demands.get() == 1 {
+            held.recv_timeout(WAIT).unwrap();
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "2");
+    calls(&api, "/health", 1);
+    assert!(requests(&api, "/starts").is_empty());
+    rig.settings(&format!("{settings}\n[run]\nceiling = 30\n"));
+    release.send(()).unwrap();
+    calls(&api, "/health", 2);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    calls(&api, "/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    assert!(
+        stderr.contains(
+            "cm run: hold: build claimable=2 capacity_left=2 starts_pending=0 (capacity or hourly ceiling)"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cm run: settings:"), "{stderr}");
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "card-1");
+}
+
+#[test]
+fn invalid_run_ceiling_is_named_and_redacted_without_stopping_the_pass() {
+    let rig = Rig::new();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    for bad in ["-1", "1.5", r#""private value, expected an integer""#] {
+        rig.settings(&format!("{settings}\n[run]\nceiling = {bad}\n"));
+        let mut api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+        api.copy_age = None;
+        let api = api.serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/v1/copies", 1);
+        let stderr = text(&runner.stop()).1;
+        assert!(requests(&api, "/starts").is_empty());
+        assert!(
+            stderr.contains("cm run: settings: settings.toml: run.ceiling"),
+            "{bad}: {stderr}"
+        );
+        assert!(!stderr.contains("private value"), "{stderr}");
+        assert!(!stderr.contains("cm run: hold: "), "{stderr}");
+    }
 }
 
 #[test]
@@ -1107,13 +1212,15 @@ fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
         let runner = rig.run(&api, "60");
         calls(&api, "/asks", 1);
         let stderr = text(&runner.stop()).1;
+        let mut lines = stderr.lines();
+        pass_time(lines.next().unwrap());
         if admin {
             assert!(
                 stderr.contains("renewal:") && stderr.contains("is an admin token"),
                 "{stderr}"
             );
         } else {
-            assert!(stderr.is_empty(), "{stderr}");
+            assert_eq!(lines.next(), None, "{stderr}");
         }
     }
 }
@@ -1188,7 +1295,15 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
     let released = Instant::now();
     release.send(()).unwrap();
     let second = began.recv_timeout(WAIT).unwrap();
-    runner.stop();
+    let out = runner.stop();
+    let (stdout, stderr) = text(&out);
+    assert!(!stdout.contains(PASS_LINE), "{stdout}");
+    let passes: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with(PASS_LINE))
+        .collect();
+    assert_eq!(passes.len(), 2, "{stderr}");
+    assert!(pass_time(passes[1]) >= pass_time(passes[0]) + 5, "{stderr}");
     assert!(second.duration_since(released) < Duration::from_secs(4));
     let paths: Vec<_> = api
         .requests()
@@ -1208,7 +1323,10 @@ fn interrupt_in_the_wait_exits_without_another_pass() {
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
     thread::sleep(Duration::from_millis(100));
-    runner.stop();
+    let stderr = text(&runner.stop()).1;
+    let lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "{stderr}");
+    pass_time(lines[0]);
     assert_eq!(requests(&api, DEMAND).len(), 1);
 }
 
@@ -1249,8 +1367,10 @@ fn interrupt_during_events_reports_the_read_failure_before_exiting() {
     release.send(()).unwrap();
     let out = runner.finish();
     let (_, stderr) = text(&out);
+    let (pass, failure) = stderr.split_once('\n').unwrap();
+    pass_time(pass);
     assert_eq!(
-        stderr,
+        failure,
         "cm run: demand: the events could not be read: the API failed: store: events unavailable\n"
     );
     assert_eq!(api.requests().len(), 2);

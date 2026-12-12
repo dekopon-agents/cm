@@ -30,9 +30,8 @@ const DEAD: usize = 3;
 /// service counts it.
 const CLAIM: u64 = 10 * 60;
 
-/// The most starts a model lane gets in an hour, counted from the starts the API recorded: the
-/// build plan's 6.
-const CEILING: usize = 6;
+/// The default hourly limit on recorded starts per model lane.
+const DEFAULT_CEILING: usize = 6;
 const HOUR: u64 = 60 * 60;
 
 /// How long a claimable card sits taken by nobody before it is a stall: a day, so a card that
@@ -61,6 +60,8 @@ pub struct RunArgs {
     #[arg(long, requires = "loop")]
     lanes: Option<PathBuf>,
     /// TOML runner settings file with harness commands and lane directories.
+    ///
+    /// Set `[run]` `ceiling` to limit starts per model lane per hour (default: 6).
     ///
     /// To allow starts past a weekly ceiling until the reset, set
     /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
@@ -306,11 +307,12 @@ fn wanted<'a>(
     lane: &'a types::LaneDemand,
     events: Option<&[types::Logged]>,
     demand: DemandTime,
+    ceiling: usize,
     setup_failure: impl Fn(&str) -> Option<(SystemTime, Stage)>,
 ) -> Option<&'a [String]> {
     let left = lane.capacity_left.filter(|_| !same(&lane.lane, SHIP))?;
     let mut failed_pending = 0;
-    let hour = events.map_or(CEILING, |events| {
+    let hour = events.map_or(ceiling, |events| {
         let mut hour = 0;
         for start in started_on(events, &lane.lane) {
             let age = demand.received.saturating_sub(start.at);
@@ -339,7 +341,7 @@ fn wanted<'a>(
         .unwrap_or(usize::MAX)
         .saturating_sub(failed_pending)
         .min(wanted);
-    let count = (wanted - pending).min(CEILING.saturating_sub(hour));
+    let count = (wanted - pending).min(ceiling.saturating_sub(hour));
     Some(&lane.claimable[pending..pending + count])
 }
 
@@ -351,7 +353,7 @@ fn starts(
     setup_failure: impl Fn(&str) -> Option<(SystemTime, Stage)>,
 ) -> Result<(), Error> {
     for lane in lanes {
-        let Some(cards) = wanted(lane, events, demand, &setup_failure) else {
+        let Some(cards) = wanted(lane, events, demand, DEFAULT_CEILING, &setup_failure) else {
             continue;
         };
         let row = serde_json::json!({"lane": lane.lane, "start": cards.len(), "cards": cards});
@@ -728,7 +730,9 @@ mod tests {
             }
             let failure = |id: &str| (id == "failed").then_some((outcome, stage));
             assert_eq!(
-                wanted(&lane, Some(&events), demand, failure).unwrap().len(),
+                wanted(&lane, Some(&events), demand, DEFAULT_CEILING, failure)
+                    .unwrap()
+                    .len(),
                 expected,
                 "{at}: other_pending={other_pending}, claimed={claimed}"
             );

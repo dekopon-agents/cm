@@ -12,7 +12,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
-use super::{DemandTime, Mode, reviews, wanted};
+use super::{DEFAULT_CEILING, DemandTime, Mode, reviews, stamp, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -62,6 +62,7 @@ pub(super) async fn run(
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
         let pass_time = SystemTime::now();
+        eprintln!("cm run: pass at {}", stamp(tokens::now()));
         if let Err(error) =
             tokens::read_key(key).and_then(|key| tokens::renew(&key, epoch, 6 * 3600))
         {
@@ -198,11 +199,28 @@ impl Pass<'_> {
                 continue;
             }
             let setup_failure = |launch: &str| self.setup_failure(launch);
-            let Some(cards) =
-                wanted(row, Some(events), demand, setup_failure).filter(|cards| !cards.is_empty())
-            else {
+            let (Some(cards), Some(capacity_left)) = (
+                wanted(
+                    row,
+                    Some(events),
+                    demand,
+                    config.runner.run.ceiling,
+                    setup_failure,
+                ),
+                row.capacity_left,
+            ) else {
                 continue;
             };
+            if cards.is_empty() {
+                if !row.claimable.is_empty() {
+                    eprintln!(
+                        "cm run: hold: {lane} claimable={} capacity_left={capacity_left} starts_pending={} (capacity or hourly ceiling)",
+                        row.claimable.len(),
+                        row.starts_pending,
+                    );
+                }
+                continue;
+            }
             if self.interrupt.wait(Duration::ZERO).await {
                 return;
             }
@@ -247,9 +265,6 @@ impl Pass<'_> {
                 eprintln!("cm run: {account} has no weekly gauge for {lane}");
                 continue;
             };
-            if gauge.held() {
-                continue;
-            }
             // Gauges and earlier lanes can take time. Honor setups completed
             // while they ran before sending this lane's starts.
             self.refresh_setups(events);
@@ -260,6 +275,9 @@ impl Pass<'_> {
             };
             let until = config.push_through.get(&account.to_string());
             for card in *cards {
+                if gauge.held() {
+                    break;
+                }
                 if self.interrupt.wait(Duration::ZERO).await {
                     return;
                 }
@@ -317,9 +335,9 @@ impl Pass<'_> {
                         eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
                     }
                 }
-                if gauge.held() {
-                    break;
-                }
+            }
+            if gauge.held() {
+                eprintln!("cm run: hold: {lane}: {account} gauge held");
             }
         }
     }
@@ -329,12 +347,41 @@ impl Pass<'_> {
 #[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(default)]
+    run: RunSettings,
+    #[serde(default)]
     harnesses: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     lanes: BTreeMap<String, Lane>,
     #[serde(default)]
     push_through: Vec<toml::Value>,
     repositories: Option<BTreeMap<String, toml::Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RunSettings {
+    #[serde(deserialize_with = "read_ceiling")]
+    ceiling: usize,
+}
+
+impl Default for RunSettings {
+    fn default() -> Self {
+        Self {
+            ceiling: DEFAULT_CEILING,
+        }
+    }
+}
+
+fn read_ceiling<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let value = toml::Value::deserialize(deserializer)?;
+    let integer = value
+        .as_integer()
+        .ok_or_else(|| serde::de::Error::custom("run.ceiling must be a non-negative integer"))?;
+    usize::try_from(integer).map_err(|error| {
+        serde::de::Error::custom(format_args!(
+            "run.ceiling must be a non-negative integer: {error}"
+        ))
+    })
 }
 
 impl Settings {
