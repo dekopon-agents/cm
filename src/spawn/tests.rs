@@ -1,0 +1,496 @@
+use std::path::Path;
+
+use super::*;
+use crate::error::Error;
+
+const SHORT: Duration = Duration::from_secs(1);
+
+fn options(shorter: Duration, stdin: Option<&[u8]>) -> Mode<'_> {
+    Mode::Run {
+        class: Class::Probe,
+        shorter: Some(shorter),
+        stdin,
+    }
+}
+
+fn shell(script: &str) -> Spec {
+    let mut spec = Spec::new("/bin/sh");
+    spec.args(["-c", script]);
+    spec
+}
+
+/// Treat zombies as dead. A killed grandchild can still have an entry on Linux until
+/// its new parent reaps it.
+fn alive(pid: &str) -> bool {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    out.status.success()
+        && String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|state| !state.trim_start().starts_with('Z') && !state.trim().is_empty())
+}
+
+fn kill_if_alive(pid: &str) {
+    if alive(pid) {
+        Command::new("kill")
+            .args(["-s", "KILL", pid])
+            .status()
+            .unwrap();
+    }
+}
+
+/// The fixture owns any grandchild that should survive the run, including on an
+/// assertion failure. The PID file is local to each test.
+struct Tree(tempfile::TempDir);
+
+impl Tree {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    fn grandchild(&self) -> String {
+        std::fs::read_to_string(self.path().join("grandchild"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn run(&self, script: &str, mode: Mode<'_>) -> Result<Output, Failure> {
+        shell(script)
+            .current_dir(self.path())
+            .start("fixture shell", mode)
+    }
+
+    fn started(&self, script: &str) -> Child {
+        let child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .current_dir(self.path())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !self.path().join("ready").exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(TICK);
+        }
+        child
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(self.path().join("grandchild")) {
+            kill_if_alive(pid.trim());
+        }
+    }
+}
+
+fn check_timeout(error: Failure, bound: Duration, code: Option<i32>) {
+    assert!(
+        matches!(error, Failure::TimedOut {
+            ref command,
+            limit: Limit::Run { class: Class::Probe, effective },
+            status,
+            ..
+        } if command == "fixture shell"
+            && effective == bound && status.map(|status| status.code()) == code.map(Some)),
+        "{error:?}"
+    );
+}
+
+fn check_elapsed(start: Instant, bound: Duration) {
+    let elapsed = start.elapsed();
+    assert!(elapsed >= bound + GRACE, "{elapsed:?}");
+    assert!(elapsed <= bound + GRACE + REAP, "{elapsed:?}");
+}
+
+#[test]
+fn timeout_kills_the_child_and_its_grandchild() {
+    let tree = Tree::new();
+    let start = Instant::now();
+    let error = tree
+        .run(
+            "echo $$ > leader; sleep 30 & echo $! > grandchild; wait",
+            options(SHORT, None),
+        )
+        .unwrap_err();
+    check_elapsed(start, SHORT);
+    check_timeout(error, SHORT, None);
+    let leader = std::fs::read_to_string(tree.path().join("leader")).unwrap();
+    assert!(!alive(leader.trim()));
+    assert!(!alive(&tree.grandchild()));
+}
+
+#[test]
+fn an_exit_just_inside_the_bound_completes() {
+    let out = shell("sleep 0.75; printf done")
+        .start("fixture shell", options(SHORT, None))
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"done");
+}
+
+#[test]
+fn shorter_equal_and_longer_bounds_are_capped() {
+    std::thread::scope(|scope| {
+        for (given, effective) in [(9, 9), (10, 10), (11, 10)] {
+            scope.spawn(move || {
+                let bound = Duration::from_secs(effective);
+                let start = Instant::now();
+                let error = shell("exec sleep 30")
+                    .start("fixture shell", options(Duration::from_secs(given), None))
+                    .unwrap_err();
+                check_elapsed(start, bound);
+                check_timeout(error, bound, None);
+            });
+        }
+    });
+}
+
+#[test]
+fn zero_starts_and_reaps_even_a_child_ready_to_exit() {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let start = Instant::now();
+            let error = shell("exit 0")
+                .start("fixture shell", options(Duration::ZERO, None))
+                .unwrap_err();
+            check_elapsed(start, Duration::ZERO);
+            check_timeout(error, Duration::ZERO, None);
+        });
+        // Make the early-exit race deterministic and verify that Run reaps the child.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while peek(&child).unwrap().is_none() {
+            assert!(start.elapsed() < SHORT);
+            std::thread::sleep(TICK);
+        }
+        let start = Instant::now();
+        let error = run(
+            &mut child,
+            "fixture shell",
+            Limit::Run {
+                class: Class::Probe,
+                effective: Duration::ZERO,
+            },
+            None,
+            start,
+        )
+        .unwrap_err();
+        check_elapsed(start, Duration::ZERO);
+        check_timeout(error, Duration::ZERO, None);
+        assert!(child.try_wait().unwrap().is_some());
+        assert_eq!(peek(&child).unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    });
+    assert!(matches!(
+        Spec::new("/no-such-executable").start("fixture shell", options(Duration::ZERO, None)),
+        Err(Failure::CouldNotStart { .. })
+    ));
+}
+
+#[test]
+fn a_grandchild_holding_a_pipe_delays_completion_past_the_bound() {
+    std::thread::scope(|scope| {
+        for (script, code) in [
+            (
+                "sleep 30 </dev/null 2>/dev/null & echo $! > grandchild; echo line; exit 0",
+                0,
+            ),
+            (
+                "sleep 30 </dev/null >/dev/null & echo $! > grandchild; echo line >&2; exit 0",
+                0,
+            ),
+            (
+                "sleep 30 </dev/null 2>/dev/null & echo $! > grandchild; echo line; exit 1",
+                1,
+            ),
+            (
+                "exec 3<&0; sleep 30 <&3 3<&- >/dev/null 2>&1 & echo $! > grandchild; exit 0",
+                0,
+            ),
+        ] {
+            scope.spawn(move || {
+                let tree = Tree::new();
+                let input = vec![b'x'; 2 * 1024 * 1024];
+                let start = Instant::now();
+                let error = tree
+                    .run(
+                        script,
+                        options(SHORT, script.contains("3<&0").then_some(&input)),
+                    )
+                    .unwrap_err();
+                check_elapsed(start, SHORT);
+                check_timeout(error, SHORT, Some(code));
+                assert!(!alive(&tree.grandchild()), "{script}");
+            });
+        }
+    });
+}
+
+#[test]
+fn an_escaped_grandchild_cannot_hold_the_run_open() {
+    let tree = Tree::new();
+    let start = Instant::now();
+    let error = tree
+        .run(
+            r#"perl -MPOSIX -e 'POSIX::setsid() >= 0 or die $!; open my $f, ">", "grandchild" or die $!; print $f "$$\n"; close $f; exec "sleep", "30"' &
+while [ ! -s grandchild ]; do sleep 0.01; done
+echo line; exit 0"#,
+            options(SHORT, None),
+        )
+        .unwrap_err();
+    check_elapsed(start, SHORT);
+    check_timeout(error, SHORT, Some(0));
+    assert!(alive(&tree.grandchild()));
+}
+
+#[test]
+fn a_grandchild_without_pipes_lives_after_a_complete_run() {
+    let tree = Tree::new();
+    let start = Instant::now();
+    let out = tree
+        .run(
+            "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > grandchild; echo line; exit 0",
+            options(SHORT, None),
+        )
+        .unwrap();
+    assert!(start.elapsed() < GRACE);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"line\n");
+    assert!(alive(&tree.grandchild()));
+}
+
+#[test]
+fn one_run_drains_both_large_outputs_while_writing_input() {
+    let input = vec![b'x'; 1024 * 1024];
+    let out = Spec::new("perl")
+        .args([
+            "-e",
+            r#"print STDOUT "o" x 1048576; print STDERR "e" x 1048576; local $/; print <STDIN>"#,
+        ])
+        .start(
+            "fixture perl",
+            Mode::Run {
+                class: Class::Local,
+                shorter: None,
+                stdin: Some(&input),
+            },
+        )
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout[..input.len()], vec![b'o'; input.len()]);
+    assert_eq!(out.stdout[input.len()..], input);
+    assert_eq!(out.stderr, vec![b'e'; input.len()]);
+}
+
+#[test]
+fn stdin_is_passed_or_closed() {
+    for (stdin, want) in [(None, b"".as_slice()), (Some(b"a\0b".as_slice()), b"a\0b")] {
+        let out = Spec::new("cat")
+            .start("cat", options(SHORT, stdin))
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, want);
+    }
+}
+
+#[test]
+fn broken_stdin_uses_the_completed_exit_without_signalling_the_group() {
+    for exit in [0, 3] {
+        let tree = Tree::new();
+        let input = vec![b'x'; 2 * 1024 * 1024];
+        let start = Instant::now();
+        let result = tree.run(
+            &format!("exec 0<&-; sleep 30 >/dev/null 2>&1 & echo $! > grandchild; echo reason >&2; exit {exit}"),
+            options(SHORT, Some(&input)),
+        );
+        assert!(start.elapsed() < GRACE);
+        assert!(alive(&tree.grandchild()));
+        if exit == 0 {
+            assert!(matches!(result, Err(Failure::Broke {
+                    command, step: Step::WritingStdin, cause, cleanup
+                }) if command == "fixture shell" && cause.kind() == io::ErrorKind::BrokenPipe && cleanup.is_empty()));
+        } else {
+            let out = result.unwrap();
+            assert_eq!(out.status.code(), Some(exit));
+            assert_eq!(out.stderr, b"reason\n");
+        }
+    }
+}
+
+#[test]
+fn broken_stdin_with_stdout_held_is_a_timeout() {
+    let tree = Tree::new();
+    let input = vec![b'x'; 2 * 1024 * 1024];
+    let start = Instant::now();
+    let error = tree
+        .run(
+            "exec 0<&-; sleep 30 2>/dev/null & echo $! > grandchild; exit 0",
+            options(SHORT, Some(&input)),
+        )
+        .unwrap_err();
+    check_elapsed(start, SHORT);
+    check_timeout(error, SHORT, Some(0));
+    assert!(!alive(&tree.grandchild()));
+}
+
+#[test]
+fn failed_steps_end_the_group_except_for_echild() {
+    std::thread::scope(|scope| {
+        for (step, errno) in [
+            (Step::WritingStdin, libc::EIO),
+            (Step::Waiting, libc::EIO),
+            (Step::ReadingStdout, libc::EIO),
+            (Step::ReadingStderr, libc::EIO),
+            (Step::Waiting, libc::ECHILD),
+        ] {
+            scope.spawn(move || {
+                let tree = Tree::new();
+                let mut child = tree.started("sleep 30 & echo $! > grandchild; touch ready; exec sleep 30");
+                let pid = child.id().to_string();
+                let start = Instant::now();
+                let error = failed(&mut child, "fixture shell", step, io::Error::from_raw_os_error(errno));
+                let elapsed = start.elapsed();
+                let leader = alive(&pid);
+                let grandchild = alive(&tree.grandchild());
+                if leader {
+                    signal_group(&child, Signal::Kill).unwrap();
+                    child.wait().unwrap();
+                }
+                assert!(
+                    matches!(error, Failure::Broke { ref command, step: found, ref cause, .. }
+                        if command == "fixture shell" && step == found && cause.raw_os_error() == Some(errno)),
+                    "{error:?}"
+                );
+                if errno == libc::ECHILD {
+                    assert!(leader && grandchild);
+                    assert!(elapsed < GRACE);
+                } else {
+                    assert!(!leader && !grandchild);
+                    assert!((GRACE..=GRACE + REAP).contains(&elapsed), "{elapsed:?}");
+                    assert_eq!(peek(&child).unwrap_err().raw_os_error(), Some(libc::ECHILD));
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_missing_executable_keeps_the_start_error() {
+    let tree = Tree::new();
+    let error = Spec::new(tree.path().join("missing"))
+        .start("missing tool", Mode::run(Class::Local))
+        .unwrap_err();
+    assert!(matches!(error, Failure::CouldNotStart { command, cause }
+            if command == "missing tool" && cause.kind() == io::ErrorKind::NotFound));
+}
+
+#[test]
+fn unsuccessful_exits_keep_status_and_both_streams() {
+    for code in [1, 2] {
+        let out = shell(&format!("echo out; echo err >&2; exit {code}"))
+            .start("fixture shell", Mode::run(Class::Local))
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        assert_eq!(out.stdout, b"out\n");
+        assert_eq!(out.stderr, b"err\n");
+    }
+}
+
+#[test]
+fn a_signal_exit_is_still_an_exit() {
+    let out = shell("kill -s TERM $$")
+        .start("fixture shell", Mode::run(Class::Local))
+        .unwrap();
+    assert_eq!(out.status.signal(), Some(libc::SIGTERM));
+}
+
+#[test]
+fn a_timeout_is_a_tool_error() {
+    let error = shell("exec sleep 30")
+        .start("git push origin shown", options(SHORT, None))
+        .unwrap_err();
+    assert!(matches!(Error::from(error), Error::Tool { command, why }
+            if command == "git push origin shown" && why.contains("timed out after 1s (Probe)")));
+}
+
+#[test]
+fn timeout_keeps_stderr_and_status_from_its_last_look() {
+    let tree = Tree::new();
+    let error = tree
+        .run(
+            "trap 'echo grace >&2; touch term; exit 7' TERM; echo before >&2; sleep 30 & wait",
+            options(SHORT, None),
+        )
+        .unwrap_err();
+    assert!(tree.path().join("term").exists());
+    assert!(matches!(
+        error,
+        Failure::TimedOut { status: None, stderr, .. } if stderr == b"before\n"
+    ));
+}
+
+/// Run signal-disposition tests in a separate executable and group from the rest
+/// of libtest. Perl supplies the inherited disposition before exec.
+fn isolated(test: &str, before_exec: &str) {
+    let out = Command::new("perl")
+        .args(["-e", before_exec])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env("CM_TEST_ISOLATED_SIGNAL", test)
+        .process_group(0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_terminal_interrupt_does_not_reach_a_run() {
+    let test = "spawn::tests::a_terminal_interrupt_does_not_reach_a_run";
+    if std::env::var("CM_TEST_ISOLATED_SIGNAL").as_deref() != Ok(test) {
+        isolated(test, "$SIG{INT} = 'IGNORE'; exec @ARGV or die $!");
+        return;
+    }
+    let out = Spec::new("perl")
+        .args(["-e", r#"$SIG{INT} = sub { exit 42 }; kill("INT", -$ARGV[0]) == 1 or die $!; select(undef, undef, undef, 0.1); print "uninterrupted""#])
+        .arg(std::process::id().to_string())
+        .start("fixture perl", options(SHORT, None))
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"uninterrupted");
+}
+
+#[test]
+fn inherited_sigchld_ignore_is_reset_before_running_tools() {
+    let test = "spawn::tests::inherited_sigchld_ignore_is_reset_before_running_tools";
+    if std::env::var("CM_TEST_ISOLATED_SIGNAL").as_deref() != Ok(test) {
+        isolated(test, "$SIG{CHLD} = 'IGNORE'; exec @ARGV or die $!");
+        return;
+    }
+    reset_sigchld().unwrap();
+    let tree = Tree::new();
+    let error = tree.run(
+        r#"perl -e '$SIG{TERM} = sub { open my $f, ">", "term" or die $! }; open my $f, ">", "ready" or die $!; close $f; sleep 30 while 1' &
+echo $! > grandchild
+while [ ! -e ready ]; do sleep 0.01; done
+exec sleep 30"#,
+        options(SHORT, None),
+    )
+    .unwrap_err();
+    check_timeout(error, SHORT, None);
+    assert!(tree.path().join("term").exists());
+    assert!(!alive(&tree.grandchild()));
+}

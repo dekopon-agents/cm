@@ -2,6 +2,8 @@
 //! a cell: a place, the state of the clone, the commit given, and the required answer.
 //! Every row runs in throwaway repositories against a stand-in API.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::path::{Path, PathBuf};

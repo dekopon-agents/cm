@@ -3,6 +3,8 @@
 //! `gh pr merge` among them. The checkout is a real clone whose `origin` is a bare repository
 //! named `o/r`, holding the reviewed head `R` at `refs/pull/7/head` and its squash merge on main.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::path::{Path, PathBuf};

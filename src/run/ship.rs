@@ -646,8 +646,7 @@ impl<'a> Pass<'a> {
         }
         let tree = git::git(dir, &["rev-parse", &format!("{merge}^{{tree}}")]).map_err(read)?;
         let put = ["merge-tree", "--write-tree", parent.as_str(), self.head()];
-        let put = git::command(dir).args(put).output();
-        let put = put.map_err(|e| format!("git merge-tree: {e}"))?;
+        let put = git::run(dir, &put).map_err(|e| e.to_string())?;
         let first = String::from_utf8_lossy(&put.stdout)
             .lines()
             .next()

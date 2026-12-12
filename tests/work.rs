@@ -1,6 +1,8 @@
 //! `cm work` against a stand-in API inside the test and a stand-in worker command (a shell
 //! script), and `cm work --resend` against each answer the API can give.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -1589,6 +1591,116 @@ fn a_direct_push_that_may_have_landed_is_reported_by_cm_work_itself() {
         origin_main(&work).as_str()
     );
     assert!(text(&out).1.contains("may have landed"), "{:?}", text(&out));
+}
+
+/// A direct push can land even if Git then exits 1 without reporting a rejection.
+#[test]
+fn a_direct_push_that_lands_before_exit_one_submits_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let bin = dir.path().join("bin");
+    tool(
+        &bin,
+        "git",
+        r#"export PATH="${PATH#*:}"
+case " $* " in *" push --porcelain "*)
+    git "$@" || exit $?
+    echo 'push lost its reply' >&2
+    exit 1
+esac
+exec git "$@""#,
+    );
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "lane-a",
+        &["--direct"],
+        r#"echo change > src.txt; printf '{"summary":"Change"}' > .cm/result.json"#,
+        &[],
+        Some(&bin),
+    );
+    let said = text(&out).1;
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("push lost its reply"), "{said}");
+    assert!(said.contains("may have landed"), "{said}");
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/result"));
+    let landed = origin_main(&work);
+    assert_ne!(landed, base);
+    assert_eq!(sent[0].json()["revision"]["commit"], landed);
+}
+
+/// A failed direct push that never landed gives back the claim. A final refusal
+/// of that release prints the reason and leaves no report to resend.
+#[test]
+fn a_failed_direct_push_with_a_refused_release_keeps_no_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
+    let api = api(reply("work", "claim-1", &base, FAR), |req, _| {
+        req.path
+            .ends_with("/release")
+            .then(|| (409, problem("no_open_claim", "another claim took the card")))
+    });
+    let bin = dir.path().join("bin");
+    tool(
+        &bin,
+        "git",
+        r#"case " $* " in *" push --porcelain "*) echo 'push did not land' >&2; exit 1 ;; esac
+PATH="${PATH#*:}" exec git "$@""#,
+    );
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "lane-a",
+        &["--direct"],
+        r#"echo change > src.txt; printf '{"summary":"Change"}' > .cm/result.json"#,
+        &[],
+        Some(&bin),
+    );
+    let said = text(&out).1;
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("push did not land"), "{said}");
+    assert!(said.contains("refused no_open_claim"), "{said}");
+    assert!(said.contains("another claim took the card"), "{said}");
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/release"));
+    let body = sent[0].json();
+    let reason = body["reason"].as_str().unwrap();
+    assert!(reason.contains("is not on origin/main"), "{reason}");
+    assert!(
+        said.contains(&format!("the release's reason: {reason}")),
+        "{said}"
+    );
+    assert_eq!(origin_main(&work), base);
+    assert!(!work.join(".cm/unsent.json").exists());
+}
+
+#[test]
+fn cm_work_starts_with_sigchld_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = direct_scene(dir.path(), "lane-a");
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let out = cm_work(
+        &["perl", "-e", "$SIG{CHLD} = 'IGNORE'; exec @ARGV or die $!"],
+        (&api.url, &tokens),
+        &work,
+        "lane-a",
+        &["--direct"],
+    )
+    .args([
+        "sh",
+        "-c",
+        r#"echo change > src.txt; printf '{"summary":"Change"}' > .cm/result.json"#,
+    ])
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/result"));
 }
 
 /// Case table 1w, INT-4, TERM-4, HUP-4 and KILL-4 (design G): `cm work` ended by a signal while
