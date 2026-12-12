@@ -721,6 +721,7 @@ fn a_once_pass_exports_its_start_claim_and_terminal_report() {
     for release in [true, false] {
         let w = world();
         let mut api = Api::ship(&w.r, &[]);
+        api.demand["lanes"][0]["claimable"] = json!(["taken~ship~1", CARD]);
         api.claim["packet"] = json!(SENTINEL);
         if release {
             w.gh(&[(READ, vec![refused(4, SENTINEL)])]);
@@ -741,6 +742,7 @@ fn a_once_pass_exports_its_start_claim_and_terminal_report() {
         let claims = posted(&api, "/lanes/ship/claims");
         let launch = starts[0]["launch"].as_str().unwrap();
         assert_eq!(claims[0]["launch"], launch);
+        assert!(claims[0]["card"].is_null());
         let report = if release { "release" } else { "result" };
         assert_eq!(posted(&api, &format!("/claims/claim-1/{report}")).len(), 1);
         let all = spans(&otlp, "/otlp/v1/traces", SENTINEL);
@@ -755,6 +757,7 @@ fn a_once_pass_exports_its_start_claim_and_terminal_report() {
             assert_eq!(attribute(span, "cm.card")["stringValue"], CARD);
             assert_eq!(attribute(span, "cm.lane")["stringValue"], "ship");
             assert!(attribute(span, "cm.account").is_null());
+            assert!(attribute(span, "cm.requested_card").is_null());
         }
         if !release {
             assert_eq!(

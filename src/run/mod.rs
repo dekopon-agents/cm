@@ -234,12 +234,10 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
                 println!("{SHIP}: no room on the lane");
             }
             (false, Some(dir), Some(_), Some(lane)) => {
-                if let Some(card) = lane.claimable.first() {
-                    if let Err(error) = shipped(ctx, epoch, dir, card).await {
-                        fail("ship", error);
-                    }
-                } else {
+                if lane.claimable.is_empty() {
                     println!("{SHIP}: nothing claimable");
+                } else if let Err(error) = shipped(ctx, epoch, dir).await {
+                    fail("ship", error);
                 }
             }
             (false, Some(_), Some(_), _) => println!("{SHIP}: nothing claimable"),
@@ -487,12 +485,12 @@ async fn copy(ctx: &Ctx, epoch: &Id) -> Result<(), Error> {
 }
 
 /// Duty 4, the script lane: a start, a claim on the `ship` lane, the ship script, its report.
-async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path, candidate: &str) -> Result<(), Error> {
+async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
     let lane: Id = SHIP.parse().map_err(Error::Input)?;
     let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     let launch_attrs = Launch {
         id: Some(launch.as_str()),
-        card: Some(candidate),
+        card: None,
         lane: SHIP,
         account: None,
     };
@@ -500,31 +498,31 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path, candidate: &str) -> Result<(
     let body = types::StartBody {
         launch: launch.to_string(),
     };
-    Span::new("cm.start", Some(launch_attrs))
+    let start = Span::new("cm.start", Some(launch_attrs));
+    start
         .result(api::patiently(|| {
             let (run, epoch, body) = (with(epoch, "run")?, epoch.clone(), body.clone());
             Ok(async move { call!(run, record_start, epoch.as_str(), SHIP, &body) })
         }))
         .await?;
+    let started_at = std::time::SystemTime::now();
     let body = types::ClaimBody {
         base: None,
         card: None,
         launch: launch.to_string(),
     };
-    let trace = Span::new(
-        "cm.claim",
-        Some(Launch {
-            card: None,
-            ..launch_attrs
-        }),
-    );
+    let trace = Span::new("cm.claim", Some(launch_attrs));
     let reply = api::patiently(|| {
         let (ship, epoch, body) = (with(epoch, SHIP)?, epoch.clone(), body.clone());
         Ok(async move { call!(ship, claim, epoch.as_str(), SHIP, &body) })
     })
     .await;
-    trace.claim_reply(&reply, launch_attrs.card);
+    trace.claim_reply(&reply);
     drop(trace);
+    if let Ok(types::ClaimReply::Claimed(claimed)) = &reply {
+        start.card(&claimed.card);
+    }
+    start.end_at(started_at);
     let claimed = match reply {
         Ok(types::ClaimReply::Claimed(claimed)) => claimed,
         Ok(types::ClaimReply::Capped(capped)) => {

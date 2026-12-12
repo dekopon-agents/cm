@@ -4,6 +4,7 @@
 use std::env;
 use std::future::Future;
 use std::process::Command;
+use std::time::SystemTime;
 
 use http::Uri;
 use opentelemetry::propagation::TextMapPropagator;
@@ -29,6 +30,7 @@ const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
 const ACCOUNT: &str = "CM_TRACE_ACCOUNT";
 const LAUNCH_ID: &str = "cm.launch_id";
 const CARD: &str = "cm.card";
+const REQUESTED_CARD: &str = "cm.requested_card";
 const LANE: &str = "cm.lane";
 const ACCOUNT_KEY: &str = "cm.account";
 
@@ -42,16 +44,6 @@ enum Transport {
     Grpc,
     HttpProtobuf,
     HttpJson,
-}
-
-impl Transport {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Grpc => "grpc",
-            Self::HttpProtobuf => "http/protobuf",
-            Self::HttpJson => "http/json",
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -189,44 +181,10 @@ impl Target {
         }
         .map_err(ConfigError::Exporter)
     }
-
-    fn codex_overrides(&self, launch: Launch<'_>) -> [String; 5] {
-        let mut exporter = toml::Table::new();
-        exporter.insert("endpoint".into(), self.endpoint.to_string().into());
-        let transport = match self.transport {
-            Transport::Grpc => "otlp-grpc",
-            transport => {
-                let protocol = if transport == Transport::HttpJson {
-                    "json"
-                } else {
-                    "binary"
-                };
-                exporter.insert("protocol".into(), protocol.into());
-                "otlp-http"
-            }
-        };
-        let exporter = toml::Value::Table(toml::Table::from_iter([(
-            transport.into(),
-            exporter.into(),
-        )]));
-        let attributes = toml::Value::Table(toml::Table::from_iter(
-            launch
-                .fields()
-                .map(|(key, value)| (key.into(), value.into())),
-        ));
-        [
-            format!("otel.trace_exporter={exporter}"),
-            format!("otel.span_attributes={attributes}"),
-            "otel.exporter=\"none\"".into(),
-            "otel.metrics_exporter=\"none\"".into(),
-            "otel.log_user_prompt=false".into(),
-        ]
-    }
 }
 
 struct Tracing {
     tracer: SdkTracer,
-    target: Target,
 }
 
 struct Export {
@@ -262,10 +220,7 @@ fn tracing() -> Result<Option<(Tracing, Export)>, ConfigError> {
         }
     };
     let tracer = provider.tracer("cm");
-    Ok(Some((
-        Tracing { tracer, target },
-        Export { runtime, provider },
-    )))
+    Ok(Some((Tracing { tracer }, Export { runtime, provider })))
 }
 
 pub async fn run<T>(future: impl Future<Output = T>) -> T {
@@ -326,9 +281,9 @@ impl<'a> Launch<'a> {
             &CONTROLS.add(b' ').add(b',').add(b'=').add(b'%');
         let inherited = inherited(RESOURCE_ATTRIBUTES).unwrap_or_default();
         let provided = inherited.split(',').filter(|field| {
-            field
-                .split_once('=')
-                .is_some_and(|(key, _)| ![LAUNCH_ID, CARD, LANE, ACCOUNT_KEY].contains(&key.trim()))
+            field.split_once('=').is_some_and(|(key, _)| {
+                ![LAUNCH_ID, CARD, REQUESTED_CARD, LANE, ACCOUNT_KEY].contains(&key.trim())
+            })
         });
         provided
             .map(str::to_owned)
@@ -379,28 +334,48 @@ impl Span {
         }
     }
 
-    pub fn claim_reply(&self, reply: &Result<ClaimReply, Error>, requested: Option<&str>) {
-        let Some(context) = &self.0 else {
-            return;
-        };
-        let (outcome, card) = match reply {
-            Ok(ClaimReply::Claimed(claim)) => ("claimed", Some(claim.card.as_str())),
-            Ok(ClaimReply::Capped(_)) => ("capped", requested),
-            Err(Error::Refused(Problem::Plain(problem)))
-                if problem.code == ProblemPlainCode::NothingClaimable =>
-            {
-                ("nothing_claimable", requested)
-            }
-            Err(_) => {
-                self.error("claim failed");
-                ("failed", requested)
-            }
-        };
-        if let Some(card) = card {
+    pub fn card(&self, card: &str) {
+        if let Some(context) = &self.0 {
             context
                 .span()
                 .set_attribute(KeyValue::new(CARD, card.to_owned()));
         }
+    }
+
+    pub fn requested_card(&self, card: &str) {
+        if let Some(context) = &self.0 {
+            context
+                .span()
+                .set_attribute(KeyValue::new(REQUESTED_CARD, card.to_owned()));
+        }
+    }
+
+    pub fn end_at(mut self, time: SystemTime) {
+        if let Some(context) = self.0.take() {
+            context.span().end_with_timestamp(time);
+        }
+    }
+
+    pub fn claim_reply(&self, reply: &Result<ClaimReply, Error>) {
+        if self.0.is_none() {
+            return;
+        }
+        let outcome = match reply {
+            Ok(ClaimReply::Claimed(claim)) => {
+                self.card(&claim.card);
+                "claimed"
+            }
+            Ok(ClaimReply::Capped(_)) => "capped",
+            Err(Error::Refused(Problem::Plain(problem)))
+                if problem.code == ProblemPlainCode::NothingClaimable =>
+            {
+                "nothing_claimable"
+            }
+            Err(_) => {
+                self.error("claim failed");
+                "failed"
+            }
+        };
         self.outcome(outcome);
     }
 
@@ -442,14 +417,12 @@ impl Span {
 
     pub fn harness_child(&self, command: &mut Command, args: &[String], launch: Launch<'_>) {
         if let Some(context) = &self.0
-            && let Some(tracing) = context.get::<Tracing>()
             && let Some(account) = launch.account
         {
             inject(context, command);
             command
                 .env_remove(ACCOUNT)
                 .env(RESOURCE_ATTRIBUTES, launch.resource_attributes())
-                .env("OTEL_TRACES_EXPORTER", "otlp")
                 .env("OTEL_LOGS_EXPORTER", "none")
                 .env("OTEL_METRICS_EXPORTER", "none")
                 .env("OTEL_LOG_USER_PROMPTS", "0")
@@ -459,27 +432,41 @@ impl Span {
                 .env("OTEL_LOG_RAW_API_BODIES", "0");
             if account.starts_with("claude:") {
                 command
+                    .env("OTEL_TRACES_EXPORTER", "otlp")
                     .env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
                     .env("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1")
-                    .env("ENABLE_BETA_TRACING_DETAILED", "0")
-                    .env(
-                        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-                        tracing.target.endpoint.to_string(),
-                    )
-                    .env(
-                        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
-                        tracing.target.transport.name(),
-                    );
+                    .env("ENABLE_BETA_TRACING_DETAILED", "0");
             } else if account == "codex" {
+                // Codex merges exporter overrides with its existing headers and TLS.
+                // Let its config own both the destination and its credentials. Keep
+                // cm's collector settings out of the process, including SDK fallbacks.
+                command.env_remove("OTEL_TRACES_EXPORTER");
+                for (key, _) in env::vars_os() {
+                    if key.as_encoded_bytes().starts_with(b"OTEL_EXPORTER_OTLP_") {
+                        command.env_remove(key);
+                    }
+                }
+                let attributes = toml::Value::Table(toml::Table::from_iter(
+                    launch
+                        .fields()
+                        .map(|(key, value)| (key.into(), value.into())),
+                ));
                 // Keep options ahead of the stdin prompt or an explicit end of options.
                 let offset = args
                     .iter()
                     .position(|arg| matches!(arg.as_str(), "-" | "--"));
                 let (before, after) = args.split_at(offset.unwrap_or(args.len()));
                 command.args(before);
-                for option in tracing.target.codex_overrides(launch) {
-                    command.args(["-c", &option]);
-                }
+                command.args([
+                    "-c",
+                    &format!("otel.span_attributes={attributes}"),
+                    "-c",
+                    "otel.exporter=\"none\"",
+                    "-c",
+                    "otel.metrics_exporter=\"none\"",
+                    "-c",
+                    "otel.log_user_prompt=false",
+                ]);
                 command.args(after);
                 return;
             }

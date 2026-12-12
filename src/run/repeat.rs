@@ -632,7 +632,7 @@ impl<'a> Ready<'a> {
             command.as_std_mut(),
             Launch {
                 id: Some(launch.as_str()),
-                card: Some(card),
+                card: None,
                 lane,
                 account: Some(&self.account().to_string()),
             },
@@ -712,11 +712,12 @@ async fn start(
         "cm.start",
         Some(Launch {
             id: Some(launch.as_str()),
-            card: Some(card),
+            card: None,
             lane,
             account: Some(&account),
         }),
     );
+    trace.requested_card(card);
     trace
         .result(async {
             let body = types::StartBody {

@@ -15,7 +15,7 @@ packet = sys.stdin.read()
 Path("packet-seen").write_text(packet)
 Path("args.json").write_text(json.dumps(sys.argv[1:]))
 values = {key: os.environ.get(key) for key in (
-    "TRACEPARENT", "TRACESTATE", "OTEL_RESOURCE_ATTRIBUTES",
+    "TRACEPARENT", "TRACESTATE", "OTEL_RESOURCE_ATTRIBUTES", "OTEL_SERVICE_NAME",
     "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
     "OTEL_TRACES_EXPORTER", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER",
@@ -36,19 +36,24 @@ if values["TRACEPARENT"]:
     span = {"name": "worker.interaction", "traceId": trace_id, "parentSpanId": parent,
             "spanId": os.urandom(8).hex(), "traceState": values["TRACESTATE"]}
     target = values["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"]
-    if values["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"] != "1":
-        config = tomllib.loads("\n".join(sys.argv[4::2]))["otel"]
-        assert config["exporter"] == config["metrics_exporter"] == "none"
-        assert config["log_user_prompt"] is False
-        target = config["trace_exporter"]["otlp-http"]["endpoint"]
-        assert config["trace_exporter"]["otlp-http"]["protocol"] == "json"
-        span["attributes"] = [{"key": key, "value": {"stringValue": value}}
-                              for key, value in config["span_attributes"].items()]
-    body = {"resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": [span]}]}]}
     headers = {"Content-Type": "application/json"}
-    if values["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"] == "1":
+    if values["OTEL_EXPORTER_OTLP_TRACES_HEADERS"]:
         header, value = values["OTEL_EXPORTER_OTLP_TRACES_HEADERS"].split("=", 1)
         headers[header] = value
+    if values["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"] != "1":
+        options = tomllib.loads("\n".join(sys.argv[4::2]))["otel"]
+        assert options["exporter"] == options["metrics_exporter"] == "none"
+        assert options["log_user_prompt"] is False
+        path = Path(os.environ["CODEX_HOME"]) / "config.toml"
+        exporter = tomllib.loads(path.read_text())["otel"]["trace_exporter"]["otlp-http"]
+        # Codex merges CLI overrides into its exporter, retaining sibling fields.
+        exporter.update(options.get("trace_exporter", {}).get("otlp-http", {}))
+        target = exporter["endpoint"]
+        assert exporter["protocol"] == "json"
+        headers.update(exporter["headers"])
+        span["attributes"] = [{"key": key, "value": {"stringValue": value}}
+                              for key, value in options["span_attributes"].items()]
+    body = {"resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": [span]}]}]}
     request = urllib.request.Request(target, json.dumps(body).encode(), headers)
     with urllib.request.urlopen(request, timeout=3) as response:
         assert response.status == 200
@@ -63,6 +68,22 @@ fn fixture(rig: &Rig) {
     common::executable(&rig.path("bin/harness"), WORKER);
 }
 
+fn codex_collector(rig: &Rig, endpoint: &str) {
+    create(&rig.path("codex"));
+    fs::write(
+        rig.path("codex/config.toml"),
+        format!(
+            r#"
+[otel.trace_exporter.otlp-http]
+endpoint = {endpoint:?}
+protocol = "json"
+headers = {{ x-otel-codex-test = "codex-fixture" }}
+"#
+        ),
+    )
+    .unwrap();
+}
+
 fn json_file(tree: &Path, name: &str) -> Value {
     serde_json::from_slice(&fs::read(tree.join(name)).unwrap()).unwrap()
 }
@@ -71,12 +92,13 @@ fn with_collector(command: &mut Command, otlp: &StandIn) -> String {
     let endpoint = format!("{}{TRACE_PATH}", otlp.url);
     command
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+        .env("OTEL_SERVICE_NAME", "fixture-runner")
         .env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", &endpoint)
         .env("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-otel-test=fixture")
         .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/json")
         .env(
             "OTEL_RESOURCE_ATTRIBUTES",
-            "deployment.environment.name=test,cm.card=old",
+            "deployment.environment.name=test,cm.card=old,cm.requested_card=old",
         )
         .env("OTEL_BSP_SCHEDULE_DELAY", "60000")
         .env("OTEL_LOG_USER_PROMPTS", "1")
@@ -116,6 +138,9 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
     let api = StandIn::start(move |req, _| {
         if req.path.ends_with("/claims") {
             let mut claim = claimed(req, &api.base);
+            if claim["card"] == "work-1" {
+                claim["card"] = json!("work-1~child");
+            }
             claim["packet"] = json!(PACKET);
             (200, claim.to_string())
         } else {
@@ -125,6 +150,7 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
     let otlp = collector();
     let mut command = rig.cmd(&api);
     let endpoint = with_collector(&mut command, &otlp);
+    codex_collector(&rig, &endpoint);
     command
         .env("TRACEPARENT", TRACEPARENT)
         .env("TRACESTATE", "fixture=parent");
@@ -139,9 +165,9 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
     let pass = named(&all, "cm.pass");
     assert_eq!(pass["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
     assert_eq!(pass["parentSpanId"], "00f067aa0ba902b7");
-    for (lane, card, account) in [
-        ("build", "work-1", "codex"),
-        ("review", "work-2", "claude:blue%team"),
+    for (lane, requested, card, account) in [
+        ("build", "work-1", "work-1~child", "codex"),
+        ("review", "work-2", "work-2", "claude:blue%team"),
     ] {
         let claim = requests(&api, &format!("/{lane}/claims"))[0].json();
         let launch = claim["launch"].as_str().unwrap();
@@ -155,10 +181,20 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
             .collect();
         assert_eq!(mine.len(), 3, "{mine:#?}");
         let start = named(&mine, "cm.start");
+        let claimed = named(&mine, "cm.claim");
         let work = named(&mine, "cm.worker");
         child_of(start, pass);
-        child_of(named(&mine, "cm.claim"), start);
+        child_of(claimed, start);
         child_of(work, start);
+        assert_eq!(claim["card"], requested);
+        for span in [start, claimed] {
+            assert_eq!(
+                attribute(span, "cm.requested_card")["stringValue"],
+                requested
+            );
+        }
+        assert!(attribute(start, "cm.card").is_null());
+        assert!(attribute(work, "cm.requested_card").is_null());
         let interaction = all
             .iter()
             .find(|span| {
@@ -168,13 +204,12 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
         child_of(interaction, work);
         assert_eq!(interaction["traceState"], "fixture=parent");
         for span in &mine {
-            for (key, value) in [
-                ("cm.card", card),
-                ("cm.lane", lane),
-                ("cm.account", account),
-            ] {
+            for (key, value) in [("cm.lane", lane), ("cm.account", account)] {
                 assert_eq!(attribute(span, key)["stringValue"], value, "{span:#?}");
             }
+        }
+        for span in [claimed, work] {
+            assert_eq!(attribute(span, "cm.card")["stringValue"], card, "{span:#?}");
         }
         for (key, count) in [
             ("gen_ai.usage.input_tokens", "21"),
@@ -190,14 +225,31 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
         );
         let env = json_file(&tree, "trace-env.json");
         assert_eq!(env["TRACESTATE"], "fixture=parent");
-        assert_eq!(env["OTEL_EXPORTER_OTLP_ENDPOINT"], otlp.url);
-        assert_eq!(env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"], endpoint);
-        assert_eq!(
-            env["OTEL_EXPORTER_OTLP_TRACES_HEADERS"],
-            "x-otel-test=fixture"
+        assert_eq!(env["OTEL_SERVICE_NAME"], "fixture-runner");
+        assert!(
+            !env["OTEL_RESOURCE_ATTRIBUTES"]
+                .as_str()
+                .unwrap()
+                .contains("cm.requested_card")
         );
-        assert_eq!(env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"], "http/json");
-        assert_eq!(env["OTEL_TRACES_EXPORTER"], "otlp");
+        let exporter_env = [
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", otlp.url.as_str()),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint.as_str()),
+            ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-otel-test=fixture"),
+            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/json"),
+        ];
+        for (key, value) in exporter_env {
+            if account == "codex" {
+                assert!(env[key].is_null(), "{key}");
+            } else {
+                assert_eq!(env[key], value, "{key}");
+            }
+        }
+        if account == "codex" {
+            assert!(env["OTEL_TRACES_EXPORTER"].is_null());
+        } else {
+            assert_eq!(env["OTEL_TRACES_EXPORTER"], "otlp");
+        }
         assert_eq!(env["OTEL_METRICS_EXPORTER"], "none");
         assert_eq!(env["OTEL_LOGS_EXPORTER"], "none");
         for key in [
@@ -253,14 +305,7 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
                 .collect::<Vec<_>>()
                 .join("\n");
             let config: toml::Table = toml::from_str(&options).unwrap();
-            assert_eq!(
-                config["otel"]["trace_exporter"]["otlp-http"]["endpoint"].as_str(),
-                Some(endpoint.as_str())
-            );
-            assert_eq!(
-                config["otel"]["trace_exporter"]["otlp-http"]["protocol"].as_str(),
-                Some("json")
-            );
+            assert!(config["otel"].get("trace_exporter").is_none());
             let attrs = &config["otel"]["span_attributes"];
             for (key, value) in [
                 ("cm.launch_id", launch),
@@ -289,6 +334,174 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
                     && attribute(span, "cm.account")["stringValue"] == "codex"
             });
         assert_eq!(request.header("x-otel-test"), (!codex).then_some("fixture"));
+        assert_eq!(
+            request.header("x-otel-codex-test"),
+            codex.then_some("codex-fixture")
+        );
+    }
+}
+
+#[test]
+fn codex_and_cm_keep_their_collector_credentials_separate() {
+    let rig = Rig::new();
+    fixture(&rig);
+    let api = rig.basic(vec![lane("build", &["work-1"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let mut claim = claimed(req, &api.base);
+            claim["packet"] = json!(PACKET);
+            (200, claim.to_string())
+        } else {
+            api.answer(req)
+        }
+    });
+    let cm = collector();
+    let codex = collector();
+    codex_collector(&rig, &format!("{}{TRACE_PATH}", codex.url));
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &cm);
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+
+    let exported = until(|| {
+        let all = spans(&cm, TRACE_PATH, PACKET);
+        (all.iter().any(|span| span["name"] == "cm.worker")).then_some(all)
+    });
+    let interaction = spans(&codex, TRACE_PATH, PACKET);
+    assert_eq!(
+        interaction.len(),
+        1,
+        "the Codex exporter must keep its own destination"
+    );
+    child_of(
+        named(&interaction, "worker.interaction"),
+        named(&exported, "cm.worker"),
+    );
+    for request in cm.requests() {
+        assert_eq!(request.header("x-otel-test"), Some("fixture"));
+        assert!(request.header("x-otel-codex-test").is_none());
+    }
+    for request in codex.requests() {
+        assert_eq!(request.header("x-otel-codex-test"), Some("codex-fixture"));
+        assert!(request.header("x-otel-test").is_none());
+    }
+}
+
+#[test]
+fn a_hand_claim_attributes_the_start_to_the_card_the_api_returns() {
+    let rig = Rig::new();
+    let api = rig.basic(Vec::new());
+    let base = api.base.clone();
+    for actual in [Some("parent~child"), None] {
+        let api = StandIn::start({
+            let base = base.clone();
+            move |req, _| {
+                if req.path.ends_with("/claims") {
+                    let mut reply = claimed(req, &base);
+                    return match actual {
+                        Some(card) => {
+                            reply["card"] = json!(card);
+                            (200, reply.to_string())
+                        }
+                        None => (409, problem("nothing_claimable", PACKET)),
+                    };
+                }
+                let body = req.json();
+                (
+                    200,
+                    json!({"lane": "build", "launch": body["launch"]}).to_string(),
+                )
+            }
+        });
+        let otlp = collector();
+        let mut command = rig.cmd(&api);
+        with_collector(&mut command, &otlp);
+        let out = command
+            .args([
+                "claim", "--lane", "build", "--card", "parent", "--base", &base,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let launch = requests(&api, "/starts")[0].json()["launch"].clone();
+        let all = spans(&otlp, TRACE_PATH, PACKET);
+        assert_eq!(all.len(), 2);
+        let start = named(&all, "cm.start");
+        let claim = named(&all, "cm.claim");
+        for span in [start, claim] {
+            assert_eq!(attribute(span, "cm.launch_id")["stringValue"], launch);
+            assert_eq!(
+                attribute(span, "cm.requested_card")["stringValue"],
+                "parent"
+            );
+            assert_eq!(attribute(span, "cm.card")["stringValue"], json!(actual));
+        }
+        assert_eq!(
+            attribute(claim, "cm.outcome")["stringValue"],
+            if actual.is_some() {
+                "claimed"
+            } else {
+                "nothing_claimable"
+            }
+        );
+        let start_end = start["endTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let claim_start = claim["startTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(start_end <= claim_start);
+    }
+}
+
+#[test]
+fn failed_clone_release_keeps_the_claimed_card_without_a_worktree() {
+    let rig = Rig::new();
+    let missing = rig.path("missing.git");
+    repositories::settings(&rig, &format!("\"a/x\" = {missing:?}"));
+    let api = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let target = repositories::target("work-child", "a/x");
+            let mut reply = repositories::reply("work-child", "work", Some(target), None);
+            reply["packet"] = json!(PACKET);
+            (200, reply.to_string())
+        } else {
+            api.answer(req)
+        }
+    });
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &otlp);
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/release", 1);
+    runner.stop();
+    let launch = requests(&api, "/claims")[0].json()["launch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!worker_tree(&rig, "build", &launch).exists());
+    let all = until(|| {
+        let all = spans(&otlp, TRACE_PATH, PACKET);
+        (all.len() >= 4).then_some(all)
+    });
+    assert_eq!(all.len(), 4, "{all:#?}");
+    let start = named(&all, "cm.start");
+    for span in [named(&all, "cm.claim"), named(&all, "cm.release")] {
+        child_of(span, start);
+        for (key, value) in [
+            ("cm.launch_id", launch.as_str()),
+            ("cm.card", "work-child"),
+            ("cm.lane", "build"),
+            ("cm.account", "codex"),
+        ] {
+            assert_eq!(attribute(span, key)["stringValue"], value, "{span:#?}");
+        }
     }
 }
 
@@ -346,7 +559,8 @@ fn loop_worker_trace_records_a_crash_and_a_fresh_start_on_retry() {
         });
         let otlp = collector();
         let mut command = rig.cmd(&api);
-        with_collector(&mut command, &otlp);
+        let endpoint = with_collector(&mut command, &otlp);
+        codex_collector(&rig, &endpoint);
         let runner = rig.run_with(command, "60");
         if crash {
             let releases = calls(&api, "/release", 2);

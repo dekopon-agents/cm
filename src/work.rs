@@ -564,13 +564,16 @@ impl ClaimRequest<'_> {
                 account: self.account,
             }),
         );
+        if let Some(card) = &body.card {
+            trace.requested_card(card);
+        }
         let reply = api::patiently(|| {
             let work = with(self.epoch, self.lane.as_str())?;
             let body = &body;
             Ok(async move { call!(work, claim, self.epoch.as_str(), self.lane.as_str(), body) })
         })
         .await;
-        trace.claim_reply(&reply, body.card.as_deref());
+        trace.claim_reply(&reply);
         match reply {
             Err(Error::Refused(types::Problem::Plain(problem)))
                 if problem.code == types::ProblemPlainCode::NothingClaimable =>
@@ -696,37 +699,42 @@ async fn take(
         _ => None,
     };
     let account = telemetry::account();
-    let launch = match args.launch {
-        Some(launch) => launch,
+    let (launch, start) = match args.launch {
+        Some(launch) => (launch, None),
         None => {
             let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
             let body = types::StartBody {
                 launch: launch.to_string(),
             };
-            Span::new(
+            let start = Span::new(
                 "cm.start",
                 Some(Launch {
                     id: Some(launch.as_str()),
-                    card: args.card.as_ref().map(Id::as_str),
+                    card: None,
                     lane: args.lane.as_str(),
                     account: account.as_deref(),
                 }),
-            )
-            .result(async {
-                let work = with(epoch, args.lane.as_str())?;
-                call!(
-                    work,
-                    record_start,
-                    epoch.as_str(),
-                    args.lane.as_str(),
-                    &body
-                )
-            })
-            .await?;
+            );
+            if let Some(card) = &args.card {
+                start.requested_card(card.as_str());
+            }
+            start
+                .result(async {
+                    let work = with(epoch, args.lane.as_str())?;
+                    call!(
+                        work,
+                        record_start,
+                        epoch.as_str(),
+                        args.lane.as_str(),
+                        &body
+                    )
+                })
+                .await?;
+            let started_at = std::time::SystemTime::now();
             eprintln!(
                 "cm: claiming as launch {launch}: if this stops before it says what it claimed, claim again with --launch {launch}"
             );
-            launch
+            (launch, Some((start, started_at)))
         }
     };
     let request = ClaimRequest {
@@ -746,6 +754,12 @@ async fn take(
                 .map(|reply| (reply, tip.map(CheckoutTip::BeforeClaim)))
         }
     };
+    if let Some((start, started_at)) = start {
+        if let Ok((Some(types::ClaimReply::Claimed(claimed)), _)) = &acquired {
+            start.card(&claimed.card);
+        }
+        start.end_at(started_at);
+    }
     let (reply, tip) = acquired?;
     let Some(reply) = reply else {
         return ctx
