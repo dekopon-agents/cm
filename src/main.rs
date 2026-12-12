@@ -603,11 +603,11 @@ async fn main() -> ExitCode {
     match run(cli, looping).instrument(scope).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error @ (Error::Stale(_) | Error::Unsent(_))) => {
-            eprintln!("{error}");
+            eprintln!("{}", error.diagnostic());
             ExitCode::FAILURE
         }
         Err(error) => {
-            eprintln!("cm: {error}");
+            eprintln!("cm: {}", error.diagnostic());
             ExitCode::FAILURE
         }
     }

@@ -23,6 +23,8 @@ lane starts and holds, worker PIDs and log paths, token renewals, faults, and st
 Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand and
 event counts, and weekly gauge sources and readings. The harness invocation appears in the
 worker's own log with opaque arguments redacted. One-shot commands default to `warn`.
+For workers launched by the loop, `cm` diagnostics use error categories and refusal codes
+so an API error that quotes a request does not copy its contents to the worker log.
 
 Each pass renews tokens due within six hours and rereads both configuration files. The lane
 table uses the same format as `cm epoch apply` and supplies each lane's harness, model and

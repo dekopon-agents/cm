@@ -284,3 +284,167 @@ fn an_api_only_filter_keeps_the_epoch_context() {
         );
     }
 }
+
+#[test]
+fn loop_worker_api_errors_do_not_log_packet_or_card_text() {
+    for (filter, report_status, last_line) in [
+        ("trace", 409, "cm: refused not_holder"),
+        ("off", 503, "unsent: "),
+    ] {
+        let rig = Rig::new();
+        tool(
+            &rig.path("bin"),
+            "harness",
+            &format!(
+                "cat > packet-seen\nprintf '%s' '{}' > .cm/result.json",
+                json!({"ask": CARD_BODY})
+            ),
+        );
+        let api = rig.basic(vec![lane("build", &["run-me"], 1, 0)]);
+        let first_claim = Cell::new(true);
+        let first_report = Cell::new(true);
+        let api = StandIn::start(move |req, _| match req.path.as_str() {
+            p if p.ends_with("/claims") && first_claim.replace(false) => {
+                (503, problem("store", PACKET))
+            }
+            p if p.ends_with("/claims") => {
+                let mut reply = claimed(req, &api.base);
+                reply["packet"] = json!(PACKET);
+                (200, reply.to_string())
+            }
+            p if p.ends_with("/asks") && first_report.replace(false) => {
+                (503, problem("store", PACKET))
+            }
+            p if p.ends_with("/asks") => {
+                let body = req.json();
+                let reason = body["reason"].as_str().unwrap();
+                assert_eq!(reason, CARD_BODY);
+                let code = if report_status == 409 {
+                    "not_holder"
+                } else {
+                    "store"
+                };
+                (report_status, problem(code, reason))
+            }
+            _ => api.answer(req),
+        });
+        let mut command = rig.cmd(&api);
+        command.env("RUST_LOG", filter);
+        let runner = rig.run_with(command, "60");
+        let starts = calls(&api, "/starts", 1);
+        let start = starts[0].json();
+        let launch = start["launch"].as_str().unwrap();
+        let log = rig.path(&format!("logs/build/{launch}.log"));
+        let worker_log = until(|| {
+            let text = fs::read_to_string(&log).ok()?;
+            text.lines()
+                .any(|line| line.starts_with(last_line))
+                .then_some(text)
+        });
+        let (_, runner_log) = text(&runner.stop());
+        assert_eq!(requests(&api, "/claims").len(), 2);
+        assert_eq!(requests(&api, "/asks").len(), 2);
+        assert_eq!(
+            fs::read_to_string(rig.path(&format!("trees/build/{launch}/packet-seen"))).unwrap(),
+            PACKET,
+        );
+        for marker in [PACKET, CARD_BODY] {
+            assert!(
+                !worker_log.contains(marker),
+                "RUST_LOG={filter}: {worker_log}"
+            );
+            assert!(
+                !runner_log.contains(marker),
+                "RUST_LOG={filter}: {runner_log}"
+            );
+        }
+        assert_eq!(
+            worker_log.matches("the API failed; sending again").count(),
+            2,
+            "{worker_log}"
+        );
+        if report_status == 503 {
+            assert!(worker_log.contains("cm: the API failed"), "{worker_log}");
+            assert!(
+                rig.path(&format!("trees/build/{launch}/.cm/unsent.json"))
+                    .is_file()
+            );
+        } else {
+            let out = rig
+                .cmd(&api)
+                .args([
+                    "ask",
+                    "--lane",
+                    "build",
+                    "--claim",
+                    "claim-run-me",
+                    "--reason",
+                    CARD_BODY,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(
+                text(&out).1,
+                format!("cm: refused not_holder: {CARD_BODY}\n")
+            );
+        }
+    }
+}
+
+#[test]
+fn loop_worker_redacts_errors_retrying_revision_registration() {
+    let rig = Rig::new();
+    commit(&rig.path("work"), &[DIRECT_GRANT], "Grant direct commits");
+    rig.lane_table(&[("build", "codex-exec", "model-a", "high")], &["build"]);
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+git config user.email 't@example.invalid'
+git config user.name t
+cat > rule.md
+printf '%s' '{"summary":"Update rule","adopt":["rule/r=rule.md"]}' > .cm/result.json
+"#,
+    );
+    let api = rig.basic(vec![lane("build", &["run-me"], 1, 0)]);
+    let first_result = Cell::new(true);
+    let first_registration = Cell::new(true);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        p if p.ends_with("/claims") => {
+            let mut reply = claimed(req, &api.base);
+            reply["packet"] = json!(PACKET);
+            (200, reply.to_string())
+        }
+        p if p.ends_with("/result") && first_result.replace(false) => (
+            409,
+            problem("unregistered", "register the adopted revision"),
+        ),
+        p if p.starts_with("/v1/revisions/rule/r?") => {
+            let body = req.json();
+            assert_eq!(body["text"], PACKET);
+            if first_registration.replace(false) {
+                return (503, problem("store", body["text"].as_str().unwrap()));
+            }
+            (409, problem("not_holder", "report already sent"))
+        }
+        _ => api.answer(req),
+    });
+    let runner = rig.run(&api, "60");
+    let starts = calls(&api, "/starts", 1);
+    let start = starts[0].json();
+    let launch = start["launch"].as_str().unwrap();
+    let log = rig.path(&format!("logs/build/{launch}.log"));
+    let worker_log = until(|| {
+        let text = fs::read_to_string(&log).ok()?;
+        text.contains("receipt.kind=submitted").then_some(text)
+    });
+    runner.stop();
+    assert_eq!(requests(&api, "/revisions/rule/r").len(), 2);
+    assert_eq!(requests(&api, "/result").len(), 2);
+    assert!(!worker_log.contains(PACKET), "{worker_log}");
+    assert!(
+        worker_log.contains("the API failed; sending again"),
+        "{worker_log}"
+    );
+}

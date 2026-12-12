@@ -18,6 +18,12 @@ use crate::worktree::{self, ClaimFile, Place};
 use tracing::Instrument;
 use types::{CardKind, RecipeKind};
 
+pub(crate) const ACCOUNT_ENV: &str = "CM_WORKER_ACCOUNT";
+
+pub(crate) fn in_worker_log() -> bool {
+    std::env::var_os(ACCOUNT_ENV).is_some()
+}
+
 #[derive(clap::Args)]
 pub struct ClaimArgs {
     #[arg(long)]
@@ -209,8 +215,8 @@ impl Unsent {
 }
 
 /// Says what a report that did not land leaves, for a person or the runner to record: the
-/// card, and what a submission pushed or a release's reason. The first send and the resend
-/// both print it, whatever stopped the report.
+/// card, and what a submission pushed or that a release failed. A standalone command
+/// also prints the release reason. The first send and the resend both print it.
 fn left(card: &str, report: &Report) {
     let said = match report {
         Report::SubmitResult {
@@ -223,6 +229,7 @@ fn left(card: &str, report: &Report) {
             ),
             types::RevisionBody::CommitBody(commit) => format!("{} is on main", commit.commit),
         },
+        Report::Release { .. } if in_worker_log() => "the release got no receipt".to_owned(),
         Report::Release { body } => format!("the release's reason: {}", body.reason),
         Report::SubmitResult { .. } | Report::Ask { .. } => return,
     };
@@ -334,7 +341,7 @@ async fn delivered(
     let cm = dir.join(".cm");
     std::fs::create_dir_all(&cm).map_err(|e| Error::io(&cm, e))?;
     let path = unsent.keep(dir)?;
-    eprintln!("cm: {error}");
+    eprintln!("cm: {}", error.diagnostic());
     Err(Error::Unsent(format!(
         "{route} got no final answer; kept in {}",
         path.display()
@@ -539,8 +546,9 @@ async fn take(ctx: &Ctx, args: ClaimArgs, kept: fn(&Error) -> bool) -> Result<bo
         })();
         if let Err(error) = set_up {
             eprintln!(
-                "cm: claim {} of launch {launch}: the worktree could not be set up, so it is given back: {error}",
-                claimed.claim
+                "cm: claim {} of launch {launch}: the worktree could not be set up, so it is given back: {}",
+                claimed.claim,
+                error.diagnostic(),
             );
             // Setup may not have written the claim file. Leave any existing work alone.
             file.reap.clear();
@@ -1295,7 +1303,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             ));
         }
     };
-    let account = std::env::var("CM_WORKER_ACCOUNT").ok();
+    let account = std::env::var(ACCOUNT_ENV).ok();
     let scope = tracing::info_span!(
         "worker",
         lane = worker.lane.as_str(),
@@ -1394,7 +1402,7 @@ async fn submitted(
     };
     let ready = match prepared(held, &args, usage.clone()) {
         Err(Pushing::Unsure { said, head }) => {
-            eprintln!("cm: {said}");
+            eprintln!("cm: {}", said.diagnostic());
             args.commit = Some(head.to_string());
             prepared(held, &args, usage.clone())
         }
@@ -1453,7 +1461,7 @@ async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
             )))
         }
         Err(error) => {
-            eprintln!("cm: {error}");
+            eprintln!("cm: {}", error.diagnostic());
             Err(Error::Unsent(format!(
                 "{} got no final answer; still kept in {}",
                 kept.report.route(),

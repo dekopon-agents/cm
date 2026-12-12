@@ -790,6 +790,10 @@ fn a_report_answered_503_is_sent_again_until_it_is_answered() {
         None,
     );
     assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        text(&out).1,
+        "the API failed: store: busy; sending again in 1s\n"
+    );
     let asks = results(&api);
     assert_eq!(asks.len(), 2);
     assert_eq!(asks[0].body, asks[1].body);
@@ -818,6 +822,7 @@ fn a_report_that_never_gets_an_answer_is_kept_and_resent() {
         None,
     );
     assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("cm: the API failed: store: down\n"));
     assert!(last_line(&out).starts_with("unsent: "), "{:?}", text(&out));
     assert!(work.join(".cm/unsent.json").exists());
     assert!(work.join(".cm/result.json").exists());

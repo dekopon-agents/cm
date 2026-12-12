@@ -42,7 +42,7 @@ const COPY: u64 = 24 * 60 * 60;
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("mode").required(true).args(["once", "loop"])))]
 #[command(
-    after_help = "Use RUST_LOG=cm=debug cm run --loop … to include API calls, gauge reads, and harness commands in the stderr logs."
+    after_help = "Use RUST_LOG=cm=debug cm run --loop … to include API calls and gauge reads in the loop's stderr and the harness invocation in each worker's log."
 )]
 pub struct RunArgs {
     /// One pass, then exit.

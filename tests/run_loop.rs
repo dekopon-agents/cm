@@ -1588,6 +1588,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
     assert!(out.status.success());
     let help = text(&out).0;
     assert!(help.contains("RUST_LOG=cm=debug cm run --loop"), "{help}");
+    assert!(help.contains("in each worker's log"), "{help}");
     for flag in [
         "--loop",
         "--once",

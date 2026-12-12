@@ -198,7 +198,11 @@ where
     Fut: Future<Output = Result<T, Error>>,
 {
     retry(attempt, |error, wait| {
-        eprintln!("{error}; sending again in {}s", wait.as_secs());
+        eprintln!(
+            "{}; sending again in {}s",
+            error.diagnostic(),
+            wait.as_secs()
+        );
     })
     .await
 }

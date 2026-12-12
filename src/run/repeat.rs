@@ -21,6 +21,7 @@ use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::tokens;
+use crate::work;
 
 enum Interrupt {
     Listening(Signal),
@@ -641,7 +642,7 @@ impl<'a> Ready<'a> {
             .args(&self.command)
             .current_dir(clone)
             .env("CM_TOKEN_DIR", tokens)
-            .env("CM_WORKER_ACCOUNT", self.account().to_string())
+            .env(work::ACCOUNT_ENV, self.account().to_string())
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")

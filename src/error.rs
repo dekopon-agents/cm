@@ -63,6 +63,22 @@ impl Error {
         }
     }
 
+    /// A worker's stderr is captured in its launch log, even with tracing off.
+    /// Preserve standalone diagnostics and the prefixes of report outcomes.
+    pub(crate) fn diagnostic(&self) -> impl fmt::Display + '_ {
+        fmt::from_fn(move |f| {
+            if !crate::work::in_worker_log() {
+                return fmt::Display::fmt(self, f);
+            }
+            match self {
+                Self::Stale(_) => f.write_str("stale: ")?,
+                Self::Unsent(_) => f.write_str("unsent: ")?,
+                _ => {}
+            }
+            fmt::Display::fmt(&self.log_reason(), f)
+        })
+    }
+
     /// Diagnostic for tracing. Server sentences, tool output and parse errors can quote
     /// arbitrary text from requests, responses or files.
     pub fn log_reason(&self) -> impl fmt::Display + '_ {
