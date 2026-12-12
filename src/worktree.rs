@@ -7,11 +7,10 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Output;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +18,7 @@ use crate::api::types::{CardKind, Pin, RevisionBody, Target, TargetBase};
 use crate::error::Error;
 use crate::git::{Oid, git, holds};
 use crate::id::Id;
+use crate::spawn::{Class, Mode, Spec};
 
 pub const CLAIM: &str = ".cm/claim.json";
 pub const UNSENT: &str = ".cm/unsent.json";
@@ -569,21 +569,16 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
     if diff.is_empty() {
         return Err(Error::Input(format!("no change between {base} and {head}")));
     }
-    let mut child = crate::git::command(dir)
+    let out = crate::git::command(dir)?
         .args(["patch-id", "--verbatim"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| failed("git patch-id", e.to_string()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&diff)
-            .map_err(|e| failed("git patch-id", e.to_string()))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| failed("git patch-id", e.to_string()))?;
+        .start(
+            "git patch-id --verbatim",
+            Mode::Run {
+                class: Class::Local,
+                shorter: None,
+                stdin: Some(&diff),
+            },
+        )?;
     if !out.status.success() {
         return Err(failed(
             "git patch-id --verbatim",
@@ -602,7 +597,7 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
 
 /// `gh` run in `dir` as [`gh`] runs it, with the name a failure gives it and its whole output,
 /// for a caller that reads the exit code.
-pub fn gh_output(dir: &Path, args: &[&str]) -> Result<(String, Output), Error> {
+pub fn gh_output(dir: &Path, class: Class, args: &[&str]) -> Result<(String, Output), Error> {
     let mut command = format!(
         "gh {}",
         args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
@@ -613,25 +608,21 @@ pub fn gh_output(dir: &Path, args: &[&str]) -> Result<(String, Output), Error> {
             args.get(at + 1).copied().unwrap_or_default()
         );
     }
-    let out = Command::new("gh")
+    let out = Spec::new("gh")
         .current_dir(dir)
         .env_remove("GH_REPO")
         .env_remove("GH_FORCE_TTY")
         .env_remove("CLICOLOR_FORCE")
         .args(args)
-        .output()
-        .map_err(|e| Error::Tool {
-            command: command.clone(),
-            why: e.to_string(),
-        })?;
+        .start(&command, Mode::run(class))?;
     Ok((command, out))
 }
 
 /// `gh` run in the worktree, with none of the variables that pick another repository or
 /// decorate what it prints. Each call names its repository, by `-R` or a pull request's
 /// address. A failure names the subcommand and that repository, never every argument.
-pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
-    let (command, out) = gh_output(dir, args)?;
+pub fn gh(dir: &Path, class: Class, args: &[&str]) -> Result<String, Error> {
+    let (command, out) = gh_output(dir, class, args)?;
     match out.status.success() {
         true => Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
         false => Err(Error::Tool {
@@ -746,7 +737,7 @@ pub fn proposed(dir: &Path, repo: &str, name: &str, head: &Oid) -> Result<Option
         "--json",
         PULL_FIELDS,
     ];
-    let listed: Vec<Pull> = pulls(&gh(dir, &list)?, "pr list")?;
+    let listed: Vec<Pull> = pulls(&gh(dir, Class::Local, &list)?, "pr list")?;
     let here: Vec<&Pull> = listed.iter().filter(|p| !p.is_cross_repository).collect();
     let open: Vec<&Pull> = here.iter().copied().filter(|p| p.state == "OPEN").collect();
     let chosen = open
@@ -778,7 +769,11 @@ pub fn adopted(dir: &Path, repo: &str, number: u64, name: &str) -> Result<String
     let number = number.to_string();
     let fields = format!("{PULL_FIELDS},headRefName");
     let view: Named = pulls(
-        &gh(dir, &["pr", "view", &number, "-R", repo, "--json", &fields])?,
+        &gh(
+            dir,
+            Class::Local,
+            &["pr", "view", &number, "-R", repo, "--json", &fields],
+        )?,
         "pr view",
     )?;
     match (
@@ -812,6 +807,7 @@ pub fn opened(
         None => {
             let made = gh(
                 dir,
+                Class::Network,
                 &[
                     "pr", "create", "-R", repo, "--head", name, "--title", title, "--body", body,
                 ],
@@ -822,7 +818,11 @@ pub fn opened(
     let mut seen = String::new();
     for _ in 0..10 {
         let view: Pull = pulls(
-            &gh(dir, &["pr", "view", &url, "--json", PULL_FIELDS])?,
+            &gh(
+                dir,
+                Class::Local,
+                &["pr", "view", &url, "--json", PULL_FIELDS],
+            )?,
             "pr view",
         )?;
         let at = view.head_ref_oid == head.as_str();
@@ -850,82 +850,6 @@ pub fn opened(
     Err(Error::Input(format!(
         "the pull request {url} for {name} is {seen}, not at the pushed {head}"
     )))
-}
-
-/// How long one probe of the process table may take before its answer counts as unknown.
-const PROBE_PATIENCE: Duration = Duration::from_secs(10);
-
-/// One run of a probe of the process table. One deadline, [`PROBE_PATIENCE`], covers its
-/// exit and the end of both its pipes; a probe killed for lateness is not waited on. Err is
-/// the reason cleanup could not tell, ready to follow `could not tell whether a build runs
-/// there: `.
-fn probe(program: &str, args: &[&str]) -> Result<Output, String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
-    let (sender, read) = std::sync::mpsc::channel();
-    let drain = |which: usize, pipe: Option<Box<dyn Read + Send>>| {
-        let sender = sender.clone();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let done = match pipe {
-                Some(mut pipe) => pipe.read_to_end(&mut bytes).map(|_| bytes),
-                None => Ok(bytes),
-            };
-            let _ = sender.send((which, done));
-        });
-    };
-    drain(
-        0,
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    drain(
-        1,
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let deadline = Instant::now() + PROBE_PATIENCE;
-    let late = |mut child: std::process::Child| {
-        let _ = child.kill();
-        let _ = child.try_wait();
-        format!(
-            "{program} gave no answer in {} seconds",
-            PROBE_PATIENCE.as_secs()
-        )
-    };
-    let status = loop {
-        match child.try_wait().map_err(|e| format!("{program}: {e}"))? {
-            Some(status) => break status,
-            None if Instant::now() >= deadline => return Err(late(child)),
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    };
-    let mut pipes: [Option<Vec<u8>>; 2] = [None, None];
-    while pipes.iter().any(Option::is_none) {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match read.recv_timeout(left) {
-            Ok((which, Ok(bytes))) => pipes[which] = Some(bytes),
-            Ok((_, Err(e))) => return Err(format!("{program}: its output could not be read: {e}")),
-            Err(_) => return Err(late(child)),
-        }
-    }
-    let [Some(stdout), Some(stderr)] = pipes else {
-        return Err(format!("{program}: its output could not be read"));
-    };
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
 }
 
 /// What cm can know about one process's working directory. There is no third answer:
@@ -1035,7 +959,13 @@ fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
 /// otherwise `ps` may prove the process gone.
 #[cfg(not(target_os = "linux"))]
 fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
-    let out = probe("lsof", &["-a", "-p", pid, "-d", "cwd", "-FDin"])?;
+    let out = Spec::new("lsof")
+        .args(["-a", "-p", pid, "-d", "cwd", "-FDin"])
+        .start(
+            &format!("lsof -a -p {pid} -d cwd -FDin"),
+            Mode::run(Class::Probe),
+        )
+        .map_err(|e| e.probe_reason("lsof"))?;
     if out.status.success() {
         let field = |tag: u8| -> Vec<&[u8]> {
             out.stdout
@@ -1055,7 +985,10 @@ fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
             }
         }
     }
-    let alive = probe("ps", &["-p", pid, "-o", "pid="])?;
+    let alive = Spec::new("ps")
+        .args(["-p", pid, "-o", "pid="])
+        .start(&format!("ps -p {pid} -o pid="), Mode::run(Class::Probe))
+        .map_err(|e| e.probe_reason("ps"))?;
     match (
         alive.status.code(),
         alive.stdout.is_empty() && alive.stderr.is_empty(),
@@ -1078,7 +1011,13 @@ const PGREP: &[&str] = &["-a", "-x"];
 fn listed(name: &str) -> Result<Vec<String>, String> {
     let mut args = PGREP.to_vec();
     args.push(name);
-    let out = probe("pgrep", &args)?;
+    let out = Spec::new("pgrep")
+        .args(args.iter().copied())
+        .start(
+            &format!("pgrep {}", args.join(" ")),
+            Mode::run(Class::Probe),
+        )
+        .map_err(|e| e.probe_reason("pgrep"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let pids: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
     let ids = pids

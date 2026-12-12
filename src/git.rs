@@ -4,12 +4,13 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use sha2::{Digest, Sha256};
 
 use crate::api::types::FileBody;
 use crate::error::Error;
+use crate::spawn::{Class, Mode, Spec};
 
 /// A full object id, 40 or 64 lowercase hex digits. Only parsing makes one, so no commit
 /// cm hands to Git can be read as an option, a range or a name.
@@ -83,11 +84,10 @@ const REMOVED: &[&str] = &[
 /// grafts and prints no hint about them.
 const NO_GRAFTS: &str = "/dev/null/grafts";
 
-/// Every Git cm starts: it reads the repository `-C` names, with its objects as stored
-/// (no replacement refs, no grafts), looks at the disk itself (no file-system monitor or
-/// untracked cache), and never waits on a prompt nobody can answer.
-pub fn command(dir: &Path) -> Command {
-    let mut command = Command::new("git");
+/// Git reads the repository `-C` names with its objects as stored (no replacement refs
+/// or grafts) and checks the disk itself (no file-system monitor or untracked cache).
+fn base_command(dir: &Path) -> Spec {
+    let mut command = Spec::new("git");
     for name in REMOVED {
         command.env_remove(name);
     }
@@ -106,18 +106,57 @@ pub fn command(dir: &Path) -> Command {
     command
 }
 
+/// Keep an explicit SSH choice from the environment or Git's effective configuration.
+/// On the default OpenSSH path, stop password, key passphrase and host-key questions.
+pub fn command(dir: &Path) -> Result<Spec, Error> {
+    let mut command = base_command(dir);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+        let args = ["config", "--get", "core.sshCommand"];
+        let configured = command
+            .clone()
+            // GIT_CONFIG only overrides the config subcommand's file.
+            .env_remove("GIT_CONFIG")
+            .args(args)
+            .start(&shown(dir, &args), Mode::run(Class::Local))?;
+        match configured.status.code() {
+            Some(0) => {}
+            Some(1) if configured.stderr.is_empty() => {
+                command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+            }
+            _ => return Err(failed(dir, &args, stderr(&configured))),
+        }
+    }
+    Ok(command)
+}
+
+/// Git reads the new destination's template configuration before opening the transport.
+/// Leave its SSH choice to Git, since a lookup in the parent cannot see that config.
+pub fn clone_command(parent: &Path) -> Spec {
+    let mut command = base_command(parent);
+    // Use Git's transport for local paths too, so attempts share no objects on disk.
+    command.args(["clone", "--no-local", "--"]);
+    command
+}
+
+fn shown(dir: &Path, args: &[&str]) -> String {
+    format!("git -C {} {}", dir.display(), args.join(" "))
+}
+
 fn failed(dir: &Path, args: &[&str], why: String) -> Error {
     Error::Tool {
-        command: format!("git -C {} {}", dir.display(), args.join(" ")),
+        command: shown(dir, args),
         why,
     }
 }
 
-fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
-    command(dir)
+fn run_class(dir: &Path, args: &[&str], class: Class) -> Result<Output, Error> {
+    Ok(command(dir)?
         .args(args)
-        .output()
-        .map_err(|e| failed(dir, args, e.to_string()))
+        .start(&shown(dir, args), Mode::run(class))?)
+}
+
+pub fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
+    run_class(dir, args, Class::Local)
 }
 
 fn stderr(out: &Output) -> String {
@@ -144,7 +183,7 @@ pub fn push_to(dir: &Path, url: &str, shown: &str, refspec: &str) -> Result<(), 
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
     let said = ["push", "--quiet", "--no-follow-tags", shown, refspec];
-    let out = command(dir)
+    let out = command(dir)?
         .env("GIT_CONFIG_COUNT", (first + 1).to_string())
         .env(
             format!("GIT_CONFIG_KEY_{first}"),
@@ -154,8 +193,7 @@ pub fn push_to(dir: &Path, url: &str, shown: &str, refspec: &str) -> Result<(), 
         .args(["-c", "remote.origin.pushurl=", "-c"])
         .arg(format!("remote.origin.pushurl={placeholder}"))
         .args(["push", "--quiet", "--no-follow-tags", "origin", refspec])
-        .output()
-        .map_err(|e| failed(dir, &said, e.to_string()))?;
+        .start(&self::shown(dir, &said), Mode::run(Class::Network))?;
     match out.status.success() {
         true => Ok(()),
         false => Err(failed(dir, &said, stderr(&out))),
@@ -174,7 +212,7 @@ pub enum Pushed {
 pub fn push_main(dir: &Path, commit: &Oid) -> Result<Pushed, Error> {
     let to = format!("{commit}:refs/heads/main");
     let args = ["push", "--porcelain", "--no-follow-tags", "origin", &to];
-    let out = run(dir, &args)?;
+    let out = run_class(dir, &args, Class::Network)?;
     let rejected = String::from_utf8_lossy(&out.stdout).lines().any(|line| {
         matches!(line.split('\t').collect::<Vec<_>>()[..],
             ["!", _, said] if said.starts_with("[rejected] "))
@@ -220,7 +258,10 @@ fn new_enough(said: &str) -> Result<(), Error> {
 
 /// `git -C <dir> <args>`, its standard output's bytes when it exits 0.
 pub fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
-    let out = run(dir, args)?;
+    checked_bytes(dir, args, run(dir, args)?)
+}
+
+fn checked_bytes(dir: &Path, args: &[&str], out: Output) -> Result<Vec<u8>, Error> {
     match out.status.success() {
         true => Ok(out.stdout),
         false => Err(failed(dir, args, stderr(&out))),
@@ -230,7 +271,11 @@ pub fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
 /// `git -C <dir> <args>`, its standard output when it exits 0: UTF-8, or an error that
 /// says it is not, and one final newline taken off.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, Error> {
-    let mut text = String::from_utf8(bytes(dir, args)?)
+    checked_text(dir, args, run(dir, args)?)
+}
+
+fn checked_text(dir: &Path, args: &[&str], out: Output) -> Result<String, Error> {
+    let mut text = String::from_utf8(checked_bytes(dir, args, out)?)
         .map_err(|_| failed(dir, args, "its output is not UTF-8".to_owned()))?;
     if text.ends_with('\n') {
         text.pop();
@@ -286,17 +331,15 @@ pub fn top(dir: &Path) -> Result<(), Error> {
 /// The commit `at` names in `dir`, by its full id.
 pub fn commit(dir: &Path, at: &str) -> Result<Oid, Error> {
     let none = || Error::Input(format!("{at} names no commit in {}", dir.display()));
-    let resolved = git(
-        dir,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &format!("{at}^{{commit}}"),
-        ],
-    )
-    .map_err(|_| none())?;
+    let args = [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &format!("{at}^{{commit}}"),
+    ];
+    let out = run(dir, &args)?;
+    let resolved = checked_text(dir, &args, out).map_err(|_| none())?;
     Oid::parse(&resolved).map_err(|_| none())
 }
 
@@ -305,21 +348,29 @@ pub fn head(dir: &Path) -> Result<Oid, Error> {
     commit(dir, "HEAD")
 }
 
-fn shallow(dir: &Path) -> Result<bool, Error> {
-    Ok(git(dir, &["rev-parse", "--is-shallow-repository"])? == "true")
-}
-
 /// The one fetch cm makes: `what` from `origin`, with no tags and no submodules, a shallow
 /// clone made whole. A clone still shallow after it is refused: its origin's history is
 /// cut too, and every history answer must come from a complete clone.
 pub fn fetch(dir: &Path, what: &str) -> Result<(), Error> {
+    fetch_with(dir, what, &|args, class| run_class(dir, args, class))
+}
+
+fn fetch_with(
+    dir: &Path,
+    what: &str,
+    run: &impl Fn(&[&str], Class) -> Result<Output, Error>,
+) -> Result<(), Error> {
+    let shallow = || -> Result<bool, Error> {
+        let args = ["rev-parse", "--is-shallow-repository"];
+        Ok(checked_text(dir, &args, run(&args, Class::Local)?)? == "true")
+    };
     let mut args = vec!["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"];
-    if shallow(dir)? {
+    if shallow()? {
         args.push("--unshallow");
     }
     args.extend(["origin", what]);
-    git(dir, &args)?;
-    match shallow(dir)? {
+    checked_bytes(dir, &args, run(&args, Class::Network)?)?;
+    match shallow()? {
         false => Ok(()),
         true => Err(Error::Input(format!(
             "{} is still shallow after fetching from origin, whose own history is cut: cm reads history only from a complete clone",
@@ -328,24 +379,40 @@ pub fn fetch(dir: &Path, what: &str) -> Result<(), Error> {
     }
 }
 
-/// A branch of `origin`, fetched now by its full name into a ref of this call's own, which
-/// nothing else writes, and that ref's commit, read by its exact name; then the ref is
-/// removed. Neither the clone's own refspec, a local branch or tag of a like name, another
-/// fetch in this worktree nor one in a linked worktree changes what is read. A fetch that
-/// cannot bring the branch, as when a complete clone may not take a shallow origin's
-/// history, makes no ref and is refused.
+/// Fetch a branch of origin into a private ref. Read that exact ref and clean it up
+/// even if Git failed after writing it. Keep the earliest failure.
 pub fn remote_tip(dir: &Path, branch: &str) -> Result<Oid, Error> {
+    remote_tip_with(dir, branch, |args, class| run_class(dir, args, class))
+}
+
+fn remote_tip_with(
+    dir: &Path,
+    branch: &str,
+    run: impl Fn(&[&str], Class) -> Result<Output, Error>,
+) -> Result<Oid, Error> {
     let name = crate::id::Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     let own = format!("refs/cm/tip/{name}");
-    fetch(dir, &format!("+refs/heads/{branch}:{own}"))?;
-    let read = git(dir, &["show-ref", "--verify", "--hash", &own]);
-    let _ = git(dir, &["update-ref", "-d", &own]);
-    let none = || {
-        Error::Input(format!(
-            "the fetch of origin's {branch} brought no commit: origin may be a shallow repository this complete clone cannot take history from; clone origin afresh"
-        ))
-    };
-    Oid::parse(&read.map_err(|_| none())?).map_err(|_| none())
+    let read = fetch_with(dir, &format!("+refs/heads/{branch}:{own}"), &run).and_then(|()| {
+        let args = ["show-ref", "--verify", "--hash", &own];
+        let out = run(&args, Class::Local)?;
+        let none = || {
+            Error::Input(format!(
+                "the fetch of origin's {branch} brought no commit: origin may be a shallow repository this complete clone cannot take history from; clone origin afresh"
+            ))
+        };
+        let text = checked_text(dir, &args, out).map_err(|_| none())?;
+        Oid::parse(&text).map_err(|_| none())
+    });
+    let args = ["update-ref", "-d", &own];
+    let removed = run(&args, Class::Local).and_then(|out| checked_bytes(dir, &args, out));
+    match (read, removed) {
+        (Err(first), Err(cleanup)) => {
+            eprintln!("cm: could not remove private fetch ref: {cleanup}");
+            Err(first)
+        }
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
+        (Ok(commit), Ok(_)) => Ok(commit),
+    }
 }
 
 /// The remote main's tip, by object id, fetched now. The only way cm learns it.
@@ -356,7 +423,8 @@ pub fn main_tip(dir: &Path) -> Result<Oid, Error> {
 /// Whether `origin` has the branch: `ls-remote` read for that full name exactly.
 pub fn remote_has(dir: &Path, branch: &str) -> Result<bool, Error> {
     let full = format!("refs/heads/{branch}");
-    let listed = git(dir, &["ls-remote", "origin", &full])?;
+    let args = ["ls-remote", "origin", &full];
+    let listed = checked_text(dir, &args, run_class(dir, &args, Class::Network)?)?;
     Ok(listed
         .lines()
         .any(|line| line.split_once('\t').is_some_and(|(_, name)| name == full)))
@@ -479,6 +547,8 @@ pub mod tests {
     use std::process::Command;
 
     use super::{Oid, commit, git, last_change, new_enough, registered, revision, version};
+
+    mod bounded;
 
     /// A repository with a bare `origin`, one file committed and pushed, and one commit
     /// that is not pushed. Returns the checkout and the two commits.

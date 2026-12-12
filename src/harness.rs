@@ -46,6 +46,10 @@ pub enum Ran {
 /// a person's lane) the group is killed; once the command ends, whatever remains of the group
 /// is killed too. Returns how it ended and step 6's usage: the last line it printed that is a
 /// JSON object with usage counts from `codex exec --json` or `claude -p --output-format json`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "spawn-supervised will move the harness launches"
+)]
 pub fn ran(
     dir: &Path,
     command: &[String],
