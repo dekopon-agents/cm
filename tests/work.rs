@@ -223,9 +223,9 @@ fn now() -> u64 {
 
 /// A submission, a worker that left its changes uncommitted, the packet on standard input, the
 /// output passed through and copied nowhere, the last usage line, and a process the command
-/// left behind killed with its group.
+/// left behind killed with its group, even when the worker exits 1.
 #[test]
-fn a_work_card_is_claimed_worked_and_submitted() {
+fn a_work_card_is_claimed_worked_and_submitted_after_exit_one() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
@@ -237,7 +237,8 @@ echo 'the card'"'"'s work' > src.txt
 echo '{"usage":{"input_tokens":9,"cached_input_tokens":9,"output_tokens":9}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":5,"cached_input_tokens":2,"output_tokens":3,"reasoning_output_tokens":1}}'
 echo 'not json'
-printf '{"summary":"Change src\\n\\nTested by hand."}' > .cm/result.json"#;
+printf '{"summary":"Change src\\n\\nTested by hand."}' > .cm/result.json
+exit 1"#;
     let out = run(
         (&api.url, &tokens),
         &work,
@@ -384,14 +385,15 @@ printf '{"ask":"What next?"}' > .cm/result.json"#;
     }
 }
 
-/// A work card's ask is filed with what the worker said, and its usage.
+/// A work card's ask and usage are filed even when a signal ends the command.
 #[test]
-fn an_ask_is_filed() {
+fn an_ask_is_filed_after_a_signal() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
     let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
     let script = r#"echo '{"usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":2}}'
-printf '{"ask":"which database?"}' > .cm/result.json"#;
+printf '{"ask":"which database?"}' > .cm/result.json
+kill -KILL "$$""#;
     let out = run((&api.url, &tokens), &work, "lane-a", &[], script, &[], None);
     assert!(out.status.success(), "{:?}", text(&out));
     let sent = results(&api);
@@ -401,46 +403,70 @@ printf '{"ask":"which database?"}' > .cm/result.json"#;
     assert_eq!(sent[0].json()["usage"]["output_tokens"], 2);
 }
 
-/// No result, a result its schema refuses, and a command that fails each give the claim back
-/// with what is known, after the reap path is deleted, and `cm work` succeeds; no usage is
-/// sent where the command printed none.
+/// A missing or invalid result gives the claim back with the command's exit and the result's
+/// problem, after cleanup. An earlier attempt's result has already been cleared.
 #[test]
-fn no_result_or_a_failing_command_gives_the_claim_back_after_the_cleanup() {
-    for (row, script, said) in [
-        ("no result", "true", "left no result"),
+fn no_usable_result_gives_the_claim_back_with_the_exit_and_result_problem() {
+    let mut wrong_reasons = Vec::new();
+    for (row, script, ended, said) in [
+        (
+            "no result after success",
+            "true",
+            "exit status: 0",
+            "left no result",
+        ),
+        (
+            "no result after failure",
+            "test ! -e .cm/result.json || exit 7; exit 1",
+            "exit status: 1",
+            "left no result",
+        ),
         (
             "a key the schema lacks",
             r#"printf '{"summary":"s","extra":1}' > .cm/result.json"#,
+            "exit status: 0",
             "does not match a work card's result",
         ),
         (
-            "another kind's result",
-            r#"printf '{"verdict":"accept","findings":[]}' > .cm/result.json"#,
+            "another kind's result after failure",
+            r#"printf '{"verdict":"accept","findings":[]}' > .cm/result.json; exit 1"#,
+            "exit status: 1",
             "does not match a work card's result",
         ),
         (
             "both of the pair",
             r#"printf '{"summary":"s","ask":"q"}' > .cm/result.json"#,
+            "exit status: 0",
             "sets both of summary and ask, or neither",
         ),
         (
             "adoption with an ask",
             r#"printf '{"ask":"q","adopt":["rule/r=rule.md"]}' > .cm/result.json"#,
+            "exit status: 0",
             "sets adopt with an ask",
         ),
         (
             "adoption of the wrong JSON type",
             r#"printf '{"summary":"s","adopt":[42]}' > .cm/result.json"#,
+            "exit status: 0",
             "does not match a work card's result",
         ),
         (
-            "a failing command",
-            r#"printf '{"summary":"s"}' > .cm/result.json; exit 3"#,
-            "the worker's command failed: exit status: 3",
+            "an interrupted write",
+            r#"printf '{"summary":' > .cm/result.json; kill -KILL "$$""#,
+            "signal: 9",
+            "does not match a work card's result",
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+        std::fs::write(work.join(".git/info/exclude"), "/.cm/\n").unwrap();
+        std::fs::create_dir(work.join(".cm")).unwrap();
+        std::fs::write(
+            work.join(".cm/result.json"),
+            r#"{"summary":"An earlier attempt"}"#,
+        )
+        .unwrap();
         let target = work.join("target");
         let gone = std::sync::Arc::new(std::sync::Mutex::new(None));
         let seen = gone.clone();
@@ -468,7 +494,11 @@ fn no_result_or_a_failing_command_gives_the_claim_back_after_the_cleanup() {
             "{row}"
         );
         let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
-        assert!(reason.contains(said), "{row}: {reason}");
+        if !reason.contains(ended) || !reason.contains(said) {
+            wrong_reasons.push(format!(
+                "{row}: expected {ended:?} and {said:?}, got {reason:?}"
+            ));
+        }
         assert!(sent[0].json().get("usage").is_none(), "{row}");
         assert_eq!(
             *gone.lock().unwrap(),
@@ -476,6 +506,7 @@ fn no_result_or_a_failing_command_gives_the_claim_back_after_the_cleanup() {
             "{row}: reaped after the report"
         );
     }
+    assert!(wrong_reasons.is_empty(), "{}", wrong_reasons.join("\n"));
 }
 
 /// A command still running with ten minutes of the lease left is killed with everything in its
@@ -511,22 +542,50 @@ fn a_command_that_outlives_its_lease_is_killed_with_its_group() {
         let sent = results(&api);
         assert_eq!(sent.len(), 1, "{row}");
         assert!(sent[0].path.ends_with("/release"), "{row}");
-        assert!(
-            sent[0].json()["reason"]
-                .as_str()
-                .unwrap()
-                .contains("ten minutes"),
-            "{row}"
-        );
+        let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
+        assert!(reason.contains("ten minutes"), "{row}: {reason}");
+        assert!(reason.contains("left no result"), "{row}: {reason}");
         if row == "in the group" {
             assert!(!still, "{row}: the group was not killed");
         }
     }
 }
 
-/// A gate card's `fix` verdict is posted, with its findings, and is a success.
+/// The cutoff kills a worker still running after it wrote a valid result. Its work is submitted
+/// in the time left on the lease.
 #[test]
-fn a_verdict_is_posted_and_a_fix_is_a_success() {
+fn a_summary_written_before_the_lease_cutoff_is_submitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let cutoff = now() + 5;
+    let lease = cutoff + 600;
+    let api = api(reply("work", "claim-1", &base, lease), |_, _| None);
+    let bin = forge(dir.path(), OPENS_ONE);
+    let script = r#"echo done > src.txt
+printf '{"summary":"Finish the work"}' > .cm/result.json
+exec sleep 60"#;
+    let start = std::time::Instant::now();
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        script,
+        &[],
+        Some(&bin),
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    assert!((cutoff..lease).contains(&now()));
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/result");
+    assert_eq!(sent[0].json()["kind"], "submission");
+}
+
+/// A gate card's `fix` verdict and findings are posted after exit 1.
+#[test]
+fn a_fix_verdict_is_posted_after_exit_one() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, judged) = scene(dir.path(), "review", FILES);
     let api = api(reply("review", "claim-1", &judged, FAR), |req, _| {
@@ -534,7 +593,8 @@ fn a_verdict_is_posted_and_a_fix_is_a_success() {
             .ends_with("/result")
             .then(|| (200, receipt("judged")))
     });
-    let script = r#"printf '{"verdict":"fix","findings":[{"row":"r1","text":"the test = missing"}]}' > .cm/result.json"#;
+    let script = r#"printf '{"verdict":"fix","findings":[{"row":"r1","text":"the test = missing"}]}' > .cm/result.json
+exit 1"#;
     let bin = dir.path().join("bin");
     log_grant_reads(dir.path(), &bin);
     let out = run(
@@ -550,6 +610,7 @@ fn a_verdict_is_posted_and_a_fix_is_a_success() {
     assert!(!dir.path().join("grant-read").exists());
     let sent = results(&api);
     assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/result");
     let body = sent[0].json();
     assert_eq!(
         (body["kind"].as_str(), body["verdict"].as_str()),
@@ -584,6 +645,23 @@ fn a_bug_cards_result_is_posted() {
     assert_eq!(body["kind"], "result");
     assert_eq!(body["revision"]["commit"], base.as_str());
     assert!(body.get("result").is_none(), "{body}");
+}
+
+#[test]
+fn a_bug_cards_resume_is_posted_after_exit_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "triage", FILES);
+    let api = api(reply("bug", "claim-1", &base, FAR), |_, _| None);
+    let script = r#"printf '{"result":"resume"}' > .cm/result.json; exit 1"#;
+    let out = run((&api.url, &tokens), &work, "triage", &[], script, &[], None);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/result");
+    let body = sent[0].json();
+    assert_eq!(body["kind"], "result");
+    assert_eq!(body["revision"]["commit"], base.as_str());
+    assert_eq!(body["result"], "resume");
 }
 
 /// A card that adopts a pull request is worked on its branch, and that pull request is the one
