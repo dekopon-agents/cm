@@ -3,6 +3,8 @@
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
+#[path = "run_loop/recovery.rs"]
+mod recovery;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -636,138 +638,487 @@ done
 }
 
 #[test]
-fn a_released_card_retries_from_its_published_branch_in_a_new_clone() {
-    for lose_reply in [false, true] {
+fn a_released_work_card_submits_both_changes_from_a_new_clone() {
+    for ending in [
+        FirstAttempt::Release,
+        FirstAttempt::Unpublished,
+        FirstAttempt::LostReleaseReply,
+    ] {
+        retry_work_card(ending);
+    }
+}
+
+#[test]
+fn a_work_retry_without_its_previous_clone_starts_at_origin() {
+    retry_work_card(FirstAttempt::Removed);
+}
+
+#[test]
+fn a_cut_work_card_retries_after_a_loop_restart_in_its_own_clone() {
+    for ending in [FirstAttempt::LeaseCut, FirstAttempt::StillRunning] {
+        retry_work_card(ending);
+    }
+}
+
+#[test]
+fn a_retry_refuses_divergent_origin_without_losing_either_attempts_work() {
+    retry_work_card(FirstAttempt::DivergentOrigin);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstAttempt {
+    Release,
+    Unpublished,
+    LostReleaseReply,
+    Removed,
+    LeaseCut,
+    StillRunning,
+    DivergentOrigin,
+}
+
+fn retry_work_card(ending: FirstAttempt) {
+    let rig = Rig::new();
+    let branch = "card/demo/card-1";
+    let lose_reply = ending == FirstAttempt::LostReleaseReply;
+    let remove_previous = ending == FirstAttempt::Removed;
+    let restart = matches!(ending, FirstAttempt::LeaseCut | FirstAttempt::StillRunning);
+    let publish = match ending {
+        FirstAttempt::Unpublished => String::new(),
+        _ => format!(
+            r#"
+git push -q origin HEAD:refs/heads/{branch}
+git rev-parse HEAD > "$HOME/published"
+"#
+        ),
+    };
+    tool(
+        &rig.path("bin"),
+        "gh",
+        r#"
+case "$1 $2" in
+"pr list") echo '[]' ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac
+"#,
+    );
+    let expect = if remove_previous {
+        r#"
+test "$(cat published-change)" = published
+test ! -e private-commit
+test ! -e "new file"
+test ! -e binary
+test -e source
+"#
+    } else {
+        r#"
+test "$(cat published-change)" = "first attempt edit"
+test "$(cat private-commit)" = private
+test -L "new file"
+test -f binary
+test ! -e source
+"#
+    };
+    let first_end = match ending {
+        FirstAttempt::LeaseCut => "touch \"$HOME/first-ready\"; sleep 30",
+        FirstAttempt::StillRunning => {
+            r#"
+touch "$HOME/first-ready"
+wait_for "$HOME/retry-head"
+echo 'old worker kept writing' > published-change
+touch "$HOME/old-wrote"
+"#
+        }
+        _ => "",
+    };
+    let after_retry = if ending == FirstAttempt::StillRunning {
+        r#"
+wait_for "$HOME/old-wrote"
+test "$(cat published-change)" = 'first attempt edit'
+"#
+    } else {
+        ""
+    };
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+set -eu
+test "$(git branch --show-current)" = {branch}
+wait_for() {{
+    i=0
+    while [ ! -f "$1" ] && [ "$i" -lt 300 ]; do
+        sleep .05
+        i=$((i + 1))
+    done
+    test -f "$1"
+}}
+if mkdir "$HOME/first-attempt" 2>/dev/null; then
+    echo published > published-change
+    echo private > private-commit
+    record() {{
+        git add "$1"
+        git commit -qm "$2"
+    }}
+    record published-change 'Publish the card branch'
+    {publish}
+    record private-commit 'Keep earlier work'
+    git rev-parse HEAD > "$HOME/first-head"
+    printf 'first attempt edit\n' > published-change
+    git rm -q source
+    ln -s private-commit "new file"
+    printf '\000\377\n' > binary
+    echo /ignored >> .git/info/exclude
+    touch ignored
+    {first_end}
+    exit 1
+fi
+{expect}
+test ! -e ignored
+test -z "$(git status --porcelain)"
+git rev-parse HEAD > "$HOME/retry-head"
+{after_retry}
+echo finished > finish
+printf '{{"summary":"Finish the work"}}' > .cm/result.json
+"#
+        ),
+    );
+    let trees = rig.path("trees/build");
+    let restarted = rig.path("home/restarted");
+    let work = rig.path("work");
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+    let releases = Cell::new(0);
+    let second_finished = Cell::new(false);
+    let (acked, release_ack) = mpsc::channel();
+    let api = StandIn::start_with(move |req, _| {
+        let starts = api.starts.borrow().get("build").map_or(0, BTreeSet::len);
+        let released = releases.get() >= if lose_reply { 2 } else { 1 };
+        let can_retry = match ending {
+            FirstAttempt::LeaseCut => restarted.exists() && released,
+            // The stand-in cuts the claim before its worker has stopped writing.
+            FirstAttempt::StillRunning => restarted.exists(),
+            _ => released,
+        };
+        if req.path == DEMAND && starts == 1 && can_retry {
+            // A release has made the card claimable even if its response never arrived.
+            return Reply::Answer(200, api.demand.to_string());
+        }
+        if req.path == DEMAND
+            && ending == FirstAttempt::DivergentOrigin
+            && starts == 2
+            && second_finished.get()
+        {
+            return Reply::Answer(200, api.demand.to_string());
+        }
+        if req.path.ends_with("/claim-card-1/release") {
+            let count = releases.get() + 1;
+            releases.set(count);
+            if remove_previous {
+                let started = api.starts.borrow();
+                fs::remove_dir_all(trees.join(started["build"].first().unwrap())).unwrap();
+            }
+            if ending == FirstAttempt::DivergentOrigin {
+                sh(&work, &["fetch", "-q", "origin", branch]);
+                sh(&work, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+                fs::write(work.join("remote-work"), "from another checkout\n").unwrap();
+                sh(&work, &["add", "remote-work"]);
+                sh(&work, &["commit", "-qm", "Advance the published branch"]);
+                sh(
+                    &work,
+                    &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+                );
+            }
+            if lose_reply && !second_finished.get() {
+                return Reply::Disconnect;
+            }
+            acked.send(()).unwrap();
+            let (status, body) = api.answer(req);
+            let mut body: Value = serde_json::from_str(&body).unwrap();
+            body["repeated"] = json!(count > 1);
+            return Reply::Answer(status, body.to_string());
+        }
+        if req.path.ends_with("/claims") {
+            let (_, body) = api.answer(req);
+            let mut claim: Value = serde_json::from_str(&body).unwrap();
+            if starts == 3 {
+                claim["claim"] = json!("third-claim");
+                claim["generation"] = json!(3);
+            } else if starts == 2 {
+                claim["claim"] = json!("second-claim");
+                claim["generation"] = json!(2);
+            } else if ending == FirstAttempt::LeaseCut {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                claim["lease_until"] = json!(now + 606);
+            }
+            return Reply::Answer(200, claim.to_string());
+        }
+        if req.path.ends_with("/second-claim/result")
+            || req.path.ends_with("/second-claim/release")
+            || req.path.ends_with("/third-claim/release")
+        {
+            second_finished.set(true);
+            let (kind, receipt) = if req.path.ends_with("/result") {
+                ("submitted", json!({"submission": 1}))
+            } else {
+                ("released", json!({}))
+            };
+            let mut receipt = receipt;
+            receipt["kind"] = json!(kind);
+            receipt["card"] = json!("card-1");
+            return Reply::Answer(
+                200,
+                json!({"repeated": false, "receipt": receipt, "opened": []}).to_string(),
+            );
+        }
+        api.answer(req).into()
+    });
+    let run = || {
+        let mut command = rig.cmd(&api);
+        command
+            .env("CM_PATIENCE_SECONDS", "45")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
+        rig.run_with(command, "1")
+    };
+    let runner = run();
+    let runner = if restart {
+        until(|| rig.path("home/first-ready").exists().then_some(()));
+        runner.stop();
+        fs::write(rig.path("home/restarted"), "").unwrap();
+        run()
+    } else {
+        runner
+    };
+    let result = until(|| {
+        requests(&api, "/second-claim/result")
+            .into_iter()
+            .chain(requests(&api, "/second-claim/release"))
+            .next()
+    });
+    let third = (ending == FirstAttempt::DivergentOrigin)
+        .then(|| calls(&api, "/third-claim/release", 1).remove(0));
+    runner.stop();
+    release_ack.recv_timeout(WAIT).unwrap();
+
+    let attempts = if third.is_some() { 3 } else { 2 };
+    assert_eq!(requests(&api, "/starts").len(), attempts);
+    let releases = requests(&api, "/claim-card-1/release");
+    if lose_reply {
+        assert!(releases.len() >= 3);
+    } else {
+        assert_eq!(releases.len(), 1);
+    }
+    let cause = if ending == FirstAttempt::LeaseCut {
+        "ten minutes"
+    } else {
+        "command failed"
+    };
+    assert!(
+        releases[0].json()["reason"]
+            .as_str()
+            .unwrap()
+            .contains(cause)
+    );
+    assert!(
+        releases
+            .iter()
+            .all(|request| request.body == releases[0].body)
+    );
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), attempts);
+    let tree = |claim: &Request| {
+        rig.path("trees/build")
+            .join(claim.json()["launch"].as_str().unwrap())
+    };
+    let old = tree(&claims[0]);
+    let new = tree(&claims[1]);
+    assert_ne!(old, new);
+    if let Some(third) = third {
+        assert!(result.path.ends_with("/release"));
+        for report in [result, third] {
+            assert!(
+                report.json()["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fast-forward"),
+                "{}",
+                report.body
+            );
+        }
+        assert!(!rig.path("home/retry-head").exists());
+        assert_eq!(sh(&old, &["show", "HEAD:private-commit"]), "private");
+        let third = tree(&claims[2]);
+        assert_ne!(third, old);
+        assert_ne!(third, new);
+        for clone in [&new, &third] {
+            assert_eq!(
+                sh(clone, &["show", "HEAD:published-change"]),
+                "first attempt edit"
+            );
+            assert!(!clone.join(".cm/claim.json").exists());
+        }
+        assert_eq!(
+            sh(
+                &rig.path("origin.git"),
+                &["show", &format!("{branch}:remote-work")]
+            ),
+            "from another checkout"
+        );
+        return;
+    }
+    assert!(
+        result.path.ends_with("/result"),
+        "retry released: {}",
+        result.body
+    );
+    let submitted = result.json();
+    let head = submitted["revision"]["head"].as_str().unwrap();
+    assert_eq!(sh(&new, &["branch", "--show-current"]), branch);
+    assert_eq!(
+        sh(&new, &["remote", "get-url", "origin"]),
+        rig.path("origin.git").to_str().unwrap()
+    );
+    assert!(!new.join(".git/objects/info/alternates").exists());
+    assert_eq!(sh(&new, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        sh(
+            &rig.path("origin.git"),
+            &["rev-parse", &format!("refs/heads/{branch}")]
+        ),
+        head
+    );
+    let retry_head = fs::read_to_string(rig.path("home/retry-head")).unwrap();
+    assert_eq!(sh(&new, &["rev-parse", "HEAD^"]), retry_head.trim());
+    if remove_previous {
+        assert!(!old.exists());
+        assert_eq!(
+            retry_head,
+            fs::read_to_string(rig.path("home/published")).unwrap()
+        );
+        assert_eq!(sh(&new, &["show", "HEAD:published-change"]), "published");
+    } else {
+        let first_head = fs::read_to_string(rig.path("home/first-head")).unwrap();
+        assert_eq!(sh(&old, &["rev-parse", "HEAD"]), first_head.trim());
+        assert_eq!(sh(&new, &["rev-parse", "HEAD^^"]), first_head.trim());
+        assert_eq!(
+            sh(&new, &["log", "-1", "--format=%s", "HEAD^"]),
+            "An earlier attempt was cut short; its changes, kept"
+        );
+        assert_eq!(sh(&old, &["show", "HEAD:published-change"]), "published");
+        let left = if ending == FirstAttempt::StillRunning {
+            "old worker kept writing\n"
+        } else {
+            "first attempt edit\n"
+        };
+        assert_eq!(
+            fs::read_to_string(old.join("published-change")).unwrap(),
+            left
+        );
+        assert_eq!(
+            sh(&new, &["show", "HEAD:published-change"]),
+            "first attempt edit"
+        );
+        assert_eq!(sh(&new, &["show", "HEAD:private-commit"]), "private");
+        assert_eq!(sh(&new, &["show", "HEAD:new file"]), "private-commit");
+        assert_eq!(fs::read(new.join("binary")).unwrap(), [0, 255, b'\n']);
+    }
+}
+
+#[test]
+fn review_bug_and_direct_work_retries_start_clean() {
+    for (kind, direct) in [("review", false), ("bug", false), ("work", true)] {
         let rig = Rig::new();
-        let branch = "card/demo/card-1";
+        if direct {
+            commit(&rig.path("work"), &[DIRECT_GRANT], "Allow direct work");
+            rig.lane_table(&[("build", "codex-exec", "model-a", "high")], &["build"]);
+        }
+        let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+        let (answer, route) = if kind == "review" {
+            (json!({"verdict": "accept", "findings": []}), "result")
+        } else {
+            (json!({"ask": "Clean retry"}), "asks")
+        };
+        let done = format!("/claim-retry/{route}");
         tool(
             &rig.path("bin"),
             "harness",
             &format!(
                 r#"
-test "$(git branch --show-current)" = {branch} || exit 2
+set -eu
+test -z "$(git branch --show-current)"
 if mkdir "$HOME/first-attempt" 2>/dev/null; then
-    echo published > published-change
-    echo private > private-commit
-    record() {{
-        git add "$1" && git -c user.name=t -c user.email=t@example.invalid commit -qm "$2"
-    }}
-    record published-change 'Publish the card branch' || exit 2
-    git push -q origin HEAD:refs/heads/{branch} || exit 2
-    record private-commit 'Keep earlier work' || exit 2
-    git rev-parse HEAD > first-head
-    printf 'first attempt edit\n' > published-change
+    echo leftover > source
+    touch untracked
     exit 1
 fi
-test "$(cat published-change)" = published || exit 2
-test ! -e private-commit || exit 2
-{HARNESS}
-"#
+test "$(git rev-parse HEAD)" = {}
+test "$(cat source)" = "from the origin"
+test ! -e untracked
+test -z "$(git status --porcelain)"
+printf '%s' '{answer}' > .cm/result.json
+"#,
+                api.base
             ),
         );
-        let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
-        let releases = Cell::new(0);
-        let second_finished = Cell::new(false);
-        let (acked, release_ack) = mpsc::channel();
-        let api = StandIn::start_with(move |req, _| {
+        let released = Cell::new(false);
+        let api = StandIn::start(move |req, _| {
             let starts = api.starts.borrow().get("build").map_or(0, BTreeSet::len);
-            if req.path == DEMAND && starts == 1 && releases.get() >= if lose_reply { 2 } else { 1 }
-            {
-                // The first release recorded the transition. With a lost reply, keep
-                // disconnecting its retries until the second harness has run.
-                return Reply::Answer(200, api.demand.to_string());
+            if req.path == DEMAND && starts == 1 && released.get() {
+                return (200, api.demand.to_string());
             }
-            if req.path.ends_with("/release") {
-                let count = releases.get() + 1;
-                releases.set(count);
-                if lose_reply && !second_finished.get() {
-                    return Reply::Disconnect;
-                }
-                acked.send(()).unwrap();
-                let (status, body) = api.answer(req);
-                let mut body: Value = serde_json::from_str(&body).unwrap();
-                body["repeated"] = json!(count > 1);
-                return Reply::Answer(status, body.to_string());
+            if req.path.ends_with("/claim-card-1/release") {
+                released.set(true);
             }
-            if req.path.ends_with("/claims") && starts == 2 {
-                let (_, body) = api.answer(req);
-                let mut claim: Value = serde_json::from_str(&body).unwrap();
-                claim["claim"] = json!("second-claim");
-                claim["generation"] = json!(2);
-                return Reply::Answer(200, claim.to_string());
-            }
-            if req.path.ends_with("/second-claim/asks") {
-                second_finished.set(true);
-                return Reply::Answer(
+            if req.path.ends_with("/claim-retry/result") {
+                return (
                     200,
-                    json!({
-                        "repeated": false,
-                        "receipt": {"kind": "asked", "card": "card-1", "bug": "bug-1"},
-                        "opened": []
-                    })
+                    json!({"repeated": false, "opened": [],
+                        "receipt": {"kind": "judged", "card": "card-1", "verdict": "accept"}})
                     .to_string(),
                 );
             }
-            api.answer(req).into()
+            if req.path.ends_with("/claims") {
+                let (_, body) = api.answer(req);
+                let mut claim: Value = serde_json::from_str(&body).unwrap();
+                claim["card_kind"] = json!(kind);
+                claim["generation"] = json!(starts);
+                if starts == 2 {
+                    claim["claim"] = json!("claim-retry");
+                }
+                if kind == "review" {
+                    claim["judges"] = json!({"kind": "commit", "commit": api.base});
+                } else if kind == "bug" {
+                    claim.as_object_mut().unwrap().remove("target");
+                }
+                return (200, claim.to_string());
+            }
+            api.answer(req)
         });
-        let mut command = rig.cmd(&api);
-        command.env("CM_PATIENCE_SECONDS", "45");
-        let runner = rig.run_with(command, "1");
-        calls(&api, "/second-claim/asks", 1);
+        let runner = rig.run(&api, "1");
+        let result = until(|| {
+            requests(&api, &done)
+                .into_iter()
+                .chain(requests(&api, "/claim-retry/release"))
+                .next()
+        });
         runner.stop();
-        release_ack.recv_timeout(WAIT).unwrap();
-
-        assert_eq!(requests(&api, "/starts").len(), 2);
-        let releases = requests(&api, "/release");
-        if lose_reply {
-            assert!(releases.len() >= 3);
-        } else {
-            assert_eq!(releases.len(), 1);
-        }
-        assert!(
-            releases[0].json()["reason"]
-                .as_str()
-                .unwrap()
-                .contains("command failed")
-        );
-        assert!(
-            releases
-                .iter()
-                .all(|request| request.body == releases[0].body)
-        );
+        assert!(result.path.ends_with(&done), "{kind}: {}", result.body);
         let claims = requests(&api, "/claims");
-        assert_eq!(claims.len(), 2);
-        let first = claims[0].json();
-        let second = claims[1].json();
-        assert_ne!(first["launch"], second["launch"]);
-        let old = rig.path(&format!(
-            "trees/build/{}",
-            first["launch"].as_str().unwrap()
-        ));
-        let new = rig.path(&format!(
-            "trees/build/{}",
-            second["launch"].as_str().unwrap()
-        ));
-        let published = sh(
-            &rig.path("origin.git"),
-            &["rev-parse", &format!("refs/heads/{branch}")],
-        );
-        for clone in [&old, &new] {
-            assert_eq!(sh(clone, &["branch", "--show-current"]), branch);
-        }
-        assert_eq!(sh(&new, &["rev-parse", "HEAD"]), published);
+        let launch = |index: usize| claims[index].json()["launch"].as_str().unwrap().to_owned();
+        assert_ne!(launch(0), launch(1));
+        let first = rig.path("trees/build").join(launch(0));
         assert_eq!(
-            sh(&old, &["rev-parse", "HEAD"]),
-            fs::read_to_string(old.join("first-head")).unwrap().trim()
+            fs::read_to_string(first.join("source")).unwrap(),
+            "leftover\n"
         );
-        assert_ne!(sh(&old, &["rev-parse", "HEAD"]), published);
-        assert_eq!(
-            fs::read_to_string(old.join("published-change")).unwrap(),
-            "first attempt edit\n"
-        );
-        assert_eq!(sh(&old, &["show", "HEAD:private-commit"]), "private");
-        assert!(!new.join("private-commit").exists());
-        rig.assert_worker(&claims[1], "build", "card-1", "model-a high", "none");
+        assert!(first.join("untracked").exists());
     }
 }
 

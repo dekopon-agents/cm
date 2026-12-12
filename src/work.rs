@@ -364,7 +364,7 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 }
 
 pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
-    take(ctx, args, Error::retried).await.map(drop)
+    take(ctx, args, &[], Error::retried).await.map(drop)
 }
 
 #[derive(Deserialize)]
@@ -416,7 +416,12 @@ fn direct_grant(dir: &Path, file: &ClaimFile, main: &Oid) -> Result<(), Error> {
 /// `.cm/` there, giving the claim back if it cannot. Prints what it claimed, or that it
 /// claimed nothing, and says whether it holds a claim. A give-back is kept on each failure
 /// `kept` names.
-async fn take(ctx: &Ctx, args: ClaimArgs, kept: fn(&Error) -> bool) -> Result<bool, Error> {
+async fn take(
+    ctx: &Ctx,
+    args: ClaimArgs,
+    attempt_roots: &[PathBuf],
+    kept: fn(&Error) -> bool,
+) -> Result<bool, Error> {
     let epoch = ctx.epoch()?;
     if let Some(dir) = &args.worktree {
         worktree::ready(dir, &args.reap)?;
@@ -531,7 +536,7 @@ async fn take(ctx: &Ctx, args: ClaimArgs, kept: fn(&Error) -> bool) -> Result<bo
                 direct_grant(dir, &file, &main)?;
             }
             if !laid {
-                worktree::check_out(dir, &file)?;
+                worktree::check_out(dir, &file, attempt_roots)?;
                 worktree::lay_out(dir, &file, packet)?;
             }
             Ok(())
@@ -1277,6 +1282,9 @@ pub struct Worker {
     /// .cm-direct.toml on origin/main.
     #[arg(long)]
     direct: bool,
+    /// Where the loop leaves its independent clones.
+    #[arg(long = "attempts-in", hide = true)]
+    attempt_roots: Vec<PathBuf>,
     /// The lane's harness, run in the worktree with the packet on its standard input. It
     /// leaves its result in `.cm/result.json`, as `.cm/result.schema.json` describes it.
     #[arg(last = true, required = true)]
@@ -1304,7 +1312,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         reap: worker.reap,
         direct: worker.direct,
     };
-    if !take(ctx, claim, Error::unfinal).await? {
+    if !take(ctx, claim, &worker.attempt_roots, Error::unfinal).await? {
         return Ok(());
     }
     let file = ClaimFile::held(&dir, &worker.launch)?;
