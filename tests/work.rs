@@ -2,6 +2,8 @@
 //! script), and `cm work --resend` against each answer the API can give.
 
 mod common;
+#[path = "work/operator.rs"]
+mod operator;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

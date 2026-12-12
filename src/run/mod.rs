@@ -6,6 +6,8 @@ mod gauge;
 mod repeat;
 mod ship;
 
+pub(crate) use repeat::{WorkerPlan, manual};
+
 use std::path::{Path, PathBuf};
 
 use crate::Ctx;
@@ -64,8 +66,10 @@ pub struct RunArgs {
     #[arg(long, requires = "loop")]
     settings: Option<PathBuf>,
     /// A checkout of the card's repository, where the ship script reads commits. Without it
-    /// the pass works no script lane.
-    #[arg(long, conflicts_with = "loop")]
+    /// the pass works no script lane. Also accepts --checkout.
+    #[arg(long, conflicts_with_all = ["loop", "checkout"])]
+    worktree: Option<PathBuf>,
+    #[arg(long, hide = true, conflicts_with = "loop")]
     checkout: Option<PathBuf>,
     /// Every duty but the script lanes, given a checkout or not.
     #[arg(long, conflicts_with = "loop")]
@@ -88,7 +92,7 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
         ctx,
         epoch,
         Mode::Once {
-            checkout: args.checkout.as_deref(),
+            checkout: args.worktree.as_deref().or(args.checkout.as_deref()),
             no_ship: args.no_ship,
         },
     )
@@ -214,7 +218,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             && !faulted.iter().any(|l| same(l, SHIP));
         match (no_ship, checkout, &demand, ship) {
             (true, _, _, _) => {}
-            (false, None, _, _) => println!("no --checkout: the pass works no script lane"),
+            (false, None, _, _) => println!("no --worktree: the pass works no script lane"),
             (false, Some(_), None, _) => {
                 fail("ship", unread(&"the demand could not be read".to_owned()))
             }

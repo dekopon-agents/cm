@@ -20,6 +20,7 @@ use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::tokens;
+use crate::worktree::Checkout;
 
 enum Interrupt {
     Listening(Signal),
@@ -259,6 +260,13 @@ impl Settings {
             .find_map(|(name, config)| same(name, lane).then_some(config))
     }
 
+    fn harness(&self, name: &str) -> Option<&[String]> {
+        self.harnesses
+            .get(name)
+            .filter(|args| args.first().is_some_and(|program| !program.is_empty()))
+            .map(Vec::as_slice)
+    }
+
     fn push_through(
         &self,
         table: &crate::lanes::Lanes,
@@ -363,6 +371,25 @@ struct Lane {
     profile: Option<String>,
 }
 
+impl Lane {
+    fn worktrees(&self) -> Option<&Path> {
+        self.worktrees
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+    }
+}
+
+fn origin(config: Option<&Lane>) -> Result<&str, &'static str> {
+    match config
+        .and_then(|c| c.origin.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        None => Err("no origin in settings"),
+        Some(origin) if absolute_or_remote(origin) => Ok(origin),
+        Some(_) => Err("origin must be an absolute path or a network address"),
+    }
+}
+
 fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
     crate::lanes::parse(&text, &path.display().to_string())
@@ -395,6 +422,108 @@ impl<'a> Profile<'a> {
     }
 }
 
+fn profile<'a>(harness: &str, config: Option<&'a Lane>) -> Result<Option<Profile<'a>>, Error> {
+    let name = config.and_then(|c| c.profile.as_deref());
+    match Account::for_harness(harness, name).map_err(|error| Error::Input(error.to_string()))? {
+        Account::Codex => Ok(None),
+        Account::Claude(name) => Profile::read(name).map(Some),
+    }
+}
+
+pub(crate) struct WorkerPlan {
+    pub(crate) dir: PathBuf,
+    pub(crate) origin: Option<String>,
+    pub(crate) command: Vec<String>,
+    pub(crate) profile: Option<PathBuf>,
+    pub(crate) adopts: bool,
+}
+
+/// Resolve only the defaults used by a manual worker. Its output stays on the terminal.
+pub(crate) fn manual(
+    lane: &Id,
+    launch: &Id,
+    table: &Path,
+    settings: Option<&Path>,
+    checkout: Checkout,
+    command: Vec<String>,
+) -> Result<WorkerPlan, Error> {
+    let table = read_lanes(table)?;
+    let (head, kit) = table
+        .body
+        .lanes
+        .iter()
+        .map(|row| match row {
+            types::LaneRow::ModelLane(row) => {
+                let kit = &row.kit;
+                (&row.lane, Some((&kit.harness, &kit.model, &kit.effort)))
+            }
+            types::LaneRow::PersonLane(row) => (
+                &row.lane,
+                row.kit
+                    .as_ref()
+                    .map(|kit| (&kit.harness, &kit.model, &kit.effort)),
+            ),
+            types::LaneRow::ScriptLane(row) => (
+                &row.lane,
+                row.kit
+                    .as_ref()
+                    .map(|kit| (&kit.harness, &kit.model, &kit.effort)),
+            ),
+        })
+        .find(|(head, _)| same(&head.name, lane.as_str()))
+        .ok_or_else(|| Error::UnknownWorkerLane(lane.clone()))?;
+    let settings = settings.map(read_settings).transpose()?;
+    let config = settings.as_ref().and_then(|s| s.lane(lane.as_str()));
+    let checkout = match (checkout, config.and_then(Lane::worktrees)) {
+        (Checkout::Default, Some(root)) => Checkout::find(Some(root.join(launch.as_str())))?,
+        (checkout, _) => checkout,
+    };
+    let (dir, origin) = match checkout {
+        Checkout::Existing(dir) => (Ok(dir), Ok(None)),
+        Checkout::Missing(dir) => (Ok(dir), origin(config).map(|url| Some(url.to_owned()))),
+        Checkout::Default => (
+            Err("no worktrees in settings. Give --worktree"),
+            origin(config).map(|url| Some(url.to_owned())),
+        ),
+    };
+    let (command, profile) = match (command.is_empty(), kit) {
+        (false, _) => (Ok(command), Ok(None)),
+        (true, Some((harness, model, effort))) => (
+            settings
+                .as_ref()
+                .and_then(|s| s.harness(harness))
+                .map(|args| args.iter().map(|arg| fill(arg, model, effort)).collect())
+                .ok_or_else(|| format!("harness {harness} has no command in settings")),
+            profile(harness, config).map(|profile| profile.map(|p| p.path)),
+        ),
+        (true, None) => (
+            Err("the lane has no harness. Give `-- <command>`".to_owned()),
+            Ok(None),
+        ),
+    };
+    match (dir, origin, command, profile) {
+        (Ok(dir), Ok(origin), Ok(command), Ok(profile)) => Ok(WorkerPlan {
+            dir,
+            origin,
+            command,
+            profile,
+            adopts: head.adopts,
+        }),
+        (dir, origin, command, profile) => Err(Error::WorkerSettings {
+            lane: lane.clone(),
+            problems: [
+                dir.err().map(str::to_owned),
+                origin.err().map(str::to_owned),
+                command.err(),
+                profile.err().map(|error| error.to_string()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        }),
+    }
+}
+
 struct Ready<'a> {
     origin: &'a str,
     worktrees: &'a Path,
@@ -417,38 +546,23 @@ impl<'a> Ready<'a> {
         let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
         let kit = &row.kit;
         let config = settings.lane(lane);
-        let command = settings
-            .harnesses
-            .get(&kit.harness)
-            .filter(|args| args.first().is_some_and(|program| !program.is_empty()));
-        let origin = config
-            .and_then(|c| c.origin.as_deref())
-            .filter(|s| !s.trim().is_empty());
-        let worktrees = config
-            .and_then(|c| c.worktrees.as_deref())
-            .filter(|p| !p.as_os_str().is_empty());
+        let command = settings.harness(&kit.harness);
+        let origin = origin(config);
+        let worktrees = config.and_then(Lane::worktrees);
         let logs = config
             .and_then(|c| c.logs.as_deref())
             .filter(|p| !p.as_os_str().is_empty());
-        let profile = config.and_then(|c| c.profile.as_deref());
-        let profile = Account::for_harness(&kit.harness, profile)
-            .map_err(|error| Error::Input(error.to_string()))
-            .and_then(|account| match account {
-                Account::Codex => Ok(None),
-                Account::Claude(name) => Profile::read(name).map(Some),
-            });
-        let origin = match origin {
-            None => Err("no origin in settings"),
-            Some(origin) if absolute_or_remote(origin) => Ok(origin),
-            Some(_) => Err("origin must be an absolute path or a network address"),
-        };
+        let profile = profile(&kit.harness, config);
         match (command, origin, worktrees, logs, profile) {
             (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile)) => Ok(Self {
                 origin,
                 worktrees,
                 logs,
                 profile,
-                command: args.iter().map(|arg| fill(arg, kit)).collect(),
+                command: args
+                    .iter()
+                    .map(|arg| fill(arg, &kit.model, &kit.effort))
+                    .collect(),
                 direct: row.lane.adopts,
             }),
             (command, origin, worktrees, logs, profile) => {
@@ -571,15 +685,15 @@ fn absolute_or_remote(origin: &str) -> bool {
             .is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && !path.is_empty())
 }
 
-fn fill(arg: &str, kit: &types::KitRow) -> String {
+fn fill(arg: &str, model: &str, effort: &str) -> String {
     let mut filled = String::with_capacity(arg.len());
     for part in arg.split_inclusive('}') {
         if let Some(prefix) = part.strip_suffix("{model}") {
             filled.push_str(prefix);
-            filled.push_str(&kit.model);
+            filled.push_str(model);
         } else if let Some(prefix) = part.strip_suffix("{effort}") {
             filled.push_str(prefix);
-            filled.push_str(&kit.effort);
+            filled.push_str(effort);
         } else {
             filled.push_str(part);
         }

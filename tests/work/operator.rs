@@ -1,0 +1,571 @@
+//! Operator shortcuts through the same API and worktree setup as a launched worker.
+
+use super::*;
+
+const ASK: &str = r#"#!/bin/sh
+set -eu
+cat > .cm/packet-seen
+printf '{"ask":"Human decision needed"}\n' > .cm/result.json
+"#;
+
+struct Operator {
+    dir: tempfile::TempDir,
+    work: PathBuf,
+    tokens: PathBuf,
+    base: String,
+}
+
+impl Operator {
+    fn new(adopts: bool, files: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "lane-a", files);
+        let fixture = Self {
+            dir,
+            work,
+            tokens,
+            base,
+        };
+        let config = fixture.path("config/cm");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "epoch = 'demo'\n").unwrap();
+        std::fs::write(
+            config.join("lanes.toml"),
+            format!(
+                r#"[files]
+"template/worker" = "recipes/worker.md"
+[[lanes]]
+worker = "model"
+kit = {{ harness = "codex-exec", model = "test-model", effort = "low", recipe = {{ template = "worker", rules = [], skills = [] }} }}
+limits = {{ capacity = 1, lease = 3600, attempts = 3 }}
+lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {adopts} }}
+"#
+            ),
+        )
+        .unwrap();
+        fixture.settings(r#"["harness"]"#);
+        tool(&fixture.path("bin"), "harness", ASK);
+        fixture
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn settings(&self, command: &str) {
+        std::fs::write(
+            self.path("config/cm/settings.toml"),
+            format!(
+                "[harnesses]\ncodex-exec = {command}\n\
+                 [lanes.lane-a]\norigin = {:?}\nworktrees = 'clones'\n",
+                self.path("origin.git"),
+            ),
+        )
+        .unwrap();
+    }
+
+    fn cmd(&self, api: &StandIn) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cm"));
+        cmd.current_dir(self.dir.path())
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", &self.tokens)
+            .env_remove("CM_EPOCH")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.path("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "commit.gpgsign")
+            .env("GIT_CONFIG_VALUE_0", "false");
+        cmd
+    }
+
+    fn work(&self, api: &StandIn) -> Command {
+        let mut cmd = self.cmd(api);
+        cmd.args(["work", "--lane", "lane-a"]);
+        cmd
+    }
+
+    fn claim(&self) -> Value {
+        reply("work", "claim-operator", &self.base, FAR)
+    }
+
+    fn clone_of(&self, start: &Request) -> PathBuf {
+        self.path("clones")
+            .join(start.json()["launch"].as_str().unwrap())
+    }
+}
+
+fn started(req: &Request) -> (u16, String) {
+    (
+        200,
+        json!({"lane": "lane-a", "launch": req.json()["launch"]}).to_string(),
+    )
+}
+
+fn work_api(claim: Value) -> StandIn {
+    api(claim, |req, _| {
+        req.path.ends_with("/starts").then(|| started(req))
+    })
+}
+
+fn demand(cards: &[&str]) -> String {
+    json!({"lanes": [{"lane": "lane-a", "claimable": cards, "starts_pending": 0,
+        "starts_unclaimed": 0, "capacity_left": 1}]})
+    .to_string()
+}
+
+#[test]
+fn lane_only_work_starts_and_claims_the_head_in_a_new_worktree() {
+    let op = Operator::new(false, FILES);
+    let tip = commit(&op.work, &[("new.txt", "main moved\n")], "Advance main");
+    let mut claim = op.claim();
+    claim["target"]["base"]["from"] = json!("preflight");
+    let api = work_api(claim);
+    let out = op.work(&api).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let seen = api.requests();
+    assert_eq!(seen.len(), 3);
+    let [start, claim, ask] = seen.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(start.path, "/v1/epochs/demo/lanes/lane-a/starts");
+    assert_eq!(claim.path, "/v1/epochs/demo/lanes/lane-a/claims");
+    assert!(start.header("authorization").is_some());
+    assert!(start.header("authorization") == claim.header("authorization"));
+    assert_eq!(claim.json()["launch"], start.json()["launch"]);
+    assert!(
+        claim.json()["card"].is_null(),
+        "the service chooses the head"
+    );
+    assert_eq!(claim.json()["base"], tip);
+    assert!(ask.path.ends_with("/claim-operator/asks"));
+    let work = op.clone_of(start);
+    assert_eq!(
+        sh(&work, &["remote", "get-url", "origin"]),
+        op.path("origin.git").to_str().unwrap()
+    );
+    assert_eq!(sh(&work, &["branch", "--show-current"]), "card/demo/card-1");
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
+    assert_eq!(
+        std::fs::read_to_string(work.join(".cm/packet-seen")).unwrap(),
+        "Do the work.\n"
+    );
+}
+
+#[test]
+fn manual_non_head_is_refused_with_both_cards_before_starting() {
+    let op = Operator::new(false, FILES);
+    token(&op.tokens, "demo", "run", None);
+    let api = StandIn::start(|_, _| (200, demand(&["card-1", "card-2"])));
+    let out = op.work(&api).args(["--card", "card-2"]).output().unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let (_, err) = text(&out);
+    assert!(err.contains("requested card card-2"), "{err}");
+    assert!(err.contains("lane lane-a serves card-1 first"), "{err}");
+    assert!(!op.path("clones").exists());
+    let seen = api.requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/v1/epochs/demo/demand");
+}
+
+#[test]
+fn an_adopting_lane_uses_the_pinned_base_and_submits_direct_without_the_flag() {
+    let op = Operator::new(true, FILES);
+    let granted = commit(&op.work, &[DIRECT_GRANT], "Grant direct commits");
+    let mut claim = op.claim();
+    claim["target"]["base"]["from"] = json!("preflight");
+    let api = work_api(claim);
+    tool(
+        &op.path("bin"),
+        "harness",
+        r#"#!/bin/sh
+set -eu
+test -z "$(git branch --show-current)"
+git rev-parse HEAD > .cm/worker-base
+printf 'Updated\n' > src.txt
+printf 'A rule\n' > recipe.md
+printf '{"summary":"Update files","adopt":["rule/example=recipe.md"]}\n' > .cm/result.json
+"#,
+    );
+    let work = op.path("nested/requested");
+    let out = op.work(&api).arg("--worktree").arg(&work).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(work.join(".cm/worker-base"))
+            .unwrap()
+            .trim(),
+        op.base
+    );
+    let pushed = origin_main(&op.work);
+    assert_eq!(sh(&work, &["rev-parse", &format!("{pushed}^")]), granted);
+    assert_eq!(sh(&work, &["branch", "--show-current"]), "");
+    assert!(sh(&work, &["branch", "--list", "card/*"]).is_empty());
+    let seen = api.requests();
+    let sent = seen.last().unwrap();
+    assert!(sent.path.ends_with("/result"));
+    assert!(
+        text(&out).0.contains("receipt.kind=submitted"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(sent.json()["revision"]["commit"], pushed);
+    assert_eq!(
+        sent.json()["adopts"][0]["reference"],
+        format!("cmrn::rule/example@{pushed}")
+    );
+}
+
+#[test]
+fn an_adopting_lane_releases_before_checkout_or_harness_when_it_cannot_land() {
+    for (files, pull, why) in [
+        (FILES.to_vec(), None, "has no file .cm-direct.toml"),
+        (
+            [FILES, &[(".cm-direct.toml", "repository = 'o/other'\n")]].concat(),
+            None,
+            "o/other",
+        ),
+        (
+            [FILES, &[DIRECT_GRANT]].concat(),
+            Some(7),
+            "pull request #7 requires branch work",
+        ),
+    ] {
+        let op = Operator::new(true, &files);
+        let mut claim = op.claim();
+        if let Some(pull) = pull {
+            claim["target"]["pull"] = json!(pull);
+        }
+        let api = work_api(claim);
+        let out = op.work(&api).output().unwrap();
+        assert!(!out.status.success(), "{:?}", text(&out));
+        let seen = api.requests();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].path.ends_with("/claim-operator/release"));
+        assert!(
+            seen[2].json()["reason"].as_str().unwrap().contains(why),
+            "{:?}",
+            text(&out)
+        );
+        let work = op.clone_of(&seen[0]);
+        assert!(
+            !work.join("src.txt").exists(),
+            "checkout populated the new clone"
+        );
+        assert!(!work.join(".cm").exists(), "setup reached packet layout");
+        assert!(sh(&work, &["branch", "--list", "card/*"]).is_empty());
+    }
+}
+
+#[test]
+fn a_direct_setup_reports_all_known_destination_conflicts() {
+    let op = Operator::new(true, FILES);
+    let other = op.path("other.git");
+    sh(
+        &op.work,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            other.to_str().unwrap(),
+        ],
+    );
+    let mut claim = op.claim();
+    claim["target"]["pull"] = json!(7);
+    let api = work_api(claim);
+    let out = op
+        .work(&api)
+        .arg("--worktree")
+        .arg(&op.work)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let sent = api.requests();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[2].path.ends_with("/release"));
+    let reason = sent[2].json()["reason"].as_str().unwrap().to_owned();
+    for cause in [
+        "has no file .cm-direct.toml",
+        "pull request #7",
+        "give origin one URL",
+    ] {
+        assert!(reason.contains(cause), "{reason}");
+    }
+    assert!(!op.work.join(".cm").exists());
+    assert_eq!(sh(&op.work, &["branch", "--show-current"]), "main");
+}
+
+#[test]
+fn configured_codex_exec_hands_cm_its_result_without_a_wrapper() {
+    for output_flags in [
+        "",
+        r#","--output-last-message=.cm/result.json","--output-schema=.cm/result.schema.json""#,
+    ] {
+        let op = Operator::new(false, FILES);
+        op.settings(&format!(
+            r#"["codex","exec","--model","{{model}}","--effort","{{effort}}"{output_flags},"-"]"#
+        ));
+        tool(
+            &op.path("bin"),
+            "codex",
+            r#"#!/bin/sh
+set -eu
+test "$1" = exec
+shift
+output=
+schema=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --output-last-message) test -z "$output"; output=$2; shift ;;
+    --output-last-message=*) test -z "$output"; output=$1; output=$(printf '%s' "$output" | cut -d= -f2-) ;;
+    --output-schema) test -z "$schema"; schema=$2; shift ;;
+    --output-schema=*) test -z "$schema"; schema=$1; schema=$(printf '%s' "$schema" | cut -d= -f2-) ;;
+    --model) test "$2" = test-model; shift ;;
+    --effort) test "$2" = low; shift ;;
+    -) test "$(cat)" = "Do the work." ;;
+    *) exit 2 ;;
+    esac
+    shift
+done
+test "$output" = .cm/result.json
+test "$schema" = .cm/result.schema.json && test -f "$schema"
+printf '{"ask":"Written by Codex"}\n' > "$output"
+"#,
+        );
+        let api = work_api(op.claim());
+        let out = op.work(&api).output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let seen = api.requests();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].path.ends_with("/asks"), "{:?}", text(&out));
+        assert_eq!(seen[2].json()["reason"], "Written by Codex");
+    }
+}
+
+#[test]
+fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() {
+    let op = Operator::new(false, FILES);
+    token(&op.tokens, "demo", "run", None);
+    let mut claim = op.claim();
+    claim["repeated"] = json!(true);
+    let api = StandIn::start(move |req, n| match n {
+        0 => (200, demand(&["card-1"])),
+        1 => started(req),
+        2 => (503, problem("store", "claim reply was lost")),
+        3 => (200, claim.to_string()),
+        _ => (200, receipt("asked")),
+    });
+    let out = op
+        .work(&api)
+        .args(["--card", "card-1"])
+        .env("CM_PATIENCE_SECONDS", "0")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let seen = api.requests();
+    assert_eq!(seen.len(), 3, "{:?}", text(&out));
+    let start = &seen[1];
+    let launch = start.json()["launch"].as_str().unwrap().to_owned();
+    let work = op.clone_of(start);
+    assert!(work.join(".git").is_dir());
+    assert!(!work.join("src.txt").exists());
+    assert!(text(&out).1.contains(&launch));
+    let tip = commit(&op.work, &[("new.txt", "main moved\n")], "Advance main");
+    let out = op
+        .work(&api)
+        .args(["--launch", &launch, "--card", "card-1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let seen = api.requests();
+    assert_eq!(seen.len(), 5);
+    assert_eq!(seen[2].path, seen[3].path);
+    assert_eq!(seen[2].json()["launch"], seen[3].json()["launch"]);
+    assert_eq!(seen[2].json()["card"], seen[3].json()["card"]);
+    assert_eq!(seen[2].json()["base"], op.base);
+    assert_eq!(seen[3].json()["base"], tip);
+    assert!(seen[4].path.ends_with("/asks"));
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
+}
+
+#[test]
+fn a_lost_start_reply_reuses_the_launch_and_an_idle_lane_runs_no_harness() {
+    let op = Operator::new(false, FILES);
+    let api = StandIn::start(|req, n| match n {
+        0 => (503, problem("store", "start reply was lost")),
+        1 => started(req),
+        _ => (409, problem("nothing_claimable", "the lane is idle")),
+    });
+    let out = op
+        .work(&api)
+        .env("CM_PATIENCE_SECONDS", "5")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).0.contains("nothing claimable"));
+    let seen = api.requests();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[0].path.ends_with("/starts"));
+    assert_eq!(seen[0].path, seen[1].path);
+    assert_eq!(seen[0].json(), seen[1].json());
+    assert!(seen[2].path.ends_with("/claims"));
+    assert_eq!(seen[2].json()["launch"], seen[0].json()["launch"]);
+    assert!(!op.clone_of(&seen[0]).join(".cm").exists());
+}
+
+#[test]
+fn a_recorded_branch_checkout_is_refused_if_it_now_needs_direct_commits() {
+    let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
+    let mut claim = op.claim();
+    claim["repeated"] = json!(true);
+    let api = work_api(claim);
+    let out = op
+        .cmd(&api)
+        .args([
+            "claim",
+            "--launch",
+            "recorded",
+            "--lane",
+            "lane-a",
+            "--card",
+            "card-1",
+            "--worktree",
+        ])
+        .arg(&op.work)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let out = op
+        .work(&api)
+        .args(["--launch", "recorded", "--worktree"])
+        .arg(&op.work)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("this launch has a branch checkout"));
+    assert!(!op.work.join(".cm/packet-seen").exists());
+    let seen = api.requests();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[2].path.ends_with("/release"));
+}
+
+#[test]
+fn invalid_runner_settings_and_failed_clone_leave_no_start() {
+    let op = Operator::new(false, FILES);
+    let api = work_api(op.claim());
+    let settings = op.path("config/cm/settings.toml");
+    std::fs::write(&settings, "").unwrap();
+    let out = op.work(&api).output().unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let err = text(&out).1;
+    for missing in ["no worktrees", "no origin", "has no command"] {
+        assert!(err.contains(missing), "{err}");
+    }
+    op.settings(r#"["harness"]"#);
+    let invalid = std::fs::read_to_string(&settings)
+        .unwrap()
+        .replace("origin.git", "missing.git");
+    std::fs::write(&settings, invalid).unwrap();
+    let work = op.path("worktree");
+    let out = op.work(&api).arg("--worktree").arg(&work).output().unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("missing.git"));
+    assert!(!work.exists());
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn epoch_precedence_is_flag_environment_config_and_reports_keep_the_claim_epoch() {
+    let op = Operator::new(false, FILES);
+    for epoch in ["demo", "from-env", "from-flag"] {
+        token(&op.tokens, epoch, "run", None);
+    }
+    let api = StandIn::start(|_, _| (200, demand(&[])));
+    for (environment, flag, epoch) in [
+        (None, None, "demo"),
+        (Some("from-env"), None, "from-env"),
+        (Some("from-env"), Some("from-flag"), "from-flag"),
+    ] {
+        let mut command = op.cmd(&api);
+        if let Some(environment) = environment {
+            command.env("CM_EPOCH", environment);
+        }
+        if let Some(flag) = flag {
+            command.args(["--epoch", flag]);
+        }
+        let out = command.arg("demand").output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(
+            api.requests().last().unwrap().path,
+            format!("/v1/epochs/{epoch}/demand")
+        );
+    }
+
+    let api = work_api(op.claim());
+    let out = op
+        .cmd(&api)
+        .args([
+            "claim",
+            "--launch",
+            "recorded",
+            "--lane",
+            "lane-a",
+            "--card",
+            "card-1",
+            "--worktree",
+        ])
+        .arg(&op.work)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let out = op
+        .cmd(&api)
+        .env("CM_EPOCH", "from-env")
+        .args([
+            "ask",
+            "--launch",
+            "recorded",
+            "--reason",
+            "A decision is needed",
+            "--worktree",
+        ])
+        .arg(&op.work)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        api.requests()[1].path,
+        "/v1/epochs/demo/claims/claim-operator/asks"
+    );
+    let out = op
+        .cmd(&api)
+        .args([
+            "--epoch",
+            "from-flag",
+            "ask",
+            "--launch",
+            "recorded",
+            "--reason",
+            "A decision is needed",
+            "--worktree",
+        ])
+        .arg(&op.work)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text(&out)
+            .1
+            .contains("the worktree's claim is in epoch demo")
+    );
+    assert_eq!(api.requests().len(), 2);
+}

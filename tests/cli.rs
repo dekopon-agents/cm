@@ -115,8 +115,20 @@ fn a_refusal_names_its_code_and_a_missing_token_names_its_file() {
 fn a_command_on_a_route_with_no_epoch_still_needs_one() {
     let api = StandIn::start(|_, _| (200, "{}".to_owned()));
     let dir = tempfile::tempdir().unwrap();
-    let out = cm(&api.url, dir.path(), &["copy"]);
-    assert!(text(&out).1.contains("--epoch is needed"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("CM_EPOCH")
+        .arg("copy")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text(&out)
+            .1
+            .contains("--epoch, CM_EPOCH or an epoch in the user's cm config")
+    );
     assert!(api.requests().is_empty());
 }
 
