@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use super::gauge::{Account, Gate, Permission, ResetTime};
-use super::{Mode, wanted};
+use super::gauge::{Account, AccountError, Gate, Permission, ResetTime};
+use super::{Mode, RUN_WORKER_LAUNCH, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -20,6 +20,7 @@ use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::tokens;
+use crate::worktree::Checkout;
 
 enum Interrupt {
     Listening(Signal),
@@ -259,6 +260,13 @@ impl Settings {
             .find_map(|(name, config)| same(name, lane).then_some(config))
     }
 
+    fn harness(&self, name: &str) -> Option<&[String]> {
+        self.harnesses
+            .get(name)
+            .filter(|args| args.first().is_some_and(|program| !program.is_empty()))
+            .map(Vec::as_slice)
+    }
+
     fn push_through(
         &self,
         table: &crate::lanes::Lanes,
@@ -363,7 +371,26 @@ struct Lane {
     profile: Option<String>,
 }
 
-fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
+impl Lane {
+    fn worktrees(&self) -> Option<&Path> {
+        self.worktrees
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+    }
+}
+
+fn origin(config: Option<&Lane>) -> Result<&str, &'static str> {
+    match config
+        .and_then(|c| c.origin.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        None => Err("no origin in settings"),
+        Some(origin) if absolute_or_remote(origin) => Ok(origin),
+        Some(_) => Err("origin must be an absolute path or a network address"),
+    }
+}
+
+pub(crate) fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
     crate::lanes::parse(&text, &path.display().to_string())
 }
@@ -373,13 +400,13 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
     toml::from_str(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
 }
 
-struct Profile<'a> {
-    name: &'a str,
+struct Profile {
+    name: String,
     path: PathBuf,
 }
 
-impl<'a> Profile<'a> {
-    fn read(name: &'a str) -> Result<Self, Error> {
+impl Profile {
+    fn read(name: &str) -> Result<Self, Error> {
         let home = std::env::var_os("HOME")
             .ok_or_else(|| Error::Input("HOME is needed to find the Claude profile".to_owned()))?;
         let path = PathBuf::from(home).join(format!(".claude-{name}"));
@@ -391,7 +418,269 @@ impl<'a> Profile<'a> {
                 path.display()
             )));
         }
-        Ok(Self { name, path })
+        Ok(Self {
+            name: name.to_owned(),
+            path,
+        })
+    }
+}
+
+fn profile(account: Account<'_>) -> Result<Option<Profile>, Error> {
+    match account {
+        Account::Codex => Ok(None),
+        Account::Claude(name) => Profile::read(name).map(Some),
+    }
+}
+
+fn account_for(profile: Option<&Profile>) -> Account<'_> {
+    profile.map_or(Account::Codex, |profile| Account::Claude(&profile.name))
+}
+
+pub(crate) struct WorkerPlan {
+    pub(crate) dir: PathBuf,
+    pub(crate) origin: Option<String>,
+    pub(crate) command: Vec<String>,
+    pub(crate) adopts: bool,
+    profile: Option<Profile>,
+    start: ManualStart,
+}
+
+enum ManualStart {
+    Unmetered,
+    Metered { until: Option<ResetTime> },
+}
+
+impl WorkerPlan {
+    pub(crate) fn explicit(dir: PathBuf, command: Vec<String>) -> Self {
+        Self {
+            dir,
+            origin: None,
+            command,
+            adopts: false,
+            profile: None,
+            start: ManualStart::Unmetered,
+        }
+    }
+
+    pub(crate) fn profile_dir(&self) -> Option<&Path> {
+        self.profile.as_ref().map(|profile| profile.path.as_path())
+    }
+
+    pub(crate) async fn start_gate(&self) -> Option<WorkerGate<'_>> {
+        let ManualStart::Metered { until } = &self.start else {
+            return None;
+        };
+        let account = account_for(self.profile.as_ref());
+        let gate = Gate::read_for("cm work", account, self.profile_dir()).await;
+        Some(WorkerGate {
+            account,
+            until: until.as_ref(),
+            gate,
+        })
+    }
+}
+
+pub(crate) struct WorkerGate<'a> {
+    account: Account<'a>,
+    until: Option<&'a ResetTime>,
+    gate: Gate,
+}
+
+impl<'a> WorkerGate<'a> {
+    pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<impl FnOnce() + 'a>, Error> {
+        let account = self.account;
+        match self.gate.permission(
+            account,
+            self.until,
+            tokens::now(),
+            std::iter::once(lane.as_str()),
+        ) {
+            Permission::Start => Ok(None),
+            Permission::PushThrough(until) => Ok(Some(move || self.gate.announce(account, until))),
+            Permission::Hold => Err(Error::WorkerStartHeld {
+                lane: lane.clone(),
+                account: account.to_string(),
+            }),
+        }
+    }
+}
+
+/// A recognizable model CLI must use the provider whose weekly gauge authorizes the start.
+fn command_account(command: &[String], account: Option<Account<'_>>) -> Result<(), String> {
+    match command
+        .first()
+        .and_then(|arg| Path::new(arg).file_name())
+        .and_then(|name| name.to_str())
+    {
+        Some(provider @ ("codex" | "claude"))
+            if account.map(Account::provider) != Some(provider) =>
+        {
+            let account = account.map_or_else(
+                || "no model account".to_owned(),
+                |account| account.to_string(),
+            );
+            Err(format!(
+                "command runs {provider}, but the lane has {account}"
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) enum WorkerSettings {
+    Unused,
+    Required(PathBuf),
+    Default(PathBuf),
+}
+
+impl WorkerSettings {
+    pub(crate) fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Unused => None,
+            Self::Required(path) | Self::Default(path) => Some(path),
+        }
+    }
+
+    fn read(&self) -> Result<Option<Settings>, Error> {
+        match self {
+            Self::Unused => Ok(None),
+            Self::Required(path) => read_settings(path).map(Some),
+            Self::Default(path) => match read_settings(path) {
+                Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(None)
+                }
+                result => result.map(Some),
+            },
+        }
+    }
+}
+
+/// Resolve only the defaults used by a manual worker. Its output stays on the terminal.
+pub(crate) fn manual(
+    lane: &Id,
+    launch: &Id,
+    table: &crate::lanes::Lanes,
+    settings: &WorkerSettings,
+    checkout: Checkout,
+    command: Vec<String>,
+    new_start: bool,
+) -> Result<WorkerPlan, Error> {
+    let (head, kit, model_lane) = table
+        .body
+        .lanes
+        .iter()
+        .map(|row| match row {
+            types::LaneRow::ModelLane(row) => {
+                let kit = &row.kit;
+                (
+                    &row.lane,
+                    Some((&kit.harness, &kit.model, &kit.effort)),
+                    true,
+                )
+            }
+            types::LaneRow::PersonLane(row) => (
+                &row.lane,
+                row.kit
+                    .as_ref()
+                    .map(|kit| (&kit.harness, &kit.model, &kit.effort)),
+                false,
+            ),
+            types::LaneRow::ScriptLane(row) => (
+                &row.lane,
+                row.kit
+                    .as_ref()
+                    .map(|kit| (&kit.harness, &kit.model, &kit.effort)),
+                false,
+            ),
+        })
+        .find(|(head, _, _)| same(&head.name, lane.as_str()))
+        .ok_or_else(|| Error::UnknownWorkerLane(lane.clone()))?;
+    let runner = settings.read()?;
+    let config = runner.as_ref().and_then(|s| s.lane(lane.as_str()));
+    let checkout = match (checkout, config.and_then(Lane::worktrees)) {
+        (Checkout::Default, Some(root)) => Checkout::find(Some(root.join(launch.as_str())))?,
+        (checkout, _) => checkout,
+    };
+    let (dir, origin) = match checkout {
+        Checkout::Existing(dir) => (Ok(dir), Ok(None)),
+        Checkout::Missing(dir) => (Ok(dir), origin(config).map(|url| Some(url.to_owned()))),
+        Checkout::Default => (
+            Err("no worktrees in settings. Give --worktree"),
+            origin(config).map(|url| Some(url.to_owned())),
+        ),
+    };
+    let configured_command = command.is_empty();
+    let command = match (configured_command, kit) {
+        (false, _) => Ok(command),
+        (true, Some((harness, model, effort))) => runner
+            .as_ref()
+            .and_then(|s| s.harness(harness))
+            .map(|args| args.iter().map(|arg| fill(arg, model, effort)).collect())
+            .ok_or_else(|| format!("harness {harness} has no command in settings")),
+        (true, None) => Err("the lane has no harness. Give `-- <command>`".to_owned()),
+    };
+    let profile_name = config.and_then(|lane| lane.profile.as_deref());
+    let account = match kit {
+        Some((harness, ..))
+            if new_start
+                || configured_command
+                || (harness == "claude-print" && profile_name.is_some()) =>
+        {
+            match Account::for_harness(harness, profile_name) {
+                Err(AccountError::UnsupportedHarness(_)) if !model_lane && !configured_command => {
+                    Ok(None)
+                }
+                account => account.map(Some),
+            }
+        }
+        _ => Ok(None),
+    };
+    let metered = new_start && !matches!(account, Ok(None));
+    let command = command.and_then(|command| {
+        if new_start && let Ok(account) = &account {
+            command_account(&command, *account)?;
+        }
+        Ok(command)
+    });
+    let profile = match account {
+        Ok(Some(account)) => profile(account).map_err(|error| error.to_string()),
+        Ok(None) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    };
+    let push_through = match (metered, &runner, settings.path()) {
+        (true, Some(runner), Some(path)) => runner
+            .push_through(table)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        _ => Ok(BTreeMap::new()),
+    };
+    match (dir, origin, command, profile, push_through) {
+        (Ok(dir), Ok(origin), Ok(command), Ok(profile), Ok(mut push_through)) => Ok(WorkerPlan {
+            dir,
+            origin,
+            command,
+            adopts: head.adopts,
+            start: if metered {
+                ManualStart::Metered {
+                    until: push_through.remove(&account_for(profile.as_ref()).to_string()),
+                }
+            } else {
+                ManualStart::Unmetered
+            },
+            profile,
+        }),
+        (dir, origin, command, profile, push_through) => Err(Error::WorkerSettings {
+            lane: lane.clone(),
+            problems: [
+                dir.err().map(str::to_owned),
+                origin.err().map(str::to_owned),
+                command.err(),
+                profile.err(),
+                push_through.err(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        }),
     }
 }
 
@@ -399,7 +688,7 @@ struct Ready<'a> {
     origin: &'a str,
     worktrees: &'a Path,
     logs: &'a Path,
-    profile: Option<Profile<'a>>,
+    profile: Option<Profile>,
     command: Vec<String>,
     direct: bool,
 }
@@ -417,38 +706,28 @@ impl<'a> Ready<'a> {
         let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
         let kit = &row.kit;
         let config = settings.lane(lane);
-        let command = settings
-            .harnesses
-            .get(&kit.harness)
-            .filter(|args| args.first().is_some_and(|program| !program.is_empty()));
-        let origin = config
-            .and_then(|c| c.origin.as_deref())
-            .filter(|s| !s.trim().is_empty());
-        let worktrees = config
-            .and_then(|c| c.worktrees.as_deref())
-            .filter(|p| !p.as_os_str().is_empty());
+        let command = settings.harness(&kit.harness);
+        let origin = origin(config);
+        let worktrees = config.and_then(Lane::worktrees);
         let logs = config
             .and_then(|c| c.logs.as_deref())
             .filter(|p| !p.as_os_str().is_empty());
-        let profile = config.and_then(|c| c.profile.as_deref());
-        let profile = Account::for_harness(&kit.harness, profile)
-            .map_err(|error| Error::Input(error.to_string()))
-            .and_then(|account| match account {
-                Account::Codex => Ok(None),
-                Account::Claude(name) => Profile::read(name).map(Some),
-            });
-        let origin = match origin {
-            None => Err("no origin in settings"),
-            Some(origin) if absolute_or_remote(origin) => Ok(origin),
-            Some(_) => Err("origin must be an absolute path or a network address"),
-        };
+        let profile = Account::for_harness(
+            &kit.harness,
+            config.and_then(|lane| lane.profile.as_deref()),
+        )
+        .map_err(|error| Error::Input(error.to_string()))
+        .and_then(profile);
         match (command, origin, worktrees, logs, profile) {
             (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile)) => Ok(Self {
                 origin,
                 worktrees,
                 logs,
                 profile,
-                command: args.iter().map(|arg| fill(arg, kit)).collect(),
+                command: args
+                    .iter()
+                    .map(|arg| fill(arg, &kit.model, &kit.effort))
+                    .collect(),
                 direct: row.lane.adopts,
             }),
             (command, origin, worktrees, logs, profile) => {
@@ -475,10 +754,7 @@ impl<'a> Ready<'a> {
     }
 
     fn account(&self) -> Account<'_> {
-        match &self.profile {
-            Some(profile) => Account::Claude(profile.name),
-            None => Account::Codex,
-        }
+        account_for(self.profile.as_ref())
     }
 
     fn spawn(
@@ -539,6 +815,7 @@ impl<'a> Ready<'a> {
             ])
             .args(&self.command)
             .current_dir(clone)
+            .env(RUN_WORKER_LAUNCH, launch.as_str())
             .env("CM_TOKEN_DIR", tokens)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -571,15 +848,15 @@ fn absolute_or_remote(origin: &str) -> bool {
             .is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && !path.is_empty())
 }
 
-fn fill(arg: &str, kit: &types::KitRow) -> String {
+fn fill(arg: &str, model: &str, effort: &str) -> String {
     let mut filled = String::with_capacity(arg.len());
     for part in arg.split_inclusive('}') {
         if let Some(prefix) = part.strip_suffix("{model}") {
             filled.push_str(prefix);
-            filled.push_str(&kit.model);
+            filled.push_str(model);
         } else if let Some(prefix) = part.strip_suffix("{effort}") {
             filled.push_str(prefix);
-            filled.push_str(&kit.effort);
+            filled.push_str(effort);
         } else {
             filled.push_str(part);
         }
@@ -631,7 +908,7 @@ async fn start(
     let clone = ready.worktrees.join(launch.as_str());
     let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
     ready.spawn(epoch, lane, card, launch, &clone)?;
-    let profile = ready.profile.as_ref().map(|profile| profile.name);
+    let profile = ready.profile.as_ref().map(|profile| profile.name.as_str());
     let clone = clone.display().to_string();
     ctx.show(
         &serde_json::json!({"lane": lane, "launch": launch, "card": card, "profile": profile, "clone": clone}),

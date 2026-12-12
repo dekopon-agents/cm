@@ -23,7 +23,7 @@ use crate::id::Id;
 pub const CLAIM: &str = ".cm/claim.json";
 pub const UNSENT: &str = ".cm/unsent.json";
 pub const PACKET: &str = ".cm/packet.md";
-const SCHEMA: &str = ".cm/result.schema.json";
+pub(crate) const SCHEMA: &str = ".cm/result.schema.json";
 pub const RESULT: &str = ".cm/result.json";
 
 /// The claim a worktree holds: what cm itself knows (the epoch, lane and launch, the reap
@@ -37,9 +37,9 @@ pub struct ClaimFile {
     pub lane: Id,
     pub launch: Id,
     pub reap: Vec<String>,
-    /// Main's tip as cm fetched it for the claim: where a direct work card and a bug card are
-    /// put, and what a commit named for a work card must be beyond. Never a preflight's base;
-    /// on a repeated work claim, its client base, which is the tip its first request sent.
+    /// The floor a named work commit must be beyond. For manual direct work this is main
+    /// as fetched before the harness starts, regardless of the checkout pin. Otherwise it
+    /// is the tip fetched for the claim, or the original client base on a repeated claim.
     pub tip: Oid,
     pub direct: bool,
     pub card: String,
@@ -140,7 +140,7 @@ impl ClaimFile {
 }
 
 /// The commit the target's work starts from, whether a preflight read it or a client gave it.
-fn based(target: &Target) -> Result<Oid, Error> {
+pub(crate) fn based(target: &Target) -> Result<Oid, Error> {
     let commit = match target.base.as_ref().ok_or(Error::BadReply {
         operation: "claim",
         why: "the claim's target names no base".to_owned(),
@@ -200,10 +200,87 @@ pub fn waiting(dir: &Path) -> Result<(), Error> {
 
 /// Before anything is claimed: the worktree is a checkout's top, no report is waiting to
 /// be sent, and every reap path meets the rules.
-pub fn ready(dir: &Path, reap: &[String]) -> Result<(), Error> {
+pub fn ready(dir: &Path, reap: &[String], worker: bool) -> Result<bool, Error> {
     crate::git::top(dir)?;
     waiting(dir)?;
-    reap.iter().try_for_each(|path| reapable(dir, path))
+    let pending = worker && pending_checkout(dir)?;
+    if !pending {
+        reap.iter().try_for_each(|path| reapable(dir, path))?;
+    }
+    Ok(pending)
+}
+
+pub(crate) enum Checkout {
+    Default,
+    Existing(PathBuf),
+    Missing(PathBuf),
+}
+
+impl Checkout {
+    pub(crate) fn find(dir: Option<PathBuf>) -> Result<Self, Error> {
+        let Some(dir) = dir else {
+            return Ok(Self::Default);
+        };
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => Ok(Self::Existing(dir)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::Missing(dir)),
+            Err(error) => Err(Error::io(&dir, error)),
+        }
+    }
+
+    pub(crate) fn needs_origin(&self) -> bool {
+        matches!(self, Self::Missing(_) | Self::Default)
+    }
+}
+
+const PENDING_CHECKOUT: &str = "cm.pendingCheckout";
+
+/// Clone only into a new folder. Git records that it has yet to populate the checkout so
+/// a resumed launch can finish setup without mistaking the empty index for local edits.
+pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<(), Error> {
+    let dir = std::path::absolute(dir).map_err(|error| Error::io(dir, error))?;
+    let parent = dir
+        .parent()
+        .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
+    std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+    std::fs::create_dir(&dir).map_err(|error| Error::io(&dir, error))?;
+    let failed = |why| Error::Tool {
+        command: format!("git clone into {}", dir.display()),
+        why,
+    };
+    let cloned = crate::git::command(parent)
+        .args(["clone", "--no-local", "--no-checkout", "--config"])
+        .arg(format!("{PENDING_CHECKOUT}=true"))
+        .args(["--", origin])
+        .arg(&dir)
+        .output()
+        .map_err(|error| failed(error.to_string()))
+        .and_then(|out| {
+            if out.status.success() {
+                return Ok(());
+            }
+            let why = String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .replace(origin, &uncredentialed(origin));
+            Err(failed(format!("{}: {why}", out.status)))
+        });
+    if cloned.is_err()
+        && let Err(error) = std::fs::remove_dir(&dir)
+    {
+        eprintln!("cm: {}", Error::io(&dir, error));
+    }
+    cloned
+}
+
+fn pending_checkout(dir: &Path) -> Result<bool, Error> {
+    holds(
+        dir,
+        &["config", "--local", "--get", PENDING_CHECKOUT, "^true$"],
+    )
+}
+
+pub(crate) fn finished_checkout(dir: &Path) -> Result<(), Error> {
+    git(dir, &["config", "--local", "--unset", PENDING_CHECKOUT]).map(drop)
 }
 
 /// Whether the worktree differs from `HEAD`. An unresolved conflict is refused, and so is
@@ -348,8 +425,30 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// stashed under a name holding the ended claim's card, so none is carried into this card's
 /// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
 /// the claim back, and the folder waits for a person to clean it.
-pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
-    let place = file.place()?;
+pub fn check_out(
+    dir: &Path,
+    file: &ClaimFile,
+    pending: bool,
+    direct_base: Option<Oid>,
+) -> Result<(), Error> {
+    let place = match direct_base {
+        Some(commit) => Place::Detached {
+            commit,
+            scratch: false,
+        },
+        None => file.place()?,
+    };
+    if pending {
+        let commit = match &place {
+            Place::Branch(target) => based(target)?,
+            Place::Detached { commit, .. } => commit.clone(),
+        };
+        fetched(dir, &commit)?;
+        detach(dir, &commit, false)?;
+        if matches!(place, Place::Detached { .. }) {
+            return Ok(());
+        }
+    }
     let scratch = matches!(place, Place::Detached { scratch: true, .. });
     for (mark, is_ref, _, end) in IN_PROGRESS {
         if !scratch && marked(dir, mark, *is_ref)?.is_some() {
@@ -423,7 +522,7 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
 }
 
 /// `commit`, fetched from origin by its id, and read back as that commit.
-fn fetched(dir: &Path, commit: &Oid) -> Result<Oid, Error> {
+pub(crate) fn fetched(dir: &Path, commit: &Oid) -> Result<Oid, Error> {
     crate::git::fetch(dir, commit.as_str())?;
     let peeled = crate::git::commit(dir, commit.as_str())?;
     match peeled == *commit {

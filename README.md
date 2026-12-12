@@ -8,13 +8,42 @@ are minted locally from an Ed25519 key (`cm key new`, `cm token mint`, `cm token
 on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`. `cm upgrade` puts
 the release the API asks for in place of this binary, after checking its sha256 file.
 
+The epoch comes from `--epoch`, then `CM_EPOCH`, then `epoch` in the user's
+`~/.config/cm/config.toml` (or `$XDG_CONFIG_HOME/cm/config.toml`). Worktree reports use
+the epoch recorded with the claim when `--epoch` is omitted.
+
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
 `main` merges through a merge queue.
+
+## Manual work
+
+`cm work --lane <name>` starts a launch with the lane's work token and claims its head. Use a
+runner lane table and settings file. Place them beside `config.toml` as `lanes.toml` and
+`settings.toml`, set `lanes` and `settings` paths in `config.toml`, or pass `--lanes` and
+`--settings`. Relative config paths start at the config directory.
+
+The worktree defaults to `<worktrees>/<launch>`. A missing folder, including one named by
+`--worktree`, is cloned from the lane's configured origin. The claim determines its checkout.
+An adopting lane requires a matching direct grant on fetched `origin/main` before its work
+harness starts. Before a new named manual launch and after a named manual claim is refused
+as unclaimable, cm uses the run token to check demand. If the lane serves another card first,
+cm names both cards. To retry a recorded launch, use the command printed when cm began
+recording the start.
+
+New model starts use the lane account's weekly gauge and `push_through` settings. If the
+configured command or override invokes `codex` or `claude`, it must match the lane account's
+provider. Work on a recorded launch does not check the weekly gauge again.
+
+A command after `--` overrides the configured harness. Harnesses read the packet from stdin.
+For a `codex exec` command without an explicit last-message option, cm sets
+`--output-last-message .cm/result.json` and supplies `.cm/result.schema.json` if the command
+does not already specify a schema. An explicit last-message option or a wrapper can continue
+to arrange for the result to appear in `.cm/result.json`.
 
 ## Runner
 
 `cm run --once` prints model lane start counts, files faults and stalls, and checks the daily
-copy. Add `--checkout <dir>` to work the ship lane.
+copy. Add `--worktree <dir>` to work the ship lane. `--checkout` is an alias.
 
 Start the runner with
 `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.

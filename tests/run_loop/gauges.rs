@@ -1007,6 +1007,34 @@ fi
 }
 
 #[test]
+fn a_loop_worker_keeps_its_explicit_lane_when_operator_defaults_differ() {
+    let rig = Rig::new();
+    let config = rig.path("operator-config");
+    create(&config.join("cm"));
+    let table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    assert!(table.contains("adopts = false"));
+    fs::write(
+        config.join("cm/lanes.toml"),
+        table.replace("adopts = false", "adopts = true"),
+    )
+    .unwrap();
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let mut command = rig.cmd(&api);
+    command.env("XDG_CONFIG_HOME", config);
+    let runner = rig.run_with(command, "60");
+    let report = until(|| {
+        api.requests()
+            .into_iter()
+            .find(|req| req.path.ends_with("/asks") || req.path.ends_with("/release"))
+    });
+    runner.stop();
+    assert!(report.path.ends_with("/asks"), "{:?}", report.json());
+    let claims = requests(&api, "/claims");
+    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
+    assert_eq!(rig.gauge_calls(), [CODEX_ARGS]);
+}
+
+#[test]
 fn once_prints_counts_without_reading_a_weekly_gauge() {
     let rig = Rig::new();
     rig.gauge("codex", 99.0, None);

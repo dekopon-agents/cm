@@ -1,6 +1,5 @@
-//! What `cm work` does with the worker's command, which it knows nothing about: runs it with
-//! the packet, keeps the usage it printed, and reads the result it left in `.cm/`, as the
-//! schema laid out beside the packet describes it.
+//! Runs the worker with the packet, keeps its usage, and reads the result from `.cm/`.
+//! For Codex exec, cm can supply the result path and schema as command-line options.
 
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -13,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
 use crate::error::Error;
-use crate::worktree::{PACKET, RESULT};
+use crate::worktree::{PACKET, RESULT, SCHEMA};
 
 /// How much of the lease is left when the command is killed: enough to report.
 const LEFT: u64 = 10 * 60;
@@ -49,6 +48,7 @@ pub enum Ran {
 pub fn ran(
     dir: &Path,
     command: &[String],
+    profile: Option<&Path>,
     lease_until: Option<u64>,
 ) -> Result<(Ran, Option<Usage>), Error> {
     let [program, args @ ..] = command else {
@@ -71,8 +71,35 @@ pub fn ran(
     // The group lives while this is open: every way out of here closes it.
     let hold = watch.stdin.take();
     let group = i32::try_from(watch.id()).map_err(|e| Error::Input(e.to_string()))?;
-    let mut child = Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    if let Some(profile) = profile {
+        command.env("CLAUDE_CONFIG_DIR", profile);
+    }
+    match args {
+        [exec, options @ ..]
+            if exec == "exec" && Path::new(program).file_name().is_some_and(|p| p == "codex") =>
+        {
+            let options_only = || options.iter().take_while(|arg| *arg != "--");
+            command.arg(exec);
+            if !options_only().any(|arg| {
+                arg.starts_with("-o")
+                    || arg == "--output-last-message"
+                    || arg.starts_with("--output-last-message=")
+            }) {
+                command.args(["--output-last-message", RESULT]);
+                if !options_only()
+                    .any(|arg| arg == "--output-schema" || arg.starts_with("--output-schema="))
+                {
+                    command.args(["--output-schema", SCHEMA]);
+                }
+            }
+            command.args(options);
+        }
+        _ => {
+            command.args(args);
+        }
+    }
+    let mut child = command
         .current_dir(dir)
         .process_group(group)
         .stdin(Stdio::piped())
