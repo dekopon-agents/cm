@@ -5,6 +5,8 @@
 //! One folder holds one lane's newest claim, in `.cm/claim.json`. A report given a
 //! `--launch` that file was not written for does nothing.
 
+mod retry;
+
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
@@ -243,7 +245,13 @@ fn dirty(dir: &Path) -> Result<bool, Error> {
             hidden.join(", ")
         )));
     }
-    let status = ["status", "--porcelain", "-z", "--untracked-files=all"];
+    let status = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+    ];
     Ok(!crate::git::bytes(dir, &status)?.is_empty())
 }
 
@@ -348,8 +356,11 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// stashed under a name holding the ended claim's card, so none is carried into this card's
 /// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
 /// the claim back, and the folder waits for a person to clean it.
-pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
+pub fn check_out(dir: &Path, file: &ClaimFile, attempt_roots: &[PathBuf]) -> Result<(), Error> {
     let place = file.place()?;
+    if let Place::Branch(target) = &place {
+        retry::keep(dir, file, target, attempt_roots)?;
+    }
     let scratch = matches!(place, Place::Detached { scratch: true, .. });
     for (mark, is_ref, _, end) in IN_PROGRESS {
         if !scratch && marked(dir, mark, *is_ref)?.is_some() {

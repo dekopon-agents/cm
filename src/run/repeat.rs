@@ -398,6 +398,7 @@ impl<'a> Profile<'a> {
 struct Ready<'a> {
     origin: &'a str,
     worktrees: &'a Path,
+    attempt_roots: BTreeSet<&'a Path>,
     logs: &'a Path,
     profile: Option<Profile<'a>>,
     command: Vec<String>,
@@ -446,6 +447,12 @@ impl<'a> Ready<'a> {
             (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile)) => Ok(Self {
                 origin,
                 worktrees,
+                attempt_roots: settings
+                    .lanes
+                    .values()
+                    .filter_map(|lane| lane.worktrees.as_deref())
+                    .filter(|root| !root.as_os_str().is_empty())
+                    .collect(),
                 logs,
                 profile,
                 command: args.iter().map(|arg| fill(arg, kit)).collect(),
@@ -524,6 +531,11 @@ impl<'a> Ready<'a> {
         command.args(["--epoch", epoch.as_str(), "work"]);
         if self.direct {
             command.arg("--direct");
+        } else {
+            for root in &self.attempt_roots {
+                let path = std::path::absolute(root).map_err(|e| Error::io(root, e))?;
+                command.arg("--attempts-in").arg(path);
+            }
         }
         command
             .arg("--worktree")
