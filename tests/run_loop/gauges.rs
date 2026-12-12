@@ -380,6 +380,38 @@ fn malformed_push_through_entries_refuse_all_starts_by_name() {
 }
 
 #[test]
+fn rejected_entries_keep_the_reasons_lanes_have_no_account() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("reserved", "claude-print", "model-b", "high"),
+        ("unconfigured", "claude-print", "model-b", "high"),
+        ("unsupported", "claude-cli", "model-b", "high"),
+    ]);
+    let until = stamp(wall_seconds() + 7200);
+    rig.settings(
+        &(entry("claude:memory", &until)
+            + &default_harnesses()
+            + &rig.lane_settings("build", "")
+            + &rig.lane_settings("reserved", r#"profile = "memory""#)),
+    );
+    let api = rig.basic(vec![lane_demand("build", 1)]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    for detail in [
+        r#"push_through entry 1 ("claude:memory"): no lane in the lane table has account"#,
+        r#"reserved: refused Claude profile "memory""#,
+        "unconfigured: no Claude profile in settings",
+        "unsupported: unsupported harness claude-cli",
+    ] {
+        assert!(stderr.contains(detail), "{detail}: {stderr}");
+    }
+    assert!(start_lanes(&api).is_empty());
+    assert!(rig.gauge_calls().is_empty());
+}
+
+#[test]
 fn crossing_the_reset_during_a_start_holds_the_remaining_lanes_and_runs_other_duties() {
     crossing_boundary(false);
 }
@@ -643,16 +675,45 @@ fn a_held_account_leaves_its_running_worker_to_finish() {
     let rig = Rig::new();
     fs::write(rig.path("home/hold-worker"), b"").unwrap();
     let worker = rig.path("home/let-worker-finish");
+    let next_read = rig.path("home/second-gauge-ready");
+    let updated = rig.path("home/gauge-updated");
+    // Block the gauge so the stand-in API can still answer the worker's claim.
+    tool(
+        &rig.path("bin"),
+        "codexbar",
+        &format!(
+            r#"if [ -f "$HOME/gauge-calls" ]; then
+    touch "$HOME/second-gauge-ready"
+    i=0
+    while [ ! -f "$HOME/gauge-updated" ] && [ "$i" -lt 600 ]; do
+        sleep .05
+        i=$((i + 1))
+    done
+    [ -f "$HOME/gauge-updated" ] || exit 1
+fi
+{CODEXBAR}"#
+        ),
+    );
     let mut api = rig.basic(vec![lane_demand("build", 2)]);
     api.demand["lanes"][0]["capacity_left"] = json!(1);
     api.copy_age = None;
-    let api = api.serve();
-    let runner = rig.run(&api, "2");
+    let demands = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            demands.set(demands.get() + 1);
+            if demands.get() > 2 {
+                return (200, json!({"lanes": []}).to_string());
+            }
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
     let claim = calls(&api, "/claims", 1).remove(0).json();
     let launch = claim["launch"].as_str().unwrap();
     let ready = rig.path(&format!("trees/build/{launch}/worker-ready"));
-    until(|| ready.exists().then_some(()));
+    until(|| (next_read.exists() && ready.exists()).then_some(()));
     rig.gauge("codex", 95.0, None);
+    fs::write(updated, b"").unwrap();
     calls(&api, "/v1/copies", 2);
     let stderr = text(&runner.stop()).1;
     let finished_on_its_own = requests(&api, "/asks");
@@ -661,7 +722,10 @@ fn a_held_account_leaves_its_running_worker_to_finish() {
     assert!(finished_on_its_own.is_empty());
     assert_eq!(start_lanes(&api), ["build"]);
     assert_eq!(requests(&api, "/claims").len(), 1);
-    assert_eq!(hold_lines(&stderr, "codex").len(), 1, "{stderr}");
+    let held = hold_lines(&stderr, "codex");
+    assert_eq!(held.len(), 1, "{stderr}");
+    assert!(held[0].contains("95% weekly"), "{stderr}");
+    assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
     assert!(requests(&api, "/release").is_empty());
 }
 

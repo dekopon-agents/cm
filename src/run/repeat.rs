@@ -240,25 +240,33 @@ impl Settings {
         &self,
         table: &crate::lanes::Lanes,
     ) -> Result<BTreeMap<String, ResetTime>, Error> {
-        let accounts: BTreeSet<_> = table
-            .body
-            .lanes
-            .iter()
-            .filter_map(|row| {
-                let (lane, harness) = match row {
-                    types::LaneRow::ModelLane(row) => (&row.lane.name, &row.kit.harness),
-                    types::LaneRow::PersonLane(row) => (&row.lane.name, &row.kit.as_ref()?.harness),
-                    types::LaneRow::ScriptLane(row) => (&row.lane.name, &row.kit.as_ref()?.harness),
-                };
-                let profile = self.lane(lane).and_then(|config| config.profile.as_deref());
-                match Account::for_harness(harness, profile) {
-                    Ok(account) => Some(account.to_string()),
-                    // These lanes have no account. Ready reports the reason if a start is wanted.
-                    Err(_) => None,
-                }
-            })
-            .collect();
         let mut entries = BTreeMap::new();
+        if self.push_through.is_empty() {
+            return Ok(entries);
+        }
+        let mut accounts = BTreeSet::new();
+        let mut unassigned = Vec::new();
+        for row in &table.body.lanes {
+            let (lane, harness) = match row {
+                types::LaneRow::ModelLane(row) => (&row.lane.name, Some(&row.kit.harness)),
+                types::LaneRow::PersonLane(row) => {
+                    (&row.lane.name, row.kit.as_ref().map(|kit| &kit.harness))
+                }
+                types::LaneRow::ScriptLane(row) => {
+                    (&row.lane.name, row.kit.as_ref().map(|kit| &kit.harness))
+                }
+            };
+            let Some(harness) = harness else {
+                continue;
+            };
+            let profile = self.lane(lane).and_then(|config| config.profile.as_deref());
+            match Account::for_harness(harness, profile) {
+                Ok(account) => {
+                    accounts.insert(account.to_string());
+                }
+                Err(error) => unassigned.push((lane, error)),
+            }
+        }
         let mut seen = BTreeSet::new();
         let mut problems = Vec::new();
         for (index, entry) in self.push_through.iter().enumerate() {
@@ -312,6 +320,12 @@ impl Settings {
         if problems.is_empty() {
             Ok(entries)
         } else {
+            // Refusing the settings skips Ready, which normally explains these lane errors.
+            problems.extend(
+                unassigned
+                    .into_iter()
+                    .map(|(lane, error)| format!("{lane}: {error}")),
+            );
             Err(Error::Input(problems.join(". ")))
         }
     }
