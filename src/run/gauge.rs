@@ -244,7 +244,13 @@ impl fmt::Display for ReadError {
             Self::Spawn(error) => write!(f, "could not run codexbar: {error}"),
             Self::Io(error) => write!(f, "could not read codexbar: {error}"),
             Self::Exit(status) => write!(f, "codexbar exited with {status}"),
-            Self::Json(error) => write!(f, "invalid codexbar JSON: {error}"),
+            Self::Json(error) => write!(
+                f,
+                "invalid codexbar JSON ({:?}) at line {}, column {}",
+                error.classify(),
+                error.line(),
+                error.column()
+            ),
             Self::MissingPercentage => f.write_str("no number at usage.secondary.usedPercent"),
             Self::Deadline => write!(
                 f,
@@ -257,18 +263,12 @@ impl fmt::Display for ReadError {
 
 struct Failure {
     why: ReadError,
-    stderr: Vec<u8>,
     cleanup: Vec<io::Error>,
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} (stderr {:?})",
-            self.why,
-            String::from_utf8_lossy(&self.stderr).trim()
-        )?;
+        self.why.fmt(f)?;
         for error in &self.cleanup {
             write!(f, ". Could not clean up codexbar ({error})")?;
         }
@@ -299,13 +299,17 @@ async fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
     let end = tokio::time::Instant::now() + DEADLINE;
     let mut child = command.spawn().map_err(|error| Failure {
         why: ReadError::Spawn(error),
-        stderr: Vec::new(),
         cleanup: Vec::new(),
     })?;
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut stdout = Vec::new();
     let output = async {
         if let (Some(mut out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) {
-            tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))?;
+            // Drain both pipes, but provider diagnostics can echo arbitrary input.
+            let mut sink = tokio::io::sink();
+            tokio::try_join!(
+                out.read_to_end(&mut stdout),
+                tokio::io::copy(&mut err, &mut sink)
+            )?;
         }
         // Keep the leader's PID reserved until both pipes close. At the deadline the
         // leader may have exited while another member of the group still holds a pipe.
@@ -321,11 +325,7 @@ async fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
         Ok(status) => (Err(ReadError::Exit(status)), Vec::new()),
         Err(error) => (Err(error), stop_group(&mut child).await),
     };
-    reading.map_err(|why| Failure {
-        why,
-        stderr,
-        cleanup,
-    })
+    reading.map_err(|why| Failure { why, cleanup })
 }
 
 async fn stop_group(child: &mut Child) -> Vec<io::Error> {
@@ -369,7 +369,29 @@ enum State {
 
 impl Gate {
     pub(super) async fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
+        let (provider, source) = match account {
+            Account::Codex => ("codex", "auto"),
+            Account::Claude(_) => ("claude", "cli"),
+        };
         let reading = read(profile_dir).await;
+        let (used_percent, reset, reason) = match &reading {
+            Ok(value) => (
+                Some(value.used),
+                value.reset.as_ref().ok().map(tracing::field::display),
+                value.reset.as_ref().err().map(|error| error.to_string()),
+            ),
+            Err(error) => (None, None, Some(error.to_string())),
+        };
+        tracing::debug!(
+            account = account.to_string(),
+            program = "codexbar",
+            provider,
+            source,
+            used_percent,
+            reset,
+            reason,
+            "weekly gauge read"
+        );
         Self(
             if reading
                 .as_ref()
@@ -395,6 +417,7 @@ impl Gate {
         until: Option<&'a ResetTime>,
         now: u64,
         lanes: impl Iterator<Item = &'a str>,
+        pass_span: &tracing::Span,
     ) -> Permission<'a> {
         let reading = match &self.0 {
             State::BelowCeiling => return Permission::Start,
@@ -408,29 +431,44 @@ impl Gate {
         let refusal = match until {
             Some(until) => match check(until, reset, now) {
                 Ok(()) => return Permission::PushThrough(until),
-                Err(reason) => format!(". push_through until {until} refused ({reason})"),
+                Err(reason) => Some(reason.to_string()),
             },
-            None => String::new(),
+            None => None,
         };
-        let usage = match reading {
-            Ok(value) => match &value.reset {
-                Ok(reset) => format!("{}% weekly, reset {reset}", value.used),
-                Err(_) => format!("{}% weekly", value.used),
-            },
-            Err(error) => format!("weekly gauge unread: {error}"),
+        let (reason, used_percent, resets_at, read_failure) = match reading {
+            Ok(value) => (
+                "weekly ceiling",
+                Some(value.used),
+                value.reset.as_ref().ok().map(tracing::field::display),
+                None,
+            ),
+            Err(error) => ("weekly gauge unread", None, None, Some(error.to_string())),
         };
-        let lanes = lanes.collect::<Vec<_>>().join(", ");
-        let ceiling = account.ceiling();
-        eprintln!("cm run: {account} held ({usage}, ceiling {ceiling}%), lanes {lanes}{refusal}");
+        for lane in lanes {
+            // Authorization can expire during one start's client setup, holding other lanes too.
+            tracing::info!(
+                parent: pass_span,
+                lane,
+                account = account.to_string(),
+                reason,
+                used_percent,
+                resets_at,
+                ceiling = account.ceiling(),
+                read_failure = read_failure.as_deref(),
+                push_through_until = until.map(tracing::field::display),
+                push_through_refusal = refusal.as_deref(),
+                "starts held"
+            );
+        }
         self.0 = State::Held;
         Permission::Hold
     }
 
-    pub(super) fn announce(&mut self, account: Account<'_>, until: &ResetTime) {
+    pub(super) fn announce(&mut self, until: &ResetTime) {
         if let State::AtCeiling { announced, .. } = &mut self.0
             && !std::mem::replace(announced, true)
         {
-            eprintln!("cm run: {account} pushed through (push_through until {until})");
+            tracing::info!(%until, "weekly ceiling push-through used");
         }
     }
 }

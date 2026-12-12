@@ -30,6 +30,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let spec: openapiv3::OpenAPI = serde_json::from_value(document)?;
+    // Log route templates from the spec, never URLs containing request parameters.
+    let mut routes =
+        String::from("fn route(operation: &str) -> &'static str { match operation {\n");
+    for (path, _, operation) in spec.operations() {
+        if let Some(id) = &operation.operation_id {
+            use std::fmt::Write;
+            writeln!(routes, "{id:?} => {path:?},")?;
+        }
+    }
+    routes.push_str("_ => \"unknown\", } }\n");
     let mut settings = progenitor::GenerationSettings::default();
     settings.with_interface(progenitor::InterfaceStyle::Positional);
     settings.with_patch(
@@ -38,7 +48,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     let generator = progenitor::Generator::build(&settings, &spec)?;
     let code = prettyplease::unparse(&syn::parse2(generator.generate_sdk().into_stream())?);
-    let out = PathBuf::from(std::env::var("OUT_DIR")?).join("api.rs");
-    std::fs::write(out, code)?;
+    let out = PathBuf::from(std::env::var("OUT_DIR")?);
+    std::fs::write(out.join("api.rs"), code)?;
+    std::fs::write(out.join("routes.rs"), routes)?;
     Ok(())
 }

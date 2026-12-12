@@ -3,6 +3,8 @@
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
+#[path = "run_loop/logging.rs"]
+mod logging;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -145,6 +147,8 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
             .env("CM_TOKEN_DIR", "tokens")
             .env("CM_PATIENCE_SECONDS", "3")
             .env("HOME", self.path("home"))
+            .env_remove("RUST_LOG")
+            .env_remove("CM_WORKER_ACCOUNT")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -529,7 +533,7 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         calls(&api, "/claim-card-2/asks", 1);
         let out = runner.stop();
         let (stdout, stderr) = text(&out);
-        assert!(stderr.is_empty(), "{stderr}");
+        assert_eq!(stderr.matches("worker launched").count(), 2, "{stderr}");
         let starts = requests(&api, "/starts");
         assert_eq!(starts.len(), 2);
         let direct_report = if granted { "asks" } else { "release" };
@@ -830,7 +834,7 @@ fn aged_unclaimed_starts_are_counted_for_the_hour_and_eligible_for_faults() {
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
     calls(&api, "/asks", 1);
-    runner.stop();
+    let stderr = text(&runner.stop()).1;
     assert_eq!(requests(&api, "/starts").len(), 1);
     assert_eq!(requests(&api, "/claims")[0].json()["card"], "card-1");
     let faults = requests(&api, "/faults");
@@ -840,6 +844,12 @@ fn aged_unclaimed_starts_are_counted_for_the_hour_and_eligible_for_faults() {
             .as_str()
             .unwrap()
             .contains("within ten minutes")
+    );
+    assert!(
+        stderr.lines().any(|line| line.contains("fault filed")
+            && line.contains("lane=\"build\"")
+            && line.contains("bug=\"bug-1\"")),
+        "{stderr}"
     );
 }
 
@@ -889,22 +899,21 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
     calls(&api, "/asks", 3);
     let out = runner.stop();
     let (stdout, stderr) = text(&out);
-    assert!(
-        stderr.contains("unconfigured: no Claude profile in settings"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("absent:") && stderr.contains(".claude-missing"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("memory: refused Claude profile \"memory\""),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("slash: refused Claude profile \"nested/profile\""),
-        "{stderr}"
-    );
+    for (lane, reason) in [
+        ("unconfigured", "no Claude profile in settings"),
+        ("absent", ".claude-missing"),
+        ("memory", r#"refused Claude profile \"memory\""#),
+        ("slash", r#"refused Claude profile \"nested/profile\""#),
+    ] {
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(&format!("lane={lane:?}"))
+                    && line.contains("starts held")
+                    && line.contains(reason)),
+            "{stderr}"
+        );
+    }
     assert!(
         stdout
             .lines()
@@ -978,14 +987,25 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     calls(&api, "/asks", 1);
     let out = runner.stop();
     let stderr = text(&out).1;
-    for diagnosis in [
-        "unlisted: no model row in the lane table",
-        "unsupported: unsupported harness claude-cli",
-        "uncommanded: harness claude-print has no command",
-        "unconfigured: no origin in settings, no worktrees in settings",
-        "relative: origin must be an absolute path or a network address",
+    for (lane, diagnosis) in [
+        ("unlisted", "no model row in the lane table"),
+        ("unsupported", "unsupported harness claude-cli"),
+        ("uncommanded", "harness claude-print has no command"),
+        (
+            "unconfigured",
+            "no origin in settings, no worktrees in settings",
+        ),
+        (
+            "relative",
+            "origin must be an absolute path or a network address",
+        ),
     ] {
-        assert!(stderr.contains(diagnosis), "{diagnosis}: {stderr}");
+        assert!(
+            stderr.lines().any(|line| line.contains("starts held")
+                && line.contains(&format!("lane={lane:?}"))
+                && line.contains(diagnosis)),
+            "{diagnosis}: {stderr}"
+        );
     }
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 1);
@@ -1099,11 +1119,16 @@ fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
         let stderr = text(&runner.stop()).1;
         if admin {
             assert!(
-                stderr.contains("renewal:") && stderr.contains("is an admin token"),
+                stderr.contains("renewal failed") && stderr.contains("is an admin token"),
                 "{stderr}"
             );
         } else {
-            assert!(stderr.is_empty(), "{stderr}");
+            assert!(
+                stderr.lines().any(|line| line.contains("token renewed")
+                    && line.contains("token=\"run\"")
+                    && line.contains("expires_at=")),
+                "{stderr}"
+            );
         }
     }
 }
@@ -1127,11 +1152,20 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
     let out = runner.stop();
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
     assert_eq!(&paths[..4], [DEMAND, "/health", "/v1/copies", DEMAND]);
-    assert!(
-        text(&out)
-            .1
-            .contains("demand: the API failed: store: demand is down")
-    );
+    let stderr = text(&out).1;
+    for (event, detail) in [
+        ("pass duty failed", r#"duty="demand" reason=the API failed"#),
+        ("daily copy written", ""),
+        ("stall filed", r#"lane="build" card="card-1""#),
+    ] {
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(event) && line.contains(detail)),
+            "{event}: {stderr}"
+        );
+    }
+    assert!(stderr.matches("pass ended").count() >= 2, "{stderr}");
 }
 
 #[test]
@@ -1148,7 +1182,15 @@ fn an_unreadable_settings_file_blocks_starts_until_it_is_repaired() {
     rig.settings(&settings);
     calls(&api, "/asks", 1);
     let out = runner.stop();
-    assert!(text(&out).1.contains("settings: settings.toml"));
+    let stderr = text(&out).1;
+    assert!(
+        stderr.contains("runner settings could not be read") && stderr.contains("settings.toml"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("runner configuration unavailable"),
+        "{stderr}"
+    );
     assert_eq!(requests(&api, "/starts").len(), 1);
 }
 
@@ -1217,8 +1259,12 @@ fn interrupt_during_demand_exits_at_the_next_duty_boundary() {
     calls(&api, DEMAND, 1);
     runner.interrupt();
     release.send(()).unwrap();
-    runner.finish();
+    let stderr = text(&runner.finish()).1;
     assert_eq!(api.requests().len(), 1);
+    assert!(
+        stderr.contains("interrupt received") && stderr.contains("pass ended"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1239,10 +1285,20 @@ fn interrupt_during_events_reports_the_read_failure_before_exiting() {
     release.send(()).unwrap();
     let out = runner.finish();
     let (_, stderr) = text(&out);
-    assert_eq!(
-        stderr,
-        "cm run: demand: the events could not be read: the API failed: store: events unavailable\n"
+    assert!(
+        stderr.lines().any(
+            |line| line.contains("events could not be read") && line.contains("the API failed")
+        ),
+        "{stderr}"
     );
+    assert!(
+        stderr.lines().any(|line| line.contains("starts held")
+            && line.contains("event read failed")
+            && line.contains("lane=\"build\"")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("hourly ceiling"), "{stderr}");
+    assert!(stderr.contains("pass ended"), "{stderr}");
     assert_eq!(api.requests().len(), 2);
 }
 
@@ -1256,7 +1312,16 @@ enum StartReply {
 }
 
 fn interrupt_pending_start(rig: &Rig, reply: StartReply) -> (StandIn, Output) {
-    interrupt_pending_start_with(rig, reply, |api| rig.cmd(api), || {})
+    interrupt_pending_start_with(
+        rig,
+        reply,
+        |api| {
+            let mut command = rig.cmd(api);
+            command.env("RUST_LOG", "cm=debug");
+            command
+        },
+        || {},
+    )
 }
 
 fn interrupt_pending_start_with(
@@ -1328,7 +1393,19 @@ fn interrupt_drains_retries_after_a_503_problem_for_the_same_launch() {
     assert_eq!(starts[0].json(), starts[1].json());
     assert_eq!(starts[0].json()["launch"], claims[0].json()["launch"]);
     assert_eq!(claims.len(), 1);
-    assert!(text(&out).1.contains("the API failed: store: try again"));
+    let stderr = text(&out).1;
+    assert!(
+        stderr.lines().any(|line| line.contains("API call")
+            && line.contains("status=503")
+            && line.contains("/lanes/{lane}/starts")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| line.contains("retrying start")
+            && line.contains("the API failed")
+            && line.contains("retry_in_s=1")),
+        "{stderr}"
+    );
     rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
 }
 
@@ -1346,7 +1423,13 @@ fn interrupt_logs_an_unanswered_launch_after_retrying_until_patience_runs_out() 
     );
     assert!(requests(&api, "/claims").is_empty());
     assert!(stdout.is_empty() && !rig.path("trees").exists());
-    assert!(stderr.contains("sending again in 1s"), "{stderr}");
+    assert!(stderr.contains("retry_in_s=1"), "{stderr}");
+    assert!(
+        stderr.lines().any(|line| line.contains("API call")
+            && line.contains(r#"status="no response""#)
+            && line.contains("/lanes/{lane}/starts")),
+        "{stderr}"
+    );
     assert!(
         stderr
             .lines()
@@ -1366,8 +1449,9 @@ fn interrupt_logs_a_final_refusal_and_spawns_no_worker() {
     assert!(requests(&api, "/claims").is_empty());
     assert!(stdout.is_empty() && !rig.path("trees").exists());
     assert!(
-        stderr.lines().any(|line| line.contains(&launch)
-            && line.contains("refused nothing_claimable: final refusal")),
+        stderr
+            .lines()
+            .any(|line| line.contains(&launch) && line.contains("refused nothing_claimable")),
         "{stderr}"
     );
 }
@@ -1383,9 +1467,13 @@ fn interrupt_rejects_a_started_reply_for_another_launch() {
     let (stdout, stderr) = text(&out);
     assert!(requests(&api, "/claims").is_empty());
     assert!(stdout.is_empty() && !rig.path("trees").exists());
-    assert!(stderr.contains(&format!(
-        "confirmed launch other on lane build, expected {launch}"
-    )));
+    assert!(
+        stderr.lines().any(
+            |line| line.contains("start receipt identifiers did not match")
+                && line.contains(launch)
+        ),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1407,7 +1495,7 @@ fn interrupt_logs_the_confirmed_launch_if_clone_fails() {
     assert!(
         stderr.lines().any(|line| line.contains(&launch)
             && line.contains("git clone")
-            && line.contains("does not exist")),
+            && line.contains("exit status:")),
         "{stderr}"
     );
 }
@@ -1432,7 +1520,7 @@ fn interrupt_logs_the_confirmed_launch_if_cm_work_cannot_spawn() {
     assert!(
         stderr
             .lines()
-            .any(|line| line.contains(&launch) && line.contains("cm work:")),
+            .any(|line| line.contains(&launch) && line.contains("launch cm work")),
         "{stderr}"
     );
     assert!(rig.path(&format!("trees/build/{launch}")).is_dir());
@@ -1499,6 +1587,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         .unwrap();
     assert!(out.status.success());
     let help = text(&out).0;
+    assert!(help.contains("RUST_LOG=cm=debug cm run --loop"), "{help}");
     for flag in [
         "--loop",
         "--once",

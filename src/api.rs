@@ -3,7 +3,7 @@
 //! only, and any answer outside the document turned into an error that names it.
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use progenitor_client::{ClientHooks, ClientInfo, Error as Sent, OperationInfo, ResponseValue};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
@@ -25,6 +25,8 @@ mod generated {
 }
 
 pub use generated::{Client, types};
+
+include!(concat!(env!("OUT_DIR"), "/routes.rs"));
 
 /// The document the client was generated from.
 pub const DOCUMENT: &str = include_str!("../openapi/cm-api.json");
@@ -60,11 +62,28 @@ impl ClientHooks for Client {
     async fn exec(
         &self,
         request: reqwest::Request,
-        _info: &OperationInfo,
+        info: &OperationInfo,
     ) -> reqwest::Result<reqwest::Response> {
-        let answer = self.client().execute(request).await?;
+        let began = Instant::now();
+        let route = route(info.operation_id);
+        let method = request.method().clone();
+        let answer = self.client().execute(request).await.inspect_err(|error| {
+            let reason = if error.is_timeout() {
+                "timeout"
+            } else if error.is_connect() {
+                "connect"
+            } else {
+                "request"
+            };
+            tracing::debug!(%method, route, status = "no response", reason,
+                duration_ms = began.elapsed().as_millis(), "API call");
+        })?;
         let (status, headers) = (answer.status(), answer.headers().clone());
-        let body = answer.bytes().await?.to_vec();
+        let body = answer.bytes().await;
+        tracing::debug!(%method, route, status = status.as_u16(),
+            reason = body.as_ref().err().map(|_| "read response body"),
+            duration_ms = began.elapsed().as_millis(), "API call");
+        let body = body?.to_vec();
         let _ = BODY.try_with(|kept| kept.replace(body.clone()));
         let problem = crate::strict::from_slice::<types::Problem>(&body).is_ok();
         let mut kept = http::Response::new(body);
@@ -173,7 +192,21 @@ pub async fn call<T: Serialize>(
 /// Sends the same call again while the API gives no answer or a 5xx, for up to the
 /// [`patience`]. `attempt` builds the call afresh each time, so a token renewed meanwhile
 /// is the one sent.
-pub async fn patiently<T, F, Fut>(mut attempt: F) -> Result<T, Error>
+pub async fn patiently<T, F, Fut>(attempt: F) -> Result<T, Error>
+where
+    F: FnMut() -> Result<Fut, Error>,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    retry(attempt, |error, wait| {
+        eprintln!("{error}; sending again in {}s", wait.as_secs());
+    })
+    .await
+}
+
+pub async fn retry<T, F, Fut>(
+    mut attempt: F,
+    waiting: impl Fn(&Error, Duration),
+) -> Result<T, Error>
 where
     F: FnMut() -> Result<Fut, Error>,
     Fut: Future<Output = Result<T, Error>>,
@@ -183,7 +216,7 @@ where
     loop {
         match attempt()?.await {
             Err(error) if error.retried() && start.elapsed() + wait < patience => {
-                eprintln!("{error}; sending again in {}s", wait.as_secs());
+                waiting(&error, wait);
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(60));
             }

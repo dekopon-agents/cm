@@ -18,6 +18,12 @@ copy. Add `--checkout <dir>` to work the ship lane.
 
 Start the runner with
 `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
+The loop logs one event per line to stderr at `info` by default. It records pass duration,
+lane starts and holds, worker PIDs and log paths, token renewals, faults, and stalls.
+Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand and
+event counts, and weekly gauge sources and readings. The harness invocation appears in the
+worker's own log with opaque arguments redacted. One-shot commands default to `warn`.
+
 Each pass renews tokens due within six hours and rereads both configuration files. The lane
 table uses the same format as `cm epoch apply` and supplies each lane's harness, model and
 effort. The runner settings map each harness to its command and each lane to its repository

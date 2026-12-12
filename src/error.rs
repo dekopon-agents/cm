@@ -42,6 +42,8 @@ pub enum Error {
     Io { path: String, why: std::io::Error },
     /// What the command was given does not hold.
     Input(String),
+    /// An admin token was due for renewal, which is forbidden for that scope.
+    RenewAdmin(std::path::PathBuf),
     /// The destination's main does not grant direct commits for the work card.
     DirectGrant {
         repository: String,
@@ -61,6 +63,34 @@ impl Error {
         }
     }
 
+    /// Diagnostic for tracing. Server sentences, tool output and parse errors can quote
+    /// arbitrary text from requests, responses or files.
+    pub fn log_reason(&self) -> impl fmt::Display + '_ {
+        fmt::from_fn(move |f| match self {
+            Self::Refused(p) | Self::Token(p) => match p {
+                Problem::Plain(p) => write!(f, "refused {}", p.code),
+                Problem::ClaimClosed(p) => write!(f, "refused {}", p.code),
+                Problem::UpgradeRequired(p) => write!(f, "refused {}", p.code),
+            },
+            Self::Upgrade { .. } => f.write_str("refused upgrade_required"),
+            Self::Unavailable(_) => f.write_str("the API failed"),
+            Self::Unreachable(_) => f.write_str("the API did not answer"),
+            Self::UnknownKey { operation, .. } => {
+                write!(f, "{operation} answered with an unknown key")
+            }
+            Self::BadReply { operation, .. } => {
+                write!(f, "{operation} answered outside the document")
+            }
+            Self::Tool { .. } => f.write_str("subprocess failed"),
+            Self::Io { why, .. } => write!(f, "{:?}", why.kind()),
+            Self::Input(_) => f.write_str("invalid input"),
+            Self::RenewAdmin(_) => f.write_str("is an admin token, which is never renewed"),
+            Self::DirectGrant { .. } => f.write_str("missing or invalid direct commit grant"),
+            Self::Stale(_) => f.write_str("stale claim"),
+            Self::Unsent(_) => f.write_str("report was not sent"),
+        })
+    }
+
     /// A failure after which the same call is sent again: the API may not have seen it.
     pub fn retried(&self) -> bool {
         match self {
@@ -73,6 +103,7 @@ impl Error {
             | Self::Tool { .. }
             | Self::Io { .. }
             | Self::Input(_)
+            | Self::RenewAdmin(_)
             | Self::DirectGrant { .. }
             | Self::Stale(_)
             | Self::Unsent(_) => false,
@@ -107,6 +138,11 @@ impl fmt::Display for Error {
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
             Self::Input(why) => f.write_str(why),
+            Self::RenewAdmin(path) => write!(
+                f,
+                "{} is an admin token, which is never renewed: mint one for the act, and delete it after",
+                path.display()
+            ),
             Self::DirectGrant { repository, why } => {
                 write!(
                     f,
