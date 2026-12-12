@@ -3532,7 +3532,9 @@ fn a_registration_a_racing_same_report_refused_sends_the_report_once_more() {
                     method: "POST".to_owned(),
                     path: format!("/v1/revisions/{name}?claim=claim-1"),
                     headers: Vec::new(),
-                    body: json!({"commit": commit, "hash": pin["hash"]}).to_string(),
+                    body: json!({"commit": commit, "hash": pin["hash"]})
+                        .to_string()
+                        .into_bytes(),
                 });
             }
             store.answer(req);

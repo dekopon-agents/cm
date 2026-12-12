@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod telemetry;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -14,7 +16,7 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    pub body: Vec<u8>,
 }
 
 impl Request {
@@ -26,7 +28,7 @@ impl Request {
     }
 
     pub fn json(&self) -> serde_json::Value {
-        serde_json::from_str(&self.body).unwrap()
+        serde_json::from_slice(&self.body).unwrap()
     }
 }
 
@@ -98,7 +100,7 @@ impl StandIn {
                     method,
                     path,
                     headers,
-                    body: String::from_utf8(body).unwrap(),
+                    body,
                 };
                 let n = kept.lock().unwrap().len();
                 kept.lock().unwrap().push(request.clone());
@@ -132,7 +134,7 @@ pub const HEALTH: &str = r#"{"version":"0.1.0","schema":1,"min_client":"0.20.0"}
 
 /// Runs the built `cm` with the stand-in's address and a token folder.
 pub fn cm(url: &str, tokens: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cm"))
+    cm_command()
         .env("CM_API", url)
         .env("CM_TOKEN_DIR", tokens)
         .args(args)
@@ -143,13 +145,19 @@ pub fn cm(url: &str, tokens: &Path, args: &[&str]) -> Output {
 /// As `cm`, with `bin` first on `PATH`: stand-in tools found before the real ones.
 pub fn cm_with_path(url: &str, tokens: &Path, bin: &Path, args: &[&str]) -> Output {
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    Command::new(env!("CARGO_BIN_EXE_cm"))
+    cm_command()
         .env("CM_API", url)
         .env("CM_TOKEN_DIR", tokens)
         .env("PATH", path)
         .args(args)
         .output()
         .unwrap()
+}
+
+pub fn cm_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cm"));
+    telemetry::isolate(&mut command);
+    command
 }
 
 /// Writes an executable shell script `name` into `bin`.

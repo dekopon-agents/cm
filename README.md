@@ -62,3 +62,22 @@ Each confirmed start gets an independent clone at `<worktrees>/<launch>` and app
 Earlier attempts keep their clones and unpublished changes.
 Ctrl-C lets an in-flight start finish through its API retries and launches its worker if
 confirmed. Workers already launched finish independently.
+
+### Traces
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to turn on OTLP
+traces. The traces-specific setting takes precedence. The default protocol is HTTP/protobuf.
+Set `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` to select
+`http/protobuf`, `http/json`, or `grpc`. A general HTTP endpoint gets `/v1/traces` appended.
+
+The `cm.pass` span covers the pass. Use `cm.launch_id` to find a launch's start, claim,
+worker and verdict or release spans. These carry `cm.card` and `cm.lane` as known, plus
+`cm.account` for model workers. The built-in ship lane has no model account.
+When a harness reports token usage, `cm.worker` records its input, cached input and output
+token counts.
+
+The runner hands the same trace context to headless Claude Code and Codex. Claude uses
+`OTEL_RESOURCE_ATTRIBUTES` and Codex receives the identifiers as span attributes. For
+authenticated collectors, configure Codex's OTLP headers in its trusted telemetry settings.
+The runner enables trace export with prompt logging and OTLP log export off. Packets go to
+the worker on standard input.

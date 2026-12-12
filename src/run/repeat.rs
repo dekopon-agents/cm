@@ -19,6 +19,7 @@ use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::spawn::{Class, Mode as SpawnMode};
+use crate::telemetry::{self, Launch, Span};
 use crate::tokens;
 
 enum Interrupt {
@@ -556,6 +557,15 @@ impl<'a> Ready<'a> {
         } else {
             command.env_remove("CLAUDE_CONFIG_DIR");
         }
+        telemetry::runner_child(
+            command.as_std_mut(),
+            Launch {
+                id: Some(launch.as_str()),
+                card: Some(card),
+                lane,
+                account: Some(&self.account().to_string()),
+            },
+        );
         // Dropping Tokio's child handle leaves the process running and lets the runtime
         // reap it if it exits while the loop is still alive. No task waits for a worker.
         drop(command.spawn().map_err(|e| Error::Tool {
@@ -602,53 +612,71 @@ async fn start(
 ) -> Result<(), Error> {
     let lane = plan.name;
     let ready = &plan.ready;
-    let body = types::StartBody {
-        launch: launch.to_string(),
-    };
-    let mut authorize = Some(authorize);
-    let started = api::patiently(|| {
-        let run = with(epoch, "run")?;
-        let body = &body;
-        let authorize = authorize.take();
-        Ok(async move {
-            // Client setup reads the token and can cross the boundary. Authorize
-            // the first send here, then retry that same start even past expiry.
-            if let Some(authorize) = authorize
-                && !authorize()
-            {
-                return Ok(None);
+    let account = ready.account().to_string();
+    let trace = Span::new(
+        "cm.start",
+        Some(Launch {
+            id: Some(launch.as_str()),
+            card: Some(card),
+            lane,
+            account: Some(&account),
+        }),
+    );
+    trace
+        .result(async {
+            let body = types::StartBody {
+                launch: launch.to_string(),
+            };
+            let mut authorize = Some(authorize);
+            let started = api::patiently(|| {
+                let run = with(epoch, "run")?;
+                let body = &body;
+                let authorize = authorize.take();
+                Ok(async move {
+                    // Client setup reads the token and can cross the boundary. Authorize
+                    // the first send here, then retry that same start even past expiry.
+                    if let Some(authorize) = authorize
+                        && !authorize()
+                    {
+                        return Ok(None);
+                    }
+                    call!(run, record_start, epoch.as_str(), lane, body).map(Some)
+                })
+            })
+            .await?;
+            let Some(started) = started else {
+                trace.outcome("authorization_expired");
+                return Ok(());
+            };
+            if !same(&started.launch, launch.as_str()) || !same(&started.lane, lane) {
+                return Err(Error::BadReply {
+                    operation: "record_start",
+                    why: format!(
+                        "confirmed launch {} on lane {}, expected {launch} on {lane}",
+                        started.launch, started.lane
+                    ),
+                });
             }
-            call!(run, record_start, epoch.as_str(), lane, body).map(Some)
+            let clone = ready.worktrees.join(launch.as_str());
+            let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
+            let warning = reviews::warning(card, events);
+            let note = warning
+                .as_ref()
+                .filter(|warning| !warning.noted)
+                .map(|warning| warning.line.as_str());
+            ready.spawn(epoch, lane, card, launch, &clone, note)?;
+            if let Some(warning) = warning {
+                eprintln!("{}", warning.line);
+            }
+            let profile = ready.profile.as_ref().map(|profile| profile.name);
+            let clone = clone.display().to_string();
+            let row = serde_json::json!({
+                "lane": lane, "launch": launch, "card": card, "profile": profile, "clone": clone
+            });
+            ctx.show(&row, || {
+                let profile = profile.unwrap_or("-");
+                format!("lane={lane} launch={launch} card={card} profile={profile} clone={clone}")
+            })
         })
-    })
-    .await?;
-    let Some(started) = started else {
-        return Ok(());
-    };
-    if !same(&started.launch, launch.as_str()) || !same(&started.lane, lane) {
-        return Err(Error::BadReply {
-            operation: "record_start",
-            why: format!(
-                "confirmed launch {} on lane {}, expected {launch} on {lane}",
-                started.launch, started.lane
-            ),
-        });
-    }
-    let clone = ready.worktrees.join(launch.as_str());
-    let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
-    let warning = reviews::warning(card, events);
-    let note = warning
-        .as_ref()
-        .filter(|warning| !warning.noted)
-        .map(|warning| warning.line.as_str());
-    ready.spawn(epoch, lane, card, launch, &clone, note)?;
-    if let Some(warning) = warning {
-        eprintln!("{}", warning.line);
-    }
-    let profile = ready.profile.as_ref().map(|profile| profile.name);
-    let clone = clone.display().to_string();
-    ctx.show(
-        &serde_json::json!({"lane": lane, "launch": launch, "card": card, "profile": profile, "clone": clone}),
-        || format!("lane={lane} launch={launch} card={card} profile={} clone={clone}", profile.unwrap_or("-")),
-    )
+        .await
 }

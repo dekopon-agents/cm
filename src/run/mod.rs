@@ -14,7 +14,8 @@ use crate::api::{self, types};
 use crate::error::Error;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
-use crate::work::{self, Held, Report, Signer};
+use crate::telemetry::{Launch, Span};
+use crate::work::{self, Held, Report};
 use ship::End;
 
 /// The one script lane 0.1.0 has.
@@ -105,11 +106,15 @@ enum Mode<'a> {
 }
 
 impl Mode<'_> {
-    async fn interrupted(&mut self) -> bool {
-        match self {
+    async fn interrupted(&mut self, trace: &Span) -> bool {
+        let interrupted = match self {
             Self::Once { .. } => false,
             Self::Loop(pass) => pass.interrupted().await,
+        };
+        if interrupted {
+            trace.outcome("interrupted");
         }
+        interrupted
     }
 
     async fn starts(
@@ -130,11 +135,17 @@ impl Mode<'_> {
     }
 }
 
-async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
+async fn pass(ctx: &Ctx, epoch: &Id, mode: Mode<'_>) -> Result<(), Error> {
+    let trace = Span::new("cm.pass", None);
+    trace.result(run_pass(ctx, epoch, mode, &trace)).await
+}
+
+async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Result<(), Error> {
     let now = crate::tokens::now();
     let mut failed: Vec<&str> = Vec::new();
     let mut fail = |duty: &'static str, error: Error| {
         eprintln!("cm run: {duty}: {error}");
+        trace.error("pass duty failed");
         failed.push(duty);
     };
     let read = async { call!(with(epoch, "run")?, get_demand, epoch.as_str()) };
@@ -145,7 +156,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             None
         }
     };
-    if mode.interrupted().await {
+    if mode.interrupted(trace).await {
         return Ok(());
     }
     // The events once, after the demand: a write that lands between the two can only lower a
@@ -178,24 +189,24 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
                 starts(ctx, lanes, None, now)?;
             }
             fail("demand", unread(why));
-            if mode.interrupted().await {
+            if mode.interrupted(trace).await {
                 return Ok(());
             }
             fail("faults", unread(why));
             fail("stalls", unread(why));
         }
         (Some(_), Ok(events)) => {
-            if mode.interrupted().await {
+            if mode.interrupted(trace).await {
                 return Ok(());
             }
             mode.starts(ctx, epoch, lanes, events, now).await?;
-            if mode.interrupted().await {
+            if mode.interrupted(trace).await {
                 return Ok(());
             }
             if let Err(error) = faults(ctx, epoch, lanes, events, now, &mut faulted).await {
                 fail("faults", error);
             }
-            if mode.interrupted().await {
+            if mode.interrupted(trace).await {
                 return Ok(());
             }
             if let Err(error) = stalls(ctx, epoch, lanes, events, &faulted, now).await {
@@ -203,7 +214,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             }
         }
     }
-    if mode.interrupted().await {
+    if mode.interrupted(trace).await {
         return Ok(());
     }
     if let Err(error) = copy(ctx, epoch).await {
@@ -222,9 +233,13 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             (false, Some(_), Some(_), Some(lane)) if !lane.claimable.is_empty() && !room => {
                 println!("{SHIP}: no room on the lane");
             }
-            (false, Some(dir), Some(_), Some(lane)) if !lane.claimable.is_empty() => {
-                if let Err(error) = shipped(ctx, epoch, dir).await {
-                    fail("ship", error);
+            (false, Some(dir), Some(_), Some(lane)) => {
+                if let Some(card) = lane.claimable.first() {
+                    if let Err(error) = shipped(ctx, epoch, dir, card).await {
+                        fail("ship", error);
+                    }
+                } else {
+                    println!("{SHIP}: nothing claimable");
                 }
             }
             (false, Some(_), Some(_), _) => println!("{SHIP}: nothing claimable"),
@@ -472,28 +487,44 @@ async fn copy(ctx: &Ctx, epoch: &Id) -> Result<(), Error> {
 }
 
 /// Duty 4, the script lane: a start, a claim on the `ship` lane, the ship script, its report.
-async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
+async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path, candidate: &str) -> Result<(), Error> {
     let lane: Id = SHIP.parse().map_err(Error::Input)?;
     let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
+    let launch_attrs = Launch {
+        id: Some(launch.as_str()),
+        card: Some(candidate),
+        lane: SHIP,
+        account: None,
+    };
     // The start is sent with the claim's patience, under the one launch the claim carries.
     let body = types::StartBody {
         launch: launch.to_string(),
     };
-    api::patiently(|| {
-        let (run, epoch, body) = (with(epoch, "run")?, epoch.clone(), body.clone());
-        Ok(async move { call!(run, record_start, epoch.as_str(), SHIP, &body) })
-    })
-    .await?;
+    Span::new("cm.start", Some(launch_attrs))
+        .result(api::patiently(|| {
+            let (run, epoch, body) = (with(epoch, "run")?, epoch.clone(), body.clone());
+            Ok(async move { call!(run, record_start, epoch.as_str(), SHIP, &body) })
+        }))
+        .await?;
     let body = types::ClaimBody {
         base: None,
         card: None,
         launch: launch.to_string(),
     };
+    let trace = Span::new(
+        "cm.claim",
+        Some(Launch {
+            card: None,
+            ..launch_attrs
+        }),
+    );
     let reply = api::patiently(|| {
         let (ship, epoch, body) = (with(epoch, SHIP)?, epoch.clone(), body.clone());
         Ok(async move { call!(ship, claim, epoch.as_str(), SHIP, &body) })
     })
     .await;
+    trace.claim_reply(&reply, launch_attrs.card);
+    drop(trace);
     let claimed = match reply {
         Ok(types::ClaimReply::Claimed(claimed)) => claimed,
         Ok(types::ClaimReply::Capped(capped)) => {
@@ -510,6 +541,10 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
             return Ok(());
         }
         Err(error) => return Err(error),
+    };
+    let launch_attrs = Launch {
+        card: Some(&claimed.card),
+        ..launch_attrs
     };
     println!("{SHIP}: claimed {} as launch {launch}", claimed.card);
     let held = Held::Bare {
@@ -584,7 +619,7 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
         }
         _ => Ok(()),
     };
-    ctx.answer(&work::deliver(&held, Signer::Lane, report).await?)?;
+    ctx.answer(&work::deliver_ship(&held, report, launch_attrs).await?)?;
     match stop {
         None => Ok(()),
         Some((why, _)) => Err(Error::Input(format!(
