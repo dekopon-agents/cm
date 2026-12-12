@@ -530,7 +530,7 @@ impl ClaimRequest<'_> {
         reap: &[String],
         origins: &CloneOrigins,
     ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
-        let (reply, fallback_tip) = match self.send(None).await {
+        let (reply, fallback) = match self.send(None).await {
             Err(Error::Refused(types::Problem::Plain(problem)))
                 if problem.code == types::ProblemPlainCode::NoBase =>
             {
@@ -540,9 +540,16 @@ impl ClaimRequest<'_> {
                     self.launch,
                     types::Problem::Plain(problem)
                 );
-                crate::git::clone_into(dir, &origins.fallback)?;
+                let existing = self.merge_checkout(dir, &origins.fallback)?;
+                if existing.is_none() {
+                    crate::git::clone_into(dir, &origins.fallback)?;
+                }
                 let main = ready_tip(dir, reap)?;
-                (self.send(Some(main.to_string())).await?, Some(main))
+                let base = existing.as_ref().map_or(&main, |file| &file.tip);
+                (
+                    self.send(Some(base.to_string())).await?,
+                    Some((main, existing)),
+                )
             }
             reply => (reply?, None),
         };
@@ -552,6 +559,20 @@ impl ClaimRequest<'_> {
         let target = claimed.target.as_ref();
         let mapped = target.and_then(|target| origins.mapped(target));
         let origin = mapped.unwrap_or(&origins.fallback);
+        // A repeated merge can already have a saved submission here. Check its identity
+        // and destination before fetching, without giving back an existing worker's claim.
+        if let Some((main, Some(file))) = &fallback {
+            self.check_repeated_merge(file, claimed)?;
+            check_clone_origin(dir, origin)?;
+            return Ok((reply, Some(CheckoutTip::BeforeClaim(main.clone()))));
+        }
+        if fallback.is_none()
+            && claimed.repeated
+            && let Some(file) = self.merge_checkout(dir, origin)?
+        {
+            self.check_repeated_merge(&file, claimed)?;
+            return Ok((reply, Some(CheckoutTip::AfterClaim(ready_tip(dir, reap)?))));
+        }
         let clone_setup = |why| Error::CloneSetup {
             destination: match target {
                 Some(target) => format!("repository {}", target.repository),
@@ -560,8 +581,8 @@ impl ClaimRequest<'_> {
             origin: worktree::uncredentialed(origin),
             why: Box::new(why),
         };
-        let prepared = match fallback_tip {
-            Some(main) => match target {
+        let prepared = match fallback {
+            Some((main, _)) => match target {
                 Some(target) if origin != origins.fallback => Err((
                     Error::BaseOriginMismatch {
                         repository: target.repository.clone(),
@@ -597,6 +618,82 @@ impl ClaimRequest<'_> {
             }
         }
     }
+
+    fn merge_checkout(&self, dir: &Path, origin: &str) -> Result<Option<ClaimFile>, Error> {
+        if !same(self.lane.as_str(), worktree::MERGE) {
+            return Ok(None);
+        }
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => {
+                return Err(Error::Input(format!(
+                    "{} is not a launch directory",
+                    dir.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::io(dir, error)),
+        }
+        let file = ClaimFile::held(dir, self.launch)?;
+        if &file.epoch != self.epoch || &file.lane != self.lane {
+            return Err(Error::Stale(format!(
+                "{} belongs to another epoch or worker",
+                dir.display()
+            )));
+        }
+        check_clone_origin(dir, origin)?;
+        Ok(Some(file))
+    }
+
+    fn check_repeated_merge(
+        &self,
+        file: &ClaimFile,
+        claimed: &types::ClaimReplyClaimed,
+    ) -> Result<(), Error> {
+        if claimed.repeated
+            && &file.epoch == self.epoch
+            && &file.lane == self.lane
+            && &file.launch == self.launch
+            && file.claim == claimed.claim
+            && file.generation == claimed.generation
+            && same(&file.card, &claimed.card)
+            && claimed.card_kind == CardKind::Work
+            && let (
+                Place::Branch {
+                    target,
+                    accepted: Some(accepted),
+                },
+                Some(given),
+            ) = (file.place()?, &claimed.target)
+            && target.repository == given.repository
+            && target.branch == given.branch
+            && target.pull == given.pull
+            && matches!(&given.base, Some(types::TargetBase::AcceptedBase(base))
+                if base.commit.eq_ignore_ascii_case(accepted.as_str()))
+        {
+            return Ok(());
+        }
+        Err(Error::Stale(format!(
+            "launch {}'s checkout does not hold the repeated claim {}",
+            self.launch, claimed.claim
+        )))
+    }
+}
+
+fn check_clone_origin(dir: &Path, origin: &str) -> Result<(), Error> {
+    crate::git::top(dir)?;
+    let configured = git(
+        dir,
+        &["config", "--local", "--get-all", "remote.origin.url"],
+    )?;
+    if configured != origin {
+        return Err(Error::Input(format!(
+            "{} did not clone the selected origin {}",
+            dir.display(),
+            worktree::uncredentialed(origin)
+        )));
+    }
+    Ok(())
 }
 
 /// Git can leave a clone when it fails to check out files. Only use a directory
@@ -620,6 +717,67 @@ fn clone_after_claim<'a>(dir: &'a Path, origin: &str) -> Result<(), (Error, Opti
 fn ready_tip(dir: &Path, reap: &[String]) -> Result<Oid, Error> {
     worktree::ready(dir, reap)?;
     crate::git::main_tip(dir)
+}
+
+fn merge_push_note(target: &types::Target, accepted: &Oid, head: &Oid) -> String {
+    format!(
+        "cm merge push: {accepted} -> {head} on {}:{}",
+        target.repository, target.branch
+    )
+}
+
+/// A later claim can start from a published resolution, or from the exact revision cm
+/// noted before an interrupted push. Ancestry alone would also admit unrelated branch moves.
+async fn merge_start(dir: &Path, file: &ClaimFile) -> Result<Option<Oid>, Error> {
+    let Place::Branch {
+        target,
+        accepted: Some(accepted),
+    } = file.place()?
+    else {
+        return Ok(None);
+    };
+    let tip = crate::git::remote_tip(dir, &target.branch)?;
+    if tip == accepted {
+        return Ok(Some(tip));
+    }
+    if worktree::merge_history(dir, &accepted, &tip, &file.tip)? {
+        let card = api::patiently(|| {
+            let read = with(&file.epoch, "read")?;
+            Ok(async move { call!(read, get_card, file.epoch.as_str(), &file.card) })
+        })
+        .await?;
+        let submitted = card
+            .history
+            .iter()
+            .filter_map(|row| match &row.event {
+                Some(types::EventView::SubmitView(submission))
+                    if same(&submission.card, &file.card)
+                        && submission.generation < file.generation =>
+                {
+                    Some((row.seq, submission))
+                }
+                _ => None,
+            })
+            .max_by_key(|(seq, _)| *seq)
+            .map(|(_, submission)| submission);
+        let latest = submitted.is_some_and(|submission| {
+            matches!(&submission.revision, types::RevisionBody::PullBody(pull)
+                if pull.head.eq_ignore_ascii_case(tip.as_str()))
+        });
+        let note = merge_push_note(target, &accepted, &tip);
+        let interrupted = card.detail.notes.iter().any(|entry| {
+            entry.generation < file.generation
+                && submitted.is_none_or(|submission| entry.generation > submission.generation)
+                && entry.note == note
+        });
+        if latest || interrupted {
+            return Ok(Some(tip));
+        }
+    }
+    Err(Error::Input(format!(
+        "origin's {} is at {tip}, different from the accepted head {accepted} and any recorded merge resolution",
+        target.branch
+    )))
 }
 
 /// Steps 1 to 4: claims, and given a worktree puts it on the card's commit and lays out
@@ -750,10 +908,12 @@ async fn take(
             let text = std::fs::read_to_string(&held).map_err(|e| Error::io(&held, e))?;
             handed(&text, hash, &held.display().to_string())?;
             if same(file.lane.as_str(), worktree::MERGE) {
-                worktree::verify_merge_start(dir, laid, &main)?;
+                request.check_repeated_merge(laid, &claimed)?;
+                let saved = MergeSubmission::read(dir, laid)?;
+                worktree::verify_merge_start(dir, laid, &main, saved.as_ref().map(|s| &s.head))?;
             }
         }
-        let set_up: Result<(), Error> = (|| {
+        let set_up: Result<(), Error> = async {
             if laid.is_none() {
                 handed(packet, hash, "the claim's packet")?;
             }
@@ -761,11 +921,13 @@ async fn take(
                 direct_grant(dir, &file, &main)?;
             }
             if laid.is_none() {
-                worktree::check_out(dir, &mut file)?;
+                file.merge_start = merge_start(dir, &file).await?;
+                worktree::check_out(dir, &file)?;
                 worktree::lay_out(dir, &file, packet)?;
             }
             Ok(())
-        })();
+        }
+        .await;
         if let Err(error) = set_up {
             eprintln!(
                 "cm: claim {} of launch {launch}: the worktree could not be set up, so it is given back: {error}",
@@ -1059,7 +1221,8 @@ impl MergeSubmission {
     }
 }
 
-fn merge_submission(
+async fn merge_submission(
+    held: &Held,
     dir: &Path,
     file: &ClaimFile,
     args: &SubmitArgs,
@@ -1096,17 +1259,9 @@ fn merge_submission(
         None => {
             summary(args)?;
             let main = crate::git::main_tip(dir)?;
-            if !worktree::merge_history(dir, &accepted, &head, &main)?
-                || (start == &accepted
-                    && crate::git::commit(dir, &format!("{head}^1"))? != accepted)
-            {
+            if !worktree::merge_resolution(dir, &accepted, start, &head, &main)? {
                 return Err(Error::Input(format!(
-                    "{head} must retain a merge of main whose first parent is the accepted head {accepted}"
-                )).into());
-            }
-            if !worktree::first_parent_of(dir, start, &head)? {
-                return Err(Error::Input(format!(
-                    "{head} must fast-forward the merge claim's branch from {start} along its first-parent history"
+                    "{head} must fast-forward {start} and retain a merge of main whose first parent is the accepted head {accepted}"
                 )).into());
             }
             let base = crate::git::merge_base(dir, &main, &head)?;
@@ -1135,7 +1290,7 @@ fn merge_submission(
             Pushing::Stop(error)
         }
     })?;
-    if remote != *start && remote != head {
+    if remote != *start && !(resuming && remote == head) {
         return Err(Error::Input(format!(
             "origin's {name} moved from {start} to {remote} during the merge claim"
         ))
@@ -1145,6 +1300,10 @@ fn merge_submission(
         saved.keep(dir)?;
     }
     if remote != head {
+        held.add_note(merge_push_note(target, &accepted, &head))
+            .await
+            .map_err(pending)?;
+        worktree::require_open_merge_pull(dir, &repo.shown, name, &saved.pull)?;
         let refspec = format!("{head}:refs/heads/{name}");
         if let Err(push) = worktree::push_to(dir, &repo, &refspec) {
             match crate::git::remote_tip(dir, name) {
@@ -1316,12 +1475,16 @@ fn beyond(dir: &Path, tip: &Oid, at: &Oid) -> Result<(), Error> {
 
 /// Checks the claim's kind and parses adoptions before committing. Each adopted file is read
 /// from the rebased commit before pushing and from the published commit before reporting.
-fn prepared(held: &Held, args: &SubmitArgs, usage: Option<types::Usage>) -> Result<Ready, Pushing> {
+async fn prepared(
+    held: &Held,
+    args: &SubmitArgs,
+    usage: Option<types::Usage>,
+) -> Result<Ready, Pushing> {
     if same(held.lane().as_str(), worktree::MERGE) {
         return match (held, &args.commit) {
             (Held::Worktree { dir, file }, None) => {
                 adoptions(file, &args.adopt)?;
-                merge_submission(dir, file, args, usage)
+                merge_submission(held, dir, file, args, usage).await
             }
             _ => Err(
                 Error::Input("submit the merge from its worktree with --summary".to_owned()).into(),
@@ -1394,7 +1557,7 @@ async fn sent(
 pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
-    match prepared(&held, &args, usage) {
+    match prepared(&held, &args, usage).await {
         Ok(ready) => ctx.answer(&sent(&held, ready, &args, Error::retried).await?),
         Err(
             Pushing::Stop(error)
@@ -1832,11 +1995,11 @@ async fn submitted(
             )
         }),
     };
-    let ready = match prepared(held, &args, usage.clone()) {
+    let ready = match prepared(held, &args, usage.clone()).await {
         Err(Pushing::Unsure { said, head }) => {
             eprintln!("cm: {said}");
             args.commit = Some(head.to_string());
-            prepared(held, &args, usage.clone())
+            prepared(held, &args, usage.clone()).await
         }
         ready => ready,
     };

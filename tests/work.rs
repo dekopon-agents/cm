@@ -40,26 +40,26 @@ fn receipt(kind: &str) -> String {
     json!({"repeated": false, "receipt": receipt, "opened": []}).to_string()
 }
 
-/// A stand-in that answers every claim with `claimed`, and every other call with `report`'s
-/// answer when it gives one, otherwise as the service does: registrations and results by its
-/// rules, a release or an ask with a receipt.
+/// A stand-in that uses `report`'s answer when it gives one. Otherwise it answers claims with
+/// `claimed` and other calls as the service does, with receipts for releases and asks.
 fn api(
     claimed: Value,
     report: impl Fn(&Request, usize) -> Option<(u16, String)> + Send + 'static,
 ) -> StandIn {
     let store = std::sync::Mutex::new(Store::default());
     StandIn::start(move |req, n| {
-        if req.path.ends_with("/claims") {
-            return (200, claimed.to_string());
-        }
         if let Some(answer) = report(req, n) {
             return answer;
+        }
+        if req.path.ends_with("/claims") {
+            return (200, claimed.to_string());
         }
         if let Some(answer) = store.lock().unwrap().answer(req) {
             return answer;
         }
         match req.path.rsplit('/').next() {
             Some("release") => (200, receipt("released")),
+            Some("notes") => (200, receipt("noted")),
             _ => (200, receipt("asked")),
         }
     })
@@ -79,6 +79,7 @@ const MERGE_BRANCH: &str = "card/demo/card-1";
 
 fn merge_scene(dir: &Path) -> (PathBuf, PathBuf, String, String) {
     let (work, tokens, _) = scene(dir, "merge", FILES);
+    token(&tokens, "demo", "read", None);
     sh(&work, &["checkout", "-qb", MERGE_BRANCH]);
     std::fs::write(work.join("src.txt"), "reviewed\n").unwrap();
     sh(&work, &["commit", "-qam", "reviewed change"]);
@@ -99,9 +100,10 @@ const MERGE_FORGE: &str = r#"
 branch=refs/heads/card/demo/card-1
 head=$(git ls-remote origin "$branch" | cut -f1)
 pull=https://forge.example.invalid/o/r/pull/1
+state=${PULL_STATE:-OPEN}
 case "$1 $2" in
-"pr list") printf '[{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}]\n' "$pull" "$head" ;;
-"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$pull" "$head" ;;
+"pr list") printf '[{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s"}]\n' "$pull" "$head" "$state" ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s","headRefName":"%s"}\n' "$pull" "$head" "$state" "${PULL_BRANCH:-${branch#refs/heads/}}" ;;
 *) exit 1 ;;
 esac"#;
 
@@ -219,6 +221,35 @@ fn next_merge_claim(accepted: &str) -> Value {
     next
 }
 
+fn merge_card_view(submitted: Option<&Value>, note: Option<&Value>) -> Value {
+    let history: Vec<Value> = submitted
+        .into_iter()
+        .map(|revision| {
+            json!({"seq": 1, "at": 1, "actor": "t", "verb": "submit",
+            "event": {"verb": "submit", "card": "card-1", "generation": 1,
+                "revision": revision, "adopts": []}})
+        })
+        .collect();
+    let notes: Vec<Value> = note
+        .into_iter()
+        .map(|note| json!({"generation": 1, "note": note}))
+        .collect();
+    json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 1},
+        "edits": 0, "generation": 2, "notes": notes, "submissions": history.len(),
+        "role": {"kind": "work", "file": {"reference": "cmrn:demo:card/card-1@0", "hash": "00"},
+            "pin": 1, "moves": 0, "commits": [], "relies_on": []},
+        "seat": {"band": "work", "position": 1}, "standing": {"kind": "planned"}},
+        "history": history, "lineage": "l-1",
+        "line": {"card": "card-1", "lane": "merge", "stale": [], "state": "planned", "waits_on": []}})
+}
+
+fn merge_history_api(claimed: Value, history: Value) -> StandIn {
+    api(claimed, move |req, _| {
+        (req.method == "GET" && req.path == "/v1/epochs/demo/cards/card-1")
+            .then(|| (200, history.to_string()))
+    })
+}
+
 #[test]
 fn a_merge_review_fix_continues_from_the_previous_resolution_in_a_fresh_clone() {
     let dir = tempfile::tempdir().unwrap();
@@ -240,7 +271,10 @@ fn a_merge_review_fix_continues_from_the_previous_resolution_in_a_fresh_clone() 
     assert_eq!(results(&first)[0].json()["revision"]["head"], merge);
 
     let fresh = fresh_merge_worktree(dir.path());
-    let second = api(next_merge_claim(&accepted), |_, _| None);
+    let second = merge_history_api(
+        next_merge_claim(&accepted),
+        merge_card_view(Some(&results(&first)[0].json()["revision"]), None),
+    );
     let out = run(
         (&second.url, &tokens),
         &fresh,
@@ -270,6 +304,55 @@ printf '{"summary":"Address review findings"}' > .cm/result.json
 }
 
 #[test]
+fn a_fresh_merge_claim_refuses_an_unrelated_commit_after_the_previous_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, accepted, _) = merge_scene(dir.path());
+    let origin = dir.path().join("origin.git");
+    let bin = forge(dir.path(), MERGE_FORGE);
+    let first = api(merge_reply(&accepted), |_, _| None);
+    let out = run(
+        (&first.url, &tokens),
+        &work,
+        "merge",
+        &[],
+        RESOLVE_MERGE,
+        &[("ACCEPTED", &accepted), ("RESOLUTION", "first resolution")],
+        Some(&bin),
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let revision = results(&first)[0].json()["revision"].clone();
+    std::fs::write(work.join("unrelated.txt"), "unrelated\n").unwrap();
+    sh(&work, &["add", "unrelated.txt"]);
+    sh(&work, &["commit", "-qm", "unrelated"]);
+    sh(&work, &["push", "-q", "origin", MERGE_BRANCH]);
+    let unrelated = sh(&origin, &["rev-parse", MERGE_BRANCH]);
+    assert_ne!(unrelated.as_str(), revision["head"]);
+
+    let fresh = fresh_merge_worktree(dir.path());
+    let second = merge_history_api(
+        next_merge_claim(&accepted),
+        merge_card_view(Some(&revision), None),
+    );
+    let out = run(
+        (&second.url, &tokens),
+        &fresh,
+        "merge",
+        &[],
+        r#"touch worker-reran
+printf '{"summary":"Submit the existing resolution"}' > .cm/result.json"#,
+        &[],
+        Some(&bin),
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(!fresh.join("worker-reran").exists());
+    assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), unrelated);
+    let reports = results(&second);
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].path.ends_with("/release"));
+    assert!(text(&out).1.contains(&unrelated), "{:?}", text(&out));
+}
+
+#[test]
 fn a_fresh_merge_claim_recovers_after_cm_is_killed_after_the_push() {
     use std::os::unix::process::ExitStatusExt;
 
@@ -277,7 +360,7 @@ fn a_fresh_merge_claim_recovers_after_cm_is_killed_after_the_push() {
     let (work, tokens, accepted, _) = merge_scene(dir.path());
     let origin = dir.path().join("origin.git");
     let forge_script = format!(
-        "if [ \"$1 $2\" = 'pr view' ] && [ -n \"${{KILL_AT_VIEW:-}}\" ]; then kill -KILL \"$PPID\"; exit 0; fi\n{MERGE_FORGE}"
+        "if [ \"$1 $2\" = 'pr view' ] && [ -n \"${{KILL_AT_VIEW:-}}\" ] && [ \"$(git ls-remote origin refs/heads/card/demo/card-1 | cut -f1)\" != \"$ACCEPTED\" ]; then kill -KILL \"$PPID\"; exit 0; fi\n{MERGE_FORGE}"
     );
     let bin = forge(dir.path(), &forge_script);
     let first = api(merge_reply(&accepted), |_, _| None);
@@ -300,7 +383,17 @@ fn a_fresh_merge_claim_recovers_after_cm_is_killed_after_the_push() {
     assert_ne!(merge, accepted);
 
     let fresh = fresh_merge_worktree(dir.path());
-    let second = api(next_merge_claim(&accepted), |_, _| None);
+    let note = first
+        .requests()
+        .into_iter()
+        .find(|req| req.path.ends_with("/notes"))
+        .expect("the resolution was recorded before the push")
+        .json()["note"]
+        .clone();
+    let second = merge_history_api(
+        next_merge_claim(&accepted),
+        merge_card_view(None, Some(&note)),
+    );
     let out = run(
         (&second.url, &tokens),
         &fresh,
@@ -322,7 +415,15 @@ printf '{"summary":"Submit the existing resolution"}' > .cm/result.json
 
 #[test]
 fn a_repeated_merge_claim_reports_the_exact_submission_after_confirmation_fails() {
-    for failed in ["forge view", "push and read-back"] {
+    let resolved = format!(
+        "{RESOLVE_MERGE}\nprintf '%s\\n' '{{\"usage\":{{\"input_tokens\":21,\"cached_input_tokens\":8,\"output_tokens\":4}}}}'"
+    );
+    for (failed, route) in [
+        ("forge view", "mapped"),
+        ("push and read-back", "fallback"),
+        ("forge view", "no_base"),
+        ("forge view", "plain"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, accepted, _) = merge_scene(dir.path());
         let origin = dir.path().join("origin.git");
@@ -330,7 +431,7 @@ fn a_repeated_merge_claim_reports_the_exact_submission_after_confirmation_fails(
         let bin = forge(
             dir.path(),
             &format!(
-                r#"if [ "$1 $2" = 'pr view' ] && [ "$FAIL_AT" = 'forge view' ]; then
+                r#"if [ "$1 $2" = 'pr view' ] && [ "$FAIL_AT" = 'forge view' ] && [ -f "$PUSHED" ]; then
     echo 'pull confirmation timed out' >&2
     exit 124
 fi
@@ -370,7 +471,7 @@ exec git "$@"
             &work,
             "merge",
             &[],
-            RESOLVE_MERGE,
+            &resolved,
             &[
                 ("ACCEPTED", &accepted),
                 ("RESOLUTION", "pushed"),
@@ -387,26 +488,172 @@ exec git "$@"
             serde_json::from_slice(&std::fs::read(work.join(".cm/merge-submission.json")).unwrap())
                 .unwrap();
         assert_eq!(kept["head"], sh(&origin, &["rev-parse", MERGE_BRANCH]));
+        assert_eq!(
+            kept["usage"],
+            json!({"input_tokens": 21, "cached_input_tokens": 8, "output_tokens": 4})
+        );
         std::fs::remove_file(work.join(".cm/result.json")).unwrap();
 
         let mut repeated = merge_reply(&accepted);
         repeated["repeated"] = json!(true);
-        let second = api(repeated, |_, _| None);
+        if route == "mapped" {
+            let wrong = api(repeated.clone(), |_, _| None);
+            let out = run(
+                (&wrong.url, &tokens),
+                &work,
+                "merge",
+                &[
+                    "--clone-origins",
+                    r#"{"fallback":"/wrong/origin","repositories":{"o/r":"/wrong/target"}}"#,
+                ],
+                "touch worker-reran",
+                &[],
+                Some(&bin),
+            );
+            assert!(!out.status.success(), "{:?}", text(&out));
+            assert!(text(&out).1.contains("did not clone the selected origin"));
+            assert!(!work.join("worker-reran").exists());
+            assert!(results(&wrong).is_empty(), "the claim must stay held");
+        }
+        let second = api(repeated, move |req, _| {
+            (route == "no_base"
+                && req.path.ends_with("/claims")
+                && req.json().get("base").is_none())
+            .then(|| (409, problem("no_base", "a work card needs a base")))
+        });
+        let origins = match route {
+            "mapped" => json!({"fallback": "/wrong/origin", "repositories": {"o/r": origin}}),
+            _ => json!({"fallback": origin, "repositories": {}}),
+        }
+        .to_string();
+        let more: Vec<&str> = if route == "plain" {
+            Vec::new()
+        } else {
+            vec!["--clone-origins", &origins]
+        };
         let out = run(
             (&second.url, &tokens),
             &work,
             "merge",
-            &[],
+            &more,
             "touch worker-reran",
             &[],
             Some(&bin),
         );
-        assert!(out.status.success(), "{failed}: {:?}", text(&out));
+        assert!(out.status.success(), "{failed}, {route}: {:?}", text(&out));
         assert!(!work.join("worker-reran").exists());
         let reports = results(&second);
         assert_eq!(reports.len(), 1);
         for field in ["head", "patch", "pull"] {
             assert_eq!(reports[0].json()["revision"][field], kept[field]);
+        }
+        assert_eq!(reports[0].json()["usage"], kept["usage"]);
+    }
+}
+
+#[test]
+fn a_kept_merge_rechecks_the_same_open_pull_before_retrying_the_push() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for (adopted, via_work, state, branch) in [
+        (true, true, "CLOSED", MERGE_BRANCH),
+        (false, false, "CLOSED", MERGE_BRANCH),
+        (true, false, "OPEN", "another-branch"),
+        (false, true, "OPEN", "another-branch"),
+        (true, true, "OPEN", MERGE_BRANCH),
+        (false, false, "OPEN", MERGE_BRANCH),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, accepted, _) = merge_scene(dir.path());
+        let origin = dir.path().join("origin.git");
+        let bin = forge(dir.path(), MERGE_FORGE);
+        tool(
+            &bin,
+            "git",
+            r#"
+PATH=${PATH#*:}
+for arg do
+    if [ "$arg" = push ] && [ -n "${KILL_BEFORE_PUSH:-}" ]; then
+        kill -KILL "$PPID"
+        exit 1
+    fi
+done
+exec git "$@"
+"#,
+        );
+        let mut claim = merge_reply(&accepted);
+        if adopted {
+            claim["target"]["pull"] = json!(1);
+        }
+        let first = api(claim.clone(), |_, _| None);
+        let out = run(
+            (&first.url, &tokens),
+            &work,
+            "merge",
+            &[],
+            RESOLVE_MERGE,
+            &[
+                ("ACCEPTED", &accepted),
+                ("RESOLUTION", "resolved"),
+                ("KILL_BEFORE_PUSH", "1"),
+            ],
+            Some(&bin),
+        );
+        assert_eq!(out.status.signal(), Some(9), "{:?}", text(&out));
+        assert!(results(&first).is_empty());
+        let kept: Value =
+            serde_json::from_slice(&std::fs::read(work.join(".cm/merge-submission.json")).unwrap())
+                .unwrap();
+        assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), accepted);
+
+        claim["repeated"] = json!(true);
+        let retry = api(claim, |_, _| None);
+        let env = [("PULL_STATE", state), ("PULL_BRANCH", branch)];
+        let out = if via_work {
+            run(
+                (&retry.url, &tokens),
+                &work,
+                "merge",
+                &[],
+                "touch worker-reran",
+                &env,
+                Some(&bin),
+            )
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_cm"))
+                .env("CM_API", &retry.url)
+                .env("CM_TOKEN_DIR", &tokens)
+                .env(
+                    "PATH",
+                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+                )
+                .envs(env)
+                .args(["submit", "--launch", "launch-1", "--worktree"])
+                .arg(&work)
+                .output()
+                .unwrap()
+        };
+        assert!(!work.join("worker-reran").exists());
+        let reports = results(&retry);
+        let remote = sh(&origin, &["rev-parse", MERGE_BRANCH]);
+        if state == "OPEN" && branch == MERGE_BRANCH {
+            assert!(out.status.success(), "{:?}", text(&out));
+            assert_eq!(reports.len(), 1);
+            for field in ["head", "patch", "pull"] {
+                assert_eq!(reports[0].json()["revision"][field], kept[field]);
+            }
+            assert_eq!(remote.as_str(), kept["head"]);
+        } else {
+            assert!(!out.status.success(), "{:?}", text(&out));
+            let refusal = if state == "CLOSED" { state } else { branch };
+            assert!(text(&out).1.contains(refusal), "{:?}", text(&out));
+            assert_eq!(remote, accepted);
+            assert_eq!(reports.len(), usize::from(via_work));
+            assert!(
+                reports
+                    .iter()
+                    .all(|report| report.path.ends_with("/release"))
+            );
         }
     }
 }
@@ -702,7 +949,9 @@ fn log_grant_reads(dir: &Path, bin: &Path) {
 fn results(api: &StandIn) -> Vec<Request> {
     api.requests()
         .into_iter()
-        .filter(|r| !r.path.ends_with("/claims"))
+        .filter(|r| {
+            r.method != "GET" && !r.path.ends_with("/claims") && !r.path.ends_with("/notes")
+        })
         .collect()
 }
 

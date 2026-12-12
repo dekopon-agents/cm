@@ -387,24 +387,8 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// stashed under a name holding the ended claim's card, so none is carried into this card's
 /// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
 /// the claim back, and the folder waits for a person to clean it.
-pub fn check_out(dir: &Path, file: &mut ClaimFile) -> Result<(), Error> {
+pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
     let place = file.place()?;
-    let merge_start = match &place {
-        Place::Branch {
-            target,
-            accepted: Some(accepted),
-        } => {
-            let tip = crate::git::remote_tip(dir, &target.branch)?;
-            if &tip != accepted && !merge_history(dir, accepted, &tip, &file.tip)? {
-                return Err(Error::Input(format!(
-                    "origin's {} is at {tip}, different from the accepted head {accepted} and its merge resolution",
-                    target.branch
-                )));
-            }
-            Some(tip)
-        }
-        _ => None,
-    };
     let scratch = matches!(place, Place::Detached { scratch: true, .. });
     for (mark, is_ref, _, end) in IN_PROGRESS {
         if !scratch && marked(dir, mark, *is_ref)?.is_some() {
@@ -415,7 +399,7 @@ pub fn check_out(dir: &Path, file: &mut ClaimFile) -> Result<(), Error> {
         Place::Branch { target, .. } => git(dir, &["branch", "--show-current"])? == target.branch,
         Place::Detached { scratch, .. } => *scratch,
     };
-    if (!here || merge_start.is_some()) && dirty(dir)? {
+    if (!here || file.merge_start.is_some()) && dirty(dir)? {
         let ended = ClaimFile::read(dir).map_or("no claim cm recorded".to_owned(), |f| {
             format!("card {}", f.card)
         });
@@ -434,10 +418,9 @@ pub fn check_out(dir: &Path, file: &mut ClaimFile) -> Result<(), Error> {
         Place::Branch { target, accepted } => (target, accepted),
     };
     let name = target.branch.as_str();
-    if let (Some(accepted), Some(start)) = (accepted, merge_start) {
-        check_out_merge(dir, name, &accepted, &start, &file.tip, here)?;
-        file.merge_start = Some(start);
-        return Ok(());
+    if let Some(accepted) = accepted {
+        let start = file.merge_start.as_ref().unwrap_or(&accepted);
+        return check_out_merge(dir, name, &accepted, start, &file.tip, here);
     }
     let remote = crate::git::remote_has(dir, name)?;
     if let (Some(pull), false) = (target.pull, remote) {
@@ -482,7 +465,8 @@ pub fn check_out(dir: &Path, file: &mut ClaimFile) -> Result<(), Error> {
     Ok(())
 }
 
-/// Advance to the remote tip or keep a committed resolution an earlier worker left ahead of it.
+/// Advance to the verified remote tip or keep a first resolution an earlier worker committed
+/// locally. Further edits must be made from the verified resolution under the current claim.
 fn check_out_merge(
     dir: &Path,
     name: &str,
@@ -495,8 +479,8 @@ fn check_out_merge(
     if holds(dir, &["show-ref", "--verify", "--quiet", &local])? {
         let head = crate::git::commit(dir, &local)?;
         let behind = crate::git::ancestor(dir, &head, start)?;
-        let can_continue = behind
-            || (first_parent_of(dir, start, &head)? && merge_history(dir, accepted, &head, main)?);
+        let can_continue =
+            behind || (start == accepted && merge_resolution(dir, accepted, start, &head, main)?);
         if !can_continue {
             return Err(Error::Input(format!(
                 "the local branch {name} is at {head} and cannot continue the merge from {start}"
@@ -516,7 +500,12 @@ fn check_out_merge(
 
 /// A repeated claim is already laid out. Check it without resetting the previous worker's
 /// work or giving back a claim that worker may still hold.
-pub(crate) fn verify_merge_start(dir: &Path, file: &ClaimFile, main: &Oid) -> Result<(), Error> {
+pub(crate) fn verify_merge_start(
+    dir: &Path,
+    file: &ClaimFile,
+    main: &Oid,
+    saved: Option<&Oid>,
+) -> Result<(), Error> {
     if let Place::Branch {
         target,
         accepted: Some(accepted),
@@ -527,10 +516,8 @@ pub(crate) fn verify_merge_start(dir: &Path, file: &ClaimFile, main: &Oid) -> Re
         let head = file.head(dir)?;
         let start = file.merge_start.as_ref().unwrap_or(&accepted);
         let remote = crate::git::remote_tip(dir, name)?;
-        if (remote != *start && remote != head)
-            || (head != *start
-                && !(first_parent_of(dir, start, &head)?
-                    && merge_history(dir, &accepted, &head, main)?))
+        if (remote != *start && (remote != head || saved != Some(&remote)))
+            || (head != *start && !merge_resolution(dir, &accepted, start, &head, main)?)
         {
             return Err(Error::Input(format!(
                 "the repeated merge claim started at {start}, but {name} is at {head} locally and {remote} on origin"
@@ -564,7 +551,7 @@ fn first_parent_history(dir: &Path, base: &Oid, head: &Oid) -> Result<String, Er
     )
 }
 
-pub(crate) fn first_parent_of(dir: &Path, base: &Oid, head: &Oid) -> Result<bool, Error> {
+fn first_parent_of(dir: &Path, base: &Oid, head: &Oid) -> Result<bool, Error> {
     Ok(base == head
         || first_parent_history(dir, base, head)?
             .lines()
@@ -597,6 +584,20 @@ pub(crate) fn merge_history(
         }
         _ => Ok(false),
     }
+}
+
+/// A first resolution must itself merge main. A review fix may add commits after the
+/// previously verified resolution as long as it keeps that first-parent history.
+pub(crate) fn merge_resolution(
+    dir: &Path,
+    accepted: &Oid,
+    start: &Oid,
+    head: &Oid,
+    main: &Oid,
+) -> Result<bool, Error> {
+    Ok(merge_history(dir, accepted, head, main)?
+        && first_parent_of(dir, start, head)?
+        && (start != accepted || crate::git::commit(dir, &format!("{head}^1"))? == *accepted))
 }
 
 /// `commit`, fetched from origin by its id, and read back as that commit.
@@ -976,6 +977,32 @@ pub fn adopted(dir: &Path, repo: &str, number: u64, name: &str) -> Result<String
             view.head_ref_name
         ))),
     }
+}
+
+/// The kept revision has a specific pull request. Even if another pull request for this
+/// branch is open now, a person's close of that request still stands before a retry pushes.
+pub(crate) fn require_open_merge_pull(
+    dir: &Path,
+    repo: &str,
+    name: &str,
+    url: &str,
+) -> Result<(), Error> {
+    let fields = format!("{PULL_FIELDS},headRefName");
+    let view: Named = pulls(
+        &gh(dir, Class::Local, &["pr", "view", url, "--json", &fields])?,
+        "pr view",
+    )?;
+    if view.pull.url == url
+        && view.pull.state == "OPEN"
+        && !view.pull.is_cross_repository
+        && view.head_ref_name == name
+    {
+        return Ok(());
+    }
+    Err(Error::Input(format!(
+        "the pull request {url} must still be open from {repo}:{name}. The forge returned {} ({}) from {} (from another repository: {})",
+        view.pull.url, view.pull.state, view.head_ref_name, view.pull.is_cross_repository
+    )))
 }
 
 /// After the push: the pull request the list proposed, or one opened now, accepted from one
