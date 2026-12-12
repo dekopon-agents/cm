@@ -3,9 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -20,6 +19,7 @@ use crate::error::Error;
 use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
+use crate::spawn::{Class, Mode as SpawnMode};
 use crate::tokens;
 use crate::work;
 
@@ -228,7 +228,7 @@ impl Pass<'_> {
                     .profile
                     .as_ref()
                     .map(|profile| profile.path.as_path());
-                entry.insert(Gate::read(account, profile_dir).await);
+                entry.insert(Gate::read(account, profile_dir));
             }
         }
 
@@ -584,24 +584,27 @@ impl<'a> Ready<'a> {
         let clone = self.worktrees.join(launch.as_str());
         let clone = std::path::absolute(&clone).map_err(|e| io(&clone, e))?;
         fs::create_dir_all(self.worktrees).map_err(|e| io(self.worktrees, e))?;
-        let mut git = git::command(self.worktrees);
-        let status = git
-            // Ctrl-C on the loop must let a confirmed start finish cloning.
-            .process_group(0)
-            // Use Git's transport for local paths too, so attempts share no objects on disk.
-            .args(["clone", "--no-local", "--"])
+        let shown = format!("git clone into {}", clone.display());
+        // Run's separate group lets a confirmed start finish cloning on Ctrl-C.
+        let output = git::clone_command(self.worktrees)
             .arg(self.origin)
             .arg(&clone)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| io(&clone, e))?;
-        if !status.success() {
-            return Err(StartError::CloneExited(status));
+            .start(&shown, SpawnMode::run(Class::Network))
+            .map_err(|error| StartError::Clone(error.into()))?;
+        if !output.status.success() {
+            let why = String::from_utf8_lossy(&output.stderr);
+            return Err(StartError::Clone(Error::Tool {
+                command: shown,
+                why: format!("{}: {}", output.status, why.trim()),
+            }));
         }
         Ok(clone)
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "spawn-supervised will move the detached cm work launch"
+    )]
     fn spawn(
         &self,
         epoch: &Id,
@@ -753,7 +756,6 @@ enum StartError {
         lane_matches: bool,
     },
     Clone(Error),
-    CloneExited(ExitStatus),
     Spawn(Error),
     Output(Error),
 }
@@ -775,11 +777,6 @@ impl StartError {
                 );
             }
             Self::Clone(error) => ("git clone", error),
-            Self::CloneExited(status) => {
-                return tracing::info!(
-                    stage = "git clone", reason = %status, "start failed"
-                );
-            }
             Self::Spawn(error) => ("launch cm work", error),
             Self::Output(error) => ("write launch output", error),
         };

@@ -1,5 +1,7 @@
 //! `cm` against a stand-in API inside the test: no private service is needed.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use common::*;
