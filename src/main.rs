@@ -571,18 +571,6 @@ fn main() -> ExitCode {
         eprintln!("cm: could not reset SIGCHLD: {error}");
         return ExitCode::FAILURE;
     }
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == spawn::WATCH_GROUP)
-    {
-        return match spawn::watch_group() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("cm work: process group watcher: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
     run_main()
 }
 

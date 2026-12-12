@@ -89,6 +89,142 @@ wait
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn killing_cm_by_name_still_removes_the_harness_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let name = format!("cm-{}", dir.path().file_name().unwrap().to_str().unwrap());
+    let binary = dir.path().join(&name);
+    std::fs::copy(env!("CARGO_BIN_EXE_cm"), &binary).unwrap();
+    let template = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[]);
+    let script = format!(
+        r#"{FORKERS}
+fork_workers
+echo $$ > .cm/harness-pid
+wait
+"#
+    );
+    for _ in 0..8 {
+        let pid = work.join(".cm/harness-pid");
+        let mut cm = Command::new(&binary)
+            .args(template.get_args())
+            .env("CM_API", &api.url)
+            .env("CM_TOKEN_DIR", &tokens)
+            .args(["sh", "-c", &script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let group = running_group(&pid);
+        let forking = wait_for(3, || live_group(&group).len() >= 6);
+        let killed = Command::new("/usr/bin/killall")
+            .args(["-9", &name])
+            .status()
+            .unwrap();
+        if !killed.success() {
+            cm.kill().unwrap();
+        }
+        assert_eq!(cm.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_group_ended(&group);
+        assert!(forking, "the harness never forked grandchildren");
+        assert!(killed.success());
+        std::fs::remove_file(pid).unwrap();
+    }
+    assert!(results(&api).is_empty());
+}
+
+fn running_group(pid: &Path) -> String {
+    assert!(wait_for(10, || {
+        std::fs::metadata(pid).is_ok_and(|file| file.len() > 0)
+    }));
+    group_of(&std::fs::read_to_string(pid).unwrap())
+}
+
+fn watcher_of(owner: u32, group: &str) -> String {
+    let out = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,pgid="])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let owner = owner.to_string();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let mut watchers = stdout.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let (pid, parent, pgid) = (fields.next()?, fields.next()?, fields.next()?);
+        (parent == owner && pid == pgid && pgid != group).then_some(pid)
+    });
+    let watcher = watchers
+        .next()
+        .expect("cm's child outside the harness group");
+    assert!(watchers.next().is_none());
+    watcher.to_owned()
+}
+
+#[test]
+fn watcher_death_still_cleans_up_at_exit_and_cutoff() {
+    std::thread::scope(|scope| {
+        for cut in [false, true] {
+            scope.spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+                let script = r#"
+trap '' TERM
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $$ > .cm/harness-pid
+while [ ! -e .cm/exit ]; do sleep 0.03; done
+"#;
+                let cutoff = now() + 6;
+                let lease = if cut { cutoff + 600 } else { FAR };
+                let api = api(reply("work", "claim-1", &base, lease), |_, _| None);
+                let mut cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+                    .args(["sh", "-c", script])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let group = running_group(&work.join(".cm/harness-pid"));
+                let watcher = watcher_of(cm.id(), &group);
+                let killed = Command::new("kill")
+                    .args(["-KILL", &watcher])
+                    .status()
+                    .unwrap();
+                assert!(killed.success());
+                if !cut {
+                    std::fs::write(work.join(".cm/exit"), []).unwrap();
+                }
+                let start = std::time::Instant::now();
+                let bound = std::time::Duration::from_secs(if cut { 14 } else { 3 });
+                let mut finished = cm.try_wait().unwrap().is_some();
+                while !finished && start.elapsed() < bound {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    finished = cm.try_wait().unwrap().is_some();
+                }
+                if !finished {
+                    cm.kill().unwrap();
+                }
+                let status = cm.wait().unwrap();
+                assert_group_ended(&group);
+                assert!(finished && status.success(), "cutoff {cut}, {status}");
+                let sent = results(&api);
+                assert_eq!(sent.len(), 1);
+                assert!(sent[0].path.ends_with("/release"));
+                let body = sent[0].json();
+                let reason = body["reason"].as_str().unwrap();
+                assert_eq!(
+                    reason.contains("lease had ten minutes left"),
+                    cut,
+                    "{reason}"
+                );
+                if cut {
+                    assert!(now() <= cutoff + 8);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn cutoff_lets_the_harness_handle_term_then_kills_its_group() {
     let dir = tempfile::tempdir().unwrap();

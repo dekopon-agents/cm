@@ -458,11 +458,11 @@ fn a_cutoff_marks_the_bytes_already_queued_before_term() {
 #[test]
 fn a_failed_harness_start_reaps_the_watcher_and_leader() {
     let (mut watch, group) = Watcher::start().unwrap();
-    let watcher = watch.0.id().to_string();
+    let watcher = watch.child.id().to_string();
     let mut command = Spec::new("/no-such-harness").command();
     watch.arm(&mut command, group).unwrap();
     let error = command.spawn().unwrap_err();
-    assert!(watch.0.wait().unwrap().success());
+    watch.shutdown().unwrap();
     drop(watch);
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert!(!alive(&watcher));
@@ -470,12 +470,25 @@ fn a_failed_harness_start_reaps_the_watcher_and_leader() {
 }
 
 #[test]
-fn watch_group_fixture() {
-    if std::env::var_os(WATCH_GROUP).is_some() {
-        reset_sigchld().unwrap();
-        watch_group().unwrap();
-        std::process::exit(0);
+fn a_stopped_watcher_cannot_block_shutdown() {
+    let tree = Tree::new();
+    let supervised = shell("trap '' TERM; sleep 30 & echo $! > grandchild; touch ready; wait")
+        .current_dir(tree.path())
+        .supervised("fixture shell")
+        .unwrap();
+    let watcher = supervised.watch.child.id().to_string();
+    let began = Instant::now();
+    while !tree.path().join("ready").exists() {
+        assert!(began.elapsed() < GRACE);
+        std::thread::sleep(TICK);
     }
+    assert!(signal_fixture("STOP", &watcher));
+    let (ran, _) = supervised
+        .wait("fixture shell", Some(0), SHORT, |_| {})
+        .unwrap();
+    assert!(matches!(ran, Ran::Cut { cutoff: 0 }));
+    assert!(!alive(&watcher));
+    assert!(!alive(&tree.grandchild()));
 }
 
 /// Hold the forked command inside pre_exec. Suspending the watcher lets the start
@@ -489,7 +502,7 @@ fn cm_killed_before_authorization_cannot_start_the_harness() {
         let mut command = shell("echo ran > \"$1\"")
             .args([OsString::from("sh"), marker])
             .command();
-        pause_before_authorization(&mut command, watch.0.id() as libc::pid_t, group);
+        pause_before_authorization(&mut command, watch.child.id() as libc::pid_t, group);
         watch.arm(&mut command, group).unwrap();
         // The outer test kills this owner before the child's pre_exec can return.
         panic!("owner survived: {:?}", command.spawn());
