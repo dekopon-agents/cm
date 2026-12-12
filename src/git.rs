@@ -124,6 +124,32 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_owned()
 }
 
+/// A clone for one launch. Use Git's transport for local paths too, so attempts
+/// share no objects on disk. The loop's Ctrl-C must let a confirmed start finish.
+pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
+    use std::os::unix::process::CommandExt;
+
+    let parent = dir
+        .parent()
+        .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
+    std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    let failed = |why| Error::Tool {
+        command: format!("git clone into {}", dir.display()),
+        why,
+    };
+    let output = command(parent)
+        .process_group(0)
+        .args(["clone", "--no-local", "--"])
+        .arg(origin)
+        .arg(dir)
+        .output()
+        .map_err(|e| failed(e.to_string()))?;
+    match output.status.success() {
+        true => Ok(()),
+        false => Err(failed(format!("{}: {}", output.status, stderr(&output)))),
+    }
+}
+
 /// `git push origin` of `refspec` to `url`, a push URL cm read earlier, and to nowhere
 /// else. For this push only, origin's push URLs are cleared and replaced by one random
 /// placeholder, and one exact `insteadOf` maps the placeholder to `url`. Git rewrites by

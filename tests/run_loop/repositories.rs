@@ -1,0 +1,416 @@
+//! Claim replies select the origin for loop workers, including failures before checkout.
+
+use super::*;
+
+fn settings(rig: &Rig, entries: &str) {
+    rig.settings(&format!(
+        "{}{}\n[repositories]\n{entries}",
+        default_harnesses(),
+        rig.lane_settings("build", "")
+    ));
+}
+
+fn target(card: &str, repository: &str) -> Value {
+    json!({"repository": repository, "branch": format!("card/demo/{card}")})
+}
+
+fn reply(card: &str, kind: &str, target: Option<Value>, judged: Option<&str>) -> Value {
+    let packet = format!("{kind}\n");
+    let mut reply = json!({
+        "kind": "claimed", "repeated": false, "claim": format!("claim-{card}"),
+        "card": card, "card_kind": kind, "generation": 1,
+        "lease_until": 4_000_000_000u64, "packet": packet, "pins": [],
+    });
+    if let Some(target) = target {
+        reply["target"] = target;
+    }
+    if let Some(judged) = judged {
+        reply["judges"] = json!({"kind": "commit", "commit": judged});
+    }
+    reply
+}
+
+fn clone_path(trees: &Path, request: &Value) -> PathBuf {
+    trees.join(request["launch"].as_str().unwrap())
+}
+
+fn reason(report: &Request) -> String {
+    report.json()["reason"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn claims_on_one_lane_select_their_origins_and_checkout_commits() {
+    let rig = Rig::new();
+    let x = repository(&rig.path("x"), &[("source", "in x\n")]);
+    let y = repository(&rig.path("y"), &[("source", "in y\n")]);
+    let x_base = sh(&x, &["rev-parse", "HEAD"]);
+    let y_base = sh(&y, &["rev-parse", "HEAD"]);
+    let x_tip = commit(&x, &[("source", "x updated\n")], "advance x");
+    let y_tip = commit(&y, &[("source", "y updated\n")], "advance y");
+    let x_origin = rig.path("x/origin.git");
+    let y_origin = rig.path("y/origin.git");
+    let fallback = rig.path("origin.git");
+    let fallback_tip = sh(&fallback, &["rev-parse", "main"]);
+    for (origin, other_commit) in [(&x_origin, &y_base), (&y_origin, &x_base)] {
+        let absent = Command::new("git")
+            .current_dir(origin)
+            .args(["cat-file", "-e", other_commit])
+            .status()
+            .unwrap();
+        assert!(!absent.success(), "{other_commit} exists in {origin:?}");
+    }
+    settings(
+        &rig,
+        &format!("\"a/x\" = {x_origin:?}\n\"A/Y\" = {y_origin:?}"),
+    );
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+set -e
+cat > packet-seen
+case "$(cat packet-seen)" in
+    review|preflight) printf '{"verdict":"accept","findings":[]}' ;;
+    bug) printf '{"result":"none"}' ;;
+    work) printf '{"ask":"test worker finished"}' ;;
+    *) exit 1 ;;
+esac > .cm/result.json
+"#,
+    );
+    let cases = [
+        ("review-x", "review", Some("A/X"), &x_origin, &x_base),
+        ("review-y", "review", Some("a/y"), &y_origin, &y_base),
+        ("bug-y", "bug", Some("a/y"), &y_origin, &y_tip),
+        ("preflight-x", "preflight", Some("a/x"), &x_origin, &x_tip),
+        ("work-y", "work", Some("a/y"), &y_origin, &y_base),
+        ("unmapped", "bug", Some("a/z"), &fallback, &fallback_tip),
+        ("no-target", "bug", None, &fallback, &fallback_tip),
+    ];
+    let cards = cases.map(|(card, ..)| card);
+    let replies: BTreeMap<_, _> = cases
+        .iter()
+        .map(|&(card, kind, repository, _, commit)| {
+            let target = repository.map(|repository| {
+                let mut target = target(card, repository);
+                if kind == "work" {
+                    target["base"] = json!({"from": "preflight", "commit": commit});
+                }
+                target
+            });
+            let judged = (kind == "review").then_some(commit.as_str());
+            (card, reply(card, kind, target, judged))
+        })
+        .collect();
+    let state = rig.basic(vec![lane("build", &cards, cards.len() as u32, 0)]);
+    let trees = rig.path("trees/build");
+    let api = StandIn::start({
+        let trees = trees.clone();
+        move |req, _| {
+            if req.path.ends_with("/claims") {
+                let body = req.json();
+                assert!(body.get("base").is_none(), "{body}");
+                assert!(!clone_path(&trees, &body).exists());
+                let card = body["card"].as_str().unwrap();
+                return (200, replies[card].to_string());
+            }
+            if let Some(claim) = req.path.strip_suffix("/result") {
+                let card = claim
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .strip_prefix("claim-")
+                    .unwrap();
+                let body = req.json();
+                let receipt = if body["kind"] == "verdict" {
+                    json!({"kind": "judged", "card": card, "verdict": "accept"})
+                } else {
+                    json!({"kind": "submitted", "card": card, "submission": 1})
+                };
+                return (
+                    200,
+                    json!({"repeated": false, "receipt": receipt, "opened": []}).to_string(),
+                );
+            }
+            state.answer(req)
+        }
+    });
+    // Seven cards on one lane need a second pass because of the hourly start ceiling.
+    let runner = rig.run(&api, "1");
+    let results = calls(&api, "/result", 6);
+    assert_eq!(calls(&api, "/asks", 1).len(), 1);
+    runner.stop();
+    assert!(requests(&api, "/release").is_empty());
+    let claims = requests(&api, "/claims");
+    let starts = requests(&api, "/starts");
+    assert_eq!(claims.len(), cases.len());
+    assert_eq!(starts.len(), cases.len());
+    for (card, kind, _, origin, commit) in cases {
+        let claim = claims
+            .iter()
+            .find(|req| req.json()["card"] == card)
+            .unwrap()
+            .json();
+        assert!(
+            starts
+                .iter()
+                .any(|start| start.json()["launch"] == claim["launch"])
+        );
+        let clone = clone_path(&trees, &claim);
+        assert_eq!(
+            sh(&clone, &["remote", "get-url", "origin"]),
+            origin.to_str().unwrap()
+        );
+        assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), *commit);
+        assert_eq!(
+            fs::read_to_string(clone.join("packet-seen"))
+                .unwrap()
+                .trim(),
+            kind
+        );
+        let branch = sh(&clone, &["branch", "--show-current"]);
+        if kind == "work" {
+            assert_eq!(branch, format!("card/demo/{card}"));
+        } else {
+            assert!(branch.is_empty(), "{card} ran on {branch}");
+        }
+        if kind != "work" {
+            let result = results
+                .iter()
+                .find(|req| req.path.ends_with(&format!("/claim-{card}/result")))
+                .unwrap()
+                .json();
+            if kind == "preflight" {
+                assert_eq!(result["target"], *commit);
+                let file: Value =
+                    serde_json::from_slice(&fs::read(clone.join(".cm/claim.json")).unwrap())
+                        .unwrap();
+                assert!(file["target"].get("base").is_none());
+            }
+            if kind == "bug" {
+                assert_eq!(result["revision"]["commit"], *commit);
+            }
+        }
+    }
+}
+
+#[test]
+fn no_base_retries_the_same_launch_and_releases_a_base_from_the_wrong_origin() {
+    for mode in ["empty", "same", "different"] {
+        let rig = Rig::new();
+        let fallback = rig.path("origin.git");
+        let other = rig.path("different.git");
+        let entries = match mode {
+            "empty" => String::new(),
+            "same" => format!("\"A/X\" = {fallback:?}"),
+            _ => format!("\"A/X\" = {other:?}"),
+        };
+        settings(&rig, &entries);
+        let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+        let trees = rig.path("trees/build");
+        let tip = state.base.clone();
+        let api = StandIn::start({
+            let trees = trees.clone();
+            move |req, _| {
+                if req.path.ends_with("/claims") {
+                    let body = req.json();
+                    let clone = clone_path(&trees, &body);
+                    if body.get("base").is_none() {
+                        assert!(!clone.exists());
+                        return (409, problem("no_base", "a work card needs a base"));
+                    }
+                    assert_eq!(body["base"], state.base);
+                    assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), state.base);
+                    let mut target = target("work", "a/x");
+                    target["base"] = json!({"from": "client", "commit": state.base});
+                    return (200, reply("work", "work", Some(target), None).to_string());
+                }
+                state.answer(req)
+            }
+        });
+        let runner = rig.run(&api, "60");
+        let different = mode == "different";
+        let route = if different { "/release" } else { "/asks" };
+        calls(&api, route, 1);
+        runner.stop();
+        let report = requests(&api, route);
+        assert_eq!(report.len(), 1);
+        let starts = requests(&api, "/starts");
+        assert_eq!(starts.len(), 1, "{mode}");
+        let claims: Vec<_> = requests(&api, "/claims")
+            .iter()
+            .map(Request::json)
+            .collect();
+        assert_eq!(claims.len(), 2, "{mode}");
+        let launch = &starts[0].json()["launch"];
+        for claim in &claims {
+            assert_eq!(claim["launch"], *launch);
+            assert_eq!(claim["card"], "work");
+        }
+        assert!(claims[0].get("base").is_none());
+        assert_eq!(claims[1]["base"], tip);
+        let clone = clone_path(&trees, &claims[1]);
+        assert_eq!(
+            sh(&clone, &["remote", "get-url", "origin"]),
+            fallback.to_str().unwrap()
+        );
+        assert_eq!(clone.join("packet-seen").exists(), !different);
+        if different {
+            assert!(requests(&api, "/asks").is_empty());
+            let reason = reason(&report[0]);
+            for required in ["a/x", fallback.to_str().unwrap(), other.to_str().unwrap()] {
+                assert!(reason.contains(required), "{reason}");
+            }
+        } else {
+            assert!(requests(&api, "/release").is_empty());
+            assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), tip);
+        }
+    }
+}
+
+#[test]
+fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
+    for (case, expected) in [
+        ("missing-origin", "does not exist"),
+        ("lane-bug", "does not exist"),
+        ("no-main", "couldn't find remote ref refs/heads/main"),
+        ("not-ready", "holds a report that never reached the API"),
+    ] {
+        let rig = Rig::new();
+        let origin = rig.path("mapped/origin.git");
+        match case {
+            "no-main" => {
+                repository(&rig.path("mapped"), &[("source", "no main\n")]);
+                sh(&origin, &["branch", "-m", "other"]);
+            }
+            "not-ready" => {
+                repository(&rig.path("mapped"), &[(".cm/unsent.json", "{}")]);
+            }
+            _ => {}
+        }
+        let lane_bug = case == "lane-bug";
+        if lane_bug {
+            rig.settings(&format!(
+                "{}{}\n[repositories]\n",
+                default_harnesses(),
+                rig.lane_origin("build", &origin, "")
+            ));
+        } else {
+            settings(&rig, &format!("\"a/x\" = {origin:?}"));
+        }
+        let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/claims") {
+                assert!(req.json().get("base").is_none());
+                let target = (!lane_bug).then(|| target("bug", "a/x"));
+                return (200, reply("bug", "bug", target, None).to_string());
+            }
+            state.answer(req)
+        });
+        let runner = rig.run(&api, "60");
+        calls(&api, "/release", 1);
+        runner.stop();
+        let releases = requests(&api, "/release");
+        assert_eq!(releases.len(), 1);
+        assert_eq!(requests(&api, "/starts").len(), 1);
+        assert!(requests(&api, "/result").is_empty());
+        assert!(requests(&api, "/asks").is_empty());
+        let claims = requests(&api, "/claims");
+        assert_eq!(claims.len(), 1);
+        let clone = clone_path(&rig.path("trees/build"), &claims[0].json());
+        assert!(!clone.join("packet-seen").exists());
+        assert!(!clone.join(".cm/claim.json").exists());
+        let reason = reason(&releases[0]);
+        let destination = if lane_bug {
+            "lane build"
+        } else {
+            "repository a/x"
+        };
+        for required in [destination, origin.to_str().unwrap(), expected] {
+            assert!(reason.contains(required), "{case}: {reason}");
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_loop_leaves_its_worker_to_retry_a_claim_before_cloning() {
+    let rig = Rig::new();
+    let origin = rig.path("origin.git");
+    settings(&rig, &format!("\"a/x\" = {origin:?}"));
+    let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+    let (disconnect, first_reply) = mpsc::channel();
+    let first = RefCell::new(None);
+    let trees = rig.path("trees/build");
+    let api = StandIn::start_with({
+        let trees = trees.clone();
+        move |req, _| {
+            if req.path.ends_with("/claims") {
+                let body = req.json();
+                assert!(body.get("base").is_none());
+                assert!(!clone_path(&trees, &body).exists());
+                if let Some(retried) = &*first.borrow() {
+                    assert_eq!(&body, retried);
+                    let mut claimed = reply("bug", "bug", Some(target("bug", "a/x")), None);
+                    claimed["repeated"] = json!(true);
+                    return Reply::Answer(200, claimed.to_string());
+                }
+                first.replace(Some(body));
+                first_reply.recv_timeout(WAIT).unwrap();
+                return Reply::Disconnect;
+            }
+            state.answer(req).into()
+        }
+    });
+    let runner = rig.run(&api, "60");
+    let first_claim = calls(&api, "/claims", 1);
+    runner.stop();
+    disconnect.send(()).unwrap();
+    calls(&api, "/asks", 1);
+    let starts = requests(&api, "/starts");
+    assert_eq!(starts.len(), 1);
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 2);
+    let claim = first_claim[0].json();
+    assert_eq!(claim["launch"], starts[0].json()["launch"]);
+    assert!(clone_path(&trees, &claim).join("packet-seen").is_file());
+    assert!(requests(&api, "/release").is_empty());
+}
+
+#[test]
+fn invalid_repository_origins_and_duplicate_names_prevent_starts() {
+    for (entries, diagnostics) in [
+        (
+            "\"a/one\" = 'relative/path'",
+            &["a/one", "absolute path"][..],
+        ),
+        (
+            "\"a/one\" = '/somewhere'\n\"A/ONE\" = '/elsewhere'",
+            &["a/one", "A/ONE", "same repository"],
+        ),
+        (
+            "\"a/one\" = 'relative/path'\n\"a/two\" = 5\n\"A/TWO\" = ''",
+            &[
+                "a/one",
+                "a/two",
+                "A/TWO",
+                "absolute path",
+                "same repository",
+            ],
+        ),
+        (
+            "\"a/one\" = '/one'\n\"a/one\" = '/two'",
+            &["a/one", "duplicate key"],
+        ),
+    ] {
+        let rig = Rig::new();
+        settings(&rig, entries);
+        let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, EVENTS, 1);
+        let (_, stderr) = text(&runner.stop());
+        assert!(stderr.contains("settings.toml"), "{stderr}");
+        for diagnostic in diagnostics {
+            assert!(stderr.contains(diagnostic), "{stderr}");
+        }
+        assert!(requests(&api, "/starts").is_empty());
+    }
+}

@@ -20,8 +20,8 @@ Start the runner with
 `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
 Each pass renews tokens due within six hours and rereads both configuration files. The lane
 table uses the same format as `cm epoch apply` and supplies each lane's harness, model and
-effort. The runner settings map each harness to its command and each lane to its repository
-and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
+effort. The runner settings map each harness to its command and each lane to its fallback
+origin and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
 `adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
 on the origin's `main` grants direct commits for the claim's target repository.
 
@@ -29,14 +29,18 @@ on the origin's `main` grants direct commits for the claim's target repository.
 [harnesses]
 codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
 
+[repositories]
+"owner/another-repository" = "/path/to/another-repository.git"
+
 [lanes.example-worker]
 origin = "/path/to/repository.git"
 worktrees = "/path/to/worktrees"
 logs = "/path/to/logs"
 ```
 
-Use an absolute local path or a network address for `origin`. Each lane fetches and pushes
-through that address. The `worktrees` and `logs` directories can be relative to the runner's
+Use an absolute local path or a network address for each origin. The lane's `origin` is
+required. The optional `[repositories]` table uses case-insensitive repository names, with
+one entry per repository. The `worktrees` and `logs` directories can be relative to the runner's
 working directory. A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.
@@ -57,8 +61,16 @@ The reported reset must be within one hour of `until`. The earlier time ends the
 even during a pass. Delete the entry to withdraw authorization for the next pass. If the gauge
 supplies no reset, the loop holds starts at the ceiling.
 
-Each confirmed start gets an independent clone at `<worktrees>/<launch>` and appends output to
-`<logs>/<launch>.log`. A new attempt picks up the card's published branch in its own clone.
-Earlier attempts keep their clones and unpublished changes.
-Ctrl-C lets an in-flight start finish through its API retries and launches its worker if
-confirmed. Workers already launched finish independently.
+With `[repositories]`, the worker claims without a base commit, then clones the origin
+mapped to the claim's target repository. It uses the lane's origin if the repository is
+unmapped or the claim has no target. A preflight with no target base reads the selected
+origin's main tip and names that commit in its verdict. If the API refuses the claim with
+`no_base`, the worker clones the lane's origin and retries under the same launch with its
+main tip. If that claim maps to a different origin, or if clone setup fails after claiming,
+the worker releases the claim before running the harness.
+
+Omit `[repositories]` to clone the lane's origin before claiming with its main tip. Workers
+use an independent clone at `<worktrees>/<launch>` and append output to `<logs>/<launch>.log`.
+A new attempt picks up the card's published branch in its own clone. Earlier attempts keep
+their clones and unpublished changes. Ctrl-C lets an in-flight start finish through its
+API retries and launches its worker if confirmed. Workers already launched finish independently.

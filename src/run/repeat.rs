@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -20,6 +19,7 @@ use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::tokens;
+use crate::work::CloneOrigins;
 
 enum Interrupt {
     Listening(Signal),
@@ -250,6 +250,39 @@ struct Settings {
     lanes: BTreeMap<String, Lane>,
     #[serde(default)]
     push_through: Vec<toml::Value>,
+    #[serde(default, deserialize_with = "repository_origins")]
+    repositories: Option<BTreeMap<String, String>>,
+}
+
+fn repository_origins<'de, D>(input: D) -> Result<Option<BTreeMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = BTreeMap::<String, toml::Value>::deserialize(input)?;
+    let mut origins = BTreeMap::new();
+    let mut seen = BTreeMap::new();
+    let mut problems = Vec::new();
+    for (repository, origin) in &entries {
+        let key = repository.to_ascii_lowercase();
+        if let Some(first) = seen.insert(key.clone(), repository) {
+            problems.push(format!(
+                "repositories entry {repository:?} names the same repository as {first:?}"
+            ));
+        }
+        match origin.as_str() {
+            Some(origin) if absolute_or_remote(origin) => {
+                origins.insert(key, origin.to_owned());
+            }
+            _ => problems.push(format!(
+                "repositories entry {repository:?}: origin must be an absolute path or a network address"
+            )),
+        }
+    }
+    if problems.is_empty() {
+        Ok(Some(origins))
+    } else {
+        Err(serde::de::Error::custom(problems.join(". ")))
+    }
 }
 
 impl Settings {
@@ -397,6 +430,7 @@ impl<'a> Profile<'a> {
 
 struct Ready<'a> {
     origin: &'a str,
+    repositories: Option<&'a BTreeMap<String, String>>,
     worktrees: &'a Path,
     logs: &'a Path,
     profile: Option<Profile<'a>>,
@@ -445,6 +479,7 @@ impl<'a> Ready<'a> {
         match (command, origin, worktrees, logs, profile) {
             (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile)) => Ok(Self {
                 origin,
+                repositories: settings.repositories.as_ref(),
                 worktrees,
                 logs,
                 profile,
@@ -489,24 +524,8 @@ impl<'a> Ready<'a> {
         launch: &Id,
         clone: &Path,
     ) -> Result<(), Error> {
-        fs::create_dir_all(self.worktrees).map_err(|e| Error::io(self.worktrees, e))?;
-        let mut git = git::command(self.worktrees);
-        let failed = |why| Error::Tool {
-            command: format!("git clone into {}", clone.display()),
-            why,
-        };
-        let output = git
-            // Ctrl-C on the loop must let a confirmed start finish cloning.
-            .process_group(0)
-            // Use Git's transport for local paths too, so attempts share no objects on disk.
-            .args(["clone", "--no-local", "--"])
-            .arg(self.origin)
-            .arg(clone)
-            .output()
-            .map_err(|e| failed(e.to_string()))?;
-        if !output.status.success() {
-            let why = String::from_utf8_lossy(&output.stderr);
-            return Err(failed(format!("{}: {}", output.status, why.trim())));
+        if self.repositories.is_none() {
+            git::clone_into(clone, self.origin)?;
         }
         fs::create_dir_all(self.logs).map_err(|e| Error::io(self.logs, e))?;
         let log_path = self.logs.join(format!("{launch}.log"));
@@ -525,6 +544,21 @@ impl<'a> Ready<'a> {
         if self.direct {
             command.arg("--direct");
         }
+        match self.repositories {
+            Some(repositories) => {
+                let origins = CloneOrigins {
+                    fallback: self.origin.to_owned(),
+                    repositories: repositories.clone(),
+                };
+                let arg = serde_json::to_string(&origins).map_err(|e| {
+                    Error::Input(format!("could not pass clone origins to cm work: {e}"))
+                })?;
+                command.arg("--clone-origins").arg(arg);
+            }
+            None => {
+                command.current_dir(clone);
+            }
+        }
         command
             .arg("--worktree")
             .arg(clone)
@@ -538,7 +572,6 @@ impl<'a> Ready<'a> {
                 "--",
             ])
             .args(&self.command)
-            .current_dir(clone)
             .env("CM_TOKEN_DIR", tokens)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
