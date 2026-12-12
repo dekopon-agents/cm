@@ -54,13 +54,20 @@ push_through = [{ account = "codex" }, { account = "claude:review", until = "202
 ```
 
 The optional `until` is an RFC 3339 time string. An entry without `until` lasts one week
-from the settings file's modification time when the runner first sees it. While the runner
-is running, an unrelated save keeps the original deadline for each unchanged entry. The
-earliest weekly reset the runner reads for that entry can end it sooner, even during a pass.
-A restart uses the current file modification time and the resets it reads after startup.
-Delete an entry to withdraw authorization on the next pass. A bad entry holds starts for
-its account and is reported each pass. Entries with no known account are reported and
-hold no lanes.
+from the settings file's modification time when the runner first sees it. The account's
+weekly reset can end an entry sooner, even during a pass. A reset can be read from the
+gauge even if its usage percentage is missing.
+
+The runner keeps each unchanged entry's original edit time and earliest observed reset
+across saves and restarts. For `settings.toml`, it stores them in
+`settings.toml.push-through.json` and coordinates updates with
+`settings.toml.push-through.lock` beside it. If it cannot load or save that state,
+it reports the error and applies the ordinary weekly ceilings.
+
+Delete an entry to withdraw authorization on the next pass. To renew an ended entry,
+change its `until`, or leave it out for a pass before adding it again. A bad entry holds
+starts for its account and is reported each pass. Entries with no known account are
+reported and hold no lanes.
 
 Each confirmed start gets an independent clone at `<worktrees>/<launch>` and appends output to
 `<logs>/<launch>.log`. A new attempt picks up the card's published branch in its own clone.

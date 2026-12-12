@@ -13,7 +13,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use super::gauge::{Account, Gate, Permission, PushThrough, ResetTime, TimeError};
+use super::gauge::{Account, Gate, Permission, ResetTime, TimeError};
+use super::push_through;
 use super::{Mode, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
@@ -56,7 +57,7 @@ pub(super) async fn run(
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
     let every = Duration::from_secs(every);
-    let mut push_through = BTreeMap::new();
+    let mut push_through = None;
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
         if let Err(error) =
@@ -70,14 +71,17 @@ pub(super) async fn run(
         let table = read_lanes(lanes)
             .map_err(|error| eprintln!("cm run: lanes: {error}"))
             .ok();
-        let config = match read_settings(settings) {
+        let config = match refresh_settings(settings, &mut push_through) {
             Ok((runner, written_at)) => {
-                let held_accounts =
-                    runner.push_through(table.as_ref(), settings, written_at, &mut push_through);
+                let Entries { seen, valid, held } = runner.push_through(table.as_ref(), settings);
+                if let Some(state) = &mut push_through {
+                    state.reconcile(seen, valid, written_at);
+                    save_push_through(state);
+                }
                 table.map(|table| Config {
                     table,
                     runner,
-                    held_accounts,
+                    held_accounts: held,
                 })
             }
             Err(error) => {
@@ -94,6 +98,8 @@ pub(super) async fn run(
             interrupt: &mut interrupt,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
+        // If the pass skipped starts, release the lock here. Keep unsaved changes for a retry.
+        drop(push_through.take_if(|state| state.is_saved()));
         if interrupt.wait(every.saturating_sub(began.elapsed())).await {
             break;
         }
@@ -101,9 +107,35 @@ pub(super) async fn run(
     Ok(())
 }
 
+fn refresh_settings(
+    path: &Path,
+    state: &mut Option<push_through::State>,
+) -> Result<(Settings, i128), Error> {
+    let (settings, written_at) = read_settings(path)?;
+    if state.is_none() {
+        match push_through::State::open(path, settings.push_through.is_some()) {
+            Ok(Some(opened)) => {
+                *state = Some(opened);
+                // The settings can change while another runner owns the lock.
+                // Re-read them before reconciling state under our lock.
+                return read_settings(path);
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("cm run: push_through unavailable: {error}"),
+        }
+    }
+    Ok((settings, written_at))
+}
+
+fn save_push_through(state: &mut push_through::State) {
+    if let Err(error) = state.save() {
+        eprintln!("cm run: push_through unavailable: {error}");
+    }
+}
+
 pub(super) struct Pass<'a> {
     config: Option<Config>,
-    push_through: &'a mut BTreeMap<String, PushThrough>,
+    push_through: &'a mut Option<push_through::State>,
     interrupt: &'a mut Interrupt,
 }
 
@@ -175,11 +207,23 @@ impl Pass<'_> {
                     .profile
                     .as_ref()
                     .map(|profile| profile.path.as_path());
-                let push_through = self.push_through.get_mut(&account.to_string());
-                entry.insert(Gate::read(account, profile_dir, push_through).await);
+                let gate = Gate::read(account, profile_dir).await;
+                if let Some(state) = self.push_through
+                    && let Some(reset) = gate.reset()
+                {
+                    state.observe(&account.to_string(), reset);
+                    save_push_through(state);
+                }
+                entry.insert(gate);
             }
         }
 
+        // Authorize from this pass's snapshot and release the state file lock before
+        // sending starts. Keep unsaved changes for a retry, with no authorization yet.
+        let push_through = self
+            .push_through
+            .take_if(|state| state.is_saved())
+            .map(push_through::State::into_entries);
         for (index, plan) in planned.iter().enumerate() {
             let PlannedLane {
                 name: lane,
@@ -194,7 +238,9 @@ impl Pass<'_> {
             if gauge.held() {
                 continue;
             }
-            let push_through = self.push_through.get(&account.to_string());
+            let push_through = push_through
+                .as_ref()
+                .and_then(|entries| entries.get(&account.to_string()));
             for card in *cards {
                 if self.interrupt.wait(Duration::ZERO).await {
                     return;
@@ -260,6 +306,13 @@ struct Settings {
     push_through: Option<toml::Value>,
 }
 
+#[derive(Default)]
+struct Entries<'a> {
+    seen: BTreeSet<&'a str>,
+    valid: BTreeMap<&'a str, Option<ResetTime>>,
+    held: BTreeSet<String>,
+}
+
 impl Settings {
     fn lane(&self, lane: &str) -> Option<&Lane> {
         self.lanes
@@ -267,21 +320,14 @@ impl Settings {
             .find_map(|(name, config)| same(name, lane).then_some(config))
     }
 
-    fn push_through(
-        &self,
-        table: Option<&crate::lanes::Lanes>,
-        path: &Path,
-        written_at: i128,
-        tracked: &mut BTreeMap<String, PushThrough>,
-    ) -> BTreeSet<String> {
+    fn push_through(&self, table: Option<&crate::lanes::Lanes>, path: &Path) -> Entries<'_> {
         let (entries, array) = match &self.push_through {
             Some(toml::Value::Array(entries)) => (entries.as_slice(), true),
             Some(value) => (std::slice::from_ref(value), false),
             None => (&[][..], true),
         };
         if entries.is_empty() {
-            tracked.clear();
-            return BTreeSet::new();
+            return Entries::default();
         }
         let mut accounts = BTreeSet::new();
         for row in table.into_iter().flat_map(|table| &table.body.lanes) {
@@ -371,21 +417,8 @@ impl Settings {
                 index + 1
             );
         }
-        // A bad entry still names its account. Fixing it or removing a duplicate
-        // must not renew the original line unless its end changed or it was deleted.
-        tracked.retain(|name, _| seen.contains(name.as_str()));
-        for (name, until) in valid {
-            if held.contains(name) {
-                continue;
-            }
-            match tracked.entry(name.to_owned()) {
-                Entry::Occupied(mut entry) => entry.get_mut().update(until, written_at),
-                Entry::Vacant(entry) => {
-                    entry.insert(PushThrough::new(until, written_at));
-                }
-            }
-        }
-        held
+        valid.retain(|name, _| !held.contains(*name));
+        Entries { seen, valid, held }
     }
 }
 

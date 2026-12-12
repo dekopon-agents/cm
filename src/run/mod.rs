@@ -3,6 +3,7 @@
 
 mod forge;
 mod gauge;
+mod push_through;
 mod repeat;
 mod ship;
 
@@ -62,6 +63,7 @@ pub struct RunArgs {
     /// Account names are codex and claude:<profile>. Add until = "<RFC 3339 time>"
     /// inside an entry to set its end. With no until, it lasts one week from the edit.
     /// A reported weekly reset can end it earlier. Delete the entry to end it on the next pass.
+    /// The runner keeps unchanged entries' deadlines across restarts beside the settings file.
     /// A live entry also allows starts with an unreadable gauge. An invalid entry holds
     /// starts for its account.
     #[arg(long, requires = "loop")]

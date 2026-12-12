@@ -7,6 +7,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process_group};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::AsyncReadExt;
@@ -75,10 +76,25 @@ impl fmt::Display for AccountError {
 }
 
 /// Preserve the supplied time for diagnostics, including its offset and fraction.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub(super) struct ResetTime {
     text: String,
     instant: OffsetDateTime,
+}
+
+impl TryFrom<String> for ResetTime {
+    type Error = TimeError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::parse(&text)
+    }
+}
+
+impl From<ResetTime> for String {
+    fn from(time: ResetTime) -> Self {
+        time.text
+    }
 }
 
 impl ResetTime {
@@ -121,6 +137,7 @@ impl fmt::Display for TimeError {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 pub(super) struct PushThrough {
     until: Option<ResetTime>,
     written_at: i128,
@@ -136,30 +153,52 @@ impl PushThrough {
         }
     }
 
-    pub(super) fn update(&mut self, until: Option<ResetTime>, written_at: i128) {
-        if self.until != until {
-            *self = Self::new(until, written_at);
+    pub(super) fn update(&mut self, until: Option<ResetTime>, written_at: i128) -> bool {
+        if self.until == until {
+            return false;
         }
+        *self = Self::new(until, written_at);
+        true
     }
 
-    fn observe(&mut self, reset: &ResetTime) {
-        if self
-            .reset
-            .as_ref()
-            .is_none_or(|prior| reset.instant < prior.instant)
+    pub(super) fn observe(&mut self, reset: &ResetTime) -> bool {
+        // A lagging reading can still point to a reset from before the edit.
+        if reset.second() <= self.written_at
+            || self
+                .reset
+                .as_ref()
+                .is_some_and(|prior| prior.instant <= reset.instant)
         {
-            self.reset = Some(reset.clone());
+            return false;
         }
+        self.reset = Some(reset.clone());
+        true
     }
 
     fn end(&self) -> End<'_> {
         let written_end = match &self.until {
             Some(until) => End::Until(until),
-            None => End::Week(self.written_at + WEEK),
+            None => End::Week(self.written_at.saturating_add(WEEK)),
         };
-        match &self.reset {
-            Some(reset) if reset.second() < written_end.second() => End::Reset(reset),
-            _ => written_end,
+        let Some(reset) = &self.reset else {
+            return written_end;
+        };
+        // A reset can pass while the runner is off or the account has no demand.
+        // Count back to the first weekly boundary strictly after the edit.
+        let weeks = reset
+            .second()
+            .saturating_sub(self.written_at)
+            .saturating_sub(1)
+            / WEEK;
+        let reset_end = if weeks > 0 {
+            End::PreviousReset(reset.second().saturating_sub(weeks * WEEK))
+        } else {
+            End::Reset(reset)
+        };
+        if reset_end.second() < written_end.second() {
+            reset_end
+        } else {
+            written_end
         }
     }
 }
@@ -169,13 +208,14 @@ pub(super) enum End<'a> {
     Until(&'a ResetTime),
     Week(i128),
     Reset(&'a ResetTime),
+    PreviousReset(i128),
 }
 
 impl End<'_> {
     fn second(self) -> i128 {
         match self {
             Self::Until(time) | Self::Reset(time) => time.second(),
-            Self::Week(second) => second,
+            Self::Week(second) | Self::PreviousReset(second) => second,
         }
     }
 }
@@ -186,6 +226,7 @@ impl fmt::Display for End<'_> {
             Self::Until(until) => write!(f, "at the configured end {until}"),
             Self::Week(_) => f.write_str("one week after the settings edit"),
             Self::Reset(reset) => write!(f, "at the weekly reset {reset}"),
+            Self::PreviousReset(_) => f.write_str("at a previous weekly reset"),
         }
     }
 }
@@ -198,21 +239,36 @@ enum Reset {
 }
 
 struct Reading {
-    used: f64,
+    used: Result<f64, Failure>,
     reset: Reset,
 }
 
 impl Reading {
-    fn from_json(stdout: &[u8]) -> Result<Self, ReadError> {
-        let value: Value = serde_json::from_slice(stdout).map_err(ReadError::Json)?;
+    fn unread(why: ReadError, stderr: Vec<u8>, cleanup: Vec<io::Error>) -> Self {
+        Self {
+            used: Err(Failure {
+                why,
+                stderr,
+                cleanup,
+            }),
+            reset: Reset::Missing,
+        }
+    }
+
+    fn from_json(stdout: &[u8], stderr: Vec<u8>) -> Self {
+        let value: Value = match serde_json::from_slice(stdout) {
+            Ok(value) => value,
+            Err(error) => return Self::unread(ReadError::Json(error), stderr, Vec::new()),
+        };
         let weekly = value
             .as_array()
             .and_then(|providers| providers.first())
-            .map(|provider| &provider["usage"]["secondary"])
-            .ok_or(ReadError::MissingPercentage)?;
-        let used = weekly["usedPercent"]
-            .as_f64()
-            .ok_or(ReadError::MissingPercentage)?;
+            .map_or(&Value::Null, |provider| &provider["usage"]["secondary"]);
+        let used = weekly["usedPercent"].as_f64().ok_or_else(|| Failure {
+            why: ReadError::MissingPercentage,
+            stderr,
+            cleanup: Vec::new(),
+        });
         let reset = match &weekly["resetsAt"] {
             Value::Null => Reset::Missing,
             Value::String(text) => match ResetTime::parse(text) {
@@ -221,7 +277,7 @@ impl Reading {
             },
             _ => Reset::NotString,
         };
-        Ok(Self { used, reset })
+        Self { used, reset }
     }
 }
 
@@ -272,7 +328,7 @@ impl fmt::Display for Failure {
     }
 }
 
-async fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
+async fn read(profile_dir: Option<&Path>) -> Reading {
     let mut command = Command::new("codexbar");
     command
         .arg("usage")
@@ -293,11 +349,10 @@ async fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
         }
     }
     let end = tokio::time::Instant::now() + DEADLINE;
-    let mut child = command.spawn().map_err(|error| Failure {
-        why: ReadError::Spawn(error),
-        stderr: Vec::new(),
-        cleanup: Vec::new(),
-    })?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return Reading::unread(ReadError::Spawn(error), Vec::new(), Vec::new()),
+    };
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let output = async {
         if let (Some(mut out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) {
@@ -312,16 +367,11 @@ async fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
         () = tokio::time::sleep_until(end) => Err(ReadError::Deadline),
         status = output => status.map_err(ReadError::Io),
     };
-    let (reading, cleanup) = match result {
-        Ok(status) if status.success() => (Reading::from_json(&stdout), Vec::new()),
-        Ok(status) => (Err(ReadError::Exit(status)), Vec::new()),
-        Err(error) => (Err(error), stop_group(&mut child).await),
-    };
-    reading.map_err(|why| Failure {
-        why,
-        stderr,
-        cleanup,
-    })
+    match result {
+        Ok(status) if status.success() => Reading::from_json(&stdout, stderr),
+        Ok(status) => Reading::unread(ReadError::Exit(status), stderr, Vec::new()),
+        Err(error) => Reading::unread(error, stderr, stop_group(&mut child).await),
+    }
 }
 
 async fn stop_group(child: &mut Child) -> Vec<io::Error> {
@@ -356,7 +406,7 @@ pub(super) enum Permission<'a> {
 
 enum State {
     Checked {
-        reading: Result<Reading, Failure>,
+        reading: Reading,
         announced: bool,
         expiry_reported: bool,
     },
@@ -364,29 +414,32 @@ enum State {
 }
 
 impl Gate {
-    pub(super) async fn read(
-        account: Account<'_>,
-        profile_dir: Option<&Path>,
-        push_through: Option<&mut PushThrough>,
-    ) -> Self {
+    pub(super) async fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
         let reading = read(profile_dir).await;
-        if let Ok(reading) = &reading {
-            match &reading.reset {
-                Reset::Reported(reset) => {
-                    if let Some(entry) = push_through {
-                        entry.observe(reset);
-                    }
-                }
-                Reset::Invalid(error) => eprintln!("cm run: {account}: invalid resetsAt: {error}"),
-                Reset::NotString => eprintln!("cm run: {account}: resetsAt is not a time string"),
-                Reset::Missing => {}
-            }
+        match &reading.reset {
+            Reset::Invalid(error) => eprintln!("cm run: {account}: invalid resetsAt: {error}"),
+            Reset::NotString => eprintln!("cm run: {account}: resetsAt is not a time string"),
+            Reset::Missing | Reset::Reported(_) => {}
         }
         Self(State::Checked {
             reading,
             announced: false,
             expiry_reported: false,
         })
+    }
+
+    pub(super) fn reset(&self) -> Option<&ResetTime> {
+        match &self.0 {
+            State::Checked {
+                reading:
+                    Reading {
+                        reset: Reset::Reported(reset),
+                        ..
+                    },
+                ..
+            } => Some(reset),
+            _ => None,
+        }
     }
 
     pub(super) fn held(&self) -> bool {
@@ -410,7 +463,7 @@ impl Gate {
         };
         let end = entry.map(PushThrough::end);
         let ceiling = account.ceiling();
-        if reading.as_ref().is_ok_and(|value| value.used < ceiling) {
+        if reading.used.as_ref().is_ok_and(|used| *used < ceiling) {
             if let Some(end) = end
                 && i128::from(now) >= end.second()
                 && !std::mem::replace(expiry_reported, true)
@@ -425,10 +478,10 @@ impl Gate {
             return Permission::PushThrough(end);
         }
         let expiry = end.map_or_else(String::new, |end| format!(". push_through ended {end}"));
-        let usage = match reading {
-            Ok(value) => match &value.reset {
-                Reset::Reported(reset) => format!("{}% weekly, reset {reset}", value.used),
-                _ => format!("{}% weekly", value.used),
+        let usage = match &reading.used {
+            Ok(used) => match &reading.reset {
+                Reset::Reported(reset) => format!("{used}% weekly, reset {reset}"),
+                _ => format!("{used}% weekly"),
             },
             Err(error) => format!("weekly gauge unread: {error}"),
         };
@@ -444,7 +497,7 @@ impl Gate {
         } = &mut self.0
             && !std::mem::replace(announced, true)
         {
-            let unread = match reading {
+            let unread = match &reading.used {
                 Ok(_) => String::new(),
                 Err(error) => format!(" (weekly gauge unread: {error})"),
             };
@@ -474,13 +527,13 @@ mod tests {
             let until = ResetTime::parse(until).unwrap();
             let reset = ResetTime::parse(reset).unwrap();
             let boundary = u64::try_from(until.second().min(reset.second())).unwrap();
-            let mut entry = PushThrough::new(Some(until), 0);
+            let mut entry = PushThrough::new(Some(until), i128::from(boundary) - 86_400);
             entry.observe(&reset);
             let mut gate = Gate(State::Checked {
-                reading: Ok(Reading {
-                    used: 99.0,
+                reading: Reading {
+                    used: Ok(99.0),
                     reset: Reset::Reported(reset),
-                }),
+                },
                 announced: false,
                 expiry_reported: false,
             });
