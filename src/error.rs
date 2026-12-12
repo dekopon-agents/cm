@@ -63,6 +63,14 @@ pub enum Error {
     Stale(String),
     /// A report never reached the API and was kept in `.cm/unsent.json`.
     Unsent(String),
+    /// A named answer acquired a claim for another card.
+    AnswerClaimMismatch { expected: String, claimed: String },
+    /// An answer stopped after claiming, and the release did not confirm it was given back.
+    AnswerRelease {
+        stopped: Box<Error>,
+        release: Box<Error>,
+        retry: Option<String>,
+    },
 }
 
 impl Error {
@@ -89,7 +97,9 @@ impl Error {
             | Self::CloneSetup { .. }
             | Self::BaseOriginMismatch { .. }
             | Self::Stale(_)
-            | Self::Unsent(_) => false,
+            | Self::Unsent(_)
+            | Self::AnswerClaimMismatch { .. }
+            | Self::AnswerRelease { .. } => false,
         }
     }
 
@@ -158,6 +168,23 @@ impl fmt::Display for Error {
             ),
             Self::Stale(why) => write!(f, "stale: {why}"),
             Self::Unsent(why) => write!(f, "unsent: {why}"),
+            Self::AnswerClaimMismatch { expected, claimed } => {
+                write!(
+                    f,
+                    "asked to answer {expected}, but the launch claimed {claimed}"
+                )
+            }
+            Self::AnswerRelease {
+                stopped,
+                release,
+                retry,
+            } => {
+                write!(f, "{stopped}\ncm: release failed: {release}")?;
+                if let Some(command) = retry {
+                    write!(f, "\n{command}")?;
+                }
+                Ok(())
+            }
         }
     }
 }

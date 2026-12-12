@@ -93,6 +93,8 @@ enum Command {
     Card(CardCommand),
     /// Claim a card on a lane (work token).
     Claim(work::ClaimArgs),
+    /// Answer a named card on owner (read and owner work tokens).
+    Answer(work::answer::Args),
     /// Leave a note for the card's next worker (work token).
     Note {
         #[command(flatten)]
@@ -518,6 +520,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Card(CardCommand::Bug { card, reason }) => plan::bug(&ctx, &card, reason).await,
         Command::Card(CardCommand::Show { card }) => plan::show_card(&ctx, &card).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
+        Command::Answer(args) => work::answer::run(&ctx, args).await,
         Command::Work(args) => work::work(&ctx, args).await,
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
