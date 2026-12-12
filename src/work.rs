@@ -12,7 +12,7 @@ use crate::api::{self, Client, types};
 use crate::error::{DIRECT_GRANT, Error, GrantProblem};
 use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
-use crate::id::Id;
+use crate::id::{Id, same};
 use crate::plan::{Remedy, Verdict, call, with};
 use crate::worktree::{self, ClaimFile, Place};
 use types::{CardKind, RecipeKind};
@@ -123,6 +123,17 @@ impl Held {
             Signer::Lane => with(self.epoch(), self.lane().as_str()),
             Signer::Run => with(self.epoch(), "run"),
         }
+    }
+
+    async fn add_note(&self, note: String) -> Result<types::Written, Error> {
+        let body = types::NoteBody { note };
+        call!(
+            self.client(Signer::Lane)?,
+            add_note,
+            self.epoch().as_str(),
+            self.claim(),
+            &body
+        )
     }
 }
 
@@ -587,15 +598,7 @@ fn handed(text: &str, hash: &Option<String>, held: &str) -> Result<(), Error> {
 
 pub async fn note(ctx: &Ctx, holder: &Holder, note: String) -> Result<(), Error> {
     let held = Held::new(ctx, holder)?;
-    let body = types::NoteBody { note };
-    let client = held.client(Signer::Lane)?;
-    ctx.answer(&call!(
-        client,
-        add_note,
-        held.epoch().as_str(),
-        held.claim(),
-        &body
-    )?)
+    ctx.answer(&held.add_note(note).await?)
 }
 
 #[derive(clap::Args)]
@@ -1270,6 +1273,9 @@ pub struct Worker {
     /// Only this card, or a gate, bug or child card under it.
     #[arg(long)]
     card: Id,
+    /// The runner's best-effort note for the named work card.
+    #[arg(long, hide = true)]
+    start_note: Option<String>,
     /// A folder inside the worktree to delete when the claim ends. Repeatable.
     #[arg(long)]
     reap: Vec<String>,
@@ -1298,7 +1304,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let claim = ClaimArgs {
         lane: worker.lane,
         launch: Some(worker.launch.clone()),
-        card: Some(worker.card),
+        card: Some(worker.card.clone()),
         base: None,
         worktree: Some(dir.clone()),
         reap: worker.reap,
@@ -1308,34 +1314,51 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         return Ok(());
     }
     let file = ClaimFile::held(&dir, &worker.launch)?;
-    let ran = harness::ran(&dir, &worker.command, file.lease_until);
+    let lease_until = file.lease_until;
     let kind = file.card_kind;
+    let note = worker
+        .start_note
+        .filter(|_| kind == CardKind::Work && same(&file.card, worker.card.as_str()));
     let held = Held::Worktree {
         dir: dir.clone(),
         file: Box::new(file),
     };
-    let (ran, usage) = match ran {
+    // One send with the lane token. A warning note cannot stop the harness.
+    if let Some(note) = note
+        && let Err(error) = held.add_note(note).await
+    {
+        eprintln!(
+            "cm work: {}: could not leave review note: {error}",
+            worker.card
+        );
+    }
+    let (ran, usage) = match harness::ran(&dir, &worker.command, lease_until) {
         Ok(ran) => ran,
         Err(error) => {
             let stop = Error::Input(format!("the worker's command did not run: {error}"));
             return stopped(&held, stop, None).await;
         }
     };
-    let outcome = match ran {
-        Ran::Exited(status) if status.success() => harness::said(&dir, kind),
-        Ran::Exited(status) => Outcome::Release(format!("the worker's command failed: {status}")),
-        Ran::Cut => Outcome::Release(
-            "the claim's lease had ten minutes left, so cm killed the worker's command".to_owned(),
-        ),
-    };
     let closing = |reason: String| types::Closing {
         reason,
         usage: usage.clone(),
     };
-    let report = match outcome {
-        Outcome::Release(note) => Ok(Report::Release {
-            body: closing(note),
-        }),
+    let report = match harness::said(&dir, kind) {
+        Outcome::Release(problem) => {
+            let ended = match ran {
+                Ran::Exited(status) if !status.success() => {
+                    format!("the worker's command failed: {status}")
+                }
+                Ran::Exited(status) => format!("the worker's command ended with {status}"),
+                Ran::Cut => {
+                    "the claim's lease had ten minutes left, so cm killed the worker's command"
+                        .to_owned()
+                }
+            };
+            Ok(Report::Release {
+                body: closing(format!("{ended}, and {problem}")),
+            })
+        }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
         Outcome::Submit { summary, adopt } => {
             return submitted(ctx, &held, summary, adopt, usage).await;
