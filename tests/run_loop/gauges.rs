@@ -436,6 +436,87 @@ fn crossing_until_during_a_start_allows_its_retry_but_holds_new_launches() {
     crossing_boundary(true);
 }
 
+#[test]
+fn reset_passing_during_client_setup_holds_the_first_start() {
+    crossing_boundary_during_client_setup(false);
+}
+
+#[test]
+fn until_passing_during_client_setup_holds_the_first_start() {
+    crossing_boundary_during_client_setup(true);
+}
+
+fn crossing_boundary_during_client_setup(until_first: bool) {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Write;
+
+    let rig = Rig::new();
+    let api = rig.basic(vec![lane_demand("build", 2)]);
+    let (release, held) = mpsc::channel();
+    let api = StandIn::start(move |req, _| {
+        if req.path == EVENTS {
+            held.recv_timeout(WAIT).unwrap();
+        }
+        api.answer(req)
+    });
+    let boundary = wall_seconds() + 5;
+    let (entry_end, weekly_reset) = if until_first {
+        (stamp(boundary), stamp(boundary + 1800))
+    } else {
+        (stamp(boundary + 1800), stamp(boundary))
+    };
+    rig.gauge("codex", 99.0, Some(&weekly_reset));
+    rig.settings(&(entry("codex", &entry_end) + &settings(&rig)));
+    let runner = rig.run(&api, "60");
+    calls(&api, EVENTS, 1);
+
+    // Demand has read the run token. Make the next read wait for the test to
+    // supply the token, then restore the file before any later duty reads it.
+    let token = rig.path("tokens/demo/run.jwt");
+    let saved = token.with_extension("saved");
+    fs::rename(&token, &saved).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&token)
+            .status()
+            .unwrap()
+            .success()
+    );
+    release.send(()).unwrap();
+    let writer = until(
+        || match open(&token, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(writer) => Some(writer),
+            Err(rustix::io::Errno::NXIO) => None,
+            Err(error) => panic!("opening test FIFO: {error}"),
+        },
+    );
+    assert!(
+        wall_seconds() < boundary,
+        "client setup must start before the boundary"
+    );
+    until_passes(boundary);
+    let contents = fs::read(&saved).unwrap();
+    fs::rename(saved, token).unwrap();
+    fs::File::from(writer).write_all(&contents).unwrap();
+
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert!(start_lanes(&api).is_empty(), "{stderr}");
+    assert!(!rig.path("trees/build").exists());
+    assert!(!stderr.contains("pushed through"), "{stderr}");
+    let lines = hold_lines(&stderr, "codex");
+    assert_eq!(lines.len(), 1, "{stderr}");
+    let (reason, time) = if until_first {
+        ("entry lapsed", &entry_end)
+    } else {
+        ("weekly reset has passed", &weekly_reset)
+    };
+    assert!(
+        lines[0].contains(reason) && lines[0].contains(time),
+        "{stderr}"
+    );
+}
+
 fn crossing_boundary(until_first: bool) {
     let rig = Rig::new();
     rig.configure(&[

@@ -198,20 +198,43 @@ impl Pass<'_> {
                         break;
                     }
                 };
-                let held_lanes = planned[index..]
-                    .iter()
-                    .filter(|candidate| candidate.ready.account() == account)
-                    .map(|candidate| candidate.name);
-                let permission = gauge.permission(account, until, tokens::now(), held_lanes);
-                if matches!(permission, Permission::Hold) {
+                let mut permission = || {
+                    let held_lanes = planned[index..]
+                        .iter()
+                        .filter(|candidate| candidate.ready.account() == account)
+                        .map(|candidate| candidate.name);
+                    gauge.permission(account, until, tokens::now(), held_lanes)
+                };
+                if matches!(permission(), Permission::Hold) {
                     break;
                 }
-                let started = start(ctx, epoch, lane, card, &launch, ready).await;
-                if let Permission::PushThrough(until) = permission {
-                    eprintln!("cm run: {account} pushed through (push_through until {until})");
+
+                let mut pushed_through = None;
+                let started = start(
+                    ctx,
+                    epoch,
+                    lane,
+                    card,
+                    &launch,
+                    ready,
+                    || match permission() {
+                        Permission::Start => true,
+                        Permission::PushThrough(until) => {
+                            pushed_through = Some(until);
+                            true
+                        }
+                        Permission::Hold => false,
+                    },
+                )
+                .await;
+                if let Some(until) = pushed_through {
+                    gauge.announce(account, until);
                 }
                 if let Err(error) = started {
                     eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
+                }
+                if gauge.held() {
+                    break;
                 }
             }
         }
@@ -566,16 +589,31 @@ async fn start(
     card: &str,
     launch: &Id,
     ready: &Ready<'_>,
+    authorize: impl FnOnce() -> bool,
 ) -> Result<(), Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
     };
+    let mut authorize = Some(authorize);
     let started = api::patiently(|| {
         let run = with(epoch, "run")?;
         let body = &body;
-        Ok(async move { call!(run, record_start, epoch.as_str(), lane, body) })
+        let authorize = authorize.take();
+        Ok(async move {
+            // Client setup reads the token and can cross the boundary. Authorize
+            // the first send here, then retry that same start even past expiry.
+            if let Some(authorize) = authorize
+                && !authorize()
+            {
+                return Ok(None);
+            }
+            call!(run, record_start, epoch.as_str(), lane, body).map(Some)
+        })
     })
     .await?;
+    let Some(started) = started else {
+        return Ok(());
+    };
     if !same(&started.launch, launch.as_str()) || !same(&started.lane, lane) {
         return Err(Error::BadReply {
             operation: "record_start",

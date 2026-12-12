@@ -396,24 +396,18 @@ impl Gate {
         now: u64,
         lanes: impl Iterator<Item = &'a str>,
     ) -> Permission<'a> {
-        let (reading, announced) = match &mut self.0 {
+        let reading = match &self.0 {
             State::BelowCeiling => return Permission::Start,
-            State::AtCeiling { reading, announced } => (reading, announced),
+            State::AtCeiling { reading, .. } => reading,
             State::Held => return Permission::Hold,
         };
-        let reset = match &*reading {
+        let reset = match reading {
             Ok(value) => value.reset.as_ref(),
             Err(_) => Err(&NoReset::GaugeUnread),
         };
         let refusal = match until {
             Some(until) => match check(until, reset, now) {
-                Ok(()) => {
-                    return if std::mem::replace(announced, true) {
-                        Permission::Start
-                    } else {
-                        Permission::PushThrough(until)
-                    };
-                }
+                Ok(()) => return Permission::PushThrough(until),
                 Err(reason) => format!(". push_through until {until} refused ({reason})"),
             },
             None => String::new(),
@@ -430,6 +424,14 @@ impl Gate {
         eprintln!("cm run: {account} held ({usage}, ceiling {ceiling}%), lanes {lanes}{refusal}");
         self.0 = State::Held;
         Permission::Hold
+    }
+
+    pub(super) fn announce(&mut self, account: Account<'_>, until: &ResetTime) {
+        if let State::AtCeiling { announced, .. } = &mut self.0
+            && !std::mem::replace(announced, true)
+        {
+            eprintln!("cm run: {account} pushed through (push_through until {until})");
+        }
     }
 }
 
