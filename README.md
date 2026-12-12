@@ -46,29 +46,29 @@ Before the pass sends any starts, it reads each account needed for those starts 
 reached the ceiling. The ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
 Workers already running continue.
 
-To authorize starts past a ceiling or with an unreadable gauge, add a top-level
-`push_through` entry to the settings file.
+Add a top-level `push_through` entry in the settings to allow starts past an account's ceiling.
 
 ```toml
-push_through = [{ account = "codex" }, { account = "claude:review", until = "2026-12-14T00:00:00Z" }]
+push_through = [
+  { account = "codex", from = "2026-12-12" },
+  { account = "claude:review", from = "2026-12-12", until = "2026-12-14T18:00:00Z" },
+]
 ```
 
-The optional `until` is an RFC 3339 time string. An entry without `until` lasts one week
-from the settings file's modification time when the runner first sees it. The account's
-weekly reset can end an entry sooner, even during a pass. Complete gauge output can
-supply a reset even if the gauge command fails or its usage percentage is missing.
+Set `from` to the day you write the entry. `from` and the optional `until` are strings
+containing a date (midnight UTC) or an RFC 3339 timestamp. The entry begins at `from`
+and ends at `until`, or seven days after `from` if you omit `until`.
 
-The runner keeps each unchanged entry's original edit time and earliest observed reset
-across saves and restarts. For `settings.toml`, it stores them in
-`settings.toml.push-through.json`. The adjacent `settings.toml.push-through.lock`
-also keeps pending updates recoverable if the runner stops during a save. If the
-runner cannot load or save that state, it reports the error and applies the ordinary
-weekly ceilings.
+Each pass uses its own gauge reading. A reported weekly reset can end an entry
+earlier. If the reset is more than seven days after `from`, the week has already
+turned over and the entry has ended. Codex needs a readable gauge with a valid reset
+to start above its ceiling. A Claude entry works without a reset even if the gauge
+is unreadable. The runner checks the time at each start. A start already sent
+continues through retries and worker launch.
 
-Delete an entry to withdraw authorization on the next pass. To renew an ended entry,
-change its `until`, or leave it out for a pass before adding it again. A bad entry holds
-starts for its account and is reported each pass. Entries with no known account are
-reported and hold no lanes.
+Delete an entry to withdraw authorization on the next pass. A bad entry holds
+starts for its account and reports all its errors each pass. Entries with no known
+account are reported and hold no lanes.
 
 Each confirmed start gets an independent clone at `<worktrees>/<launch>` and appends output to
 `<logs>/<launch>.log`. A new attempt picks up the card's published branch in its own clone.

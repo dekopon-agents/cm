@@ -3,8 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::fs::{self, OpenOptions};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -13,8 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use super::gauge::{Account, EditTime, Gate, Permission, ResetTime, TimeError};
-use super::push_through;
+use super::gauge::{Account, Gate, PushThrough, StartPhase, TimeError, Timestamp};
 use super::{Mode, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
@@ -57,8 +55,6 @@ pub(super) async fn run(
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
     let every = Duration::from_secs(every);
-    let mut push_through = None;
-    let mut deferred = push_through::Deferred::default();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
         if let Err(error) =
@@ -72,20 +68,13 @@ pub(super) async fn run(
         let table = read_lanes(lanes)
             .map_err(|error| eprintln!("cm run: lanes: {error}"))
             .ok();
-        let config = match refresh_settings(settings, &mut push_through) {
-            Ok((runner, written_at)) => {
-                let Entries { seen, valid, held } = runner.push_through(table.as_ref(), settings);
-                if let Some(state) = &mut push_through {
-                    state.reconcile(&seen, &valid, written_at);
-                    deferred.reconcile(&seen, &valid, Some(state));
-                    save_push_through(state);
-                } else {
-                    deferred.reconcile(&seen, &valid, None);
-                }
+        let config = match read_settings(settings) {
+            Ok(runner) => {
+                let entries = runner.push_through(table.as_ref(), settings);
                 table.map(|table| Config {
                     table,
                     runner,
-                    held_accounts: held,
+                    entries,
                 })
             }
             Err(error) => {
@@ -98,13 +87,9 @@ pub(super) async fn run(
         }
         let pass = Pass {
             config,
-            push_through: &mut push_through,
-            deferred: &mut deferred,
             interrupt: &mut interrupt,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
-        // If the pass skipped starts, release the lock here. Keep unsaved changes for a retry.
-        drop(push_through.take_if(|state| state.is_saved()));
         if interrupt.wait(every.saturating_sub(began.elapsed())).await {
             break;
         }
@@ -112,43 +97,15 @@ pub(super) async fn run(
     Ok(())
 }
 
-fn refresh_settings(
-    path: &Path,
-    state: &mut Option<push_through::State>,
-) -> Result<(Settings, EditTime), Error> {
-    let (settings, written_at) = read_settings(path)?;
-    if state.is_none() {
-        match push_through::State::open(path, settings.push_through.is_some()) {
-            Ok(Some(opened)) => {
-                *state = Some(opened);
-                // The settings can change while another runner owns the lock.
-                // Re-read them before reconciling state under our lock.
-                return read_settings(path);
-            }
-            Ok(None) => {}
-            Err(error) => eprintln!("cm run: push_through unavailable: {error}"),
-        }
-    }
-    Ok((settings, written_at))
-}
-
-fn save_push_through(state: &mut push_through::State) {
-    if let Err(error) = state.save() {
-        eprintln!("cm run: push_through unavailable: {error}");
-    }
-}
-
 pub(super) struct Pass<'a> {
     config: Option<Config>,
-    push_through: &'a mut Option<push_through::State>,
-    deferred: &'a mut push_through::Deferred,
     interrupt: &'a mut Interrupt,
 }
 
 struct Config {
     table: crate::lanes::Lanes,
     runner: Settings,
-    held_accounts: BTreeSet<String>,
+    entries: Entries,
 }
 
 struct PlannedLane<'a> {
@@ -191,7 +148,7 @@ impl Pass<'_> {
                     continue;
                 }
             };
-            if config.held_accounts.contains(&ready.account().to_string()) {
+            if config.entries.held.contains(&ready.account().to_string()) {
                 continue;
             }
             planned.push(PlannedLane {
@@ -213,26 +170,10 @@ impl Pass<'_> {
                     .profile
                     .as_ref()
                     .map(|profile| profile.path.as_path());
-                let gate = Gate::read(account, profile_dir).await;
-                if let Some(reset) = gate.reset() {
-                    let name = account.to_string();
-                    if let Some(state) = self.push_through {
-                        state.observe(&name, reset);
-                        save_push_through(state);
-                    } else {
-                        self.deferred.observe(&name, reset);
-                    }
-                }
-                entry.insert(gate);
+                entry.insert(Gate::read(account, profile_dir).await);
             }
         }
 
-        // Authorize from this pass's snapshot and release the state file lock before
-        // sending starts. Keep unsaved changes for a retry, with no authorization yet.
-        let push_through = self
-            .push_through
-            .take_if(|state| state.is_saved())
-            .map(push_through::State::into_entries);
         for (index, plan) in planned.iter().enumerate() {
             let PlannedLane {
                 name: lane,
@@ -244,15 +185,20 @@ impl Pass<'_> {
                 eprintln!("cm run: {account} has no weekly gauge for {lane}");
                 continue;
             };
-            if gauge.held() {
-                continue;
-            }
-            let push_through = push_through
-                .as_ref()
-                .and_then(|entries| entries.get(&account.to_string()));
+            let push_through = config.entries.valid.get(&account.to_string());
             for card in *cards {
                 if self.interrupt.wait(Duration::ZERO).await {
                     return;
+                }
+                let mut can_start = |phase| {
+                    let held_lanes = planned[index..]
+                        .iter()
+                        .filter(|candidate| candidate.ready.account() == account)
+                        .map(|candidate| candidate.name);
+                    gauge.can_start(account, push_through, tokens::now(), held_lanes, phase)
+                };
+                if !can_start(StartPhase::BeforeSetup) {
+                    continue;
                 }
                 let launch = match Id::random() {
                     Ok(launch) => launch,
@@ -261,43 +207,16 @@ impl Pass<'_> {
                         break;
                     }
                 };
-                let mut permission = || {
-                    let held_lanes = planned[index..]
-                        .iter()
-                        .filter(|candidate| candidate.ready.account() == account)
-                        .map(|candidate| candidate.name);
-                    gauge.permission(account, push_through, tokens::now(), held_lanes)
-                };
-                if matches!(permission(), Permission::Hold) {
-                    break;
-                }
-
-                let mut pushed_through = None;
-                let started = start(
-                    ctx,
-                    epoch,
-                    lane,
-                    card,
-                    &launch,
-                    ready,
-                    || match permission() {
-                        Permission::Start => true,
-                        Permission::PushThrough(end) => {
-                            pushed_through = Some(end);
-                            true
-                        }
-                        Permission::Hold => false,
-                    },
-                )
+                let mut announcement = None;
+                let started = start(ctx, epoch, lane, card, &launch, ready, || {
+                    can_start(StartPhase::BeforeSend(&mut announcement))
+                })
                 .await;
-                if let Some(end) = pushed_through {
-                    gauge.announce(account, end);
+                if let Some(message) = announcement {
+                    eprintln!("{message}");
                 }
                 if let Err(error) = started {
                     eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
-                }
-                if gauge.held() {
-                    break;
                 }
             }
         }
@@ -316,9 +235,8 @@ struct Settings {
 }
 
 #[derive(Default)]
-struct Entries<'a> {
-    seen: BTreeSet<&'a str>,
-    valid: BTreeMap<&'a str, Option<ResetTime>>,
+struct Entries {
+    valid: BTreeMap<String, PushThrough>,
     held: BTreeSet<String>,
 }
 
@@ -329,7 +247,7 @@ impl Settings {
             .find_map(|(name, config)| same(name, lane).then_some(config))
     }
 
-    fn push_through(&self, table: Option<&crate::lanes::Lanes>, path: &Path) -> Entries<'_> {
+    fn push_through(&self, table: Option<&crate::lanes::Lanes>, path: &Path) -> Entries {
         let (entries, array) = match &self.push_through {
             Some(toml::Value::Array(entries)) => (entries.as_slice(), true),
             Some(value) => (std::slice::from_ref(value), false),
@@ -361,6 +279,15 @@ impl Settings {
             }
         }
         let mut seen = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        for name in entries
+            .iter()
+            .filter_map(|entry| entry.as_table()?.get("account")?.as_str())
+        {
+            if !seen.insert(name) {
+                duplicates.insert(name);
+            }
+        }
         let mut held = BTreeSet::new();
         let mut valid = BTreeMap::new();
         for (index, entry) in entries.iter().enumerate() {
@@ -369,11 +296,12 @@ impl Settings {
                 faults.push(EntryError::ExpectedArray);
             }
             let mut name = None;
+            let mut from = None;
             let mut until = None;
             if let Some(fields) = entry.as_table() {
                 for field in fields
                     .keys()
-                    .filter(|key| !matches!(key.as_str(), "account" | "until"))
+                    .filter(|key| !matches!(key.as_str(), "account" | "from" | "until"))
                 {
                     faults.push(EntryError::UnknownKey(field));
                 }
@@ -383,28 +311,27 @@ impl Settings {
                         if table.is_some() && !accounts.contains(name) {
                             faults.push(EntryError::UnknownAccount);
                         }
-                        if !seen.insert(name) {
+                        if duplicates.contains(name) {
                             faults.push(EntryError::DuplicateAccount);
                         }
                     }
                     None => faults.push(EntryError::MissingAccount),
                 }
-                if let Some(value) = fields.get("until") {
-                    match value.as_str() {
-                        Some(text) => match ResetTime::parse(text) {
-                            Ok(value) => until = Some(value),
-                            Err(error) => faults.push(EntryError::InvalidEnd(text, error)),
-                        },
-                        None => faults.push(EntryError::EndNotString),
-                    }
+                if let Some(value) = fields.get("from") {
+                    from = entry_time("from", value, &mut faults);
+                } else {
+                    faults.push(EntryError::MissingFrom);
                 }
+                until = fields
+                    .get("until")
+                    .and_then(|value| entry_time("until", value, &mut faults));
             } else {
                 faults.push(EntryError::ExpectedTable);
             }
-            if faults.is_empty() {
-                if let Some(name) = name {
-                    valid.insert(name, until);
-                }
+            if faults.is_empty()
+                && let (Some(name), Some(from)) = (name, from)
+            {
+                valid.insert(name.to_owned(), PushThrough { from, until });
                 continue;
             }
             let label = name.map_or_else(String::new, |name| format!(" ({name:?})"));
@@ -415,19 +342,31 @@ impl Settings {
                 }
                 None => "",
             };
+            let suggestion = if faults
+                .iter()
+                .any(|fault| matches!(fault, EntryError::MissingFrom))
+            {
+                let today = time::OffsetDateTime::now_utc().date().to_string();
+                let account = toml::Value::String(name.unwrap_or("<account>").to_owned());
+                let end = until.map_or_else(String::new, |until| format!(", until = \"{until}\""));
+                format!(
+                    ". Add from, for example {{ account = {account}, from = \"{today}\"{end} }}"
+                )
+            } else {
+                String::new()
+            };
             let faults = faults
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(". ");
             eprintln!(
-                "cm run: settings: {}: push_through entry {}{label}: {faults}{action}",
+                "cm run: settings: {}: push_through entry {}{label}: {faults}{action}. Got {entry}{suggestion}",
                 path.display(),
                 index + 1
             );
         }
-        valid.retain(|name, _| !held.contains(*name));
-        Entries { seen, valid, held }
+        Entries { valid, held }
     }
 }
 
@@ -438,23 +377,50 @@ enum EntryError<'a> {
     MissingAccount,
     UnknownAccount,
     DuplicateAccount,
-    EndNotString,
-    InvalidEnd(&'a str, TimeError),
+    MissingFrom,
+    TimeNotString(&'static str),
+    InvalidTime(&'static str, &'a str, TimeError),
 }
 
 impl fmt::Display for EntryError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ExpectedArray => f.write_str("push_through must be an array of entries"),
-            Self::ExpectedTable => f.write_str("expected a table with account and optional until"),
+            Self::ExpectedTable => {
+                f.write_str("expected a table with account, from and optional until")
+            }
             Self::UnknownKey(key) => write!(f, "unknown key {key:?}"),
             Self::MissingAccount => f.write_str("account is required and must be a string"),
             Self::UnknownAccount => f.write_str("no lane in the lane table has this account"),
             Self::DuplicateAccount => f.write_str("account is named twice"),
-            Self::EndNotString => f.write_str("until must be an RFC 3339 time string"),
-            Self::InvalidEnd(text, error) => {
-                write!(f, "until {text:?} must be an RFC 3339 time: {error}")
+            Self::MissingFrom => f.write_str("from is required"),
+            Self::TimeNotString(field) => {
+                write!(f, "{field} must be a date or RFC 3339 time string")
             }
+            Self::InvalidTime(field, text, error) => {
+                write!(
+                    f,
+                    "{field} {text:?} must be a date or RFC 3339 time: {error}"
+                )
+            }
+        }
+    }
+}
+
+fn entry_time<'a>(
+    field: &'static str,
+    value: &'a toml::Value,
+    faults: &mut Vec<EntryError<'a>>,
+) -> Option<Timestamp> {
+    let Some(text) = value.as_str() else {
+        faults.push(EntryError::TimeNotString(field));
+        return None;
+    };
+    match Timestamp::parse(text) {
+        Ok(time) => Some(time),
+        Err(error) => {
+            faults.push(EntryError::InvalidTime(field, text, error));
+            None
         }
     }
 }
@@ -473,24 +439,9 @@ fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
     crate::lanes::parse(&text, &path.display().to_string())
 }
 
-fn read_settings(path: &Path) -> Result<(Settings, EditTime), Error> {
-    let mut file = File::open(path).map_err(|e| Error::io(path, e))?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)
-        .map_err(|e| Error::io(path, e))?;
-    let runner =
-        toml::from_str(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
-    let modified = file
-        .metadata()
-        .and_then(|metadata| metadata.modified())
-        .map_err(|e| Error::io(path, e))?;
-    let written_at = EditTime::try_from(modified).map_err(|e| {
-        Error::Input(format!(
-            "{}: settings modification time: {e}",
-            path.display()
-        ))
-    })?;
-    Ok((runner, written_at))
+fn read_settings(path: &Path) -> Result<Settings, Error> {
+    let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+    toml::from_str(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
 }
 
 struct Profile<'a> {

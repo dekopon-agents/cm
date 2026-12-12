@@ -1516,9 +1516,11 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
     }
     for detail in [
         "weekly usage gauge before starts",
-        r#"push_through = [{ account = "codex" }]"#,
-        r#"until = "<RFC 3339 time>""#,
-        "one week",
+        r#"push_through = [{ account = "codex", from = "2026-12-12" }]"#,
+        "optional until",
+        "seven days after from",
+        "midnight UTC",
+        "RFC 3339",
         "reported weekly reset",
         "Delete the entry",
         "claude:<profile>",

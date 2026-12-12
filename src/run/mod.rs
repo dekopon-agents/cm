@@ -3,7 +3,6 @@
 
 mod forge;
 mod gauge;
-mod push_through;
 mod repeat;
 mod ship;
 
@@ -59,13 +58,14 @@ pub struct RunArgs {
     lanes: Option<PathBuf>,
     /// TOML runner settings file with harness commands and lane directories.
     ///
-    /// Allow starts past a weekly ceiling with push_through = [{ account = "codex" }].
-    /// Account names are codex and claude:<profile>. Add until = "<RFC 3339 time>"
-    /// inside an entry to set its end. With no until, it lasts one week from the edit.
-    /// A reported weekly reset can end it earlier. Delete the entry to end it on the next pass.
-    /// The runner keeps unchanged entries' deadlines across restarts beside the settings file.
-    /// A live entry also allows starts with an unreadable gauge. An invalid entry holds
-    /// starts for its account.
+    /// Allow starts past a weekly ceiling with push_through = [{ account = "codex", from = "2026-12-12" }].
+    /// The account is codex or claude:<profile>. Set from to the day you write the
+    /// entry. The entry ends at the optional until, or seven days after from.
+    /// Both times are date strings (midnight UTC) or RFC 3339 timestamps.
+    /// A reported weekly reset can end the entry earlier. Codex push-through
+    /// requires a valid reset from the current pass. Claude can push through
+    /// with an unreadable gauge. Delete the entry to end it on the next pass.
+    /// A bad entry holds starts for its account.
     #[arg(long, requires = "loop")]
     settings: Option<PathBuf>,
     /// A checkout of the card's repository, where the ship script reads commits. Without it
