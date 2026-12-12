@@ -26,9 +26,11 @@ The worktree defaults to `<worktrees>/<launch>`. A missing folder, including one
 `--worktree`, is cloned from the lane's configured origin. The claim determines its checkout.
 An adopting lane requires a matching direct grant on fetched `origin/main` before its work
 harness starts. A named `--card` on a new manual launch uses the run token to check demand and
-reports the lane's head if it serves a different card. To retry a recorded launch, keep the
-same options and add `--launch <id>` and the lane table printed by the original command via
-`--lanes`.
+reports the lane's head if it serves a different card. To retry a recorded launch, use the
+command printed when the start was sent.
+
+New model starts use the same weekly gauge and `push_through` settings as the runner, including
+with a command override. Work on a recorded launch does not check the weekly gauge again.
 
 A command after `--` overrides the configured harness. Harnesses read the packet from stdin.
 For a `codex exec` command without an explicit last-message option, cm sets

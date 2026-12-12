@@ -102,6 +102,7 @@ fn cm_work(
     command
         .env("CM_API", url)
         .env("CM_TOKEN_DIR", tokens)
+        .env("XDG_CONFIG_HOME", tokens.join("operator-config"))
         .args(["--epoch", "demo", "work", "--lane", lane])
         .args(["--launch", "launch-1", "--card", "card-1", "--worktree"])
         .arg(work)
@@ -2227,6 +2228,7 @@ printf '{{"verdict":"fix","findings":[{{"row":"r1","text":"later"}}]}}' > .cm/re
     let out = Command::new(env!("CARGO_BIN_EXE_cm"))
         .env("CM_API", &second.url)
         .env("CM_TOKEN_DIR", &tokens)
+        .env("XDG_CONFIG_HOME", dir.path())
         .args(["--epoch", "demo", "work", "--lane", "review"])
         .args(["--launch", "launch-2", "--card", "card-1", "--worktree"])
         .arg(&work)

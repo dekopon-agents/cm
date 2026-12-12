@@ -350,7 +350,10 @@ async fn stop_group(child: &mut Child) -> Vec<io::Error> {
     errors
 }
 
-pub(super) struct Gate(State);
+pub(super) struct Gate {
+    state: State,
+    command: &'static str,
+}
 
 pub(super) enum Permission<'a> {
     Start,
@@ -369,9 +372,18 @@ enum State {
 
 impl Gate {
     pub(super) async fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
+        Self::read_for("cm run", account, profile_dir).await
+    }
+
+    pub(super) async fn read_for(
+        command: &'static str,
+        account: Account<'_>,
+        profile_dir: Option<&Path>,
+    ) -> Self {
         let reading = read(profile_dir).await;
-        Self(
-            if reading
+        Self {
+            command,
+            state: if reading
                 .as_ref()
                 .is_ok_and(|reading| reading.used < account.ceiling())
             {
@@ -382,11 +394,11 @@ impl Gate {
                     announced: false,
                 }
             },
-        )
+        }
     }
 
     pub(super) fn held(&self) -> bool {
-        matches!(self.0, State::Held)
+        matches!(self.state, State::Held)
     }
 
     pub(super) fn permission<'a>(
@@ -396,7 +408,7 @@ impl Gate {
         now: u64,
         lanes: impl Iterator<Item = &'a str>,
     ) -> Permission<'a> {
-        let reading = match &self.0 {
+        let reading = match &self.state {
             State::BelowCeiling => return Permission::Start,
             State::AtCeiling { reading, .. } => reading,
             State::Held => return Permission::Hold,
@@ -421,16 +433,20 @@ impl Gate {
         };
         let lanes = lanes.collect::<Vec<_>>().join(", ");
         let ceiling = account.ceiling();
-        eprintln!("cm run: {account} held ({usage}, ceiling {ceiling}%), lanes {lanes}{refusal}");
-        self.0 = State::Held;
+        let command = self.command;
+        eprintln!(
+            "{command}: {account} held ({usage}, ceiling {ceiling}%), lanes {lanes}{refusal}"
+        );
+        self.state = State::Held;
         Permission::Hold
     }
 
     pub(super) fn announce(&mut self, account: Account<'_>, until: &ResetTime) {
-        if let State::AtCeiling { announced, .. } = &mut self.0
+        if let State::AtCeiling { announced, .. } = &mut self.state
             && !std::mem::replace(announced, true)
         {
-            eprintln!("cm run: {account} pushed through (push_through until {until})");
+            let command = self.command;
+            eprintln!("{command}: {account} pushed through (push_through until {until})");
         }
     }
 }

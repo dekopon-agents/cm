@@ -44,6 +44,11 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         .unwrap();
         fixture.settings(r#"["harness"]"#);
         tool(&fixture.path("bin"), "harness", ASK);
+        fixture.gauge(
+            "codex",
+            None,
+            r#"printf '[{"usage":{"secondary":{"usedPercent":0}}}]\n'"#,
+        );
         fixture
     }
 
@@ -63,9 +68,51 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         .unwrap();
     }
 
+    fn settings_prefix(&self, prefix: &str) {
+        let path = self.path("config/cm/settings.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("{prefix}\n{text}")).unwrap();
+    }
+
+    fn claude(&self) -> PathBuf {
+        let profile = self.path(".claude-testing");
+        std::fs::create_dir(&profile).unwrap();
+        for file in ["lanes.toml", "settings.toml"] {
+            let path = self.path(&format!("config/cm/{file}"));
+            let mut text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("codex-exec", "claude-print");
+            if file == "settings.toml" {
+                text.push_str("profile = 'testing'\n");
+            }
+            std::fs::write(path, text).unwrap();
+        }
+        profile
+    }
+
+    fn gauge(&self, account: &str, profile: Option<&Path>, read: &str) {
+        let args = match profile {
+            None => format!("usage --provider {account} --json"),
+            Some(_) => "usage --provider claude --source cli --json".to_owned(),
+        };
+        let profile = profile.map_or("", |path| path.to_str().unwrap());
+        tool(
+            &self.path("bin"),
+            "codexbar",
+            &format!(
+                r#"set -eu
+printf '%s\n' "$*" >> "$HOME/gauge-calls"
+test "$*" = '{args}'
+test "${{CLAUDE_CONFIG_DIR:-}}" = '{profile}'
+{read}"#
+            ),
+        );
+    }
+
     fn cmd(&self, api: &StandIn) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cm"));
         cmd.current_dir(self.dir.path())
+            .env("HOME", self.dir.path())
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("CM_API", &api.url)
             .env("CM_TOKEN_DIR", &self.tokens)
@@ -121,6 +168,76 @@ fn demand(cards: &[&str]) -> String {
     json!({"lanes": [{"lane": "lane-a", "claimable": cards, "starts_pending": 0,
         "starts_unclaimed": 0, "capacity_left": 1}]})
     .to_string()
+}
+
+fn weekly(used: u64, reset: Option<&str>) -> String {
+    let reading = json!([{"usage": {"secondary": {"usedPercent": used, "resetsAt": reset}}}]);
+    format!("printf '%s\\n' '{reading}'")
+}
+
+#[test]
+fn manual_model_starts_hold_at_the_weekly_ceiling_or_with_an_unreadable_gauge() {
+    for (account, ceiling) in [("codex", 95), ("claude:testing", 90)] {
+        let op = Operator::new(false, FILES);
+        let profile = (account != "codex").then(|| op.claude());
+        let api = work_api(op.claim());
+        for (script, why) in [
+            (weekly(ceiling, None), format!("{ceiling}% weekly")),
+            ("exit 17".to_owned(), "weekly gauge unread".to_owned()),
+        ] {
+            op.gauge(account, profile.as_deref(), &script);
+            for override_command in [false, true] {
+                let mut cm = op.work(&api);
+                cm.arg("--worktree").arg(&op.work);
+                if override_command {
+                    cm.args(["--", "harness"]);
+                }
+                let out = cm.output().unwrap();
+                let err = text(&out).1;
+                assert!(!out.status.success(), "{err}");
+                assert!(err.contains(&format!("{account} held")), "{err}");
+                assert!(err.contains(&why), "{err}");
+                assert!(api.requests().is_empty());
+                assert!(!op.work.join(".cm").exists());
+            }
+        }
+        let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
+        assert_eq!(calls.lines().count(), 4, "{calls}");
+    }
+}
+
+#[test]
+fn manual_push_through_authorizes_the_start_once_across_api_retries() {
+    let op = Operator::new(false, FILES);
+    let date = time::OffsetDateTime::now_utc().date() + time::Duration::days(1);
+    let reset = format!("{date}T00:00:00Z");
+    op.settings_prefix(&format!(
+        "push_through = [{{ account = 'codex', until = '{reset}' }}]"
+    ));
+    op.gauge("codex", None, &weekly(99, Some(&reset)));
+    let claim = op.claim();
+    let api = StandIn::start(move |req, n| match n {
+        0 => (503, problem("store", "start reply was lost")),
+        1 => started(req),
+        2 => (200, claim.to_string()),
+        _ => (200, receipt("asked")),
+    });
+    let out = op
+        .work(&api)
+        .env("CM_PATIENCE_SECONDS", "5")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(stderr.contains("codex pushed through"), "{stderr}");
+    let seen = api.requests();
+    assert_eq!(seen.len(), 4);
+    assert!(seen[0].path.ends_with("/starts"));
+    assert_eq!(seen[0].json(), seen[1].json());
+    assert_eq!(seen[0].json()["launch"], seen[2].json()["launch"]);
+    assert!(seen[3].path.ends_with("/asks"));
+    let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
 }
 
 #[test]
@@ -395,6 +512,195 @@ fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() 
     assert_eq!(seen[3].json()["base"], tip);
     assert!(seen[4].path.ends_with("/asks"));
     assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
+}
+
+#[test]
+fn a_lost_claim_reply_retries_direct_with_an_explicit_command_and_worktree() {
+    let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
+    let profile = op.claude();
+    op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+    token(&op.tokens, "demo", "run", None);
+    tool(
+        &op.path("bin"),
+        "adopting harness",
+        r#"set -eu
+test -z "$(git branch --show-current)"
+test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-testing"
+printf 'A rule\n' > recipe.md
+printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/result.json
+"#,
+    );
+    let claim = op.claim();
+    let store = std::sync::Mutex::new(Store::default());
+    let api = StandIn::start(move |req, n| match n {
+        0 => (200, demand(&["card-1"])),
+        1 => started(req),
+        2 => (503, problem("store", "claim reply was lost")),
+        3 => (200, claim.to_string()),
+        _ => store
+            .lock()
+            .unwrap()
+            .answer(req)
+            .unwrap_or_else(|| (200, receipt("released"))),
+    });
+    let work = op.path("new checkout");
+    let out = op
+        .work(&api)
+        .args(["--card", "card-1", "--worktree"])
+        .arg(&work)
+        .args(["--", "adopting harness"])
+        .env("CM_PATIENCE_SECONDS", "0")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let seen = api.requests();
+    assert_eq!(seen.len(), 3);
+    assert!(work.join(".git").is_dir());
+    assert!(!work.join("src.txt").exists());
+    let started = seen[1].json();
+    let launch = started["launch"].as_str().unwrap();
+    let retry = text(&out)
+        .1
+        .lines()
+        .find(|line| line.starts_with("cm --epoch"))
+        .unwrap()
+        .to_owned();
+    op.gauge("claude:testing", Some(&profile), &weekly(99, None));
+    let out = op
+        .work(&api)
+        .args(["--launch", launch, "--card", "card-1", "--worktree"])
+        .arg(&work)
+        .args(["--", "adopting harness"])
+        .env("CM_PATIENCE_SECONDS", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(sh(&work, &["branch", "--list", "card/*"]).is_empty());
+    let seen = api.requests();
+    assert_eq!(seen[2].path, seen[3].path);
+    assert_eq!(seen[2].json(), seen[3].json());
+    let result = seen.last().unwrap();
+    assert!(result.path.ends_with("/result"));
+    assert_eq!(result.json()["revision"]["commit"], origin_main(&op.work));
+    assert!(result.json()["adopts"][0]["reference"].is_string());
+    let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(text(&out).0.contains("receipt.kind=submitted"));
+    assert!(retry.contains(&format!("--launch {launch}")), "{retry}");
+    assert!(
+        retry.contains(&format!("--worktree '{}'", work.display())),
+        "{retry}"
+    );
+    assert!(
+        retry.contains(&format!(
+            "--lanes {}",
+            op.path("config/cm/lanes.toml").display()
+        )),
+        "{retry}"
+    );
+    assert!(
+        retry.ends_with("--card card-1 -- 'adopting harness'"),
+        "{retry}"
+    );
+}
+
+#[test]
+fn a_recorded_manual_command_checks_adoption_before_running_in_an_existing_checkout() {
+    let op = Operator::new(true, FILES);
+    let api = work_api(op.claim());
+    let out = op
+        .work(&api)
+        .args(["--launch", "recorded", "--card", "card-1", "--worktree"])
+        .arg(&op.work)
+        .args(["--", "harness"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("has no file .cm-direct.toml"));
+    let seen = api.requests();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].path.ends_with("/claims"));
+    assert!(seen[1].path.ends_with("/release"));
+    assert!(!op.work.join(".cm").exists());
+    assert!(sh(&op.work, &["branch", "--list", "card/*"]).is_empty());
+    assert!(!op.path("gauge-calls").exists());
+}
+
+#[test]
+fn a_pinned_direct_checkout_cannot_report_a_commit_main_held_before_the_claim() {
+    for new_checkout in [false, true] {
+        let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
+        let tip = commit(
+            &op.work,
+            &[("recipe.md", "Before the claim\n")],
+            "Advance main",
+        );
+        let mut claim = op.claim();
+        claim["target"]["base"]["from"] = json!("preflight");
+        let api = work_api(claim);
+        let work = if new_checkout {
+            op.path("new checkout")
+        } else {
+            op.work.clone()
+        };
+        let mut child = op
+            .work(&api)
+            .args(["--launch", "recorded", "--worktree"])
+            .arg(&work)
+            .args([
+                "--",
+                "sh",
+                "-c",
+                "git rev-parse HEAD > .cm/worker-base; exec sleep 30",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = wait_for(10, || work.join(".cm/worker-base").is_file());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ready, "the harness did not run");
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
+        assert_eq!(sh(&work, &["branch", "--show-current"]), "");
+
+        let out = op
+            .cmd(&api)
+            .args(["submit", "--worktree"])
+            .arg(&work)
+            .args([
+                "--launch",
+                "recorded",
+                "--commit",
+                &tip,
+                "--adopt",
+                "rule/example=recipe.md",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{:?}", text(&out));
+        assert!(
+            text(&out)
+                .1
+                .contains(&format!("is not beyond main's {tip}"))
+        );
+        let empty = op
+            .cmd(&api)
+            .args(["submit", "--worktree"])
+            .arg(&work)
+            .args(["--launch", "recorded", "--summary", "Empty worktree"])
+            .output()
+            .unwrap();
+        assert!(!empty.status.success(), "{:?}", text(&empty));
+        assert!(
+            text(&empty)
+                .1
+                .contains("the worktree has no commit beyond origin/main to submit")
+        );
+        let seen = api.requests();
+        assert_eq!(seen.len(), 1, "{:?}", text(&out));
+        assert!(seen[0].path.ends_with("/claims"));
+    }
 }
 
 #[test]

@@ -6,7 +6,7 @@ mod gauge;
 mod repeat;
 mod ship;
 
-pub(crate) use repeat::{WorkerPlan, manual};
+pub(crate) use repeat::{WorkerPlan, WorkerSettings, manual, read_lanes};
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,9 @@ use ship::End;
 
 /// The one script lane 0.1.0 has.
 const SHIP: &str = "ship";
+
+/// Marks the loop's already configured child, bound to the recorded launch it was given.
+pub(crate) const RUN_WORKER_LAUNCH: &str = "CM_RUN_WORKER_LAUNCH";
 
 /// A run of starts that made no claim and pauses a lane: three in a row.
 const DEAD: usize = 3;

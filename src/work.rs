@@ -14,6 +14,7 @@ use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::plan::{Remedy, Verdict, call, with};
+use crate::run::{self, WorkerPlan, WorkerSettings};
 use crate::worktree::{self, Checkout, ClaimFile, Place};
 use types::{CardKind, RecipeKind};
 
@@ -457,20 +458,40 @@ impl Launch {
         }
     }
 
-    async fn record(&self, epoch: &Id, lane: &Id) -> Result<(), Error> {
+    async fn record(&self, epoch: &Id, lane: &Id, mode: Take<'_>) -> Result<(), Error> {
         let Self::New(launch) = self else {
             return Ok(());
         };
         let body = types::StartBody {
             launch: launch.to_string(),
         };
-        eprintln!(
-            "cm: starting launch {launch}. To retry a recorded start, repeat with --launch {launch}"
-        );
+        let (mut gate, retry) = match mode {
+            Take::ConfiguredWorker { plan, retry } => (plan.start_gate().await, Some(retry)),
+            _ => (None, None),
+        };
+        let mut first = true;
         let started = api::patiently(|| {
             let work = with(epoch, lane.as_str())?;
             let body = &body;
-            Ok(async move { call!(work, record_start, epoch.as_str(), lane.as_str(), body) })
+            let first = std::mem::replace(&mut first, false);
+            let gate = gate.take();
+            Ok(async move {
+                // Authorize the first send after setting up the API client. A lost reply
+                // retries this same start even if its push-through expires in the meantime.
+                if let Some(gate) = gate {
+                    gate.authorize(lane)?;
+                }
+                if first {
+                    if let Some(retry) = retry {
+                        eprintln!("cm: starting launch {launch}. To retry a recorded start:\n{retry}");
+                    } else {
+                        eprintln!(
+                            "cm: starting launch {launch}. To retry a recorded start, repeat with --launch {launch}"
+                        );
+                    }
+                }
+                call!(work, record_start, epoch.as_str(), lane.as_str(), body)
+            })
         })
         .await?;
         if !same(&started.launch, launch.as_str()) || !same(&started.lane, lane.as_str()) {
@@ -487,16 +508,19 @@ impl Launch {
 }
 
 #[derive(Clone, Copy)]
-enum Take {
+enum Take<'a> {
     Claim,
     Worker,
-    ConfiguredWorker,
+    ConfiguredWorker {
+        plan: &'a WorkerPlan,
+        retry: &'a str,
+    },
 }
 
 /// Steps 1 to 4: claims, and given a worktree puts it on the card's commit and lays out
 /// `.cm/` there, giving the claim back if it cannot. Prints what it claimed, or that it
 /// claimed nothing, and says whether it holds a claim.
-async fn take(ctx: &Ctx, args: ClaimArgs, start: &Launch, mode: Take) -> Result<bool, Error> {
+async fn take(ctx: &Ctx, args: ClaimArgs, start: &Launch, mode: Take<'_>) -> Result<bool, Error> {
     let epoch = ctx.epoch()?;
     let worker = !matches!(mode, Take::Claim);
     let pending = match &args.worktree {
@@ -508,7 +532,7 @@ async fn take(ctx: &Ctx, args: ClaimArgs, start: &Launch, mode: Take) -> Result<
         None => None,
     };
     let base = tip.as_ref().map(Oid::to_string).or(args.base.clone());
-    start.record(epoch, &args.lane).await?;
+    start.record(epoch, &args.lane, mode).await?;
     let launch = start.id();
     let body = types::ClaimBody {
         base: base.clone(),
@@ -600,22 +624,27 @@ async fn take(ctx: &Ctx, args: ClaimArgs, start: &Launch, mode: Take) -> Result<
             if worker && file.card_kind == CardKind::Work && args.direct && !file.direct {
                 return Err(Error::WorktreeNeedsDirect);
             }
-            if file.direct && file.card_kind == CardKind::Work {
+            let direct_base = if file.direct && file.card_kind == CardKind::Work {
                 let target = direct_target(&file)?;
                 if worker {
                     direct_setup(dir, target, &main)?;
                 } else {
                     direct_grant(dir, target, &main)?;
                 }
-                if !already_laid && (pending || matches!(mode, Take::ConfiguredWorker)) {
-                    file.tip = worktree::based(target)?;
+                if !already_laid && (pending || matches!(mode, Take::ConfiguredWorker { .. })) {
+                    let base = worktree::based(target)?;
                     if !pending {
-                        worktree::fetched(dir, &file.tip)?;
+                        worktree::fetched(dir, &base)?;
                     }
+                    Some(base)
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
             if !already_laid {
-                worktree::check_out(dir, &file, pending)?;
+                worktree::check_out(dir, &file, pending, direct_base)?;
                 if pending {
                     args.reap
                         .iter()
@@ -874,7 +903,7 @@ fn worked(
         Place::Detached { commit, .. } => {
             worktree::direct_destination(dir)?;
             worktree::commit_all(dir, summary)?;
-            if file.head(dir)? == commit {
+            if crate::git::ancestor(dir, &file.head(dir)?, &commit)? {
                 return Err(Error::Input(
                     "the worktree has no commit beyond origin/main to submit".to_owned(),
                 )
@@ -915,13 +944,6 @@ fn on_main(error: Error, dir: &Path, file: &ClaimFile, pushed: &Oid, args: &Subm
 /// The one command that reports `commit`, on main, for this claim with what this submit
 /// was given: the last line of a direct submit that stopped once its push may have landed.
 fn finishing(dir: &Path, file: &ClaimFile, commit: &Oid, args: &SubmitArgs) -> String {
-    let quoted = |text: &str| match text
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"_-./=:@%+~,".contains(&b))
-    {
-        true => text.to_owned(),
-        false => format!("'{}'", text.replace('\'', r"'\''")),
-    };
     let mut words = vec![
         "cm submit --worktree".to_owned(),
         quoted(&dir.display().to_string()),
@@ -934,6 +956,18 @@ fn finishing(dir: &Path, file: &ClaimFile, commit: &Oid, args: &SubmitArgs) -> S
         words.push(format!("--usage {}", quoted(usage)));
     }
     words.join(" ")
+}
+
+fn quoted(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./=:@%+,".contains(&b))
+    {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 /// Puts the card's commits on main: rebased onto the tip a fetch read, then pushed without
@@ -1408,60 +1442,116 @@ async fn check_head(ctx: &Ctx, lane: &Id, requested: &Id) -> Result<(), Error> {
     Ok(())
 }
 
+struct WorkerConfig {
+    lanes: PathBuf,
+    settings: WorkerSettings,
+}
+
+impl WorkerConfig {
+    fn retry(&self, ctx: &Ctx, worker: &Worker, launch: &Id, dir: &Path) -> Result<String, Error> {
+        let mut command = vec![
+            "cm".to_owned(),
+            "--epoch".to_owned(),
+            quoted(ctx.epoch()?.as_str()),
+            "work".to_owned(),
+            "--lane".to_owned(),
+            quoted(worker.lane.as_str()),
+            "--launch".to_owned(),
+            quoted(launch.as_str()),
+            "--worktree".to_owned(),
+            quoted(&dir.to_string_lossy()),
+            "--lanes".to_owned(),
+            quoted(&self.lanes.to_string_lossy()),
+        ];
+        if ctx.json {
+            command.push("--json".to_owned());
+        }
+        if let WorkerSettings::Required(settings) = &self.settings {
+            command.extend(["--settings".to_owned(), quoted(&settings.to_string_lossy())]);
+        }
+        if let Some(card) = &worker.card {
+            command.extend(["--card".to_owned(), quoted(card.as_str())]);
+        }
+        if worker.direct {
+            command.push("--direct".to_owned());
+        }
+        command.extend(
+            worker
+                .reap
+                .iter()
+                .map(|path| format!("--reap={}", quoted(path))),
+        );
+        if !worker.command.is_empty() {
+            command.push("--".to_owned());
+            command.extend(worker.command.iter().map(|arg| quoted(arg)));
+        }
+        Ok(command.join(" "))
+    }
+}
+
 fn plan(
     ctx: &Ctx,
-    worker: &mut Worker,
+    worker: &Worker,
     launch: &Launch,
     checkout: Checkout,
-) -> Result<(crate::run::WorkerPlan, Take), Error> {
-    let command = std::mem::take(&mut worker.command);
-    let needs_settings = checkout.needs_origin() || command.is_empty();
-    let checkout = match checkout {
+) -> Result<(WorkerPlan, Option<WorkerConfig>), Error> {
+    let new_start = matches!(launch, Launch::New(_));
+    let needs_settings = checkout.needs_origin() || worker.command.is_empty();
+    let explicit_checkout = match &checkout {
         Checkout::Existing(dir)
             if !needs_settings
-                && matches!(launch, Launch::Recorded(_))
-                && worker.card.is_some()
+                && !new_start
                 && worker.lanes.is_none()
                 && worker.settings.is_none() =>
         {
-            return Ok((
-                crate::run::WorkerPlan {
-                    dir,
-                    origin: None,
-                    command,
-                    profile: None,
-                    adopts: false,
-                },
-                Take::Worker,
-            ));
+            Some(dir)
         }
-        checkout => checkout,
+        _ => None,
     };
+    // The loop already resolved its lane and authorized its start. Its child uses that
+    // configuration even if the user's default lane table differs or cannot be read.
+    if let Some(dir) = explicit_checkout
+        && std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.id().as_str())
+    {
+        return Ok((
+            WorkerPlan::explicit(dir.clone(), worker.command.clone()),
+            None,
+        ));
+    }
     let table = worker
         .lanes
-        .take()
-        .map_or_else(|| ctx.config()?.lanes(), Ok)?;
-    let settings = match worker.settings.take() {
-        Some(path) => Some(path),
-        None if needs_settings => Some(ctx.config()?.settings()?),
-        None => None,
+        .clone()
+        .map_or_else(|| ctx.config()?.lanes(), Ok)
+        .and_then(|path| run::read_lanes(&path).map(|table| (path, table)));
+    if let Some(dir) = explicit_checkout
+        && (matches!(table, Err(Error::MissingConfigDirectory))
+            || matches!(&table, Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound))
+    {
+        return Ok((
+            WorkerPlan::explicit(dir.clone(), worker.command.clone()),
+            None,
+        ));
+    }
+    let (lanes, table) = table?;
+    let settings = match &worker.settings {
+        Some(path) => WorkerSettings::Required(path.clone()),
+        None if needs_settings => WorkerSettings::Required(ctx.config()?.settings()?),
+        None => match ctx.config()?.settings() {
+            Ok(path) => WorkerSettings::Default(path),
+            Err(Error::MissingConfigDirectory) => WorkerSettings::Unused,
+            Err(error) => return Err(error),
+        },
     };
-    let plan = crate::run::manual(
+    let plan = run::manual(
         &worker.lane,
         launch.id(),
         &table,
-        settings.as_deref(),
+        &settings,
         checkout,
-        command,
+        worker.command.clone(),
+        new_start,
     )?;
-    if matches!(launch, Launch::New(_)) {
-        eprintln!(
-            "cm: using {} with lane table {}. Keep the lane table on retry with --lanes",
-            plan.dir.display(),
-            table.display()
-        );
-    }
-    Ok((plan, Take::ConfiguredWorker))
+    Ok((plan, Some(WorkerConfig { lanes, settings })))
 }
 
 pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
@@ -1482,10 +1572,23 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         check_head(ctx, &worker.lane, card).await?;
     }
     let checkout = Checkout::find(args.worktree)?;
-    let (plan, mode) = plan(ctx, &mut worker, &launch, checkout)?;
-    let dir = plan.dir;
-    if let Some(origin) = plan.origin {
-        worktree::clone_for_work(&dir, &origin)?;
+    let (plan, config) = plan(ctx, &worker, &launch, checkout)?;
+    let dir = &plan.dir;
+    let retry = if let (Launch::New(id), Some(config)) = (&launch, &config) {
+        config.retry(ctx, &worker, id, dir)?
+    } else {
+        String::new()
+    };
+    let mode = if config.is_some() {
+        Take::ConfiguredWorker {
+            plan: &plan,
+            retry: &retry,
+        }
+    } else {
+        Take::Worker
+    };
+    if let Some(origin) = &plan.origin {
+        worktree::clone_for_work(dir, origin)?;
     };
     let claim = ClaimArgs {
         lane: worker.lane,
@@ -1499,13 +1602,8 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     if !take(ctx, claim, &launch, mode).await? {
         return Ok(());
     }
-    let file = ClaimFile::held(&dir, launch.id())?;
-    let ran = harness::ran(
-        &dir,
-        &plan.command,
-        plan.profile.as_deref(),
-        file.lease_until,
-    );
+    let file = ClaimFile::held(dir, launch.id())?;
+    let ran = harness::ran(dir, &plan.command, plan.profile_dir(), file.lease_until);
     let kind = file.card_kind;
     let held = Held::Worktree {
         dir: dir.clone(),
@@ -1519,7 +1617,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }
     };
     let outcome = match ran {
-        Ran::Exited(status) if status.success() => harness::said(&dir, kind),
+        Ran::Exited(status) if status.success() => harness::said(dir, kind),
         Ran::Exited(status) => Outcome::Release(format!("the worker's command failed: {status}")),
         Ran::Cut => Outcome::Release(
             "the claim's lease had ten minutes left, so cm killed the worker's command".to_owned(),

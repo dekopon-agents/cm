@@ -70,6 +70,10 @@ pub enum Error {
         lane: Id,
         problems: Vec<String>,
     },
+    WorkerStartHeld {
+        lane: Id,
+        account: String,
+    },
     DirectPull {
         repository: String,
         pull: u64,
@@ -114,6 +118,7 @@ impl Error {
             | Self::LaneHead { .. }
             | Self::UnknownWorkerLane(_)
             | Self::WorkerSettings { .. }
+            | Self::WorkerStartHeld { .. }
             | Self::DirectPull { .. }
             | Self::DirectSetup(_)
             | Self::WorktreeNeedsDirect
@@ -172,6 +177,12 @@ impl fmt::Display for Error {
             Self::UnknownWorkerLane(lane) => write!(f, "no row for lane {lane} in the lane table"),
             Self::WorkerSettings { lane, problems } => {
                 write!(f, "settings for lane {lane}: {}", problems.join(", "))
+            }
+            Self::WorkerStartHeld { lane, account } => {
+                write!(
+                    f,
+                    "cannot start lane {lane}: {account} is held by the weekly gauge"
+                )
             }
             Self::DirectPull { repository, pull } => {
                 write!(

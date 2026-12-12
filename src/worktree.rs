@@ -37,9 +37,9 @@ pub struct ClaimFile {
     pub lane: Id,
     pub launch: Id,
     pub reap: Vec<String>,
-    /// Main's tip as cm fetched it for the claim: where a direct work card and a bug card are
-    /// put, and what a commit named for a work card must be beyond. Never a preflight's base;
-    /// on a repeated work claim, its client base, which is the tip its first request sent.
+    /// Main's tip as cm fetched it for the claim, and what a named work commit must be beyond.
+    /// On a repeated work claim with a client base, that base is the tip its first request sent.
+    /// A preflight base can set the worktree's starting point without changing this bound.
     pub tip: Oid,
     pub direct: bool,
     pub card: String,
@@ -425,8 +425,19 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// stashed under a name holding the ended claim's card, so none is carried into this card's
 /// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
 /// the claim back, and the folder waits for a person to clean it.
-pub fn check_out(dir: &Path, file: &ClaimFile, pending: bool) -> Result<(), Error> {
-    let place = file.place()?;
+pub fn check_out(
+    dir: &Path,
+    file: &ClaimFile,
+    pending: bool,
+    direct_base: Option<Oid>,
+) -> Result<(), Error> {
+    let place = match direct_base {
+        Some(commit) => Place::Detached {
+            commit,
+            scratch: false,
+        },
+        None => file.place()?,
+    };
     if pending {
         let commit = match &place {
             Place::Branch(target) => based(target)?,
