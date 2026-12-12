@@ -340,8 +340,11 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
     for case in [
         "wrong-origin",
         "no-main",
+        "failed-checkout",
         "prior-report",
         "unsafe-folder",
+        "existing-launch-dir",
+        "existing-launch-link",
         "no-clone",
     ] {
         let rig = Rig::new();
@@ -353,6 +356,15 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
                 repository(&rig.path("mapped"), &[("source", "no main\n")]);
                 sh(&origin, &["branch", "-m", "other"]);
             }
+            "failed-checkout" => {
+                repository(
+                    &rig.path("mapped"),
+                    &[
+                        (".gitattributes", "source filter=fail\n"),
+                        ("source", "data\n"),
+                    ],
+                );
+            }
             "prior-report" => {
                 repository(&rig.path("mapped"), &[(".cm/unsent.json", prior)]);
             }
@@ -363,13 +375,32 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
                 commit(&work, &[], "link .cm outside the clone");
                 sh(&origin, &["branch", "-m", "other"]);
             }
+            "existing-launch-dir" | "existing-launch-link" => {
+                repository(&rig.path("mapped"), &[("source", "data\n")]);
+            }
             _ => {}
         }
         settings(&rig, &format!("\"a/x\" = {origin:?}"));
         let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+        let trees = rig.path("trees/build");
+        let protected = outside.clone();
         let api = StandIn::start(move |req, _| {
             if req.path.ends_with("/claims") {
                 let body = req.json();
+                let clone = clone_path(&trees, &body);
+                match case {
+                    "existing-launch-dir" => {
+                        fs::create_dir_all(&clone).unwrap();
+                        fs::write(clone.join("existing"), "keep this folder").unwrap();
+                    }
+                    "existing-launch-link" => {
+                        fs::create_dir_all(&trees).unwrap();
+                        fs::create_dir(&protected).unwrap();
+                        fs::write(protected.join("existing"), "keep this folder").unwrap();
+                        std::os::unix::fs::symlink(&protected, &clone).unwrap();
+                    }
+                    _ => {}
+                }
                 let mut target = target("work", "a/x");
                 if case == "wrong-origin" {
                     if body.get("base").is_none() {
@@ -381,7 +412,7 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
                 return (200, reply("work", "work", Some(target), None).to_string());
             }
             if req.path.ends_with("/release") {
-                return if case == "wrong-origin" {
+                return if matches!(case, "wrong-origin" | "failed-checkout") {
                     (503, problem("store", "release is down"))
                 } else {
                     (401, problem("token_expired", "the token has expired"))
@@ -389,12 +420,34 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
             }
             state.answer(req)
         });
-        let runner = rig.run(&api, "60");
+        let mut command = rig.cmd(&api);
+        if case == "failed-checkout" {
+            command
+                .env("LC_ALL", "C")
+                .env("GIT_CONFIG_COUNT", "2")
+                .env("GIT_CONFIG_KEY_0", "filter.fail.smudge")
+                .env("GIT_CONFIG_VALUE_0", "false")
+                .env("GIT_CONFIG_KEY_1", "filter.fail.required")
+                .env("GIT_CONFIG_VALUE_1", "true");
+        }
+        let runner = rig.run_with(command, "60");
         let release = &calls(&api, "/release", 1)[0];
         runner.stop();
         let claims = requests(&api, "/claims");
         let claim = claims.last().unwrap().json();
         let clone = clone_path(&rig.path("trees/build"), &claim);
+        if case == "failed-checkout" {
+            let reason = reason(release);
+            assert!(reason.contains("repository a/x"), "{reason}");
+            assert!(
+                reason.contains("Clone succeeded, but checkout failed"),
+                "{reason}"
+            );
+            assert_eq!(
+                sh(&clone, &["rev-parse", "HEAD"]),
+                sh(&origin, &["rev-parse", "HEAD"])
+            );
+        }
         let path = clone.join(".cm/unsent.json");
         let log_path = rig.path(&format!(
             "logs/build/{}.log",
@@ -403,7 +456,7 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
         let end = match case {
             "prior-report" => ".cm/unsent.json:",
             "unsafe-folder" => ".cm is not a directory",
-            "no-clone" => "refused token_expired",
+            "no-clone" | "existing-launch-dir" | "existing-launch-link" => "refused token_expired",
             _ => "unsent: release got no final answer",
         };
         let limit = Instant::now() + Duration::from_secs(8);
@@ -430,6 +483,14 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
                 assert!(!clone.exists());
                 continue;
             }
+            "existing-launch-dir" | "existing-launch-link" => {
+                assert!(!clone.join(".cm").exists());
+                assert_eq!(
+                    fs::read_to_string(clone.join("existing")).unwrap(),
+                    "keep this folder"
+                );
+                continue;
+            }
             _ => {}
         }
         let kept: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -451,6 +512,115 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
         assert_eq!(resent[0].json(), release.json());
         assert!(!path.exists());
     }
+}
+
+#[test]
+fn clone_and_fetch_diagnostics_omit_userinfo_from_logs_and_release_reports() {
+    let mut leaks = Vec::new();
+    for during_fetch in [false, true] {
+        let rig = Rig::new();
+        let marker = "SYNTHETIC_USERINFO";
+        let origin = rig.path("origin.git");
+        settings(&rig, &format!("\"a/x\" = {origin:?}"));
+        let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+        let api = StandIn::start(move |req, _| {
+            if req.path.starts_with("/remote.git/") {
+                return (401, String::new());
+            }
+            if req.path.ends_with("/claims") {
+                assert!(req.json().get("base").is_none());
+                return (
+                    200,
+                    reply("bug", "bug", Some(target("bug", "a/x")), None).to_string(),
+                );
+            }
+            if during_fetch && req.path.ends_with("/release") {
+                return (503, problem("store", "release is down"));
+            }
+            state.answer(req)
+        });
+        let url = format!("{}/remote.git", api.url);
+        let mut command = if during_fetch {
+            let mut command = rig.git_wrapper(
+                &api,
+                r#"
+for arg; do
+    if [ "$arg" = fetch ]; then
+        exec "$CM_TEST_REAL_GIT" -c "url.$CM_TEST_URL.insteadOf=$CM_TEST_ORIGIN" "$@"
+    fi
+done
+"#,
+            );
+            command
+                .env("CM_TEST_URL", &url)
+                .env("CM_TEST_ORIGIN", &origin)
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "credential.helper")
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    format!("!f() {{ echo username={marker}; }}; f"),
+                );
+            command
+        } else {
+            let mut command = rig.cmd(&api);
+            let rewritten = url.replacen("://", &format!("://{marker}@"), 1);
+            command
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", format!("url.{rewritten}.insteadOf"))
+                .env("GIT_CONFIG_VALUE_0", &origin);
+            command
+        };
+        command
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_ASKPASS")
+            .env_remove("SSH_ASKPASS");
+        let runner = rig.run_with(command, "60");
+        let release = &calls(&api, "/release", 1)[0];
+        let saved = requests(&api, "/claims");
+        let claim = saved[0].json();
+        let clone = clone_path(&rig.path("trees/build"), &claim);
+        let log_path = rig.path(&format!(
+            "logs/build/{}.log",
+            claim["launch"].as_str().unwrap()
+        ));
+        let end = if during_fetch {
+            "unsent: release got no final answer"
+        } else {
+            "is given back with what stopped it"
+        };
+        let log = until(|| {
+            let log = fs::read_to_string(&log_path).unwrap();
+            log.contains(end).then_some(log)
+        });
+        let (stdout, stderr) = text(&runner.stop());
+        let reason = reason(release);
+        let (_, host) = api.url.split_once("://").unwrap();
+        for (site, text) in [("release", &reason), ("worker log", &log)] {
+            assert!(text.contains("repository a/x"), "{site}: {text}");
+            assert!(text.contains("could not read Password"), "{site}: {text}");
+            assert!(text.contains(host), "{site}: {text}");
+        }
+        let mut surfaces = vec![
+            ("release", reason),
+            ("worker log", log),
+            ("runner stdout", stdout),
+            ("runner stderr", stderr),
+        ];
+        if during_fetch {
+            let saved = fs::read_to_string(clone.join(".cm/unsent.json")).unwrap();
+            let kept: Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(kept["report"]["body"], release.json());
+            surfaces.push(("saved release", saved));
+        }
+        leaks.extend(
+            surfaces
+                .iter()
+                .filter_map(|(site, text)| text.contains(marker).then_some((during_fetch, *site))),
+        );
+        assert!(!clone.join("packet-seen").exists());
+    }
+    assert!(leaks.is_empty(), "URL userinfo exposed in {leaks:?}");
 }
 
 #[test]

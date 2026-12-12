@@ -658,10 +658,7 @@ impl<'a> Pass<'a> {
             Some(0 | 1) => Ok(ask(
                 "its tree is not the reviewed head put on its first parent",
             )),
-            _ => Err(format!(
-                "git merge-tree: {}",
-                String::from_utf8_lossy(&put.stderr).trim()
-            )),
+            _ => Err(format!("git merge-tree: {}", git::stderr(&put))),
         }
     }
 

@@ -597,10 +597,7 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
         .wait_with_output()
         .map_err(|e| failed("git patch-id", e.to_string()))?;
     if !out.status.success() {
-        return Err(failed(
-            "git patch-id --verbatim",
-            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        ));
+        return Err(failed("git patch-id --verbatim", crate::git::stderr(&out)));
     }
     let printed = String::from_utf8_lossy(&out.stdout);
     let id = printed.split_whitespace().next().unwrap_or_default();

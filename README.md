@@ -69,9 +69,9 @@ unmapped or the claim has no target. A preflight with no target base reads the s
 origin's main tip and names that commit in its verdict. If the API refuses the claim with
 `no_base`, the worker clones the lane's origin and retries under the same launch with its
 main tip. If that claim maps to a different origin, or if clone setup fails after claiming,
-the worker releases the claim before running the harness. If the release gets no final
-answer after the clone was created, the worker can keep it in `.cm/unsent.json` for
-`cm work --resend --worktree <clone>`.
+the worker releases the claim before running the harness. If Git leaves a new launch
+directory, the worker can keep an unanswered release in `.cm/unsent.json` for
+`cm work --resend --worktree <clone>`, even if Git failed to check out files.
 
 Omit `[repositories]` to clone the lane's origin before claiming with its main tip. Workers
 use an independent clone at `<worktrees>/<launch>` and append output to `<logs>/<launch>.log`.

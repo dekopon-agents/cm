@@ -549,11 +549,11 @@ impl ClaimRequest<'_> {
                 )),
                 _ => Ok(CheckoutTip::BeforeClaim(main)),
             },
-            None => match crate::git::clone_into(dir, origin) {
+            None => match clone_after_claim(dir, origin) {
                 Ok(()) => ready_tip(dir, reap)
                     .map(CheckoutTip::AfterClaim)
                     .map_err(|why| (clone_setup(why), Some(dir))),
-                Err(why) => Err((clone_setup(why), None)),
+                Err((why, site)) => Err((clone_setup(why), site)),
             },
         };
         match prepared {
@@ -574,6 +574,24 @@ impl ClaimRequest<'_> {
             }
         }
     }
+}
+
+/// Git can leave a clone when it fails to check out files. Only use a directory
+/// that appeared at this launch's path during the clone, without following links.
+fn clone_after_claim<'a>(dir: &'a Path, origin: &str) -> Result<(), (Error, Option<&'a Path>)> {
+    let metadata = || {
+        match dir.symlink_metadata() {
+            Ok(meta) => Ok(Some(meta)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::io(dir, error)),
+        }
+        .inspect_err(|error| eprintln!("cm: could not inspect the launch directory: {error}"))
+    };
+    let fresh = matches!(metadata(), Ok(None));
+    crate::git::clone_into(dir, origin).map_err(|error| {
+        let safe = fresh && matches!(metadata(), Ok(Some(meta)) if meta.is_dir());
+        (error, safe.then_some(dir))
+    })
 }
 
 fn ready_tip(dir: &Path, reap: &[String]) -> Result<Oid, Error> {

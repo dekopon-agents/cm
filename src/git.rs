@@ -120,8 +120,37 @@ fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
         .map_err(|e| failed(dir, args, e.to_string()))
 }
 
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).trim().to_owned()
+/// Git may print credentials supplied by a helper or an `insteadOf` rewrite, even
+/// if the origin cm gave it had none. Keep the rest of the diagnostic intact.
+pub(crate) fn stderr(out: &Output) -> String {
+    let text = String::from_utf8_lossy(&out.stderr);
+    let text = text.trim();
+    let mut redacted = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (separator, _) in text.match_indices("://") {
+        let scheme = text[..separator]
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
+            .next()
+            .unwrap_or_default();
+        let rest = &text[separator + "://".len()..];
+        // Git can echo an HTTP URL whose extra slashes made the transport reject it.
+        let rest = if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            rest.trim_start_matches('/')
+        } else {
+            rest
+        };
+        let authority = rest
+            .split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+            .next()
+            .unwrap_or_default();
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            let start = text.len() - rest.len();
+            redacted.push_str(&text[copied..start]);
+            copied = start + userinfo.len() + 1;
+        }
+    }
+    redacted.push_str(&text[copied..]);
+    redacted
 }
 
 /// A clone for one launch. Use Git's transport for local paths too, so attempts
@@ -501,10 +530,30 @@ pub fn registered(file: &Path, at: &str) -> Result<FileBody, Error> {
 
 #[cfg(test)]
 pub mod tests {
+    use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, ExitStatus, Output};
 
-    use super::{Oid, commit, git, last_change, new_enough, registered, revision, version};
+    use super::{Oid, commit, git, last_change, new_enough, registered, revision, stderr, version};
+
+    #[test]
+    fn git_stderr_strips_url_userinfo_and_keeps_paths_and_diagnostics() {
+        let output = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"fatal: 'https://user:pass@[::1]/path@rev' refused; \
+                'http://user%40name@host?arg=@value' unavailable\n\
+                warning: 'file:///dir@rev' and 'http://host/#@ref' are unchanged\n\
+                fatal: unable to access 'HTTP:////user@host/project.git/': URL rejected\n"
+                .to_vec(),
+        };
+        assert_eq!(
+            stderr(&output),
+            "fatal: 'https://[::1]/path@rev' refused; 'http://host?arg=@value' unavailable\n\
+             warning: 'file:///dir@rev' and 'http://host/#@ref' are unchanged\n\
+             fatal: unable to access 'HTTP:////host/project.git/': URL rejected"
+        );
+    }
 
     /// A repository with a bare `origin`, one file committed and pushed, and one commit
     /// that is not pushed. Returns the checkout and the two commits.
