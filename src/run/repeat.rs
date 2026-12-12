@@ -1,7 +1,7 @@
 //! The loop owns each pass, one at a time. A start owns its API retries and, once
 //! confirmed, its local launch. Interrupts are observed only outside that sequence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
+use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::{Mode, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
@@ -64,13 +65,29 @@ pub(super) async fn run(
             break;
         }
         let table = read_lanes(lanes).map_err(|error| eprintln!("cm run: lanes: {error}"));
-        let settings =
-            read_settings(settings).map_err(|error| eprintln!("cm run: settings: {error}"));
+        let config = read_settings(settings)
+            .and_then(|runner| {
+                let Some(table) = table.ok() else {
+                    return Ok(None);
+                };
+                let push_through = runner
+                    .push_through(&table)
+                    .map_err(|error| Error::Input(format!("{}: {error}", settings.display())))?;
+                Ok(Some(Config {
+                    table,
+                    runner,
+                    push_through,
+                }))
+            })
+            .unwrap_or_else(|error| {
+                eprintln!("cm run: settings: {error}");
+                None
+            });
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
         let pass = Pass {
-            config: table.ok().zip(settings.ok()),
+            config,
             interrupt: &mut interrupt,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
@@ -82,8 +99,20 @@ pub(super) async fn run(
 }
 
 pub(super) struct Pass<'a> {
-    config: Option<(crate::lanes::Lanes, Settings)>,
+    config: Option<Config>,
     interrupt: &'a mut Interrupt,
+}
+
+struct Config {
+    table: crate::lanes::Lanes,
+    runner: Settings,
+    push_through: BTreeMap<String, ResetTime>,
+}
+
+struct PlannedLane<'a> {
+    name: &'a str,
+    cards: &'a [String],
+    ready: Ready<'a>,
 }
 
 impl Pass<'_> {
@@ -101,9 +130,10 @@ impl Pass<'_> {
         events: Option<&[types::Logged]>,
         now: u64,
     ) {
-        let Some((table, settings)) = &self.config else {
+        let Some(config) = &self.config else {
             return;
         };
+        let mut planned = Vec::new();
         for row in lanes {
             let Some(cards) = wanted(row, events, now).filter(|cards| !cards.is_empty()) else {
                 continue;
@@ -112,14 +142,52 @@ impl Pass<'_> {
                 return;
             }
             let lane = row.lane.as_str();
-            let ready = match Ready::lane(table, settings, lane) {
+            let ready = match Ready::lane(&config.table, &config.runner, lane) {
                 Ok(ready) => ready,
                 Err(error) => {
                     eprintln!("cm run: starts: {lane}: {error}");
                     continue;
                 }
             };
-            for card in cards {
+            planned.push(PlannedLane {
+                name: lane,
+                cards,
+                ready,
+            });
+        }
+
+        let mut gauges = BTreeMap::new();
+        for plan in &planned {
+            let account = plan.ready.account();
+            if let Entry::Vacant(entry) = gauges.entry(account) {
+                if self.interrupt.wait(Duration::ZERO).await {
+                    return;
+                }
+                let profile_dir = plan
+                    .ready
+                    .profile
+                    .as_ref()
+                    .map(|profile| profile.path.as_path());
+                entry.insert(Gate::read(account, profile_dir).await);
+            }
+        }
+
+        for (index, plan) in planned.iter().enumerate() {
+            let PlannedLane {
+                name: lane,
+                cards,
+                ready,
+            } = plan;
+            let account = ready.account();
+            let Some(gauge) = gauges.get_mut(&account) else {
+                eprintln!("cm run: {account} has no weekly gauge for {lane}");
+                continue;
+            };
+            if gauge.held() {
+                continue;
+            }
+            let until = config.push_through.get(&account.to_string());
+            for card in *cards {
                 if self.interrupt.wait(Duration::ZERO).await {
                     return;
                 }
@@ -130,7 +198,19 @@ impl Pass<'_> {
                         break;
                     }
                 };
-                if let Err(error) = start(ctx, epoch, lane, card, &launch, &ready).await {
+                let held_lanes = planned[index..]
+                    .iter()
+                    .filter(|candidate| candidate.ready.account() == account)
+                    .map(|candidate| candidate.name);
+                let permission = gauge.permission(account, until, tokens::now(), held_lanes);
+                if matches!(permission, Permission::Hold) {
+                    break;
+                }
+                let started = start(ctx, epoch, lane, card, &launch, ready).await;
+                if let Permission::PushThrough(until) = permission {
+                    eprintln!("cm run: {account} pushed through (push_through until {until})");
+                }
+                if let Err(error) = started {
                     eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
                 }
             }
@@ -145,6 +225,96 @@ struct Settings {
     harnesses: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     lanes: BTreeMap<String, Lane>,
+    #[serde(default)]
+    push_through: Vec<toml::Value>,
+}
+
+impl Settings {
+    fn lane(&self, lane: &str) -> Option<&Lane> {
+        self.lanes
+            .iter()
+            .find_map(|(name, config)| same(name, lane).then_some(config))
+    }
+
+    fn push_through(
+        &self,
+        table: &crate::lanes::Lanes,
+    ) -> Result<BTreeMap<String, ResetTime>, Error> {
+        let accounts: BTreeSet<_> = table
+            .body
+            .lanes
+            .iter()
+            .filter_map(|row| {
+                let (lane, harness) = match row {
+                    types::LaneRow::ModelLane(row) => (&row.lane.name, &row.kit.harness),
+                    types::LaneRow::PersonLane(row) => (&row.lane.name, &row.kit.as_ref()?.harness),
+                    types::LaneRow::ScriptLane(row) => (&row.lane.name, &row.kit.as_ref()?.harness),
+                };
+                let profile = self.lane(lane).and_then(|config| config.profile.as_deref());
+                match Account::for_harness(harness, profile) {
+                    Ok(account) => Some(account.to_string()),
+                    // These lanes have no account. Ready reports the reason if a start is wanted.
+                    Err(_) => None,
+                }
+            })
+            .collect();
+        let mut entries = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let mut problems = Vec::new();
+        for (index, entry) in self.push_through.iter().enumerate() {
+            let label = format!("push_through entry {}", index + 1);
+            let Some(fields) = entry.as_table() else {
+                problems.push(format!(
+                    "{label} {entry}: expected a table with account and until"
+                ));
+                continue;
+            };
+            let name = fields.get("account").and_then(toml::Value::as_str);
+            let label = match name {
+                Some(name) => format!("{label} ({name:?})"),
+                None => label,
+            };
+            let mut problem = |why| problems.push(format!("{label}: {why}"));
+            for field in fields
+                .keys()
+                .filter(|key| !matches!(key.as_str(), "account" | "until"))
+            {
+                problem(format!("unknown key {field:?}"));
+            }
+            match name {
+                Some(name) => {
+                    if !accounts.contains(name) {
+                        problem(format!("no lane in the lane table has account {name:?}"));
+                    }
+                    if !seen.insert(name) {
+                        problem(format!("account {name:?} is named twice"));
+                    }
+                }
+                None => problem("account is required and must be a string".to_owned()),
+            }
+            let until = match fields.get("until").and_then(toml::Value::as_str) {
+                Some(value) => match ResetTime::parse(value) {
+                    Ok(until) => Some(until),
+                    Err(error) => {
+                        problem(format!("until {value:?} must be an RFC 3339 time: {error}"));
+                        None
+                    }
+                },
+                None => {
+                    problem("until is required and must be an RFC 3339 time string".to_owned());
+                    None
+                }
+            };
+            if let (Some(name), Some(until)) = (name, until) {
+                entries.insert(name.to_owned(), until);
+            }
+        }
+        if problems.is_empty() {
+            Ok(entries)
+        } else {
+            Err(Error::Input(problems.join(". ")))
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -173,9 +343,6 @@ struct Profile<'a> {
 
 impl<'a> Profile<'a> {
     fn read(name: &'a str) -> Result<Self, Error> {
-        if name.is_empty() || name.eq_ignore_ascii_case("memory") || name.contains('/') {
-            return Err(Error::Input(format!("refused Claude profile {name:?}")));
-        }
         let home = std::env::var_os("HOME")
             .ok_or_else(|| Error::Input("HOME is needed to find the Claude profile".to_owned()))?;
         let path = PathBuf::from(home).join(format!(".claude-{name}"));
@@ -211,10 +378,7 @@ impl<'a> Ready<'a> {
         });
         let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
         let kit = &row.kit;
-        let config = settings
-            .lanes
-            .iter()
-            .find_map(|(name, config)| same(name, lane).then_some(config));
+        let config = settings.lane(lane);
         let command = settings
             .harnesses
             .get(&kit.harness)
@@ -229,14 +393,12 @@ impl<'a> Ready<'a> {
             .and_then(|c| c.logs.as_deref())
             .filter(|p| !p.as_os_str().is_empty());
         let profile = config.and_then(|c| c.profile.as_deref());
-        let profile = match kit.harness.as_str() {
-            "codex-exec" => Ok(None),
-            "claude-print" => profile
-                .ok_or_else(|| Error::Input("no Claude profile in settings".to_owned()))
-                .and_then(Profile::read)
-                .map(Some),
-            harness => Err(Error::Input(format!("unsupported harness {harness}"))),
-        };
+        let profile = Account::for_harness(&kit.harness, profile)
+            .map_err(|error| Error::Input(error.to_string()))
+            .and_then(|account| match account {
+                Account::Codex => Ok(None),
+                Account::Claude(name) => Profile::read(name).map(Some),
+            });
         let origin = match origin {
             None => Err("no origin in settings"),
             Some(origin) if absolute_or_remote(origin) => Ok(origin),
@@ -271,6 +433,13 @@ impl<'a> Ready<'a> {
                         .join(", "),
                 ))
             }
+        }
+    }
+
+    fn account(&self) -> Account<'_> {
+        match &self.profile {
+            Some(profile) => Account::Claude(profile.name),
+            None => Account::Codex,
         }
     }
 

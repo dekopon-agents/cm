@@ -152,7 +152,7 @@ enum Command {
     /// Write the daily copy of the store (run token).
     Copy,
     /// Run the starts, faults, stalls and daily copy duties (run and read tokens).
-    /// With --loop, renew tokens and launch workers on every pass. With --once, print the
+    /// With --loop, renew tokens and check weekly usage before launching workers. With --once, print the
     /// start counts and exit non-zero if a duty failed. Only --once with --checkout can work
     /// the ship lane (ship token). The ship script can wait two hours, so run that pass in the
     /// background or with no timeout shorter than that.

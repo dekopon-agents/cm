@@ -1,6 +1,8 @@
 //! Run the actual loop and its workers with a local Git origin and a stand-in API.
 
 mod common;
+#[path = "run_loop/gauges.rs"]
+mod gauges;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +21,23 @@ use serde_json::{Value, json};
 const DEMAND: &str = "/v1/epochs/demo/demand";
 const EVENTS: &str = "/v1/epochs/demo/events";
 const WAIT: Duration = Duration::from_secs(30);
+const CODEXBAR: &str = r#"
+if read -r unused; then
+    echo 'codexbar received stdin' >&2
+    exit 1
+fi
+printf '%s | %s\n' "$*" "${CLAUDE_CONFIG_DIR:-none}" >> "$HOME/gauge-calls"
+case "$3" in
+    codex) account=codex ;;
+    claude) account="claude:${CLAUDE_CONFIG_DIR##*/.claude-}" ;;
+    *) exit 2 ;;
+esac
+if [ -f "$HOME/gauge-$account.json" ]; then
+    cat "$HOME/gauge-$account.json"
+else
+    printf '[{"usage":{"secondary":{"usedPercent":0}}}]\n'
+fi
+"#;
 const HARNESS: &str = r#"
 cat > packet-seen
 if [ "${GIT_DIR+x}${GIT_WORK_TREE+x}${GIT_INDEX_FILE+x}" ]; then
@@ -61,6 +80,7 @@ impl Rig {
         }
         fs::create_dir(rig.path("home")).unwrap();
         tool(&rig.path("bin"), "harness", HARNESS);
+        tool(&rig.path("bin"), "codexbar", CODEXBAR);
         rig.configure(&[("build", "codex-exec", "model-a", "high")]);
         rig
     }
@@ -163,7 +183,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = fal
             .args(["run", "--loop", "--every", every, "--key"])
             .arg(&self.key)
             .args(["--lanes", "lanes.toml", "--settings", "settings.toml"])
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
@@ -1386,6 +1406,13 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         "--help",
     ] {
         assert!(help.contains(flag), "{flag}: {help}");
+    }
+    for detail in [
+        "weekly usage gauge before starts",
+        r#"push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }]"#,
+        "claude:<profile>",
+    ] {
+        assert!(help.contains(detail), "{detail}: {help}");
     }
     assert!(api.requests().is_empty());
 }
