@@ -100,6 +100,8 @@ enum Command {
     /// main and pushes, and pushes again only when Git refuses because main moved. On a
     /// pull-request card it pushes the branch and opens the pull request. For a merge claim,
     /// commit the resolved merge first and cm will push it to the existing pull request.
+    /// If that push or pull request confirmation is uncertain, cm keeps the exact merge
+    /// submission for this claim and prints the command that retries it.
     /// After a direct push:
     /// when cm cannot tell whether it landed, or after it the API gives no answer, refuses the
     /// token or asks for a newer cm, it stops, leaves HEAD where it is and prints, as its last
@@ -125,7 +127,9 @@ enum Command {
     /// what it left in .cm/result.json as `submit`, `verdict`, `bug-result`, `ask` or `release`
     /// would. A command that fails, leaves no result, or still runs with ten minutes of the lease
     /// left gives the claim back; so do a command that cannot start and any stop of cm's own Git
-    /// before the report, with what stopped it. A report that gets no answer, or is refused for
+    /// before the report, with what stopped it. A repeated merge claim resumes its kept
+    /// submission when a push or pull request confirmation was interrupted.
+    /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
     /// Write a child card under a bug or carding card's claim (work token).

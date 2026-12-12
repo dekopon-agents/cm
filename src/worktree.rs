@@ -54,6 +54,9 @@ pub struct ClaimFile {
     /// A preflight claimed before cloning reads main's tip if the claim had no base.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) preflight_at_tip: bool,
+    /// The remote branch tip a merge claim may fast-forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) merge_start: Option<Oid>,
 }
 
 /// Where a claim puts the worktree.
@@ -61,7 +64,7 @@ pub enum Place<'a> {
     /// A work card in a repository that takes pull requests: on the target's branch.
     Branch {
         target: &'a Target,
-        /// A merge claim starts here and submits a merge with this first parent.
+        /// The first merge in a resolution's first-parent history has this parent.
         accepted: Option<Oid>,
     },
     /// `HEAD` detached at this commit; a scratch worktree is reset there.
@@ -384,15 +387,24 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// stashed under a name holding the ended claim's card, so none is carried into this card's
 /// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
 /// the claim back, and the folder waits for a person to clean it.
-pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
+pub fn check_out(dir: &Path, file: &mut ClaimFile) -> Result<(), Error> {
     let place = file.place()?;
-    if let Place::Branch {
-        target,
-        accepted: Some(accepted),
-    } = &place
-    {
-        merge_branch(dir, &target.branch, accepted, None)?;
-    }
+    let merge_start = match &place {
+        Place::Branch {
+            target,
+            accepted: Some(accepted),
+        } => {
+            let tip = crate::git::remote_tip(dir, &target.branch)?;
+            if &tip != accepted && !merge_history(dir, accepted, &tip, &file.tip)? {
+                return Err(Error::Input(format!(
+                    "origin's {} is at {tip}, different from the accepted head {accepted} and its merge resolution",
+                    target.branch
+                )));
+            }
+            Some(tip)
+        }
+        _ => None,
+    };
     let scratch = matches!(place, Place::Detached { scratch: true, .. });
     for (mark, is_ref, _, end) in IN_PROGRESS {
         if !scratch && marked(dir, mark, *is_ref)?.is_some() {
@@ -403,7 +415,7 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
         Place::Branch { target, .. } => git(dir, &["branch", "--show-current"])? == target.branch,
         Place::Detached { scratch, .. } => *scratch,
     };
-    if !here && dirty(dir)? {
+    if (!here || merge_start.is_some()) && dirty(dir)? {
         let ended = ClaimFile::read(dir).map_or("no claim cm recorded".to_owned(), |f| {
             format!("card {}", f.card)
         });
@@ -422,8 +434,10 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
         Place::Branch { target, accepted } => (target, accepted),
     };
     let name = target.branch.as_str();
-    if let Some(accepted) = accepted {
-        return check_out_merge(dir, name, &accepted, here);
+    if let (Some(accepted), Some(start)) = (accepted, merge_start) {
+        check_out_merge(dir, name, &accepted, &start, &file.tip, here)?;
+        file.merge_start = Some(start);
+        return Ok(());
     }
     let remote = crate::git::remote_has(dir, name)?;
     if let (Some(pull), false) = (target.pull, remote) {
@@ -468,86 +482,121 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
     Ok(())
 }
 
-/// A merge starts at the accepted head. A submission may also see its own already-pushed
-/// commit when it retries. A different remote head belongs to someone else's work.
-pub(crate) fn merge_branch(
+/// Advance to the remote tip or keep a committed resolution an earlier worker left ahead of it.
+fn check_out_merge(
     dir: &Path,
     name: &str,
     accepted: &Oid,
-    submitted: Option<&Oid>,
-) -> Result<Oid, Error> {
-    let tip = crate::git::remote_tip(dir, name)?;
-    if tip != *accepted && Some(&tip) != submitted {
-        return Err(Error::Input(format!(
-            "origin's {name} is at {tip}, different from the accepted head {accepted}"
-        )));
-    }
-    Ok(tip)
-}
-
-/// Start the branch at the accepted head, advancing an existing branch by fast-forward.
-fn check_out_merge(dir: &Path, name: &str, accepted: &Oid, here: bool) -> Result<(), Error> {
+    start: &Oid,
+    main: &Oid,
+    here: bool,
+) -> Result<(), Error> {
     let local = format!("refs/heads/{name}");
     if holds(dir, &["show-ref", "--verify", "--quiet", &local])? {
         let head = crate::git::commit(dir, &local)?;
-        if !crate::git::ancestor(dir, &head, accepted)? {
+        let behind = crate::git::ancestor(dir, &head, start)?;
+        let can_continue = behind
+            || (first_parent_of(dir, start, &head)? && merge_history(dir, accepted, &head, main)?);
+        if !can_continue {
             return Err(Error::Input(format!(
-                "the local branch {name} is at {head} and cannot fast-forward to the accepted head {accepted}"
+                "the local branch {name} is at {head} and cannot continue the merge from {start}"
             )));
         }
         if !here {
             git(dir, &["checkout", "--quiet", name])?;
         }
-        if head != *accepted && !dirty(dir)? {
-            git(dir, &["merge", "--quiet", "--ff-only", accepted.as_str()])?;
+        if behind && head != *start {
+            git(dir, &["merge", "--quiet", "--ff-only", start.as_str()])?;
         }
     } else {
-        git(dir, &["checkout", "--quiet", "-b", name, accepted.as_str()])?;
+        git(dir, &["checkout", "--quiet", "-b", name, start.as_str()])?;
     }
-    at_merge_start(dir, name, accepted)
+    clean_merge(dir, name)
 }
 
 /// A repeated claim is already laid out. Check it without resetting the previous worker's
 /// work or giving back a claim that worker may still hold.
-pub(crate) fn verify_merge_start(dir: &Path, file: &ClaimFile) -> Result<(), Error> {
+pub(crate) fn verify_merge_start(dir: &Path, file: &ClaimFile, main: &Oid) -> Result<(), Error> {
     if let Place::Branch {
         target,
         accepted: Some(accepted),
     } = file.place()?
     {
-        merge_branch(dir, &target.branch, &accepted, None)?;
-        at_merge_start(dir, &target.branch, &accepted)?;
+        let name = &target.branch;
+        clean_merge(dir, name)?;
+        let head = file.head(dir)?;
+        let start = file.merge_start.as_ref().unwrap_or(&accepted);
+        let remote = crate::git::remote_tip(dir, name)?;
+        if (remote != *start && remote != head)
+            || (head != *start
+                && !(first_parent_of(dir, start, &head)?
+                    && merge_history(dir, &accepted, &head, main)?))
+        {
+            return Err(Error::Input(format!(
+                "the repeated merge claim started at {start}, but {name} is at {head} locally and {remote} on origin"
+            )));
+        }
     }
     Ok(())
 }
 
-fn at_merge_start(dir: &Path, name: &str, accepted: &Oid) -> Result<(), Error> {
+pub(crate) fn clean_merge(dir: &Path, name: &str) -> Result<(), Error> {
     idle(dir, Some(name))?;
-    let head = crate::git::head(dir)?;
-    if head != *accepted || dirty(dir)? {
-        return Err(Error::Input(format!(
-            "a merge claim needs a clean {name} worktree at the accepted head {accepted}. HEAD is {head}"
-        )));
-    }
-    Ok(())
-}
-
-/// Only an already-committed resolution can be submitted. An ordinary commit would lose
-/// the accepted head as first parent if it were placed on top of a merge.
-pub(crate) fn check_merge(dir: &Path, head: &Oid, accepted: &Oid) -> Result<(), Error> {
-    let parents = git(dir, &["show", "-s", "--format=%P", head.as_str()])?;
-    let mut parents = parents.split_whitespace();
-    if parents.next() != Some(accepted.as_str()) || parents.next().is_none() {
-        return Err(Error::Input(format!(
-            "{head} must be a merge commit whose first parent is the accepted head {accepted}"
-        )));
-    }
     if dirty(dir)? {
         return Err(Error::Input(format!(
-            "the merge worktree has changes outside the merge commit {head}"
+            "a merge claim needs a clean {name} worktree with its resolution committed"
         )));
     }
     Ok(())
+}
+
+/// Ordered from the base side so the first commit is the one whose parent must be the base.
+fn first_parent_history(dir: &Path, base: &Oid, head: &Oid) -> Result<String, Error> {
+    git(
+        dir,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--reverse",
+            "--parents",
+            &format!("{base}..{head}"),
+        ],
+    )
+}
+
+pub(crate) fn first_parent_of(dir: &Path, base: &Oid, head: &Oid) -> Result<bool, Error> {
+    Ok(base == head
+        || first_parent_history(dir, base, head)?
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            == Some(base.as_str()))
+}
+
+/// The first step beyond the accepted head must merge main into it. Review fixes may
+/// build on that merge while keeping it in the branch's first-parent history.
+pub(crate) fn merge_history(
+    dir: &Path,
+    accepted: &Oid,
+    head: &Oid,
+    main: &Oid,
+) -> Result<bool, Error> {
+    let history = first_parent_history(dir, accepted, head)?;
+    let mut fields = history
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace();
+    match (fields.nth(1), fields.next(), fields.next()) {
+        (Some(first), Some(second), None) if first == accepted.as_str() => {
+            let second = Oid::parse(second).map_err(|why| Error::Tool {
+                command: "git rev-list".to_owned(),
+                why,
+            })?;
+            crate::git::ancestor(dir, &second, main)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// `commit`, fetched from origin by its id, and read back as that commit.
@@ -838,13 +887,23 @@ pub fn push_to(dir: &Path, to: &Destination, refspec: &str) -> Result<(), Error>
 /// fetch URL.
 pub fn direct_destination(dir: &Path) -> Result<(), Error> {
     let (push, shown) = destination(dir)?;
+    require_fetch_url(dir, &push, &shown, "a direct card's commit")
+}
+
+fn require_fetch_url(dir: &Path, push: &str, shown: &str, what: &str) -> Result<(), Error> {
     let fetch = git(dir, &["remote", "get-url", "origin"])?;
     match push == fetch {
         true => Ok(()),
         false => Err(Error::Input(format!(
-            "origin pushes to {shown} and fetches from {}: a direct card's commit is read back from where it was pushed, so give origin one URL",
+            "origin pushes to {shown} and fetches from {}: {what} is read back from where it was pushed, so give origin one URL",
             uncredentialed(&fetch)
         ))),
+    }
+}
+
+impl Destination {
+    pub(crate) fn confirm_merge_on_origin(&self, dir: &Path) -> Result<(), Error> {
+        require_fetch_url(dir, &self.url, &self.shown, "a merge submission")
     }
 }
 
@@ -945,13 +1004,23 @@ pub fn opened(
             made.lines().last().unwrap_or_default().to_owned()
         }
     };
+    confirmed_pull(dir, repo, name, head, &url)
+}
+
+pub(crate) fn confirmed_pull(
+    dir: &Path,
+    repo: &str,
+    name: &str,
+    head: &Oid,
+    url: &str,
+) -> Result<String, Error> {
     let mut seen = String::new();
     for _ in 0..10 {
         let view: Pull = pulls(
             &gh(
                 dir,
                 Class::Local,
-                &["pr", "view", &url, "--json", PULL_FIELDS],
+                &["pr", "view", url, "--json", PULL_FIELDS],
             )?,
             "pr view",
         )?;
@@ -1410,6 +1479,7 @@ mod tests {
             judges: None,
             pins: Vec::new(),
             preflight_at_tip: false,
+            merge_start: None,
         };
         std::fs::create_dir_all(work.join(".cm")).unwrap();
         std::fs::write(

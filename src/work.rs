@@ -219,18 +219,30 @@ impl Unsent {
             Err(error) => return Err(Error::io(&cm, error)),
         }
         let path = dir.join(worktree::UNSENT);
-        let part = path.with_extension(format!("json.cm-{}", std::process::id()));
-        let text = serde_json::to_vec_pretty(self).map_err(|e| Error::Input(e.to_string()))?;
-        let mut file = std::fs::File::create_new(&part).map_err(|e| Error::io(&part, e))?;
-        let saved = std::io::Write::write_all(&mut file, &text)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| Error::io(&part, e))
-            .and_then(|()| std::fs::hard_link(&part, &path).map_err(|e| Error::io(&path, e)));
-        if let Err(error) = std::fs::remove_file(&part) {
-            eprintln!("cm: {}: {error}", part.display());
-        }
-        saved.map(|()| path)
+        save_json(&path, self, |part, path| std::fs::hard_link(part, path))?;
+        Ok(path)
     }
+}
+
+fn save_json(
+    path: &Path,
+    value: &impl Serialize,
+    publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), Error> {
+    let name = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
+    let part = path.with_extension(format!("json.cm-{name}"));
+    let text = serde_json::to_vec_pretty(value).map_err(|e| Error::Input(e.to_string()))?;
+    let mut file = std::fs::File::create_new(&part).map_err(|e| Error::io(&part, e))?;
+    let saved = std::io::Write::write_all(&mut file, &text)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| Error::io(&part, e))
+        .and_then(|()| publish(&part, path).map_err(|e| Error::io(path, e)));
+    if let Err(error) = std::fs::remove_file(&part)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cm: {}: {error}", part.display());
+    }
+    saved
 }
 
 /// Says what a report that did not land leaves, for a person or the runner to record: the
@@ -695,7 +707,9 @@ async fn take(
             CheckoutTip::BeforeClaim(main) => (main, false),
             CheckoutTip::AfterClaim(main) => (main, true),
         };
-        let laid = ClaimFile::read(dir).is_ok_and(|file| file.claim == claimed.claim);
+        let laid = ClaimFile::read(dir)
+            .ok()
+            .filter(|file| file.claim == claimed.claim);
         // A repeated work claim's client base is the tip its first request sent, which main
         // may have passed since: that stays the floor.
         let base = claimed.target.as_ref().and_then(|t| t.base.as_ref());
@@ -720,6 +734,7 @@ async fn take(
             target: claimed.target.clone(),
             judges: claimed.judges.clone(),
             pins: claimed.pins.clone(),
+            merge_start: None,
             preflight_at_tip: claimed_before_clone
                 && claimed.card_kind == CardKind::Preflight
                 && claimed
@@ -730,23 +745,23 @@ async fn take(
         // Laid out for this claim already, so a worker may be in it: never set up again, and
         // never give it back for a packet there that is not the claim's.
         let (packet, hash) = (claimed.packet.as_deref().unwrap_or_default(), &claimed.hash);
-        if laid {
+        if let Some(laid) = &laid {
             let held = dir.join(worktree::PACKET);
             let text = std::fs::read_to_string(&held).map_err(|e| Error::io(&held, e))?;
             handed(&text, hash, &held.display().to_string())?;
             if same(file.lane.as_str(), worktree::MERGE) {
-                worktree::verify_merge_start(dir, &file)?;
+                worktree::verify_merge_start(dir, laid, &main)?;
             }
         }
         let set_up: Result<(), Error> = (|| {
-            if !laid {
+            if laid.is_none() {
                 handed(packet, hash, "the claim's packet")?;
             }
             if args.direct && file.card_kind == CardKind::Work {
                 direct_grant(dir, &file, &main)?;
             }
-            if !laid {
-                worktree::check_out(dir, &file)?;
+            if laid.is_none() {
+                worktree::check_out(dir, &mut file)?;
                 worktree::lay_out(dir, &file, packet)?;
             }
             Ok(())
@@ -904,11 +919,15 @@ fn pin(adopted: &Adopted) -> types::Pin {
     }
 }
 
-/// Why a submit stopped before its report: before anything could land, or once the direct
-/// push of `head` may have landed, saying so with the one command that finishes.
+/// Why a submit stopped and whether a push may have landed before the report.
 enum Pushing {
     Stop(Error),
-    Unsure { said: Error, head: Oid },
+    Unsure {
+        said: Error,
+        head: Oid,
+    },
+    /// The exact merge submission is kept and its push may have landed.
+    MergePending(Error),
 }
 
 impl From<Error> for Pushing {
@@ -925,17 +944,7 @@ type Worked = (types::RevisionBody, Vec<Adopted>, Option<Oid>);
 /// on main.
 type Ready = (types::ResultBody, Vec<Adopted>, Option<Oid>);
 
-/// What a worktree's work card submits: in a repository that takes pull requests, its
-/// pushed branch, the pull request and the change's patch id; otherwise its commit,
-/// pushed to main, and each adopted file as that commit holds it. Every refusal cm can make
-/// comes before the push. Once a direct push may have landed, a failure ends with the one
-/// command that finishes; a plain submit never picks up from an earlier one.
-fn worked(
-    dir: &Path,
-    file: &ClaimFile,
-    args: &SubmitArgs,
-    adopts: Vec<Adopt>,
-) -> Result<Worked, Pushing> {
+fn summary(args: &SubmitArgs) -> Result<(&str, &str), Error> {
     let summary = args.summary.as_deref().ok_or(Error::Input(
         "a work card's submission needs --summary".to_owned(),
     ))?;
@@ -944,10 +953,21 @@ fn worked(
         return Err(Error::Input(
             "--summary needs a first line: it is the commit's and the pull request's title"
                 .to_owned(),
-        )
-        .into());
+        ));
     }
     public(summary)?;
+    Ok((title, summary))
+}
+
+/// Push a work card's branch and find its pull request, or push its commit to main and read
+/// the adopted files as that commit holds them.
+fn worked(
+    dir: &Path,
+    file: &ClaimFile,
+    args: &SubmitArgs,
+    adopts: Vec<Adopt>,
+) -> Result<Worked, Pushing> {
+    let (title, summary) = summary(args)?;
     let place = file.place()?;
     let branch = match &place {
         Place::Branch { target, .. } => Some(target.branch.as_str()),
@@ -955,36 +975,21 @@ fn worked(
     };
     worktree::idle(dir, branch)?;
     match place {
-        Place::Branch { target, accepted } => {
+        Place::Branch { target, .. } => {
             let name = target.branch.as_str();
             crate::git::resets_push_urls(dir)?;
             let repo = worktree::forge_repo(dir)?;
-            if accepted.is_none() {
-                worktree::commit_all(dir, summary)?;
-            }
+            worktree::commit_all(dir, summary)?;
             let head = file.head(dir)?;
-            if let Some(accepted) = &accepted {
-                worktree::check_merge(dir, &head, accepted)?;
-            }
             let tip = crate::git::main_tip(dir)?;
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
-            let patch = worktree::patch_id(dir, &merge_base, &head, accepted.is_some())?;
+            let patch = worktree::patch_id(dir, &merge_base, &head, false)?;
             let listed = match target.pull {
                 Some(number) => Some(worktree::adopted(dir, &repo.shown, number, name)?),
                 None => worktree::proposed(dir, &repo.shown, name, &head)?,
             };
             let refspec = format!("{head}:refs/heads/{name}");
-            if let Some(accepted) = &accepted {
-                if listed.is_none() {
-                    return Err(Error::Input(format!(
-                        "the merge branch {name} has no open pull request"
-                    ))
-                    .into());
-                }
-                push_merge(dir, &repo, name, &refspec, accepted, &head)?;
-            } else {
-                worktree::push_to(dir, &repo, &refspec)?;
-            }
+            worktree::push_to(dir, &repo, &refspec)?;
             let pull = worktree::opened(dir, &repo.shown, name, &head, listed, title, summary)?;
             Ok((
                 types::RevisionBody::PullBody(types::RevisionBodyPullBody {
@@ -1014,30 +1019,162 @@ fn worked(
     }
 }
 
-/// Publish a merge by fast-forward. A push whose reply was lost may have landed already.
-fn push_merge(
-    dir: &Path,
-    repo: &worktree::Destination,
-    branch: &str,
-    refspec: &str,
-    accepted: &Oid,
-    head: &Oid,
-) -> Result<(), Error> {
-    if worktree::merge_branch(dir, branch, accepted, Some(head))? == *head {
-        return Ok(());
+/// The exact report prepared before pushing. A repeat of this claim can confirm and send
+/// it even after main moves or the worker's result file is lost. A later claim does its
+/// own work from the branch history, whether the previous report landed or expired.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeSubmission {
+    epoch: Id,
+    launch: Id,
+    claim: String,
+    head: Oid,
+    patch: Oid,
+    pull: String,
+    usage: Option<types::Usage>,
+}
+
+impl MergeSubmission {
+    const FILE: &str = ".cm/merge-submission.json";
+
+    fn read(dir: &Path, file: &ClaimFile) -> Result<Option<Self>, Error> {
+        let path = dir.join(Self::FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::io(&path, error)),
+        };
+        let saved: Self = crate::strict::from_slice(&bytes)
+            .map_err(|error| Error::Input(format!("{}: {error}", path.display())))?;
+        Ok(
+            (saved.epoch == file.epoch && saved.launch == file.launch && saved.claim == file.claim)
+                .then_some(saved),
+        )
     }
-    if let Err(push) = worktree::push_to(dir, repo, refspec) {
-        match worktree::merge_branch(dir, branch, accepted, Some(head)) {
-            Ok(tip) if tip == *head => eprintln!("cm: {push}. Origin holds the merge {head}"),
-            Ok(_) => return Err(push),
-            Err(read) => {
+
+    fn keep(&self, dir: &Path) -> Result<(), Error> {
+        save_json(&dir.join(Self::FILE), self, |part, path| {
+            std::fs::rename(part, path)
+        })
+    }
+}
+
+fn merge_submission(
+    dir: &Path,
+    file: &ClaimFile,
+    args: &SubmitArgs,
+    usage: Option<types::Usage>,
+) -> Result<Ready, Pushing> {
+    let Place::Branch {
+        target,
+        accepted: Some(accepted),
+    } = file.place()?
+    else {
+        return Err(
+            Error::Input("a merge submission needs a pull request branch".to_owned()).into(),
+        );
+    };
+    let name = &target.branch;
+    let start = file.merge_start.as_ref().unwrap_or(&accepted);
+    worktree::clean_merge(dir, name)?;
+    crate::git::resets_push_urls(dir)?;
+    let repo = worktree::forge_repo(dir)?;
+    repo.confirm_merge_on_origin(dir)?;
+    let head = file.head(dir)?;
+    let saved = MergeSubmission::read(dir, file)?;
+    let pending = |error| Pushing::MergePending(merge_pending(dir, file, error));
+    let resuming = saved.is_some();
+    let saved = match saved {
+        Some(saved) if saved.head == head => saved,
+        Some(saved) => {
+            return Err(Error::Input(format!(
+                "the kept merge submission is at {}, but HEAD is {head}",
+                saved.head
+            ))
+            .into());
+        }
+        None => {
+            summary(args)?;
+            let main = crate::git::main_tip(dir)?;
+            if !worktree::merge_history(dir, &accepted, &head, &main)?
+                || (start == &accepted
+                    && crate::git::commit(dir, &format!("{head}^1"))? != accepted)
+            {
                 return Err(Error::Input(format!(
-                    "{push}. Could not confirm the push: {read}"
-                )));
+                    "{head} must retain a merge of main whose first parent is the accepted head {accepted}"
+                )).into());
+            }
+            if !worktree::first_parent_of(dir, start, &head)? {
+                return Err(Error::Input(format!(
+                    "{head} must fast-forward the merge claim's branch from {start} along its first-parent history"
+                )).into());
+            }
+            let base = crate::git::merge_base(dir, &main, &head)?;
+            let patch = worktree::patch_id(dir, &base, &head, true)?;
+            let pull = match target.pull {
+                Some(number) => worktree::adopted(dir, &repo.shown, number, name)?,
+                None => worktree::proposed(dir, &repo.shown, name, &head)?.ok_or_else(|| {
+                    Error::Input(format!("the merge branch {name} has no open pull request"))
+                })?,
+            };
+            MergeSubmission {
+                epoch: file.epoch.clone(),
+                launch: file.launch.clone(),
+                claim: file.claim.clone(),
+                head: head.clone(),
+                patch,
+                pull,
+                usage,
+            }
+        }
+    };
+    let remote = crate::git::remote_tip(dir, name).map_err(|error| {
+        if resuming {
+            pending(error)
+        } else {
+            Pushing::Stop(error)
+        }
+    })?;
+    if remote != *start && remote != head {
+        return Err(Error::Input(format!(
+            "origin's {name} moved from {start} to {remote} during the merge claim"
+        ))
+        .into());
+    }
+    if !resuming {
+        saved.keep(dir)?;
+    }
+    if remote != head {
+        let refspec = format!("{head}:refs/heads/{name}");
+        if let Err(push) = worktree::push_to(dir, &repo, &refspec) {
+            match crate::git::remote_tip(dir, name) {
+                Ok(tip) if tip == head => eprintln!("cm: {push}. Origin holds the merge {head}"),
+                Ok(_) => return Err(push.into()),
+                Err(read) => {
+                    return Err(pending(Error::Input(format!(
+                        "{push}. Could not confirm the push: {read}"
+                    ))));
+                }
             }
         }
     }
-    Ok(())
+    worktree::confirmed_pull(dir, &repo.shown, name, &head, &saved.pull).map_err(pending)?;
+    let revision = types::RevisionBody::PullBody(types::RevisionBodyPullBody {
+        head: saved.head.to_string(),
+        kind: types::RevisionBodyPullBodyKind::Pull,
+        patch: saved.patch.to_string(),
+        pull: saved.pull,
+    });
+    Ok(submission((revision, Vec::new(), None), saved.usage))
+}
+
+fn merge_pending(dir: &Path, file: &ClaimFile, error: Error) -> Error {
+    Error::Input(format!(
+        "{error}\nThe merge submission is kept in {}. Retry with `cm submit --worktree {} --launch {}`.",
+        dir.join(MergeSubmission::FILE).display(),
+        quoted(&dir.display().to_string()),
+        file.launch
+    ))
 }
 
 /// Text `cm` puts on the public forge (a commit message, a pull request's title and body) never
@@ -1067,13 +1204,6 @@ fn on_main(error: Error, dir: &Path, file: &ClaimFile, pushed: &Oid, args: &Subm
 /// The one command that reports `commit`, on main, for this claim with what this submit
 /// was given: the last line of a direct submit that stopped once its push may have landed.
 fn finishing(dir: &Path, file: &ClaimFile, commit: &Oid, args: &SubmitArgs) -> String {
-    let quoted = |text: &str| match text
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"_-./=:@%+~,".contains(&b))
-    {
-        true => text.to_owned(),
-        false => format!("'{}'", text.replace('\'', r"'\''")),
-    };
     let mut words = vec![
         "cm submit --worktree".to_owned(),
         quoted(&dir.display().to_string()),
@@ -1086,6 +1216,16 @@ fn finishing(dir: &Path, file: &ClaimFile, commit: &Oid, args: &SubmitArgs) -> S
         words.push(format!("--usage {}", quoted(usage)));
     }
     words.join(" ")
+}
+
+fn quoted(text: &str) -> String {
+    match text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"_-./=:@%+~,".contains(&b))
+    {
+        true => text.to_owned(),
+        false => format!("'{}'", text.replace('\'', r"'\''")),
+    }
 }
 
 /// Puts the card's commits on main: rebased onto the tip a fetch read, then pushed without
@@ -1177,14 +1317,18 @@ fn beyond(dir: &Path, tip: &Oid, at: &Oid) -> Result<(), Error> {
 /// Checks the claim's kind and parses adoptions before committing. Each adopted file is read
 /// from the rebased commit before pushing and from the published commit before reporting.
 fn prepared(held: &Held, args: &SubmitArgs, usage: Option<types::Usage>) -> Result<Ready, Pushing> {
-    if same(held.lane().as_str(), worktree::MERGE)
-        && (args.commit.is_some() || matches!(held, Held::Bare { .. }))
-    {
-        return Err(
-            Error::Input("submit the merge from its worktree with --summary".to_owned()).into(),
-        );
+    if same(held.lane().as_str(), worktree::MERGE) {
+        return match (held, &args.commit) {
+            (Held::Worktree { dir, file }, None) => {
+                adoptions(file, &args.adopt)?;
+                merge_submission(dir, file, args, usage)
+            }
+            _ => Err(
+                Error::Input("submit the merge from its worktree with --summary".to_owned()).into(),
+            ),
+        };
     }
-    let (revision, files, pushed) = match (held, &args.commit) {
+    let worked = match (held, &args.commit) {
         (Held::Worktree { file, .. }, _) if file.card_kind != CardKind::Work => {
             return Err(Pushing::Stop(Error::Input(
                 "this claim is not a work card's: post a verdict or a bug card's result".to_owned(),
@@ -1211,13 +1355,17 @@ fn prepared(held: &Held, args: &SubmitArgs, usage: Option<types::Usage>) -> Resu
             )));
         }
     };
+    Ok(submission(worked, usage))
+}
+
+fn submission((revision, files, pushed): Worked, usage: Option<types::Usage>) -> Ready {
     let body = types::ResultBody::Submission(types::ResultBodySubmission {
         adopts: files.iter().map(pin).collect(),
         kind: types::ResultBodySubmissionKind::Submission,
         revision,
         usage,
     });
-    Ok((body, files, pushed))
+    (body, files, pushed)
 }
 
 /// Sends a prepared submission, keeping it on each failure `kept` names. A failure after a
@@ -1248,7 +1396,11 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
     match prepared(&held, &args, usage) {
         Ok(ready) => ctx.answer(&sent(&held, ready, &args, Error::retried).await?),
-        Err(Pushing::Stop(error) | Pushing::Unsure { said: error, .. }) => Err(error),
+        Err(
+            Pushing::Stop(error)
+            | Pushing::Unsure { said: error, .. }
+            | Pushing::MergePending(error),
+        ) => Err(error),
     }
 }
 
@@ -1588,6 +1740,8 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         return Ok(());
     }
     let file = ClaimFile::held(&dir, &worker.launch)?;
+    let resume_merge =
+        same(file.lane.as_str(), worktree::MERGE) && MergeSubmission::read(&dir, &file)?.is_some();
     let lease_until = file.lease_until;
     let kind = file.card_kind;
     let note = worker
@@ -1597,6 +1751,9 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         dir: dir.clone(),
         file: Box::new(file),
     };
+    if resume_merge {
+        return submitted(ctx, &held, None, Vec::new(), None).await;
+    }
     // One send with the lane token. A warning note cannot stop the harness.
     if let Some(note) = note
         && let Err(error) = held.add_note(note).await
@@ -1635,7 +1792,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
         Outcome::Submit { summary, adopt } => {
-            return submitted(ctx, &held, summary, adopt, usage).await;
+            return submitted(ctx, &held, Some(summary), adopt, usage).await;
         }
         Outcome::Verdict(verdict) => judged(
             &held,
@@ -1659,13 +1816,13 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
 async fn submitted(
     ctx: &Ctx,
     held: &Held,
-    summary: String,
+    summary: Option<String>,
     adopt: Vec<String>,
     usage: Option<types::Usage>,
 ) -> Result<(), Error> {
     let mut args = SubmitArgs {
         holder: Holder::default(),
-        summary: Some(summary),
+        summary,
         adopt,
         commit: None,
         usage: usage.as_ref().map(|u| {
@@ -1685,6 +1842,7 @@ async fn submitted(
     };
     match ready {
         Ok(ready) => ctx.answer(&sent(held, ready, &args, Error::unfinal).await?),
+        Err(Pushing::MergePending(error)) => Err(error),
         Err(Pushing::Stop(stop) | Pushing::Unsure { said: stop, .. }) => {
             stopped(held, stop, usage, None).await
         }
