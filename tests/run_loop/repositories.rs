@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn settings(rig: &Rig, entries: &str) {
+pub(super) fn settings(rig: &Rig, entries: &str) {
     rig.settings(&format!(
         "{}{}\n[repositories]\n{entries}",
         default_harnesses(),
@@ -10,11 +10,11 @@ fn settings(rig: &Rig, entries: &str) {
     ));
 }
 
-fn target(card: &str, repository: &str) -> Value {
+pub(super) fn target(card: &str, repository: &str) -> Value {
     json!({"repository": repository, "branch": format!("card/demo/{card}")})
 }
 
-fn reply(card: &str, kind: &str, target: Option<Value>, judged: Option<&str>) -> Value {
+pub(super) fn reply(card: &str, kind: &str, target: Option<Value>, judged: Option<&str>) -> Value {
     let packet = format!("{kind}\n");
     let mut reply = json!({
         "kind": "claimed", "repeated": false, "claim": format!("claim-{card}"),

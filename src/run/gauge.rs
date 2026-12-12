@@ -2,20 +2,16 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::io;
 use std::path::Path;
-use std::process::{ExitStatus, Stdio};
-use std::time::Duration;
+use std::process::ExitStatus;
 
-use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
+
+use crate::spawn::{self, Class, Limit, Mode, Spec};
 
 const CODEX_CEILING: f64 = 95.0;
 const CLAUDE_CEILING: f64 = 90.0;
-const DEADLINE: Duration = Duration::from_secs(30);
 const RESET_TOLERANCE: time::Duration = time::Duration::hours(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -230,124 +226,90 @@ impl Reading {
 }
 
 enum ReadError {
-    Spawn(io::Error),
-    Io(io::Error),
     Exit(ExitStatus),
     Json(serde_json::Error),
     MissingPercentage,
-    Deadline,
 }
 
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Spawn(error) => write!(f, "could not run codexbar: {error}"),
-            Self::Io(error) => write!(f, "could not read codexbar: {error}"),
             Self::Exit(status) => write!(f, "codexbar exited with {status}"),
             Self::Json(error) => write!(f, "invalid codexbar JSON: {error}"),
             Self::MissingPercentage => f.write_str("no number at usage.secondary.usedPercent"),
-            Self::Deadline => write!(
-                f,
-                "codexbar passed its {}-second deadline",
-                DEADLINE.as_secs()
-            ),
         }
     }
 }
 
-struct Failure {
-    why: ReadError,
-    stderr: Vec<u8>,
-    cleanup: Vec<io::Error>,
+enum Failure {
+    Run(spawn::Failure),
+    Answer { why: ReadError, stderr: Vec<u8> },
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} (stderr {:?})",
-            self.why,
-            String::from_utf8_lossy(&self.stderr).trim()
-        )?;
-        for error in &self.cleanup {
-            write!(f, ". Could not clean up codexbar ({error})")?;
+        match self {
+            Self::Run(spawn::Failure::CouldNotStart { cause, .. }) => {
+                write!(f, "could not run codexbar: {cause}")
+            }
+            Self::Run(spawn::Failure::TimedOut {
+                limit: Limit::Run { effective, .. },
+                stderr,
+                cleanup,
+                ..
+            }) => {
+                write!(
+                    f,
+                    "codexbar passed its {}-second deadline (stderr {:?})",
+                    effective.as_secs(),
+                    String::from_utf8_lossy(stderr).trim()
+                )?;
+                for error in cleanup {
+                    write!(f, ". Could not clean up codexbar ({error})")?;
+                }
+                Ok(())
+            }
+            Self::Run(error @ spawn::Failure::Broke { .. }) => {
+                write!(f, "could not read codexbar: {error}")
+            }
+            Self::Answer { why, stderr } => {
+                write!(
+                    f,
+                    "{why} (stderr {:?})",
+                    String::from_utf8_lossy(stderr).trim()
+                )
+            }
         }
-        Ok(())
     }
 }
 
-async fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
-    let mut command = Command::new("codexbar");
-    command
-        .arg("usage")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .env_remove("CLAUDE_CONFIG_DIR")
-        .kill_on_drop(true);
-    match profile_dir {
+fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
+    let mut command = Spec::new("codexbar");
+    let args: &[_] = match profile_dir {
         None => {
-            command.args(["--provider", "codex", "--json"]);
+            command.env_remove("CLAUDE_CONFIG_DIR");
+            &["usage", "--provider", "codex", "--json"]
         }
         Some(dir) => {
-            command
-                .args(["--provider", "claude", "--source", "cli", "--json"])
-                .env("CLAUDE_CONFIG_DIR", dir);
+            command.env("CLAUDE_CONFIG_DIR", dir);
+            &["usage", "--provider", "claude", "--source", "cli", "--json"]
         }
-    }
-    let end = tokio::time::Instant::now() + DEADLINE;
-    let mut child = command.spawn().map_err(|error| Failure {
-        why: ReadError::Spawn(error),
-        stderr: Vec::new(),
-        cleanup: Vec::new(),
-    })?;
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let output = async {
-        if let (Some(mut out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) {
-            tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))?;
-        }
-        // Keep the leader's PID reserved until both pipes close. At the deadline the
-        // leader may have exited while another member of the group still holds a pipe.
-        child.wait().await
     };
-    let result = tokio::select! {
-        biased;
-        () = tokio::time::sleep_until(end) => Err(ReadError::Deadline),
-        status = output => status.map_err(ReadError::Io),
+    let out = command
+        .args(args.iter().copied())
+        .start(
+            &format!("codexbar {}", args.join(" ")),
+            Mode::run(Class::Gauge),
+        )
+        .map_err(Failure::Run)?;
+    let reading = match out.status.success() {
+        true => Reading::from_json(&out.stdout),
+        false => Err(ReadError::Exit(out.status)),
     };
-    let (reading, cleanup) = match result {
-        Ok(status) if status.success() => (Reading::from_json(&stdout), Vec::new()),
-        Ok(status) => (Err(ReadError::Exit(status)), Vec::new()),
-        Err(error) => (Err(error), stop_group(&mut child).await),
-    };
-    reading.map_err(|why| Failure {
+    reading.map_err(|why| Failure::Answer {
         why,
-        stderr,
-        cleanup,
+        stderr: out.stderr,
     })
-}
-
-async fn stop_group(child: &mut Child) -> Vec<io::Error> {
-    let group = child.id().and_then(|id| Pid::from_raw(id as i32));
-    let killed = group.map_or_else(
-        || Err(io::Error::other("codexbar has no process group ID")),
-        |group| match kill_process_group(group, Signal::KILL) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
-            Err(error) => Err(error.into()),
-        },
-    );
-    let mut errors = Vec::new();
-    if let Err(error) = killed {
-        errors.push(error);
-        if let Err(error) = child.start_kill() {
-            errors.push(error);
-        }
-    }
-    if let Err(error) = child.wait().await {
-        errors.push(error);
-    }
-    errors
 }
 
 pub(super) struct Gate(State);
@@ -368,8 +330,8 @@ enum State {
 }
 
 impl Gate {
-    pub(super) async fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
-        let reading = read(profile_dir).await;
+    pub(super) fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
+        let reading = read(profile_dir);
         Self(
             if reading
                 .as_ref()

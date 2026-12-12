@@ -2,7 +2,8 @@
 //! from the API's OpenAPI document. `--json` prints one JSON object; without it, short
 //! plain text.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
@@ -16,6 +17,7 @@ mod id;
 mod lanes;
 mod plan;
 mod run;
+mod spawn;
 mod strict;
 mod tokens;
 mod upgrade;
@@ -564,8 +566,16 @@ async fn run(cli: Cli) -> Result<(), Error> {
 }
 
 /// Exit 0 on success; 1 when the command failed or the API refused it.
+fn main() -> ExitCode {
+    if let Err(error) = spawn::reset_sigchld() {
+        eprintln!("cm: could not reset SIGCHLD: {error}");
+        return ExitCode::FAILURE;
+    }
+    run_main()
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+async fn run_main() -> ExitCode {
     match run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error @ (Error::Stale(_) | Error::Unsent(_))) => {

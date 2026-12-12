@@ -1,10 +1,14 @@
 //! Run the actual loop and its workers with a local Git origin and a stand-in API.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
 #[path = "run_loop/repositories.rs"]
 mod repositories;
+#[path = "run_loop/reviews.rs"]
+mod reviews;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};

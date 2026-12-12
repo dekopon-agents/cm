@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
-use super::{Mode, wanted};
+use super::{Mode, reviews, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -132,7 +132,7 @@ impl Pass<'_> {
         ctx: &Ctx,
         epoch: &Id,
         lanes: &[types::LaneDemand],
-        events: Option<&[types::Logged]>,
+        events: &[types::Logged],
         now: u64,
     ) {
         let Some(config) = &self.config else {
@@ -140,7 +140,8 @@ impl Pass<'_> {
         };
         let mut planned = Vec::new();
         for row in lanes {
-            let Some(cards) = wanted(row, events, now).filter(|cards| !cards.is_empty()) else {
+            let Some(cards) = wanted(row, Some(events), now).filter(|cards| !cards.is_empty())
+            else {
                 continue;
             };
             if self.interrupt.wait(Duration::ZERO).await {
@@ -173,7 +174,7 @@ impl Pass<'_> {
                     .profile
                     .as_ref()
                     .map(|profile| profile.path.as_path());
-                entry.insert(Gate::read(account, profile_dir).await);
+                entry.insert(Gate::read(account, profile_dir));
             }
         }
 
@@ -218,10 +219,10 @@ impl Pass<'_> {
                 let started = start(
                     ctx,
                     epoch,
-                    lane,
+                    plan,
                     card,
                     &launch,
-                    ready,
+                    events,
                     || match permission() {
                         Permission::Start => true,
                         Permission::PushThrough(until) => {
@@ -549,6 +550,10 @@ impl<'a> Ready<'a> {
         }
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "spawn-supervised will move the detached cm work launch"
+    )]
     fn spawn(
         &self,
         epoch: &Id,
@@ -556,6 +561,7 @@ impl<'a> Ready<'a> {
         card: &str,
         launch: &Id,
         clone: &Path,
+        note: Option<&str>,
     ) -> Result<(), Error> {
         if self.repositories.is_none() {
             git::clone_into(clone, self.origin)?;
@@ -591,6 +597,9 @@ impl<'a> Ready<'a> {
             None => {
                 command.current_dir(clone);
             }
+        }
+        if let Some(note) = note {
+            command.args(["--start-note", note]);
         }
         command
             .arg("--worktree")
@@ -680,12 +689,14 @@ fn fill(arg: &str, kit: &types::KitRow) -> String {
 async fn start(
     ctx: &Ctx,
     epoch: &Id,
-    lane: &str,
+    plan: &PlannedLane<'_>,
     card: &str,
     launch: &Id,
-    ready: &Ready<'_>,
+    events: &[types::Logged],
     authorize: impl FnOnce() -> bool,
 ) -> Result<(), Error> {
+    let lane = plan.name;
+    let ready = &plan.ready;
     let body = types::StartBody {
         launch: launch.to_string(),
     };
@@ -720,7 +731,15 @@ async fn start(
     }
     let clone = ready.worktrees.join(launch.as_str());
     let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
-    ready.spawn(epoch, lane, card, launch, &clone)?;
+    let warning = reviews::warning(card, events);
+    let note = warning
+        .as_ref()
+        .filter(|warning| !warning.noted)
+        .map(|warning| warning.line.as_str());
+    ready.spawn(epoch, lane, card, launch, &clone, note)?;
+    if let Some(warning) = warning {
+        eprintln!("{}", warning.line);
+    }
     let profile = ready.profile.as_ref().map(|profile| profile.name);
     let clone = clone.display().to_string();
     ctx.show(
