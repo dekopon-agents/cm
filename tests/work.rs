@@ -102,7 +102,8 @@ head=$(git ls-remote origin "$branch" | cut -f1)
 pull=https://forge.example.invalid/o/r/pull/1
 state=${PULL_STATE:-OPEN}
 case "$1 $2" in
-"pr list") printf '[{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s"}]\n' "$pull" "$head" "$state" ;;
+"pr list") if [ "$state" = MISSING ]; then echo '[]'; exit 0; fi
+    printf '[{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s"}]\n' "$pull" "$head" "$state" ;;
 "pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s","headRefName":"%s"}\n' "$pull" "$head" "$state" "${PULL_BRANCH:-${branch#refs/heads/}}" ;;
 *) exit 1 ;;
 esac"#;
@@ -119,6 +120,67 @@ git add src.txt
 git commit -qm 'Merge main into this branch'
 printf '{"summary":"Resolve the conflict"}' > .cm/result.json
 "#;
+
+fn assert_merge_requests(api: &StandIn, report: Option<&str>) {
+    let requests = api.requests();
+    let routes: Vec<_> = requests
+        .iter()
+        .map(|request| (request.method.as_str(), request.path.as_str()))
+        .collect();
+    assert_eq!(
+        routes.len(),
+        1 + usize::from(report.is_some()),
+        "{routes:?}"
+    );
+    assert_eq!(routes[0].0, "POST");
+    assert!(routes[0].1.ends_with("/merge/claims"), "{routes:?}");
+    if let Some(report) = report {
+        assert_eq!(routes[1].0, "POST");
+        assert!(routes[1].1.ends_with(report), "{routes:?}");
+    }
+}
+
+#[test]
+fn a_merge_claim_needs_a_pull_request_worktree_and_submits_through_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, accepted, _) = merge_scene(dir.path());
+    let api = api(merge_reply(&accepted), |_, _| None);
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch", "demo", "claim", "--lane", "merge", "--launch", "launch-1",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("needs a pull request worktree"));
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "merge",
+        &["--direct"],
+        "exit 0",
+        &[],
+        None,
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("needs a pull request worktree"));
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch", "demo", "submit", "--lane", "merge", "--claim", "claim-1", "--commit",
+            &accepted,
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out)
+            .1
+            .contains("starting tip from this run of cm work")
+    );
+    assert!(api.requests().is_empty());
+}
 
 #[test]
 fn a_merge_worker_submits_a_fast_forward_of_the_existing_branch() {
@@ -139,12 +201,7 @@ PATH=${PATH#*:}
 for arg do
     if [ "$arg" = push ]; then
         printf '%s\n' "$@" >> "$PUSH_LOG"
-        git "$@" || exit $?
-        if [ "$RESOLUTION" = upstream ]; then
-            echo 'lost push reply' >&2
-            exit 1
-        fi
-        exit 0
+        break
     fi
 done
 exec git "$@"
@@ -154,7 +211,7 @@ exec git "$@"
             (&api.url, &tokens),
             &work,
             "merge",
-            &[],
+            &["--start-note", "A review note meant for ordinary work"],
             RESOLVE_MERGE,
             &[
                 ("ACCEPTED", &accepted),
@@ -164,10 +221,6 @@ exec git "$@"
             Some(&bin),
         );
         assert!(out.status.success(), "{:?}", text(&out));
-        assert_eq!(
-            text(&out).1.contains("lost push reply"),
-            resolution == "upstream"
-        );
         let head = sh(&work, &["rev-parse", "HEAD"]);
         let parents = sh(&work, &["show", "-s", "--format=%P", &head]);
         assert_eq!(parents, format!("{accepted} {main}"));
@@ -194,6 +247,9 @@ exec git "$@"
         let patch = revision["patch"].as_str().unwrap();
         assert_eq!(patch.len(), 40, "the API requires 40 hex characters");
         assert!(patch.bytes().all(|b| b.is_ascii_hexdigit()), "{patch}");
+        if resolution == "upstream" {
+            assert_eq!(patch, "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        }
         assert_eq!(
             sent[0].json()["revision"]["pull"],
             "https://forge.example.invalid/o/r/pull/1"
@@ -203,6 +259,11 @@ exec git "$@"
                 .unwrap()
                 .contains("pr create")
         );
+        assert_merge_requests(&api, Some("/result"));
+        let held: Value =
+            serde_json::from_slice(&std::fs::read(work.join(".cm/claim.json")).unwrap()).unwrap();
+        assert!(held.get("merge_start").is_none());
+        assert!(!work.join(".cm/merge-submission.json").exists());
     }
 }
 
@@ -219,35 +280,6 @@ fn next_merge_claim(accepted: &str) -> Value {
     next["claim"] = json!("claim-2");
     next["generation"] = json!(2);
     next
-}
-
-fn merge_card_view(submitted: Option<&Value>, note: Option<&Value>) -> Value {
-    let history: Vec<Value> = submitted
-        .into_iter()
-        .map(|revision| {
-            json!({"seq": 1, "at": 1, "actor": "t", "verb": "submit",
-            "event": {"verb": "submit", "card": "card-1", "generation": 1,
-                "revision": revision, "adopts": []}})
-        })
-        .collect();
-    let notes: Vec<Value> = note
-        .into_iter()
-        .map(|note| json!({"generation": 1, "note": note}))
-        .collect();
-    json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 1},
-        "edits": 0, "generation": 2, "notes": notes, "submissions": history.len(),
-        "role": {"kind": "work", "file": {"reference": "cmrn:demo:card/card-1@0", "hash": "00"},
-            "pin": 1, "moves": 0, "commits": [], "relies_on": []},
-        "seat": {"band": "work", "position": 1}, "standing": {"kind": "planned"}},
-        "history": history, "lineage": "l-1",
-        "line": {"card": "card-1", "lane": "merge", "stale": [], "state": "planned", "waits_on": []}})
-}
-
-fn merge_history_api(claimed: Value, history: Value) -> StandIn {
-    api(claimed, move |req, _| {
-        (req.method == "GET" && req.path == "/v1/epochs/demo/cards/card-1")
-            .then(|| (200, history.to_string()))
-    })
 }
 
 #[test]
@@ -267,14 +299,12 @@ fn a_merge_review_fix_continues_from_the_previous_resolution_in_a_fresh_clone() 
         Some(&bin),
     );
     assert!(out.status.success(), "{:?}", text(&out));
+    assert_merge_requests(&first, Some("/result"));
     let merge = sh(&origin, &["rev-parse", MERGE_BRANCH]);
     assert_eq!(results(&first)[0].json()["revision"]["head"], merge);
 
     let fresh = fresh_merge_worktree(dir.path());
-    let second = merge_history_api(
-        next_merge_claim(&accepted),
-        merge_card_view(Some(&results(&first)[0].json()["revision"]), None),
-    );
+    let second = api(next_merge_claim(&accepted), |_, _| None);
     let out = run(
         (&second.url, &tokens),
         &fresh,
@@ -284,7 +314,6 @@ fn a_merge_review_fix_continues_from_the_previous_resolution_in_a_fresh_clone() 
 test "$(git rev-parse HEAD)" = "$PREVIOUS_MERGE"
 test "$(git rev-parse HEAD^1)" = "$ACCEPTED"
 printf 'reworked resolution\n' > src.txt
-git commit -qam 'Address review findings'
 printf '{"summary":"Address review findings"}' > .cm/result.json
 "#,
         &[("ACCEPTED", &accepted), ("PREVIOUS_MERGE", &merge)],
@@ -301,166 +330,37 @@ printf '{"summary":"Address review findings"}' > .cm/result.json
     let reports = results(&second);
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].json()["revision"]["head"], head);
+    assert_merge_requests(&second, Some("/result"));
 }
 
 #[test]
-fn a_fresh_merge_claim_refuses_an_unrelated_commit_after_the_previous_resolution() {
-    let dir = tempfile::tempdir().unwrap();
-    let (work, tokens, accepted, _) = merge_scene(dir.path());
-    let origin = dir.path().join("origin.git");
-    let bin = forge(dir.path(), MERGE_FORGE);
-    let first = api(merge_reply(&accepted), |_, _| None);
-    let out = run(
-        (&first.url, &tokens),
-        &work,
-        "merge",
-        &[],
-        RESOLVE_MERGE,
-        &[("ACCEPTED", &accepted), ("RESOLUTION", "first resolution")],
-        Some(&bin),
-    );
-    assert!(out.status.success(), "{:?}", text(&out));
-    let revision = results(&first)[0].json()["revision"].clone();
-    std::fs::write(work.join("unrelated.txt"), "unrelated\n").unwrap();
-    sh(&work, &["add", "unrelated.txt"]);
-    sh(&work, &["commit", "-qm", "unrelated"]);
-    sh(&work, &["push", "-q", "origin", MERGE_BRANCH]);
-    let unrelated = sh(&origin, &["rev-parse", MERGE_BRANCH]);
-    assert_ne!(unrelated.as_str(), revision["head"]);
-
-    let fresh = fresh_merge_worktree(dir.path());
-    let second = merge_history_api(
-        next_merge_claim(&accepted),
-        merge_card_view(Some(&revision), None),
-    );
-    let out = run(
-        (&second.url, &tokens),
-        &fresh,
-        "merge",
-        &[],
-        r#"touch worker-reran
-printf '{"summary":"Submit the existing resolution"}' > .cm/result.json"#,
-        &[],
-        Some(&bin),
-    );
-    assert!(!out.status.success(), "{:?}", text(&out));
-    assert!(!fresh.join("worker-reran").exists());
-    assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), unrelated);
-    let reports = results(&second);
-    assert_eq!(reports.len(), 1);
-    assert!(reports[0].path.ends_with("/release"));
-    assert!(text(&out).1.contains(&unrelated), "{:?}", text(&out));
-}
-
-#[test]
-fn a_fresh_merge_claim_recovers_after_cm_is_killed_after_the_push() {
+fn a_fresh_merge_claim_reports_the_pushed_merge_after_an_interruption() {
     use std::os::unix::process::ExitStatusExt;
 
-    let dir = tempfile::tempdir().unwrap();
-    let (work, tokens, accepted, _) = merge_scene(dir.path());
-    let origin = dir.path().join("origin.git");
-    let forge_script = format!(
-        "if [ \"$1 $2\" = 'pr view' ] && [ -n \"${{KILL_AT_VIEW:-}}\" ] && [ \"$(git ls-remote origin refs/heads/card/demo/card-1 | cut -f1)\" != \"$ACCEPTED\" ]; then kill -KILL \"$PPID\"; exit 0; fi\n{MERGE_FORGE}"
-    );
-    let bin = forge(dir.path(), &forge_script);
-    let first = api(merge_reply(&accepted), |_, _| None);
-    let out = run(
-        (&first.url, &tokens),
-        &work,
-        "merge",
-        &[],
-        RESOLVE_MERGE,
-        &[
-            ("ACCEPTED", &accepted),
-            ("RESOLUTION", "pushed"),
-            ("KILL_AT_VIEW", "1"),
-        ],
-        Some(&bin),
-    );
-    assert_eq!(out.status.signal(), Some(9), "{:?}", text(&out));
-    assert!(results(&first).is_empty());
-    let merge = sh(&origin, &["rev-parse", MERGE_BRANCH]);
-    assert_ne!(merge, accepted);
-
-    let fresh = fresh_merge_worktree(dir.path());
-    let note = first
-        .requests()
-        .into_iter()
-        .find(|req| req.path.ends_with("/notes"))
-        .expect("the resolution was recorded before the push")
-        .json()["note"]
-        .clone();
-    let second = merge_history_api(
-        next_merge_claim(&accepted),
-        merge_card_view(None, Some(&note)),
-    );
-    let out = run(
-        (&second.url, &tokens),
-        &fresh,
-        "merge",
-        &[],
-        r#"set -eu
-test "$(git rev-parse HEAD)" = "$PREVIOUS_MERGE"
-printf '{"summary":"Submit the existing resolution"}' > .cm/result.json
-"#,
-        &[("PREVIOUS_MERGE", &merge)],
-        Some(&bin),
-    );
-    assert!(out.status.success(), "{:?}", text(&out));
-    assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), merge);
-    let reports = results(&second);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].json()["revision"]["head"], merge);
-}
-
-#[test]
-fn a_repeated_merge_claim_reports_the_exact_submission_after_confirmation_fails() {
-    let resolved = format!(
-        "{RESOLVE_MERGE}\nprintf '%s\\n' '{{\"usage\":{{\"input_tokens\":21,\"cached_input_tokens\":8,\"output_tokens\":4}}}}'"
-    );
-    for (failed, route) in [
-        ("forge view", "mapped"),
-        ("push and read-back", "fallback"),
-        ("forge view", "no_base"),
-        ("forge view", "plain"),
-    ] {
+    for interruption in ["kill", "git", "forge"] {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, accepted, _) = merge_scene(dir.path());
         let origin = dir.path().join("origin.git");
-        let pushed = dir.path().join("pushed");
-        let bin = forge(
-            dir.path(),
-            &format!(
-                r#"if [ "$1 $2" = 'pr view' ] && [ "$FAIL_AT" = 'forge view' ] && [ -f "$PUSHED" ]; then
-    echo 'pull confirmation timed out' >&2
-    exit 124
-fi
-{MERGE_FORGE}"#
-            ),
-        );
+        let forge_script = r#"
+if [ "$1 $2" = 'pr view' ] && [ -n "${INTERRUPT:-}" ] &&
+    [ "$(git ls-remote origin refs/heads/card/demo/card-1 | cut -f1)" != "$ACCEPTED" ]; then
+    case "$INTERRUPT" in
+        kill) kill -KILL "$PPID"; exit 0 ;;
+        forge) echo 'lost forge reply' >&2; exit 1 ;;
+    esac
+fi"#;
+        let bin = forge(dir.path(), &format!("{forge_script}\n{MERGE_FORGE}"));
         tool(
             &bin,
             "git",
             r#"
 PATH=${PATH#*:}
 for arg do
-    if [ "$arg" = push ]; then
+    if [ "$arg" = push ] && [ "${INTERRUPT:-}" = git ]; then
         git "$@" || exit $?
-        touch "$PUSHED"
-        if [ "$FAIL_AT" = 'push and read-back' ]; then
-            echo 'lost push reply' >&2
-            exit 1
-        fi
-        exit 0
+        echo 'lost push reply' >&2
+        exit 1
     fi
-    case "$arg" in
-        *refs/heads/card/demo/card-1:refs/cm/tip/*)
-            if [ "$FAIL_AT" = 'push and read-back' ] && [ -f "$PUSHED" ]; then
-                echo 'could not read origin' >&2
-                exit 1
-            fi
-            ;;
-    esac
 done
 exec git "$@"
 "#,
@@ -471,233 +371,151 @@ exec git "$@"
             &work,
             "merge",
             &[],
-            &resolved,
-            &[
-                ("ACCEPTED", &accepted),
-                ("RESOLUTION", "pushed"),
-                ("FAIL_AT", failed),
-                ("PUSHED", pushed.to_str().unwrap()),
-            ],
-            Some(&bin),
-        );
-        let (_, stderr) = text(&out);
-        assert!(!out.status.success(), "{failed}");
-        assert!(stderr.contains("The merge submission is kept"), "{stderr}");
-        assert!(results(&first).is_empty(), "{failed}");
-        let kept: Value =
-            serde_json::from_slice(&std::fs::read(work.join(".cm/merge-submission.json")).unwrap())
-                .unwrap();
-        assert_eq!(kept["head"], sh(&origin, &["rev-parse", MERGE_BRANCH]));
-        assert_eq!(
-            kept["usage"],
-            json!({"input_tokens": 21, "cached_input_tokens": 8, "output_tokens": 4})
-        );
-        std::fs::remove_file(work.join(".cm/result.json")).unwrap();
-
-        let mut repeated = merge_reply(&accepted);
-        repeated["repeated"] = json!(true);
-        if route == "mapped" {
-            let wrong = api(repeated.clone(), |_, _| None);
-            let out = run(
-                (&wrong.url, &tokens),
-                &work,
-                "merge",
-                &[
-                    "--clone-origins",
-                    r#"{"fallback":"/wrong/origin","repositories":{"o/r":"/wrong/target"}}"#,
-                ],
-                "touch worker-reran",
-                &[],
-                Some(&bin),
-            );
-            assert!(!out.status.success(), "{:?}", text(&out));
-            assert!(text(&out).1.contains("did not clone the selected origin"));
-            assert!(!work.join("worker-reran").exists());
-            assert!(results(&wrong).is_empty(), "the claim must stay held");
-        }
-        let second = api(repeated, move |req, _| {
-            (route == "no_base"
-                && req.path.ends_with("/claims")
-                && req.json().get("base").is_none())
-            .then(|| (409, problem("no_base", "a work card needs a base")))
-        });
-        let origins = match route {
-            "mapped" => json!({"fallback": "/wrong/origin", "repositories": {"o/r": origin}}),
-            _ => json!({"fallback": origin, "repositories": {}}),
-        }
-        .to_string();
-        let more: Vec<&str> = if route == "plain" {
-            Vec::new()
-        } else {
-            vec!["--clone-origins", &origins]
-        };
-        let out = run(
-            (&second.url, &tokens),
-            &work,
-            "merge",
-            &more,
-            "touch worker-reran",
-            &[],
-            Some(&bin),
-        );
-        assert!(out.status.success(), "{failed}, {route}: {:?}", text(&out));
-        assert!(!work.join("worker-reran").exists());
-        let reports = results(&second);
-        assert_eq!(reports.len(), 1);
-        for field in ["head", "patch", "pull"] {
-            assert_eq!(reports[0].json()["revision"][field], kept[field]);
-        }
-        assert_eq!(reports[0].json()["usage"], kept["usage"]);
-    }
-}
-
-#[test]
-fn a_kept_merge_rechecks_the_same_open_pull_before_retrying_the_push() {
-    use std::os::unix::process::ExitStatusExt;
-
-    for (adopted, via_work, state, branch) in [
-        (true, true, "CLOSED", MERGE_BRANCH),
-        (false, false, "CLOSED", MERGE_BRANCH),
-        (true, false, "OPEN", "another-branch"),
-        (false, true, "OPEN", "another-branch"),
-        (true, true, "OPEN", MERGE_BRANCH),
-        (false, false, "OPEN", MERGE_BRANCH),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let (work, tokens, accepted, _) = merge_scene(dir.path());
-        let origin = dir.path().join("origin.git");
-        let bin = forge(dir.path(), MERGE_FORGE);
-        tool(
-            &bin,
-            "git",
-            r#"
-PATH=${PATH#*:}
-for arg do
-    if [ "$arg" = push ] && [ -n "${KILL_BEFORE_PUSH:-}" ]; then
-        kill -KILL "$PPID"
-        exit 1
-    fi
-done
-exec git "$@"
-"#,
-        );
-        let mut claim = merge_reply(&accepted);
-        if adopted {
-            claim["target"]["pull"] = json!(1);
-        }
-        let first = api(claim.clone(), |_, _| None);
-        let out = run(
-            (&first.url, &tokens),
-            &work,
-            "merge",
-            &[],
             RESOLVE_MERGE,
             &[
                 ("ACCEPTED", &accepted),
-                ("RESOLUTION", "resolved"),
-                ("KILL_BEFORE_PUSH", "1"),
+                ("RESOLUTION", "pushed"),
+                ("INTERRUPT", interruption),
             ],
             Some(&bin),
         );
-        assert_eq!(out.status.signal(), Some(9), "{:?}", text(&out));
-        assert!(results(&first).is_empty());
-        let kept: Value =
-            serde_json::from_slice(&std::fs::read(work.join(".cm/merge-submission.json")).unwrap())
-                .unwrap();
-        assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), accepted);
-
-        claim["repeated"] = json!(true);
-        let retry = api(claim, |_, _| None);
-        let env = [("PULL_STATE", state), ("PULL_BRANCH", branch)];
-        let out = if via_work {
-            run(
-                (&retry.url, &tokens),
-                &work,
-                "merge",
-                &[],
-                "touch worker-reran",
-                &env,
-                Some(&bin),
-            )
+        assert!(!out.status.success(), "{:?}", text(&out));
+        if interruption == "kill" {
+            assert_eq!(out.status.signal(), Some(9), "{:?}", text(&out));
+            assert_merge_requests(&first, None);
         } else {
-            Command::new(env!("CARGO_BIN_EXE_cm"))
-                .env("CM_API", &retry.url)
-                .env("CM_TOKEN_DIR", &tokens)
-                .env(
-                    "PATH",
-                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-                )
-                .envs(env)
-                .args(["submit", "--launch", "launch-1", "--worktree"])
-                .arg(&work)
-                .output()
-                .unwrap()
-        };
-        assert!(!work.join("worker-reran").exists());
-        let reports = results(&retry);
-        let remote = sh(&origin, &["rev-parse", MERGE_BRANCH]);
-        if state == "OPEN" && branch == MERGE_BRANCH {
-            assert!(out.status.success(), "{:?}", text(&out));
-            assert_eq!(reports.len(), 1);
-            for field in ["head", "patch", "pull"] {
-                assert_eq!(reports[0].json()["revision"][field], kept[field]);
-            }
-            assert_eq!(remote.as_str(), kept["head"]);
-        } else {
-            assert!(!out.status.success(), "{:?}", text(&out));
-            let refusal = if state == "CLOSED" { state } else { branch };
-            assert!(text(&out).1.contains(refusal), "{:?}", text(&out));
-            assert_eq!(remote, accepted);
-            assert_eq!(reports.len(), usize::from(via_work));
-            assert!(
-                reports
-                    .iter()
-                    .all(|report| report.path.ends_with("/release"))
-            );
+            let reason = if interruption == "git" {
+                "lost push reply"
+            } else {
+                "lost forge reply"
+            };
+            assert!(text(&out).1.contains(reason), "{:?}", text(&out));
+            assert_merge_requests(&first, Some("/release"));
         }
+        let merge = sh(&origin, &["rev-parse", MERGE_BRANCH]);
+        assert_ne!(merge, accepted);
+
+        let fresh = fresh_merge_worktree(dir.path());
+        let second = api(next_merge_claim(&accepted), |_, _| None);
+        let out = run(
+            (&second.url, &tokens),
+            &fresh,
+            "merge",
+            &[],
+            r#"set -eu
+test "$(git rev-parse HEAD)" = "$PREVIOUS_MERGE"
+printf '{"summary":"Submit the existing resolution"}' > .cm/result.json
+"#,
+            &[("PREVIOUS_MERGE", &merge)],
+            Some(&bin),
+        );
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), merge);
+        assert_merge_requests(&second, Some("/result"));
+        assert_eq!(results(&second)[0].json()["revision"]["head"], merge);
     }
 }
 
 #[test]
-fn a_merge_claim_reuses_a_resolution_committed_before_the_worker_was_cut_short() {
+fn a_merge_claim_starts_clean_from_origin_and_puts_local_work_aside() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, accepted, _) = merge_scene(dir.path());
     let origin = dir.path().join("origin.git");
     let bin = forge(dir.path(), MERGE_FORGE);
+    sh(&work, &["checkout", "-q", MERGE_BRANCH]);
+    sh(
+        &work,
+        &[
+            "merge",
+            "-q",
+            "-s",
+            "ours",
+            "-m",
+            "local trial",
+            "origin/main",
+        ],
+    );
+    let trial = sh(&work, &["rev-parse", "HEAD"]);
     let first = api(merge_reply(&accepted), |_, _| None);
-    let interrupted = format!("{RESOLVE_MERGE}\nrm .cm/result.json\nkill -KILL $$");
     let out = run(
         (&first.url, &tokens),
         &work,
         "merge",
         &[],
-        &interrupted,
-        &[("ACCEPTED", &accepted), ("RESOLUTION", "resolved locally")],
+        RESOLVE_MERGE,
+        &[("ACCEPTED", &accepted), ("RESOLUTION", "published")],
         Some(&bin),
     );
     assert!(out.status.success(), "{:?}", text(&out));
-    assert!(results(&first)[0].path.ends_with("/release"));
-    assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), accepted);
-    let merge = sh(&work, &["rev-parse", "HEAD"]);
+    assert_merge_requests(&first, Some("/result"));
+    let backup = format!("{MERGE_BRANCH}-before-claim-1");
+    assert!(text(&out).1.contains(&backup), "{:?}", text(&out));
+    assert_eq!(sh(&work, &["rev-parse", &backup]), trial);
+    let merge = sh(&origin, &["rev-parse", MERGE_BRANCH]);
+    assert_ne!(merge, trial);
+    assert_eq!(
+        sh(&origin, &["show", &format!("{merge}:src.txt")]),
+        "published"
+    );
 
+    std::fs::write(work.join("src.txt"), "unpushed fix\n").unwrap();
+    sh(&work, &["commit", "-qam", "local fix"]);
+    let fix = sh(&work, &["rev-parse", "HEAD"]);
     let second = api(next_merge_claim(&accepted), |_, _| None);
+    let report_origin = r#"set -eu
+test "$(git branch --show-current)" = card/demo/card-1
+test "$(git rev-parse HEAD)" = "$PUSHED"
+test -z "$(git status --porcelain --untracked-files=all)"
+printf '{"summary":"Report the published merge"}' > .cm/result.json
+"#;
     let out = run(
         (&second.url, &tokens),
         &work,
         "merge",
         &[],
-        r#"set -eu
-test "$(git rev-parse HEAD)" = "$LOCAL_MERGE"
-printf '{"summary":"Submit the existing resolution"}' > .cm/result.json
-"#,
-        &[("LOCAL_MERGE", &merge)],
+        report_origin,
+        &[("PUSHED", &merge)],
         Some(&bin),
     );
     assert!(out.status.success(), "{:?}", text(&out));
+    assert_merge_requests(&second, Some("/result"));
+    let backup = format!("{MERGE_BRANCH}-before-claim-2");
+    assert!(text(&out).1.contains(&backup), "{:?}", text(&out));
+    assert_eq!(sh(&work, &["rev-parse", &backup]), fix);
     assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), merge);
-    let reports = results(&second);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].json()["revision"]["head"], merge);
+    assert_eq!(results(&second)[0].json()["revision"]["head"], merge);
+
+    std::fs::write(work.join("src.txt"), "staged edit\n").unwrap();
+    sh(&work, &["add", "src.txt"]);
+    std::fs::write(work.join("src.txt"), "unstaged edit\n").unwrap();
+    std::fs::write(work.join("untracked.txt"), "untracked file\n").unwrap();
+    let mut third = merge_reply(&accepted);
+    third["claim"] = json!("claim-3");
+    third["generation"] = json!(3);
+    let third = api(third, |_, _| None);
+    let out = run(
+        (&third.url, &tokens),
+        &work,
+        "merge",
+        &[],
+        report_origin,
+        &[("PUSHED", &merge)],
+        Some(&bin),
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_merge_requests(&third, Some("/result"));
+    assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), merge);
+    assert_eq!(results(&third)[0].json()["revision"]["head"], merge);
+    assert!(
+        sh(&work, &["stash", "list"])
+            .contains("cm: left by card card-1, put aside for claim claim-3")
+    );
+    assert_eq!(sh(&work, &["show", "stash@{0}^2:src.txt"]), "staged edit");
+    assert_eq!(sh(&work, &["show", "stash@{0}:src.txt"]), "unstaged edit");
+    assert_eq!(
+        sh(&work, &["show", "stash@{0}^3:untracked.txt"]),
+        "untracked file"
+    );
 }
 
 #[test]
@@ -740,6 +558,7 @@ fn a_merge_worker_rejects_a_non_merge_or_the_wrong_first_parent() {
     for script in [
         "git commit -q --allow-empty -m 'ordinary commit'",
         "git reset --hard origin/main; git merge -q -s ours -m 'reversed merge' \"$ACCEPTED\"",
+        "git checkout -qb other origin/main; git commit -q --allow-empty -m 'not on main'; git checkout -q card/demo/card-1; git merge -q -s ours -m 'merged another branch' other",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, accepted, _) = merge_scene(dir.path());
@@ -759,7 +578,7 @@ fn a_merge_worker_rejects_a_non_merge_or_the_wrong_first_parent() {
         );
         assert!(!out.status.success());
         assert!(
-            text(&out).1.contains("first parent is the accepted head"),
+            text(&out).1.contains("accepted head as its first parent"),
             "{:?}",
             text(&out)
         );
@@ -767,50 +586,140 @@ fn a_merge_worker_rejects_a_non_merge_or_the_wrong_first_parent() {
             sh(&dir.path().join("origin.git"), &["rev-parse", MERGE_BRANCH]),
             accepted
         );
-        let sent = results(&api);
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].path.ends_with("/release"));
+        assert_merge_requests(&api, Some("/release"));
         assert!(!dir.path().join("gh.log").exists());
     }
 }
 
 #[test]
 fn a_merge_worker_cannot_overwrite_a_branch_that_moves_during_work() {
+    for advance in [
+        // A non-forced push alone would accept this move.
+        r#"moved=$(git rev-parse HEAD)
+git commit -q --allow-empty -m 'worker follow-up'"#,
+        r#"moved=$(git commit-tree "$ACCEPTED^{tree}" -p "$ACCEPTED" -p origin/main -m 'concurrent update')"#,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, accepted, _) = merge_scene(dir.path());
+        let api = api(merge_reply(&accepted), |_, _| None);
+        let bin = forge(dir.path(), MERGE_FORGE);
+        let script = format!(
+            "{RESOLVE_MERGE}\n{advance}\ngit push -q origin \"$moved:refs/heads/{MERGE_BRANCH}\"\nprintf '%s' \"$moved\" > .cm/moved"
+        );
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "merge",
+            &[],
+            &script,
+            &[("ACCEPTED", &accepted), ("RESOLUTION", "resolved")],
+            Some(&bin),
+        );
+        assert!(!out.status.success(), "{:?}", text(&out));
+        let moved = std::fs::read_to_string(work.join(".cm/moved")).unwrap();
+        let origin = dir.path().join("origin.git");
+        assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), moved);
+        assert_merge_requests(&api, Some("/release"));
+        let reason = results(&api)[0].json()["reason"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            reason.contains("during the merge claim")
+                && reason.contains(&accepted)
+                && reason.contains(&moved),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn a_merge_worker_requires_an_open_pull_before_pushing() {
+    for (number, state, why) in [
+        (Some(1), "CLOSED", "the card adopts is CLOSED"),
+        (None, "CLOSED", "was closed without a merge"),
+        (None, "MISSING", "has no open pull request"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, accepted, _) = merge_scene(dir.path());
+        let mut claim = merge_reply(&accepted);
+        if let Some(number) = number {
+            claim["target"]["pull"] = json!(number);
+        }
+        let api = api(claim, |_, _| None);
+        let bin = forge(dir.path(), MERGE_FORGE);
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "merge",
+            &[],
+            RESOLVE_MERGE,
+            &[
+                ("ACCEPTED", &accepted),
+                ("RESOLUTION", "resolved"),
+                ("PULL_STATE", state),
+            ],
+            Some(&bin),
+        );
+        assert!(!out.status.success(), "{:?}", text(&out));
+        assert_ne!(sh(&work, &["rev-parse", "HEAD"]), accepted);
+        let origin = dir.path().join("origin.git");
+        assert_eq!(sh(&origin, &["rev-parse", MERGE_BRANCH]), accepted);
+        assert_merge_requests(&api, Some("/release"));
+        let reason = results(&api)[0].json()["reason"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(reason.contains(why), "{reason}");
+        let calls = std::fs::read_to_string(dir.path().join("gh.log")).unwrap();
+        assert_eq!(calls.lines().count(), 1, "{calls}");
+        assert!(calls.starts_with(if number.is_some() {
+            "pr view"
+        } else {
+            "pr list"
+        }));
+    }
+}
+
+#[test]
+fn a_merge_worker_cannot_push_to_a_different_repository_from_origin() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, accepted, _) = merge_scene(dir.path());
+    sh(
+        dir.path(),
+        &["clone", "-q", "--bare", "origin.git", "other.git"],
+    );
+    let other = dir.path().join("other.git");
+    sh(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            other.to_str().unwrap(),
+        ],
+    );
     let api = api(merge_reply(&accepted), |_, _| None);
     let bin = forge(dir.path(), MERGE_FORGE);
-    let script = format!(
-        "{RESOLVE_MERGE}\n{}",
-        r#"
-moved=$(git commit-tree "$ACCEPTED^{tree}" -p "$ACCEPTED" -p origin/main -m 'concurrent update')
-git push -q origin "$moved:refs/heads/card/demo/card-1"
-"#,
-    );
     let out = run(
         (&api.url, &tokens),
         &work,
         "merge",
         &[],
-        &script,
+        RESOLVE_MERGE,
         &[("ACCEPTED", &accepted), ("RESOLUTION", "resolved")],
         Some(&bin),
     );
-    assert!(!out.status.success());
-    let origin = dir.path().join("origin.git");
-    assert_eq!(
-        sh(&origin, &["show", "-s", "--format=%s", MERGE_BRANCH]),
-        "concurrent update"
-    );
-    let sent = results(&api);
-    assert_eq!(sent.len(), 1);
-    assert!(sent[0].path.ends_with("/release"));
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&other, &["rev-parse", MERGE_BRANCH]), accepted);
     assert!(
-        sent[0].json()["reason"]
-            .as_str()
-            .unwrap()
-            .contains("during the merge claim")
+        text(&out).1.contains("give origin one URL"),
+        "{:?}",
+        text(&out)
     );
+    assert_merge_requests(&api, Some("/release"));
+    assert!(!dir.path().join("gh.log").exists());
 }
 
 #[test]
