@@ -2362,24 +2362,55 @@ fn a_claim_between_reads_takes_its_own_slot_in_both_modes() {
         if other_pending {
             api.events.push(start_event(5, "build", rig.now));
         }
-        let api = api.serve();
-        let once = rig
-            .cmd(&api)
-            .args(["run", "--once", "--no-ship"])
-            .output()
-            .unwrap();
-        let (stdout, stderr) = text(&once);
-        assert!(once.status.success(), "{stderr}");
-        assert_eq!(stdout.trim(), "build: start 1 for one");
-        assert!(requests(&api, "/starts").is_empty());
-
-        let runner = rig.run(&api, "60");
-        calls(&api, "/health", 2);
-        runner.stop();
-        assert_eq!(requests(&api, "/starts").len(), 1);
-        calls(&api, "/asks", 1);
-        assert_eq!(requests(&api, "/claims")[0].json()["card"], "one");
+        check_selection_in_both_modes(&rig, api, "one");
     }
+}
+
+#[test]
+fn a_restore_ends_only_the_claims_already_working_in_both_modes() {
+    for reclaimed in [false, true] {
+        let rig = Rig::new();
+        let cards = if reclaimed {
+            &["one", "two"][..]
+        } else {
+            &["two"]
+        };
+        let mut api = rig.basic(vec![lane("build", cards, 2, 0)]);
+        prior_start(&mut api.events, "build", rig.now - 20, "two", 1);
+        if reclaimed {
+            prior_start(&mut api.events, "build", rig.now - 18, "one", 1);
+        }
+        api.events.push(json!({
+            "seq": api.events.len() + 1, "at": rig.now - 10, "actor": "test", "verb": "restore",
+            "event": {"verb": "restore"}, "receipt": {"kind": "restored"}, "opened": []
+        }));
+        if reclaimed {
+            prior_start(&mut api.events, "build", rig.now - 5, "one", 2);
+        }
+        check_selection_in_both_modes(&rig, api, "two");
+    }
+}
+
+fn check_selection_in_both_modes(rig: &Rig, api: Api, expected: &str) {
+    let api = api.serve();
+    let once = rig
+        .cmd(&api)
+        .args(["run", "--once", "--no-ship"])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&once);
+    assert!(once.status.success(), "{stderr}");
+    assert!(requests(&api, "/starts").is_empty());
+
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 2);
+    runner.stop();
+    assert_eq!(
+        (stdout.trim(), requests(&api, "/starts").len()),
+        (format!("build: start 1 for {expected}").as_str(), 1)
+    );
+    calls(&api, "/asks", 1);
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], expected);
 }
 
 #[test]
@@ -2451,6 +2482,7 @@ fn a_retried_start_claims_between_reads_and_can_be_released() {
 enum NextPass {
     Reordered,
     MissingStart,
+    MissingAfterRelease,
     Restarted,
     Expired,
 }
@@ -2464,10 +2496,19 @@ fn an_unclaimed_launch_reserves_its_card_when_demand_reorders() {
     reordered_demand("one", "two", NextPass::Expired, "one");
 }
 
+#[test]
+fn an_earlier_release_cannot_take_a_remembered_pending_slot() {
+    reordered_demand("two", "one", NextPass::MissingAfterRelease, "one");
+}
+
 fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPass, expected: &str) {
     let rig = Rig::new();
     let at = rig.now;
-    let api = rig.basic(vec![]);
+    let mut api = rig.basic(vec![]);
+    if matches!(next, NextPass::MissingAfterRelease) {
+        prior_start(&mut api.events, "build", at - 10, first_card, 1);
+        api.events.push(release_event(4, at - 5, first_card, 1));
+    }
     let passes = Cell::new(0);
     let first = RefCell::new(None);
     let api = StandIn::start(move |req, _| {
@@ -2489,7 +2530,7 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
                 start["launch"] = launch.clone();
                 let entries = match next {
                     NextPass::Reordered | NextPass::Restarted => vec![start],
-                    NextPass::MissingStart => vec![],
+                    NextPass::MissingStart | NextPass::MissingAfterRelease => api.events.clone(),
                     NextPass::Expired => {
                         // The pending slot now belongs to a different start.
                         start["at"] = json!(at - 600);

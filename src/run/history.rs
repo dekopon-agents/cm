@@ -61,6 +61,14 @@ impl History {
                     history.close_current(&e.card, Outcome::Cancelled);
                     continue;
                 }
+                (_, Some(Receipt::Restored(_))) => {
+                    for outcome in history.outcomes.values_mut() {
+                        if *outcome == Outcome::Working {
+                            *outcome = Outcome::Wasted;
+                        }
+                    }
+                    continue;
+                }
                 (Some(EventView::ForceView(e)), _) => {
                     let outcome = match e.form {
                         FormView::Nothing(_) => Outcome::Wasted,
@@ -194,12 +202,7 @@ impl History {
             }
         }
 
-        // Even a released claim can explain a stale pending slot. Never
-        // subtract a slot that belongs to a different, still unclaimed start.
-        let stale = claimed.min(pending.saturating_sub(unclaimed.len()));
-        let pending = pending - stale;
-        let room =
-            (lane.capacity_left.unwrap_or(0) as usize).saturating_sub(reserved.len() + pending);
+        let capacity = (lane.capacity_left.unwrap_or(0) as usize).saturating_sub(reserved.len());
         let mut unknown = pending;
         let mut missing = pending.saturating_sub(unclaimed.len());
         for (id, target) in &targets.by_launch {
@@ -219,11 +222,15 @@ impl History {
             reserved.insert(&target.card);
             unknown -= 1;
         }
+        // Only slots unexplained by both events and remembered starts can
+        // be stale. An earlier release may predate a new start for that card.
+        let stale = claimed.min(missing);
+        let room = capacity.saturating_sub(pending - stale);
         lane.claimable
             .iter()
             .map(String::as_str)
             .filter(|card| !reserved.contains(card.to_ascii_lowercase().as_str()))
-            .skip(unknown)
+            .skip(unknown - stale)
             .take(room)
             .collect()
     }
