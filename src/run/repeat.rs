@@ -277,8 +277,9 @@ impl Pass<'_> {
                 if self.interrupt.wait(Duration::ZERO).await {
                     return;
                 }
-                // Earlier starts, lanes and gauges can take time. Observe any
-                // setups that finished before authorizing the next start.
+                // This is the final setup hold check for this card, before we
+                // draw a launch ID. Once it passes, the start is in flight.
+                // A third failure recorded later holds the lane's next card.
                 self.refresh_outcomes();
                 let retry = match self.setups.starts(self.history, lane, self.began) {
                     Starts::Open => false,

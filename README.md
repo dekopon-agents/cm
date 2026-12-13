@@ -96,6 +96,10 @@ cap. All recorded starts count toward the hourly limit. A successful setup clear
 streak. The loop checks for completed setups between starts and during API read outages.
 It uses API start history to recover the streak and retry deadline on restart.
 
+The loop makes its final setup hold check for each card before drawing a launch ID.
+Once the card passes that check, its start is in flight. A third failure recorded later
+holds the next card on that lane.
+
 The runner registers its log directories under `$XDG_STATE_HOME/cm` (default
 `~/.local/state/cm`). Both run modes check the setup records alongside those logs before
 counting unclaimed starts for the watchdog. At ten consecutive failures, the loop saves an
