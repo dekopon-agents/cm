@@ -78,10 +78,23 @@ If demand, events or the board cannot be read, the loop skips starts and logs th
 failed read once until it succeeds. It remembers the previous lane holds across
 these failures.
 
-Both modes file stalls after a day without an epoch write other than starts. They
-skip cards covered by pending or newly confirmed starts and lanes where the pass
-successfully filed a fault. An existing pause, a weekly hold or a failed board read
-still allows stalls. A newer card write or lease end delays that card's stall.
+Both modes file a stall on `owner` for each unexplained claimable card on an
+automated lane after more than a day without an epoch write other than starts.
+A newer card write or lease end delays that card's stall. Both modes skip cards
+covered by pending starts and lanes where the pass successfully filed a fault.
+
+The loop waits until it has run for a day before filing stalls or printing owner
+notices. It skips stalls for paused lanes, faults and weekly gauge holds. It also
+skips cards with a start confirmed this pass or an unclaimed start under ten
+minutes old in the events, in demand order. A failed send alone covers no card.
+If demand, events or the board is unavailable, the loop skips both decisions.
+
+When an account's weekly gauge or a lane fault holds work and its lanes have had
+no start for a day, the loop logs one `cm run: owner notice:` line with the cause,
+last start (if any) and cards held now. Writes elsewhere do not delay it. A later
+start on one of those lanes lets the loop report that cause again after another
+day without a start. A paused lane already has a fault card and gets no notice.
+Restarting the loop starts its day again and forgets which notices it printed.
 
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
 settings file. Use the account's weekly `resetsAt` from `codexbar` as `until`.

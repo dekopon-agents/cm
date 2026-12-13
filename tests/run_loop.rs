@@ -1480,11 +1480,7 @@ fn a_failed_fault_filing_keeps_all_newly_faulted_lanes_held_until_retry() {
     assert_eq!(requests(&api, "/build/faults").len(), 2, "{stderr}");
     assert_eq!(requests(&api, "/other/faults").len(), 1, "{stderr}");
     assert!(requests(&api, "/starts").is_empty(), "{stderr}");
-    // Both filings were unconfirmed on the first pass and confirmed on retry.
-    let stalls = requests(&api, "/stalls");
-    assert_eq!(stalls.len(), 2, "{stderr}");
-    assert_eq!(stalls[0].json()["card"], "first");
-    assert_eq!(stalls[1].json()["card"], "second");
+    assert!(requests(&api, "/stalls").is_empty(), "{stderr}");
     assert!(stderr.contains("fault filing failed"), "{stderr}");
     assert_eq!(stderr.matches("other held (fault:").count(), 1, "{stderr}");
 }
@@ -1771,7 +1767,8 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
         api.answer(req)
     });
     let runner = rig.run(&api, "1");
-    calls(&api, "/stalls", 1);
+    calls(&api, "/health", 2);
+    assert!(requests(&api, "/stalls").is_empty());
     let out = runner.stop();
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
     assert_eq!(&paths[..4], [DEMAND, "/health", "/v1/copies", DEMAND]);
@@ -2478,7 +2475,7 @@ fn shared_configuration_errors_hold_each_lane_once() {
 }
 
 #[test]
-fn quiet_epoch_stalls_only_cards_left_after_pending_and_confirmed_starts() {
+fn quiet_epoch_at_loop_startup_files_no_stall_even_for_leftover_work() {
     let rig = Rig::new();
     let mut api = rig.basic(vec![lane("build", &["pending", "started", "left"], 2, 0)]);
     api.events[0]["at"] = json!(rig.now - 2 * 86400);
@@ -2489,9 +2486,7 @@ fn quiet_epoch_stalls_only_cards_left_after_pending_and_confirmed_starts() {
     calls(&api, "/asks", 1);
     let stderr = text(&runner.stop()).1;
     assert_eq!(requests(&api, "/claims")[0].json()["card"], "started");
-    let stalls = requests(&api, "/stalls");
-    assert_eq!(stalls.len(), 1, "{stderr}");
-    assert_eq!(stalls[0].json()["card"], "left");
+    assert!(requests(&api, "/stalls").is_empty(), "{stderr}");
     assert!(!stderr.contains("held"), "{stderr}");
 }
 
@@ -2642,7 +2637,7 @@ fn expired_and_cut_claims_cost_a_slot_while_a_cancelled_card_does_not() {
 }
 
 #[test]
-fn an_unanswered_start_reserves_budget_but_only_confirmation_prevents_a_stall() {
+fn an_unanswered_start_reserves_budget_across_a_refused_retry() {
     let rig = Rig::new();
     rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
     let mut api = rig.basic(vec![lane("build", &["first", "next"], 2, 0)]);
@@ -2673,11 +2668,7 @@ fn an_unanswered_start_reserves_budget_but_only_confirmation_prevents_a_stall() 
         "{stderr}"
     );
     assert!(requests(&api, "/claims").is_empty());
-    let stalled: Vec<_> = requests(&api, "/stalls")
-        .iter()
-        .map(|req| req.json()["card"].clone())
-        .collect();
-    assert_eq!(stalled, ["first", "next"]);
+    assert!(requests(&api, "/stalls").is_empty(), "{stderr}");
 }
 
 #[test]
@@ -2721,12 +2712,11 @@ fn a_confirmed_start_with_a_failed_clone_preserves_the_previous_hold() {
     assert!(stderr.contains("git clone"), "{stderr}");
     assert_eq!(requests(&api, "/starts").len(), 1);
     assert!(requests(&api, "/claims").is_empty());
-    // The paused passes still file stalls. Only the confirmed start skips one.
-    assert_eq!(requests(&api, "/stalls").len(), 2, "{stderr}");
+    assert!(requests(&api, "/stalls").is_empty(), "{stderr}");
 }
 
 #[test]
-fn a_board_outage_still_files_stalls_after_pending_starts() {
+fn a_board_outage_skips_starts_and_stalls() {
     let rig = Rig::new();
     let mut api = rig.basic(vec![lane("build", &["pending", "left"], 2, 0)]);
     api.events[0]["at"] = json!(rig.now - 2 * 86400);
@@ -2742,9 +2732,7 @@ fn a_board_outage_still_files_stalls_after_pending_starts() {
     let stderr = text(&runner.stop()).1;
     assert!(stderr.contains("board unavailable"), "{stderr}");
     assert!(requests(&api, "/starts").is_empty());
-    let stalls = requests(&api, "/stalls");
-    assert_eq!(stalls.len(), 1, "{stderr}");
-    assert_eq!(stalls[0].json()["card"], "left");
+    assert!(requests(&api, "/stalls").is_empty(), "{stderr}");
 }
 
 #[test]

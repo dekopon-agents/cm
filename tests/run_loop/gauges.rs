@@ -633,11 +633,7 @@ fn crossing_boundary(until_first: bool) {
     rig.assert_worker(build, "build", "build-1", "model-a high", "none");
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
     let first_copy = paths.iter().position(|path| path == "/v1/copies").unwrap();
-    let stalls: Vec<_> = requests(&api, "/stalls")
-        .iter()
-        .map(|req| req.json()["card"].clone())
-        .collect();
-    assert_eq!(stalls, ["build-2", "second-1", "build-2", "second-1"]);
+    assert!(requests(&api, "/stalls").is_empty(), "{stderr}");
     for duty in ["/faulted/faults", "/review/starts"] {
         assert!(
             paths[..first_copy].iter().any(|path| path.ends_with(duty)),

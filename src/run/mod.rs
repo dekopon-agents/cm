@@ -239,7 +239,13 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
                 fail("faults", error);
             }
             let in_flight = pending_cards(lanes, events, demand_time, setups.as_ref());
-            if let Err(error) = stalls(ctx, epoch, lanes, events, &faulted, now, &in_flight).await {
+            let due = stalls(lanes, events, now, |row, card| {
+                in_flight.contains(card)
+                    || faulted
+                        .iter()
+                        .any(|f| matches!(f.status, FaultStatus::Filed) && same(&f.lane, &row.lane))
+            });
+            if let Err(error) = report_stalls(ctx, epoch, events, now, due).await {
                 fail("stalls", error);
             }
         }
@@ -525,25 +531,45 @@ async fn faults(
     Ok(())
 }
 
-/// Duty 5: a claimable card that has sat on a lane, taken by nobody, past the age limit files
-/// one bug card on `owner`. It has been claimable since the epoch's newest write, or since its
-/// lapsed lease ended if that is later: with no write since, the epoch is the one the demand
-/// read. A card that was held is read, and a write in its history newer than the events counts
-/// too. A claim and release after the last read cannot be seen: the stall's write carries no
-/// age the service checks. It cannot see one stuck lane in an otherwise busy epoch. A person's
-/// lane, a lane this pass faulted and cards covered by pending or confirmed starts are skipped.
-async fn stalls(
-    ctx: &Ctx,
-    epoch: &Id,
-    lanes: &[types::LaneDemand],
+/// Duty 5 uses the epoch's newest write other than starts. It cannot see one stuck
+/// lane in an otherwise busy epoch.
+#[derive(Default)]
+struct Stalls<'a> {
+    newest: u64,
+    cards: Vec<(&'a str, &'a str)>,
+}
+
+fn stalls<'a>(
+    lanes: &'a [types::LaneDemand],
     events: &[types::Logged],
-    faulted: &[LaneFault],
     now: u64,
-    in_flight: &BTreeSet<&str>,
-) -> Result<(), Error> {
+    skip: impl Fn(&types::LaneDemand, &str) -> bool,
+) -> Stalls<'a> {
     let written = events.iter().filter(|e| e.verb != types::VerbWord::Start);
     let newest = written.map(|e| e.at).max().unwrap_or(0);
-    if now.saturating_sub(newest) <= AGE {
+    let mut cards = Vec::new();
+    if now.saturating_sub(newest) > AGE {
+        for row in lanes.iter().filter(|row| row.capacity_left.is_some()) {
+            for card in &row.claimable {
+                if !skip(row, card) {
+                    cards.push((row.lane.as_str(), card.as_str()));
+                }
+            }
+        }
+    }
+    Stalls { newest, cards }
+}
+
+/// Check a previously claimed card for a newer write or lease end. A claim and
+/// release after the last read cannot be seen: the API checks no age on a stall.
+async fn report_stalls(
+    ctx: &Ctx,
+    epoch: &Id,
+    events: &[types::Logged],
+    now: u64,
+    Stalls { newest, cards }: Stalls<'_>,
+) -> Result<(), Error> {
+    if cards.is_empty() {
         return Ok(());
     }
     let held: Vec<&str> = events
@@ -553,53 +579,42 @@ async fn stalls(
             _ => None,
         })
         .collect();
-    let worked = lanes.iter().filter(|l| {
-        l.capacity_left.is_some()
-            && !faulted
-                .iter()
-                .any(|f| matches!(f.status, FaultStatus::Filed) && same(&f.lane, &l.lane))
-    });
-    for lane in worked {
-        for card in &lane.claimable {
-            if in_flight.contains(card.as_str()) {
+    for (lane, card) in cards {
+        let mut since = newest;
+        if held.iter().any(|h| same(h, card)) {
+            let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card);
+            let Some(view) = alone(&format!("the card {card}"), view)? else {
                 continue;
-            }
-            let mut since = newest;
-            if held.iter().any(|h| same(h, card)) {
-                let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card);
-                let Some(view) = alone(&format!("the card {card}"), view)? else {
-                    continue;
-                };
-                let wrote = view
-                    .history
-                    .iter()
-                    .filter(|e| e.verb != types::VerbWord::Start);
-                since = since.max(wrote.map(|e| e.at).max().unwrap_or(0));
-                if let types::StateView::ClaimView(claim) = &view.detail.standing {
-                    since = since.max(claim.lease_until.unwrap_or(0));
-                }
-            }
-            if now.saturating_sub(since) <= AGE {
-                continue;
-            }
-            let body = types::StallBody {
-                card: card.clone(),
-                reason: format!(
-                    "{card} has sat claimable on {}, taken by nobody, since {}, past the age limit of a day",
-                    lane.lane,
-                    stamp(since)
-                ),
             };
-            let sent = call!(
-                with(epoch, "run")?,
-                report_stall,
-                epoch.as_str(),
-                &lane.lane,
-                &body
-            );
-            if let Some(written) = alone(&format!("the stall of {card}"), sent)? {
-                ctx.answer(&written)?;
+            let wrote = view
+                .history
+                .iter()
+                .filter(|e| e.verb != types::VerbWord::Start);
+            since = since.max(wrote.map(|e| e.at).max().unwrap_or(0));
+            if let types::StateView::ClaimView(claim) = &view.detail.standing {
+                since = since.max(claim.lease_until.unwrap_or(0));
             }
+        }
+        if now.saturating_sub(since) <= AGE {
+            continue;
+        }
+        let body = types::StallBody {
+            card: card.to_owned(),
+            reason: format!(
+                "{card} has sat claimable on {}, taken by nobody, since {}, past the age limit of a day",
+                lane,
+                stamp(since)
+            ),
+        };
+        let sent = call!(
+            with(epoch, "run")?,
+            report_stall,
+            epoch.as_str(),
+            lane,
+            &body
+        );
+        if let Some(written) = alone(&format!("the stall of {card}"), sent)? {
+            ctx.answer(&written)?;
         }
     }
     Ok(())

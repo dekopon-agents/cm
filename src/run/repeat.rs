@@ -14,7 +14,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::history::{self, Budget};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
-use super::wait::{Notices, Read};
+use super::wait::{Notices, Observed, Read};
 use super::{DEFAULT_CEILING, DemandTime, LaneFault, Mode, SHIP, last_fault, reviews, stamp};
 use crate::Ctx;
 use crate::api::{self, types};
@@ -56,6 +56,7 @@ pub(super) async fn run(
     lanes: &Path,
     settings: &Path,
 ) -> Result<(), Error> {
+    let started = Instant::now();
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
@@ -110,6 +111,7 @@ pub(super) async fn run(
             history: &mut history,
             printed: &mut printed,
             began: pass_time,
+            uptime: began.duration_since(started),
             every,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
@@ -129,6 +131,7 @@ pub(super) struct Pass<'a> {
     history: &'a mut History,
     printed: &'a mut BTreeSet<String>,
     began: SystemTime,
+    uptime: Duration,
     every: Duration,
 }
 
@@ -159,6 +162,7 @@ impl Config {
 struct PlannedLane<'a, 'c> {
     row: &'a types::LaneDemand,
     cards: &'a [String],
+    pending: usize,
     ready: Ready<'c>,
     budget: Budget,
 }
@@ -211,57 +215,55 @@ impl Pass<'_> {
         if self.interrupted().await {
             return Ok(());
         }
-        let mut faulted = Vec::new();
-        let in_flight = if let Ok(board) = board {
-            self.notices.demand(lanes);
-            faulted = board
-                .lanes
-                .into_iter()
-                .filter(|row| row.paused)
-                .map(|row| LaneFault {
-                    status: super::FaultStatus::Paused,
-                    reason: last_fault(&events.entries, &row.lane)
-                        .map_or("lane is paused", |(_, reason)| reason)
-                        .to_owned(),
-                    lane: row.lane,
-                })
-                .collect();
-            if let Err(error) = super::faults(
-                ctx,
-                epoch,
-                lanes,
-                &events.entries,
-                demand.received,
-                &mut faulted,
-                |id| self.history.failure(id).is_some(),
-            )
-            .await
-            {
-                trace.error(super::DUTY_FAILED);
-                eprintln!("cm run: faults: {error}");
-            }
-            let in_flight = self
-                .starts(ctx, epoch, lanes, events, demand, &faulted)
-                .await;
-            self.refresh_outcomes();
-            in_flight
-        } else {
-            // The board gates starts. Demand and events still suffice for stalls.
-            super::pending_cards(lanes, &events.entries, demand, Some(self.history))
-        };
-        if self.interrupted().await {
+        let Ok(board) = board else {
+            // Without the board a paused lane looks like unexplained demand.
             return Ok(());
-        }
-        super::stalls(
+        };
+        self.notices.demand(lanes);
+        let mut faulted = board
+            .lanes
+            .into_iter()
+            .filter(|row| row.paused)
+            .map(|row| LaneFault {
+                status: super::FaultStatus::Paused,
+                reason: last_fault(&events.entries, &row.lane)
+                    .map_or("lane is paused", |(_, reason)| reason)
+                    .to_owned(),
+                lane: row.lane,
+            })
+            .collect();
+        if let Err(error) = super::faults(
             ctx,
             epoch,
             lanes,
             &events.entries,
-            &faulted,
             demand.received,
-            &in_flight,
+            &mut faulted,
+            |id| self.history.failure(id).is_some(),
         )
         .await
+        {
+            trace.error(super::DUTY_FAILED);
+            eprintln!("cm run: faults: {error}");
+        }
+        let observed = self
+            .starts(ctx, epoch, lanes, events, demand, &faulted)
+            .await;
+        self.refresh_outcomes();
+        if self.interrupted().await {
+            return Ok(());
+        }
+        let (due, lines) = self.notices.decide(
+            lanes,
+            &events.entries,
+            observed,
+            demand.received,
+            self.uptime,
+        );
+        for line in lines {
+            eprintln!("{line}");
+        }
+        super::report_stalls(ctx, epoch, &events.entries, demand.received, due).await
     }
 
     async fn starts<'a>(
@@ -272,8 +274,8 @@ impl Pass<'_> {
         events: &types::Events,
         demand: DemandTime,
         faulted: &[LaneFault],
-    ) -> BTreeSet<&'a str> {
-        let mut in_flight = BTreeSet::new();
+    ) -> Observed<'a> {
+        let mut observed = Observed::default();
         let mut history = history::History::read(&events.entries);
         let mut planned = Vec::new();
         for row in lanes.iter().filter(|row| row.capacity_left.is_some()) {
@@ -282,15 +284,20 @@ impl Pass<'_> {
                 continue;
             }
             if self.interrupt.wait(Duration::ZERO).await {
-                return in_flight;
+                return observed;
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
-            in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
-            if pending >= row.claimable.len() {
+            if let Some(fault) = faulted.iter().find(|f| same(&f.lane, lane)) {
+                match fault.status {
+                    super::FaultStatus::Paused | super::FaultStatus::Filed => observed.paused(lane),
+                    super::FaultStatus::Unfiled => observed.fault(lane),
+                }
+                if pending < row.claimable.len() {
+                    self.notices.fault(lane, &fault.reason);
+                }
                 continue;
             }
-            if let Some(fault) = faulted.iter().find(|f| same(&f.lane, lane)) {
-                self.notices.fault(lane, &fault.reason);
+            if pending >= row.claimable.len() {
                 continue;
             }
             if same(lane, SHIP)
@@ -304,6 +311,7 @@ impl Pass<'_> {
             let config = match self.config {
                 Ok(config) => config,
                 Err(error) => {
+                    observed.fault(lane);
                     self.notices.fault(lane, error);
                     continue;
                 }
@@ -311,6 +319,7 @@ impl Pass<'_> {
             let limit = match config.runner.ceiling(lane) {
                 Ok(limit) => limit,
                 Err(error) => {
+                    observed.fault(lane);
                     self.notices.fault(lane, error);
                     continue;
                 }
@@ -331,6 +340,7 @@ impl Pass<'_> {
             let ready = match Ready::lane(config, lane) {
                 Ok(ready) => ready,
                 Err(error) => {
+                    observed.fault(lane);
                     self.notices.fault(lane, error);
                     continue;
                 }
@@ -338,19 +348,28 @@ impl Pass<'_> {
             planned.push(PlannedLane {
                 row,
                 cards,
+                pending,
                 ready,
                 budget,
             });
         }
         let Ok(config) = self.config else {
-            return in_flight;
+            return observed;
         };
+        for (lane, account) in config.runner.accounts(&config.table) {
+            // Invalid accounts are lane faults, diagnosed by Ready::lane above.
+            if let Ok(account) = account {
+                observed
+                    .accounts
+                    .insert(lane.to_ascii_lowercase(), account.to_string());
+            }
+        }
         let mut gauges = BTreeMap::new();
         for plan in planned.iter().filter(|plan| !plan.cards.is_empty()) {
             let account = plan.ready.account();
             if let Entry::Vacant(entry) = gauges.entry(account) {
                 if self.interrupt.wait(Duration::ZERO).await {
-                    return in_flight;
+                    return observed;
                 }
                 let profile_dir = plan
                     .ready
@@ -382,7 +401,7 @@ impl Pass<'_> {
                     break;
                 }
                 if self.interrupt.wait(Duration::ZERO).await {
-                    return in_flight;
+                    return observed;
                 }
                 // This is the final setup hold check for this card, before we
                 // draw a launch ID. Once it passes, the start is in flight.
@@ -436,7 +455,7 @@ impl Pass<'_> {
                                 trace.outcome("authorization_expired");
                                 return Ok(None);
                             }
-                            in_flight.insert(card.as_str());
+                            observed.confirmed.insert(card.as_str());
                             self.history.confirm(lane, &launch, ready.logs);
                             launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
                                 .map(Some)
@@ -467,7 +486,8 @@ impl Pass<'_> {
                 .row
                 .claimable
                 .iter()
-                .any(|card| !in_flight.contains(card.as_str()))
+                .skip(plan.pending)
+                .any(|card| !observed.confirmed.contains(card.as_str()))
             {
                 waiting.push((lane, account));
             }
@@ -475,10 +495,11 @@ impl Pass<'_> {
         // A later lane may be the first to encounter an account's weekly hold.
         for (lane, account) in waiting {
             if let Some(detail) = gauges.get(&account).and_then(Gate::hold) {
+                observed.weekly(lane, account);
                 self.notices.weekly(lane, account, detail);
             }
         }
-        in_flight
+        observed
     }
 }
 
@@ -609,6 +630,26 @@ impl Settings {
         }
     }
 
+    fn accounts<'a>(
+        &'a self,
+        table: &'a crate::lanes::Lanes,
+    ) -> impl Iterator<Item = (&'a String, Result<Account<'a>, super::gauge::AccountError>)> {
+        table.body.lanes.iter().filter_map(|row| {
+            let (lane, harness) = match row {
+                types::LaneRow::ModelLane(row) => (&row.lane.name, Some(&row.kit.harness)),
+                types::LaneRow::PersonLane(row) => {
+                    (&row.lane.name, row.kit.as_ref().map(|kit| &kit.harness))
+                }
+                types::LaneRow::ScriptLane(row) => {
+                    (&row.lane.name, row.kit.as_ref().map(|kit| &kit.harness))
+                }
+            };
+            let harness = harness?;
+            let profile = self.lane(lane).and_then(|config| config.profile.as_deref());
+            Some((lane, Account::for_harness(harness, profile)))
+        })
+    }
+
     fn push_through(
         &self,
         table: &crate::lanes::Lanes,
@@ -619,21 +660,8 @@ impl Settings {
         }
         let mut accounts = BTreeSet::new();
         let mut unassigned = Vec::new();
-        for row in &table.body.lanes {
-            let (lane, harness) = match row {
-                types::LaneRow::ModelLane(row) => (&row.lane.name, Some(&row.kit.harness)),
-                types::LaneRow::PersonLane(row) => {
-                    (&row.lane.name, row.kit.as_ref().map(|kit| &kit.harness))
-                }
-                types::LaneRow::ScriptLane(row) => {
-                    (&row.lane.name, row.kit.as_ref().map(|kit| &kit.harness))
-                }
-            };
-            let Some(harness) = harness else {
-                continue;
-            };
-            let profile = self.lane(lane).and_then(|config| config.profile.as_deref());
-            match Account::for_harness(harness, profile) {
+        for (lane, account) in self.accounts(table) {
+            match account {
                 Ok(account) => {
                     accounts.insert(account.to_string());
                 }
@@ -1218,6 +1246,10 @@ fn launch_worker(
     }
     Ok(worker)
 }
+
+// Only debug builds can shorten the retry window on a persistent 503.
+#[cfg(all(test, debug_assertions))]
+mod long_holds;
 
 #[cfg(test)]
 mod tests {
