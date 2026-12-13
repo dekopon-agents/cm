@@ -525,7 +525,7 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 
 pub async fn claim(ctx: &Ctx, mut args: ClaimArgs) -> Result<(), Error> {
     if same(args.lane.as_str(), worktree::MERGE) {
-        return Err(merge_in_work());
+        return Err(Error::MergeNeedsLoop);
     }
     let launch = Launch::resolve(args.launch.take())?;
     let taken = take(ctx, &args, &launch, Take::Claim, None, None, &[]).await?;
@@ -824,7 +824,8 @@ impl ClaimRequest<'_> {
     ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
         let (reply, fallback_tip) = match self.send(None).await {
             Err(Error::Refused(types::Problem::Plain(problem)))
-                if problem.code == types::ProblemPlainCode::NoBase =>
+                if problem.code == types::ProblemPlainCode::NoBase
+                    && !same(self.lane.as_str(), worktree::MERGE) =>
             {
                 // The refusal wrote nothing. Keep the launch and retry with a client base.
                 eprintln!(
@@ -1154,7 +1155,8 @@ async fn take(
         })();
         let mut prepare = |direct_base| -> Result<(), Error> {
             if !already_laid {
-                merge_tip = worktree::check_out(dir, &file, pending, manual, direct_base, attempt_roots)?;
+                merge_tip =
+                    worktree::check_out(dir, &file, pending, manual, direct_base, attempt_roots)?;
                 if pending {
                     args.reap
                         .iter()
@@ -1381,7 +1383,7 @@ fn worked(
     public(summary)?;
     let place = file.place()?;
     let merge = match &place {
-        Place::Merge(_, accepted) => Some((accepted, merge_tip.ok_or_else(merge_in_work)?)),
+        Place::Merge(_, accepted) => Some((accepted, merge_tip.ok_or(Error::MergeNeedsLoop)?)),
         _ => None,
     };
     let branch = match &place {
@@ -1668,16 +1670,12 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
     if same(held.lane().as_str(), worktree::MERGE) {
-        return Err(merge_in_work());
+        return Err(Error::MergeNeedsLoop);
     }
     match prepared(&held, &args, usage, None) {
         Ok(ready) => ctx.answer(&sent(&held, ready, &args, Error::retried).await?),
         Err(Pushing::Stop(error) | Pushing::Unsure { said: error, .. }) => Err(error),
     }
-}
-
-fn merge_in_work() -> Error {
-    Error::Input("a merge submission needs the starting tip from this run of cm work".to_owned())
 }
 
 #[derive(clap::Args)]
@@ -2147,14 +2145,22 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let mut worker = args.worker.ok_or_else(|| {
         Error::Input("give --lane to work a card, or --resend with --worktree".to_owned())
     })?;
+    let loop_worker = worker.launch.as_ref().is_some_and(|launch| {
+        std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.as_str())
+    });
+    let merge = same(worker.lane.as_str(), worktree::MERGE);
+    if merge && (!loop_worker || worker.clone_origins.is_none() || worker.direct) {
+        return Err(Error::MergeNeedsLoop);
+    }
     if worker.launch.is_none() && !worker.command.is_empty() {
         return Err(Error::WorkerCommandNeedsLaunch);
     }
     ctx.epoch()?;
     let launch = Launch::resolve(worker.launch.take())?;
     let checkout = Checkout::find(args.worktree)?;
-    let loop_worker =
-        std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.id().as_str());
+    if merge && !matches!(checkout, Checkout::Missing(_)) {
+        return Err(Error::Input("merge work needs a new clone".to_owned()));
+    }
     let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker)?;
     if let Launch::New(_) = launch
         && let Some(card) = &worker.card
@@ -2207,14 +2213,13 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     if !matches!(taken.reply, Some(types::ClaimReply::Claimed(_))) {
         return Ok(());
     }
-    let merge_tip = taken.merge_tip;
+    let Taken { merge_tip, .. } = taken;
     let file = ClaimFile::held(dir, launch.id())?;
     let lease_until = file.lease_until;
     let kind = file.card_kind;
-    let note = worker
-        .start_note
-        .zip(claim.card)
-        .filter(|(_, card)| merge_tip.is_none() && kind == CardKind::Work && same(&file.card, card.as_str()));
+    let note = worker.start_note.zip(claim.card).filter(|(_, card)| {
+        merge_tip.is_none() && kind == CardKind::Work && same(&file.card, card.as_str())
+    });
     let held = Held::Worktree {
         dir: dir.clone(),
         file: Box::new(file),
@@ -2237,7 +2242,15 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         launch,
     );
     trace
-        .result(report_worker(ctx, &held, dir, kind, ran, &trace, merge_tip.as_ref()))
+        .result(report_worker(
+            ctx,
+            &held,
+            dir,
+            kind,
+            ran,
+            &trace,
+            merge_tip.as_ref(),
+        ))
         .await
 }
 

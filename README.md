@@ -142,10 +142,18 @@ to a different origin after the base retry also gets a setup release. If Git lea
 new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
 `cm work --resend --worktree <clone>`, even if Git failed to check out files.
 
-Omit `[repositories]` to clone the lane's origin before claiming with its main tip. Workers
-fetch and push through the origin they cloned. Each worker uses an independent clone at
-`<worktrees>/<launch>` and appends output to `<logs>/<launch>.log`.
-For a work card on a branch, the next attempt starts in its own clone with the commits
+Only `cm run --loop` starts merge work. Settings with `[lanes.merge]` require
+`[repositories]` so the worker can claim before cloning. When a ship gate reports
+`conflict`, the merge worker checks out the accepted head from origin in a fresh clone.
+It can resume at a later branch tip if the first commit after the accepted head on the
+first-parent line merges main into it. The worker submits to the existing pull request
+only if the branch still points to its starting tip. Merge clones never supply or
+inherit work from other attempts.
+
+For other lanes, omit `[repositories]` to clone the lane's origin before claiming with
+its main tip. Workers fetch and push through the origin they cloned. Each worker uses
+an independent clone at `<worktrees>/<launch>` and appends output to `<logs>/<launch>.log`.
+For ordinary work on a branch, the next attempt starts in its own clone with the commits
 on that branch from the newest matching earlier clone. If the earlier clone has that
 branch checked out and no merge in progress, `cm` commits its pending changes in the
 new clone before the worker starts. If no matching clone remains, the retry starts from

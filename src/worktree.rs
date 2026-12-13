@@ -481,6 +481,7 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// stashed under a name holding the ended claim's card, so none is carried into this card's
 /// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
 /// the claim back, and the folder waits for a person to clean it.
+/// A merge gets a fresh clone and returns the origin tip to guard its push.
 pub fn check_out(
     dir: &Path,
     file: &ClaimFile,
@@ -501,42 +502,7 @@ pub fn check_out(
         }
         None => file.place()?,
     };
-    if pending {
-        let commit = match &place {
-            // Populate the empty checkout before looking for an existing branch.
-            Place::Branch(target) if target.base.is_none() => file.tip.clone(),
-            Place::Branch(target) => based(target)?,
-            Place::Merge(_, accepted) => accepted.clone(),
-            Place::Detached { commit, .. } => commit.clone(),
-        };
-        fetched(dir, &commit)?;
-        detach(dir, &commit, false)?;
-        if matches!(place, Place::Detached { .. }) {
-            return Ok(None);
-        }
-    }
-    if let Place::Branch(target) = &place {
-        retry::keep(dir, file, target, attempt_roots)?;
-    }
-    let scratch = matches!(place, Place::Detached { scratch: true, .. });
-    for (mark, is_ref, _, end) in IN_PROGRESS {
-        if !scratch && marked(dir, mark, *is_ref)?.is_some() {
-            git(dir, &end.split(' ').collect::<Vec<_>>())?;
-        }
-    }
-    let here = match &place {
-        Place::Branch(target) => git(dir, &["branch", "--show-current"])? == target.branch,
-        Place::Merge(..) => false,
-        Place::Detached { scratch, .. } => *scratch,
-    };
-    if !here {
-        stash_leftovers(dir, file, matches!(place, Place::Merge(..)))?;
-    }
     let target = match place {
-        Place::Detached { commit, scratch } => {
-            detach(dir, &commit, scratch)?;
-            return Ok(None);
-        }
         Place::Merge(target, accepted) => {
             let name = &target.branch;
             let tip = crate::git::remote_tip(dir, name)?;
@@ -545,22 +511,34 @@ pub fn check_out(
                     "origin's {name} is at {tip}, which is neither the accepted head {accepted} nor based on a merge of main into it"
                 )));
             }
-            let local = format!("refs/heads/{name}");
-            if holds(dir, &["show-ref", "--verify", "--quiet", &local])? {
-                let head = crate::git::commit(dir, &local)?;
-                if !crate::git::ancestor(dir, &head, &tip)? {
-                    let backup = format!("{name}-before-{}", file.claim);
-                    git(dir, &["branch", "--", &backup, head.as_str()])?;
-                    eprintln!("cm: kept the previous {name} as {backup}");
-                }
-            }
-            git(dir, &["checkout", "--quiet", "-B", name, tip.as_str()])?;
-            // Origin's ignore rules can reveal files the previous checkout hid.
-            stash_leftovers(dir, file, true)?;
+            git(dir, &["checkout", "--quiet", "-b", name, tip.as_str()])?;
             return Ok(Some(tip));
         }
-        Place::Branch(target) => target,
+        Place::Branch(target) => {
+            if pending {
+                // Populate the empty checkout before looking for an existing branch.
+                let commit = if target.base.is_none() {
+                    file.tip.clone()
+                } else {
+                    based(target)?
+                };
+                fetched(dir, &commit)?;
+                detach(dir, &commit, false)?;
+            }
+            retry::keep(dir, file, target, attempt_roots)?;
+            target
+        }
+        Place::Detached { commit, scratch } => {
+            if pending {
+                fetched(dir, &commit)?;
+            } else if !scratch {
+                finish_previous(dir, file, None)?;
+            }
+            detach(dir, &commit, scratch && !pending)?;
+            return Ok(None);
+        }
     };
+    let here = finish_previous(dir, file, Some(&target.branch))?;
     let name = target.branch.as_str();
     let remote = crate::git::remote_has(dir, name)?;
     if let (Some(pull), false) = (target.pull, remote) {
@@ -610,30 +588,40 @@ pub fn check_out(
     Ok(None)
 }
 
-fn stash_leftovers(dir: &Path, file: &ClaimFile, merge: bool) -> Result<(), Error> {
-    if !dirty(dir)? {
-        return Ok(());
+/// End previous operations. Stash changes only when switching branches or detaching.
+/// A scratch checkout and a fresh merge clone never need this step.
+fn finish_previous(dir: &Path, file: &ClaimFile, branch: Option<&str>) -> Result<bool, Error> {
+    for (mark, is_ref, _, end) in IN_PROGRESS {
+        if marked(dir, mark, *is_ref)?.is_some() {
+            git(dir, &end.split(' ').collect::<Vec<_>>())?;
+        }
     }
-    let ended = ClaimFile::read(dir).map_or("no claim cm recorded".to_owned(), |f| {
-        format!("card {}", f.card)
-    });
-    let name = format!("cm: left by {ended}, put aside for claim {}", file.claim);
-    let stash = ["stash", "push", "--include-untracked", "-m", &name];
-    let status = ["status", "--porcelain", "--untracked-files=all"];
-    git(dir, &stash)?;
-    let mut left = git(dir, &status)?;
-    if merge && !left.is_empty() {
-        // Stashing a local edit to .gitignore can reveal more untracked files.
-        git(dir, &stash)?;
-        left = git(dir, &status)?;
+    let here = match branch {
+        Some(name) => git(dir, &["branch", "--show-current"])? == name,
+        None => false,
+    };
+    if !here && dirty(dir)? {
+        let ended = match ClaimFile::read(dir) {
+            Ok(previous) => format!("card {}", previous.card),
+            Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => {
+                "no claim cm recorded".to_owned()
+            }
+            Err(error) => {
+                eprintln!("cm: reading the earlier claim for the stash: {error}");
+                "no claim cm recorded".to_owned()
+            }
+        };
+        let name = format!("cm: left by {ended}, put aside for claim {}", file.claim);
+        git(dir, &["stash", "push", "--include-untracked", "-m", &name])?;
+        let left = git(dir, &["status", "--porcelain", "--untracked-files=all"])?;
+        if !left.is_empty() {
+            return Err(Error::Input(format!(
+                "Git still shows {} after the stash `{name}` (a repository inside the folder, or files a stashed ignore rule hid): the folder waits for a person to clean it",
+                left.replace('\n', ", ")
+            )));
+        }
     }
-    if !left.is_empty() {
-        return Err(Error::Input(format!(
-            "Git still shows {} after the stash `{name}` (a repository inside the folder, or files a stashed ignore rule hid): the folder waits for a person to clean it",
-            left.replace('\n', ", ")
-        )));
-    }
-    Ok(())
+    Ok(here)
 }
 
 /// The first step beyond the accepted head must merge main into it. Follow only first
@@ -664,7 +652,9 @@ pub(crate) fn merge_history(
                 command: "git rev-list".to_owned(),
                 why,
             })?;
-            crate::git::ancestor(dir, &second, main)
+            // A common ancestor adds nothing from main, even in a two-parent commit.
+            Ok(crate::git::ancestor(dir, &second, main)?
+                && !crate::git::ancestor(dir, &second, accepted)?)
         }
         _ => Ok(false),
     }
