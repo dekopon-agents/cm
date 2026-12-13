@@ -43,15 +43,20 @@ This also works on a lane without a kit. cm skips the gauge and leaves
 branch, it starts that branch at the fetched tip of `origin/main`.
 
 Harnesses read the packet from stdin.
-For direct Codex commands, cm recognizes `exec` after global options such as `-a never`.
+For direct Codex commands, cm recognizes `exec` and its alias `e` after global options
+such as `-a never`.
 By default it adds `--output-last-message .cm/result.json` and supplies
 `.cm/result.schema.json` unless the command already specifies a schema.
 
 If you set `-o` or `--output-last-message`, cm keeps your options and uses the named file
 only if Codex wrote it during this run and the worker left no `.cm/result.json`.
-Relative paths start in the worker's checkout. To keep the message out of the submission,
-cm removes a new output file in the checkout or restores its previous contents. Files
-outside the checkout or under `.cm/` stay in place. Wrappers still provide `.cm/result.json` directly.
+Relative paths start in the worker's checkout. cm creates missing output directories.
+Workers with explicit last-message files in the same directory take turns so one claim
+cannot report another's result. Use separate directories for parallel workers.
+
+cm removes a new output file in the checkout or restores its previous contents before
+submission, including when a retry picks up interrupted work. Files outside the checkout
+or under `.cm/` stay in place. Wrappers still provide `.cm/result.json` directly.
 
 ## Runner
 

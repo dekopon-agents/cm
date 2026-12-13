@@ -74,7 +74,7 @@ pub fn ran(
     if let Some(profile) = profile {
         command.env("CLAUDE_CONFIG_DIR", profile);
     }
-    let (args, last_message) = codex::prepare(dir, &mut command, args)?;
+    let (args, last_message) = codex::prepare(dir, &mut command, args, lease_until)?;
     trace.harness_child(&mut command, args, launch);
     let mut watch = Command::new("/bin/sh")
         .args(["-c", WATCH])

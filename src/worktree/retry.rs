@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+use super::message::Backup;
 use super::{ClaimFile, INDEX_ENTRIES, MergeState, OperationCheck, check_index, check_operations};
 use crate::api::types::{CardKind, Target};
 use crate::error::Error;
@@ -93,7 +94,11 @@ pub(super) fn keep(
 enum Snapshot {
     Missing,
     Commits(Oid),
-    Tree { tip: Oid, tree: Oid },
+    Tree {
+        tip: Oid,
+        tree: Oid,
+        backup: Option<Backup>,
+    },
 }
 
 fn transfer(dir: &Path, old: &Path, branch: &str) -> Result<(), Error> {
@@ -121,9 +126,13 @@ fn transfer(dir: &Path, old: &Path, branch: &str) -> Result<(), Error> {
         match snapshot {
             Snapshot::Missing => Ok(()),
             Snapshot::Commits(tip) => checkout(dir, branch, &tip),
-            Snapshot::Tree { tip, tree } => {
+            Snapshot::Tree { tip, tree, backup } => {
                 checkout(dir, branch, &tip)?;
-                git::git(dir, &["read-tree", "-m", "-u", "HEAD", tree.as_str()]).map(drop)
+                git::git(dir, &["read-tree", "-m", "-u", "HEAD", tree.as_str()])?;
+                if let Some(backup) = backup {
+                    backup.restore(dir)?;
+                }
+                Ok(())
             }
         }
     })();
@@ -178,19 +187,26 @@ fn capture(dir: &Path, old: &Path, branch: &str, scratch: &Path) -> Result<Snaps
     let entries = run_bytes(snapshot.clone().args(INDEX_ENTRIES), "ls-files", dir, None)?;
     check_index(old, &entries)?;
     fetch_missing(dir, old, &snapshot, fetch)?;
-    stage(dir, old, &index)?;
-    // The copied index can already contain force-added claim files.
-    run(
-        snapshot
-            .clone()
-            .args(["reset", "--quiet", tip.as_str(), "--", ".cm"]),
+    let backup = Backup::read(old)?;
+    stage(dir, old, &index, backup.as_ref())?;
+    // Neither claim files nor an interrupted last message belong in the
+    // snapshot, even if the worker had already added them to the old index.
+    let mut reset = snapshot.clone();
+    reset.args([
+        "--literal-pathspecs",
         "reset",
-        dir,
-        None,
-    )?;
+        "--quiet",
+        tip.as_str(),
+        "--",
+        ".cm",
+    ]);
+    if let Some(file) = &backup {
+        reset.arg(&file.path);
+    }
+    run(&reset, "reset", dir, None)?;
     let tree = run(snapshot.arg("write-tree"), "write-tree", dir, None)?;
     let tree = Oid::parse(tree.trim_end()).map_err(Error::Input)?;
-    Ok(Snapshot::Tree { tip, tree })
+    Ok(Snapshot::Tree { tip, tree, backup })
 }
 
 fn checkout(dir: &Path, branch: &str, tip: &Oid) -> Result<(), Error> {
@@ -234,30 +250,31 @@ fn copy_index(git_dir: &Path, scratch: &Path) -> Result<PathBuf, Error> {
 /// Only `add` reads working files. The old common directory supplies config
 /// and ignore rules. The new Git directory keeps split-index lookups away
 /// from the original, and the explicit object directory takes all writes.
-fn stage(dir: &Path, old: &Path, index: &Path) -> Result<(), Error> {
+fn stage(dir: &Path, old: &Path, index: &Path, backup: Option<&Backup>) -> Result<(), Error> {
     // A literal .cm pathspec makes add reject the ignored directory even
     // when the pathspec is an exclusion. Match it as a glob instead.
-    run(
-        git::command(old)?
-            .env("GIT_DIR", dir.join(".git"))
-            .env("GIT_COMMON_DIR", old.join(".git"))
-            .env("GIT_WORK_TREE", old)
-            .env("GIT_INDEX_FILE", index)
-            .env("GIT_OBJECT_DIRECTORY", dir.join(".git/objects"))
-            .args([
-                "-c",
-                "core.splitIndex=false",
-                "add",
-                "--all",
-                "--",
-                ".",
-                ":(top,exclude,glob)[.]cm/**",
-            ]),
-        "add",
-        old,
-        None,
-    )
-    .map(drop)
+    let mut add = git::command(old)?;
+    add.env("GIT_DIR", dir.join(".git"))
+        .env("GIT_COMMON_DIR", old.join(".git"))
+        .env("GIT_WORK_TREE", old)
+        .env("GIT_INDEX_FILE", index)
+        .env("GIT_OBJECT_DIRECTORY", dir.join(".git/objects"))
+        .args([
+            "-c",
+            "core.splitIndex=false",
+            "add",
+            "--all",
+            "--",
+            ".",
+            ":(top,exclude,glob)[.]cm/**",
+        ]);
+    if let Some(file) = backup
+        // An explicit exclusion of an ignored file also makes Git refuse add.
+        && !git::holds(old, &["check-ignore", "-q", "--", &format!("./{}", file.path.display())])?
+    {
+        add.arg(format!(":(top,exclude,literal){}", file.path.display()));
+    }
+    run(&add, "add", old, None).map(drop)
 }
 
 /// Before `add`, bring over staged blobs the branch fetch missed. Git can

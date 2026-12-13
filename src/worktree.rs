@@ -5,6 +5,7 @@
 //! One folder holds one lane's newest claim, in `.cm/claim.json`. A report given a
 //! `--launch` that file was not written for does nothing.
 
+pub(crate) mod message;
 mod retry;
 
 use std::collections::HashSet;
@@ -475,6 +476,7 @@ pub fn check_out(
     direct_base: Option<Oid>,
     attempt_roots: &[PathBuf],
 ) -> Result<(), Error> {
+    message::recover(dir)?;
     let place = match direct_base {
         Some(commit) => {
             if !pending {

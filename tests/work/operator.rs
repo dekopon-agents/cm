@@ -769,6 +769,7 @@ fn codex_last_message_paths_are_relative_to_the_worker_or_absolute() {
         for option in [
             "-o",
             "-o{}",
+            "-o={}",
             "--output-last-message",
             "--output-last-message={}",
         ] {
@@ -791,6 +792,7 @@ fn codex_last_message_paths_are_relative_to_the_worker_or_absolute() {
                 r#"
 case "$2" in
     -o|--output-last-message) output=$3 ;;
+    -o=*) output=${2#-o=} ;;
     -o*) output=${2#-o} ;;
     --output-last-message=*) output=${2#*=} ;;
 esac
@@ -802,6 +804,182 @@ printf '{"ask":"Named result"}' > "$output"
             if absolute {
                 assert!(path.is_file());
             }
+        }
+    }
+}
+
+#[test]
+fn codex_can_write_in_a_new_output_directory() {
+    let op = Operator::new(false, FILES);
+    let sent = run_codex(
+        &op,
+        &["exec", "-o", "new/last.json", "-"],
+        r#"mkdir -p new
+printf '{"ask":"Nested"}' > "$3""#,
+    );
+    assert_eq!(sent.json()["reason"], "Nested");
+    assert!(!op.work.join("new/last.json").exists());
+}
+
+#[test]
+fn codex_exec_alias_accepts_global_and_output_options() {
+    let op = Operator::new(false, FILES);
+    let sent = run_codex(
+        &op,
+        &["-a", "never", "e", "-o", "e.json", "-"],
+        r#"test "$*" = "-a never e -o e.json -"
+printf '{"ask":"Alias"}' > "$5""#,
+    );
+    assert!(sent.path.ends_with("/asks"), "{:?}", sent.json());
+    assert_eq!(sent.json()["reason"], "Alias");
+}
+
+#[test]
+fn codex_shared_output_cannot_answer_another_claim() {
+    let first = Operator::new(false, FILES);
+    let second = Operator::new(false, FILES);
+    let path = first.path("shared.json");
+    let args = ["exec", "-o", path.to_str().unwrap(), "-"];
+    first.settings(&json!([&["codex"][..], &args].concat()).to_string());
+    tool(
+        &first.path("bin"),
+        "codex",
+        r#"touch "$HOME/running"
+# Wait for the second checkout before testing whether the writers overlap.
+for i in $(seq 1 300); do test -f "$NEXT/.cm/claim.json" && break; sleep 0.1; done
+for i in $(seq 1 100); do test -f "$3" && break; sleep 0.03; done
+exit 1"#,
+    );
+    let api = work_api(first.claim());
+    let child = first
+        .work(&api)
+        .env("NEXT", &second.work)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(30, || first.path("running").exists()));
+    let sent = run_codex(&second, &args, r#"printf '{"ask":"Second"}' > "$3""#);
+    assert_eq!(sent.json()["reason"], "Second");
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests().pop().unwrap();
+    assert!(sent.path.ends_with("/release"), "{:?}", sent.json());
+    assert!(
+        sent.json()["reason"]
+            .as_str()
+            .unwrap()
+            .contains("left no result")
+    );
+}
+
+#[test]
+fn codex_killed_before_collection_restarts_the_same_launch() {
+    interrupted_codex("work", false);
+}
+
+#[test]
+fn codex_killed_before_collection_recovers_before_committing_leftovers() {
+    interrupted_codex("next", false);
+}
+
+#[test]
+fn codex_killed_before_collection_recovers_in_a_fresh_clone() {
+    interrupted_codex("next", true);
+    interrupted_codex("ignored", true);
+}
+
+fn interrupted_codex(launch: &str, fresh: bool) {
+    for existing in [false, true] {
+        let files = [FILES, &[("last.json", "original\n")]].concat();
+        let op = Operator::new(false, if existing { &files } else { FILES });
+        forge(op.dir.path(), OPENS_ONE);
+        tool(
+            &op.path("bin"),
+            "codex",
+            r#"set -eu
+if [ "$IGNORE" = ignored ]; then echo /last.json >> .git/info/exclude; fi
+echo interrupted > src.txt
+printf '{"summary":"First run"}' > "$3"
+touch .cm/written
+exec sleep 30"#,
+        );
+        let first = work_api(op.claim());
+        let mut child = op
+            .work(&first)
+            .env("IGNORE", launch)
+            .args(["--launch", "work", "--worktree"])
+            .arg(&op.work)
+            .args(["--", "codex", "exec", "-o", "last.json", "-"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = wait_for(30, || op.work.join(".cm/written").is_file());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ready, "the harness did not write a message");
+        let mut claim = op.claim();
+        if launch != "work" {
+            claim["claim"] = json!("claim-next");
+            claim["generation"] = json!(2);
+        }
+        let next = work_api(claim);
+        let work = if fresh {
+            op.path("next")
+        } else {
+            op.work.clone()
+        };
+        let mut cmd = op.work(&next);
+        if fresh {
+            cmd.arg("--attempts-in").arg(op.dir.path());
+        }
+        tool(
+            &op.path("bin"),
+            "codex",
+            r#"set -eu
+echo done > other.txt
+printf '{"summary":"Finish"}' > "$3""#,
+        );
+        let out = cmd
+            .args(["--launch", launch, "--worktree"])
+            .arg(&work)
+            .args(["--", "codex", "exec", "-o", "last.json", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let sent = next.requests().pop().unwrap();
+        assert!(sent.path.ends_with("/result"), "{:?}", sent.json());
+        assert_eq!(
+            sh(&work, &["diff", "--name-only", &op.base, "HEAD"]),
+            "other.txt\nsrc.txt"
+        );
+        assert!(
+            sh(
+                &work,
+                &[
+                    "log",
+                    "--format=%s",
+                    &format!("{}..HEAD", op.base),
+                    "--",
+                    "last.json"
+                ]
+            )
+            .is_empty()
+        );
+        if existing {
+            assert_eq!(
+                std::fs::read(work.join("last.json")).unwrap(),
+                b"original\n"
+            );
+        } else {
+            assert!(!work.join("last.json").exists());
+        }
+        if fresh {
+            assert_eq!(
+                std::fs::read_to_string(op.work.join("last.json")).unwrap(),
+                r#"{"summary":"First run"}"#
+            );
         }
     }
 }

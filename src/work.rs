@@ -1156,6 +1156,9 @@ async fn take(
                         .try_for_each(|path| worktree::reapable(dir, path))?;
                 }
                 worktree::lay_out(dir, &file, packet)?;
+            } else if worker {
+                // Replaying a launch skips checkout and its interrupted-output cleanup.
+                worktree::message::recover(dir)?;
             }
             if pending {
                 worktree::finished_checkout(dir)?;

@@ -1,13 +1,14 @@
 //! Command-line defaults and the optional second source of a Codex result.
 
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use crate::error::Error;
-use crate::worktree::{RESULT, SCHEMA};
+use crate::worktree::{RESULT, SCHEMA, message::Backup};
 
 /// Only the first positional argument can be the subcommand. In particular, `exec`
 /// can itself be an option value or a prompt following `--`.
@@ -15,7 +16,7 @@ fn exec(args: &[String]) -> Option<(&[String], &[String])> {
     let mut words = args.iter();
     while let Some(word) = words.next() {
         match word.as_str() {
-            "exec" => return Some(args.split_at(args.len() - words.len())),
+            "exec" | "e" => return Some(args.split_at(args.len() - words.len())),
             "-" | "--" => return None,
             "-a"
             | "--ask-for-approval"
@@ -55,6 +56,7 @@ pub(super) fn prepare<'a>(
     dir: &Path,
     command: &mut Command,
     args: &'a [String],
+    lease_until: Option<u64>,
 ) -> Result<(&'a [String], Option<LastMessage>), Error> {
     if Path::new(command.get_program())
         .file_name()
@@ -74,7 +76,8 @@ pub(super) fn prepare<'a>(
         let path = if matches!(word, "-o" | "--output-last-message") {
             words.next()
         } else if let Some(name) = word
-            .strip_prefix("-o")
+            .strip_prefix("-o=")
+            .or_else(|| word.strip_prefix("-o"))
             .or_else(|| word.strip_prefix("--output-last-message="))
         {
             Some(name)
@@ -84,7 +87,7 @@ pub(super) fn prepare<'a>(
         };
         let last = match path {
             Some(name) if Path::new(name) != Path::new(RESULT) => {
-                LastMessage::before(dir, dir.join(name))?
+                LastMessage::before(dir, &dir.join(name), lease_until)?
             }
             _ => None,
         };
@@ -99,13 +102,9 @@ pub(super) fn prepare<'a>(
 
 pub(super) struct LastMessage {
     path: PathBuf,
-    before: Option<Previous>,
-}
-
-struct Previous {
-    metadata: fs::Metadata,
-    // Only worktree files could be swept into the submission by git add --all.
-    original: Option<Vec<u8>>,
+    before: Option<fs::Metadata>,
+    backup: Option<Backup>,
+    _lock: File,
 }
 
 fn metadata(path: &Path) -> Result<Option<fs::Metadata>, Error> {
@@ -116,65 +115,55 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>, Error> {
     }
 }
 
-fn in_checkout(dir: &Path, path: &Path) -> Result<bool, Error> {
-    let root = dir.canonicalize().map_err(|e| Error::io(dir, e))?;
-    let path = path.canonicalize().map_err(|e| Error::io(path, e))?;
-    Ok(path
-        .strip_prefix(root)
-        .is_ok_and(|p| !p.starts_with(".cm") && !p.starts_with(".git")))
-}
-
 impl LastMessage {
-    fn before(dir: &Path, path: PathBuf) -> Result<Option<Self>, Error> {
-        let before = match metadata(&path)? {
-            None => None,
-            Some(meta) if meta.is_file() => {
-                let original = in_checkout(dir, &path)?
-                    .then(|| fs::read(&path).map_err(|e| Error::io(&path, e)))
-                    .transpose()?;
-                Some(Previous {
-                    metadata: meta,
-                    original,
-                })
-            }
-            // A device, pipe or symlink is not a regular output file.
-            Some(_) => return Ok(None),
-        };
-        Ok(Some(Self { path, before }))
-    }
-
-    /// Read only a new or rewritten message. Restore the checkout even when the
-    /// worker wrote its own result, so neither output becomes part of its patch.
-    pub(super) fn collect(self, dir: &Path, needed: bool) -> Result<Option<Vec<u8>>, Error> {
-        let Self { path, before } = self;
-        let Some(after) = metadata(&path)?.filter(fs::Metadata::is_file) else {
+    fn before(dir: &Path, path: &Path, lease_until: Option<u64>) -> Result<Option<Self>, Error> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Ok(None);
         };
-        let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
-        if let Some(old) = &before
-            && stamp(&old.metadata) == stamp(&after)
-        {
-            return Ok(None);
-        }
-        let message = needed
-            .then(|| fs::read(&path).map_err(|e| Error::io(&path, e)))
-            .transpose()?;
-        if in_checkout(dir, &path)? {
-            match before {
-                None => fs::remove_file(&path),
-                Some(Previous {
-                    original: Some(bytes),
-                    ..
-                }) => fs::write(&path, bytes),
-                Some(_) => {
-                    return Err(Error::Input(format!(
-                        "{} moved into the checkout",
-                        path.display()
-                    )));
+        // Lock the directory, since the file can be absent or replaced by rename.
+        // Hold through collection so another claim cannot supply this one's result.
+        fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        let parent = parent.canonicalize().map_err(|e| Error::io(parent, e))?;
+        let lock = File::open(&parent).map_err(|e| Error::io(&parent, e))?;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::Error(e)) => return Err(Error::io(&parent, e)),
+                Err(TryLockError::WouldBlock) => {
+                    if lease_until.is_some_and(|end| crate::tokens::now() + super::LEFT >= end) {
+                        return Err(Error::Input(format!(
+                            "lease cutoff waiting for {}",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
-            .map_err(|e| Error::io(&path, e))?;
         }
-        Ok(message)
+        let path = parent.join(name);
+        let before = metadata(&path)?;
+        if before.as_ref().is_some_and(|meta| !meta.is_file()) {
+            return Ok(None);
+        }
+        let backup = Backup::save(dir, &path, before.as_ref())?;
+        Ok(Some(Self {
+            path,
+            before,
+            backup,
+            _lock: lock,
+        }))
+    }
+
+    pub(super) fn collect(self, dir: &Path, needed: bool) -> Result<Option<Vec<u8>>, Error> {
+        let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        let after = metadata(&self.path)?;
+        let changed = self.before.as_ref().map(stamp) != after.as_ref().map(stamp);
+        let message = (needed && changed && after.is_some_and(|m| m.is_file()))
+            .then(|| fs::read(&self.path).map_err(|e| Error::io(&self.path, e)))
+            .transpose();
+        if let Some(backup) = self.backup {
+            backup.finish(dir, changed)?;
+        }
+        message
     }
 }
