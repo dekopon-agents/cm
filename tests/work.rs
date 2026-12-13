@@ -2783,6 +2783,7 @@ printf '{{"verdict":"fix","findings":[{{"row":"r1","text":"later"}}],"blocked":n
 /// Checkout can take longer than the behaviour we're timing. Wait for the
 /// worker's first write, or fail if cm exits before it gets there.
 fn wait_for_worker(cm: &mut std::process::Child, marker: &Path) -> String {
+    let start = std::time::Instant::now();
     loop {
         match std::fs::read_to_string(marker) {
             Ok(text) if text.ends_with('\n') => return text,
@@ -2792,6 +2793,11 @@ fn wait_for_worker(cm: &mut std::process::Child, marker: &Path) -> String {
         }
         if let Some(status) = cm.try_wait().unwrap() {
             panic!("cm exited ({status}) before the worker wrote {marker:?}");
+        }
+        if start.elapsed().as_secs() >= 180 {
+            cm.kill().unwrap();
+            cm.wait().unwrap();
+            panic!("worker never wrote {marker:?}");
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

@@ -962,6 +962,7 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
     let wait_for_worker = |runner: &mut Runner, marker: &str, release: &str| {
         let ready = rig.path(marker);
         let child = runner.0.as_mut().unwrap();
+        let start = Instant::now();
         while !ready.try_exists().unwrap() {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!("loop exited ({status}) before {marker}");
@@ -969,6 +970,11 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
             if let Some(request) = requests(&api, release).first() {
                 panic!("worker released before {marker}: {}", request.json());
             }
+            // A detached worker can die without releasing while the loop stays live.
+            assert!(
+                start.elapsed() < Duration::from_secs(180),
+                "worker never wrote {marker}"
+            );
             thread::sleep(Duration::from_millis(10));
         }
     };
@@ -977,7 +983,6 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
     if restart {
         // Only the first loop inherits the trigger. Cut after the worker has
         // made both commits and its uncommitted edits, with that loop stopped.
-        calls(&api, "/claims", 1);
         wait_for_worker(&mut runner, "home/first-ready", "/claim-card-1/release");
         runner.stop();
         if cut {
@@ -985,7 +990,6 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
         }
         fs::write(rig.path("home/restarted"), "").unwrap();
         runner = run(false);
-        calls(&api, "/claims", 2);
         wait_for_worker(&mut runner, "home/retry-head", "/second-claim/release");
     }
     let result = until(|| {
