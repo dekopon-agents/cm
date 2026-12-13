@@ -84,6 +84,8 @@ pub struct RunArgs {
     ///
     /// Set `ceiling` under `[lanes.<name>]` to limit wasted starts per hour (default: 6).
     ///
+    /// Set `spend_limit_usd` under `[run]` to hold all starts at that amount until `cm spend reset`.
+    ///
     /// Set checkout and logs under [lanes.ship] to launch the ship script independently.
     ///
     /// To allow starts past a weekly ceiling until the reset, set
