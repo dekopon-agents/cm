@@ -103,11 +103,14 @@ worker and verdict or release spans. They carry `cm.lane` and, for model workers
 When a harness reports token usage, `cm.worker` records its input, cached input and output
 token counts.
 
-The runner hands the same trace context to headless Claude Code and Codex. Claude uses
-the runner's OTLP settings and `OTEL_RESOURCE_ATTRIBUTES`. Codex receives the same
-settings and uses the runner's collector by default. If its configuration sets
-`otel.trace_exporter` or `otel.headers_helper`, Codex keeps its own exporter settings
-and credentials. Configure both exporters to send to the same collector to query
-all spans together. The runner also passes the launch identifiers as Codex span
-attributes and turns off prompt logging and OTLP log export. Packets go to the worker
-on standard input. cm's HTTP exporter requires the collector's final URL.
+The runner passes the same trace context and launch attributes to headless Claude Code
+and Codex. Claude receives the runner's OTLP settings and `OTEL_RESOURCE_ATTRIBUTES`.
+On machines with managed Claude settings, those settings take precedence over the
+collector cm passes.
+
+Codex joins the trace at the collector only when its own `otel.trace_exporter` points
+there. Configure the headers and TLS settings for that destination in Codex. cm never
+reads Codex configuration or passes the runner's `OTEL_EXPORTER_OTLP_*` settings to Codex.
+
+The runner turns off prompt logging and OTLP log export. Packets go to the worker on
+standard input. Use the final collector URL because cm's HTTP exporter follows no redirects.

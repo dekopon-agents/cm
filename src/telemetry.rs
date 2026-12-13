@@ -1,11 +1,8 @@
 //! Opt-in traces. Span attributes come from lifecycle identifiers and outcomes, never
 //! from packets, command lines, report bodies or error messages.
 
-mod codex;
-
 use std::env;
 use std::future::Future;
-use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
@@ -209,7 +206,6 @@ impl Target {
 
 struct Tracing {
     tracer: SdkTracer,
-    target: Target,
 }
 
 struct Export {
@@ -245,10 +241,7 @@ fn tracing() -> Result<Option<(Tracing, Export)>, ConfigError> {
         }
     };
     let tracer = provider.tracer("cm");
-    Ok(Some((
-        Tracing { tracer, target },
-        Export { runtime, provider },
-    )))
+    Ok(Some((Tracing { tracer }, Export { runtime, provider })))
 }
 
 pub async fn run<T>(future: impl Future<Output = T>) -> T {
@@ -443,20 +436,27 @@ impl Span {
         result
     }
 
-    pub fn harness_child(
-        &self,
-        command: &mut Command,
-        dir: &Path,
-        args: &[String],
-        launch: Launch<'_>,
-    ) {
+    pub fn harness_child(&self, command: &mut Command, args: &[String], launch: Launch<'_>) {
+        command.env_remove(ACCOUNT);
+        // Only Claude receives the runner's collector. Codex merges exporter
+        // overrides with its own credentials, and SDK fallbacks can apply even
+        // when cm tracing is disabled or its configuration was rejected.
+        let claude = launch
+            .account
+            .is_some_and(|name| name.starts_with("claude:"));
+        if !claude {
+            command.env_remove("OTEL_TRACES_EXPORTER");
+            for (key, _) in env::vars_os() {
+                if key.as_encoded_bytes().starts_with(b"OTEL_EXPORTER_OTLP_") {
+                    command.env_remove(key);
+                }
+            }
+        }
         if let Some(context) = &self.0
-            && let Some(tracing) = context.get::<Tracing>()
             && let Some(account) = launch.account
         {
             inject(context, command);
             command
-                .env_remove(ACCOUNT)
                 .env(RESOURCE_ATTRIBUTES, launch.resource_attributes())
                 .env("OTEL_LOGS_EXPORTER", "none")
                 .env("OTEL_METRICS_EXPORTER", "none")
@@ -465,7 +465,7 @@ impl Span {
                 .env("OTEL_LOG_TOOL_DETAILS", "0")
                 .env("OTEL_LOG_TOOL_CONTENT", "0")
                 .env("OTEL_LOG_RAW_API_BODIES", "0");
-            if account.starts_with("claude:") {
+            if claude {
                 command
                     .env("OTEL_TRACES_EXPORTER", "otlp")
                     .env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
@@ -483,9 +483,6 @@ impl Span {
                     .position(|arg| matches!(arg.as_str(), "-" | "--"));
                 let (before, after) = args.split_at(offset.unwrap_or(args.len()));
                 command.args(before);
-                if let Some(exporter) = codex::configure(command, dir, before, &tracing.target) {
-                    command.args(["-c", &exporter]);
-                }
                 command.args([
                     "-c",
                     &format!("otel.span_attributes={attributes}"),
@@ -509,9 +506,10 @@ pub fn runner_child(command: &mut Command, launch: Launch<'_>) {
     if context.get::<Tracing>().is_some() {
         inject(&context, command);
         command.env(RESOURCE_ATTRIBUTES, launch.resource_attributes());
-        if let Some(account) = launch.account {
-            command.env(ACCOUNT, account);
-        }
+    }
+    // cm work also needs the account to isolate the harness without a span.
+    if let Some(account) = launch.account {
+        command.env(ACCOUNT, account);
     }
 }
 

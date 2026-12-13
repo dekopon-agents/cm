@@ -593,6 +593,7 @@ async fn run_main() -> ExitCode {
         Command::Run(_)
             | Command::Work(_)
             | Command::Claim(_)
+            | Command::Answer(_)
             | Command::Start { .. }
             | Command::Release(_)
             | Command::Verdict(_)

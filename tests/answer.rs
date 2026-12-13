@@ -31,7 +31,7 @@ fn tokens() -> tempfile::TempDir {
 }
 
 fn command(api: &StandIn, tokens: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cm"));
+    let mut cmd = common::cm_command();
     cmd.env("CM_API", &api.url)
         .env("CM_TOKEN_DIR", tokens)
         .env("CM_PATIENCE_SECONDS", "0")
@@ -389,13 +389,39 @@ fn releases_a_claim_for_the_wrong_card_without_writing_an_answer() {
         RELEASE => written(RELEASE, "other"),
         _ => standard(req, &view(BUG, "bug")),
     });
-    let out = answer(&api, tokens.path(), BUG, "resume", &["--summary", "Answer"]);
+    let otlp = common::telemetry::collector();
+    let out = command(&api, tokens.path())
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+        .args([
+            "--card",
+            BUG,
+            "resume",
+            "--commit",
+            COMMIT,
+            "--summary",
+            "Answer",
+        ])
+        .output()
+        .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     let sent = conversation(&api, tokens.path(), BUG, &[START, CLAIM, RELEASE]);
     new_claim(&sent, BUG, &out);
     let why = sent[3].json()["reason"].as_str().unwrap().to_owned();
     assert!(why.contains(BUG) && why.contains("other"), "{why}");
     assert!(text(&out).1.contains("released"), "{:?}", text(&out));
+
+    use common::telemetry::{attribute, named, spans};
+    let all = spans(&otlp, "/v1/traces", "Answer");
+    for name in ["cm.start", "cm.claim", "cm.release"] {
+        let span = named(&all, name);
+        assert_eq!(
+            attribute(span, "cm.launch_id")["stringValue"],
+            sent[1].json()["launch"]
+        );
+        assert_eq!(attribute(span, "cm.card")["stringValue"], "other");
+        assert_eq!(attribute(span, "cm.lane")["stringValue"], "owner");
+    }
 }
 
 #[test]
