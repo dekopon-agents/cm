@@ -199,6 +199,11 @@ impl Pass<'_> {
         self.setups.print_holds(self.printed);
     }
 
+    fn refresh_starts(&mut self, lane: &str) -> Starts {
+        self.refresh_outcomes();
+        self.setups.starts(self.history, lane, self.began)
+    }
+
     pub(super) async fn work(
         &mut self,
         ctx: &Ctx,
@@ -393,15 +398,10 @@ impl Pass<'_> {
                 if self.interrupt.wait(Duration::ZERO).await {
                     return in_flight;
                 }
-                // This is the final setup hold check for this card, before we
-                // draw a launch ID. Once it passes, the start is in flight.
-                // A third failure recorded later holds the lane's next card.
-                self.refresh_outcomes();
-                let retry = match self.setups.starts(self.history, lane, self.began) {
-                    Starts::Open => false,
-                    Starts::Hold => break,
-                    Starts::Retry => true,
-                };
+                let mut setup = self.refresh_starts(lane);
+                if matches!(setup, Starts::Hold) {
+                    break;
+                }
                 let launch = match Id::random() {
                     Ok(launch) => launch,
                     Err(error) => {
@@ -426,31 +426,37 @@ impl Pass<'_> {
                     }),
                 );
                 trace.requested_card(card);
-                let started =
-                    trace
-                        .result(async {
-                            let confirmed =
-                                confirm_start(epoch, lane, &launch, &mut plan.budget, |now| {
-                                    match gauge.permission(account, until, now) {
-                                        Permission::Start => true,
-                                        Permission::PushThrough(until) => {
-                                            pushed_through = Some(until);
-                                            true
-                                        }
-                                        Permission::Hold => false,
-                                    }
-                                })
-                                .await?;
-                            if !confirmed {
-                                trace.outcome("authorization_expired");
-                                return Ok(None);
+                let started = trace
+                    .result(async {
+                        let authorize = || {
+                            setup = self.refresh_starts(lane);
+                            if matches!(setup, Starts::Hold) {
+                                trace.outcome("setup_held");
+                                return None;
                             }
-                            in_flight.insert(card.as_str());
-                            self.history.confirm(lane, &launch, ready.logs);
-                            launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
-                                .map(Some)
-                        })
-                        .await;
+                            let now = tokens::now();
+                            match gauge.permission(account, until, now) {
+                                Permission::Start => Some(now),
+                                Permission::PushThrough(until) => {
+                                    pushed_through = Some(until);
+                                    Some(now)
+                                }
+                                Permission::Hold => {
+                                    trace.outcome("authorization_expired");
+                                    None
+                                }
+                            }
+                        };
+                        if !confirm_start(epoch, lane, &launch, &mut plan.budget, authorize).await?
+                        {
+                            return Ok(None);
+                        }
+                        in_flight.insert(card.as_str());
+                        self.history.confirm(lane, &launch, ready.logs);
+                        launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
+                            .map(Some)
+                    })
+                    .await;
                 if let Some(until) = pushed_through {
                     gauge.announce(account, until);
                 }
@@ -463,7 +469,7 @@ impl Pass<'_> {
                     }
                     Ok(Some(Launch::Worker)) => {
                         self.notices.started(lane);
-                        if retry {
+                        if matches!(setup, Starts::Retry) {
                             break;
                         }
                     }
@@ -1371,29 +1377,27 @@ async fn confirm_start(
     lane: &str,
     launch: &Id,
     budget: &mut Budget,
-    authorize: impl FnOnce(u64) -> bool,
+    authorize: impl FnOnce() -> Option<u64>,
 ) -> Result<bool, Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
     };
     let mut sent_at = None;
     let mut retried = false;
-    let mut authorize = Some(|now| {
-        if !authorize(now) {
-            return false;
-        }
-        sent_at = Some(now);
-        true
+    let mut authorize = Some(|| {
+        sent_at = authorize();
+        sent_at.is_some()
     });
     let attempt = || {
         let run = with(epoch, "run")?;
         let body = &body;
         let authorize = authorize.take();
         Ok(async move {
-            // Client setup reads the token and can cross the boundary. Authorize
-            // the first send here, then retry that same start even past expiry.
+            // Recheck setup holds and the gauge after client setup, just before
+            // the first send. A later failure holds the next start while this
+            // launch keeps its retries.
             if let Some(authorize) = authorize
-                && !authorize(tokens::now())
+                && !authorize()
             {
                 return Ok(None);
             }

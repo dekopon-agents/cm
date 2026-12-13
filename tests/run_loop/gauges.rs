@@ -449,10 +449,37 @@ fn until_passing_during_client_setup_holds_the_first_start() {
     crossing_boundary_during_client_setup(true);
 }
 
-fn crossing_boundary_during_client_setup(until_first: bool) {
+// Install the FIFO before releasing the previous response. The writer can
+// open only once the loop is reading the token for its next start.
+pub(super) fn during_client_setup(rig: &Rig, release: mpsc::Sender<()>, action: impl FnOnce()) {
     use rustix::fs::{Mode, OFlags, open};
     use std::io::Write;
 
+    let token = rig.path("tokens/demo/run.jwt");
+    let saved = token.with_extension("saved");
+    fs::rename(&token, &saved).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&token)
+            .status()
+            .unwrap()
+            .success()
+    );
+    release.send(()).unwrap();
+    let writer = until(
+        || match open(&token, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(writer) => Some(writer),
+            Err(rustix::io::Errno::NXIO) => None,
+            Err(error) => panic!("opening test FIFO: {error}"),
+        },
+    );
+    action();
+    let contents = fs::read(&saved).unwrap();
+    fs::rename(saved, token).unwrap();
+    fs::File::from(writer).write_all(&contents).unwrap();
+}
+
+fn crossing_boundary_during_client_setup(until_first: bool) {
     let rig = Rig::new();
     let api = rig.basic(vec![lane_demand("build", 2)]);
     let (release, held) = mpsc::channel();
@@ -473,34 +500,13 @@ fn crossing_boundary_during_client_setup(until_first: bool) {
     let runner = rig.run(&api, "60");
     calls(&api, EVENTS, 1);
 
-    // Demand has read the run token. Make the next read wait for the test to
-    // supply the token, then restore the file before any later duty reads it.
-    let token = rig.path("tokens/demo/run.jwt");
-    let saved = token.with_extension("saved");
-    fs::rename(&token, &saved).unwrap();
-    assert!(
-        Command::new("mkfifo")
-            .arg(&token)
-            .status()
-            .unwrap()
-            .success()
-    );
-    release.send(()).unwrap();
-    let writer = until(
-        || match open(&token, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
-            Ok(writer) => Some(writer),
-            Err(rustix::io::Errno::NXIO) => None,
-            Err(error) => panic!("opening test FIFO: {error}"),
-        },
-    );
-    assert!(
-        wall_seconds() < boundary,
-        "client setup must start before the boundary"
-    );
-    until_passes(boundary);
-    let contents = fs::read(&saved).unwrap();
-    fs::rename(saved, token).unwrap();
-    fs::File::from(writer).write_all(&contents).unwrap();
+    during_client_setup(&rig, release, || {
+        assert!(
+            wall_seconds() < boundary,
+            "client setup must start before the boundary"
+        );
+        until_passes(boundary);
+    });
 
     calls(&api, "/health", 1);
     let stderr = text(&runner.stop()).1;
