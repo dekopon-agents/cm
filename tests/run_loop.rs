@@ -11,6 +11,8 @@ mod logging;
 mod merge;
 #[path = "run_loop/recovery.rs"]
 mod recovery;
+#[path = "run_loop/reload.rs"]
+mod reload;
 #[path = "run_loop/repositories.rs"]
 mod repositories;
 #[path = "run_loop/reviews.rs"]
@@ -211,11 +213,16 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         command
     }
 
-    fn run_with(&self, mut command: Command, every: &str) -> Runner {
+    fn run_with(&self, command: Command, every: &str) -> Runner {
+        self.run_with_args(command, every, &[])
+    }
+
+    fn run_with_args(&self, mut command: Command, every: &str, extra: &[&str]) -> Runner {
         let child = command
             .args(["run", "--loop", "--every", every, "--key"])
             .arg(&self.key)
             .args(["--lanes", "lanes.toml", "--settings", "settings.toml"])
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2199,6 +2206,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         ([loop_flags.as_slice(), &["--once"]].concat(), "--once"),
         (vec![], "--once"),
         (vec!["--loop"], "--every"),
+        (vec!["--once", "--reload-from", "work"], "--loop"),
     ] {
         let out = rig.cmd(&api).arg("run").args(flags).output().unwrap();
         let stderr = text(&out).1;
@@ -2215,6 +2223,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
     for flag in [
         "--loop",
         "--once",
+        "--reload-from",
         "--every",
         "--key",
         "--lanes",

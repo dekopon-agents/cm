@@ -67,6 +67,10 @@ pub struct RunArgs {
     /// API timings, demand, gauges and why pending starts or capacity prevented a launch.
     #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
     pub(crate) loop_mode: bool,
+    /// Between passes, fast-forward this dedicated cm checkout to a newer origin/main,
+    /// build a locked release and continue as that version. Requires Git and Cargo.
+    #[arg(long, requires = "loop", value_name = "CHECKOUT")]
+    reload_from: Option<PathBuf>,
     /// Seconds between pass starts.
     #[arg(long, requires = "loop", value_parser = clap::value_parser!(u64).range(1..))]
     every: Option<u64>,
@@ -109,7 +113,7 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
                 "--loop requires --every, --key, --lanes and --settings".to_owned(),
             ));
         };
-        return repeat::run(ctx, epoch, every, &key, &lanes, &settings).await;
+        return repeat::run(ctx, epoch, every, &key, &lanes, &settings, args.reload_from).await;
     }
     pass(
         ctx,
