@@ -2280,85 +2280,136 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         Some(path) => path.try_exists().map_err(|error| Error::io(path, error)),
         None => Ok(false),
     };
-    if cancelled()? {
-        trace.outcome("cancelled");
-        return Ok(());
-    }
-    let ran = harness::ran(
-        dir,
-        &plan.command,
-        plan.profile_dir(),
-        lease_until,
-        cancellation.as_deref(),
-        &trace,
-        launch,
-    )
-    .map(|(ran, meter)| {
-        let usage = meter.as_ref().and_then(crate::spend::Meter::api);
-        if let Held::Worktree { file, .. } = &held
-            && let Err(error) = crate::spend::record(file, plan.kit, &plan.command, meter)
-        {
-            eprintln!("cm work: could not record spend: {error}");
-        }
-        (ran, usage)
-    });
-    trace
-        .result(async {
-            // A cancellation during lease grace or output draining also rules
-            // out a report, including a release after a command failure.
-            let ran = if cancelled()? {
-                let (_, usage) = ran?;
-                Ok((Ran::Cancelled, usage))
-            } else {
-                ran
-            };
-            report_worker(ctx, &held, dir, kind, ran, &trace, merge_tip.as_ref()).await
+    let run = || {
+        harness::ran(
+            dir,
+            &plan.command,
+            plan.profile_dir(),
+            lease_until,
+            cancellation.as_deref(),
+            &trace,
+            launch,
+        )
+        .map(|mut run| {
+            let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
+            if let Held::Worktree { file, .. } = &held
+                && let Err(error) =
+                    crate::spend::record(file, plan.kit.clone(), &plan.command, run.meter.take())
+            {
+                eprintln!("cm work: could not record spend: {error}");
+            }
+            (run, usage)
         })
-        .await
+    };
+
+    enum OnRefusal {
+        Retry,
+        Ask,
+    }
+    let mut on_refusal = OnRefusal::Retry;
+    let finish = async {
+        loop {
+            if cancelled()? {
+                trace.outcome("cancelled");
+                return Ok(());
+            }
+            let ran = run();
+            // A cancellation during lease grace or output draining also rules
+            // out a retry or report, including a release after a command failure.
+            let cancelled = cancelled()?;
+            let (mut run, usage) = match ran {
+                Ok(ran) => ran,
+                Err(error) if cancelled => return Err(error),
+                Err(error) => {
+                    trace.outcome("harness_error");
+                    let stop = Error::Input(format!("the worker's command did not run: {error}"));
+                    return stopped(&held, stop, Stop::Work(None)).await;
+                }
+            };
+            if cancelled {
+                run.status = Ran::Cancelled;
+            }
+            if let Some(usage) = &usage {
+                trace.usage(usage);
+            }
+            let ended = match run.status {
+                Ran::Cancelled => {
+                    trace.outcome("cancelled");
+                    eprintln!("cm work: card cancelled, leaving the worktree without reporting");
+                    return Ok(());
+                }
+                Ran::Exited(status) if !status.success() => {
+                    format!("the worker's command failed: {status}")
+                }
+                Ran::Cut { .. } => {
+                    trace.outcome("lease_cutoff");
+                    "the claim's lease had ten minutes left, so cm killed the worker's command"
+                        .to_owned()
+                }
+                Ran::Exited(status) => format!("the worker's command ended with {status}"),
+            };
+            let mut outcome = harness::said(dir, kind);
+            if let Outcome::Release(problem) = &outcome
+                && let Some(kit) = &plan.kit
+                && kit.harness == "codex-exec"
+                && let Some(line) = run.codex_refusal()
+            {
+                if let OnRefusal::Retry = on_refusal {
+                    eprintln!(
+                        "cm work: provider refused and {problem}, retrying once in the same clone"
+                    );
+                    on_refusal = OnRefusal::Ask;
+                    continue;
+                }
+                outcome = refusal_ask(dir, kit, line);
+            }
+            if matches!(run.status, Ran::Exited(status) if !status.success()) {
+                trace.outcome("worker_failed");
+                trace.error("worker failed");
+            }
+            return report_worker(
+                ctx,
+                &held,
+                run.status,
+                usage,
+                outcome,
+                ended,
+                merge_tip.as_ref(),
+            )
+            .await;
+        }
+    };
+    trace.result(finish).await
+}
+
+fn refusal_ask(dir: &Path, kit: &crate::spend::Kit, line: &str) -> Outcome {
+    let clone = std::path::absolute(dir).unwrap_or_else(|error| {
+        eprintln!("cm work: resolving the clone path: {error}");
+        dir.to_owned()
+    });
+    Outcome::Ask(format!(
+        "The provider refused twice (harness {}, model {}). Work remains in {}.\n\
+         Only Xavier may release, change or drop the card.\n{line}",
+        kit.harness,
+        kit.model,
+        clone.display(),
+    ))
 }
 
 async fn report_worker(
     ctx: &Ctx,
     held: &Held,
-    dir: &Path,
-    kind: CardKind,
-    ran: Result<(Ran, Option<types::Usage>), Error>,
-    trace: &Span,
+    ran: Ran,
+    usage: Option<types::Usage>,
+    outcome: Outcome,
+    ended: String,
     merge_tip: Option<&Oid>,
 ) -> Result<(), Error> {
-    let (ran, usage) = match ran {
-        Ok(ran) => ran,
-        Err(error) => {
-            trace.outcome("harness_error");
-            let stop = Error::Input(format!("the worker's command did not run: {error}"));
-            return stopped(held, stop, Stop::Work(None)).await;
-        }
-    };
-    if let Some(usage) = &usage {
-        trace.usage(usage);
-    }
-    let ended = match ran {
-        Ran::Cancelled => {
-            trace.outcome("cancelled");
-            eprintln!("cm work: card cancelled, leaving the worktree without reporting");
-            return Ok(());
-        }
-        Ran::Exited(status) if !status.success() => {
-            trace.outcome("worker_failed");
-            trace.error("worker failed");
-            format!("the worker's command failed: {status}")
-        }
-        Ran::Cut { .. } => {
-            trace.outcome("lease_cutoff");
-            "the claim's lease had ten minutes left, so cm killed the worker's command".to_owned()
-        }
-        Ran::Exited(status) => format!("the worker's command ended with {status}"),
-    };
     let closing = |reason: String| types::Closing {
         reason,
         usage: usage.clone(),
     };
-    let report = match harness::said(dir, kind) {
+    let report = match outcome {
         Outcome::Release(problem) => {
             let mut reason = format!("{ended}, and {problem}");
             if let Ran::Cut { cutoff, program } = ran {

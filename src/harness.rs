@@ -24,9 +24,46 @@ const LEFT: u64 = 10 * 60;
 /// up.
 const DRAIN: Duration = Duration::from_secs(10);
 
-/// The longest output line read for usage, including its newline if present. Longer lines
+/// The longest output line read for events, including its newline if present. Longer lines
 /// are passed through without being parsed.
 const LINE: usize = 16 * 1024 * 1024;
+
+pub struct Run {
+    pub status: Ran,
+    pub meter: Option<Meter>,
+    last_line: Vec<u8>,
+}
+
+impl Run {
+    /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
+    /// leave the event stream incomplete. Keep the original line for the operator.
+    pub fn codex_refusal(&self) -> Option<&str> {
+        #[derive(Deserialize, Serialize)]
+        struct Event {
+            #[serde(rename = "type")]
+            kind: String,
+            error: Failure,
+        }
+
+        #[derive(Deserialize, Serialize)]
+        struct Failure {
+            message: String,
+        }
+
+        if !matches!(self.status, Ran::Exited(status) if status.code().is_some()) {
+            return None;
+        }
+        let event: Event = crate::strict::subset(&self.last_line).ok()?;
+        if event.kind != "turn.failed"
+            || !event.error.message.starts_with(
+                "Invalid prompt: your prompt was flagged as potentially violating our usage policy",
+            )
+        {
+            return None;
+        }
+        std::str::from_utf8(&self.last_line).ok()?.lines().next()
+    }
+}
 
 /// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
 /// input and its standard output passed through. With ten minutes of the lease left (none on
@@ -42,7 +79,7 @@ pub fn ran(
     cancel: Option<&Path>,
     trace: &Span,
     launch: Launch<'_>,
-) -> Result<(Ran, Option<Meter>), Error> {
+) -> Result<Run, Error> {
     let [program, args @ ..] = command else {
         return Err(Error::Input("no command to run".to_owned()));
     };
@@ -100,10 +137,7 @@ pub fn ran(
     let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let (ran, drain_end) = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
-        HarnessOutput::Cutoff => {
-            last = usage(&line).or(last.take());
-            cut = true;
-        }
+        HarnessOutput::Cutoff => cut = true,
         HarnessOutput::Bytes(bytes) => {
             if let Err(cause) = pass.send(bytes.to_vec()) {
                 eprintln!("cm work: passing on the worker's stdout: {cause}");
@@ -112,33 +146,35 @@ pub fn ran(
                 return;
             }
             for part in bytes.split_inclusive(|b| *b == b'\n') {
-                let needed = line.len() + part.len();
-                long |= needed > LINE;
-                if long {
-                    line.clear();
-                } else {
-                    if needed > line.capacity() {
-                        let capacity = needed.max(2 * line.capacity()).min(LINE);
-                        line.reserve_exact(capacity - line.len());
-                    }
-                    line.extend_from_slice(part);
-                }
-                if part.ends_with(b"\n") {
+                // Retain the completed line until another starts, even across reads.
+                if line.ends_with(b"\n") {
                     last = usage(&line).or(last.take());
                     line.clear();
-                    long = false;
                 }
+                let needed = line.len() + part.len();
+                if long || needed > LINE {
+                    long = !part.ends_with(b"\n");
+                    line.clear();
+                    continue;
+                }
+                if needed > line.capacity() {
+                    let capacity = needed.max(2 * line.capacity()).min(LINE);
+                    line.reserve_exact(capacity - line.len());
+                }
+                line.extend_from_slice(part);
             }
         }
     })?;
     drop(relay);
-    if !cut {
-        last = usage(&line).or(last);
-    }
+    last = usage(&line).or(last);
     drop(pass);
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
     let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
-    Ok((ran, last))
+    Ok(Run {
+        status: ran,
+        meter: last,
+        last_line: line,
+    })
 }
 
 /// Keep each harness's input convention and the cost on the same line as the counts.
@@ -212,8 +248,44 @@ fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(json: D) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::usage;
+    use super::{Ran, Run, usage};
     use serde_json::json;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    #[test]
+    fn codex_refusal_needs_the_exact_event_and_message_prefix_at_normal_exit() {
+        let prefix =
+            "Invalid prompt: your prompt was flagged as potentially violating our usage policy";
+        let event = json!({"type":"turn.failed","error":{"message":prefix}});
+        let raw = format!("  {event}  ");
+        let mut run = Run {
+            status: Ran::Exited(ExitStatus::from_raw(0)),
+            meter: None,
+            last_line: format!("{raw}\r\n").into_bytes(),
+        };
+        assert_eq!(run.codex_refusal(), Some(raw.as_str()));
+        for other in [
+            json!({"type":"error","error":{"message":prefix}}),
+            json!({"type":"turn.failed","message":prefix}),
+            json!({"type":"turn.failed","error":[prefix]}),
+            json!({"type":"turn.failed","error":{"message":format!("quoted {prefix}")}}),
+            json!({"type":"turn.failed","error":{"message":"Invalid prompt"}}),
+        ] {
+            run.last_line = other.to_string().into_bytes();
+            assert_eq!(run.codex_refusal(), None, "{other}");
+        }
+        run.last_line = raw.into_bytes();
+        run.status = Ran::Exited(ExitStatus::from_raw(libc::SIGTERM));
+        assert_eq!(run.codex_refusal(), None);
+        run.status = Ran::Cut {
+            cutoff: 0,
+            program: "codex".into(),
+        };
+        assert_eq!(run.codex_refusal(), None);
+        run.status = Ran::Cancelled;
+        assert_eq!(run.codex_refusal(), None);
+    }
 
     #[test]
     fn reads_only_complete_codex_and_claude_usage() {
