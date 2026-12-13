@@ -448,6 +448,7 @@ impl Pass<'_> {
                             trace.outcome("authorization_expired");
                             return Ok(None);
                         }
+                        self.targets.confirm(&launch);
                         in_flight.insert(card);
                         self.history.confirm(lane, &launch, ready.logs);
                         launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)

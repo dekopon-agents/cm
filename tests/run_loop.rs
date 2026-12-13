@@ -2414,6 +2414,76 @@ fn check_selection_in_both_modes(rig: &Rig, api: Api, expected: &str) {
 }
 
 #[test]
+fn an_unrecorded_retry_cannot_take_a_claimed_starts_pending_slot() {
+    unrecorded_retry(StartReply::Refused);
+}
+
+#[test]
+fn an_exhausted_retry_cannot_take_a_claimed_starts_pending_slot() {
+    unrecorded_retry(StartReply::Retry);
+}
+
+fn unrecorded_retry(reply: StartReply) {
+    let rig = Rig::new();
+    let at = rig.now;
+    let api = rig.basic(vec![]);
+    let passes = Cell::new(0);
+    let attempted = Cell::new(false);
+    let confirmed = RefCell::new(None);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            passes.set(passes.get() + 1);
+            let lanes = match passes.get() {
+                1 => vec![lane("build", &["other"], 2, 0)],
+                2 => vec![lane("build", &["two"], 2, 0)],
+                3 => vec![lane("build", &["one", "two"], 2, 1)],
+                _ => vec![],
+            };
+            return (200, json!({"lanes": lanes}).to_string());
+        }
+        if req.path.ends_with("/starts") {
+            if passes.get() == 1 {
+                if attempted.replace(true) && matches!(reply, StartReply::Refused) {
+                    return (409, problem("nothing_claimable", "retry refused"));
+                }
+                return (503, problem("store", "start unavailable"));
+            }
+            if passes.get() == 2 {
+                confirmed.replace(Some(req.json()["launch"].clone()));
+            }
+        }
+        if req.path == EVENTS
+            && let Some(launch) = confirmed.borrow().as_ref()
+        {
+            let mut start = start_event(2, "build", at);
+            start["launch"] = launch.clone();
+            let entries = [start, claim_event(3, "build", at, launch, "two", 1)];
+            return (
+                200,
+                json!({"lineage": "l-1", "page": "all", "entries": entries}).to_string(),
+            );
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 3);
+    runner.stop();
+    let starts = requests(&api, "/starts");
+    assert_eq!(starts[0].json(), starts[1].json());
+    let launches: BTreeSet<_> = starts
+        .iter()
+        .map(|r| r.json()["launch"].to_string())
+        .collect();
+    assert_eq!(launches.len(), 3);
+    calls(&api, "/asks", 2);
+    let claims: BTreeSet<_> = requests(&api, "/claims")
+        .iter()
+        .map(|r| r.json()["card"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(claims, BTreeSet::from(["one".to_owned(), "two".to_owned()]));
+}
+
+#[test]
 fn a_retried_start_claims_between_reads_and_can_be_released() {
     for released in [false, true] {
         let rig = Rig::new();
@@ -2484,6 +2554,7 @@ enum NextPass {
     MissingStart,
     MissingAfterRelease,
     Restarted,
+    RestartedAfterRelease,
     Expired,
 }
 
@@ -2501,11 +2572,28 @@ fn an_earlier_release_cannot_take_a_remembered_pending_slot() {
     reordered_demand("two", "one", NextPass::MissingAfterRelease, "one");
 }
 
+#[test]
+fn an_earlier_release_preserves_demand_order_after_restart() {
+    reordered_demand("one", "two", NextPass::RestartedAfterRelease, "two");
+}
+
+#[test]
+fn an_earlier_release_preserves_unidentified_pending_slots_in_both_modes() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["one", "two"], 2, 1)]);
+    prior_start(&mut api.events, "build", rig.now - 10, "two", 1);
+    api.events.push(release_event(4, rig.now - 5, "two", 1));
+    check_selection_in_both_modes(&rig, api, "two");
+}
+
 fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPass, expected: &str) {
     let rig = Rig::new();
     let at = rig.now;
     let mut api = rig.basic(vec![]);
-    if matches!(next, NextPass::MissingAfterRelease) {
+    if matches!(
+        next,
+        NextPass::MissingAfterRelease | NextPass::RestartedAfterRelease
+    ) {
         prior_start(&mut api.events, "build", at - 10, first_card, 1);
         api.events.push(release_event(4, at - 5, first_card, 1));
     }
@@ -2516,6 +2604,9 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
             passes.set(passes.get() + 1);
             let lanes = match passes.get() {
                 1 => vec![lane("build", &[first_card], 2, 0)],
+                2 if matches!(next, NextPass::RestartedAfterRelease) => {
+                    vec![lane("build", &[first_card, other], 2, 1)]
+                }
                 2 => vec![lane("build", &[other, first_card], 2, 1)],
                 _ => vec![],
             };
@@ -2530,7 +2621,9 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
                 start["launch"] = launch.clone();
                 let entries = match next {
                     NextPass::Reordered | NextPass::Restarted => vec![start],
-                    NextPass::MissingStart | NextPass::MissingAfterRelease => api.events.clone(),
+                    NextPass::MissingStart
+                    | NextPass::MissingAfterRelease
+                    | NextPass::RestartedAfterRelease => api.events.clone(),
                     NextPass::Expired => {
                         // The pending slot now belongs to a different start.
                         start["at"] = json!(at - 600);
@@ -2548,7 +2641,7 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
         }
         api.answer(req)
     });
-    let runner = if matches!(next, NextPass::Restarted) {
+    let runner = if matches!(next, NextPass::Restarted | NextPass::RestartedAfterRelease) {
         let runner = rig.run(&api, "60");
         calls(&api, "/health", 1);
         runner.stop();

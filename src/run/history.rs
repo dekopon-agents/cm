@@ -181,38 +181,48 @@ impl History {
         targets: &Targets,
         failed_before_claim: impl Fn(&str) -> bool,
     ) -> Vec<&'a str> {
-        let mut claimed = 0;
+        let mut newly_closed = 0;
         let mut reserved = BTreeSet::new();
         let mut unclaimed = BTreeSet::new();
         for start in started_on(events, &lane.lane)
             .filter(|start| demand.received.saturating_sub(start.at) < CLAIM)
         {
-            if let Some(claim) = self.claim(start) {
+            let Some(id) = &start.launch else {
+                continue;
+            };
+            let id = id.to_ascii_lowercase();
+            if let Some(claim) = self.launches.get(&id) {
                 let (card, _) = claim;
-                if lane.claimable.iter().any(|name| same(name, card)) {
-                    claimed += 1;
-                    if self.outcomes.get(claim) == Some(&Outcome::Working) {
-                        reserved.insert(card.as_str());
-                    }
+                if !lane.claimable.iter().any(|name| same(name, card)) {
+                    continue;
                 }
-            } else if let Some(id) = &start.launch
-                && !failed_before_claim(id)
-            {
-                unclaimed.insert(id.to_ascii_lowercase());
+                if self.outcomes.get(claim) == Some(&Outcome::Working) {
+                    reserved.insert(card.as_str());
+                } else if targets.by_launch.contains_key(&id) {
+                    // Our pending start both claimed and finished since the
+                    // last pass. Older endings cannot explain a pending slot.
+                    newly_closed += 1;
+                }
+            } else if !failed_before_claim(&id) {
+                unclaimed.insert(id);
             }
         }
 
-        let capacity = (lane.capacity_left.unwrap_or(0) as usize).saturating_sub(reserved.len());
+        let working = reserved.len();
+        let capacity = (lane.capacity_left.unwrap_or(0) as usize).saturating_sub(working);
         let mut unknown = pending;
         let mut missing = pending.saturating_sub(unclaimed.len());
         for (id, target) in &targets.by_launch {
             if unknown == 0 {
                 break;
             }
-            if !same(&target.lane, &lane.lane) || failed_before_claim(id) {
+            // An unanswered send needs a start event to confirm it.
+            if target.state != TargetState::Confirmed
+                || !same(&target.lane, &lane.lane)
+                || failed_before_claim(id)
+            {
                 continue;
             }
-            // Demand may include starts missing from the event snapshot.
             if !unclaimed.contains(id) {
                 if missing == 0 {
                     continue;
@@ -224,7 +234,7 @@ impl History {
         }
         // Only slots unexplained by both events and remembered starts can
         // be stale. An earlier release may predate a new start for that card.
-        let stale = claimed.min(missing);
+        let stale = (working + newly_closed).min(missing);
         let room = capacity.saturating_sub(pending - stale);
         lane.claimable
             .iter()
@@ -290,6 +300,14 @@ struct Target {
     lane: String,
     at: u64,
     card: String,
+    state: TargetState,
+}
+
+#[derive(PartialEq, Eq)]
+enum TargetState {
+    Attempted,
+    Confirmed,
+    Claimed,
 }
 
 impl Targets {
@@ -300,8 +318,15 @@ impl Targets {
                 lane: lane.to_owned(),
                 at: now,
                 card: card.to_ascii_lowercase(),
+                state: TargetState::Attempted,
             },
         );
+    }
+
+    pub(super) fn confirm(&mut self, launch: &Id) {
+        if let Some(target) = self.by_launch.get_mut(launch.as_str()) {
+            target.state = TargetState::Confirmed;
+        }
     }
 
     pub(super) fn refresh(&mut self, events: &types::Events, now: u64) {
@@ -309,15 +334,20 @@ impl Targets {
             self.by_launch.clear();
             self.lineage.clone_from(&events.lineage);
         }
-        // Use the service timestamp once the start appears in events.
+        // Keep a newly observed claim for just this pass to reconcile demand.
+        self.by_launch
+            .retain(|_, target| target.state != TargetState::Claimed);
         for event in &events.entries {
-            if let Some(EventView::ClaimEvent(claim)) = &event.event {
-                self.by_launch.remove(&claim.launch.to_ascii_lowercase());
+            if let Some(EventView::ClaimEvent(claim)) = &event.event
+                && let Some(target) = self.by_launch.get_mut(&claim.launch.to_ascii_lowercase())
+            {
+                target.state = TargetState::Claimed;
             } else if event.verb == types::VerbWord::Start
                 && let Some(id) = &event.launch
                 && let Some(target) = self.by_launch.get_mut(&id.to_ascii_lowercase())
             {
                 target.at = event.at;
+                target.state = TargetState::Confirmed;
             }
         }
         self.by_launch
@@ -354,41 +384,70 @@ mod tests {
     use serde_json::json;
     use std::time::UNIX_EPOCH;
 
-    #[test]
-    fn remembered_targets_expire_by_start_time_and_do_not_cross_a_restore() {
-        let mut events: types::Events = serde_json::from_value(json!({
+    fn start_events() -> types::Events {
+        serde_json::from_value(json!({
             "lineage": "original", "page": "all",
             "entries": [{"seq": 1, "at": 100, "actor": "run", "verb": "start",
                          "lane": "build", "launch": "LOCAL"}]
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn select(targets: &mut Targets, events: &types::Events, received: u64) -> Vec<String> {
         let lane: types::LaneDemand = serde_json::from_value(json!({
             "lane": "build", "claimable": ["first", "target"], "capacity_left": 2,
             "starts_pending": 1, "starts_unclaimed": 0
         }))
         .unwrap();
+        targets.refresh(events, received);
+        let demand = DemandTime {
+            requested: UNIX_EPOCH,
+            received,
+        };
+        History::read(&events.entries)
+            .candidates(&lane, &events.entries, demand, 1, targets, |_| false)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn only_a_newly_seen_claim_can_clear_the_pending_slot_after_release() {
+        let mut events = start_events();
+        let start = events.entries.pop().unwrap();
+        let mut targets = Targets::default();
+        targets.refresh(&events, 98);
+        targets.remember(&"local".parse().unwrap(), "build", "target", 98);
+        // A lost reply alone cannot identify the pending slot.
+        assert_eq!(select(&mut targets, &events, 99), ["target"]);
+        events.entries.push(start);
+        assert_eq!(select(&mut targets, &events, 100), ["first"]);
+        events.entries.extend(
+            serde_json::from_value::<Vec<types::Logged>>(json!([
+                {"seq": 2, "at": 101, "actor": "worker", "verb": "claim",
+                 "event": {"verb": "claim", "lane": "build", "launch": "local"},
+                 "receipt": {"kind": "claimed", "card": "target", "generation": 1}},
+                {"seq": 3, "at": 102, "actor": "worker", "verb": "release",
+                 "event": {"verb": "release", "card": "target", "generation": 1, "reason": "empty"},
+                 "receipt": {"kind": "released", "card": "target"}}
+            ]))
+            .unwrap(),
+        );
+        assert_eq!(select(&mut targets, &events, 102), ["first", "target"]);
+        assert_eq!(select(&mut targets, &events, 103), ["target"]);
+    }
+
+    #[test]
+    fn remembered_targets_expire_by_start_time_and_do_not_cross_a_restore() {
+        let mut events = start_events();
         let mut targets = Targets::default();
         targets.refresh(&events, 98);
         let launch = "local".parse().unwrap();
         targets.remember(&launch, "BUILD", "Target", 98);
-        let select = |targets: &mut Targets, events: &types::Events, received| {
-            targets.refresh(events, received);
-            let demand = DemandTime {
-                requested: UNIX_EPOCH,
-                received,
-            };
-            History::read(&events.entries).candidates(
-                &lane,
-                &events.entries,
-                demand,
-                1,
-                targets,
-                |_| false,
-            )
-        };
         assert_eq!(select(&mut targets, &events, 699), ["first"]);
         assert_eq!(select(&mut targets, &events, 700), ["target"]);
         targets.remember(&launch, "build", "target", 701);
+        targets.confirm(&launch);
         events.lineage = "restored".to_owned();
         events.entries.clear();
         assert_eq!(select(&mut targets, &events, 702), ["target"]);
