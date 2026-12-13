@@ -51,11 +51,10 @@ pub(super) struct History {
 struct ShipHold {
     log: PathBuf,
     at: SystemTime,
-    reason: String,
 }
 
 impl ShipHold {
-    fn pending(log: PathBuf, at: SystemTime, reason: &str) -> Option<Self> {
+    fn pending(log: PathBuf, at: SystemTime) -> Option<Self> {
         let marker = log.with_extension("skipped");
         match marker.try_exists() {
             Ok(true) => return None,
@@ -64,11 +63,7 @@ impl ShipHold {
                 super::logging::diagnostic!("cm run: cannot check {}: {error}", marker.display())
             }
         }
-        Some(Self {
-            log,
-            at,
-            reason: reason.to_owned(),
-        })
+        Some(Self { log, at })
     }
 
     fn skipped(&self) {
@@ -213,8 +208,15 @@ impl History {
             if let Some((dir, record)) = record {
                 if same(lane, super::SHIP)
                     && let (at, Outcome::Failed { reason, .. }) = &record
-                    && let Some(hold) = ShipHold::pending(log_path(dir, launch), *at, reason)
+                    && let Some(hold) = ShipHold::pending(log_path(dir, launch), *at)
                 {
+                    // Report once on discovery. Another ship can clear the streak
+                    // before this read, and the released gate may never return.
+                    tracing::info!(
+                        lane,
+                        launch = launch.as_str(),
+                        "cm run: ship setup failed: {reason}"
+                    );
                     self.ship_holds.insert(key.clone(), hold);
                 }
                 self.outcomes.insert(key.clone(), record);
@@ -222,6 +224,38 @@ impl History {
                 self.pending.insert(lane.to_ascii_lowercase());
             }
         }
+    }
+
+    /// A mismatch is published before release. Only a later demand that offers
+    /// that gate again can spend its skip. Keep this per launch: another ship
+    /// can clear the failure streak before either outcome is observed.
+    pub(super) fn skip_ships(
+        &mut self,
+        claims: &super::history::History,
+        cards: &[String],
+        began: SystemTime,
+    ) -> bool {
+        let mut skip = false;
+        self.ship_holds.retain(|launch, hold| {
+            if hold.at >= began || worker_running(&hold.log, super::SHIP, launch) {
+                skip = true;
+                return true;
+            }
+            let card =
+                claims
+                    .claimed_card(launch)
+                    .or_else(|| match &self.starts.get(launch)?.source {
+                        Source::Confirmed { card, .. } => Some(card.as_str()),
+                        Source::Event(_) => None,
+                    });
+            if card.is_some_and(|card| !cards.iter().any(|c| same(c, card))) {
+                return true;
+            }
+            skip = true;
+            hold.skipped();
+            false
+        });
+        skip
     }
 
     pub(super) fn record(&mut self, launch: &Id, at: SystemTime, outcome: Outcome) {
@@ -470,49 +504,10 @@ impl Lanes {
         }
     }
 
-    /// A mismatch is published before release. Only a later demand that offers
-    /// that gate again can spend its skip. Keep this per launch: another ship
-    /// can clear the failure streak before either outcome is observed.
-    pub(super) fn skip_ships(
-        &self,
-        history: &mut History,
-        claims: &super::history::History,
-        cards: &[String],
-        began: SystemTime,
-    ) -> bool {
-        let mut skip = false;
-        history.ship_holds.retain(|launch, hold| {
-            if hold.at >= began || worker_running(&hold.log, super::SHIP, launch) {
-                skip = true;
-                return true;
-            }
-            let card =
-                claims
-                    .claimed_card(launch)
-                    .or_else(|| match &history.starts.get(launch)?.source {
-                        Source::Confirmed { card, .. } => Some(card.as_str()),
-                        Source::Event(_) => None,
-                    });
-            if card.is_some_and(|card| !cards.iter().any(|c| same(c, card))) {
-                return true;
-            }
-            skip = true;
-            if !self
-                .held
-                .get(super::SHIP)
-                .is_some_and(|h| same(&h.launch, launch))
-            {
-                tracing::info!("cm run: hold: ship: setup failed: {}", hold.reason);
-            }
-            hold.skipped();
-            false
-        });
-        skip
-    }
-
     pub(super) fn print_holds(&self, printed: &mut BTreeSet<String>) {
         for (key, hold) in &self.held {
-            if printed.insert(key.clone()) {
+            // Ship failures are reported per launch when the outcome arrives.
+            if key != super::SHIP && printed.insert(key.clone()) {
                 tracing::info!(
                     lane = hold.lane,
                     launch = hold.launch,
@@ -664,13 +659,13 @@ mod tests {
         ));
         let log = fs::File::create(log_path(dir.path(), &launch)).unwrap();
         log.try_lock().unwrap();
-        assert!(lanes.skip_ships(&mut history, &claims, &["gate".into()], next));
+        assert!(history.skip_ships(&claims, &["gate".into()], next));
         log.unlock().unwrap();
         // The worker may have exited before release was confirmed. An unrelated
         // gate alone cannot spend the skip, even if the retry deadline passed.
-        assert!(!lanes.skip_ships(&mut history, &claims, &["other".into()], next));
-        assert!(lanes.skip_ships(&mut history, &claims, &["GATE".into()], next));
-        assert!(!lanes.skip_ships(&mut history, &claims, &["gate".into()], next + every));
+        assert!(!history.skip_ships(&claims, &["other".into()], next));
+        assert!(history.skip_ships(&claims, &["GATE".into()], next));
+        assert!(!history.skip_ships(&claims, &["gate".into()], next + every));
         assert!(matches!(
             lanes.starts(&history, "ship", next + every),
             Starts::Retry

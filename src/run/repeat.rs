@@ -325,8 +325,8 @@ impl Pass<'_> {
             }
             if same(lane, SHIP)
                 && self
-                    .setups
-                    .skip_ships(self.history, &history, &row.claimable, self.began)
+                    .history
+                    .skip_ships(&history, &row.claimable, self.began)
             {
                 continue;
             }

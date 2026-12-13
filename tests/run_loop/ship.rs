@@ -313,6 +313,10 @@ fn replay_mismatch(rig: &Rig) -> Api {
 // Refuse retry starts so the test observes the decision without spawning
 // another worker or changing the history under replay.
 fn replay_pass(rig: &Rig, state: &Api) -> (String, usize) {
+    replay_passes(rig, state, 1)
+}
+
+fn replay_passes(rig: &Rig, state: &Api, passes: usize) -> (String, usize) {
     let mut replay = rig.basic(Vec::new());
     replay.events.clone_from(&state.events);
     replay.demand.clone_from(&state.demand);
@@ -323,7 +327,7 @@ fn replay_pass(rig: &Rig, state: &Api) -> (String, usize) {
         replay.answer(req)
     });
     let runner = rig.run(&api, "1");
-    calls(&api, "/health", 1);
+    calls(&api, "/health", passes);
     (text(&runner.stop()).1, requests(&api, START).len())
 }
 
@@ -338,10 +342,8 @@ fn restart_after_backoff_still_skips_the_released_ship_exactly_once() {
     assert_eq!(replay_pass(&rig, &state).1, 1);
 }
 
-#[test]
-fn another_ready_ship_cannot_clear_the_mismatch_or_its_notice() {
-    let rig = Rig::new();
-    let mut state = replay_mismatch(&rig);
+fn replay_mismatch_then_ready(rig: &Rig) -> Api {
+    let mut state = replay_mismatch(rig);
     // Both workers finished setup between reads, with the success last.
     prior_start(&mut state.events, "ship", rig.now - 118, "other~ship~1", 1);
     state.events.push(release_event(6, rig.now - 90, GATE, 1));
@@ -353,6 +355,69 @@ fn another_ready_ship_cannot_clear_the_mismatch_or_its_notice() {
         r#"{"setup":"ready"}"#,
     )
     .unwrap();
+    state
+}
+
+#[test]
+fn cancelled_ship_still_reports_its_mismatch_once_after_another_is_ready() {
+    let rig = Rig::new();
+    let mut state = replay_mismatch_then_ready(&rig);
+    state.events.push(
+        json!({"seq":8,"at":rig.now - 70,"actor":"test","verb":"cancel",
+        "event":{"verb":"cancel","card":GATE,"dependents":"keep","reason":"obsolete"},"opened":[]}),
+    );
+    state.demand = json!({"lanes":[lane("ship", &["next~ship~1"], 1, 0)]});
+    let (stderr, starts) = replay_passes(&rig, &state, 2);
+    assert_eq!(starts, 2, "{stderr}");
+    assert_eq!(stderr.matches("wrong repository").count(), 1, "{stderr}");
+    assert!(!rig.path("logs/ship/old-2.skipped").exists());
+
+    // A one-off pass can also close the gate before the loop sees the failure.
+    state.events.pop();
+    prior_start(&mut state.events, "ship", rig.now - 70, GATE, 2);
+    state.events.push(
+        json!({"seq":10,"at":rig.now - 60,"actor":"test","verb":"verdict",
+        "event":{"verb":"verdict","card":GATE,"generation":2,"verdict":"accept","findings":[]},
+        "opened":[]}),
+    );
+    let (stderr, starts) = replay_pass(&rig, &state);
+    assert_eq!(starts, 1, "{stderr}");
+    assert_eq!(stderr.matches("wrong repository").count(), 1, "{stderr}");
+    assert!(!rig.path("logs/ship/old-2.skipped").exists());
+}
+
+#[test]
+fn mismatch_notice_precedes_demand_and_does_not_spend_the_skip() {
+    let rig = Rig::new();
+    let mut state = replay_mismatch_then_ready(&rig);
+    for rows in [vec![], vec![lane("ship", &[GATE], 1, 1)]] {
+        state.demand = json!({"lanes":rows});
+        let (stderr, starts) = replay_pass(&rig, &state);
+        assert_eq!(stderr.matches("wrong repository").count(), 1, "{stderr}");
+        assert_eq!(starts, 0, "{stderr}");
+        assert!(!rig.path("logs/ship/old-2.skipped").exists());
+    }
+    state.demand = json!({"lanes":[lane("ship", &[GATE], 1, 0)]});
+    let mut faulted = rig.basic(Vec::new());
+    faulted.demand.clone_from(&state.demand);
+    faulted.events.clone_from(&state.events);
+    for seq in 8..11 {
+        faulted.events.push(start_event(seq, "ship", rig.now - 601));
+    }
+    let (stderr, starts) = replay_pass(&rig, &faulted);
+    assert!(stderr.contains("3 starts in a row"), "{stderr}");
+    assert_eq!(stderr.matches("wrong repository").count(), 1, "{stderr}");
+    assert_eq!(starts, 0, "{stderr}");
+    assert!(!rig.path("logs/ship/old-2.skipped").exists());
+
+    assert_eq!(replay_pass(&rig, &state).1, 0);
+    assert_eq!(replay_pass(&rig, &state).1, 1);
+}
+
+#[test]
+fn another_ready_ship_cannot_clear_the_mismatch_or_its_notice() {
+    let rig = Rig::new();
+    let state = replay_mismatch_then_ready(&rig);
     let (stderr, starts) = replay_pass(&rig, &state);
     assert!(stderr.contains("wrong repository"), "{stderr}");
     assert_eq!(starts, 0, "{stderr}");
