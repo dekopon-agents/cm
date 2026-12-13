@@ -1143,6 +1143,13 @@ impl WorkerPlan {
         }
     }
 
+    pub(crate) fn configured_account(&self) -> Option<String> {
+        match &self.start {
+            ManualStart::Metered { profile, .. } => Some(account_for(profile.as_ref()).to_string()),
+            ManualStart::Unmetered => None,
+        }
+    }
+
     pub(crate) fn profile_dir(&self) -> Option<&Path> {
         match &self.start {
             ManualStart::Metered {

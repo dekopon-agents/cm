@@ -2270,7 +2270,9 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     {
         eprintln!("cm work: {card}: could not leave review note: {error}");
     }
-    let account = telemetry::account();
+    // A configured manual launch resolves the same harness locally that
+    // the loop identifies for its child through the environment.
+    let account = plan.configured_account().or_else(telemetry::account);
     let launch = held.launch(account.as_deref());
     let trace = Span::new("cm.worker", Some(launch));
     let ran = harness::ran(
