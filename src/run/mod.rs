@@ -702,6 +702,13 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
     let verdict = |verdict, findings, merge: Option<String>| {
         work::judged(&held, verdict, findings, merge, None, None).map(Report::result)
     };
+    let finding = |word, text| {
+        let finding = types::FindingBody {
+            row: "new".to_owned(),
+            text,
+        };
+        verdict(word, vec![finding], None)
+    };
     let (report, stop) = match end {
         End::Accept(merge) => (
             verdict(
@@ -711,17 +718,8 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
             )?,
             None,
         ),
-        End::Fix(why) => {
-            let finding = types::FindingBody {
-                row: "new".to_owned(),
-                text: why,
-            };
-            (verdict(types::VerdictWord::Fix, vec![finding], None)?, None)
-        }
-        End::Conflict => (
-            verdict(types::VerdictWord::Conflict, Vec::new(), None)?,
-            None,
-        ),
+        End::Fix(why) => (finding(types::VerdictWord::Fix, why)?, None),
+        End::Conflict(why) => (finding(types::VerdictWord::Conflict, why)?, None),
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
         End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
         End::NoQueue(why) => (Report::release(closing(why.clone())), Some((why, true))),
