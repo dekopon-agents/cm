@@ -540,6 +540,13 @@ impl Span {
         let harness = launch.account.or(executable);
         let codex = harness == Some("codex");
         let claude = harness.is_some_and(|name| name == "claude" || name.starts_with("claude:"));
+        // Codex accepts options even after the stdin prompt (`-`). Read and
+        // override the same options, leaving everything after `--` untouched.
+        let (options, prompt) = args.split_at(
+            args.iter()
+                .position(|arg| arg == "--")
+                .unwrap_or(args.len()),
+        );
         let mut relay = None;
         if let Some(context) = &self.0
             && let Some(tracing) = context.get::<Tracing>()
@@ -549,7 +556,7 @@ impl Span {
             let attributes = launch.resource_attributes();
             command.env(RESOURCE_ATTRIBUTES, &attributes);
             let input = if codex {
-                relay::codex_input(args)
+                relay::codex_input(options)
             } else {
                 relay::Input::Http
             };
@@ -576,12 +583,7 @@ impl Span {
             command.args(args);
             return relay;
         }
-        // Keep options ahead of the stdin prompt or an explicit end of options.
-        let offset = args
-            .iter()
-            .position(|arg| matches!(arg.as_str(), "-" | "--"));
-        let (before, after) = args.split_at(offset.unwrap_or(args.len()));
-        command.args(before);
+        command.args(options);
         if let Some(listener) = &relay {
             command.args(["-c", &listener.codex_exporter()]);
             let attributes = toml::Value::Table(toml::Table::from_iter(
@@ -607,7 +609,7 @@ impl Span {
             "-c",
             "otel.log_user_prompt=false",
         ]);
-        command.args(after);
+        command.args(prompt);
         relay
     }
 }

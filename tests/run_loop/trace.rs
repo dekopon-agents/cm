@@ -8,7 +8,7 @@ const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-
 /// The two stand-in harnesses export an interaction using the context and metadata they
 /// received. Codex writes its attributes on the span, while Claude writes them on the resource.
 const WORKER: &str = r#"#!/usr/bin/env python3
-import json, os, signal, socket, subprocess, sys, tomllib, urllib.error, urllib.parse, urllib.request
+import http.client, json, os, signal, socket, subprocess, sys, tomllib, urllib.parse
 from pathlib import Path
 
 packet = sys.stdin.read()
@@ -35,19 +35,22 @@ def merge(base, layer):
             base[key] = value
 
 target = None
-headers = {"Content-Type": "application/json", "X-Worker": "worker-header",
+headers = {"content-type": "application/json", "X-Worker": "worker-header",
            "X-Otel-Test": "overwrite", "Authorization": "worker-header"}
 labels = {}
 if len(sys.argv) > 3:
     if sys.argv[1] == "exec":
         assert sys.argv[2:6] == ["--output-last-message", ".cm/result.json", "--output-schema", ".cm/result.schema.json"]
-        assert sys.argv[-1] == "-"
-        overrides = sys.argv[7:-1:2]
+        options = sys.argv[6:]
+        if "--" in options:
+            options = options[:options.index("--")]
+        overrides = [value for flag, value in zip(options, options[1:]) if flag == "-c"]
     else:
         overrides = sys.argv[4::2]
     path = Path(os.environ["CODEX_HOME"]) / "config.toml"
     config = tomllib.loads(path.read_text()) if path.exists() else {}
-    merge(config, tomllib.loads("\n".join(overrides)))
+    for override in overrides:
+        merge(config, tomllib.loads(override))
     options = config["otel"]
     assert options["exporter"] == options["metrics_exporter"] == "none"
     assert options["log_user_prompt"] is False
@@ -82,14 +85,16 @@ if target:
     body = {"resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": [span]}]}]}
     Path("relay-url").write_text(target)
     def send(url, data, status, method="POST"):
-        request = urllib.request.Request(url, data, headers, method=method)
-        try:
-            with urllib.request.urlopen(request, timeout=5) as response:
-                assert response.status == status
-                assert response.read() == b"{}"
-        except urllib.error.HTTPError as error:
-            assert error.code == status and not error.read()
-            assert not error.headers.get("Location")
+        parsed = urllib.parse.urlsplit(url)
+        client = http.client.HTTPConnection(parsed.netloc, timeout=5)
+        client.request(method, parsed.path + ("?" + parsed.query if parsed.query else ""), data, headers)
+        with client.getresponse() as response:
+            assert response.status == status
+            assert response.read() == (b"{}" if status == 200 else b"")
+            assert not response.headers.get("Location")
+            if "PROBE_RELAY" in os.environ:
+                assert response.will_close
+        client.close()
     if "PROBE_RELAY" in os.environ:
         for path in ["/v1/logs", "/v1/metrics", "/v1/traces?query", "/"]:
             send(urllib.parse.urljoin(target, path), json.dumps(body).encode(), 404)
@@ -98,9 +103,9 @@ if target:
         send(target, b'{"resourceLogs":[{}]}', 400)
         send(target, b'{"resourceMetrics":[{}]}', 400)
         send(target, b'{"resourceSpans":[{"scopeSpans":[{"spans":[{}]}]}]}', 400)
-        headers["Content-Type"] = "text/plain"
-        send(target, json.dumps(body).encode(), 415)
-        headers["Content-Type"] = "application/json"
+        headers["content-type"] = "application/x-protobuf"
+        send(target, b"invalid", 400)
+        del headers["content-type"]
         send(target, b" " * (4 * 1024 * 1024 + 1), 413)
     if "crash" in packet:
         # Leave a partial request open while the next export completes.
@@ -751,16 +756,10 @@ fn configured_manual_workers_use_the_same_relay() {
     }
 }
 
-#[test]
-fn explicit_codex_exec_overrides_exporters_before_stdin() {
-    let rig = Rig::new();
-    common::executable(&rig.path("bin/codex"), WORKER);
+fn explicit_codex(rig: &Rig, otlp: &StandIn, args: &[&str]) {
     let api = rig.basic(Vec::new()).serve();
-    let otlp = collector();
-    let other = collector();
-    codex_collector(&rig, &other.url);
     let mut command = rig.cmd(&api);
-    with_collector(&mut command, &otlp);
+    with_collector(&mut command, otlp);
     let out = command
         .args([
             "work",
@@ -777,14 +776,107 @@ fn explicit_codex_exec_overrides_exporters_before_stdin() {
             "--",
             "codex",
             "exec",
-            "-",
         ])
+        .args(args)
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
+}
+
+#[test]
+fn codex_overrides_exporters_and_helper_after_stdin() {
+    let rig = Rig::new();
+    common::executable(&rig.path("bin/codex"), WORKER);
+    let otlp = collector();
+    let other = collector();
+    let exporter = format!(
+        r#"{{otlp-http={{endpoint="{}/v1/traces",protocol="json"}}}}"#,
+        other.url
+    );
+    explicit_codex(
+        &rig,
+        &otlp,
+        &[
+            "-",
+            "-c",
+            &format!("otel.trace_exporter={exporter}"),
+            "-c",
+            &format!("otel.exporter={exporter}"),
+            "-c",
+            &format!("otel.metrics_exporter={exporter}"),
+            "-c",
+            r#"otel.headers_helper="exit 1""#,
+        ],
+    );
+    assert!(other.requests().is_empty());
     let all = spans(&otlp, TRACE_PATH, PACKET);
     child_of(named(&all, "worker.interaction"), named(&all, "cm.worker"));
+}
+
+#[test]
+fn codex_json_survives_an_inherited_protobuf_content_type() {
+    let rig = Rig::new();
+    common::executable(&rig.path("bin/codex"), WORKER);
+    let otlp = collector();
+    let other = collector();
+    create(&rig.path("codex"));
+    fs::write(
+        rig.path("codex/config.toml"),
+        format!(
+            r#"
+[otel.trace_exporter.otlp-http]
+endpoint = "{}/v1/traces"
+protocol = "binary"
+headers = {{ "content-type" = "application/x-protobuf" }}
+"#,
+            other.url
+        ),
+    )
+    .unwrap();
+    explicit_codex(&rig, &otlp, &["--", "-"]);
     assert!(other.requests().is_empty());
+    let all = spans(&otlp, TRACE_PATH, PACKET);
+    child_of(named(&all, "worker.interaction"), named(&all, "cm.worker"));
+}
+
+#[test]
+fn codex_matches_grpc_in_attached_and_separate_profiles() {
+    for args in [
+        &["-ptest"][..],
+        &["-p=test"],
+        &["-p", "test"],
+        &["--profile=test"],
+        &["--profile", "test", "--", "--ignore-user-config"],
+    ] {
+        let rig = Rig::new();
+        create(&rig.path("codex"));
+        fs::write(
+            rig.path("codex/test.config.toml"),
+            r#"
+[otel.trace_exporter.otlp-grpc]
+endpoint = "http://127.0.0.1:1"
+"#,
+        )
+        .unwrap();
+        tool(
+            &rig.path("bin"),
+            "codex",
+            r#"
+cat > packet-seen
+printf '%s\n' "$@" > "$HOME/args"
+echo '{"ask":"finished"}' > .cm/result.json
+"#,
+        );
+        explicit_codex(&rig, &collector(), args);
+        let actual = fs::read_to_string(rig.path("home/args")).unwrap();
+        if args.contains(&"--") {
+            assert!(actual.ends_with("--\n--ignore-user-config\n"));
+        }
+        assert!(
+            actual.contains("otel.trace_exporter={otlp-grpc="),
+            "{args:?}: {actual}"
+        );
+    }
 }
 
 #[test]

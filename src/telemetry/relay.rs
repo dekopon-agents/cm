@@ -57,12 +57,15 @@ pub(super) fn codex_input(args: &[String]) -> Input {
         return Input::Http;
     };
     let profile = args
-        .windows(2)
-        .find_map(|pair| match pair[0].as_str() {
-            "-p" | "--profile" => Some(pair[1].as_str()),
-            _ => pair[0].strip_prefix("--profile="),
-        })
-        .or_else(|| args.last()?.strip_prefix("--profile="));
+        .iter()
+        .enumerate()
+        .find_map(|(i, arg)| match arg.as_str() {
+            "-p" | "--profile" => args.get(i + 1).map(String::as_str),
+            _ => arg
+                .strip_prefix("--profile=")
+                .or_else(|| arg.strip_prefix("-p="))
+                .or_else(|| arg.strip_prefix("-p")),
+        });
     let mut input = Input::Http;
     for path in std::iter::once(home.join("config.toml")).chain(
         profile
@@ -183,6 +186,9 @@ async fn connection(stream: TcpStream, collector: Arc<Collector>, input: Input) 
         }
         Input::Http => {
             http1::Builder::new()
+                // Tell the exporter to reconnect between batches. Otherwise
+                // the next header timeout also fires on an idle connection.
+                .keep_alive(false)
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(10))
                 .serve_connection(
@@ -240,13 +246,8 @@ async fn receive(collector: &Collector, req: Request<Incoming>) -> StatusCode {
     if req.method() != Method::POST || req.uri() != PATH {
         return StatusCode::NOT_FOUND;
     }
-    if !req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|value| value.as_bytes().split(|b| *b == b';').next() == Some(JSON.as_bytes()))
-    {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE;
-    }
+    // Codex can retain a configured protobuf Content-Type even when the
+    // launch selects JSON. Validate the bounded trace body independently.
     let read = Limited::new(req.into_body(), MAX_BATCH).collect();
     let body = match tokio::time::timeout(Duration::from_secs(10), read).await {
         Err(error) => {
