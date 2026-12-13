@@ -4,6 +4,9 @@ use std::fmt;
 use std::path::Path;
 use std::process::ExitStatus;
 
+use serde::de::{
+    Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::Value;
 use time::{Month, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
@@ -199,6 +202,13 @@ impl fmt::Display for NoReset {
             Self::Invalid(error) => write!(f, "invalid resetsAt: {error}"),
             Self::NotString => f.write_str("resetsAt is not a time string"),
             Self::GaugeUnread => f.write_str("the gauge was not read"),
+            // A type error can quote the unexpected value from stdout.
+            Self::InvalidOutput(error) if error.is_data() => write!(
+                f,
+                "unexpected codexbar JSON at line {} column {}",
+                error.line(),
+                error.column()
+            ),
             Self::InvalidOutput(error) => write!(f, "invalid codexbar JSON: {error}"),
         }
     }
@@ -326,22 +336,73 @@ struct Reading {
     reset: Result<Timestamp, NoReset>,
 }
 
+/// When usage is unreadable, follow only [0].usage.secondary.resetsAt.
+/// IgnoredAny skips numbers without requiring them to fit in an f64.
+struct ResetPath(&'static [&'static str]);
+
+impl<'de> DeserializeSeed<'de> for ResetPath {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        if self.0.is_empty() {
+            Value::deserialize(deserializer)
+        } else {
+            deserializer.deserialize_map(self)
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for ResetPath {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a codexbar weekly reading")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let reset = seq.next_element_seed(self)?.unwrap_or_default();
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(reset)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut reset = Value::Null;
+        while let Some(key) = map.next_key::<String>()? {
+            if let Some((field, rest)) = self.0.split_first()
+                && key == *field
+            {
+                reset = map.next_value_seed(ResetPath(rest))?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(reset)
+    }
+}
+
 impl Reading {
-    fn reset(weekly: &Value) -> Result<Timestamp, NoReset> {
-        match &weekly["resetsAt"] {
+    fn reset(value: &Value) -> Result<Timestamp, NoReset> {
+        match value {
             Value::Null => Err(NoReset::Missing),
             Value::String(text) => Timestamp::parse_rfc3339(text).map_err(NoReset::Invalid),
             _ => Err(NoReset::NotString),
         }
     }
 
+    fn reset_only(stdout: &[u8]) -> Result<Timestamp, NoReset> {
+        let mut json = serde_json::Deserializer::from_slice(stdout);
+        let reset = json
+            .deserialize_seq(ResetPath(&["usage", "secondary", "resetsAt"]))
+            .map_err(NoReset::InvalidOutput)?;
+        json.end().map_err(NoReset::InvalidOutput)?;
+        Self::reset(&reset)
+    }
+
     fn failed(error: spawn::Failure, stdout: &[u8]) -> Self {
         let reset = if stdout.is_empty() {
             Err(NoReset::GaugeUnread)
         } else {
-            serde_json::from_slice::<Value>(stdout)
-                .map_err(NoReset::InvalidOutput)
-                .and_then(|value| Self::reset(&value[0]["usage"]["secondary"]))
+            Self::reset_only(stdout)
         };
         Self {
             used: Err(Failure::Run(error)),
@@ -356,7 +417,7 @@ impl Reading {
         let (used, reset) = match parsed {
             Ok(value) => {
                 let weekly = &value[0]["usage"]["secondary"];
-                let reset = Self::reset(weekly);
+                let reset = Self::reset(&weekly["resetsAt"]);
                 let used = if out.status.success() {
                     weekly["usedPercent"]
                         .as_f64()
@@ -368,7 +429,7 @@ impl Reading {
             }
             Err(error) => (
                 Err(ReadError::Json(out.status, error)),
-                Err(NoReset::GaugeUnread),
+                Self::reset_only(&out.stdout),
             ),
         };
         Self {
@@ -512,9 +573,10 @@ impl Gate {
         profile_dir: Option<&Path>,
     ) -> Self {
         let reading = read(profile_dir);
-        if let Err(
-            reason @ (NoReset::Invalid(_) | NoReset::NotString | NoReset::InvalidOutput(_)),
-        ) = &reading.reset
+        // A completed command already reports a JSON error with its usage.
+        if let (Err(reason @ (NoReset::Invalid(_) | NoReset::NotString)), _)
+        | (Err(reason @ NoReset::InvalidOutput(_)), Err(Failure::Run(_))) =
+            (&reading.reset, &reading.used)
         {
             eprintln!("{command}: {account}: {reason}");
         }
@@ -601,6 +663,66 @@ mod tests {
 
     fn whole_second(time: &Timestamp) -> OffsetDateTime {
         time.instant.replace_nanosecond(0).unwrap()
+    }
+
+    #[test]
+    fn an_out_of_range_number_cannot_hide_a_reset() {
+        let entry = PushThrough {
+            from: Timestamp::parse("2026-12-12").unwrap(),
+            until: None,
+        };
+        let now = Timestamp::parse("2026-12-13").unwrap().instant;
+        for (reset, reason) in [
+            ("2026-12-12T23:00:00Z", "ended at the weekly reset"),
+            ("2026-12-20T00:00:00Z", "week turned over"),
+            ("2026-12-14T00:00:00Z", "requires a readable gauge"),
+        ] {
+            let stdout = format!(
+                r#"[{{"usage":{{"secondary":{{"usedPercent":99,"other":1e400,"resetsAt":"{reset}"}}}}}},null]"#
+            );
+            let timeout = spawn::Failure::TimedOut {
+                command: "codexbar".into(),
+                limit: Limit::Run {
+                    class: Class::Gauge,
+                    effective: std::time::Duration::from_secs(30),
+                },
+                status: None,
+                stderr: Vec::new(),
+                cleanup: Vec::new(),
+            };
+            let exited = |status| {
+                Reading::from_output(std::process::Output {
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                    status: ExitStatus::from_raw(status),
+                })
+            };
+            for reading in [
+                exited(0),
+                exited(7 << 8),
+                Reading::failed(timeout, stdout.as_bytes()),
+            ] {
+                assert!(reading.used.is_err());
+                let gate = Gate {
+                    reading,
+                    command: "cm run",
+                    announced: false,
+                };
+                for account in [Account::Claude("review"), Account::Codex] {
+                    let decision = gate.permission(account, Some(&entry), now);
+                    if account != Account::Codex && reason == "requires a readable gauge" {
+                        assert!(
+                            matches!(decision, Permission::PushThrough(end) if end.contains(reset))
+                        );
+                    } else {
+                        let Permission::Hold(hold) = decision else {
+                            panic!("{account} started despite {reset}");
+                        };
+                        assert!(hold.detail.contains(reason), "{}", hold.detail);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

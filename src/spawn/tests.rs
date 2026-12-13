@@ -440,6 +440,36 @@ fn a_timeout_is_a_tool_error() {
 }
 
 #[test]
+fn a_timed_out_gauge_keeps_more_than_one_read_of_buffered_stdout() {
+    // Preload the output before the first look, as if the parent had been
+    // descheduled until the deadline. A file gives the same unread byte
+    // count even on systems whose pipes hold less than one read.
+    use std::io::Seek;
+    let mut reader = tempfile::tempfile().unwrap();
+    let bytes = vec![b'x'; 20_089];
+    reader.write_all(&bytes).unwrap();
+    reader.rewind().unwrap();
+    let mut child = Command::new("true").process_group(0).spawn().unwrap();
+    child.stdout = Some(std::os::fd::OwnedFd::from(reader).into());
+    let mut stdout = Vec::new();
+    let error = run(
+        &mut child,
+        "fixture gauge",
+        Limit::Run {
+            class: Class::Gauge,
+            effective: SHORT,
+        },
+        None,
+        Instant::now() - SHORT,
+        &mut stdout,
+    )
+    .unwrap_err();
+    assert!(matches!(error, Failure::TimedOut { .. }), "{error:?}");
+    assert_eq!(stdout.len(), bytes.len());
+    assert_eq!(stdout, bytes);
+}
+
+#[test]
 fn timeout_keeps_stderr_and_status_from_its_last_look() {
     let tree = Tree::new();
     let error = tree

@@ -101,7 +101,7 @@ impl Spec {
         self.start_preserving_stdout(shown, mode, &mut Vec::new())
     }
 
-    /// Leave bytes already read in `stdout` on failure. A stalled gauge can
+    /// Preserve stdout through the deadline on failure. A stalled gauge can
     /// still have reported a weekly reset. Never put these bytes in diagnostics.
     #[allow(
         clippy::disallowed_methods,
@@ -159,7 +159,7 @@ fn run(
     began: Instant,
     stdout: &mut Vec<u8>,
 ) -> Result<Output, Failure> {
-    let Limit::Run { effective, .. } = limit;
+    let Limit::Run { class, effective } = limit;
     let end = if effective.is_zero() {
         Ok(Collected::TimedOut {
             status: None,
@@ -188,13 +188,21 @@ fn run(
                 stderr,
             })
         }
-        Ok(Collected::TimedOut { status, stderr }) => Err(Failure::TimedOut {
-            command: shown.to_owned(),
-            limit,
-            status,
-            stderr,
-            cleanup: end_group(child),
-        }),
+        Ok(Collected::TimedOut { status, stderr }) => {
+            if class == Class::Gauge
+                && let Some(pipe) = &mut child.stdout
+            {
+                read_buffered(pipe, stdout)
+                    .map_err(|cause| failed(child, shown, Step::ReadingStdout, cause))?;
+            }
+            Err(Failure::TimedOut {
+                command: shown.to_owned(),
+                limit,
+                status,
+                stderr,
+                cleanup: end_group(child),
+            })
+        }
         Err((step, cause)) => Err(failed(child, shown, step, cause)),
     }
 }
@@ -435,6 +443,19 @@ fn read(pipe: &mut Option<impl Read>, out: &mut Vec<u8>) -> io::Result<bool> {
         Err(e) => return Err(e),
     }
     Ok(true)
+}
+
+/// The last read may have taken only part of a complete gauge report. Take
+/// a snapshot so even a writer that never stops cannot extend the deadline.
+#[allow(unsafe_code, reason = "query the unread byte count on the stdout pipe")]
+fn read_buffered(pipe: &mut std::process::ChildStdout, out: &mut Vec<u8>) -> io::Result<()> {
+    let mut available: libc::c_int = 0;
+    // SAFETY: The pipe is open and FIONREAD writes one int to the supplied address.
+    if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut available) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    pipe.take(available as u64).read_to_end(out)?;
+    Ok(())
 }
 
 fn failed(child: &mut Child, command: &str, step: Step, cause: io::Error) -> Failure {
