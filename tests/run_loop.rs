@@ -3125,3 +3125,41 @@ fn a_new_release_time_or_lane_fault_changes_the_hold_and_a_read_recovers() {
     assert_eq!(stderr.matches("board unavailable").count(), 2, "{stderr}");
     assert!(requests(&api, "/starts").is_empty());
 }
+
+#[test]
+fn spend_keeps_the_loops_kit_and_price_after_settings_change() {
+    let rig = Rig::new();
+    let path = rig.path("settings.toml");
+    let prices = r#"[prices]
+"model-a" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }"#;
+    rig.settings(&format!("{prices}\n{}", fs::read_to_string(&path).unwrap()));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+cat >/dev/null
+echo '{"usage":{"input_tokens":1000000,"cached_input_tokens":1000000,"output_tokens":500000}}'
+echo '{"ask":"test worker finished"}' > .cm/result.json"#,
+    );
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/starts") {
+            fs::write(&path, "").unwrap();
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let record: Value =
+        serde_json::from_slice(&fs::read(rig.path("state/cm/spend.jsonl")).unwrap()).unwrap();
+    assert_eq!(
+        record["launch"],
+        requests(&api, "/starts")[0].json()["launch"]
+    );
+    assert_eq!(record["card"], "one");
+    assert_eq!(record["model"], "model-a");
+    assert_eq!(record["harness"], "codex-exec");
+    assert_eq!(record["effort"], "high");
+    assert_eq!(record["cost_usd"], 4.5);
+}

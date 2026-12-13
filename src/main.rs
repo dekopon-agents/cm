@@ -20,6 +20,7 @@ mod plan;
 mod run;
 mod setup;
 mod spawn;
+mod spend;
 mod strict;
 mod telemetry;
 mod tokens;
@@ -143,6 +144,15 @@ enum Command {
     /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
+    /// Show local list-price USD totals across all epochs, with unknown costs counted separately.
+    #[command(
+        after_help = r#"Records are in $XDG_STATE_HOME/cm/spend.jsonl (default ~/.local/state/cm/spend.jsonl).
+
+Example settings.toml prices in USD per million tokens
+[prices]
+"example-model" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }"#
+    )]
+    Spend,
     /// Write a child card under a bug or carding card's claim (work token).
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
@@ -552,6 +562,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Card(CardCommand::Show { card }) => plan::show_card(&ctx, &card).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
         Command::Answer(args) => work::answer::run(&ctx, args).await,
+        Command::Spend => spend::show(&ctx),
         Command::Work(args) => work::work(&ctx, args).await,
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
