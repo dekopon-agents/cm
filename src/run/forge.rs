@@ -28,12 +28,16 @@ impl std::fmt::Display for Failed {
     }
 }
 
-const PULL: &str = "query Pull($owner: String!, $name: String!, $number: Int!) { viewer { login } \
+const PULL: &str = "query Pull($owner: String!, $name: String!, $number: Int!, $cursor: String) { viewer { login } \
 repository(owner: $owner, name: $name) { pullRequest(number: $number) { id state mergeable \
 baseRefName headRefOid isMergeQueueEnabled mergeCommit { oid } mergeQueueEntry { id state \
 headCommit { oid } enqueuer { login } } timelineItems(last: 1, itemTypes: \
 [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { id reason \
-actor { login } } } } } } }";
+actor { login } beforeCommit { statusCheckRollup { contexts(first: 100, after: $cursor) { \
+pageInfo { hasNextPage endCursor } nodes { __typename \
+... on CheckRun { name conclusion isRequired(pullRequestNumber: $number) } \
+... on StatusContext { context state isRequired(pullRequestNumber: $number) } \
+} } } } } } } } } }";
 
 const ENQUEUE: &str = "mutation Enqueue($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: \
 {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { id } } }";
@@ -87,6 +91,82 @@ pub struct Removal {
     pub id: String,
     pub reason: Option<String>,
     pub actor: Option<Login>,
+    before_commit: Option<Group>,
+    /// Required failures across all pages of the queue's merge commit.
+    #[serde(skip)]
+    pub failures: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Group {
+    status_check_rollup: Option<Rollup>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Rollup {
+    contexts: Contexts,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Contexts {
+    nodes: Vec<Option<Context>>,
+    page_info: PageInfo,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "__typename", rename_all_fields = "camelCase")]
+enum Context {
+    CheckRun {
+        name: String,
+        conclusion: Option<String>,
+        is_required: bool,
+    },
+    StatusContext {
+        context: String,
+        state: String,
+        is_required: bool,
+    },
+}
+
+impl Removal {
+    /// A failed_checks removal can also mean a timeout or cancellation. Only the queue's
+    /// own removal and an explicit failure on the merge it built establish a broken merge.
+    fn queue_checks(&self) -> Option<&Contexts> {
+        if self.reason.as_deref() != Some("failed_checks")
+            || self.actor.as_ref()?.login != "github-merge-queue"
+        {
+            return None;
+        }
+        let group = self.before_commit.as_ref()?;
+        Some(&group.status_check_rollup.as_ref()?.contexts)
+    }
+}
+
+impl Context {
+    fn failure(&self) -> Option<String> {
+        match self {
+            Self::CheckRun {
+                name,
+                conclusion: Some(state),
+                is_required: true,
+            }
+            | Self::StatusContext {
+                context: name,
+                state,
+                is_required: true,
+            } if state == "FAILURE" && !name.trim().is_empty() => Some(name.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -244,17 +324,56 @@ impl Forge<'_> {
         self.gh(class, &args)
     }
 
-    pub fn pull(&self) -> Result<Pull, Failed> {
+    fn read_pull(&self, cursor: Option<&str>) -> Result<Pull, Failed> {
         let (owner, name) = self.owner_name();
         let number = self.number.to_string();
-        let text = self.graphql(
-            Class::Local,
-            PULL,
-            &[("owner", owner), ("name", name), ("number", &number)],
-        )?;
+        let mut vars = vec![
+            ("owner", owner),
+            ("name", name),
+            ("number", number.as_str()),
+        ];
+        if let Some(cursor) = cursor {
+            vars.push(("cursor", cursor));
+        }
+        let text = self.graphql(Class::Local, PULL, &vars)?;
         let data: Data<PullData> = read(&text, "the pull request's read")?;
         let mut pull = data.data.repository.pull_request;
         pull.viewer = data.data.viewer.login;
+        Ok(pull)
+    }
+
+    /// Keep the latest pull state, but never combine checks from different removals.
+    pub fn pull(&self) -> Result<Pull, Failed> {
+        let mut pull = self.read_pull(None)?;
+        let mut failures = Vec::new();
+        let mut cursors = std::collections::HashSet::new();
+        while let Some(removal) = pull.timeline_items.nodes.last_mut()
+            && let Some(checks) = removal.queue_checks()
+        {
+            failures.extend(checks.nodes.iter().flatten().filter_map(Context::failure));
+            if !checks.page_info.has_next_page {
+                removal.failures = failures;
+                break;
+            }
+            let cursor = checks.page_info.end_cursor.as_deref().ok_or_else(|| {
+                Failed::Other("the queue's checks have another page but no cursor".to_owned())
+            })?;
+            if !cursors.insert(cursor.to_owned()) {
+                return Err(Failed::Other(
+                    "the queue's checks repeated a page cursor".to_owned(),
+                ));
+            }
+            let next = self.read_pull(Some(cursor))?;
+            if next
+                .removal()
+                .is_none_or(|r| r.id != removal.id || r.queue_checks().is_none())
+            {
+                return Err(Failed::Other(
+                    "the queue removal changed while reading its checks".to_owned(),
+                ));
+            }
+            pull = next;
+        }
         Ok(pull)
     }
 

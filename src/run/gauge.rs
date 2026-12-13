@@ -235,13 +235,7 @@ impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Exit(status) => write!(f, "codexbar exited with {status}"),
-            Self::Json(error) => write!(
-                f,
-                "invalid codexbar JSON ({:?}) at line {}, column {}",
-                error.classify(),
-                error.line(),
-                error.column()
-            ),
+            Self::Json(error) => write!(f, "invalid codexbar JSON: {error}"),
             Self::MissingPercentage => f.write_str("no number at usage.secondary.usedPercent"),
         }
     }
@@ -249,7 +243,7 @@ impl fmt::Display for ReadError {
 
 enum Failure {
     Run(spawn::Failure),
-    Answer(ReadError),
+    Answer { why: ReadError, stderr: Vec<u8> },
 }
 
 impl fmt::Display for Failure {
@@ -264,12 +258,11 @@ impl fmt::Display for Failure {
                 cleanup,
                 ..
             }) => {
-                // Provider output can echo arbitrary text. Keep only the size.
                 write!(
                     f,
-                    "codexbar passed its {}-second deadline ({} stderr bytes)",
+                    "codexbar passed its {}-second deadline (stderr {:?})",
                     effective.as_secs(),
-                    stderr.len(),
+                    String::from_utf8_lossy(stderr).trim()
                 )?;
                 for error in cleanup {
                     write!(f, ". Could not clean up codexbar ({error})")?;
@@ -279,7 +272,13 @@ impl fmt::Display for Failure {
             Self::Run(error @ spawn::Failure::Broke { .. }) => {
                 write!(f, "could not read codexbar: {error}")
             }
-            Self::Answer(why) => why.fmt(f),
+            Self::Answer { why, stderr } => {
+                write!(
+                    f,
+                    "{why} (stderr {:?})",
+                    String::from_utf8_lossy(stderr).trim()
+                )
+            }
         }
     }
 }
@@ -307,10 +306,16 @@ fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
         true => Reading::from_json(&out.stdout),
         false => Err(ReadError::Exit(out.status)),
     };
-    reading.map_err(Failure::Answer)
+    reading.map_err(|why| Failure::Answer {
+        why,
+        stderr: out.stderr,
+    })
 }
 
-pub(super) struct Gate(State);
+pub(super) struct Gate {
+    state: State,
+    command: &'static str,
+}
 
 pub(super) enum Permission<'a> {
     Start,
@@ -324,36 +329,23 @@ enum State {
         reading: Result<Reading, Failure>,
         announced: bool,
     },
-    Held,
+    Held(String),
 }
 
 impl Gate {
     pub(super) fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
-        let (provider, source) = match account {
-            Account::Codex => ("codex", "auto"),
-            Account::Claude(_) => ("claude", "cli"),
-        };
+        Self::read_for("cm run", account, profile_dir)
+    }
+
+    pub(super) fn read_for(
+        command: &'static str,
+        account: Account<'_>,
+        profile_dir: Option<&Path>,
+    ) -> Self {
         let reading = read(profile_dir);
-        let (used_percent, reset, reason) = match &reading {
-            Ok(value) => (
-                Some(value.used),
-                value.reset.as_ref().ok().map(tracing::field::display),
-                value.reset.as_ref().err().map(|error| error.to_string()),
-            ),
-            Err(error) => (None, None, Some(error.to_string())),
-        };
-        tracing::debug!(
-            account = account.to_string(),
-            program = "codexbar",
-            provider,
-            source,
-            used_percent,
-            reset,
-            reason,
-            "weekly gauge read"
-        );
-        Self(
-            if reading
+        Self {
+            command,
+            state: if reading
                 .as_ref()
                 .is_ok_and(|reading| reading.used < account.ceiling())
             {
@@ -364,11 +356,14 @@ impl Gate {
                     announced: false,
                 }
             },
-        )
+        }
     }
 
-    pub(super) fn held(&self) -> bool {
-        matches!(self.0, State::Held)
+    pub(super) fn hold(&self) -> Option<&str> {
+        match &self.state {
+            State::Held(detail) => Some(detail),
+            _ => None,
+        }
     }
 
     pub(super) fn permission<'a>(
@@ -376,13 +371,11 @@ impl Gate {
         account: Account<'_>,
         until: Option<&'a ResetTime>,
         now: u64,
-        lanes: impl Iterator<Item = &'a str>,
-        pass_span: &tracing::Span,
     ) -> Permission<'a> {
-        let reading = match &self.0 {
+        let reading = match &self.state {
             State::BelowCeiling => return Permission::Start,
             State::AtCeiling { reading, .. } => reading,
-            State::Held => return Permission::Hold,
+            State::Held(_) => return Permission::Hold,
         };
         let reset = match reading {
             Ok(value) => value.reset.as_ref(),
@@ -391,44 +384,28 @@ impl Gate {
         let refusal = match until {
             Some(until) => match check(until, reset, now) {
                 Ok(()) => return Permission::PushThrough(until),
-                Err(reason) => Some(reason.to_string()),
+                Err(reason) => format!(". push_through until {until} refused ({reason})"),
             },
-            None => None,
+            None => String::new(),
         };
-        let (reason, used_percent, resets_at, read_failure) = match reading {
-            Ok(value) => (
-                "weekly ceiling",
-                Some(value.used),
-                value.reset.as_ref().ok().map(tracing::field::display),
-                None,
-            ),
-            Err(error) => ("weekly gauge unread", None, None, Some(error.to_string())),
+        let usage = match reading {
+            Ok(value) => match &value.reset {
+                Ok(reset) => format!("{}% weekly, reset {reset}", value.used),
+                Err(why) => format!("{}% weekly, {why}", value.used),
+            },
+            Err(error) => format!("weekly gauge unread: {error}"),
         };
-        for lane in lanes {
-            // Authorization can expire during one start's client setup, holding other lanes too.
-            tracing::info!(
-                parent: pass_span,
-                lane,
-                account = account.to_string(),
-                reason,
-                used_percent,
-                resets_at,
-                ceiling = account.ceiling(),
-                read_failure = read_failure.as_deref(),
-                push_through_until = until.map(tracing::field::display),
-                push_through_refusal = refusal.as_deref(),
-                "starts held"
-            );
-        }
-        self.0 = State::Held;
+        let ceiling = account.ceiling();
+        self.state = State::Held(format!("{usage}, ceiling {ceiling}%{refusal}"));
         Permission::Hold
     }
 
-    pub(super) fn announce(&mut self, until: &ResetTime) {
-        if let State::AtCeiling { announced, .. } = &mut self.0
+    pub(super) fn announce(&mut self, account: Account<'_>, until: &ResetTime) {
+        if let State::AtCeiling { announced, .. } = &mut self.state
             && !std::mem::replace(announced, true)
         {
-            tracing::info!(%until, "weekly ceiling push-through used");
+            let command = self.command;
+            eprintln!("{command}: {account} pushed through (push_through until {until})");
         }
     }
 }

@@ -175,15 +175,14 @@ pub async fn call<T: Serialize>(
             Err(Error::Unavailable(why.without_url().to_string()))
         }
         Err(Sent::CommunicationError(why) | Sent::ResponseBodyError(why)) => {
-            Err(Error::Unreachable(why.to_string()))
+            // A request URL can contain a claim ID. Write failures can become release reasons.
+            Err(Error::Unreachable(why.without_url().to_string()))
         }
         Err(Sent::UnexpectedResponse(answer)) => Err(Error::BadReply {
             operation,
             why: format!("status {}", answer.status()),
         }),
-        Err(Sent::InvalidRequest(why) | Sent::Custom(why)) => {
-            Err(Error::ApiRequest { operation, why })
-        }
+        Err(Sent::InvalidRequest(why) | Sent::Custom(why)) => Err(Error::Input(why)),
         Err(Sent::InvalidUpgrade(why)) => Err(Error::BadReply {
             operation,
             why: why.to_string(),
@@ -199,19 +198,14 @@ where
     F: FnMut() -> Result<Fut, Error>,
     Fut: Future<Output = Result<T, Error>>,
 {
-    retry(attempt, |error, wait| {
-        eprintln!(
-            "{}; sending again in {}s",
-            error.diagnostic(),
-            wait.as_secs()
-        );
-    })
-    .await
+    patiently_with(attempt, || {}).await
 }
 
-pub async fn retry<T, F, Fut>(
+/// Observe an unanswered attempt before retrying. A refusal on the retry only
+/// describes that attempt, so some callers need to remember the earlier one.
+pub(crate) async fn patiently_with<T, F, Fut>(
     mut attempt: F,
-    waiting: impl Fn(&Error, Duration),
+    mut on_retry: impl FnMut(),
 ) -> Result<T, Error>
 where
     F: FnMut() -> Result<Fut, Error>,
@@ -222,7 +216,8 @@ where
     loop {
         match attempt()?.await {
             Err(error) if error.retried() && start.elapsed() + wait < patience => {
-                waiting(&error, wait);
+                on_retry();
+                eprintln!("{error}; sending again in {}s", wait.as_secs());
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(60));
             }

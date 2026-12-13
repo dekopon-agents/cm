@@ -10,6 +10,7 @@
 )]
 
 mod api;
+mod config;
 mod error;
 mod git;
 mod harness;
@@ -17,28 +18,32 @@ mod id;
 mod lanes;
 mod plan;
 mod run;
+mod setup;
 mod spawn;
 mod strict;
+mod telemetry;
 mod tokens;
 mod upgrade;
 mod work;
 mod worktree;
 
+use std::cell::OnceCell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
-use tracing::Instrument;
-use tracing_subscriber::{
-    EnvFilter, Layer,
-    filter::{FilterExt, LevelFilter, filter_fn},
-    prelude::*,
-};
 
 use error::Error;
 use id::Id;
+
+const CLI_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("CM_BUILD_REVISION"),
+    ")"
+);
 
 /// Lowercase hex of `bytes`.
 pub fn hex(bytes: &[u8]) -> String {
@@ -48,7 +53,7 @@ pub fn hex(bytes: &[u8]) -> String {
 #[derive(Parser)]
 #[command(
     name = "cm",
-    version,
+    version = CLI_VERSION,
     about = "The cm API's command line",
     max_term_width = 100
 )]
@@ -63,7 +68,7 @@ says. Git runs as you: a commit, checkout, fetch or push cm makes in a worktree 
 repository's hooks and uses your identity, signing, filters and credentials."
 )]
 struct Cli {
-    /// The epoch: the API's, and the folder its tokens are read from.
+    /// The epoch and its token folder. Defaults to CM_EPOCH, then the user's cm config.
     #[arg(long, global = true)]
     epoch: Option<Id>,
     /// Print one JSON object.
@@ -92,6 +97,8 @@ enum Command {
     Card(CardCommand),
     /// Claim a card on a lane (work token).
     Claim(work::ClaimArgs),
+    /// Answer a named card on owner (read and owner work tokens).
+    Answer(work::answer::Args),
     /// Leave a note for the card's next worker (work token).
     Note {
         #[command(flatten)]
@@ -104,7 +111,9 @@ enum Command {
     /// cm wraps Git for the card, so run this rather than committing, rebasing and pushing by
     /// hand. In a worktree it commits what you left. On a direct card it rebases onto origin's
     /// main and pushes, and pushes again only when Git refuses because main moved. On a
-    /// pull-request card it pushes the branch and opens the pull request. After a direct push:
+    /// pull-request card it pushes the branch and opens the pull request. Only `cm run --loop`
+    /// starts merge work and keeps the starting branch tip through submission.
+    /// After a direct push:
     /// when cm cannot tell whether it landed, or after it the API gives no answer, refuses the
     /// token or asks for a newer cm, it stops, leaves HEAD where it is and prints, as its last
     /// line, the one `cm submit ... --commit <sha>` that finishes; a report that gets no answer
@@ -129,7 +138,9 @@ enum Command {
     /// what it left in .cm/result.json as `submit`, `verdict`, `bug-result`, `ask` or `release`
     /// would. A command that fails, leaves no result, or still runs with ten minutes of the lease
     /// left gives the claim back; so do a command that cannot start and any stop of cm's own Git
-    /// before the report, with what stopped it. A report that gets no answer, or is refused for
+    /// before the report, with what stopped it. Only `cm run --loop` starts merge work
+    /// in a fresh clone and submits its resolution to the existing pull request.
+    /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
     /// Write a child card under a bug or carding card's claim (work token).
@@ -161,7 +172,7 @@ enum Command {
     Copy,
     /// Run the starts, faults, stalls and daily copy duties (run and read tokens).
     /// With --loop, renew tokens and check weekly usage before launching workers. With --once, print the
-    /// start counts and exit non-zero if a duty failed. Only --once with --checkout can work
+    /// start counts and exit non-zero if a duty failed. Only --once with --worktree can work
     /// the ship lane (ship token). The ship script can wait two hours, so run that pass in the
     /// background or with no timeout shorter than that.
     Run(run::RunArgs),
@@ -379,15 +390,32 @@ enum TaintCommand {
 /// What every command is given beside its own arguments.
 pub struct Ctx {
     epoch: Option<Id>,
+    default_epoch: OnceCell<Id>,
+    config: OnceCell<config::Config>,
     pub json: bool,
-    looping: bool,
 }
 
 impl Ctx {
+    fn config(&self) -> Result<&config::Config, Error> {
+        if let Some(config) = self.config.get() {
+            return Ok(config);
+        }
+        let config = config::Config::read()?;
+        Ok(self.config.get_or_init(|| config))
+    }
+
     pub fn epoch(&self) -> Result<&Id, Error> {
-        self.epoch.as_ref().ok_or(Error::Input(
-            "--epoch is needed: it names the epoch and its token folder".to_owned(),
-        ))
+        if let Some(epoch) = self.epoch.as_ref().or_else(|| self.default_epoch.get()) {
+            return Ok(epoch);
+        }
+        let epoch = match std::env::var("CM_EPOCH") {
+            Ok(text) => text.parse().map_err(Error::EpochEnvironment)?,
+            Err(std::env::VarError::NotPresent) => {
+                self.config()?.epoch.clone().ok_or(Error::MissingEpoch)?
+            }
+            Err(error) => return Err(Error::EpochEnvironment(error.to_string())),
+        };
+        Ok(self.default_epoch.get_or_init(|| epoch))
     }
 
     /// Prints `value` as one JSON object with --json, otherwise `plain`.
@@ -458,11 +486,12 @@ pub fn stem(file: &std::path::Path, given: Option<Id>) -> Result<Id, Error> {
     }
 }
 
-async fn run(cli: Cli, looping: bool) -> Result<(), Error> {
+async fn run(cli: Cli) -> Result<(), Error> {
     let ctx = Ctx {
         epoch: cli.epoch,
+        default_epoch: OnceCell::new(),
+        config: OnceCell::new(),
         json: cli.json,
-        looping,
     };
     match cli.command {
         Command::Key(KeyCommand::New { out }) => {
@@ -519,6 +548,7 @@ async fn run(cli: Cli, looping: bool) -> Result<(), Error> {
         Command::Card(CardCommand::Bug { card, reason }) => plan::bug(&ctx, &card, reason).await,
         Command::Card(CardCommand::Show { card }) => plan::show_card(&ctx, &card).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
+        Command::Answer(args) => work::answer::run(&ctx, args).await,
         Command::Work(args) => work::work(&ctx, args).await,
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
@@ -585,39 +615,28 @@ fn main() -> ExitCode {
 #[tokio::main(flavor = "current_thread")]
 async fn run_main() -> ExitCode {
     let cli = Cli::parse();
-    let looping = matches!(&cli.command, Command::Run(args) if args.loop_mode);
-    let default = if looping {
-        LevelFilter::INFO
+    let result = if matches!(
+        cli.command,
+        Command::Run(_)
+            | Command::Work(_)
+            | Command::Claim(_)
+            | Command::Answer(_)
+            | Command::Start { .. }
+            | Command::Release(_)
+            | Command::Verdict(_)
+    ) {
+        telemetry::run(run(cli)).await
     } else {
-        LevelFilter::WARN
+        run(cli).await
     };
-    let filter = EnvFilter::builder()
-        .with_regex(false)
-        .with_default_directive(default.into())
-        .from_env_lossy();
-    let _logging = tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::fmt::layer()
-                .compact()
-                .with_ansi(false)
-                .with_writer(std::io::stderr)
-                // Dependency traces can carry raw request and response data.
-                .with_filter(filter_fn(|meta| {
-                    meta.target().starts_with("cm::") || meta.target() == "cm"
-                }))
-                // Keep context when a filter selects only a specific level or module.
-                .with_filter(filter.or(filter_fn(|meta| meta.is_span()))),
-        )
-        .set_default();
-    let scope = tracing::info_span!("command", epoch = cli.epoch.as_ref().map(Id::as_str));
-    match run(cli, looping).instrument(scope).await {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error @ (Error::Stale(_) | Error::Unsent(_))) => {
-            eprintln!("{}", error.diagnostic());
+            eprintln!("{error}");
             ExitCode::FAILURE
         }
         Err(error) => {
-            eprintln!("cm: {}", error.diagnostic());
+            eprintln!("cm: {error}");
             ExitCode::FAILURE
         }
     }

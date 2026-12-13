@@ -1,8 +1,10 @@
 //! Every way a command fails. A token never appears in one.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use crate::api::types::Problem;
+use crate::id::Id;
 
 pub(crate) const DIRECT_GRANT: &str = ".cm-direct.toml";
 
@@ -21,7 +23,10 @@ pub enum Error {
     /// The API refused the call's token: a renewed token may be answered otherwise.
     Token(Problem),
     /// The API refused this `cm` as too old.
-    Upgrade { min: String, sentence: String },
+    Upgrade {
+        min: String,
+        sentence: String,
+    },
     /// The API answered 5xx: it may not have seen the call.
     Unavailable(String),
     /// No answer at all: the connection failed or was lost.
@@ -36,25 +41,80 @@ pub enum Error {
         operation: &'static str,
         why: String,
     },
-    ApiRequest {
-        operation: &'static str,
+    /// A Git or `gh` command failed.
+    Tool {
+        command: String,
         why: String,
     },
-    /// A Git or `gh` command failed.
-    Tool { command: String, why: String },
     /// A file could not be read or written.
-    Io { path: String, why: std::io::Error },
+    Io {
+        path: String,
+        why: std::io::Error,
+    },
     /// What the command was given does not hold.
     Input(String),
+    MissingEpoch,
+    EpochEnvironment(String),
+    MissingConfigDirectory,
+    Config {
+        path: PathBuf,
+        why: Box<toml::de::Error>,
+    },
+    LaneHead {
+        lane: Id,
+        requested: Id,
+        head: String,
+    },
+    UnknownWorkerLane(Id),
+    WorkerCommandNeedsLaunch,
+    MergeNeedsLoop,
+    WorkerWithoutKit(Id),
+    WorkerSettings {
+        lane: Id,
+        problems: Vec<String>,
+    },
+    WorkerStartHeld {
+        lane: Id,
+        account: String,
+    },
+    DirectPull {
+        repository: String,
+        pull: u64,
+    },
+    DirectSetup(Vec<Error>),
+    WorktreeNeedsDirect,
     /// The destination's main does not grant direct commits for the work card.
     DirectGrant {
         repository: String,
         why: GrantProblem,
     },
+    /// The destination clone could not be made ready after claiming.
+    CloneSetup {
+        destination: String,
+        origin: String,
+        why: Box<Error>,
+    },
+    /// A claim retried with the lane's main tip names a different mapped origin.
+    BaseOriginMismatch {
+        repository: String,
+        base_origin: String,
+        target_origin: String,
+    },
     /// `.cm/claim.json` was written for another launch.
     Stale(String),
     /// A report never reached the API and was kept in `.cm/unsent.json`.
     Unsent(String),
+    /// A named answer acquired a claim for another card.
+    AnswerClaimMismatch {
+        expected: String,
+        claimed: String,
+    },
+    /// An answer stopped after claiming, and the release did not confirm it was given back.
+    AnswerRelease {
+        stopped: Box<Error>,
+        release: Box<Error>,
+        retry: Option<String>,
+    },
 }
 
 impl Error {
@@ -63,46 +123,6 @@ impl Error {
             path: path.display().to_string(),
             why,
         }
-    }
-
-    /// A worker's stderr is captured in its launch log, even with tracing off.
-    pub(crate) fn diagnostic(&self) -> impl fmt::Display + '_ {
-        fmt::from_fn(move |f| {
-            if crate::work::in_worker_log() {
-                fmt::Display::fmt(&self.log_reason(), f)
-            } else {
-                fmt::Display::fmt(self, f)
-            }
-        })
-    }
-
-    /// Server sentences and client decoding errors can quote request or response bodies.
-    pub fn log_reason(&self) -> impl fmt::Display + '_ {
-        fmt::from_fn(move |f| match self {
-            Self::Refused(p) | Self::Token(p) => match p {
-                Problem::Plain(p) => write!(f, "refused {}", p.code),
-                Problem::ClaimClosed(p) => write!(f, "refused {}", p.code),
-                Problem::UpgradeRequired(p) => write!(f, "refused {}", p.code),
-            },
-            Self::Upgrade { .. } => f.write_str("refused upgrade_required"),
-            Self::Unavailable(_) => f.write_str("the API failed"),
-            Self::Unreachable(_) => f.write_str("the API did not answer"),
-            Self::UnknownKey { operation, .. } => {
-                write!(f, "{operation} answered with an unknown key")
-            }
-            Self::BadReply { operation, .. } => {
-                write!(f, "{operation} answered outside the document")
-            }
-            Self::ApiRequest { operation, .. } => {
-                write!(f, "{operation} could not send the request")
-            }
-            Self::Tool { .. }
-            | Self::Io { .. }
-            | Self::Input(_)
-            | Self::DirectGrant { .. }
-            | Self::Stale(_)
-            | Self::Unsent(_) => fmt::Display::fmt(self, f),
-        })
     }
 
     /// A failure after which the same call is sent again: the API may not have seen it.
@@ -114,13 +134,30 @@ impl Error {
             | Self::Upgrade { .. }
             | Self::UnknownKey { .. }
             | Self::BadReply { .. }
-            | Self::ApiRequest { .. }
             | Self::Tool { .. }
             | Self::Io { .. }
             | Self::Input(_)
+            | Self::MissingEpoch
+            | Self::EpochEnvironment(_)
+            | Self::MissingConfigDirectory
+            | Self::Config { .. }
+            | Self::LaneHead { .. }
+            | Self::UnknownWorkerLane(_)
+            | Self::WorkerCommandNeedsLaunch
+            | Self::MergeNeedsLoop
+            | Self::WorkerWithoutKit(_)
+            | Self::WorkerSettings { .. }
+            | Self::WorkerStartHeld { .. }
+            | Self::DirectPull { .. }
+            | Self::DirectSetup(_)
+            | Self::WorktreeNeedsDirect
             | Self::DirectGrant { .. }
+            | Self::CloneSetup { .. }
+            | Self::BaseOriginMismatch { .. }
             | Self::Stale(_)
-            | Self::Unsent(_) => false,
+            | Self::Unsent(_)
+            | Self::AnswerClaimMismatch { .. }
+            | Self::AnswerRelease { .. } => false,
         }
     }
 
@@ -151,7 +188,61 @@ impl fmt::Display for Error {
             }
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
-            Self::Input(why) | Self::ApiRequest { why, .. } => f.write_str(why),
+            Self::Input(why) => f.write_str(why),
+            Self::MissingEpoch => {
+                f.write_str("--epoch, CM_EPOCH or an epoch in the user's cm config is needed")
+            }
+            Self::EpochEnvironment(why) => write!(f, "CM_EPOCH: {why}"),
+            Self::MissingConfigDirectory => {
+                f.write_str("XDG_CONFIG_HOME or HOME is needed to find the user's cm config")
+            }
+            Self::Config { path, why } => write!(f, "{}: {}", path.display(), why.message()),
+            Self::LaneHead {
+                lane,
+                requested,
+                head,
+            } => {
+                write!(
+                    f,
+                    "requested card {requested}, but lane {lane} serves {head} first"
+                )
+            }
+            Self::UnknownWorkerLane(lane) => write!(f, "no row for lane {lane} in the lane table"),
+            Self::WorkerCommandNeedsLaunch => {
+                f.write_str("a given command needs --launch <id> for a recorded launch")
+            }
+            Self::MergeNeedsLoop => {
+                f.write_str("only `cm run --loop` starts merge work and submits its result")
+            }
+            Self::WorkerWithoutKit(lane) => write!(
+                f,
+                "lane {lane} has no kit. Use a recorded launch with --launch <id> -- <command>"
+            ),
+            Self::WorkerSettings { lane, problems } => {
+                write!(f, "settings for lane {lane}: {}", problems.join(", "))
+            }
+            Self::WorkerStartHeld { lane, account } => {
+                write!(
+                    f,
+                    "cannot start lane {lane}: {account} is held by the weekly gauge"
+                )
+            }
+            Self::DirectPull { repository, pull } => {
+                write!(
+                    f,
+                    "{repository} pull request #{pull} requires branch work, but this claim needs direct commits"
+                )
+            }
+            Self::DirectSetup(problems) => f.write_str(
+                &problems
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(". "),
+            ),
+            Self::WorktreeNeedsDirect => f.write_str(
+                "this launch has a branch checkout, but this request requires direct commits",
+            ),
             Self::DirectGrant { repository, why } => {
                 write!(
                     f,
@@ -174,8 +265,38 @@ impl fmt::Display for Error {
                     }
                 }
             }
+            Self::CloneSetup {
+                destination,
+                origin,
+                why,
+            } => write!(f, "could not prepare {destination} from {origin:?}: {why}"),
+            Self::BaseOriginMismatch {
+                repository,
+                base_origin,
+                target_origin,
+            } => write!(
+                f,
+                "repository {repository} maps to {target_origin:?}, but the claim's base came from the lane origin {base_origin:?}"
+            ),
             Self::Stale(why) => write!(f, "stale: {why}"),
             Self::Unsent(why) => write!(f, "unsent: {why}"),
+            Self::AnswerClaimMismatch { expected, claimed } => {
+                write!(
+                    f,
+                    "asked to answer {expected}, but the launch claimed {claimed}"
+                )
+            }
+            Self::AnswerRelease {
+                stopped,
+                release,
+                retry,
+            } => {
+                write!(f, "{stopped}\ncm: release failed: {release}")?;
+                if let Some(command) = retry {
+                    write!(f, "\n{command}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
