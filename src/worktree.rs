@@ -5,6 +5,8 @@
 //! One folder holds one lane's newest claim, in `.cm/claim.json`. A report given a
 //! `--launch` that file was not written for does nothing.
 
+mod retry;
+
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -292,12 +294,12 @@ pub(crate) fn finished_checkout(dir: &Path) -> Result<(), Error> {
     git(dir, &["config", "--local", "--unset", PENDING_CHECKOUT]).map(drop)
 }
 
-/// Whether the worktree differs from `HEAD`. An unresolved conflict is refused, and so is
-/// a tracked file on disk whose index entry tells Git not to look at it (assume-unchanged
-/// or skip-worktree), since neither `status` nor `add` would see an edit to it; one not on
-/// disk is a sparse checkout's and is left alone. Paths are read as bytes.
-fn dirty(dir: &Path) -> Result<bool, Error> {
-    let entries = crate::git::bytes(dir, &["ls-files", "-v", "-z"])?;
+const INDEX_ENTRIES: [&str; 3] = ["ls-files", "-v", "-z"];
+
+/// Refuse unresolved conflicts and tracked files on disk whose index entries tell Git
+/// to skip them (assume-unchanged or skip-worktree), since `status` and `add` would miss
+/// an edit. A skipped file absent from disk belongs to a sparse checkout.
+fn check_index(dir: &Path, entries: &[u8]) -> Result<(), Error> {
     let tagged: Vec<(&[u8], &OsStr)> = entries
         .split(|b| *b == 0)
         .filter_map(|e| {
@@ -329,6 +331,11 @@ fn dirty(dir: &Path) -> Result<bool, Error> {
             hidden.join(", ")
         )));
     }
+    Ok(())
+}
+
+fn dirty(dir: &Path) -> Result<bool, Error> {
+    check_index(dir, &crate::git::bytes(dir, &INDEX_ENTRIES)?)?;
     let status = ["status", "--porcelain", "-z", "--untracked-files=all"];
     Ok(!crate::git::bytes(dir, &status)?.is_empty())
 }
@@ -403,10 +410,7 @@ fn marked(dir: &Path, mark: &str, is_ref: bool) -> Result<Option<String>, Error>
     Ok(there.then_some(what))
 }
 
-/// Before a submit commits or pushes anything: no Git operation is in progress in the
-/// worktree, whoever started it, since `HEAD` is then not the worker's result; and `HEAD`
-/// is where the claim put it, detached for a direct card and on its branch otherwise.
-pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
+fn no_operation(dir: &Path) -> Result<(), Error> {
     for (mark, is_ref, ends, _) in IN_PROGRESS {
         if let Some(what) = marked(dir, mark, *is_ref)? {
             return Err(Error::Input(format!(
@@ -414,6 +418,14 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Before a submit commits or pushes anything: no Git operation is in progress in the
+/// worktree, whoever started it, since `HEAD` is then not the worker's result; and `HEAD`
+/// is where the claim put it, detached for a direct card and on its branch otherwise.
+pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
+    no_operation(dir)?;
     let current = git(dir, &["branch", "--show-current"])?;
     match (branch, current.as_str()) {
         (None, "") => Ok(()),
@@ -439,6 +451,7 @@ pub fn check_out(
     file: &ClaimFile,
     pending: bool,
     direct_base: Option<Oid>,
+    attempt_roots: &[PathBuf],
 ) -> Result<(), Error> {
     let place = match direct_base {
         Some(commit) => Place::Detached {
@@ -457,6 +470,9 @@ pub fn check_out(
         if matches!(place, Place::Detached { .. }) {
             return Ok(());
         }
+    }
+    if let Place::Branch(target) = &place {
+        retry::keep(dir, file, target, attempt_roots)?;
     }
     let scratch = matches!(place, Place::Detached { scratch: true, .. });
     for (mark, is_ref, _, end) in IN_PROGRESS {
