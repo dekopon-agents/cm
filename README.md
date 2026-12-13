@@ -96,7 +96,9 @@ loop exits. Ships need the ship token and use no model or weekly gauge.
 
 Use a checkout for one repository. If its origin differs from a claim's target,
 the worker gives the claim back without spending an attempt. The loop reports the
-mismatch and holds shipping through the next pass before retrying with setup backoff.
+mismatch and skips shipping on the next pass that sees the gate available again.
+It records that skip beside the launch log so a restart preserves it. A successful
+setup on another ship resets the backoff but leaves the skip in place.
 
 Each model or ship lane has a rolling hourly ceiling of six wasted starts by default. Set
 `ceiling` to a positive integer in the lane's table to override the default on the

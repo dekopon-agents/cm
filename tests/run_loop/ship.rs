@@ -288,3 +288,116 @@ fn wrong_repository_releases_setup_and_holds_before_retry() {
     assert!(!rig.path("home/unexpected").exists());
     assert!(!rig.path("home/gauge-calls").exists());
 }
+
+fn replay_mismatch(rig: &Rig) -> Api {
+    configure(rig, 6);
+    let mut state = rig.basic(vec![lane("ship", &[GATE], 2, 0)]);
+    prior_start(&mut state.events, "ship", rig.now - 120, GATE, 1);
+    let logs = rig.path("logs/ship");
+    create(&logs);
+    let failed = fs::File::create(logs.join("old-2.setup.json")).unwrap();
+    serde_json::to_writer(
+        &failed,
+        &json!({
+            "setup":"failed", "stage":"after_claim", "reason":"wrong repository"
+        }),
+    )
+    .unwrap();
+    let at = UNIX_EPOCH + Duration::from_secs(rig.now - 100);
+    failed
+        .set_times(fs::FileTimes::new().set_modified(at))
+        .unwrap();
+    state
+}
+
+// Refuse retry starts so the test observes the decision without spawning
+// another worker or changing the history under replay.
+fn replay_pass(rig: &Rig, state: &Api) -> (String, usize) {
+    let mut replay = rig.basic(Vec::new());
+    replay.events.clone_from(&state.events);
+    replay.demand.clone_from(&state.demand);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with(START) {
+            return (409, problem("nothing_claimable", "taken"));
+        }
+        replay.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 1);
+    (text(&runner.stop()).1, requests(&api, START).len())
+}
+
+#[test]
+fn restart_after_backoff_still_skips_the_released_ship_exactly_once() {
+    let rig = Rig::new();
+    let mut state = replay_mismatch(&rig);
+    state.events.push(release_event(4, rig.now - 90, GATE, 1));
+    let (stderr, starts) = replay_pass(&rig, &state);
+    assert!(stderr.contains("wrong repository"), "{stderr}");
+    assert_eq!(starts, 0, "{stderr}");
+    assert_eq!(replay_pass(&rig, &state).1, 1);
+}
+
+#[test]
+fn another_ready_ship_cannot_clear_the_mismatch_or_its_notice() {
+    let rig = Rig::new();
+    let mut state = replay_mismatch(&rig);
+    // Both workers finished setup between reads, with the success last.
+    prior_start(&mut state.events, "ship", rig.now - 118, "other~ship~1", 1);
+    state.events.push(release_event(6, rig.now - 90, GATE, 1));
+    state
+        .events
+        .push(release_event(7, rig.now - 80, "other~ship~1", 1));
+    fs::write(
+        rig.path("logs/ship/old-4.setup.json"),
+        r#"{"setup":"ready"}"#,
+    )
+    .unwrap();
+    let (stderr, starts) = replay_pass(&rig, &state);
+    assert!(stderr.contains("wrong repository"), "{stderr}");
+    assert_eq!(starts, 0, "{stderr}");
+    let (stderr, starts) = replay_pass(&rig, &state);
+    assert!(!stderr.contains("wrong repository"), "{stderr}");
+    assert_eq!(starts, 1, "{stderr}");
+}
+
+#[test]
+fn a_pass_during_release_cannot_spend_the_ship_skip() {
+    let rig = Rig::new();
+    let state = replay_mismatch(&rig);
+    let pass = Cell::new(0);
+    let released = release_event(4, rig.now, GATE, 1);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            pass.set(pass.get() + 1);
+            if pass.get() == 1 {
+                return (200, json!({"lanes":[lane("ship", &[], 0, 0)]}).to_string());
+            }
+        }
+        if req.path == EVENTS && pass.get() > 1 {
+            let mut entries = state.events.clone();
+            entries.push(released.clone());
+            return (
+                200,
+                json!({"lineage":"l-1", "page":"all", "entries":entries}).to_string(),
+            );
+        }
+        if req.path.ends_with(START) {
+            return (409, problem("nothing_claimable", "taken"));
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 3);
+    let stderr = text(&runner.stop()).1;
+    let mut pass = 0;
+    let mut starts = Vec::new();
+    for req in api.requests() {
+        if req.path == DEMAND {
+            pass += 1;
+        } else if req.path.ends_with(START) {
+            starts.push(pass);
+        }
+    }
+    assert_eq!(starts, [3], "{stderr}");
+}

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{Logged, VerbWord};
 use crate::error::Error;
-use crate::id::Id;
+use crate::id::{Id, same};
 use crate::setup::{self, Alert, Outcome, Stage};
 
 const HOLD: u32 = 3;
@@ -32,7 +32,11 @@ struct Start {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
     Event(u64),
-    Confirmed { index: usize, logs: PathBuf },
+    Confirmed {
+        index: usize,
+        logs: PathBuf,
+        card: String,
+    },
 }
 
 pub(super) struct History {
@@ -41,6 +45,38 @@ pub(super) struct History {
     starts: BTreeMap<String, Start>,
     outcomes: BTreeMap<String, (SystemTime, Outcome)>,
     pending: BTreeSet<String>,
+    ship_holds: BTreeMap<String, ShipHold>,
+}
+
+struct ShipHold {
+    log: PathBuf,
+    at: SystemTime,
+    reason: String,
+}
+
+impl ShipHold {
+    fn pending(log: PathBuf, at: SystemTime, reason: &str) -> Option<Self> {
+        let marker = log.with_extension("skipped");
+        match marker.try_exists() {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(error) => eprintln!("cm run: cannot check {}: {error}", marker.display()),
+        }
+        Some(Self {
+            log,
+            at,
+            reason: reason.to_owned(),
+        })
+    }
+
+    fn skipped(&self) {
+        let marker = self.log.with_extension("skipped");
+        if let Err(error) = fs::File::create_new(&marker)
+            && error.kind() != ErrorKind::AlreadyExists
+        {
+            eprintln!("cm run: cannot save {}: {error}", marker.display());
+        }
+    }
 }
 
 impl History {
@@ -52,6 +88,7 @@ impl History {
             starts: BTreeMap::new(),
             outcomes: BTreeMap::new(),
             pending: BTreeSet::new(),
+            ship_holds: BTreeMap::new(),
         })
     }
 
@@ -116,7 +153,7 @@ impl History {
         }
     }
 
-    pub(super) fn confirm(&mut self, lane: &str, launch: &Id, logs: &Path) {
+    pub(super) fn confirm(&mut self, lane: &str, launch: &Id, logs: &Path, card: &str) {
         self.starts.insert(
             launch.as_str().to_ascii_lowercase(),
             Start {
@@ -125,6 +162,7 @@ impl History {
                 source: Source::Confirmed {
                     index: self.starts.len(),
                     logs: logs.to_owned(),
+                    card: card.to_owned(),
                 },
             },
         );
@@ -159,9 +197,15 @@ impl History {
                 // Check liveness first. A worker that exits during this check either
                 // published an outcome we can now read or still holds its retry this pass.
                 running |= worker_running(&log_path(dir, launch));
-                read_outcome(&setup::path(dir, launch))
+                read_outcome(&setup::path(dir, launch)).map(|record| (dir, record))
             });
-            if let Some(record) = record {
+            if let Some((dir, record)) = record {
+                if same(lane, super::SHIP)
+                    && let (at, Outcome::Failed { reason, .. }) = &record
+                    && let Some(hold) = ShipHold::pending(log_path(dir, launch), *at, reason)
+                {
+                    self.ship_holds.insert(key.clone(), hold);
+                }
                 self.outcomes.insert(key.clone(), record);
             } else if running {
                 self.pending.insert(lane.to_ascii_lowercase());
@@ -318,14 +362,13 @@ struct Hold {
     launch: String,
     count: u32,
     reason: String,
-    failed_at: SystemTime,
     retry_at: SystemTime,
 }
 
 impl Failure<'_> {
     fn threshold(&self) -> u32 {
         // A different target will never match the loop's single ship checkout.
-        if crate::id::same(self.lane, super::SHIP) {
+        if same(self.lane, super::SHIP) {
             1
         } else {
             HOLD
@@ -346,7 +389,6 @@ pub(super) enum Starts {
 
 #[derive(Default)]
 pub(super) struct Lanes {
-    last_pass: Option<SystemTime>,
     held: BTreeMap<String, Hold>,
     alerted: BTreeMap<String, String>,
 }
@@ -395,16 +437,50 @@ impl Lanes {
                     launch: failure.launch.to_owned(),
                     count: failure.count,
                     reason: failure.reason.to_owned(),
-                    failed_at: failure.at,
                     retry_at: history.retry_at(&failure, every),
                 });
             self.held.insert(key, hold);
         }
     }
 
-    pub(super) fn finish_pass(&mut self, began: SystemTime, printed: &mut BTreeSet<String>) {
-        self.print_holds(printed);
-        self.last_pass = Some(began);
+    /// A mismatch is published before release. Only a later demand that offers
+    /// that gate again can spend its skip. Keep this per launch: another ship
+    /// can clear the failure streak before either outcome is observed.
+    pub(super) fn skip_ships(
+        &self,
+        history: &mut History,
+        claims: &super::history::History,
+        cards: &[String],
+        began: SystemTime,
+    ) -> bool {
+        let mut skip = false;
+        history.ship_holds.retain(|launch, hold| {
+            if hold.at >= began || worker_running(&hold.log) {
+                skip = true;
+                return true;
+            }
+            let card =
+                claims
+                    .claimed_card(launch)
+                    .or_else(|| match &history.starts.get(launch)?.source {
+                        Source::Confirmed { card, .. } => Some(card.as_str()),
+                        Source::Event(_) => None,
+                    });
+            if card.is_some_and(|card| !cards.iter().any(|c| same(c, card))) {
+                return true;
+            }
+            skip = true;
+            if !self
+                .held
+                .get(super::SHIP)
+                .is_some_and(|h| same(&h.launch, launch))
+            {
+                eprintln!("cm run: hold: ship: setup failed: {}", hold.reason);
+            }
+            hold.skipped();
+            false
+        });
+        skip
     }
 
     pub(super) fn print_holds(&self, printed: &mut BTreeSet<String>) {
@@ -420,15 +496,12 @@ impl Lanes {
 
     pub(super) fn starts(&self, history: &History, lane: &str, began: SystemTime) -> Starts {
         let lane = lane.to_ascii_lowercase();
+        // A mismatch discovered between starts holds the rest of this batch.
+        if lane == super::SHIP && history.ship_holds.values().any(|hold| hold.at >= began) {
+            return Starts::Hold;
+        }
         match self.held.get(&lane) {
             Some(hold) if began < hold.retry_at || history.pending.contains(&lane) => Starts::Hold,
-            // Even a pass longer than the backoff must leave the next pass clear.
-            Some(hold)
-                if lane == super::SHIP
-                    && self.last_pass.is_some_and(|last| hold.failed_at >= last) =>
-            {
-                Starts::Hold
-            }
             Some(_) => Starts::Retry,
             None => Starts::Open,
         }
@@ -457,6 +530,7 @@ mod tests {
             starts: BTreeMap::new(),
             outcomes: BTreeMap::new(),
             pending: BTreeSet::new(),
+            ship_holds: BTreeMap::new(),
         };
         let mut lanes = Lanes::default();
         let every = Duration::from_secs(60);
@@ -529,25 +603,43 @@ mod tests {
             starts: BTreeMap::new(),
             outcomes: BTreeMap::new(),
             pending: BTreeSet::new(),
+            ship_holds: BTreeMap::new(),
         };
         let mut lanes = Lanes::default();
         let every = Duration::from_secs(60);
         let failed = UNIX_EPOCH + every;
         let launch = "ship-start".parse().unwrap();
-        history.confirm("Ship", &launch, dir.path());
-        history.record(
-            &launch,
-            failed,
-            Outcome::Failed {
+        history.confirm("Ship", &launch, dir.path(), "gate");
+        let path = setup::path(dir.path(), &launch);
+        setup::write(
+            &path,
+            &Outcome::Failed {
                 stage: Stage::AfterClaim,
                 reason: "wrong repository".into(),
             },
-        );
-        lanes.finish_pass(UNIX_EPOCH, &mut BTreeSet::new());
+        )
+        .unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(failed))
+            .unwrap();
+        history.refresh();
         lanes.refresh(&history, every);
         let next = failed + every * 2;
-        assert!(matches!(lanes.starts(&history, "ship", next), Starts::Hold));
-        lanes.finish_pass(next, &mut BTreeSet::new());
+        let claims = super::super::history::History::default();
+        assert!(matches!(
+            lanes.starts(&history, "ship", UNIX_EPOCH),
+            Starts::Hold
+        ));
+        let log = fs::File::create(log_path(dir.path(), &launch)).unwrap();
+        log.try_lock().unwrap();
+        assert!(lanes.skip_ships(&mut history, &claims, &["gate".into()], next));
+        log.unlock().unwrap();
+        // The worker may have exited before release was confirmed. An unrelated
+        // gate alone cannot spend the skip, even if the retry deadline passed.
+        assert!(!lanes.skip_ships(&mut history, &claims, &["other".into()], next));
+        assert!(lanes.skip_ships(&mut history, &claims, &["GATE".into()], next));
+        assert!(!lanes.skip_ships(&mut history, &claims, &["gate".into()], next + every));
         assert!(matches!(
             lanes.starts(&history, "ship", next + every),
             Starts::Retry

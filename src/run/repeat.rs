@@ -117,7 +117,7 @@ pub(super) async fn run(
             every,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
-        setups.finish_pass(pass_time, &mut printed);
+        setups.print_holds(&mut printed);
         if interrupt.wait(every.saturating_sub(began.elapsed())).await {
             break;
         }
@@ -307,6 +307,13 @@ impl Pass<'_> {
                 self.notices.fault(lane, &fault.reason);
                 continue;
             }
+            if same(lane, SHIP)
+                && self
+                    .setups
+                    .skip_ships(self.history, &history, &row.claimable, self.began)
+            {
+                continue;
+            }
             if matches!(
                 self.setups.starts(self.history, lane, self.began),
                 Starts::Hold
@@ -476,7 +483,7 @@ impl Pass<'_> {
                             return Ok(None);
                         }
                         in_flight.insert(card.as_str());
-                        self.history.confirm(lane, &launch, ready.logs());
+                        self.history.confirm(lane, &launch, ready.logs(), card);
                         launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
                             .map(Some)
                     })
