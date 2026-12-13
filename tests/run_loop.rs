@@ -11,6 +11,8 @@ mod repositories;
 mod reviews;
 #[path = "run_loop/setup.rs"]
 mod setup;
+#[path = "run_loop/trace.rs"]
+mod trace;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -147,6 +149,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
 
     fn command(&self, api: &StandIn, exe: &Path) -> Command {
         let mut command = Command::new(exe);
+        common::telemetry::isolate(&mut command);
         command
             .current_dir(self.dir.path())
             .env("CM_API", &api.url)
@@ -155,6 +158,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
             .env("HOME", self.path("home"))
             .env("XDG_STATE_HOME", self.path("state"))
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env("CODEX_HOME", self.path("codex"))
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")

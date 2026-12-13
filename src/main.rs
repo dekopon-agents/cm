@@ -20,6 +20,7 @@ mod run;
 mod setup;
 mod spawn;
 mod strict;
+mod telemetry;
 mod tokens;
 mod upgrade;
 mod work;
@@ -587,7 +588,22 @@ fn main() -> ExitCode {
 
 #[tokio::main(flavor = "current_thread")]
 async fn run_main() -> ExitCode {
-    match run(Cli::parse()).await {
+    let cli = Cli::parse();
+    let result = if matches!(
+        cli.command,
+        Command::Run(_)
+            | Command::Work(_)
+            | Command::Claim(_)
+            | Command::Answer(_)
+            | Command::Start { .. }
+            | Command::Release(_)
+            | Command::Verdict(_)
+    ) {
+        telemetry::run(run(cli)).await
+    } else {
+        run(cli).await
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error @ (Error::Stale(_) | Error::Unsent(_))) => {
             eprintln!("{error}");

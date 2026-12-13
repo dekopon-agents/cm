@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
 use crate::error::Error;
+use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT};
 
 /// How much of the lease is left when the command is killed: enough to report.
@@ -54,6 +55,8 @@ pub fn ran(
     dir: &Path,
     command: &[String],
     lease_until: Option<u64>,
+    trace: &Span,
+    launch: Launch<'_>,
 ) -> Result<(Ran, Option<Usage>), Error> {
     let [program, args @ ..] = command else {
         return Err(Error::Input("no command to run".to_owned()));
@@ -75,8 +78,9 @@ pub fn ran(
     // The group lives while this is open: every way out of here closes it.
     let hold = watch.stdin.take();
     let group = i32::try_from(watch.id()).map_err(|e| Error::Input(e.to_string()))?;
-    let mut child = Command::new(program)
-        .args(args)
+    let mut harness = Command::new(program);
+    trace.harness_child(&mut harness, args, launch);
+    let mut child = harness
         .current_dir(dir)
         .process_group(group)
         .stdin(Stdio::piped())
