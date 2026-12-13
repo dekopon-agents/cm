@@ -336,22 +336,39 @@ fn marked(dir: &Path, mark: &str, is_ref: bool) -> Result<Option<String>, Error>
     Ok(there.then_some(what))
 }
 
-fn no_operation(dir: &Path) -> Result<(), Error> {
-    for (mark, is_ref, ends, _) in IN_PROGRESS {
-        if let Some(what) = marked(dir, mark, *is_ref)? {
+enum OperationCheck {
+    Submit,
+    Retry,
+}
+
+enum MergeState {
+    Absent,
+    InProgress,
+}
+
+/// Only a retry can leave a merge behind. Keep checking for other operations
+/// even when MERGE_HEAD is present, for example during a bisect.
+fn check_operations(dir: &Path, check: OperationCheck) -> Result<MergeState, Error> {
+    let mut merge = MergeState::Absent;
+    for &(mark, is_ref, ends, _) in IN_PROGRESS {
+        if let Some(what) = marked(dir, mark, is_ref)? {
+            if mark == "MERGE_HEAD" && matches!(check, OperationCheck::Retry) {
+                merge = MergeState::InProgress;
+                continue;
+            }
             return Err(Error::Input(format!(
                 "{what} says a Git operation is in progress: end it with {ends}, then submit again"
             )));
         }
     }
-    Ok(())
+    Ok(merge)
 }
 
 /// Before a submit commits or pushes anything: no Git operation is in progress in the
 /// worktree, whoever started it, since `HEAD` is then not the worker's result; and `HEAD`
 /// is where the claim put it, detached for a direct card and on its branch otherwise.
 pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
-    no_operation(dir)?;
+    check_operations(dir, OperationCheck::Submit)?;
     let current = git(dir, &["branch", "--show-current"])?;
     match (branch, current.as_str()) {
         (None, "") => Ok(()),
