@@ -50,6 +50,9 @@ pub(super) fn keep(
             if (1..file.generation).contains(&earlier.generation)
                 && earlier.epoch == file.epoch
                 && same(&earlier.card, &file.card)
+                // Lanes can share a worktrees root. A merge is never a source,
+                // even when counting launches to detect an ambiguous restore.
+                && !same(earlier.lane.as_str(), super::MERGE)
                 && earlier.card_kind == CardKind::Work
                 && !earlier.direct
                 && entry.file_name() == earlier.launch.as_str()

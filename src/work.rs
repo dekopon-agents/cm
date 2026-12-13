@@ -16,7 +16,7 @@ use crate::error::{DIRECT_GRANT, Error, GrantProblem};
 use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
-use crate::plan::{Remedy, Verdict, call, with};
+use crate::plan::{Remedy, call, with};
 use crate::run::{self, WorkerPlan};
 use crate::setup::{self, Outcome as Setup, Stage};
 use crate::telemetry::{self, Span};
@@ -524,6 +524,9 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 }
 
 pub async fn claim(ctx: &Ctx, mut args: ClaimArgs) -> Result<(), Error> {
+    if same(args.lane.as_str(), worktree::MERGE) {
+        return Err(Error::MergeNeedsLoop);
+    }
     let launch = Launch::resolve(args.launch.take())?;
     let taken = take(ctx, &args, &launch, Take::Claim, None, None, &[]).await?;
     if let Some(types::ClaimReply::Claimed(claimed)) = &taken.reply {
@@ -821,7 +824,8 @@ impl ClaimRequest<'_> {
     ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
         let (reply, fallback_tip) = match self.send(None).await {
             Err(Error::Refused(types::Problem::Plain(problem)))
-                if problem.code == types::ProblemPlainCode::NoBase =>
+                if problem.code == types::ProblemPlainCode::NoBase
+                    && !same(self.lane.as_str(), worktree::MERGE) =>
             {
                 // The refusal wrote nothing. Keep the launch and retry with a client base.
                 eprintln!(
@@ -915,6 +919,7 @@ fn ready_tip(dir: &Path, reap: &[String], mode: Take<'_>) -> Result<Oid, Error> 
 }
 
 struct Taken {
+    merge_tip: Option<Oid>,
     launch: Id,
     reply: Option<types::ClaimReply>,
 }
@@ -1050,6 +1055,7 @@ async fn take(
             Ok(()) => {}
         }
     }
+    let mut merge_tip = None;
     if let (Some(types::ClaimReply::Claimed(claimed)), Some(dir), Some(tip)) =
         (&reply, &args.worktree, tip)
     {
@@ -1147,9 +1153,10 @@ async fn take(
             };
             Ok(direct_base)
         })();
-        let prepare = |direct_base| -> Result<(), Error> {
+        let mut prepare = |direct_base| -> Result<(), Error> {
             if !already_laid {
-                worktree::check_out(dir, &file, pending, manual, direct_base, attempt_roots)?;
+                merge_tip =
+                    worktree::check_out(dir, &file, pending, manual, direct_base, attempt_roots)?;
                 if pending {
                     args.reap
                         .iter()
@@ -1204,6 +1211,7 @@ async fn take(
         setup::publish(status, &Setup::Ready);
     }
     Ok(Taken {
+        merge_tip,
         launch: launch.clone(),
         reply,
     })
@@ -1362,6 +1370,7 @@ fn worked(
     file: &ClaimFile,
     args: &SubmitArgs,
     adopts: Vec<Adopt>,
+    merge_tip: Option<&Oid>,
 ) -> Result<Worked, Pushing> {
     let summary = args.summary.as_deref().ok_or(Error::Input(
         "a work card's submission needs --summary".to_owned(),
@@ -1376,26 +1385,47 @@ fn worked(
     }
     public(summary)?;
     let place = file.place()?;
+    let merge = match &place {
+        Place::Merge(_, accepted) => Some((accepted, merge_tip.ok_or(Error::MergeNeedsLoop)?)),
+        _ => None,
+    };
     let branch = match &place {
-        Place::Branch(target) => Some(target.branch.as_str()),
+        Place::Branch(target) | Place::Merge(target, _) => Some(target.branch.as_str()),
         Place::Detached { .. } => None,
     };
     worktree::idle(dir, branch)?;
-    match place {
-        Place::Branch(target) => {
+    match &place {
+        Place::Branch(target) | Place::Merge(target, _) => {
             let name = target.branch.as_str();
             crate::git::resets_push_urls(dir)?;
             let repo = worktree::forge_repo(dir)?;
+            if merge.is_some() {
+                repo.confirm_merge_on_origin(dir)?;
+            }
             worktree::commit_all(dir, summary)?;
             let head = file.head(dir)?;
             let tip = crate::git::main_tip(dir)?;
+            if let Some((accepted, _)) = merge
+                && !worktree::merge_history(dir, accepted, &head, &tip)?
+            {
+                return Err(Error::Input(format!(
+                    "the first commit after {accepted} on the first-parent line to {head} must merge main, with the accepted head as its first parent"
+                ))
+                .into());
+            }
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
-            let patch = worktree::patch_id(dir, &merge_base, &head)?;
+            let patch = worktree::patch_id(dir, &merge_base, &head, merge.is_some())?;
             let listed = match target.pull {
                 Some(number) => Some(worktree::adopted(dir, &repo.shown, number, name)?),
                 None => worktree::proposed(dir, &repo.shown, name, &head)?,
             };
-            worktree::push_to(dir, &repo, &format!("{head}:refs/heads/{name}"))?;
+            if merge.is_some() && listed.is_none() {
+                return Err(Error::Input(format!(
+                    "the merge branch {name} has no open pull request"
+                ))
+                .into());
+            }
+            worktree::push_to(dir, &repo, name, &head, merge.map(|(_, start)| start))?;
             let pull = worktree::opened(dir, &repo.shown, name, &head, listed, title, summary)?;
             Ok((
                 types::RevisionBody::PullBody(types::RevisionBodyPullBody {
@@ -1411,7 +1441,7 @@ fn worked(
         Place::Detached { commit, .. } => {
             worktree::direct_destination(dir)?;
             worktree::commit_all(dir, summary)?;
-            if crate::git::ancestor(dir, &file.head(dir)?, &commit)? {
+            if crate::git::ancestor(dir, &file.head(dir)?, commit)? {
                 return Err(Error::Input(
                     "the worktree has no commit beyond origin/main to submit".to_owned(),
                 )
@@ -1566,7 +1596,12 @@ fn beyond(dir: &Path, tip: &Oid, at: &Oid) -> Result<(), Error> {
 
 /// Checks the claim's kind and parses adoptions before committing. Each adopted file is read
 /// from the rebased commit before pushing and from the published commit before reporting.
-fn prepared(held: &Held, args: &SubmitArgs, usage: Option<types::Usage>) -> Result<Ready, Pushing> {
+fn prepared(
+    held: &Held,
+    args: &SubmitArgs,
+    usage: Option<types::Usage>,
+    merge_tip: Option<&Oid>,
+) -> Result<Ready, Pushing> {
     let (revision, files, pushed) = match (held, &args.commit) {
         (Held::Worktree { file, .. }, _) if file.card_kind != CardKind::Work => {
             return Err(Pushing::Stop(Error::Input(
@@ -1585,7 +1620,7 @@ fn prepared(held: &Held, args: &SubmitArgs, usage: Option<types::Usage>) -> Resu
         }
         (Held::Worktree { dir, file }, None) => {
             let adopts = adoptions(file, &args.adopt)?;
-            worked(dir, file, args, adopts)?
+            worked(dir, file, args, adopts, merge_tip)?
         }
         (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new(), None),
         (Held::Bare { .. }, None) => {
@@ -1637,7 +1672,10 @@ async fn sent(
 pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
-    match prepared(&held, &args, usage) {
+    if same(held.lane().as_str(), worktree::MERGE) {
+        return Err(Error::MergeNeedsLoop);
+    }
+    match prepared(&held, &args, usage, None) {
         Ok(ready) => ctx.answer(&sent(&held, ready, &args, Error::retried).await?),
         Err(Pushing::Stop(error) | Pushing::Unsure { said: error, .. }) => Err(error),
     }
@@ -1647,8 +1685,15 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
 pub struct VerdictArgs {
     #[command(flatten)]
     holder: Holder,
-    #[arg(long, value_enum)]
-    verdict: Verdict,
+    /// A conflict verdict is available for a ship claim.
+    #[arg(
+        value_enum,
+        value_name = "VERDICT",
+        required_unless_present = "verdict"
+    )]
+    word: Option<types::VerdictWord>,
+    #[arg(long, value_enum, conflicts_with = "word")]
+    verdict: Option<types::VerdictWord>,
     /// One finding, `<rubric row or new>=<text>`. Repeatable.
     #[arg(long)]
     finding: Vec<String>,
@@ -1691,6 +1736,14 @@ pub(crate) fn judged(
     target: Option<String>,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
+    if verdict == types::VerdictWord::Conflict
+        && (!same(held.lane().as_str(), crate::run::SHIP)
+            || matches!(held, Held::Worktree { file, .. } if file.card_kind != CardKind::Ship))
+    {
+        return Err(Error::Input(
+            "only a ship claim can give a conflict verdict".to_owned(),
+        ));
+    }
     let target = match held {
         Held::Worktree { dir, file } => {
             let on = still_on(dir, file)?;
@@ -1712,6 +1765,10 @@ pub(crate) fn judged(
 
 pub async fn verdict(ctx: &Ctx, args: VerdictArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
+    let verdict = args
+        .word
+        .or(args.verdict)
+        .ok_or_else(|| Error::Input("name a verdict".to_owned()))?;
     let findings = args
         .finding
         .iter()
@@ -1728,7 +1785,7 @@ pub async fn verdict(ctx: &Ctx, args: VerdictArgs) -> Result<(), Error> {
     let usage = usage(&args.usage)?;
     let body = judged(
         &held,
-        args.verdict.into(),
+        verdict,
         findings,
         args.merge_commit,
         args.target,
@@ -2091,14 +2148,22 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let mut worker = args.worker.ok_or_else(|| {
         Error::Input("give --lane to work a card, or --resend with --worktree".to_owned())
     })?;
+    let loop_worker = worker.launch.as_ref().is_some_and(|launch| {
+        std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.as_str())
+    });
+    let merge = same(worker.lane.as_str(), worktree::MERGE);
+    if merge && (!loop_worker || worker.clone_origins.is_none() || worker.direct) {
+        return Err(Error::MergeNeedsLoop);
+    }
     if worker.launch.is_none() && !worker.command.is_empty() {
         return Err(Error::WorkerCommandNeedsLaunch);
     }
     ctx.epoch()?;
     let launch = Launch::resolve(worker.launch.take())?;
     let checkout = Checkout::find(args.worktree)?;
-    let loop_worker =
-        std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.id().as_str());
+    if merge && !matches!(checkout, Checkout::Missing(_)) {
+        return Err(Error::Input("merge work needs a new clone".to_owned()));
+    }
     let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker)?;
     if let Launch::New(_) = launch
         && let Some(card) = &worker.card
@@ -2151,14 +2216,13 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     if !matches!(taken.reply, Some(types::ClaimReply::Claimed(_))) {
         return Ok(());
     }
-    drop(taken);
+    let Taken { merge_tip, .. } = taken;
     let file = ClaimFile::held(dir, launch.id())?;
     let lease_until = file.lease_until;
     let kind = file.card_kind;
-    let note = worker
-        .start_note
-        .zip(claim.card)
-        .filter(|(_, card)| kind == CardKind::Work && same(&file.card, card.as_str()));
+    let note = worker.start_note.zip(claim.card).filter(|(_, card)| {
+        merge_tip.is_none() && kind == CardKind::Work && same(&file.card, card.as_str())
+    });
     let held = Held::Worktree {
         dir: dir.clone(),
         file: Box::new(file),
@@ -2181,7 +2245,9 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         &trace,
         launch,
     );
-    trace.result(report_worker(ctx, &held, ran, &trace)).await
+    trace
+        .result(report_worker(ctx, &held, ran, &trace, merge_tip.as_ref()))
+        .await
 }
 
 async fn report_worker(
@@ -2189,6 +2255,7 @@ async fn report_worker(
     held: &Held,
     ran: Result<(Ran, Option<types::Usage>, Outcome), Error>,
     trace: &Span,
+    merge_tip: Option<&Oid>,
 ) -> Result<(), Error> {
     let (ran, usage, outcome) = match ran {
         Ok(ran) => ran,
@@ -2229,7 +2296,7 @@ async fn report_worker(
         }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
         Outcome::Submit { summary, adopt } => {
-            return submitted(ctx, held, summary, adopt, usage).await;
+            return submitted(ctx, held, summary, adopt, usage, merge_tip).await;
         }
         Outcome::Verdict(verdict) => judged(
             held,
@@ -2256,6 +2323,7 @@ async fn submitted(
     summary: String,
     adopt: Vec<String>,
     usage: Option<types::Usage>,
+    merge_tip: Option<&Oid>,
 ) -> Result<(), Error> {
     let mut args = SubmitArgs {
         holder: Holder::default(),
@@ -2269,11 +2337,11 @@ async fn submitted(
             )
         }),
     };
-    let ready = match prepared(held, &args, usage.clone()) {
+    let ready = match prepared(held, &args, usage.clone(), merge_tip) {
         Err(Pushing::Unsure { said, head }) => {
             eprintln!("cm: {said}");
             args.commit = Some(head.to_string());
-            prepared(held, &args, usage.clone())
+            prepared(held, &args, usage.clone(), merge_tip)
         }
         ready => ready,
     };

@@ -27,7 +27,7 @@ use crate::work::{self, Held, Report};
 use ship::End;
 
 /// The one script lane 0.1.0 has.
-const SHIP: &str = "ship";
+pub(crate) const SHIP: &str = "ship";
 
 /// Marks the loop's already configured child, bound to the recorded launch it was given.
 pub(crate) const RUN_WORKER_LAUNCH: &str = "CM_RUN_WORKER_LAUNCH";
@@ -718,6 +718,10 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
             };
             (verdict(types::VerdictWord::Fix, vec![finding], None)?, None)
         }
+        End::Conflict => (
+            verdict(types::VerdictWord::Conflict, Vec::new(), None)?,
+            None,
+        ),
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
         End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
         End::NoQueue(why) => (Report::release(closing(why.clone())), Some((why, true))),

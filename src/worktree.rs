@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::types::{CardKind, Pin, RevisionBody, Target, TargetBase};
 use crate::error::Error;
 use crate::git::{Oid, git, holds};
-use crate::id::Id;
+use crate::id::{Id, same};
 use crate::spawn::{Class, Mode, Spec};
 
 pub const CLAIM: &str = ".cm/claim.json";
@@ -28,6 +28,7 @@ pub const UNSENT: &str = ".cm/unsent.json";
 pub const PACKET: &str = ".cm/packet.md";
 pub(crate) const SCHEMA: &str = ".cm/result.schema.json";
 pub const RESULT: &str = ".cm/result.json";
+pub(crate) const MERGE: &str = "merge";
 
 /// The claim a worktree holds: what cm itself knows (the epoch, lane and launch, the reap
 /// paths, main's tip when it claimed, and the caller's word that the repository takes no
@@ -62,6 +63,8 @@ pub struct ClaimFile {
 pub enum Place<'a> {
     /// A work card in a repository that takes pull requests: on the target's branch.
     Branch(&'a Target),
+    /// A merge claim starts from origin's branch, based on the accepted head.
+    Merge(&'a Target, Oid),
     /// `HEAD` detached at this commit; a scratch worktree is reset there.
     Detached { commit: Oid, scratch: bool },
 }
@@ -119,6 +122,16 @@ impl ClaimFile {
         };
         let target = || self.target.as_ref().ok_or_else(|| lacks("target"));
         match (self.card_kind, self.direct) {
+            (CardKind::Work, false) if same(self.lane.as_str(), MERGE) => {
+                let target = target()?;
+                let Some(TargetBase::AcceptedBase(base)) = &target.base else {
+                    return Err(lacks("accepted head"));
+                };
+                Ok(Place::Merge(
+                    target,
+                    replied(&base.commit, "accepted head")?,
+                ))
+            }
             (CardKind::Work, false) => Ok(Place::Branch(target()?)),
             (CardKind::Work, true) | (CardKind::Bug, _) => Ok(Place::Detached {
                 commit: self.tip.clone(),
@@ -160,6 +173,7 @@ pub(crate) fn based(target: &Target) -> Result<Oid, Error> {
         operation: "claim",
         why: "the claim's target names no base".to_owned(),
     })? {
+        TargetBase::AcceptedBase(base) => &base.commit,
         TargetBase::PreflightBase(base) => &base.commit,
         TargetBase::ClientBase(base) => &base.commit,
     };
@@ -468,6 +482,7 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// stashed under a name holding the ended claim's card, so none is carried into this card's
 /// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
 /// the claim back, and the folder waits for a person to clean it.
+/// A merge gets a fresh clone and returns the origin tip to guard its push.
 pub fn check_out(
     dir: &Path,
     file: &ClaimFile,
@@ -475,7 +490,7 @@ pub fn check_out(
     manual: bool,
     direct_base: Option<Oid>,
     attempt_roots: &[PathBuf],
-) -> Result<(), Error> {
+) -> Result<Option<Oid>, Error> {
     message::recover(dir)?;
     let place = match direct_base {
         Some(commit) => {
@@ -489,50 +504,43 @@ pub fn check_out(
         }
         None => file.place()?,
     };
-    if pending {
-        let commit = match &place {
-            // Populate the empty checkout before looking for an existing branch.
-            Place::Branch(target) if target.base.is_none() => file.tip.clone(),
-            Place::Branch(target) => based(target)?,
-            Place::Detached { commit, .. } => commit.clone(),
-        };
-        fetched(dir, &commit)?;
-        detach(dir, &commit, false)?;
-        if matches!(place, Place::Detached { .. }) {
-            return Ok(());
-        }
-    }
-    if let Place::Branch(target) = &place {
-        retry::keep(dir, file, target, attempt_roots)?;
-    }
-    let scratch = matches!(place, Place::Detached { scratch: true, .. });
-    for (mark, is_ref, _, end) in IN_PROGRESS {
-        if !scratch && marked(dir, mark, *is_ref)?.is_some() {
-            git(dir, &end.split(' ').collect::<Vec<_>>())?;
-        }
-    }
-    let here = match &place {
-        Place::Branch(target) => git(dir, &["branch", "--show-current"])? == target.branch,
-        Place::Detached { scratch, .. } => *scratch,
-    };
-    if !here && dirty(dir)? {
-        let ended = ClaimFile::read(dir).map_or("no claim cm recorded".to_owned(), |f| {
-            format!("card {}", f.card)
-        });
-        let name = format!("cm: left by {ended}, put aside for claim {}", file.claim);
-        git(dir, &["stash", "push", "--include-untracked", "-m", &name])?;
-        let left = git(dir, &["status", "--porcelain", "--untracked-files=all"])?;
-        if !left.is_empty() {
-            return Err(Error::Input(format!(
-                "Git still shows {} after the stash `{name}` (a repository inside the folder, or files a stashed ignore rule hid): the folder waits for a person to clean it",
-                left.replace('\n', ", ")
-            )));
-        }
-    }
     let target = match place {
-        Place::Detached { commit, scratch } => return detach(dir, &commit, scratch),
-        Place::Branch(target) => target,
+        Place::Merge(target, accepted) => {
+            let name = &target.branch;
+            let tip = crate::git::remote_tip(dir, name)?;
+            if tip != accepted && !merge_history(dir, &accepted, &tip, &file.tip)? {
+                return Err(Error::Input(format!(
+                    "origin's {name} is at {tip}, which is neither the accepted head {accepted} nor based on a merge of main into it"
+                )));
+            }
+            git(dir, &["checkout", "--quiet", "-b", name, tip.as_str()])?;
+            return Ok(Some(tip));
+        }
+        Place::Branch(target) => {
+            if pending {
+                // Populate the empty checkout before looking for an existing branch.
+                let commit = if target.base.is_none() {
+                    file.tip.clone()
+                } else {
+                    based(target)?
+                };
+                fetched(dir, &commit)?;
+                detach(dir, &commit, false)?;
+            }
+            retry::keep(dir, file, target, attempt_roots)?;
+            target
+        }
+        Place::Detached { commit, scratch } => {
+            if pending {
+                fetched(dir, &commit)?;
+            } else if !scratch {
+                finish_previous(dir, file, None)?;
+            }
+            detach(dir, &commit, scratch && !pending)?;
+            return Ok(None);
+        }
     };
+    let here = finish_previous(dir, file, Some(&target.branch))?;
     let name = target.branch.as_str();
     let remote = crate::git::remote_has(dir, name)?;
     if let (Some(pull), false) = (target.pull, remote) {
@@ -579,7 +587,78 @@ pub fn check_out(
             git(dir, &["checkout", "--quiet", "-b", name, base.as_str()])?;
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// End previous operations. Stash changes only when switching branches or detaching.
+/// A scratch checkout and a fresh merge clone never need this step.
+fn finish_previous(dir: &Path, file: &ClaimFile, branch: Option<&str>) -> Result<bool, Error> {
+    for (mark, is_ref, _, end) in IN_PROGRESS {
+        if marked(dir, mark, *is_ref)?.is_some() {
+            git(dir, &end.split(' ').collect::<Vec<_>>())?;
+        }
+    }
+    let here = match branch {
+        Some(name) => git(dir, &["branch", "--show-current"])? == name,
+        None => false,
+    };
+    if !here && dirty(dir)? {
+        let ended = match ClaimFile::read(dir) {
+            Ok(previous) => format!("card {}", previous.card),
+            Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => {
+                "no claim cm recorded".to_owned()
+            }
+            Err(error) => {
+                eprintln!("cm: reading the earlier claim for the stash: {error}");
+                "no claim cm recorded".to_owned()
+            }
+        };
+        let name = format!("cm: left by {ended}, put aside for claim {}", file.claim);
+        git(dir, &["stash", "push", "--include-untracked", "-m", &name])?;
+        let left = git(dir, &["status", "--porcelain", "--untracked-files=all"])?;
+        if !left.is_empty() {
+            return Err(Error::Input(format!(
+                "Git still shows {} after the stash `{name}` (a repository inside the folder, or files a stashed ignore rule hid): the folder waits for a person to clean it",
+                left.replace('\n', ", ")
+            )));
+        }
+    }
+    Ok(here)
+}
+
+/// The first step beyond the accepted head must merge main into it. Follow first
+/// parents on both branches so a sibling merged into main cannot stand in for main.
+pub(crate) fn merge_history(
+    dir: &Path,
+    accepted: &Oid,
+    head: &Oid,
+    main: &Oid,
+) -> Result<bool, Error> {
+    let history = git(
+        dir,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--reverse",
+            "--parents",
+            &format!("{accepted}..{head}"),
+        ],
+    )?;
+    let Some(first_commit) = history.lines().next() else {
+        return Ok(false);
+    };
+    let mut parents = first_commit.split_whitespace().skip(1);
+    match (parents.next(), parents.next(), parents.next()) {
+        (Some(first), Some(second), None) if first == accepted.as_str() => {
+            // Allow older main tips, excluding everything already in the accepted head.
+            let mainline = git(
+                dir,
+                &["rev-list", "--first-parent", &format!("{accepted}..{main}")],
+            )?;
+            Ok(mainline.lines().any(|commit| commit == second))
+        }
+        _ => Ok(false),
+    }
 }
 
 /// `commit`, fetched from origin by its id, and read back as that commit.
@@ -718,7 +797,7 @@ const PATCH_DIFF: &[&str] = &[
 
 /// A change's patch id: the pinned diff from `base`, its merge base, to `head`, through
 /// `git patch-id --verbatim`, since white space is part of the change.
-pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
+pub fn patch_id(dir: &Path, base: &Oid, head: &Oid, merge: bool) -> Result<Oid, Error> {
     let failed = |command: &str, why: String| Error::Tool {
         command: command.to_owned(),
         why,
@@ -727,6 +806,11 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
     args.extend([base.as_str(), head.as_str()]);
     let diff = crate::git::bytes(dir, &args)?;
     if diff.is_empty() {
+        // When a resolution takes the base's version for every conflict, Git emits no
+        // patch id. Use the SHA-1 of an empty input to keep the API's 40-hex format.
+        if merge {
+            return Oid::parse("da39a3ee5e6b4b0d3255bfef95601890afd80709").map_err(Error::Input);
+        }
         return Err(Error::Input(format!("no change between {base} and {head}")));
     }
     let out = crate::git::command(dir)?
@@ -858,23 +942,39 @@ pub fn forge_repo(dir: &Path) -> Result<Destination, Error> {
     destination(dir).map(|(url, shown)| Destination { url, shown })
 }
 
-/// Pushes `refspec` to `to` and nowhere else, however origin's push URLs have changed since
+/// Pushes `head` to `branch` on `to` alone, however origin's push URLs have changed since
 /// `to` was read.
-pub fn push_to(dir: &Path, to: &Destination, refspec: &str) -> Result<(), Error> {
-    crate::git::push_to(dir, &to.url, &to.shown, refspec)
+pub fn push_to(
+    dir: &Path,
+    to: &Destination,
+    branch: &str,
+    head: &Oid,
+    start: Option<&Oid>,
+) -> Result<(), Error> {
+    crate::git::push_to(dir, &to.url, &to.shown, branch, head, start)
 }
 
 /// A direct card's push goes where cm reads main back from: origin's one push URL is its
 /// fetch URL.
 pub fn direct_destination(dir: &Path) -> Result<(), Error> {
     let (push, shown) = destination(dir)?;
+    require_fetch_url(dir, &push, &shown, "a direct card's commit")
+}
+
+fn require_fetch_url(dir: &Path, push: &str, shown: &str, what: &str) -> Result<(), Error> {
     let fetch = git(dir, &["remote", "get-url", "origin"])?;
     match push == fetch {
         true => Ok(()),
         false => Err(Error::Input(format!(
-            "origin pushes to {shown} and fetches from {}: a direct card's commit is read back from where it was pushed, so give origin one URL",
+            "origin pushes to {shown} and fetches from {}: {what} is read back from where it was pushed, so give origin one URL",
             uncredentialed(&fetch)
         ))),
+    }
+}
+
+impl Destination {
+    pub(crate) fn confirm_merge_on_origin(&self, dir: &Path) -> Result<(), Error> {
+        require_fetch_url(dir, &self.url, &self.shown, "a merge submission")
     }
 }
 
@@ -1373,7 +1473,7 @@ mod tests {
         sh(&work, &["checkout", "-q", "-b", "card"]);
         std::fs::write(work.join("a.txt"), "1\n2\n3\n4\n5\n6\nseven\n8\n").unwrap();
         sh(&work, &["commit", "-q", "-am", "card"]);
-        let first = patch_id(&work, &base, &id(&work, "HEAD")).unwrap();
+        let first = patch_id(&work, &base, &id(&work, "HEAD"), false).unwrap();
         sh(&work, &["checkout", "-q", "main"]);
         std::fs::write(work.join("a.txt"), "1\n2\n3\n4\nfive\n6\n7\n8\n").unwrap();
         sh(&work, &["commit", "-q", "-am", "beside"]);
@@ -1381,13 +1481,16 @@ mod tests {
         sh(&work, &["merge", "-q", "--no-edit", "main"]);
         let merged_base = id(&work, "main");
         assert_eq!(
-            patch_id(&work, &merged_base, &id(&work, "HEAD")).unwrap(),
+            patch_id(&work, &merged_base, &id(&work, "HEAD"), false).unwrap(),
             first
         );
         sh(&work, &["checkout", "-q", "-b", "spaced", base.as_str()]);
         std::fs::write(work.join("a.txt"), "1\n2\n3\n4\n5\n6\nse ven\n8\n").unwrap();
         sh(&work, &["commit", "-q", "-am", "spaced"]);
-        assert_ne!(patch_id(&work, &base, &id(&work, "HEAD")).unwrap(), first);
+        assert_ne!(
+            patch_id(&work, &base, &id(&work, "HEAD"), false).unwrap(),
+            first
+        );
     }
 
     #[test]
@@ -1399,7 +1502,7 @@ mod tests {
             sh(&work, &["checkout", "-q", "-b", branch, base.as_str()]);
             std::fs::write(work.join("a.txt"), format!("1\n2\n3\n4\n5\n6\n7\n{last}")).unwrap();
             sh(&work, &["commit", "-q", "-am", branch]);
-            ids.push(patch_id(&work, &base, &id(&work, "HEAD")).unwrap());
+            ids.push(patch_id(&work, &base, &id(&work, "HEAD"), false).unwrap());
         }
         assert_ne!(ids[0], ids[1]);
     }
@@ -1436,7 +1539,7 @@ mod tests {
             sh(&work, &["checkout", "-q", "-b", branch, base.as_str()]);
             std::fs::write(work.join("a.txt"), format!("1\n2\n3\n4\n5\n6\n{line}\n8\n")).unwrap();
             sh(&work, &["commit", "-q", "-am", branch]);
-            ids.push(patch_id(&work, &base, &id(&work, "HEAD")).unwrap());
+            ids.push(patch_id(&work, &base, &id(&work, "HEAD"), false).unwrap());
         }
         assert_ne!(ids[0], ids[1]);
     }
@@ -1496,7 +1599,7 @@ mod tests {
             sh(work, &["checkout", "-q", "-b", which, base.as_str()]);
             change(work, which);
             sh(work, &["commit", "-q", "-m", which]);
-            ids.push(patch_id(work, &base, &id(work, "HEAD")).unwrap());
+            ids.push(patch_id(work, &base, &id(work, "HEAD"), false).unwrap());
         }
         (ids.remove(0), ids.remove(0))
     }

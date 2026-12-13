@@ -29,7 +29,7 @@ use crate::setup::{self, Outcome, Stage};
 use crate::telemetry::{self, Span};
 use crate::tokens;
 use crate::work::{CloneOrigins, WorkerClone};
-use crate::worktree::Checkout;
+use crate::worktree::{Checkout, MERGE};
 
 enum Interrupt {
     Listening(Signal),
@@ -150,6 +150,11 @@ impl Config {
             read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")))?;
         let invalid = |error| Error::Input(format!("settings: {}: {error}", settings.display()));
         let repositories = runner.repository_origins().map_err(invalid)?;
+        if repositories.is_none() && runner.lane(MERGE).is_some() {
+            return Err(invalid(Error::Input(
+                "the merge lane requires [repositories] so cm can claim before cloning".to_owned(),
+            )));
+        }
         let push_through = runner.push_through(&table).map_err(invalid)?;
         Ok(Self {
             table,
@@ -1161,8 +1166,9 @@ impl<'a> Ready<'a> {
                 worktrees,
                 attempt_roots: settings
                     .lanes
-                    .values()
-                    .filter_map(|lane| lane.worktrees.as_deref())
+                    .iter()
+                    .filter(|(name, _)| !same(name, MERGE))
+                    .filter_map(|(_, lane)| lane.worktrees.as_deref())
                     .filter(|root| !root.as_os_str().is_empty())
                     .collect(),
                 logs,
@@ -1249,7 +1255,7 @@ impl<'a> Ready<'a> {
         command.args(["--epoch", epoch.as_str(), "work"]);
         if self.direct {
             command.arg("--direct");
-        } else {
+        } else if !same(lane, MERGE) {
             for root in &self.attempt_roots {
                 let path = std::path::absolute(root).map_err(|e| Error::io(root, e))?;
                 command.arg("--attempts-in").arg(path);
