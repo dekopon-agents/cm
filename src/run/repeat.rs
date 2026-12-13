@@ -198,41 +198,46 @@ impl Pass<'_> {
         }
         let board = async { call!(with(epoch, "read")?, get_board, epoch.as_str(), None) }.await;
         self.notices.read(Read::Board, &board);
-        let Ok(board) = board else {
-            return Ok(());
-        };
         if self.interrupted().await {
             return Ok(());
         }
-        self.notices.demand(lanes);
-        let mut faulted: Vec<_> = board
-            .lanes
-            .into_iter()
-            .filter(|row| row.paused)
-            .map(|row| LaneFault {
-                reason: last_fault(&events.entries, &row.lane)
-                    .map_or("lane is paused", |(_, reason)| reason)
-                    .to_owned(),
-                lane: row.lane,
-            })
-            .collect();
-        if let Err(error) = super::faults(
-            ctx,
-            epoch,
-            lanes,
-            &events.entries,
-            demand.received,
-            &mut faulted,
-            |id| self.history.failure(id).is_some(),
-        )
-        .await
-        {
-            eprintln!("cm run: faults: {error}");
-        }
-        let in_flight = self
-            .starts(ctx, epoch, lanes, events, demand, &faulted)
-            .await;
-        self.refresh_outcomes();
+        let mut faulted = Vec::new();
+        let in_flight = if let Ok(board) = board {
+            self.notices.demand(lanes);
+            faulted = board
+                .lanes
+                .into_iter()
+                .filter(|row| row.paused)
+                .map(|row| LaneFault {
+                    status: super::FaultStatus::Paused,
+                    reason: last_fault(&events.entries, &row.lane)
+                        .map_or("lane is paused", |(_, reason)| reason)
+                        .to_owned(),
+                    lane: row.lane,
+                })
+                .collect();
+            if let Err(error) = super::faults(
+                ctx,
+                epoch,
+                lanes,
+                &events.entries,
+                demand.received,
+                &mut faulted,
+                |id| self.history.failure(id).is_some(),
+            )
+            .await
+            {
+                eprintln!("cm run: faults: {error}");
+            }
+            let in_flight = self
+                .starts(ctx, epoch, lanes, events, demand, &faulted)
+                .await;
+            self.refresh_outcomes();
+            in_flight
+        } else {
+            // The board gates starts. Demand and events still suffice for stalls.
+            super::pending_cards(lanes, &events.entries, demand, Some(self.history))
+        };
         if self.interrupted().await {
             return Ok(());
         }
@@ -305,7 +310,7 @@ impl Pass<'_> {
                     .resolve_leases(epoch, lane, events, demand.received)
                     .await;
             }
-            let budget = history.budget(&events.entries, lane, demand.received, limit);
+            let budget = history.budget(&events.entries, lane, demand, limit, self.history);
             if budget.slots() == 0 {
                 if let Some((limit, release)) = budget.hold() {
                     self.notices.ceiling(lane, limit, release);

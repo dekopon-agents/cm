@@ -1896,6 +1896,30 @@ fn posted(standin: &StandIn, end: &str) -> Vec<Value> {
 }
 
 #[test]
+fn only_a_confirmed_fault_exempts_the_lane_from_stalls() {
+    let w = world();
+    for refusal in [Some("no_such_lane"), Some("epoch_closed"), None] {
+        let mut api = dead_lane();
+        api.demand = json!({"lanes": [lane("build", &["old"], Some(1), 0, 3)]});
+        api.unfaultable = refusal;
+        let (standin, _) = serve(api, &w.path("tokens"));
+        let out = run(&w, &standin.url, &["--no-ship"]);
+        assert_eq!(
+            out.status.success(),
+            refusal != Some("epoch_closed"),
+            "{:?}",
+            text(&out)
+        );
+        assert_eq!(posted(&standin, "/faults").len(), 1);
+        assert_eq!(
+            posted(&standin, "/stalls").len(),
+            usize::from(refusal.is_some()),
+            "{refusal:?}"
+        );
+    }
+}
+
+#[test]
 fn a_second_pass_makes_no_second_copy_and_files_no_second_fault() {
     let w = world();
     let (standin, _) = serve(dead_lane(), &w.path("tokens"));

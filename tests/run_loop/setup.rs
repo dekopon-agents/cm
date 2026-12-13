@@ -443,6 +443,27 @@ fn seed_failures(rig: &Rig, events: &mut Vec<Value>, count: u64) {
     }
 }
 
+#[test]
+fn a_known_pre_claim_failure_frees_the_hourly_slot() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
+    let mut api = rig.basic(vec![lane("build", &["retry"], 1, 1)]);
+    api.events.push(start_event(2, "build", rig.now - 30));
+    create(&rig.path("logs/build"));
+    fs::write(
+        rig.path("logs/build/old-2.setup.json"),
+        json!({"setup":"failed", "stage":"before_claim", "reason":"clone failed"}).to_string(),
+    )
+    .unwrap();
+    let api = api.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/starts").len(), 1, "{stderr}");
+    calls(&api, "/asks", 1);
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "retry");
+}
+
 fn empty_board() -> (u16, String) {
     let cost = json!({"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"unknown":0});
     (

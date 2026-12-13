@@ -48,9 +48,10 @@ next pass. A malformed ceiling line holds just that lane. The optional `[run] ce
 sets the shared default. Zero there pauses all model starts.
 
 The loop charges a start when its claim is released or lapses without a submission,
-verdict, bug result or ask. Unresolved starts reserve slots. The loop skips the front
-of each claimable list in demand order for pending starts. The one-off count still
-charges every start in the last hour.
+verdict, bug result or ask. Unresolved starts reserve slots. A counter reset leaves
+a claim active. A setup failure recorded before demand frees the slot if the worker
+never claimed. The loop skips the front of each claimable list in demand order for
+pending starts. The one-off count still charges every start in the last hour.
 
 Use an absolute local path or a network address for each origin. The lane's `origin` is
 required. The optional `[repositories]` table uses case-insensitive repository names, with
@@ -78,8 +79,9 @@ failed read once until it succeeds. It remembers the previous lane holds across
 these failures.
 
 Both modes file stalls after a day without an epoch write other than starts. They
-skip pending starts and cards whose starts the pass confirmed. A newer card write or
-lease end delays that card's stall. A weekly hold alone does not prevent a stall.
+skip cards covered by pending or newly confirmed starts and lanes where the pass
+successfully filed a fault. An existing pause, a weekly hold or a failed board read
+still allows stalls. A newer card write or lease end delays that card's stall.
 
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
 settings file. Use the account's weekly `resetsAt` from `codexbar` as `until`.

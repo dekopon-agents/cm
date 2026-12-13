@@ -937,11 +937,13 @@ fn capacity_pending_starts_and_wasted_starts_bound_launches() {
     ] {
         let lines: Vec<_> = stderr
             .lines()
-            .filter(|line| line.contains(&format!("{lane} held (hourly ceiling 6 wasted starts")))
+            .filter(|line| {
+                line.contains(&format!("{lane} held (hourly ceiling 6 for wasted starts"))
+            })
             .collect();
         assert_eq!(lines.len(), 1, "{stderr}");
         let frees = gauges::stamp(frees);
-        assert!(lines[0].contains(&format!("frees at {frees}")), "{stderr}");
+        assert!(lines[0].contains(&format!("frees by {frees}")), "{stderr}");
     }
 }
 
@@ -1105,6 +1107,7 @@ fn a_failed_fault_filing_keeps_all_newly_faulted_lanes_held_until_retry() {
         lane("build", &["first"], 1, 0),
         lane("other", &["second"], 1, 0),
     ]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
     for lane in ["build", "other"] {
         for _ in 0..3 {
             api.events.push(start_event(
@@ -1127,6 +1130,11 @@ fn a_failed_fault_filing_keeps_all_newly_faulted_lanes_held_until_retry() {
     assert_eq!(requests(&api, "/build/faults").len(), 2, "{stderr}");
     assert_eq!(requests(&api, "/other/faults").len(), 1, "{stderr}");
     assert!(requests(&api, "/starts").is_empty(), "{stderr}");
+    // Both filings were unconfirmed on the first pass and confirmed on retry.
+    let stalls = requests(&api, "/stalls");
+    assert_eq!(stalls.len(), 2, "{stderr}");
+    assert_eq!(stalls[0].json()["card"], "first");
+    assert_eq!(stalls[1].json()["card"], "second");
     assert!(stderr.contains("fault filing failed"), "{stderr}");
     assert_eq!(stderr.matches("other held (fault:").count(), 1, "{stderr}");
 }
@@ -1938,9 +1946,8 @@ fn a_two_start_ceiling_reserves_slots_and_reloads_on_the_next_pass() {
     rig.settings(&settings(3));
     calls(&api, "/release", 3);
     let stderr = text(&runner.stop()).1;
-    assert!(stderr.contains("ceiling 2, slots reserved"), "{stderr}");
     assert!(
-        stderr.contains("ceiling 2 wasted starts, frees at"),
+        stderr.contains("ceiling 2 for wasted starts, frees by"),
         "{stderr}"
     );
     assert_eq!(requests(&api, "/starts").len(), 3);
@@ -2034,7 +2041,7 @@ fn pending_starts_skip_the_front_of_reordered_demand() {
 }
 
 #[test]
-fn waste_and_pending_have_separate_expiries_and_resolution_is_said() {
+fn a_report_that_moves_the_ceiling_time_earlier_is_said() {
     let rig = Rig::new();
     rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
     let mut api = rig.basic(vec![lane("build", &["next"], 2, 0)]);
@@ -2085,10 +2092,11 @@ fn waste_and_pending_have_separate_expiries_and_resolution_is_said() {
     assert_eq!(holds.len(), 2, "{stderr}");
     let waste = gauges::stamp(waste + 3600);
     let pending = gauges::stamp(pending + 3600);
-    for detail in [&waste, &pending, "reservations"] {
-        assert!(holds[0].contains(detail), "{stderr}");
-    }
-    assert!(holds[1].contains(&format!("frees at {waste}")), "{stderr}");
+    assert!(
+        holds[0].contains(&format!("frees by {pending}")),
+        "{stderr}"
+    );
+    assert!(holds[1].contains(&format!("frees by {waste}")), "{stderr}");
     assert!(requests(&api, "/starts").is_empty());
 }
 
@@ -2137,6 +2145,97 @@ fn quiet_epoch_stalls_only_cards_left_after_pending_and_confirmed_starts() {
     assert!(!stderr.contains("held"), "{stderr}");
 }
 
+fn expired_view(launch: &Value, lease_until: u64) -> Value {
+    json!({
+        "detail": {
+            "counters": {"asks": 0, "attempts": 3, "replaced": 0, "rounds": 0},
+            "edits": 0, "generation": 3, "notes": [], "submissions": 0,
+            "role": {"kind": "work", "file": {"reference": "cmrn:demo:card/older@0", "hash": "00"},
+                "pin": 1, "moves": 0, "commits": [], "relies_on": []},
+            "seat": {"band": "gate", "position": 1},
+            "standing": {"kind": "working", "generation": 3, "cut": false, "launch": launch,
+                "lease_until": lease_until}
+        },
+        "line": {"card": "older", "lane": "expired", "stale": [], "state": "working", "waits_on": []},
+        "history": [], "lineage": "l-1"
+    })
+}
+
+#[test]
+fn a_counter_reset_leaves_the_claim_chargeable_in_both_histories() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("expired", "ceiling = 1")));
+    rig.lane_table(&[("expired", "codex-exec", "model-a", "high")], &[]);
+    let mut api = rig.basic(vec![lane("expired", &["next"], 1, 0)]);
+    prior_start(&mut api.events, "expired", rig.now - 90, "older", 3);
+    let mut view = expired_view(&api.events[1]["launch"], rig.now);
+    api.events.push(json!({"seq":4, "at":rig.now - 60, "actor":"owner", "verb":"force",
+        "event":{"verb":"force","card":"older","form":{"kind":"reset","counter":"attempts"},"reason":"retry"},
+        "receipt":{"kind":"forced","card":"older","generation":3,"state":view["detail"]["standing"],
+            "counters":{"asks":0,"attempts":0,"replaced":0,"rounds":0}}}));
+    view["history"] = json!(api.events[2..]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/cards/older") {
+            return (200, view.to_string());
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/cards/older").len(), 1, "{stderr}");
+    assert!(requests(&api, "/starts").is_empty(), "{stderr}");
+    assert!(
+        stderr.contains("expired held (hourly ceiling 1"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_same_ceiling_time_is_said_once_across_lease_errors_and_release() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["next"], 1, 0)]);
+    let at = rig.now - 180;
+    for generation in 1..=5 {
+        wasted_start(&mut api.events, "build", at + generation, generation);
+    }
+    prior_start(&mut api.events, "build", at + 60, "older", 3);
+    let mut view = expired_view(&api.events[api.events.len() - 2]["launch"], rig.now);
+    view["line"]["lane"] = json!("build");
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == EVENTS {
+            pass.set(pass.get() + 1);
+            if pass.get() >= 5 {
+                let mut log = api.events.clone();
+                log.push(release_event(log.len() as u64 + 1, at + 90, "older", 3));
+                return (
+                    200,
+                    json!({"lineage":"l-1","page":"all","entries":log}).to_string(),
+                );
+            }
+        }
+        if req.path.ends_with("/cards/older") {
+            if matches!(pass.get(), 2 | 4) {
+                return (503, problem("store", "lease unavailable"));
+            }
+            return (200, view.to_string());
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 5);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(stderr.matches("lease unavailable").count(), 2, "{stderr}");
+    assert_eq!(
+        stderr.matches("build held (hourly ceiling 6").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains(&gauges::stamp(at + 1 + 3600)), "{stderr}");
+    assert!(requests(&api, "/starts").is_empty());
+}
+
 #[test]
 fn expired_and_cut_claims_cost_a_slot_while_a_cancelled_card_does_not() {
     let rig = Rig::new();
@@ -2169,19 +2268,7 @@ fn expired_and_cut_claims_cost_a_slot_while_a_cancelled_card_does_not() {
     let lease_until = rig.now;
     let api = StandIn::start(move |req, _| {
         if req.path.ends_with("/cards/older") {
-            let view = json!({
-                "detail": {
-                    "counters": {"asks": 0, "attempts": 3, "replaced": 0, "rounds": 0},
-                    "edits": 0, "generation": 3, "notes": [], "submissions": 0,
-                    "role": {"kind": "work", "file": {"reference": "cmrn:demo:card/older@0", "hash": "00"},
-                        "pin": 1, "moves": 0, "commits": [], "relies_on": []},
-                    "seat": {"band": "gate", "position": 1},
-                    "standing": {"kind": "working", "generation": 3, "cut": false, "launch": launch,
-                        "lease_until": lease_until}
-                },
-                "line": {"card": "older", "lane": "expired", "stale": [], "state": "working", "waits_on": []},
-                "history": [], "lineage": "l-1"
-            });
+            let view = expired_view(&launch, lease_until);
             return (200, view.to_string());
         }
         api.answer(req)
@@ -2193,7 +2280,7 @@ fn expired_and_cut_claims_cost_a_slot_while_a_cancelled_card_does_not() {
     for name in ["expired", "cut-short"] {
         assert!(
             stderr.contains(&format!(
-                "{name} held (hourly ceiling 1 wasted starts, frees at"
+                "{name} held (hourly ceiling 1 for wasted starts, frees by"
             )),
             "{stderr}"
         );
@@ -2232,7 +2319,7 @@ fn an_unanswered_start_reserves_budget_but_only_confirmation_prevents_a_stall() 
     assert_eq!(attempts[0].json(), attempts[1].json());
     assert!(stderr.contains("retry refused"), "{stderr}");
     assert!(
-        stderr.contains("build held (hourly ceiling 1, slots reserved"),
+        stderr.contains("build held (hourly ceiling 1 for wasted starts, frees by"),
         "{stderr}"
     );
     assert!(requests(&api, "/claims").is_empty());
@@ -2248,11 +2335,21 @@ fn a_confirmed_start_with_a_failed_clone_preserves_the_previous_hold() {
     let rig = Rig::new();
     let mut api = rig.basic(vec![lane("build", &["card"], 1, 0)]);
     api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    api.events.push(
+        json!({"seq":2,"at":rig.now - 2 * 86400,"actor":"run","verb":"file",
+        "event":{"verb":"file","filing":{"kind":"fault","lane":"build"},"reason":"an old fault"}}),
+    );
     fs::rename(rig.path("origin.git"), rig.path("unavailable.git")).unwrap();
     let pass = Cell::new(0);
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
             pass.set(pass.get() + 1);
+            if pass.get() == 3 {
+                return (
+                    200,
+                    json!({"lanes":[lane("build", &["card"], 0, 0)]}).to_string(),
+                );
+            }
             return (200, api.demand.to_string());
         }
         if req.path == BOARD && pass.get() != 2 {
@@ -2266,11 +2363,38 @@ fn a_confirmed_start_with_a_failed_clone_preserves_the_previous_hold() {
     let runner = rig.run(&api, "1");
     calls(&api, "/health", 3);
     let stderr = text(&runner.stop()).1;
-    assert_eq!(stderr.matches("build held (fault:").count(), 1, "{stderr}");
+    assert_eq!(
+        stderr.matches("build held (fault: an old fault)").count(),
+        1,
+        "{stderr}"
+    );
     assert!(stderr.contains("git clone"), "{stderr}");
     assert_eq!(requests(&api, "/starts").len(), 1);
     assert!(requests(&api, "/claims").is_empty());
-    assert!(requests(&api, "/stalls").is_empty());
+    // The paused passes still file stalls. Only the confirmed start skips one.
+    assert_eq!(requests(&api, "/stalls").len(), 2, "{stderr}");
+}
+
+#[test]
+fn a_board_outage_still_files_stalls_after_pending_starts() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["pending", "left"], 2, 0)]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    api.events.push(start_event(2, "build", rig.now - 30));
+    let api = StandIn::start(move |req, _| {
+        if req.path == BOARD {
+            return (503, problem("store", "board unavailable"));
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert!(stderr.contains("board unavailable"), "{stderr}");
+    assert!(requests(&api, "/starts").is_empty());
+    let stalls = requests(&api, "/stalls");
+    assert_eq!(stalls.len(), 1, "{stderr}");
+    assert_eq!(stalls[0].json()["card"], "left");
 }
 
 #[test]

@@ -147,6 +147,12 @@ struct DemandTime {
     received: u64,
 }
 
+impl DemandTime {
+    fn failed_before_claim(self, failure: Option<(SystemTime, Stage)>) -> bool {
+        matches!(failure, Some((at, Stage::BeforeClaim)) if at <= self.requested)
+    }
+}
+
 async fn pass(ctx: &Ctx, epoch: &Id, mode: Mode<'_>) -> Result<(), Error> {
     let trace = Span::new("cm.pass", None);
     trace.result(run_pass(ctx, epoch, mode, &trace)).await
@@ -230,12 +236,7 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
             {
                 fail("faults", error);
             }
-            let history = history::History::read(events);
-            let mut in_flight = BTreeSet::new();
-            for row in lanes {
-                let count = history.pending(events, row, demand_time, setups.as_ref());
-                in_flight.extend(row.claimable.iter().take(count).map(String::as_str));
-            }
+            let in_flight = pending_cards(lanes, events, demand_time, setups.as_ref());
             if let Err(error) = stalls(ctx, epoch, lanes, events, &faulted, now, &in_flight).await {
                 fail("stalls", error);
             }
@@ -314,8 +315,7 @@ fn demand_pending(
     for start in started_on(events, &lane.lane) {
         if demand.received.saturating_sub(start.at) < CLAIM
             && let Some(launch) = start.launch.as_deref()
-            && let Some((at, Stage::BeforeClaim)) = setup_failure(launch)
-            && at <= demand.requested
+            && demand.failed_before_claim(setup_failure(launch))
             && !events.iter().any(|event| matches!(
                 &event.event, Some(types::EventView::ClaimEvent(claim)) if same(&claim.launch, launch)
             ))
@@ -324,6 +324,21 @@ fn demand_pending(
         }
     }
     (lane.starts_pending as usize).saturating_sub(failed)
+}
+
+fn pending_cards<'a>(
+    lanes: &'a [types::LaneDemand],
+    events: &[types::Logged],
+    demand: DemandTime,
+    setups: Option<&setup::History>,
+) -> BTreeSet<&'a str> {
+    let history = history::History::read(events);
+    let mut in_flight = BTreeSet::new();
+    for row in lanes {
+        let count = history.pending(events, row, demand, setups);
+        in_flight.extend(row.claimable.iter().take(count).map(String::as_str));
+    }
+    in_flight
 }
 
 fn candidates(lane: &types::LaneDemand, pending: usize) -> &[String] {
@@ -411,6 +426,13 @@ fn alone<T>(what: &str, sent: Result<T, Error>) -> Result<Option<T>, Error> {
 struct LaneFault {
     lane: String,
     reason: String,
+    status: FaultStatus,
+}
+
+enum FaultStatus {
+    Paused,
+    Unfiled,
+    Filed,
 }
 
 fn last_fault<'a>(events: &'a [types::Logged], lane: &str) -> Option<(usize, &'a str)> {
@@ -449,7 +471,6 @@ async fn faults(
             _ => None,
         })
         .collect();
-    let first_new = faulted.len();
     for lane in lanes.iter().filter(|l| l.capacity_left.is_some()) {
         let lane = &lane.lane;
         if faulted.iter().any(|fault| same(&fault.lane, lane)) {
@@ -470,14 +491,19 @@ async fn faults(
             continue;
         }
         faulted.push(LaneFault {
+            status: FaultStatus::Unfiled,
             lane: lane.clone(),
             reason: format!("{DEAD} starts in a row on {lane} made no claim within ten minutes"),
         });
     }
     // Hold all lanes whose faults we found, even if a filing fails halfway through.
-    for LaneFault { lane, reason } in &faulted[first_new..] {
+    for fault in faulted {
+        if !matches!(fault.status, FaultStatus::Unfiled) {
+            continue;
+        }
+        let lane = &fault.lane;
         let body = types::Reason {
-            reason: reason.clone(),
+            reason: fault.reason.clone(),
         };
         let sent = call!(
             with(epoch, "run")?,
@@ -487,6 +513,7 @@ async fn faults(
             &body
         );
         if let Some(written) = alone(&format!("the fault on {lane}"), sent)? {
+            fault.status = FaultStatus::Filed;
             ctx.answer(&written)?;
         }
     }
@@ -499,7 +526,7 @@ async fn faults(
 /// read. A card that was held is read, and a write in its history newer than the events counts
 /// too. A claim and release after the last read cannot be seen: the stall's write carries no
 /// age the service checks. It cannot see one stuck lane in an otherwise busy epoch. A person's
-/// lane, a faulted lane and cards covered by pending or confirmed starts are skipped.
+/// lane, a lane this pass faulted and cards covered by pending or confirmed starts are skipped.
 async fn stalls(
     ctx: &Ctx,
     epoch: &Id,
@@ -521,9 +548,12 @@ async fn stalls(
             _ => None,
         })
         .collect();
-    let worked = lanes
-        .iter()
-        .filter(|l| l.capacity_left.is_some() && !faulted.iter().any(|f| same(&f.lane, &l.lane)));
+    let worked = lanes.iter().filter(|l| {
+        l.capacity_left.is_some()
+            && !faulted
+                .iter()
+                .any(|f| matches!(f.status, FaultStatus::Filed) && same(&f.lane, &l.lane))
+    });
     for lane in worked {
         for card in &lane.claimable {
             if in_flight.contains(card.as_str()) {

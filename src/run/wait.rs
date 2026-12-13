@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 
-use super::{history::CeilingRelease, stamp};
+use super::stamp;
 use crate::api::types;
 use crate::id::same;
 
 #[derive(PartialEq, Eq)]
 enum Reason {
-    Ceiling(NonZeroUsize, CeilingRelease),
+    Ceiling(NonZeroUsize, u64),
     Weekly(String),
     Fault,
 }
@@ -86,27 +86,14 @@ impl Notices {
         );
     }
 
-    pub(super) fn ceiling(&mut self, lane: &str, limit: NonZeroUsize, release: CeilingRelease) {
-        let detail = match release {
-            CeilingRelease::Waste { until } => {
-                format!(
-                    "hourly ceiling {limit} wasted starts, frees at {}",
-                    stamp(until)
-                )
-            }
-            CeilingRelease::Reservations { until } => format!(
-                "hourly ceiling {limit}, slots reserved for unresolved starts, frees by {} or as starts resolve",
+    pub(super) fn ceiling(&mut self, lane: &str, limit: NonZeroUsize, until: u64) {
+        self.say(
+            lane,
+            Reason::Ceiling(limit, until),
+            format_args!(
+                "hourly ceiling {limit} for wasted starts, frees by {}",
                 stamp(until)
             ),
-            CeilingRelease::Mixed {
-                waste_until,
-                reserved_until,
-            } => format!(
-                "hourly ceiling {limit} wasted starts, waste frees at {}, reservations may hold until {}",
-                stamp(waste_until),
-                stamp(reserved_until)
-            ),
-        };
-        self.say(lane, Reason::Ceiling(limit, release), detail);
+        );
     }
 }

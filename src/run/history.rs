@@ -64,7 +64,8 @@ impl History {
                 (Some(EventView::ForceView(e)), _) => {
                     let outcome = match e.form {
                         FormView::Nothing(_) => Outcome::Wasted,
-                        _ => Outcome::Cancelled,
+                        FormView::CancelForm(_) | FormView::ShipForm(_) => Outcome::Cancelled,
+                        FormView::ResetForm(_) => continue,
                     };
                     history.close_current(&e.card, outcome);
                     continue;
@@ -165,28 +166,29 @@ impl History {
         &self,
         events: &[types::Logged],
         lane: &str,
-        now: u64,
+        demand: DemandTime,
         limit: NonZeroUsize,
+        setups: &setup::History,
     ) -> Budget {
         let mut budget = Budget {
             limit,
-            waste_expiries: Vec::new(),
-            reservation_expiries: Vec::new(),
+            expiries: Vec::new(),
         };
-        for start in recent_starts(events, lane, now) {
-            let hour = start.at.saturating_add(HOUR);
-            let expiry = match self.claim(start).and_then(|claim| self.outcomes.get(claim)) {
-                Some(Outcome::Wasted) => {
-                    budget.waste_expiries.push(hour);
-                    continue;
-                }
-                Some(Outcome::Working) => hour,
+        for start in recent_starts(events, lane, demand.received) {
+            match self.claim(start).and_then(|claim| self.outcomes.get(claim)) {
                 Some(Outcome::Reported | Outcome::Cancelled) => continue,
-                None if now.saturating_sub(start.at) < CLAIM => hour,
-                // Missed claims have their own three-in-a-row fault.
-                None => continue,
-            };
-            budget.reservation_expiries.push(expiry);
+                Some(Outcome::Working | Outcome::Wasted) => {}
+                None => {
+                    // Missed claims have their own three-in-a-row fault.
+                    let failure = start.launch.as_deref().and_then(|id| setups.failure(id));
+                    if demand.received.saturating_sub(start.at) >= CLAIM
+                        || demand.failed_before_claim(failure)
+                    {
+                        continue;
+                    }
+                }
+            }
+            budget.reserve(start.at);
         }
         budget
     }
@@ -206,54 +208,23 @@ fn recent_starts<'a>(
 
 pub(super) struct Budget {
     limit: NonZeroUsize,
-    waste_expiries: Vec<u64>,
-    reservation_expiries: Vec<u64>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CeilingRelease {
-    Waste {
-        until: u64,
-    },
-    Reservations {
-        until: u64,
-    },
-    Mixed {
-        waste_until: u64,
-        reserved_until: u64,
-    },
+    expiries: Vec<u64>,
 }
 
 impl Budget {
     pub(super) fn slots(&self) -> usize {
-        self.limit
-            .get()
-            .saturating_sub(self.waste_expiries.len() + self.reservation_expiries.len())
+        self.limit.get().saturating_sub(self.expiries.len())
     }
 
     pub(super) fn reserve(&mut self, now: u64) {
-        self.reservation_expiries.push(now.saturating_add(HOUR));
+        self.expiries.push(now.saturating_add(HOUR));
     }
 
-    pub(super) fn hold(mut self) -> Option<(NonZeroUsize, CeilingRelease)> {
-        let limit = self.limit.get();
-        let waste = clearing_time(&mut self.waste_expiries, limit);
-        self.reservation_expiries.extend(self.waste_expiries);
-        let bound = clearing_time(&mut self.reservation_expiries, limit)?;
-        let release = match waste {
-            Some(until) if until == bound => CeilingRelease::Waste { until },
-            Some(waste_until) => CeilingRelease::Mixed {
-                waste_until,
-                reserved_until: bound,
-            },
-            None => CeilingRelease::Reservations { until: bound },
-        };
-        Some((self.limit, release))
+    pub(super) fn hold(mut self) -> Option<(NonZeroUsize, u64)> {
+        // A lower limit can leave several starts over budget. Count down
+        // to the first expiry that actually leaves a slot free.
+        let index = self.expiries.len().checked_sub(self.limit.get())?;
+        let (_, until, _) = self.expiries.select_nth_unstable(index);
+        Some((self.limit, *until))
     }
-}
-
-fn clearing_time(expiries: &mut [u64], limit: usize) -> Option<u64> {
-    let index = expiries.len().checked_sub(limit)?;
-    let (_, time, _) = expiries.select_nth_unstable(index);
-    Some(*time)
 }
