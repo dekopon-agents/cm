@@ -60,9 +60,13 @@ copy. Add `--worktree <dir>` to work the ship lane. `--checkout` is an alias.
 
 Start the runner with
 `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
-Each pass renews tokens due within six hours and rereads both configuration files. The lane
-table uses the same format as `cm epoch apply` and supplies each lane's harness, model and
-effort. The runner settings map each harness to its command and each lane to its fallback
+Each pass rereads both configuration files and renews tokens due within six hours. Before
+checking demand, the loop also creates missing work tokens for model lanes and the ship
+script in the table. New and renewed tokens last 24 hours. The loop never creates tokens
+for people or for `admin`.
+
+The lane table uses the same format as `cm epoch apply` and supplies each lane's harness,
+model and effort. The runner settings map each harness to its command and each lane to its fallback
 origin and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
 `adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
 on the origin's `main` grants direct commits for the claim's target repository.
