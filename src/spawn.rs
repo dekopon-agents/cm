@@ -57,6 +57,10 @@ pub(crate) struct Spec {
     dir: Option<PathBuf>,
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "construct and start commands here"
+)]
 impl Spec {
     pub(crate) fn new(program: impl Into<OsString>) -> Self {
         Self {
@@ -99,10 +103,6 @@ impl Spec {
         self
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "construct commands at the process owner"
-    )]
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args);
@@ -176,7 +176,8 @@ impl Spec {
     }
 }
 
-// The shell has a different executable name and process group from cm. It
+// Keep "cm" out of the shell's entire command line, including $0 and this
+// script, so a pkill -f targeting cm leaves the watcher alive. The shell
 // holds the group leader's stdin open on fd 2. It sweeps at EOF unless cm
 // sends an acknowledgement after cleaning up. A group signal can race with
 // fork, and Linux can report success signalling a zombie-only group.
@@ -210,6 +211,10 @@ struct Watcher {
 }
 
 impl Watcher {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "start the group leader and watcher"
+    )]
     fn start() -> io::Result<(Self, ProcessGroup)> {
         let mut leader = Spec::new("/bin/cat")
             .command()
@@ -224,7 +229,7 @@ impl Watcher {
             .ok_or(io::ErrorKind::BrokenPipe.into())
             .and_then(|hold| {
                 Spec::new("/bin/sh")
-                    .args(["-c", WATCH_GROUP, "cm-group-watcher"])
+                    .args(["-c", WATCH_GROUP, "group-watcher"])
                     .arg(group.0.to_string())
                     .env("LC_ALL", "C")
                     .command()

@@ -1,4 +1,4 @@
-//! Check the Clippy rule on an unprivileged production command constructor.
+//! Check the Clippy rule on both new and borrowed production commands.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -15,7 +15,15 @@ fn production_commands_have_one_construction_site() {
     let probe = scratch.path().join("production.rs");
     fs::write(
         &probe,
-        r#"fn main() { let _command = std::process::Command::new("probe"); }"#,
+        r#"
+        use std::process::Command;
+        fn launch(command: &mut Command) {
+            let _ = command.spawn();
+            let _ = command.status();
+            let _ = command.output();
+        }
+        fn main() { launch(&mut Command::new("probe")); }
+        "#,
     )
     .unwrap();
     let out = Command::new("clippy-driver")
@@ -29,10 +37,14 @@ fn production_commands_have_one_construction_site() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("use of a disallowed method `std::process::Command::new`"),
-        "{stderr}"
-    );
+    for method in ["new", "spawn", "status", "output"] {
+        assert!(
+            stderr.contains(&format!(
+                "use of a disallowed method `std::process::Command::{method}`"
+            )),
+            "{stderr}"
+        );
+    }
 }
 
 fn assert_no_other_allowance(dir: &Path, src: &Path) {
@@ -51,7 +63,7 @@ fn assert_no_other_allowance(dir: &Path, src: &Path) {
                 }
                 assert!(
                     !line.contains("clippy::disallowed_methods"),
-                    "{} allows a production Command::new",
+                    "{} allows production process launches",
                     path.display()
                 );
             }

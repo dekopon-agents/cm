@@ -1,13 +1,13 @@
 use super::*;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
 
-// Keep the group forking when it is swept. Each forker has a bounded number of
-// live children, and those children leave cm's output pipes free to drain.
+// Keep the group forking when it is swept. Short-lived children keep the live
+// count steady even when a fixture allows extra time for checkout before TERM.
 const FORKERS: &str = r#"
 fork_workers() {
     for i in 1 2 3; do
-        (while :; do sleep 12 & sleep 0.05; done) </dev/null >/dev/null 2>&1 &
+        (while :; do sleep 1 & sleep 0.05; done) </dev/null >/dev/null 2>&1 &
     done
 }
 "#;
@@ -160,6 +160,44 @@ fn watcher_of(owner: u32, group: &str) -> String {
         .expect("cm's child outside the harness group");
     assert!(watchers.next().is_none());
     watcher.to_owned()
+}
+
+#[test]
+fn killing_cm_by_command_line_still_removes_the_harness_group() {
+    // The shell and its child stay in the harness group. Only the watcher
+    // can clean them up after the fixture dies.
+    let script = "sleep 30 & echo $$ > .cm/harness-pid; wait";
+    for pattern in ["cm", "(^|[^[:alnum:]_])cm([^[:alnum:]_]|$)"] {
+        for _ in 0..4 {
+            let dir = tempfile::tempdir().unwrap();
+            let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+            let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+            let mut cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+                .process_group(0)
+                .args(["sh", "-c", script])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let group = running_group(&work.join(".cm/harness-pid"));
+            let owner = cm.id().to_string();
+            assert_eq!(group_of(&owner), owner);
+            assert_ne!(group, owner);
+            let watcher = watcher_of(cm.id(), &group);
+            // Never target the test runner, an unrelated cm, or the harness itself.
+            let killed = Command::new("pkill")
+                .args(["-9", "-f", "-g", &format!("{owner},{watcher}"), pattern])
+                .status()
+                .unwrap();
+            if !killed.success() {
+                cm.kill().unwrap();
+            }
+            assert_eq!(cm.wait().unwrap().signal(), Some(libc::SIGKILL));
+            assert_group_ended(&group);
+            assert!(killed.success(), "pkill pattern {pattern}");
+            assert!(results(&api).is_empty());
+        }
+    }
 }
 
 #[test]
@@ -324,6 +362,44 @@ sleep 30 & wait
 }
 
 #[test]
+fn a_summary_written_during_the_grace_is_submitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let bin = forge(dir.path(), OPENS_ONE);
+    let script = r#"
+finish() {
+    echo done > src.txt
+    printf '{"summary":"Finish on TERM"}' > .cm/result.json
+    exit 0
+}
+trap finish TERM
+sleep 30 & wait
+"#;
+    let cutoff = now() + 6;
+    let api = api(reply("work", "claim-1", &base, cutoff + 600), |_, _| None);
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        script,
+        &[],
+        Some(&bin),
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].path.ends_with("/result"));
+    let body = sent[0].json();
+    assert_eq!(body["kind"], "submission");
+    let head = body["revision"]["head"].as_str().unwrap();
+    assert_eq!(
+        sh(&work, &["log", "-1", "--format=%B", head]),
+        "Finish on TERM"
+    );
+}
+
+#[test]
 fn cutoff_reaps_a_group_still_forking_during_grace() {
     std::thread::scope(|scope| {
         for _ in 0..3 {
@@ -338,7 +414,9 @@ echo $$ > .cm/harness-pid
 wait
 "#
                 );
-                let cutoff = now() + 5;
+                // Three concurrent checkouts can take longer than four seconds
+                // under load. Allow the usual ten seconds for the PID marker.
+                let cutoff = now() + 12;
                 let api = api(reply("work", "claim-1", &base, cutoff + 600), |_, _| None);
                 let cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
                     .args(["sh", "-c", &script])
@@ -347,13 +425,13 @@ wait
                     .spawn()
                     .unwrap();
                 let pid = work.join(".cm/harness-pid");
-                let running = wait_for(4, || {
+                let running = wait_for(10, || {
                     std::fs::metadata(&pid).is_ok_and(|file| file.len() > 0)
                 });
                 let group = running.then(|| group_of(&std::fs::read_to_string(pid).unwrap()));
                 let out = cm.wait_with_output().unwrap();
-                assert_group_ended(&group.unwrap());
                 assert!(out.status.success(), "{:?}", text(&out));
+                assert_group_ended(&group.expect("harness did not start before cutoff"));
                 assert!(now() <= cutoff + 8);
                 assert!(results(&api)[0].path.ends_with("/release"));
             });
