@@ -619,6 +619,14 @@ fn main() -> ExitCode {
 #[tokio::main(flavor = "current_thread")]
 async fn run_main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(&cli.command, Command::Run(args) if args.loop_mode) {
+        run::logging::run(execute(cli)).await
+    } else {
+        execute(cli).await
+    }
+}
+
+async fn execute(cli: Cli) -> ExitCode {
     let result = if matches!(
         cli.command,
         Command::Run(_)
@@ -641,7 +649,7 @@ async fn run_main() -> ExitCode {
             ExitCode::FAILURE
         }
         Err(error) => {
-            eprintln!("cm: {error}");
+            run::logging::diagnostic!("cm: {error}");
             ExitCode::FAILURE
         }
     }

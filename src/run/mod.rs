@@ -4,6 +4,7 @@
 mod forge;
 mod gauge;
 mod history;
+pub(crate) mod logging;
 mod repeat;
 mod reviews;
 mod setup;
@@ -15,6 +16,8 @@ pub(crate) use repeat::{WorkerPlan, manual, read_lanes};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use tracing::Instrument;
 
 use crate::Ctx;
 use crate::api::{self, types};
@@ -59,8 +62,11 @@ pub struct RunArgs {
     #[arg(long)]
     once: bool,
     /// Repeat passes until interrupted. Read each account's weekly usage gauge before starts.
+    ///
+    /// Logs to stderr at info by default. Use RUST_LOG=cm=debug cm run --loop … for
+    /// API timings, demand, gauges and why pending starts or capacity prevented a launch.
     #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
-    loop_mode: bool,
+    pub(crate) loop_mode: bool,
     /// Seconds between pass starts.
     #[arg(long, requires = "loop", value_parser = clap::value_parser!(u64).range(1..))]
     every: Option<u64>,
@@ -95,6 +101,7 @@ pub struct RunArgs {
 pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     if args.loop_mode {
+        tracing::Span::current().record("epoch", epoch.as_str());
         let (Some(every), Some(key), Some(lanes), Some(settings)) =
             (args.every, args.key, args.lanes, args.settings)
         else {
@@ -172,7 +179,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mode: Mode<'_>) -> Result<(), Error> {
 async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Result<(), Error> {
     let mut failed: Vec<&str> = Vec::new();
     let mut fail = |duty: &'static str, error: Error| {
-        eprintln!("cm run: {duty}: {error}");
+        logging::diagnostic!("cm run: {duty}: {error}");
         trace.error(DUTY_FAILED);
         failed.push(duty);
     };
@@ -181,6 +188,19 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
     let result = read.await;
     if let Mode::Loop(pass) = &mut mode {
         pass.read(trace, wait::Read::Demand, &result);
+        if let Ok(demand) = &result {
+            tracing::debug!(lanes = demand.lanes.len(), "demand read");
+            for row in &demand.lanes {
+                tracing::debug!(
+                    lane = row.lane,
+                    capacity_left = row.capacity_left,
+                    claimable = row.claimable.len(),
+                    starts_pending = row.starts_pending,
+                    starts_unclaimed = row.starts_unclaimed,
+                    "lane demand"
+                );
+            }
+        }
     }
     let demand = match result {
         Ok(demand) => Some(demand),
@@ -215,6 +235,9 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
             let result = read.await;
             if let Mode::Loop(pass) = &mut mode {
                 pass.read(trace, wait::Read::Events, &result);
+                if let Ok(events) = &result {
+                    tracing::debug!(count = events.entries.len(), "events read");
+                }
             }
             result.map_err(|e| e.to_string())
         }
@@ -240,7 +263,7 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
             let events = &events.entries;
             let failure = |launch: &str| setups.as_ref()?.failure(launch);
             starts(ctx, lanes, Some(events), demand_time, failure)?;
-            if let Err(error) = faults(ctx, epoch, lanes, events, now, &mut faulted, |id| {
+            if let Err((_, error)) = faults(ctx, epoch, lanes, events, now, &mut faulted, |id| {
                 failure(id).is_some()
             })
             .await
@@ -248,16 +271,18 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
                 fail("faults", error);
             }
             let in_flight = pending_cards(lanes, events, demand_time, setups.as_ref());
-            if let Err(error) = stalls(ctx, epoch, lanes, events, &faulted, now, &in_flight).await {
+            if let Err((_, error)) =
+                stalls(ctx, epoch, lanes, events, &faulted, now, &in_flight).await
+            {
                 fail("stalls", error);
             }
         }
         (Mode::Loop(pass), _, Ok(events)) => {
-            if let Err(error) = pass
+            if let Err((span, error)) = pass
                 .work(ctx, epoch, lanes, events, demand_time, trace)
                 .await
             {
-                fail("stalls", error);
+                span.in_scope(|| fail("stalls", error));
             }
         }
         (Mode::Loop(_), _, Err(_)) => {}
@@ -414,9 +439,12 @@ fn starts(
     Ok(())
 }
 
+// Keep the request's identifiers until the caller reports a failed duty.
+type FilingResult<T = ()> = Result<T, (tracing::Span, Error)>;
+
 /// One lane's or one card's call: a refusal about that one is printed and the duty goes on to
 /// the next; one about the whole epoch fails the duty. Its answer, if it had one.
-fn alone<T>(what: &str, sent: Result<T, Error>) -> Result<Option<T>, Error> {
+fn alone<T>(span: &tracing::Span, what: &str, sent: Result<T, Error>) -> FilingResult<Option<T>> {
     use types::ProblemPlainCode as Code;
     let whole = |problem: &types::Problem| {
         let codes = [
@@ -430,10 +458,10 @@ fn alone<T>(what: &str, sent: Result<T, Error>) -> Result<Option<T>, Error> {
     match sent {
         Ok(answer) => Ok(Some(answer)),
         Err(Error::Refused(problem)) if !whole(&problem) => {
-            eprintln!("cm run: {what}: refused {problem}");
+            span.in_scope(|| logging::diagnostic!("cm run: {what}: refused {problem}"));
             Ok(None)
         }
-        Err(error) => Err(error),
+        Err(error) => Err((span.clone(), error)),
     }
 }
 
@@ -465,6 +493,13 @@ fn last_fault<'a>(events: &'a [types::Logged], lane: &str) -> Option<(usize, &'a
         })
 }
 
+fn newly_filed_bug(written: &types::Written) -> Option<&str> {
+    match &written.receipt {
+        types::Receipt::Filed(receipt) if !written.repeated => Some(&receipt.bug),
+        _ => None,
+    }
+}
+
 /// Duty 3, from the events alone: after the lane's newest fault, its starts newest first. A
 /// start whose launch made a claim ends the walk; one under ten minutes old neither counts
 /// nor ends it. Three counted pause the lane with a fault, so the three the last fault
@@ -477,7 +512,7 @@ async fn faults(
     now: u64,
     faulted: &mut Vec<LaneFault>,
     setup_failed: impl Fn(&str) -> bool,
-) -> Result<(), Error> {
+) -> FilingResult {
     let claimed: Vec<&str> = events
         .iter()
         .filter_map(|e| match &e.event {
@@ -516,19 +551,27 @@ async fn faults(
             continue;
         }
         let lane = &fault.lane;
+        let span = tracing::info_span!("fault", lane);
         let body = types::Reason {
             reason: fault.reason.clone(),
         };
-        let sent = call!(
-            with(epoch, "run")?,
-            report_fault,
-            epoch.as_str(),
-            lane,
-            &body
-        );
-        if let Some(written) = alone(&format!("the fault on {lane}"), sent)? {
+        let sent = async {
+            call!(
+                with(epoch, "run")?,
+                report_fault,
+                epoch.as_str(),
+                lane,
+                &body
+            )
+        }
+        .instrument(span.clone())
+        .await;
+        if let Some(written) = alone(&span, &format!("the fault on {lane}"), sent)? {
             fault.status = FaultStatus::Filed;
-            ctx.answer(&written)?;
+            if let Some(bug) = newly_filed_bug(&written) {
+                tracing::info!(lane, bug, "fault filed");
+            }
+            ctx.answer(&written).map_err(|error| (span, error))?;
         }
     }
     Ok(())
@@ -549,7 +592,7 @@ async fn stalls(
     faulted: &[LaneFault],
     now: u64,
     in_flight: &BTreeSet<&str>,
-) -> Result<(), Error> {
+) -> FilingResult {
     let written = events.iter().filter(|e| e.verb != types::VerbWord::Start);
     let newest = written.map(|e| e.at).max().unwrap_or(0);
     if now.saturating_sub(newest) <= AGE {
@@ -573,10 +616,13 @@ async fn stalls(
             if in_flight.contains(card.as_str()) {
                 continue;
             }
+            let stall = tracing::info_span!("stall", lane = lane.lane, card);
             let mut since = newest;
             if held.iter().any(|h| same(h, card)) {
-                let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card);
-                let Some(view) = alone(&format!("the card {card}"), view)? else {
+                let view = async { call!(with(epoch, "read")?, get_card, epoch.as_str(), card) }
+                    .instrument(stall.clone())
+                    .await;
+                let Some(view) = alone(&stall, &format!("the card {card}"), view)? else {
                     continue;
                 };
                 let wrote = view
@@ -599,15 +645,22 @@ async fn stalls(
                     stamp(since)
                 ),
             };
-            let sent = call!(
-                with(epoch, "run")?,
-                report_stall,
-                epoch.as_str(),
-                &lane.lane,
-                &body
-            );
-            if let Some(written) = alone(&format!("the stall of {card}"), sent)? {
-                ctx.answer(&written)?;
+            let sent = async {
+                call!(
+                    with(epoch, "run")?,
+                    report_stall,
+                    epoch.as_str(),
+                    &lane.lane,
+                    &body
+                )
+            }
+            .instrument(stall.clone())
+            .await;
+            if let Some(written) = alone(&stall, &format!("the stall of {card}"), sent)? {
+                if let Some(bug) = newly_filed_bug(&written) {
+                    tracing::info!(lane = lane.lane, card, bug, "stall filed");
+                }
+                ctx.answer(&written).map_err(|error| (stall, error))?;
             }
         }
     }

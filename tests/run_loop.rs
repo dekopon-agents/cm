@@ -5,6 +5,8 @@
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
+#[path = "run_loop/logging.rs"]
+mod logging;
 #[path = "run_loop/merge.rs"]
 mod merge;
 #[path = "run_loop/recovery.rs"]
@@ -155,6 +157,12 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
     }
 
     fn command(&self, api: &StandIn, exe: &Path) -> Command {
+        let mut command = self.without_epoch(api, exe);
+        command.args(["--epoch", "demo"]);
+        command
+    }
+
+    fn without_epoch(&self, api: &StandIn, exe: &Path) -> Command {
         let mut command = Command::new(exe);
         common::telemetry::isolate(&mut command);
         command
@@ -181,7 +189,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
                     std::env::var("PATH").unwrap()
                 ),
             )
-            .args(["--epoch", "demo"]);
+            .env_remove("RUST_LOG");
         command
     }
 
@@ -343,6 +351,18 @@ fn requests(api: &StandIn, suffix: &str) -> Vec<Request> {
 }
 
 const PASS_LINE: &str = "cm run: pass at ";
+
+// Compare the original diagnostics separately from the tracing prefix and
+// the additional lifecycle events.
+fn messages(stderr: &str) -> impl Iterator<Item = &str> {
+    stderr
+        .lines()
+        .map(|line| line.rsplit_once("}: ").map_or(line, |(_, message)| message))
+}
+
+fn run_lines(stderr: &str) -> impl Iterator<Item = &str> {
+    messages(stderr).filter(|line| line.starts_with("cm run:"))
+}
 
 fn pass_time(line: &str) -> u64 {
     let timestamp = line.strip_prefix(PASS_LINE).expect(line);
@@ -573,7 +593,7 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         calls(&api, "/claim-card-2/asks", 1);
         let out = runner.stop();
         let (stdout, stderr) = text(&out);
-        let lines: Vec<_> = stderr.lines().collect();
+        let lines: Vec<_> = run_lines(&stderr).collect();
         assert_eq!(lines.len(), 1, "{stderr}");
         pass_time(lines[0]);
         let starts = requests(&api, "/starts");
@@ -1402,6 +1422,10 @@ fn missed_claims_file_a_fault_before_another_start() {
         "{stderr}"
     );
     assert!(requests(&api, "/starts").is_empty());
+    logging::has(
+        &stderr,
+        &[" INFO ", "fault filed", r#"lane="build""#, r#"bug="bug-1""#],
+    );
     let faults = requests(&api, "/faults");
     assert_eq!(faults.len(), 1);
     assert!(
@@ -1752,7 +1776,7 @@ fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
         let runner = rig.run(&api, "60");
         calls(&api, "/asks", 1);
         let stderr = text(&runner.stop()).1;
-        let mut lines = stderr.lines();
+        let mut lines = run_lines(&stderr);
         pass_time(lines.next().unwrap());
         if admin {
             assert!(
@@ -1838,8 +1862,7 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
     let out = runner.stop();
     let (stdout, stderr) = text(&out);
     assert!(!stdout.contains(PASS_LINE), "{stdout}");
-    let passes: Vec<_> = stderr
-        .lines()
+    let passes: Vec<_> = run_lines(&stderr)
         .filter(|line| line.starts_with(PASS_LINE))
         .collect();
     assert_eq!(passes.len(), 2, "{stderr}");
@@ -1864,7 +1887,7 @@ fn interrupt_in_the_wait_exits_without_another_pass() {
     calls(&api, "/health", 1);
     thread::sleep(Duration::from_millis(100));
     let stderr = text(&runner.stop()).1;
-    let lines: Vec<_> = stderr.lines().collect();
+    let lines: Vec<_> = run_lines(&stderr).collect();
     assert_eq!(lines.len(), 1, "{stderr}");
     pass_time(lines[0]);
     assert_eq!(requests(&api, DEMAND).len(), 1);
@@ -1907,12 +1930,13 @@ fn interrupt_during_events_reports_the_read_failure_before_exiting() {
     release.send(()).unwrap();
     let out = runner.finish();
     let (_, stderr) = text(&out);
-    let (pass, failure) = stderr.split_once('\n').unwrap();
-    pass_time(pass);
+    let mut lines = run_lines(&stderr);
+    pass_time(lines.next().unwrap());
     assert_eq!(
-        failure,
-        "cm run: events: the API failed: store: events unavailable. Skipping starts\n"
+        lines.collect::<Vec<_>>(),
+        ["cm run: events: the API failed: store: events unavailable. Skipping starts"]
     );
+    assert_eq!(stderr.matches("pass ended").count(), 1, "{stderr}");
     assert_eq!(api.requests().len(), 2);
 }
 
@@ -2005,7 +2029,16 @@ fn interrupt_drains_retries_after_a_503_problem_for_the_same_launch() {
 #[test]
 fn interrupt_logs_an_unanswered_launch_after_retrying_until_patience_runs_out() {
     let rig = Rig::new();
-    let (api, out) = interrupt_pending_start(&rig, StartReply::Lost);
+    let (api, out) = interrupt_pending_start_with(
+        &rig,
+        StartReply::Lost,
+        |api| {
+            let mut command = rig.cmd(api);
+            command.env("RUST_LOG", "cm=debug");
+            command
+        },
+        || {},
+    );
     let starts = requests(&api, "/starts");
     let launch = starts[0].json()["launch"].as_str().unwrap().to_owned();
     let (stdout, stderr) = text(&out);
@@ -2016,7 +2049,17 @@ fn interrupt_logs_an_unanswered_launch_after_retrying_until_patience_runs_out() 
     );
     assert!(requests(&api, "/claims").is_empty());
     assert!(stdout.is_empty() && !rig.path("trees").exists());
-    assert!(stderr.contains("sending again in 1s"), "{stderr}");
+    logging::has(&stderr, &[" INFO ", "sending again in 1s", &launch]);
+    logging::has(
+        &stderr,
+        &[
+            " DEBUG ",
+            "API call",
+            "method=POST",
+            r#"status="no response""#,
+            &launch,
+        ],
+    );
     assert!(
         stderr
             .lines()
@@ -2444,8 +2487,7 @@ fn a_report_that_moves_the_ceiling_time_earlier_is_said() {
     let runner = rig.run(&api, "1");
     calls(&api, "/health", 3);
     let stderr = text(&runner.stop()).1;
-    let holds: Vec<_> = stderr
-        .lines()
+    let holds: Vec<_> = run_lines(&stderr)
         .filter(|line| line.contains("build held"))
         .collect();
     assert_eq!(holds.len(), 2, "{stderr}");
@@ -2501,6 +2543,16 @@ fn quiet_epoch_stalls_only_cards_left_after_pending_and_confirmed_starts() {
     let stalls = requests(&api, "/stalls");
     assert_eq!(stalls.len(), 1, "{stderr}");
     assert_eq!(stalls[0].json()["card"], "left");
+    logging::has(
+        &stderr,
+        &[
+            " INFO ",
+            "stall filed",
+            r#"lane="build""#,
+            r#"card="left""#,
+            r#"bug="bug-1""#,
+        ],
+    );
     assert!(!stderr.contains("held"), "{stderr}");
 }
 
@@ -2793,8 +2845,7 @@ fn a_new_release_time_or_lane_fault_changes_the_hold_and_a_read_recovers() {
     let runner = rig.run(&api, "1");
     calls(&api, "/health", 7);
     let stderr = text(&runner.stop()).1;
-    let holds: Vec<_> = stderr
-        .lines()
+    let holds: Vec<_> = run_lines(&stderr)
         .filter(|line| line.contains("build held"))
         .collect();
     assert_eq!(holds.len(), 4, "{stderr}");

@@ -40,8 +40,7 @@ fn note_reply(card: &str) -> (u16, String) {
 }
 
 fn warnings(stderr: &str) -> Vec<&str> {
-    stderr
-        .lines()
+    messages(stderr)
         .filter(|line| line.contains("reviews are not narrowing"))
         .collect()
 }
@@ -185,7 +184,11 @@ fn only_non_narrowing_reviews_warn_and_note_before_the_harness() {
             "growing: round 3 reviews are not narrowing: review-a 2, 3; review-b 1, 4",
         ),
     ];
-    assert_eq!(warnings(&text(&out).1), expected.map(|(_, line)| line));
+    let stderr = text(&out).1;
+    for (card, line) in expected {
+        logging::has(&stderr, &[" WARN ", &format!("card={card:?}"), line]);
+    }
+    assert_eq!(warnings(&stderr), expected.map(|(_, line)| line));
     assert_eq!(requests(&standin, EVENTS).len(), 1);
     let notes = requests(&standin, "/notes");
     assert_eq!(notes.len(), 2);

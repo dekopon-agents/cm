@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
+use tracing::Instrument;
+
 use super::{CLAIM, DemandTime, HOUR, setup, started_on};
 use crate::api::{
     self,
@@ -109,7 +111,8 @@ impl History {
             if self.outcomes.get(&key) != Some(&Outcome::Working) {
                 continue;
             }
-            match standing(epoch, card).await {
+            let lease = tracing::info_span!("lease", lane, card, launch = start.launch.as_deref());
+            match standing(epoch, card).instrument(lease).await {
                 Ok(view) if view.lineage == events.lineage => {
                     // A report or release may have landed during the card read.
                     let recent = Self::read(&view.history);
@@ -127,9 +130,19 @@ impl History {
                     }
                 }
                 Ok(_) => {
-                    eprintln!("cm run: cannot check the lease of {card}: the epoch lineage changed")
+                    tracing::info!(
+                        lane,
+                        card,
+                        launch = start.launch.as_deref(),
+                        "cm run: cannot check the lease of {card}: the epoch lineage changed"
+                    )
                 }
-                Err(error) => eprintln!("cm run: cannot check the lease of {card}: {error}"),
+                Err(error) => tracing::info!(
+                    lane,
+                    card,
+                    launch = start.launch.as_deref(),
+                    "cm run: cannot check the lease of {card}: {error}"
+                ),
             }
         }
     }

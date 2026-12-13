@@ -60,7 +60,9 @@ impl ShipHold {
         match marker.try_exists() {
             Ok(true) => return None,
             Ok(false) => {}
-            Err(error) => eprintln!("cm run: cannot check {}: {error}", marker.display()),
+            Err(error) => {
+                super::logging::diagnostic!("cm run: cannot check {}: {error}", marker.display())
+            }
         }
         Some(Self {
             log,
@@ -74,7 +76,7 @@ impl ShipHold {
         if let Err(error) = fs::File::create_new(&marker)
             && error.kind() != ErrorKind::AlreadyExists
         {
-            eprintln!("cm run: cannot save {}: {error}", marker.display());
+            tracing::info!("cm run: cannot save {}: {error}", marker.display());
         }
     }
 }
@@ -138,7 +140,12 @@ impl History {
             let launch: Id = match launch.parse() {
                 Ok(launch) => launch,
                 Err(error) => {
-                    eprintln!("cm run: setup of start {}: {error}", event.seq);
+                    super::logging::diagnostic!(
+                        lane = lane,
+                        launch = launch,
+                        "cm run: setup of start {}: {error}",
+                        event.seq
+                    );
                     continue;
                 }
             };
@@ -187,7 +194,11 @@ impl History {
                 Source::Confirmed { logs, .. } => std::slice::from_ref(logs),
                 Source::Event(_) => dirs.entry(lane).or_insert_with(|| {
                     self.directories(lane).unwrap_or_else(|error| {
-                        eprintln!("cm run: cannot find worktree setup on {lane}: {error}");
+                        super::logging::diagnostic!(
+                            lane = lane,
+                            launch = launch.as_str(),
+                            "cm run: cannot find worktree setup on {lane}: {error}"
+                        );
                         Vec::new()
                     })
                 }),
@@ -196,8 +207,8 @@ impl History {
             let record = paths.iter().find_map(|dir| {
                 // Check liveness first. A worker that exits during this check either
                 // published an outcome we can now read or still holds its retry this pass.
-                running |= worker_running(&log_path(dir, launch));
-                read_outcome(&setup::path(dir, launch)).map(|record| (dir, record))
+                running |= worker_running(&log_path(dir, launch), lane, launch.as_str());
+                read_outcome(&setup::path(dir, launch), lane, launch).map(|record| (dir, record))
             });
             if let Some((dir, record)) = record {
                 if same(lane, super::SHIP)
@@ -297,7 +308,9 @@ impl History {
             Ok(deadline)
         };
         persist().unwrap_or_else(|error| {
-            eprintln!(
+            tracing::info!(
+                lane = failure.lane,
+                launch = failure.launch,
                 "cm run: cannot save setup retry on {}: {error}",
                 failure.lane
             );
@@ -310,7 +323,7 @@ pub(super) fn log_path(logs: &Path, launch: &Id) -> PathBuf {
     logs.join(format!("{launch}.log"))
 }
 
-fn worker_running(log: &Path) -> bool {
+fn worker_running(log: &Path, lane: &str, launch: &str) -> bool {
     let check = || -> Result<bool, Error> {
         let file = match OpenOptions::new().read(true).write(true).open(log) {
             Ok(file) => file,
@@ -324,14 +337,22 @@ fn worker_running(log: &Path) -> bool {
         }
     };
     check().unwrap_or_else(|error| {
-        eprintln!("cm run: cannot check setup worker: {error}");
+        super::logging::diagnostic!(
+            lane = lane,
+            launch = launch,
+            "cm run: cannot check setup worker: {error}"
+        );
         false
     })
 }
 
-fn read_outcome(path: &Path) -> Option<(SystemTime, Outcome)> {
+fn read_outcome(path: &Path, lane: &str, launch: &Id) -> Option<(SystemTime, Outcome)> {
     setup::read(path).unwrap_or_else(|error| {
-        eprintln!("cm run: cannot read worktree setup: {error}");
+        super::logging::diagnostic!(
+            lane = lane,
+            launch = launch.as_str(),
+            "cm run: cannot read worktree setup: {error}"
+        );
         None
     })
 }
@@ -416,10 +437,16 @@ impl Lanes {
                 Ok(alert) => {
                     self.alerted.insert(key, failure.launch.to_owned());
                     if let Some(alert) = alert {
-                        eprintln!("cm run: {alert}");
+                        tracing::info!(
+                            lane = failure.lane,
+                            launch = failure.launch,
+                            "cm run: {alert}"
+                        );
                     }
                 }
-                Err(error) => eprintln!(
+                Err(error) => tracing::info!(
+                    lane = failure.lane,
+                    launch = failure.launch,
                     "cm run: cannot save setup alert on {}: {error}",
                     failure.lane
                 ),
@@ -455,7 +482,7 @@ impl Lanes {
     ) -> bool {
         let mut skip = false;
         history.ship_holds.retain(|launch, hold| {
-            if hold.at >= began || worker_running(&hold.log) {
+            if hold.at >= began || worker_running(&hold.log, super::SHIP, launch) {
                 skip = true;
                 return true;
             }
@@ -475,7 +502,7 @@ impl Lanes {
                 .get(super::SHIP)
                 .is_some_and(|h| same(&h.launch, launch))
             {
-                eprintln!("cm run: hold: ship: setup failed: {}", hold.reason);
+                tracing::info!("cm run: hold: ship: setup failed: {}", hold.reason);
             }
             hold.skipped();
             false
@@ -486,9 +513,13 @@ impl Lanes {
     pub(super) fn print_holds(&self, printed: &mut BTreeSet<String>) {
         for (key, hold) in &self.held {
             if printed.insert(key.clone()) {
-                eprintln!(
+                tracing::info!(
+                    lane = hold.lane,
+                    launch = hold.launch,
                     "cm run: hold: {}: setup failing ({} in a row): {}",
-                    hold.lane, hold.count, hold.reason
+                    hold.lane,
+                    hold.count,
+                    hold.reason
                 );
             }
         }
@@ -657,19 +688,19 @@ mod tests {
         command.arg("30").stdout(file);
         let mut worker = command.spawn().unwrap();
         drop(command);
-        assert!(worker_running(&log));
+        assert!(worker_running(&log, "build", launch.as_str()));
         worker.kill().unwrap();
         worker.wait().unwrap();
         // Another test's process can briefly inherit the descriptor between
         // fork and exec. Wait for that copy to close as well.
         let deadline = Instant::now() + Duration::from_secs(3);
-        while worker_running(&log) {
+        while worker_running(&log, "build", launch.as_str()) {
             assert!(
                 Instant::now() < deadline,
                 "crashed worker's log stayed locked"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(read_outcome(&setup::path(dir.path(), &launch)).is_none());
+        assert!(read_outcome(&setup::path(dir.path(), &launch), "build", &launch).is_none());
     }
 }

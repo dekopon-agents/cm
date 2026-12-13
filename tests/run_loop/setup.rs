@@ -101,8 +101,7 @@ esac
     calls(&api, DEMAND, requests(&api, DEMAND).len() + 1);
     let out = runner.stop();
     let stderr = text(&out).1;
-    let holds = stderr
-        .lines()
+    let holds = run_lines(&stderr)
         .filter(|line| line.starts_with("cm run: hold: build: setup failing "))
         .collect::<Vec<_>>();
     assert!(holds.len() >= 2, "{stderr}");
@@ -319,11 +318,26 @@ fi
         assert!(requests(&api, "/claims").is_empty(), "{stderr}");
     }
     assert!(
-        stderr.lines().any(|line| {
+        run_lines(&stderr).any(|line| {
             line.starts_with("cm run: hold: build: setup failing (3 in a row):")
                 && line.contains("fixture-batch-setup-failure")
         }),
         "{stderr}"
+    );
+    let hold = logging::has(
+        &stderr,
+        &[
+            " INFO ",
+            r#"epoch="demo""#,
+            "cm run: hold: build:",
+            r#"lane="build""#,
+            &format!(r#"launch="{launch}""#),
+        ],
+    );
+    assert_eq!(hold.matches("launch=").count(), 1, "{hold}");
+    assert!(
+        !hold.contains("card=") && !hold.contains("account="),
+        "{hold}"
     );
     assert!(requests(&api, "/faults").is_empty());
 }
@@ -599,8 +613,7 @@ esac
             }),
             "{outage}: {board}\n{stderr}"
         );
-        let holds: Vec<_> = stderr
-            .lines()
+        let holds: Vec<_> = run_lines(&stderr)
             .filter(|line| line.starts_with("cm run: hold: build: setup failing"))
             .collect();
         assert!(holds.len() >= 4, "{outage}: {stderr}");

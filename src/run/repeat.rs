@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tracing::Instrument;
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::history::{self, Budget};
@@ -52,6 +53,15 @@ impl Interrupt {
     }
 }
 
+// Include interrupted and failed passes, but never the wait between them.
+struct PassTimer(Instant);
+
+impl Drop for PassTimer {
+    fn drop(&mut self) {
+        tracing::info!(duration_ms = self.0.elapsed().as_millis(), "pass ended");
+    }
+}
+
 pub(super) async fn run(
     ctx: &Ctx,
     epoch: &Id,
@@ -70,12 +80,13 @@ pub(super) async fn run(
     let mut registered = BTreeSet::new();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
+        let timer = PassTimer(began);
         let pass_time = SystemTime::now();
-        eprintln!("cm run: pass at {}", stamp(tokens::now()));
+        tracing::info!("cm run: pass at {}", stamp(tokens::now()));
         if let Err(error) =
             tokens::read_key(key).and_then(|key| tokens::renew(&key, epoch, 6 * 3600))
         {
-            eprintln!("cm run: renewal: {error}");
+            tracing::info!("cm run: renewal: {error}");
         }
         if interrupt.wait(Duration::ZERO).await {
             break;
@@ -98,7 +109,10 @@ pub(super) async fn run(
                                 registered.insert(location);
                             }
                             Err(error) => {
-                                eprintln!("cm run: cannot register setup logs on {lane}: {error}")
+                                tracing::info!(
+                                    lane,
+                                    "cm run: cannot register setup logs on {lane}: {error}"
+                                )
                             }
                         }
                     }
@@ -118,6 +132,7 @@ pub(super) async fn run(
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
         setups.print_holds(&mut printed);
+        drop(timer);
         if interrupt.wait(every.saturating_sub(began.elapsed())).await {
             break;
         }
@@ -212,7 +227,7 @@ impl Pass<'_> {
         events: &types::Events,
         demand: DemandTime,
         trace: &Span,
-    ) -> Result<(), Error> {
+    ) -> super::FilingResult {
         if self.interrupted().await {
             return Ok(());
         }
@@ -240,7 +255,7 @@ impl Pass<'_> {
                     lane: row.lane,
                 })
                 .collect();
-            if let Err(error) = super::faults(
+            if let Err((span, error)) = super::faults(
                 ctx,
                 epoch,
                 lanes,
@@ -252,7 +267,7 @@ impl Pass<'_> {
             .await
             {
                 trace.error(super::DUTY_FAILED);
-                eprintln!("cm run: faults: {error}");
+                span.in_scope(|| tracing::info!("cm run: faults: {error}"));
             }
             let in_flight = self
                 .starts(ctx, epoch, lanes, events, demand, &faulted)
@@ -301,6 +316,7 @@ impl Pass<'_> {
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
             in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
             if pending >= row.claimable.len() {
+                tracing::debug!(lane, pending, "starts already pending");
                 continue;
             }
             if let Some(fault) = faulted.iter().find(|f| same(&f.lane, lane)) {
@@ -367,6 +383,17 @@ impl Pass<'_> {
                     }
                 }
             };
+            if cards.is_empty() {
+                let account = match &ready {
+                    Ready::Model(model) => Some(model.account().to_string()),
+                    Ready::Ship { .. } => None,
+                };
+                if row.capacity_left == Some(0) {
+                    tracing::debug!(lane, account, "no room");
+                } else {
+                    tracing::debug!(lane, account, pending, "starts already pending");
+                }
+            }
             planned.push(PlannedLane {
                 row,
                 cards,
@@ -435,7 +462,12 @@ impl Pass<'_> {
                 let launch = match Id::random() {
                     Ok(launch) => launch,
                     Err(error) => {
-                        eprintln!("cm run: starts: {lane}: no launch randomness: {error}");
+                        tracing::info!(
+                            lane,
+                            card,
+                            account = account_name.as_deref(),
+                            "cm run: starts: {lane}: no launch randomness: {error}"
+                        );
                         break;
                     }
                 };
@@ -457,6 +489,7 @@ impl Pass<'_> {
                     }),
                 );
                 trace.requested_card(card);
+                let start = tracing::info_span!("start", lane, card, %launch, account = account_name.as_deref());
                 let started = trace
                     .result(async {
                         let authorize = || {
@@ -478,16 +511,19 @@ impl Pass<'_> {
                                 }
                             }
                         };
-                        if !confirm_start(epoch, lane, &launch, &mut plan.budget, authorize).await?
+                        if !confirm_start(epoch, lane, &launch, &mut plan.budget, authorize, &start)
+                            .await?
                         {
                             return Ok(None);
                         }
+                        let _start = start.enter();
                         in_flight.insert(card.as_str());
                         self.history.confirm(lane, &launch, ready.logs(), card);
                         launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
                             .map(Some)
                     })
                     .await;
+                let _start = start.enter();
                 if let (Some((account, gauge, _)), Some(until)) = (&mut meter, pushed_through) {
                     gauge.announce(*account, until);
                 }
@@ -505,7 +541,9 @@ impl Pass<'_> {
                         }
                     }
                     Err(error) => {
-                        eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
+                        tracing::info!(
+                            "cm run: starts: {lane} launch={launch} card={card}: {error}"
+                        );
                     }
                 }
             }
@@ -1390,7 +1428,7 @@ fn detach(
     // The worker inherits the lock on its log until it exits. A new loop
     // process can tell whether the worker is still setting up after a restart.
     if let Err(error) = log.try_lock() {
-        eprintln!("cm run: cannot track setup worker {launch}: {error}");
+        tracing::info!("cm run: cannot track setup worker {launch}: {error}");
     }
     let stderr = log.try_clone().map_err(|e| Error::io(&log_path, e))?;
     command.env(RUN_WORKER_LAUNCH, launch.as_str());
@@ -1403,10 +1441,11 @@ fn detach(
             account,
         },
     );
-    command.detached(log, stderr).map_err(|e| Error::Tool {
+    let pid = command.detached(log, stderr).map_err(|e| Error::Tool {
         command: name.to_owned(),
         why: e.to_string(),
     })?;
+    tracing::info!(pid, log_path = ?log_path, "worker launched");
     Ok(Launch::Worker)
 }
 
@@ -1465,6 +1504,7 @@ async fn confirm_start(
     launch: &Id,
     budget: &mut Budget,
     authorize: impl FnOnce() -> Option<u64>,
+    start: &tracing::Span,
 ) -> Result<bool, Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
@@ -1488,10 +1528,13 @@ async fn confirm_start(
             {
                 return Ok(None);
             }
-            call!(run, record_start, epoch.as_str(), lane, body).map(Some)
+            async { call!(run, record_start, epoch.as_str(), lane, body) }
+                .instrument(start.clone())
+                .await
+                .map(Some)
         })
     };
-    let reply = api::patiently_with(attempt, || retried = true).await;
+    let reply = api::retrying(attempt, || retried = true, start).await;
     // A refusal on a retry cannot rule out an earlier write under this launch.
     if let Some(at) = sent_at
         && (retried
@@ -1541,7 +1584,7 @@ fn launch_worker(
                 &serde_json::json!({"lane": lane, "launch": launch, "card": card, "checkout": checkout}),
                 || format!("lane={lane} launch={launch} card={card} checkout={}", checkout.display()),
             ) {
-                eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
+                tracing::info!("cm run: starts: {lane} launch={launch} card={card}: {error}");
             }
             return Ok(worker);
         }
@@ -1560,11 +1603,11 @@ fn launch_worker(
         ..
     } = &worker
     {
-        eprintln!("cm run: starts: {lane} launch={launch} card={card}: {reason}");
+        tracing::info!("cm run: starts: {lane} launch={launch} card={card}: {reason}");
         return Ok(worker);
     }
     if let Some(warning) = warning {
-        eprintln!("{}", warning.line);
+        tracing::warn!("{}", warning.line);
     }
     let profile = ready.profile.as_ref().map(|profile| profile.name);
     let clone = clone.display().to_string();
@@ -1572,7 +1615,7 @@ fn launch_worker(
         &serde_json::json!({"lane": lane, "launch": launch, "card": card, "profile": profile, "clone": clone}),
         || format!("lane={lane} launch={launch} card={card} profile={} clone={clone}", profile.unwrap_or("-")),
     ) {
-        eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
+        tracing::info!("cm run: starts: {lane} launch={launch} card={card}: {error}");
     }
     Ok(worker)
 }
