@@ -415,6 +415,35 @@ fn mismatch_notice_precedes_demand_and_does_not_spend_the_skip() {
 }
 
 #[test]
+fn a_ship_skipped_for_failed_setup_does_not_file_a_stall() {
+    for recovered in [false, true] {
+        let rig = Rig::new();
+        let skipped = rig.path("logs/ship/old-2.skipped");
+        let mut state = if recovered {
+            // Another success cleared the backoff, but the skip is still due.
+            replay_mismatch_then_ready(&rig)
+        } else {
+            // An earlier pass spent the skip, but setup is still in backoff.
+            let mut state = replay_mismatch(&rig);
+            state.events.push(release_event(4, rig.now - 90, GATE, 1));
+            fs::write(&skipped, "").unwrap();
+            state
+        };
+        for event in &mut state.events {
+            event["at"] = json!(rig.now - 2 * 86400);
+        }
+        state.demand = json!({"lanes":[lane("ship", &["waiting~ship~1", GATE], 2, 0)]});
+        let api = state.serve();
+        let runner = rig.run(&api, "300");
+        calls(&api, "/health", 1);
+        let stderr = text(&runner.stop()).1;
+        assert!(skipped.exists(), "{stderr}");
+        assert!(requests(&api, START).is_empty(), "{stderr}");
+        assert!(requests(&api, "/stalls").is_empty(), "{stderr}");
+    }
+}
+
+#[test]
 fn another_ready_ship_cannot_clear_the_mismatch_or_its_notice() {
     let rig = Rig::new();
     let state = replay_mismatch_then_ready(&rig);

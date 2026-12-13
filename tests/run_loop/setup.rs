@@ -497,6 +497,50 @@ fn seed_failures(rig: &Rig, events: &mut Vec<Value>, count: u64) {
 }
 
 #[test]
+fn a_successful_retry_allows_stalls_only_on_the_next_pass() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("other", "codex-exec", "model-a", "high"),
+    ]);
+    let mut state = rig.basic(vec![
+        lane("Build", &["retry", "waiting"], 1, 1),
+        lane("other", &["work"], 1, 0),
+    ]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    seed_failures(&rig, &mut state.events, 3);
+    state.events.push(start_event(5, "build", rig.now));
+    force_retry_at(
+        &retry_file(&rig, "old-4"),
+        3,
+        SystemTime::now() + Duration::from_secs(300),
+    );
+    let retry = rig.path("logs/build/old-5.setup.json");
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/other/starts") {
+            // Build was already held, but the final refresh will see its success.
+            fs::write(&retry, r#"{"setup":"ready"}"#).unwrap();
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    calls(&api, "/asks", 1);
+    assert!(stderr.contains("setup failing (3 in a row)"), "{stderr}");
+    let mut pass = 0;
+    let mut stalls = Vec::new();
+    for req in api.requests() {
+        if req.path == DEMAND {
+            pass += 1;
+        } else if req.path.ends_with("/stalls") {
+            stalls.push((pass, req.json()["card"].clone()));
+        }
+    }
+    assert_eq!(stalls, [(2, json!("waiting"))], "{stderr}");
+}
+
+#[test]
 fn a_known_pre_claim_failure_frees_the_hourly_slot() {
     let rig = Rig::new();
     rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
