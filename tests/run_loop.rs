@@ -15,6 +15,8 @@ mod repositories;
 mod reviews;
 #[path = "run_loop/setup.rs"]
 mod setup;
+#[path = "run_loop/ship.rs"]
+mod ship;
 #[path = "run_loop/trace.rs"]
 mod trace;
 

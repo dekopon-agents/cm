@@ -13,6 +13,7 @@ enum Reason {
     Ceiling(NonZeroUsize, u64),
     Weekly(String),
     Fault,
+    MissingShip,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,6 +73,14 @@ impl Notices {
             eprintln!("cm run: {lane} held ({})", one_line(detail));
             self.lanes.insert(key, reason);
         }
+    }
+
+    pub(super) fn missing_ship(&mut self, lane: &str) {
+        self.say(
+            lane,
+            Reason::MissingShip,
+            "set checkout and logs in [lanes.ship] to enable shipping",
+        );
     }
 
     pub(super) fn fault(&mut self, lane: &str, error: impl Display) {

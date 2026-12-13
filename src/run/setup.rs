@@ -228,7 +228,7 @@ impl History {
 
     fn retry_at(&self, failure: &Failure<'_>, every: Duration) -> SystemTime {
         // A slow pass can start well before setup fails, and replay can see it much later.
-        let deadline = failure.at + wait(failure.count, every);
+        let deadline = failure.at + failure.wait(every);
         let persist = || -> Result<SystemTime, Error> {
             let launch: Id = failure
                 .launch
@@ -318,12 +318,24 @@ struct Hold {
     launch: String,
     count: u32,
     reason: String,
+    failed_at: SystemTime,
     retry_at: SystemTime,
 }
 
-fn wait(count: u32, every: Duration) -> Duration {
-    let passes = 1 << (count - HOLD).min(10);
-    every.saturating_mul(passes).min(MAX_WAIT)
+impl Failure<'_> {
+    fn threshold(&self) -> u32 {
+        // A different target will never match the loop's single ship checkout.
+        if crate::id::same(self.lane, super::SHIP) {
+            1
+        } else {
+            HOLD
+        }
+    }
+
+    fn wait(&self, every: Duration) -> Duration {
+        let passes = 1 << (self.count - self.threshold()).min(10);
+        every.saturating_mul(passes).min(MAX_WAIT)
+    }
 }
 
 pub(super) enum Starts {
@@ -334,6 +346,7 @@ pub(super) enum Starts {
 
 #[derive(Default)]
 pub(super) struct Lanes {
+    last_pass: Option<SystemTime>,
     held: BTreeMap<String, Hold>,
     alerted: BTreeMap<String, String>,
 }
@@ -371,7 +384,7 @@ impl Lanes {
             }
         }
         for (key, failure) in streaks.failing {
-            if failure.count < HOLD {
+            if failure.count < failure.threshold() {
                 continue;
             }
             let hold = old
@@ -382,10 +395,16 @@ impl Lanes {
                     launch: failure.launch.to_owned(),
                     count: failure.count,
                     reason: failure.reason.to_owned(),
+                    failed_at: failure.at,
                     retry_at: history.retry_at(&failure, every),
                 });
             self.held.insert(key, hold);
         }
+    }
+
+    pub(super) fn finish_pass(&mut self, began: SystemTime, printed: &mut BTreeSet<String>) {
+        self.print_holds(printed);
+        self.last_pass = Some(began);
     }
 
     pub(super) fn print_holds(&self, printed: &mut BTreeSet<String>) {
@@ -403,6 +422,13 @@ impl Lanes {
         let lane = lane.to_ascii_lowercase();
         match self.held.get(&lane) {
             Some(hold) if began < hold.retry_at || history.pending.contains(&lane) => Starts::Hold,
+            // Even a pass longer than the backoff must leave the next pass clear.
+            Some(hold)
+                if lane == super::SHIP
+                    && self.last_pass.is_some_and(|last| hold.failed_at >= last) =>
+            {
+                Starts::Hold
+            }
             Some(_) => Starts::Retry,
             None => Starts::Open,
         }
@@ -491,6 +517,40 @@ mod tests {
         assert!(matches!(
             lanes.starts(&history, "build", began),
             Starts::Open
+        ));
+    }
+
+    #[test]
+    fn first_ship_failure_skips_the_next_pass_even_after_a_slow_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History {
+            root: dir.path().to_owned(),
+            alerts: dir.path().join("alerts"),
+            starts: BTreeMap::new(),
+            outcomes: BTreeMap::new(),
+            pending: BTreeSet::new(),
+        };
+        let mut lanes = Lanes::default();
+        let every = Duration::from_secs(60);
+        let failed = UNIX_EPOCH + every;
+        let launch = "ship-start".parse().unwrap();
+        history.confirm("Ship", &launch, dir.path());
+        history.record(
+            &launch,
+            failed,
+            Outcome::Failed {
+                stage: Stage::AfterClaim,
+                reason: "wrong repository".into(),
+            },
+        );
+        lanes.finish_pass(UNIX_EPOCH, &mut BTreeSet::new());
+        lanes.refresh(&history, every);
+        let next = failed + every * 2;
+        assert!(matches!(lanes.starts(&history, "ship", next), Starts::Hold));
+        lanes.finish_pass(next, &mut BTreeSet::new());
+        assert!(matches!(
+            lanes.starts(&history, "ship", next + every),
+            Starts::Retry
         ));
     }
 

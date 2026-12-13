@@ -15,6 +15,7 @@ use crate::error::Error;
 use crate::git::{self, Oid};
 use crate::id::Id;
 use crate::plan::{call, with};
+use crate::setup::{self, Outcome, Stage};
 use crate::work::Held;
 
 /// How a pass ends: its report, or a give-back that fails the pass.
@@ -24,6 +25,7 @@ pub enum End {
     Conflict(String),
     Ask(String),
     Release(String),
+    SetupFailed(String),
     /// The base branch has no merge queue: given back, and a fault filed on the lane.
     NoQueue(String),
 }
@@ -56,14 +58,14 @@ const CLOSED: &str = "the pull request was closed without a merge";
 const CONFLICT: &str = "conflicts with the base";
 
 /// What the claim names: the repository, the pull request's number and `R`.
-pub struct Named {
+struct Named {
     repo: String,
     number: u64,
     reviewed: Oid,
 }
 
 impl Named {
-    pub fn read(claimed: &types::ClaimReplyClaimed) -> Result<Self, String> {
+    fn read(claimed: &types::ClaimReplyClaimed) -> Result<Self, String> {
         let target = claimed
             .target
             .as_ref()
@@ -214,7 +216,57 @@ enum Flow {
     Decide(Box<Pull>),
 }
 
-pub struct Pass<'a> {
+fn wrong_repository(dir: &Path, repo: &str) -> Result<Option<String>, Error> {
+    let origin = git::git(dir, &["remote", "get-url", "origin"])?;
+    let origin = repository_of(&origin);
+    Ok((!origin.eq_ignore_ascii_case(repo)).then(|| format!(
+        "the checkout's origin is {origin}, not the claim's repository {repo}: the caller named the wrong folder"
+    )))
+}
+
+pub(super) async fn run(
+    epoch: &Id,
+    held: &Held,
+    claimed: &types::ClaimReplyClaimed,
+    dir: &Path,
+    status: Option<&Path>,
+) -> Result<End, Error> {
+    if claimed.card_kind != types::CardKind::Ship {
+        return Ok(End::Release(format!(
+            "the claim is a {} card's, not a ship gate's",
+            claimed.card_kind
+        )));
+    }
+    // The loop can give a mismatched claim back without spending an attempt
+    // even when reading the gate's notes would fail.
+    if let (Some(path), Some(target)) = (status, &claimed.target) {
+        if let Some(reason) = wrong_repository(dir, &target.repository)? {
+            setup::publish(
+                Some(path),
+                &Outcome::Failed {
+                    stage: Stage::AfterClaim,
+                    reason: reason.clone(),
+                },
+            );
+            return Ok(End::SetupFailed(reason));
+        }
+        setup::publish(Some(path), &Outcome::Ready);
+    }
+    let named = match Named::read(claimed) {
+        Ok(named) => named,
+        Err(why) => return Ok(End::Release(why)),
+    };
+    let pass = Pass::start(epoch, held, &claimed.card, named, dir).await?;
+    // Keep the one-off check and ordinary release after the note read.
+    if status.is_none()
+        && let Some(why) = wrong_repository(dir, &pass.forge.repo)?
+    {
+        return Ok(End::Release(why));
+    }
+    pass.run().await
+}
+
+struct Pass<'a> {
     epoch: &'a Id,
     held: &'a Held,
     forge: Forge<'a>,
@@ -229,7 +281,7 @@ impl<'a> Pass<'a> {
     /// clock that does not jump when the machine sleeps. A closing note stands only for an ask
     /// the card's history shows applied, from the claim that wrote it: a pass killed between
     /// the two, or an ask the API never took, leaves what it closed open.
-    pub async fn start(
+    async fn start(
         epoch: &'a Id,
         held: &'a Held,
         card: &str,
@@ -265,17 +317,7 @@ impl<'a> Pass<'a> {
         })
     }
 
-    pub async fn run(mut self) -> Result<End, Error> {
-        let origin = git::git(self.forge.dir, &["remote", "get-url", "origin"])?;
-        let origin = repository_of(&origin);
-        if !origin.eq_ignore_ascii_case(&self.forge.repo) {
-            return Ok(End::Release(
-                format!(
-                    "the checkout's origin is {origin}, not the claim's repository {}",
-                    self.forge.repo
-                ) + ": the caller named the wrong folder",
-            ));
-        }
+    async fn run(mut self) -> Result<End, Error> {
         let end = match self.steps().await {
             Ok(end) => self.close(end).await,
             Err(Halt::Out(why)) => self.out(why).await,

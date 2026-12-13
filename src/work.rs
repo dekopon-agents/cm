@@ -217,7 +217,7 @@ impl Report {
         }
     }
 
-    fn setup_release(reason: String) -> Self {
+    pub(crate) fn setup_release(reason: String) -> Self {
         Self::Release {
             body: types::ReleaseBody {
                 reason,
