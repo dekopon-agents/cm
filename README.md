@@ -43,10 +43,15 @@ This also works on a lane without a kit. cm skips the gauge and leaves
 branch, it starts that branch at the fetched tip of `origin/main`.
 
 Harnesses read the packet from stdin.
-For a `codex exec` command without an explicit last-message option, cm sets
-`--output-last-message .cm/result.json` and supplies `.cm/result.schema.json` if the command
-does not already specify a schema. An explicit last-message option or a wrapper can continue
-to arrange for the result to appear in `.cm/result.json`.
+For direct Codex commands, cm recognizes `exec` after global options such as `-a never`.
+By default it adds `--output-last-message .cm/result.json` and supplies
+`.cm/result.schema.json` unless the command already specifies a schema.
+
+If you set `-o` or `--output-last-message`, cm keeps your options and uses the named file
+only if Codex wrote it during this run and the worker left no `.cm/result.json`.
+Relative paths start in the worker's checkout. To keep the message out of the submission,
+cm removes a new output file in the checkout or restores its previous contents. Files
+outside the checkout or under `.cm/` stay in place. Wrappers still provide `.cm/result.json` directly.
 
 ## Runner
 

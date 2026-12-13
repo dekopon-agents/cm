@@ -2171,26 +2171,23 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let trace = Span::new("cm.worker", Some(launch));
     let ran = harness::ran(
         dir,
+        kind,
         &plan.command,
         plan.profile_dir(),
         lease_until,
         &trace,
         launch,
     );
-    trace
-        .result(report_worker(ctx, &held, dir, kind, ran, &trace))
-        .await
+    trace.result(report_worker(ctx, &held, ran, &trace)).await
 }
 
 async fn report_worker(
     ctx: &Ctx,
     held: &Held,
-    dir: &Path,
-    kind: CardKind,
-    ran: Result<(Ran, Option<types::Usage>), Error>,
+    ran: Result<(Ran, Option<types::Usage>, Outcome), Error>,
     trace: &Span,
 ) -> Result<(), Error> {
-    let (ran, usage) = match ran {
+    let (ran, usage, outcome) = match ran {
         Ok(ran) => ran,
         Err(error) => {
             trace.outcome("harness_error");
@@ -2213,7 +2210,7 @@ async fn report_worker(
         reason,
         usage: usage.clone(),
     };
-    let report = match harness::said(dir, kind) {
+    let report = match outcome {
         Outcome::Release(problem) => {
             let ended = match ran {
                 Ran::Exited(status) if !status.success() => {

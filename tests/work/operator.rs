@@ -697,6 +697,227 @@ printf '{"ask":"Written by Codex"}\n' > "$output"
     }
 }
 
+fn run_codex(op: &Operator, args: &[&str], script: &str) -> Request {
+    op.settings(&json!([&["codex"][..], args].concat()).to_string());
+    tool(
+        &op.path("bin"),
+        "codex",
+        &format!("set -eu\ncat > .cm/seen\nprintf '%s\\n' \"$@\" > .cm/args\n{script}"),
+    );
+    let api = work_api(op.claim());
+    let out = op
+        .work(&api)
+        .arg("--worktree")
+        .arg(&op.work)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {:?}", text(&out));
+    assert_eq!(
+        std::fs::read(op.work.join(".cm/seen")).unwrap(),
+        b"Do the work.\n"
+    );
+    let mut seen = api.requests();
+    assert_eq!(seen.len(), 3, "{args:?}: {:?}", text(&out));
+    seen.pop().unwrap()
+}
+
+#[test]
+fn codex_global_options_leave_exec_its_result_and_schema() {
+    for prefix in [
+        &["-a", "never"][..],
+        &["--ask-for-approval=never"],
+        &["--search", "--model", "exec", "-c", "key=value"],
+    ] {
+        let op = Operator::new(false, FILES);
+        let args = [prefix, &["exec", "-"]].concat();
+        let sent = run_codex(
+            &op,
+            &args,
+            r#"
+while [ "$1" != --output-last-message ]; do shift; done
+test "$2" = .cm/result.json
+test "$3" = --output-schema
+test "$4" = .cm/result.schema.json
+test -f "$4"
+printf '{"ask":"From exec"}' > "$2"
+"#,
+        );
+        assert!(sent.path.ends_with("/asks"), "{:?}", sent.json());
+        assert_eq!(sent.json()["reason"], "From exec");
+        let expected = [
+            prefix,
+            &[
+                "exec",
+                "--output-last-message",
+                ".cm/result.json",
+                "--output-schema",
+                ".cm/result.schema.json",
+                "-",
+            ],
+        ]
+        .concat();
+        assert_eq!(
+            std::fs::read_to_string(op.work.join(".cm/args")).unwrap(),
+            expected.join("\n") + "\n"
+        );
+    }
+}
+
+#[test]
+fn codex_last_message_paths_are_relative_to_the_worker_or_absolute() {
+    for absolute in [false, true] {
+        for option in [
+            "-o",
+            "-o{}",
+            "--output-last-message",
+            "--output-last-message={}",
+        ] {
+            let op = Operator::new(false, FILES);
+            let path = if absolute {
+                op.path("last message=1.json")
+            } else {
+                PathBuf::from("last message=1.json")
+            };
+            let name = path.to_str().unwrap();
+            let joined = option.replace("{}", name);
+            let mut args = vec!["exec", &joined];
+            if option == joined {
+                args.push(name);
+            }
+            args.push("-");
+            let sent = run_codex(
+                &op,
+                &args,
+                r#"
+case "$2" in
+    -o|--output-last-message) output=$3 ;;
+    -o*) output=${2#-o} ;;
+    --output-last-message=*) output=${2#*=} ;;
+esac
+printf '{"ask":"Named result"}' > "$output"
+"#,
+            );
+            assert!(sent.path.ends_with("/asks"), "{args:?}: {:?}", sent.json());
+            assert_eq!(sent.json()["reason"], "Named result");
+            if absolute {
+                assert!(path.is_file());
+            }
+        }
+    }
+}
+
+#[test]
+fn codex_last_message_stays_out_of_the_submission_even_when_the_worker_wrote_the_result() {
+    for existing in [false, true] {
+        let files = [FILES, &[("last.json", "original\n")]].concat();
+        let op = Operator::new(false, if existing { &files } else { FILES });
+        forge(op.dir.path(), OPENS_ONE);
+        let sent = run_codex(
+            &op,
+            &["exec", "-o", "last.json", "-"],
+            r#"
+echo changed > src.txt
+printf '{"summary":"Change src"}' > .cm/result.json
+echo 'other text' > last.json
+"#,
+        );
+        assert!(sent.path.ends_with("/result"), "{:?}", sent.json());
+        assert_eq!(sh(&op.work, &["log", "-1", "--format=%s"]), "Change src");
+        assert_eq!(
+            sh(&op.work, &["diff", "--name-only", &op.base, "HEAD"]),
+            "src.txt"
+        );
+        if existing {
+            assert_eq!(
+                std::fs::read(op.work.join("last.json")).unwrap(),
+                b"original\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn codex_must_write_the_named_result_this_run() {
+    for (script, expected) in [
+        ("exit 0", "left no result"),
+        ("exit 1", "left no result"),
+        (
+            r#"printf '{"ask":' > "$5"; kill -KILL "$$""#,
+            "does not match",
+        ),
+        (
+            r#"printf '{"ask":"Current"}' > "$5"; kill -KILL "$$""#,
+            "Current",
+        ),
+    ] {
+        let op = Operator::new(false, FILES);
+        let path = op.path("earlier.json");
+        let earlier = r#"{"ask":"Earlier"}"#;
+        std::fs::write(&path, earlier).unwrap();
+        let sent = run_codex(
+            &op,
+            &["-a", "never", "exec", "-o", path.to_str().unwrap(), "-"],
+            script,
+        );
+        let endpoint = if expected == "Current" {
+            "/asks"
+        } else {
+            "/release"
+        };
+        assert!(sent.path.ends_with(endpoint), "{:?}", sent.json());
+        assert!(
+            sent.json()["reason"].as_str().unwrap().contains(expected),
+            "{:?}",
+            sent.json()
+        );
+        if expected == "left no result" {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), earlier);
+        }
+    }
+}
+
+#[test]
+fn codex_only_gets_result_options_for_the_exec_subcommand() {
+    for args in [
+        &["--", "exec"][..],
+        &["-m", "exec"],
+        &["--model", "exec", "review", "-"],
+        &["resume", "exec"],
+        &["-a", "never", "review", "exec"],
+    ] {
+        let op = Operator::new(false, FILES);
+        let sent = run_codex(
+            &op,
+            args,
+            r#"printf '{"ask":"Unchanged"}' > .cm/result.json"#,
+        );
+        assert!(sent.path.ends_with("/asks"));
+        assert_eq!(
+            std::fs::read_to_string(op.work.join(".cm/args")).unwrap(),
+            args.join("\n") + "\n"
+        );
+    }
+
+    // Neither the model named exec nor the prompt that looks like -o is an option.
+    let op = Operator::new(false, FILES);
+    let sent = run_codex(
+        &op,
+        &[
+            "-m",
+            "exec",
+            "exec",
+            "--output-schema=custom",
+            "--",
+            "-oprompt",
+        ],
+        r#"
+test "$*" = "-m exec exec --output-last-message .cm/result.json --output-schema=custom -- -oprompt"
+printf '{"ask":"From exec"}' > "$5"
+"#,
+    );
+    assert!(sent.path.ends_with("/asks"), "{:?}", sent.json());
+}
+
 #[test]
 fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() {
     let op = Operator::new(false, FILES);

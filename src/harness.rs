@@ -1,5 +1,7 @@
-//! Runs the worker with the packet, keeps its usage, and reads the result from `.cm/`.
+//! Runs the worker with the packet, keeps its usage, and reads the result.
 //! For Codex exec, cm can supply the result path and schema as command-line options.
+
+mod codex;
 
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -13,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
 use crate::error::Error;
 use crate::telemetry::{Launch, Span};
-use crate::worktree::{PACKET, RESULT, SCHEMA};
+use crate::worktree::{PACKET, RESULT};
 
 /// How much of the lease is left when the command is killed: enough to report.
 const LEFT: u64 = 10 * 60;
@@ -44,20 +46,21 @@ pub enum Ran {
 /// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
 /// input and its standard output passed through. With ten minutes of the lease left (none on
 /// a person's lane) the group is killed; once the command ends, whatever remains of the group
-/// is killed too. Returns how it ended and step 6's usage: the last line it printed that is a
-/// JSON object with usage counts from `codex exec --json` or `claude -p --output-format json`.
+/// is killed too. Returns how it ended, its last usage counts from `codex exec --json`
+/// or `claude -p --output-format json`, and the result read in step 6.
 #[allow(
     clippy::disallowed_methods,
     reason = "spawn-supervised will move the harness launches"
 )]
 pub fn ran(
     dir: &Path,
+    kind: CardKind,
     command: &[String],
     profile: Option<&Path>,
     lease_until: Option<u64>,
     trace: &Span,
     launch: Launch<'_>,
-) -> Result<(Ran, Option<Usage>), Error> {
+) -> Result<(Ran, Option<Usage>, Outcome), Error> {
     let [program, args @ ..] = command else {
         return Err(Error::Input("no command to run".to_owned()));
     };
@@ -67,6 +70,12 @@ pub fn ran(
         command: command.to_owned(),
         why: e.to_string(),
     };
+    let mut command = Command::new(program);
+    if let Some(profile) = profile {
+        command.env("CLAUDE_CONFIG_DIR", profile);
+    }
+    let (args, last_message) = codex::prepare(dir, &mut command, args)?;
+    trace.harness_child(&mut command, args, launch);
     let mut watch = Command::new("/bin/sh")
         .args(["-c", WATCH])
         .process_group(0)
@@ -78,34 +87,6 @@ pub fn ran(
     // The group lives while this is open: every way out of here closes it.
     let hold = watch.stdin.take();
     let group = i32::try_from(watch.id()).map_err(|e| Error::Input(e.to_string()))?;
-    let mut command = Command::new(program);
-    if let Some(profile) = profile {
-        command.env("CLAUDE_CONFIG_DIR", profile);
-    }
-    match args {
-        [exec, options @ ..]
-            if exec == "exec" && Path::new(program).file_name().is_some_and(|p| p == "codex") =>
-        {
-            let options_only = || options.iter().take_while(|arg| *arg != "--");
-            command.arg(exec);
-            if !options_only().any(|arg| {
-                arg.starts_with("-o")
-                    || arg == "--output-last-message"
-                    || arg.starts_with("--output-last-message=")
-            }) {
-                command.args(["--output-last-message", RESULT]);
-                if !options_only()
-                    .any(|arg| arg == "--output-schema" || arg.starts_with("--output-schema="))
-                {
-                    command.args(["--output-schema", SCHEMA]);
-                }
-            }
-            trace.harness_child(&mut command, options, launch);
-        }
-        _ => {
-            trace.harness_child(&mut command, args, launch);
-        }
-    }
     let mut child = command
         .current_dir(dir)
         .process_group(group)
@@ -120,7 +101,7 @@ pub fn ran(
     }
     // Read and parsed apart from the passing on: a slow reader of cm's standard output holds up
     // the writer alone, so the usage is whatever the command printed, read as it printed it.
-    let (said, heard) = tokio::sync::watch::channel(None);
+    let (counts, heard) = tokio::sync::watch::channel(None);
     let (pass, passed) = std::sync::mpsc::channel::<Vec<u8>>();
     let (shown, written) = std::sync::mpsc::channel::<()>();
     // Standard output stays locked while chunks are waiting, so nothing cm says of its own
@@ -140,7 +121,7 @@ pub fn ran(
         let Some(mut out) = out else { return };
         let keep_usage = |line: &[u8]| {
             if let Some(usage) = usage(line) {
-                said.send_modify(|last| *last = Some(usage));
+                counts.send_modify(|last| *last = Some(usage));
             }
         };
         let mut buffer = [0u8; 8192];
@@ -186,7 +167,7 @@ pub fn ran(
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
     let _ = written.recv_timeout(DRAIN);
     let last = heard.borrow().clone();
-    Ok((ran, last))
+    Ok((ran, last, said(dir, kind, last_message)))
 }
 
 /// A line's usage, with Claude's uncached input and both cache counts added together.
@@ -403,21 +384,32 @@ pub enum Outcome {
     Result(Option<RemedyWord>),
 }
 
-/// Step 6: `.cm/result.json` as this kind of card's schema has it. A file that is missing,
-/// does not match, or sets both of its pair or neither, is no result.
-pub fn said(dir: &Path, kind: CardKind) -> Outcome {
-    let path = dir.join(RESULT);
-    let text = match std::fs::read(&path) {
-        Ok(text) => text,
-        Err(e) => return Outcome::Release(format!("the worker left no result in {RESULT}: {e}")),
+/// Step 6: only a missing worker result permits a fresh Codex last message to
+/// stand in for it. Both sources go through the same strict decoder.
+fn said(dir: &Path, kind: CardKind, last: Option<codex::LastMessage>) -> Outcome {
+    let result = std::fs::read(dir.join(RESULT));
+    let fallback = match last {
+        Some(last) => {
+            let missing = matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+            last.collect(dir, missing)
+        }
+        None => Ok(None),
+    };
+    let (source, text) = match (result, fallback) {
+        (_, Err(e)) => return Outcome::Release(format!("could not collect the last message: {e}")),
+        (Ok(text), _) => (RESULT, text),
+        (Err(_), Ok(Some(text))) => ("the Codex last message", text),
+        (Err(e), Ok(None)) => {
+            return Outcome::Release(format!("the worker left no result in {RESULT}: {e}"));
+        }
     };
     let unmatched = |e: serde_json::Error| {
         Outcome::Release(format!(
-            "{RESULT} does not match a {kind} card's result: {e}"
+            "{source} does not match a {kind} card's result: {e}"
         ))
     };
     let neither =
-        |pair: &str| Outcome::Release(format!("{RESULT} sets both of {pair}, or neither"));
+        |pair: &str| Outcome::Release(format!("{source} sets both of {pair}, or neither"));
     match kind {
         CardKind::Work => match crate::strict::from_slice(&text) {
             Ok(Worked {
@@ -432,7 +424,7 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
                 (None, Some(ask)) if adopt.is_none_or(|entries| entries.is_empty()) => {
                     Outcome::Ask(ask)
                 }
-                (None, Some(_)) => Outcome::Release(format!("{RESULT} sets adopt with an ask")),
+                (None, Some(_)) => Outcome::Release(format!("{source} sets adopt with an ask")),
                 _ => neither("summary and ask"),
             },
             Err(e) => unmatched(e),
