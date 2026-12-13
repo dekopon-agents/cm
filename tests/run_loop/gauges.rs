@@ -312,22 +312,36 @@ fn push_through_is_tied_to_the_same_reset_in_both_directions() {
 }
 
 #[test]
-fn missing_or_unparseable_claude_reset_holds_even_with_an_entry() {
+fn only_codex_needs_a_matching_reset_to_push_through() {
     let rig = Rig::new();
     rig.profiles(&[("review", "example")]);
     let until = stamp(wall_seconds() + 7200);
-    rig.settings(&(entry("claude:example", &until) + &settings(&rig)));
-    for reset in [None, Some("2026-12-11X10:00:00Z")] {
+    rig.settings(&format!(
+        "push_through = [{{ account = 'codex', until = '{until}' }}, \
+                         {{ account = 'claude:example', until = '{until}' }}]\n{}",
+        settings(&rig)
+    ));
+    let next_week = stamp(wall_seconds() + 7 * 86_400);
+    for (reset, reason) in [
+        (None, "no reset is known"),
+        (Some("in two hours"), "no reset is known"),
+        (Some(next_week.as_str()), "more than one hour"),
+    ] {
+        rig.gauge("codex", 99.0, reset);
         rig.gauge("claude:example", 99.0, reset);
-        let api = rig.basic(vec![lane_demand("review", 1)]).serve();
+        let api = rig
+            .basic(vec![lane_demand("build", 1), lane_demand("review", 1)])
+            .serve();
         let runner = rig.run(&api, "60");
         calls(&api, "/health", 1);
+        assert_eq!(start_lanes(&api), ["review"]);
+        calls(&api, "/asks", 1);
         let stderr = text(&runner.stop()).1;
-        let held = hold_lines(&stderr, "claude:example");
-        assert!(start_lanes(&api).is_empty());
+        assert!(stderr.contains("claude:example pushed through"), "{stderr}");
+        let held = hold_lines(&stderr, "codex");
         assert_eq!(held.len(), 1, "{stderr}");
         assert!(
-            held[0].contains("no reset is known") && held[0].contains(&until),
+            held[0].contains(reason) && held[0].contains(&until),
             "{stderr}"
         );
     }

@@ -88,9 +88,10 @@ pub struct RunArgs {
     ///
     /// Set checkout and logs under [lanes.ship] to launch the ship script independently.
     ///
-    /// To allow starts past a weekly ceiling until the reset, set
+    /// To allow starts past the Codex weekly ceiling until reset, set
     /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
-    /// Account names are codex and claude:<profile>.
+    /// For claude:<profile>, set until to your RFC 3339 cutoff. Starts are allowed
+    /// only before that time, even if the week resets earlier.
     #[arg(long, requires = "loop")]
     settings: Option<PathBuf>,
     /// A checkout of the card's repository, where the ship script reads commits. Without it

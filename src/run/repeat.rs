@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
+use time::OffsetDateTime;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::Instrument;
 
@@ -536,7 +537,7 @@ impl Pass<'_> {
                     Some((account, gauge, until)) => gauge.permission(*account, *until, now),
                     None => Permission::Start,
                 };
-                if matches!(permission(tokens::now()), Permission::Hold) {
+                if matches!(permission(OffsetDateTime::now_utc()), Permission::Hold) {
                     break;
                 }
                 let mut pushed_through = None;
@@ -563,12 +564,13 @@ impl Pass<'_> {
                                 trace.outcome("spend_held");
                                 return None;
                             }
-                            let now = tokens::now();
+                            let now = OffsetDateTime::now_utc();
+                            let at = now.unix_timestamp().max(0) as u64;
                             match permission(now) {
-                                Permission::Start => Some(now),
+                                Permission::Start => Some(at),
                                 Permission::PushThrough(until) => {
                                     pushed_through = Some(until);
-                                    Some(now)
+                                    Some(at)
                                 }
                                 Permission::Hold => {
                                     trace.outcome("authorization_expired");
@@ -1183,7 +1185,10 @@ pub(crate) struct WorkerGate<'a> {
 impl<'a> WorkerGate<'a> {
     pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<impl FnOnce() + 'a>, Error> {
         let account = self.account;
-        match self.gate.permission(account, self.until, tokens::now()) {
+        match self
+            .gate
+            .permission(account, self.until, OffsetDateTime::now_utc())
+        {
             Permission::Start => Ok(None),
             Permission::PushThrough(until) => Ok(Some(move || self.gate.announce(account, until))),
             Permission::Hold => {

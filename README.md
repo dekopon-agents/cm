@@ -169,15 +169,22 @@ setups. An existing pause, an hourly ceiling or a failed board read still allows
 unless the loop is holding all starts for spend.
 
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
-settings file. Use the account's weekly `resetsAt` from `codexbar` as `until`.
+settings file. Delete the entry to withdraw authorization for the next pass.
 
 ```toml
-push_through = [{ account = "codex", until = "2026-12-14T00:00:00Z" }]
+push_through = [
+  { account = "codex", until = "2026-12-14T00:00:00Z" },
+  { account = "claude:example", until = "2026-12-13T18:00:00-05:00" },
+]
 ```
 
-The reported reset must be within one hour of `until`. The earlier time ends the authorization,
-even during a pass. Delete the entry to withdraw authorization for the next pass. If the gauge
-supplies no reset, the loop holds starts at the ceiling.
+For `claude:<profile>`, set `until` to the RFC 3339 time when you want the exception to end.
+It allows starts only before that time, even during a pass. Claude's weekly reset plays no
+part, so a late cutoff carries the exception into the next week.
+
+For `codex`, use the weekly `resetsAt` from `codexbar` as `until`. The reported reset must be
+within one hour of `until`. The earlier time ends the authorization, even during a pass.
+If the gauge supplies no reset, Codex stays held at the ceiling.
 
 With `[repositories]`, the worker claims without a base commit, then clones the origin
 mapped to the claim's target repository. It uses the lane's origin if the repository is
