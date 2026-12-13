@@ -39,6 +39,12 @@ for i, rule in enumerate(json.load(open(os.path.join(d, "calls.json")))):
         n = int(open(seen).read()) if os.path.exists(seen) else 0
         open(seen, "w").write(str(n + 1))
         a = rule["answers"][min(n, len(rule["answers"]) - 1)]
+        if "beforeCommit" in a.get("out", ""):
+            query = "".join(sys.argv[4].split())
+            assert "beforeCommit{statusCheckRollup{contexts(first:100,after:$cursor)" in query
+            assert "pageInfo{hasNextPageendCursor}nodes{__typename" in query
+            assert "...onCheckRun{nameconclusionisRequired(pullRequestNumber:$number)}" in query
+            assert "...onStatusContext{contextstateisRequired(pullRequestNumber:$number)}" in query
         sys.stdout.write(a.get("out", ""))
         sys.stderr.write(a.get("err", ""))
         sys.exit(a.get("code", 0))
@@ -54,12 +60,7 @@ const RERUN: &str = "run rerun 123 -R o/r --failed";
 /// The read of run 123's own status, which every job of it decides, required or not.
 const RUN: &str = "run view 123 -R o/r --json status";
 const CARD: &str = "card-1~ship~1";
-/// The actor the merge queue removes an entry as, the commit of the group it built, and the
-/// reads of that group's run and jobs.
 const QUEUE: &str = "github-merge-queue";
-const GROUP: &str = "0123456789abcdef0123456789abcdef01234567";
-const QUEUE_RUNS: &str = "run list -R o/r -c 0123456789abcdef0123456789abcdef01234567 --event merge_group --json databaseId";
-const QUEUE_JOBS: &str = "run view 555 -R o/r --json jobs";
 
 fn enqueue(r: &str) -> String {
     format!("api graphql -f query=Enqueue(pullRequestId,expectedHeadOid) -f id=PR_7 -f head={r}")
@@ -122,26 +123,27 @@ fn removed(head: &str, id: &str, reason: Option<&str>, actor: &str) -> Value {
     set(pr(head), "timelineItems", json!({"nodes": [removal]}))
 }
 
-/// The queue removed the entry for its group's checks. The forge's event names the group's
-/// commit too, which the script does not read.
-fn dropped(head: &str, id: &str) -> Value {
-    let mut pull = removed(head, id, Some("failed_checks"), QUEUE);
+fn group_check(name: &str, conclusion: &str, required: bool) -> Value {
+    json!({"__typename": "CheckRun", "name": name, "conclusion": conclusion, "isRequired": required})
+}
+
+/// What ran on the queue's merge, distinct from the checks on the reviewed head.
+fn group(head: &str, id: &str, actor: &str, checks: Value) -> Value {
+    let mut pull = removed(head, id, Some("failed_checks"), actor);
     let removal = &mut pull["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"][0];
-    removal["beforeCommit"] = json!({"oid": GROUP});
+    removal["beforeCommit"] = json!({"statusCheckRollup": {"contexts": {
+        "nodes": checks, "pageInfo": {"hasNextPage": false, "endCursor": null}
+    }}});
     pull
 }
 
-/// The queue's own run for the group at `GROUP`, its required job timed out: the forge answers
-/// it, and the script never asks.
-fn queue_timeout() -> [(String, Vec<Value>); 2] {
-    let jobs = json!({"jobs": [{"name": "test", "conclusion": "timed_out"}]});
-    [
-        (
-            QUEUE_RUNS.to_owned(),
-            vec![ok(json!([{"databaseId": 555}]))],
-        ),
-        (QUEUE_JOBS.to_owned(), vec![ok(jobs)]),
-    ]
+fn dropped(head: &str, id: &str) -> Value {
+    group(
+        head,
+        id,
+        QUEUE,
+        json!([group_check("test", "TIMED_OUT", true)]),
+    )
 }
 
 /// One required check, `test`, as job `job` of run 123.
@@ -582,8 +584,12 @@ impl Shipped {
         assert!(self.out.status.success(), "{:?}", self.said());
     }
 
-    fn conflicted(&self) {
-        assert_eq!(self.verdict(), ("conflict", ""), "{:?}", self.said());
+    fn finding(&self, verdict: &str, reason: &str) {
+        assert_eq!(self.verdict(), (verdict, reason), "{:?}", self.said());
+        assert_eq!(
+            self.report.1["findings"],
+            json!([{"row": "new", "text": reason}])
+        );
         assert!(self.out.status.success(), "{:?}", self.said());
     }
 
@@ -954,7 +960,7 @@ fn a_pull_request_that_conflicts_before_it_is_armed_reports_conflict() {
     let w = world();
     let conflicting = set(pr(&w.r), "mergeable", json!("CONFLICTING"));
     let s = ship(&w, &[], &[(READ, vec![ok(conflicting)])]);
-    s.conflicted();
+    s.finding("conflict", "conflicts with the base");
     assert!(s.notes.is_empty());
 }
 
@@ -1153,19 +1159,16 @@ fn a_check_of_a_head_that_moved_meanwhile_is_not_rerun() {
 }
 
 #[test]
-fn a_failed_required_check_is_an_ask() {
+fn a_failed_required_check_on_the_reviewed_head_is_a_fix() {
     let w = world();
     let c = [
         (READ, vec![ok(pr(&w.r))]),
         (CHECKS, vec![check("FAILURE", "fail", 9)]),
     ];
     let s = ship(&w, &[], &c);
-    s.asked("the required check test");
-    assert!(
-        s.notes.last().unwrap().starts_with("closed: "),
-        "{:?}",
-        s.notes
-    );
+    s.finding("fix", &format!("the required check test on {} failed", w.r));
+    assert!(s.notes.is_empty());
+    assert_eq!(w.log("log"), [READ, CHECKS, READ]);
 }
 
 /// S2.7 and R2's P4: no queue is read at the first read, before any note or forge write, and
@@ -1382,10 +1385,112 @@ fn a_fetch_that_fails_once_is_read_again() {
     assert!(w.path("fetched-once").exists(), "no fetch failed");
 }
 
-/// Ruling 156's check on class E: a queue's own `failed_checks` removal for a required check
-/// that timed out, with the head's retry unused, is one delivered ask naming the reason. The
-/// stand-in still answers the queue's runs and jobs, which the script no longer reads, and a
-/// second enqueue that would merge: neither is called.
+#[test]
+fn a_queue_failure_names_only_failed_required_checks_even_if_the_base_now_conflicts() {
+    for mergeable in ["MERGEABLE", "CONFLICTING"] {
+        let w = world();
+        let checks = json!([
+            group_check("lint", "SUCCESS", true),
+            group_check("optional", "FAILURE", false),
+            group_check("build", "FAILURE", true),
+            group_check("slow", "TIMED_OUT", true),
+            group_check("test", "FAILURE", true),
+        ]);
+        let drop = set(
+            group(&w.r, "M1", QUEUE, checks),
+            "mergeable",
+            json!(mergeable),
+        );
+        let mut c = arms(&w, 0);
+        c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(drop)];
+        let s = ship(&w, &[], &calls(&c));
+        s.finding(
+            "conflict",
+            "the merge with the base fails checks: build, test",
+        );
+        assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
+    }
+}
+
+#[test]
+fn a_queue_failure_on_the_final_read_after_an_interrupted_enqueue_decides_the_verdict() {
+    let w = world();
+    let drop = group(
+        &w.r,
+        "M1",
+        QUEUE,
+        json!([group_check("build", "FAILURE", true)]),
+    );
+    let c = [
+        (READ, vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(drop)]),
+        (CHECKS, vec![check("FAILURE", "fail", 9)]),
+    ];
+    let s = ship(&w, &[arming(&w.r, "none")], &c);
+    s.finding("conflict", "the merge with the base fails checks: build");
+    assert!(s.notes.is_empty());
+}
+
+#[test]
+fn queue_checks_on_later_pages_must_belong_to_the_same_removal() {
+    for id in ["M1", "M2"] {
+        let w = world();
+        let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
+        let mut first = group(
+            &w.r,
+            "M1",
+            QUEUE,
+            json!([group_check("build", "FAILURE", true)]),
+        );
+        let event = &mut first["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"][0];
+        event["beforeCommit"]["statusCheckRollup"]["contexts"]["pageInfo"] =
+            json!({"hasNextPage": true, "endCursor": "next"});
+        let last = group(
+            &w.r,
+            id,
+            QUEUE,
+            json!([{
+                "__typename": "StatusContext", "context": "lint", "state": "FAILURE", "isRequired": true
+            }]),
+        );
+        let next = format!("{READ} -f cursor=next");
+        let c = [
+            (READ, vec![ok(first), ok(dropped(&w.r, "M2"))]),
+            (next.as_str(), vec![ok(last)]),
+        ];
+        let s = ship(&w, &notes, &c);
+        assert_eq!(w.count(&next), 1);
+        if id == "M1" {
+            s.finding(
+                "conflict",
+                "the merge with the base fails checks: build, lint",
+            );
+        } else {
+            s.asked("dropped the pull request (failed_checks, by github-merge-queue)");
+            assert_eq!(w.count(READ), 2);
+        }
+    }
+}
+
+#[test]
+fn a_queue_drop_without_a_known_required_failure_is_an_ask() {
+    for check in [
+        Some(group_check("test", "CANCELLED", true)),
+        Some(group_check("lint", "FAILURE", false)),
+        Some(group_check("", "FAILURE", true)),
+        None,
+    ] {
+        let w = world();
+        let pull = match check {
+            Some(check) => group(&w.r, "M1", QUEUE, json!([check])),
+            None => removed(&w.r, "M1", Some("failed_checks"), QUEUE),
+        };
+        let notes = [arming(&w.r, "none"), armed(&w.r, "E1")];
+        let s = ship(&w, &notes, &[(READ, vec![ok(pull)])]);
+        s.asked("dropped the pull request (failed_checks, by github-merge-queue)");
+        assert!(writes(&w).is_empty());
+    }
+}
+
 #[test]
 fn a_genuine_queue_timeout_is_one_ask_and_never_a_second_entry() {
     let w = world();
@@ -1399,7 +1504,6 @@ fn a_genuine_queue_timeout_is_one_ask_and_never_a_second_entry() {
         ok(merged(&w.r, &w.merge)),
     ];
     c[3].1 = vec![entered("E1"), entered("E2")];
-    c.extend(queue_timeout());
     let s = ship(&w, &[], &calls(&c));
     s.asked("dropped the pull request (failed_checks, by github-merge-queue)");
     assert_eq!(w.count(&enqueue(&w.r)), 1);
@@ -1443,7 +1547,7 @@ fn a_queue_removal_for_a_conflict_reports_conflict() {
         let conflict = set(conflict, "mergeable", json!(mergeable));
         let mut c = arms(&w, 0);
         c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(conflict)];
-        ship(&w, &[], &calls(&c)).conflicted();
+        ship(&w, &[], &calls(&c)).finding("conflict", "conflicts with the base");
     }
 }
 
@@ -1465,13 +1569,21 @@ fn a_removal_by_a_person_is_an_ask_and_never_a_retry() {
     for reason in [None, Some("failed_checks")] {
         let w = world();
         let mut c = arms(&w, 0);
-        c[0].1 = vec![
-            ok(pr(&w.r)),
-            ok(pr(&w.r)),
-            ok(removed(&w.r, "M1", reason, "someone")),
-        ];
+        let drop = match reason {
+            Some(_) => group(
+                &w.r,
+                "M1",
+                "someone",
+                json!([group_check("test", "FAILURE", true)]),
+            ),
+            None => removed(&w.r, "M1", reason, "someone"),
+        };
+        c[0].1 = vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(drop)];
         let s = ship(&w, &[], &calls(&c));
-        s.asked("by someone");
+        s.asked(&format!(
+            "({}, by someone)",
+            reason.unwrap_or("no reason given")
+        ));
         assert_eq!(w.count(&enqueue(&w.r)), 1, "{reason:?}");
     }
 }
@@ -1780,7 +1892,6 @@ fn a_lost_enqueue_accounted_for_by_its_removal_asks() {
         ok(merged(&w.r, &w.merge)),
     ];
     c[3].1 = vec![refused(1, "HTTP 502: Bad Gateway"), entered("E2")];
-    c.extend(queue_timeout());
     let s = ship(&w, &[], &calls(&c));
     s.asked("dropped the pull request (failed_checks");
     assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
@@ -1804,7 +1915,7 @@ fn the_read_after_green_checks_decides_on_every_field() {
         c[0].1 = vec![ok(pr(&w.r)), ok(then)];
         let s = ship(&w, &[arming(&w.r, "none")], &calls(&c));
         match case {
-            "conflict" => s.conflicted(),
+            "conflict" => s.finding("conflict", "conflicts with the base"),
             "no queue" => s.released("has no merge queue"),
             "removal" => s.asked("by someone"),
             "moved" => s.fixed("the branch changed after review"),
@@ -2535,6 +2646,8 @@ fn a_failed_check_under_an_unanswered_arming_note_leaves_it_open() {
     ];
     let s = ship(&w, &killed, &c);
     s.asked("the required check test");
+    assert_eq!(w.log("log"), [READ, CHECKS, READ, READ]);
+    assert!(s.notes.is_empty());
     let notes: Vec<(u64, String)> = killed
         .iter()
         .chain(&s.notes)
