@@ -471,19 +471,101 @@ fn lane_only_work_starts_and_claims_the_head_in_a_new_worktree() {
 }
 
 #[test]
+fn manual_card_claims_the_named_head_or_a_card_under_it() {
+    for (requested, head, kind) in [
+        ("card-1", "card-1~review~1", "review"),
+        ("card-1", "card-1~bug~1~review~1", "review"),
+        ("CARD-1", "card-1~review~1", "review"),
+        ("CARD-1~BUG~1", "card-1~bug~1~review~1", "review"),
+        ("card-1", "card-1~bug~1", "bug"),
+        ("card-1", "card-1~child", "work"),
+        ("CARD-1", "card-1", "work"),
+    ] {
+        let op = Operator::new(false, FILES);
+        token(&op.tokens, "demo", "run", None);
+        let mut claim = reply(kind, "claim-operator", &op.base, FAR);
+        claim["card"] = json!(head);
+        if kind == "review" {
+            tool(
+                &op.path("bin"),
+                "harness",
+                r#"printf '{"verdict":"accept","findings":[]}' > .cm/result.json"#,
+            );
+        }
+        let api = api(claim, move |req, _| match req.path.rsplit('/').next()? {
+            "demand" => Some((200, demand(&[head]))),
+            "starts" => Some(started(req)),
+            "result" => Some((200, receipt("judged"))),
+            _ => None,
+        });
+        let out = op.work(&api).args(["--card", requested]).output().unwrap();
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{requested}: {stdout}\n{stderr}");
+        assert!(stdout.contains(&format!("claimed {head} ")), "{stdout}");
+        let seen = api.requests();
+        assert!(seen[1].path.ends_with("/starts"));
+        assert!(seen[2].path.ends_with("/claims"));
+        assert_eq!(seen[2].json()["card"], requested);
+    }
+}
+
+#[test]
 fn manual_non_head_is_refused_with_both_cards_before_starting() {
     let op = Operator::new(false, FILES);
     token(&op.tokens, "demo", "run", None);
-    let api = StandIn::start(|_, _| (200, demand(&["card-1", "card-2"])));
-    let out = op.work(&api).args(["--card", "card-2"]).output().unwrap();
-    assert!(!out.status.success(), "{:?}", text(&out));
-    let (_, err) = text(&out);
-    assert!(err.contains("requested card card-2"), "{err}");
-    assert!(err.contains("lane lane-a serves card-1 first"), "{err}");
-    assert!(!op.path("clones").exists());
+    for (requested, head) in [
+        ("card-2", "card-1"),
+        ("card-1", "card-10"),
+        ("card-1", "card-10~review~1"),
+        ("card-1", "card-2"),
+        ("card-1~bug~1", "card-1~bug~10~review~1"),
+        ("card-1~bug~1", "card-1"),
+    ] {
+        let api = StandIn::start(move |_, _| (200, demand(&[head, requested])));
+        let out = op.work(&api).args(["--card", requested]).output().unwrap();
+        assert!(!out.status.success(), "{:?}", text(&out));
+        let (_, err) = text(&out);
+        let refusal = format!("requested card {requested}, but lane lane-a serves {head} first");
+        assert!(err.contains(&refusal), "{err}");
+        assert!(!op.path("clones").exists());
+        let seen = api.requests();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].path, "/v1/epochs/demo/demand");
+    }
+}
+
+#[test]
+fn manual_card_retry_reports_nothing_claimable_for_a_matching_gate() {
+    let op = Operator::new(false, FILES);
+    token(&op.tokens, "demo", "run", None);
+    let api = StandIn::start(|req, _| {
+        if req.path.ends_with("/demand") {
+            (200, demand(&["card-1~review~1"]))
+        } else {
+            (409, problem("nothing_claimable", "nothing for card-1"))
+        }
+    });
+    let out = op
+        .work(&api)
+        .args(["--launch", "recorded", "--card", "card-1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).0.contains("nothing claimable"));
     let seen = api.requests();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].path, "/v1/epochs/demo/demand");
+    assert!(seen[0].path.ends_with("/claims"));
+    assert!(seen[1].path.ends_with("/demand"));
+}
+
+#[test]
+fn manual_card_help_includes_gates_bugs_and_children() {
+    let out = cm_command().args(["work", "--help"]).output().unwrap();
+    let help = text(&out)
+        .0
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains("gate, bug or child card under it"), "{help}");
 }
 
 #[test]

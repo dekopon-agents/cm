@@ -1920,7 +1920,8 @@ pub struct Worker {
     /// A recorded launch. Omit to record a new start.
     #[arg(long)]
     launch: Option<Id>,
-    /// Only this card. A new manual launch takes the lane's head when omitted.
+    /// Only this card, or a gate, bug or child card under it. A new manual launch
+    /// takes the lane's head when omitted.
     #[arg(long)]
     card: Option<Id>,
     /// Lane table for manual work. Defaults to the user's cm config or lanes.toml beside it.
@@ -1953,6 +1954,13 @@ pub struct Worker {
     command: Vec<String>,
 }
 
+/// Demand gives only ids, so we can recognize descendants only by a `~` after
+/// the entire requested id, which may itself name a bug or gate.
+fn matches_card(head: &str, requested: &str) -> bool {
+    head.split_at_checked(requested.len())
+        .is_some_and(|(id, rest)| same(id, requested) && (rest.is_empty() || rest.starts_with('~')))
+}
+
 /// Check demand before a new named launch or after a named manual claim was refused.
 /// An existing launch may already hold a claim, so leave its first request alone.
 async fn check_head(ctx: &Ctx, lane: &Id, requested: &Id) -> Result<(), Error> {
@@ -1963,7 +1971,7 @@ async fn check_head(ctx: &Ctx, lane: &Id, requested: &Id) -> Result<(), Error> {
         .iter()
         .find(|row| same(&row.lane, lane.as_str()))
         && let Some(head) = row.claimable.first()
-        && !same(head, requested.as_str())
+        && !matches_card(head, requested.as_str())
     {
         return Err(Error::LaneHead {
             lane: lane.clone(),
