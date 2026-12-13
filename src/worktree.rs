@@ -220,11 +220,10 @@ pub fn ready(dir: &Path, reap: &[String]) -> Result<(), Error> {
     reap.iter().try_for_each(|path| reapable(dir, path))
 }
 
-/// What `status` reports against `HEAD`, with paths preserved as bytes. An unresolved
-/// conflict is refused, and so is a tracked file on disk whose index entry tells Git
-/// to skip it (assume-unchanged or skip-worktree), since `status` and `add` would miss
+/// Refuse unresolved conflicts and tracked files on disk whose index entries tell Git
+/// to skip them (assume-unchanged or skip-worktree), since `status` and `add` would miss
 /// an edit. A skipped file absent from disk belongs to a sparse checkout.
-fn changes(dir: &Path) -> Result<Vec<u8>, Error> {
+fn check_index(dir: &Path) -> Result<(), Error> {
     let entries = crate::git::bytes(dir, &["ls-files", "-v", "-z"])?;
     let tagged: Vec<(&[u8], &OsStr)> = entries
         .split(|b| *b == 0)
@@ -257,14 +256,13 @@ fn changes(dir: &Path) -> Result<Vec<u8>, Error> {
             hidden.join(", ")
         )));
     }
-    let status = [
-        "--no-optional-locks",
-        "status",
-        "--porcelain",
-        "-z",
-        "--untracked-files=all",
-    ];
-    crate::git::bytes(dir, &status)
+    Ok(())
+}
+
+fn dirty(dir: &Path) -> Result<bool, Error> {
+    check_index(dir)?;
+    let status = ["status", "--porcelain", "-z", "--untracked-files=all"];
+    Ok(!crate::git::bytes(dir, &status)?.is_empty())
 }
 
 /// What a Git operation in progress leaves: a path in the Git folder, or a ref (`true`),
@@ -337,10 +335,7 @@ fn marked(dir: &Path, mark: &str, is_ref: bool) -> Result<Option<String>, Error>
     Ok(there.then_some(what))
 }
 
-/// Before a submit commits or pushes anything: no Git operation is in progress in the
-/// worktree, whoever started it, since `HEAD` is then not the worker's result; and `HEAD`
-/// is where the claim put it, detached for a direct card and on its branch otherwise.
-pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
+fn no_operation(dir: &Path) -> Result<(), Error> {
     for (mark, is_ref, ends, _) in IN_PROGRESS {
         if let Some(what) = marked(dir, mark, *is_ref)? {
             return Err(Error::Input(format!(
@@ -348,6 +343,14 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Before a submit commits or pushes anything: no Git operation is in progress in the
+/// worktree, whoever started it, since `HEAD` is then not the worker's result; and `HEAD`
+/// is where the claim put it, detached for a direct card and on its branch otherwise.
+pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
+    no_operation(dir)?;
     let current = git(dir, &["branch", "--show-current"])?;
     match (branch, current.as_str()) {
         (None, "") => Ok(()),
@@ -383,7 +386,7 @@ pub fn check_out(dir: &Path, file: &ClaimFile, attempt_roots: &[PathBuf]) -> Res
         Place::Branch(target) => git(dir, &["branch", "--show-current"])? == target.branch,
         Place::Detached { scratch, .. } => *scratch,
     };
-    if !here && !changes(dir)?.is_empty() {
+    if !here && dirty(dir)? {
         let ended = ClaimFile::read(dir).map_or("no claim cm recorded".to_owned(), |f| {
             format!("card {}", f.card)
         });
@@ -553,7 +556,7 @@ fn pretty(value: &impl Serialize) -> Result<String, Error> {
 
 /// Commits whatever the worker left uncommitted, with `message`. Whether it made one.
 pub fn commit_all(dir: &Path, message: &str) -> Result<bool, Error> {
-    if changes(dir)?.is_empty() {
+    if !dirty(dir)? {
         return Ok(false);
     }
     git(dir, &["add", "--all"])?;

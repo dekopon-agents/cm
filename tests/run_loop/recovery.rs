@@ -3,33 +3,25 @@ use super::*;
 const BRANCH: &str = "card/demo/card-1";
 
 #[test]
-fn retry_refetches_when_the_source_commits_and_becomes_clean() {
-    recover("commit");
+fn retry_keeps_the_exact_working_tree_and_leaves_the_source_alone() {
+    recover("tree");
 }
 
 #[test]
-fn retry_refetches_when_the_source_commits_and_detaches() {
-    recover("detach");
+fn retry_keeps_an_untracked_file_moved_as_soon_as_add_finishes() {
+    recover("after-add");
 }
 
 #[test]
-fn retry_recaptures_the_patch_when_the_source_commits_and_keeps_editing() {
-    recover("dirty");
+fn retry_keeps_just_the_tip_for_a_clean_or_off_branch_source() {
+    recover("clean");
+    recover("off-branch");
 }
 
 #[test]
-fn retry_releases_when_the_source_moves_during_both_captures() {
-    recover("moving");
-}
-
-#[test]
-fn retry_recaptures_a_renamed_pending_file() {
-    recover("rename");
-}
-
-#[test]
-fn retry_releases_when_pending_paths_change_during_both_captures() {
-    recover("renaming");
+fn retry_refuses_conflicted_or_hidden_entries() {
+    recover("conflict");
+    recover("hidden");
 }
 
 #[test]
@@ -70,7 +62,7 @@ fn retry_refuses_ambiguous_source_launches_after_a_partial_restore() {
 fn recover(scenario: &str) {
     let rig = Rig::new();
     let generations: &[u64] = match scenario {
-        "commit" | "detach" | "dirty" | "moving" | "rename" | "renaming" | "racy" => &[1, 2],
+        "tree" | "after-add" | "clean" | "off-branch" | "conflict" | "hidden" | "racy" => &[1, 2],
         "latest" => &[1, 2, 3, 4],
         "restore" => &[1, 2, 1, 2, 3],
         "restore-partial" => &[1, 2, 3, 2, 3, 4],
@@ -99,7 +91,44 @@ esac
 if [ "$launch" = "$(cat "$HOME/launch-1")" ]; then
     echo private > private-commit
     git add private-commit
+    if [ "$RECOVERY_SCENARIO" = tree ]; then
+        echo original > edit
+        echo cached > cached
+        echo original > staged
+        git add edit cached staged
+    fi
     git commit -qm 'Private commit'
+    case "$RECOVERY_SCENARIO" in
+    tree)
+        echo edited > edit
+        echo untracked > pending
+        rm source
+        git rm -q --cached cached
+        echo /cached >> .git/info/exclude
+        chmod +x private-commit
+        ln -s edit link
+        printf '\000\377\n' > binary
+        echo staged-only > staged
+        # A stat match lets Git reuse this blob without hashing it again.
+        touch -t 202001010000 staged
+        git add staged
+        git add -f .cm/packet.md
+        git --no-optional-locks status --porcelain > "$HOME/status"
+        cp .git/index "$HOME/index"
+        git count-objects -v > "$HOME/objects"
+        exit 1
+        ;;
+    clean) exit 1 ;;
+    off-branch) git checkout -qb other ;;
+    conflict)
+        git update-index --force-remove source
+        printf '100644 %s 2\tsource\n' "$(git rev-parse HEAD:source)" | git update-index --index-info
+        ;;
+    hidden)
+        git update-index --assume-unchanged source
+        echo hidden > source
+        ;;
+    esac
     if [ "$RECOVERY_SCENARIO" = merge ]; then
         git checkout -qb side
         echo side > side
@@ -177,46 +206,31 @@ printf '{"ask":"Retry reached its harness"}' > .cm/result.json
         (status, body)
     });
 
-    // Change the old clone after Git has populated the new clone's FETCH_HEAD.
-    // The same wrapper can also stop the middle worker before or after transfer.
     let mut command = rig.git_wrapper(
         &api,
         r#"
 set -eu
-if [ -n "${GIT_INDEX_FILE:-}" ] && [ "${9-}" = add ] && [ "${10-}" = --intent-to-add ]; then
-    case "$RECOVERY_SCENARIO" in
-    rename|renaming)
+if [ "$RECOVERY_SCENARIO" = after-add ] && [ -n "${GIT_INDEX_FILE:-}" ]; then
+    if [ "${9-}" = add ]; then
         "$CM_TEST_REAL_GIT" "$@"
-        if [ -f "$2/pending" ]; then
-            mv "$2/pending" "$2/renamed"
-        elif [ "$RECOVERY_SCENARIO" = renaming ]; then
-            mv "$2/renamed" "$2/pending"
-        fi
+        mv "$2/pending" "$2/away"
+        echo "$2" >> "$HOME/moved"
         exit 0
-        ;;
-    esac
+    elif [ -f "$HOME/moved" ] && [ ! -f "$HOME/restored" ]; then
+        # Undo the move after the next private-index command, before any
+        # later status check could see a different set of paths.
+        "$CM_TEST_REAL_GIT" "$@"
+        old=$(cat "$HOME/moved")
+        mv "$old/away" "$old/pending"
+        touch "$HOME/restored"
+        exit 0
+    fi
 fi
 intervening=2
 if [ "$RECOVERY_SCENARIO" = latest ]; then intervening=3; fi
 if [ "$#" -ge 2 ] && [ -f "$HOME/launch-$intervening" ] &&
    [ "${2##*/}" = "$(cat "$HOME/launch-$intervening")" ]; then
     case "$RECOVERY_SCENARIO ${7-} ${8-}" in
-    "commit fetch --quiet"|"detach fetch --quiet"|"dirty fetch --quiet"|"moving fetch --quiet")
-        if [ "$RECOVERY_SCENARIO" = moving ] || mkdir "$HOME/advanced" 2>/dev/null; then
-            "$CM_TEST_REAL_GIT" "$@"
-            old="$(dirname "$2")/$(cat "$HOME/launch-1")"
-            if [ "$RECOVERY_SCENARIO" = moving ]; then
-                echo moved >> "$old/pending"
-            fi
-            "$CM_TEST_REAL_GIT" -C "$old" add pending
-            "$CM_TEST_REAL_GIT" -C "$old" commit -qm 'Commit the pending edit'
-            case "$RECOVERY_SCENARIO" in
-                detach) "$CM_TEST_REAL_GIT" -C "$old" checkout -q --detach ;;
-                dirty) echo late > "$old/late" ;;
-            esac
-            exit 0
-        fi
-        ;;
     "kill fetch --quiet"|"latest fetch --quiet")
         kill -KILL "$PPID"
         touch "$HOME/killed"
@@ -280,27 +294,78 @@ fi
         }
         return;
     }
-    if scenario == "renaming" {
+    if matches!(scenario, "conflict" | "hidden") {
         assert!(result.path.ends_with(&release), "{}", result.body);
-        let body = result.json();
-        let reason = body["reason"].as_str().unwrap();
-        assert!(reason.contains("during both attempts"), "{reason}");
+        let expected = if scenario == "conflict" {
+            "a conflict is not resolved in source"
+        } else {
+            "Git is told not to look at source"
+        };
+        assert!(result.body.contains(expected), "{}", result.body);
+        assert!(!new.join(".cm/claim.json").exists());
+        return;
+    }
+    if matches!(scenario, "clean" | "off-branch") {
+        assert!(result.path.ends_with(&ask), "{}", result.body);
+        assert_eq!(sh(&new, &["branch", "--show-current"]), BRANCH);
+        assert_eq!(
+            sh(&new, &["rev-parse", "HEAD"]),
+            sh(&old, &["rev-parse", BRANCH])
+        );
+        assert!(!new.join("pending").exists());
+        assert_eq!(old.join("pending").exists(), scenario == "off-branch");
+        return;
+    }
+    if scenario == "tree" {
+        assert!(result.path.ends_with(&ask), "{}", result.body);
+        assert_eq!(
+            sh(&new, &["rev-parse", "HEAD^"]),
+            sh(&old, &["rev-parse", BRANCH])
+        );
+        assert_eq!(
+            sh(
+                &new,
+                &["ls-tree", "-r", "--format=%(objectmode) %(path)", "HEAD"]
+            ),
+            "100644 binary\n100644 edit\n120000 link\n100644 pending\n100755 private-commit\n100644 staged"
+        );
+        for path in ["binary", "edit", "pending", "private-commit", "staged"] {
+            assert_eq!(
+                sh(&new, &["rev-parse", &format!("HEAD:{path}")]),
+                sh(&old, &["hash-object", path])
+            );
+            assert_eq!(
+                fs::read(new.join(path)).unwrap(),
+                fs::read(old.join(path)).unwrap()
+            );
+        }
+        assert_eq!(sh(&new, &["show", "HEAD:link"]), "edit");
+        assert_eq!(fs::read_link(new.join("link")).unwrap(), Path::new("edit"));
+        assert!(old.join("cached").is_file());
+        assert_eq!(
+            fs::read(old.join(".git/index")).unwrap(),
+            fs::read(rig.path("home/index")).unwrap()
+        );
+        assert_eq!(
+            sh(&old, &["--no-optional-locks", "status", "--porcelain"]),
+            fs::read_to_string(rig.path("home/status")).unwrap().trim()
+        );
+        assert_eq!(
+            sh(&old, &["count-objects", "-v"]),
+            fs::read_to_string(rig.path("home/objects")).unwrap().trim()
+        );
+        return;
+    }
+    if scenario == "after-add" {
+        assert!(rig.path("home/restored").is_file());
         assert_eq!(
             fs::read_to_string(old.join("pending")).unwrap().trim(),
             launch(1)
         );
-        assert!(!new.join(".cm/claim.json").exists());
-        return;
-    }
-    if scenario == "rename" {
-        assert!(result.path.ends_with(&ask), "{}", result.body);
-        assert_eq!(sh(&new, &["show", "HEAD:renamed"]), launch(1));
-        assert!(!new.join("pending").exists());
         assert_eq!(
-            fs::read_to_string(old.join("renamed")).unwrap().trim(),
+            fs::read_to_string(new.join("pending")).unwrap().trim(),
             launch(1)
         );
-        return;
     }
     if scenario == "racy" {
         assert!(rig.path("home/racy-ready").is_file());
@@ -309,22 +374,6 @@ fi
         assert_eq!(sh(&new, &["show", "HEAD:extra"]), "untracked");
         assert_eq!(sh(&old, &["show", "HEAD:pending"]), "aaaa");
         assert_eq!(fs::read_to_string(old.join("pending")).unwrap(), "bbbb\n");
-        return;
-    }
-    if scenario == "moving" {
-        assert!(result.path.ends_with(&release), "{}", result.body);
-        let body = result.json();
-        let reason = body["reason"].as_str().unwrap();
-        assert!(
-            reason.contains("both attempts to keep its work"),
-            "{reason}"
-        );
-        assert_eq!(
-            sh(&old, &["show", "HEAD:pending"]),
-            format!("{}\nmoved\nmoved", launch(1))
-        );
-        assert!(!new.join(".cm/claim.json").exists());
-        assert!(!new.join("pending").exists());
         return;
     }
     if scenario == "latest" {
@@ -372,14 +421,5 @@ fi
     assert_eq!(sh(&new, &["show", "HEAD:private-commit"]), "private");
     assert_eq!(sh(&new, &["show", "HEAD:pending"]), launch(1));
     let source_tip = sh(&old, &["rev-parse", BRANCH]);
-    if scenario == "dirty" {
-        assert_eq!(sh(&new, &["show", "HEAD:late"]), "late");
-        assert_eq!(fs::read_to_string(old.join("late")).unwrap(), "late\n");
-    }
-    let recovered = if matches!(scenario, "commit" | "detach") {
-        "HEAD"
-    } else {
-        "HEAD^"
-    };
-    assert_eq!(sh(&new, &["rev-parse", recovered]), source_tip);
+    assert_eq!(sh(&new, &["rev-parse", "HEAD^"]), source_tip);
 }

@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
-use super::{ClaimFile, changes, idle};
+use super::{ClaimFile, check_index, no_operation};
 use crate::api::types::{CardKind, Target};
 use crate::error::Error;
 use crate::git::{self, Oid};
 use crate::id::same;
+use crate::spawn::{Class, Mode, Spec};
 
 pub(super) fn keep(
     dir: &Path,
@@ -93,7 +93,7 @@ pub(super) fn keep(
 enum Snapshot {
     Missing,
     Commits(Oid),
-    Edits { tip: Oid, patch: PathBuf },
+    Tree { tip: Oid, tree: Oid },
 }
 
 fn transfer(dir: &Path, old: &Path, branch: &str) -> Result<(), Error> {
@@ -121,21 +121,9 @@ fn transfer(dir: &Path, old: &Path, branch: &str) -> Result<(), Error> {
         match snapshot {
             Snapshot::Missing => Ok(()),
             Snapshot::Commits(tip) => checkout(dir, branch, &tip),
-            Snapshot::Edits { tip, patch } => {
+            Snapshot::Tree { tip, tree } => {
                 checkout(dir, branch, &tip)?;
-                run(
-                    git::command(dir)
-                        .args([
-                            "apply",
-                            "--index",
-                            "--allow-empty",
-                            "--whitespace=nowarn",
-                            "--",
-                        ])
-                        .arg(patch),
-                    "git apply in",
-                    dir,
-                )
+                git::git(dir, &["read-tree", "-m", "-u", "HEAD", tree.as_str()]).map(drop)
             }
         }
     })();
@@ -161,75 +149,49 @@ fn capture(dir: &Path, old: &Path, branch: &str, scratch: &Path) -> Result<Snaps
     if !git::holds(old, &["rev-parse", "--verify", "--quiet", &reference])? {
         return Ok(Snapshot::Missing);
     }
-    // Allow one recapture if the old worker changes paths, commits or checks
-    // out another branch while we read. Continued movement gives the claim back.
-    for _ in 0..2 {
-        // Fetch just the card branch through Git's transport so the clones
-        // share no configuration, object store, or working directory.
-        run(
-            git::command(dir)
-                .args([
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    "--",
-                ])
-                .arg(old)
-                .arg(&reference),
-            "git fetch from",
-            old,
-        )?;
-        let tip = Oid::parse(&git::git(
-            dir,
-            &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
-        )?)
-        .map_err(Error::Input)?;
-        let current = git::git(old, &["branch", "--show-current"])?;
-        // check_out only keeps pending edits when HEAD is on the card branch.
-        let patch = if current == branch {
-            idle(old, Some(branch))?;
-            let before = changes(old)?;
-            let patch = if before.is_empty() {
-                None
-            } else {
-                Some(working_patch(dir, old, scratch, &tip)?)
-            };
-            // A file renamed after intent-to-add can be missing from the patch
-            // under both names. Check status even if the first read was clean.
-            if changes(old)? != before {
-                continue;
-            }
-            patch
-        } else {
-            None
-        };
-
-        // A clean or detached source may have just committed the edit we would
-        // otherwise have captured in the patch. Validate those snapshots too.
-        if git::git(old, &["branch", "--show-current"])? == current
-            && git::git(old, &["rev-parse", "--verify", &reference])? == tip.as_str()
-        {
-            return Ok(match patch {
-                Some(patch) => Snapshot::Edits { tip, patch },
-                None => Snapshot::Commits(tip),
-            });
-        }
+    let mut snapshot = git::command(dir)?;
+    let mut fetch = snapshot.clone();
+    fetch.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
+    run(
+        fetch.clone().arg("--").arg(old).arg(&reference),
+        "fetch",
+        dir,
+        None,
+    )?;
+    let tip = Oid::parse(&git::git(
+        dir,
+        &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+    )?)
+    .map_err(Error::Input)?;
+    if git::git(old, &["branch", "--show-current"])? != branch {
+        return Ok(Snapshot::Commits(tip));
     }
-    Err(Error::Input(format!(
-        "{} changed branches, commits or pending paths during both attempts to keep its work",
-        old.display()
-    )))
+    no_operation(old)?;
+    check_index(old)?;
+
+    snapshot.env("GIT_INDEX_FILE", stage(dir, old, scratch)?);
+    // The copied index can already contain force-added claim files.
+    run(
+        snapshot
+            .clone()
+            .args(["reset", "--quiet", tip.as_str(), "--", ".cm"]),
+        "reset",
+        dir,
+        None,
+    )?;
+    fetch_missing(dir, old, &snapshot, fetch)?;
+    let tree = run(snapshot.arg("write-tree"), "write-tree", dir, None)?;
+    let tree = Oid::parse(tree.trim_end()).map_err(Error::Input)?;
+    Ok(Snapshot::Tree { tip, tree })
 }
 
 fn checkout(dir: &Path, branch: &str, tip: &Oid) -> Result<(), Error> {
     git::git(dir, &["checkout", "--quiet", "-B", branch, tip.as_str()]).map(drop)
 }
 
-/// Put untracked paths in a private index as intent-to-add so one binary diff
-/// describes both tracked and untracked changes. Git still reads the old ignore
-/// rules, but every write goes into the new clone.
-fn working_patch(dir: &Path, old: &Path, scratch: &Path, tip: &Oid) -> Result<PathBuf, Error> {
+/// Only `add` reads working files. It uses the old clone's ignore rules, but
+/// writes both the index and the objects into the new clone.
+fn stage(dir: &Path, old: &Path, scratch: &Path) -> Result<PathBuf, Error> {
     let index = scratch.join("index");
     let source_index = old.join(".git/index");
     let mut source = File::open(&source_index).map_err(|e| Error::io(&source_index, e))?;
@@ -243,59 +205,80 @@ fn working_patch(dir: &Path, old: &Path, scratch: &Path, tip: &Oid) -> Result<Pa
     io::copy(&mut source, &mut copy).map_err(|e| Error::io(&index, e))?;
     copy.set_modified(modified)
         .map_err(|e| Error::io(&index, e))?;
+    // A literal .cm pathspec makes add reject the ignored directory even
+    // when the pathspec is an exclusion. Match it as a glob instead.
     run(
-        git::command(old)
+        git::command(old)?
             .env("GIT_INDEX_FILE", &index)
             .env("GIT_OBJECT_DIRECTORY", dir.join(".git/objects"))
             .args([
                 "-c",
                 "core.splitIndex=false",
                 "add",
-                "--intent-to-add",
                 "--all",
-            ]),
-        "git add to the snapshot index for",
-        old,
-    )?;
-    let patch = scratch.join("changes.patch");
-    let output = File::create(&patch).map_err(|e| Error::io(&patch, e))?;
-    run(
-        git::command(old)
-            .env("GIT_INDEX_FILE", &index)
-            .args([
-                "--no-optional-locks",
-                "diff",
-                "--binary",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-relative",
-                "--no-renames",
-                "--ignore-submodules=none",
-                "--submodule=short",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                tip.as_str(),
                 "--",
-            ])
-            .args([".", ":(top,exclude).cm"])
-            .stdout(Stdio::from(output)),
-        "git diff in",
+                ".",
+                ":(top,exclude,glob)[.]cm/**",
+            ]),
+        "add",
         old,
+        None,
     )?;
-    Ok(patch)
+
+    Ok(index)
 }
 
-fn run(command: &mut Command, operation: &str, dir: &Path) -> Result<(), Error> {
-    let failed = |why| Error::Tool {
-        command: format!("{operation} {}", dir.display()),
-        why,
-    };
-    let output = command.output().map_err(|e| failed(e.to_string()))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(failed(format!("{}: {}", output.status, stderr.trim())))
+/// A clean stat match lets add reuse an already staged blob. Such blobs
+/// need not be reachable from the branch we fetched.
+fn fetch_missing(dir: &Path, old: &Path, snapshot: &Spec, mut fetch: Spec) -> Result<(), Error> {
+    let objects = run(
+        snapshot.clone().args([
+            "rev-list",
+            "--objects",
+            "--indexed-objects",
+            "--no-object-names",
+            "--missing=print",
+        ]),
+        "rev-list",
+        dir,
+        None,
+    )?;
+    let mut missing = String::new();
+    for id in objects.lines().filter_map(|line| line.strip_prefix('?')) {
+        missing.push_str(Oid::parse(id).map_err(Error::Input)?.as_str());
+        missing.push('\n');
     }
+    if !missing.is_empty() {
+        run(
+            fetch
+                .args(["--stdin", "--no-write-fetch-head", "--"])
+                .arg(old),
+            "fetch",
+            dir,
+            Some(missing.as_bytes()),
+        )?;
+    }
+    Ok(())
+}
+
+fn run(command: &Spec, operation: &str, dir: &Path, stdin: Option<&[u8]>) -> Result<String, Error> {
+    let shown = format!("git {operation} in {}", dir.display());
+    let output = command.start(
+        &shown,
+        Mode::Run {
+            class: Class::Local,
+            shorter: None,
+            stdin,
+        },
+    )?;
+    if !output.status.success() {
+        return Err(Error::Tool {
+            command: shown,
+            why: format!("{}: {}", output.status, git::stderr(&output)),
+        });
+    }
+    String::from_utf8(output.stdout).map_err(|error| Error::Tool {
+        command: shown,
+        why: error.to_string(),
+    })
 }
