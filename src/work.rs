@@ -1082,7 +1082,8 @@ async fn take(
             target: claimed.target.clone(),
             judges: claimed.judges.clone(),
             pins: claimed.pins.clone(),
-            preflight_at_tip: claimed_before_clone
+            // A retry can find the mapped clone before its claim file was written.
+            preflight_at_tip: (claimed_before_clone || (manual && pending && claimed.repeated))
                 && claimed.card_kind == CardKind::Preflight
                 && claimed
                     .target
@@ -1100,7 +1101,8 @@ async fn take(
         let verify: Result<Option<Oid>, Preparation> = (|| {
             if !already_laid {
                 handed(packet, hash, "the claim's packet").map_err(Preparation::Verify)?;
-                // The no_base retry may have reached the API before its reply was lost.
+                // Verify both an interrupted mapped clone and a no_base fallback
+                // whose claim may have reached the API before its reply was lost.
                 if let Take::ConfiguredWorker { plan, .. } = mode
                     && let Some(WorkerClone::Pending(origins)) = &plan.clone
                 {
@@ -1147,7 +1149,7 @@ async fn take(
         })();
         let prepare = |direct_base| -> Result<(), Error> {
             if !already_laid {
-                worktree::check_out(dir, &file, pending, direct_base, attempt_roots)?;
+                worktree::check_out(dir, &file, pending, manual, direct_base, attempt_roots)?;
                 if pending {
                     args.reap
                         .iter()

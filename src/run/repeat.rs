@@ -1036,13 +1036,18 @@ pub(crate) fn manual(
         }
         _ => Ok(None),
     };
+    let fallback = || {
+        let url = origin(config)?;
+        // With a map, repository_origins checks every fallback together.
+        if matches!(repositories, Ok(None)) && has_inline_credentials(url) {
+            return Err("origin must not contain inline credentials");
+        }
+        Ok(Some(url.to_owned()))
+    };
     let (dir, origin) = match checkout {
         Checkout::Existing(dir) => (Ok(dir), Ok(None)),
-        Checkout::Missing(dir) => (Ok(dir), origin(config).map(|url| Some(url.to_owned()))),
-        Checkout::Default => (
-            Err("no worktrees in settings. Give --worktree"),
-            origin(config).map(|url| Some(url.to_owned())),
-        ),
+        Checkout::Missing(dir) => (Ok(dir), fallback()),
+        Checkout::Default => (Err("no worktrees in settings. Give --worktree"), fallback()),
     };
     let (command, profile, push_through) = match configured {
         Some((harness, model, effort)) => {

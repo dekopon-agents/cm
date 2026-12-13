@@ -1464,15 +1464,18 @@ fn manual_clone_validation_rejects_inline_credentials_before_git() {
     let path = op.path("config/cm/settings.toml");
     let settings = std::fs::read_to_string(&path).unwrap();
     let invalid = "https://userinfo@example.invalid/r";
-    for (fallback, mapped) in [(true, false), (false, true), (true, true)] {
+    let mapped = format!("[repositories]\n'o/r' = '{invalid}'\n");
+    for (fallback, table, errors) in [
+        (true, "", 1),
+        (true, "[repositories]\n", 1),
+        (false, mapped.as_str(), 1),
+        (true, mapped.as_str(), 2),
+    ] {
         let mut config = settings.clone();
         if fallback {
             config = config.replace(op.path("origin.git").to_str().unwrap(), invalid);
         }
-        config.push_str("\n[repositories]\n");
-        if mapped {
-            config.push_str(&format!("'o/r' = '{invalid}'\n"));
-        }
+        config.push_str(table);
         std::fs::write(&path, config).unwrap();
         for args in MANUAL_ARGS {
             let out = op.work(&api).args(args).output().unwrap();
@@ -1480,13 +1483,124 @@ fn manual_clone_validation_rejects_inline_credentials_before_git() {
             assert!(!out.status.success(), "{args:?}: {err}");
             assert!(!op.path("git-called").exists(), "{err}");
             assert!(!err.contains("userinfo"), "{err}");
-            assert_eq!(
-                err.matches("inline credentials").count(),
-                usize::from(fallback) + usize::from(mapped),
-                "{err}"
-            );
+            assert_eq!(err.matches("inline credentials").count(), errors, "{err}");
+            assert!(!op.path("gauge-calls").exists());
             assert!(api.requests().is_empty());
         }
+    }
+}
+
+#[test]
+fn kitless_work_creates_an_unpinned_branch_at_fetched_main() {
+    for lane in ["person", "script"] {
+        for (repeated, missing) in [(false, true), (true, true), (true, false)] {
+            let op = Operator::new(false, FILES);
+            op.kitless(lane, false);
+            op.settings_prefix("[repositories]");
+            let tip = commit(&op.work, &[("src.txt", "new\n")], "Advance main");
+            sh(&op.work, &["checkout", "--detach", &op.base]);
+            let mut claim = op.claim();
+            claim.as_object_mut().unwrap().remove("packet");
+            claim.as_object_mut().unwrap().remove("lease_until");
+            claim["target"].as_object_mut().unwrap().remove("base");
+            claim["repeated"] = json!(repeated);
+            let api = work_api(claim);
+            let dir = if missing {
+                op.path("new")
+            } else {
+                op.work.clone()
+            };
+            let out = op
+                .work(&api)
+                .args(["--launch", "recorded", "--worktree"])
+                .arg(&dir)
+                .args(["--", "harness"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{lane} {repeated} {missing}: {:?}",
+                text(&out)
+            );
+            let seen = api.requests();
+            assert_eq!(seen[0].json().get("base").is_none(), missing);
+            assert!(seen[1].path.ends_with("/asks"));
+            assert_eq!(sh(&dir, &["branch", "--show-current"]), "card/demo/card-1");
+            assert_eq!(sh(&dir, &["rev-parse", "HEAD"]), tip);
+            assert_eq!(std::fs::read(dir.join(".cm/packet-seen")).unwrap(), b"");
+            assert!(!op.path("gauge-calls").exists());
+        }
+    }
+}
+
+#[test]
+fn interrupted_manual_preflight_retries_at_the_mapped_tip() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for explicit in [false, true] {
+        let op = Operator::new(false, FILES);
+        let other = repository(&op.path("other"), &[("src.txt", "other\n")]);
+        let tip = sh(&other, &["rev-parse", "HEAD"]);
+        op.settings_prefix(&format!(
+            "[repositories]\n'o/r' = {:?}",
+            op.path("other/origin.git")
+        ));
+        tool(
+            &op.path("bin"),
+            "harness",
+            r#"
+cat > .cm/packet-seen
+printf '{"verdict":"accept","findings":[]}' > .cm/result.json
+"#,
+        );
+        tool(
+            &op.path("bin"),
+            "git",
+            r#"
+case "$CM_TEST_INTERRUPT:$*" in
+    1:*"checkout --quiet --detach"*) kill -KILL "$PPID"; exit 1 ;;
+esac
+PATH="${PATH#*:}" exec git "$@"
+"#,
+        );
+        let mut claim = op.claim();
+        claim["card_kind"] = json!("preflight");
+        claim["target"].as_object_mut().unwrap().remove("base");
+        let api = StandIn::start(move |req, n| match n {
+            0 => started(req),
+            1 | 2 => {
+                let mut claim = claim.clone();
+                claim["repeated"] = json!(n == 2);
+                (200, claim.to_string())
+            }
+            _ => (200, receipt("judged")),
+        });
+        let out = op
+            .work(&api)
+            .env("CM_TEST_INTERRUPT", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGKILL), "{:?}", text(&out));
+        let seen = api.requests();
+        assert_eq!(seen.len(), 2, "{:?}", text(&out));
+        assert!(seen[1].json().get("base").is_none());
+        let dir = op.clone_of(&seen[0]);
+        assert_eq!(sh(&dir, &["config", "cm.pendingCheckout"]), "true");
+        assert!(!dir.join(".cm/claim.json").exists());
+        let mut retry = retry_line(&out);
+        if explicit {
+            retry.push_str(" -- harness");
+        }
+        let out = op.retry(&api, &retry);
+        assert!(out.status.success(), "{:?}", text(&out));
+        let seen = api.requests();
+        assert_eq!(seen.len(), 4, "{:?}", text(&out));
+        assert_eq!(seen[1].json()["launch"], seen[2].json()["launch"]);
+        assert_eq!(seen[2].json()["base"], tip);
+        assert!(seen[3].path.ends_with("/result"));
+        assert_eq!(seen[3].json()["target"], tip);
+        assert_eq!(sh(&dir, &["rev-parse", "HEAD"]), tip);
+        assert!(dir.join(".cm/packet-seen").exists());
     }
 }
 

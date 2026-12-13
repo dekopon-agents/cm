@@ -471,6 +471,7 @@ pub fn check_out(
     dir: &Path,
     file: &ClaimFile,
     pending: bool,
+    manual: bool,
     direct_base: Option<Oid>,
     attempt_roots: &[PathBuf],
 ) -> Result<(), Error> {
@@ -488,7 +489,7 @@ pub fn check_out(
     };
     if pending {
         let commit = match &place {
-            // An existing branch supplies its own tip. Only creating a branch needs a base.
+            // Populate the empty checkout before looking for an existing branch.
             Place::Branch(target) if target.base.is_none() => file.tip.clone(),
             Place::Branch(target) => based(target)?,
             Place::Detached { commit, .. } => commit.clone(),
@@ -567,7 +568,12 @@ pub fn check_out(
             git(dir, &["checkout", "--quiet", "-b", name, tip.as_str()])?;
         }
         (false, false) => {
-            let base = fetched(dir, &based(target)?)?;
+            // A kitless claim can omit the base, even on replay in an existing checkout.
+            let base = if manual && target.base.is_none() {
+                file.tip.clone()
+            } else {
+                fetched(dir, &based(target)?)?
+            };
             git(dir, &["checkout", "--quiet", "-b", name, base.as_str()])?;
         }
     }

@@ -24,7 +24,8 @@ runner lane table and settings file. Place them beside `config.toml` as `lanes.t
 
 The worktree defaults to `<worktrees>/<launch>`. For a missing folder, including one named by
 `--worktree`, cm clones the lane's origin unless `[repositories]` is present. With that table,
-cm claims first and selects the origin by repository as described below.
+cm claims first and selects the origin by repository as described below. Manual clones
+reject inline credentials even without the table.
 An adopting lane requires a matching direct grant on fetched `origin/main` before its work
 harness starts. Before a new named manual launch and after a named manual claim is refused
 as unclaimable, cm uses the run token to check demand. If the lane serves another card first,
@@ -38,7 +39,8 @@ once, just before the first start or claim request. API retries reuse that decis
 
 To supply your own command, use `--launch <id> -- <command>` with a recorded launch.
 This also works on a lane without a kit. cm skips the gauge and leaves
-`CLAUDE_CONFIG_DIR` as you set it.
+`CLAUDE_CONFIG_DIR` as you set it. If a claim supplies no base and cm needs to create a
+branch, it starts that branch at the fetched tip of `origin/main`.
 
 Harnesses read the packet from stdin.
 For a `codex exec` command without an explicit last-message option, cm sets
