@@ -293,6 +293,96 @@ fn new_work_refuses_commands_and_kitless_lanes_before_demand_or_setup() {
 }
 
 #[test]
+fn dated_push_through_controls_manual_starts_and_resumed_claims() {
+    for recorded in [false, true] {
+        for account in ["codex", "claude:testing"] {
+            let op = Operator::new(false, FILES);
+            let profile = (account != "codex").then(|| op.claude());
+            let other = if profile.is_some() {
+                "codex"
+            } else {
+                "claude:testing"
+            };
+            // Both accounts belong to the table, even though this invocation
+            // can only start lane-a.
+            let lanes = op.path("config/cm/lanes.toml");
+            let table = std::fs::read_to_string(&lanes).unwrap();
+            let (_, row) = table.split_once("[[lanes]]").unwrap();
+            let other_row = row.replace("lane-a", "lane-b");
+            let other_row = if profile.is_some() {
+                other_row.replace("claude-print", "codex-exec")
+            } else {
+                other_row.replace("codex-exec", "claude-print")
+            };
+            std::fs::write(lanes, format!("{table}[[lanes]]{other_row}")).unwrap();
+            let settings = op.path("config/cm/settings.toml");
+            let config = std::fs::read_to_string(&settings).unwrap()
+                + "\n[lanes.lane-b]\nprofile = 'testing'\n";
+            let now = time::OffsetDateTime::now_utc();
+            let reset = stamp(now + time::Duration::days(1));
+            let from = stamp(now - time::Duration::days(1));
+            let ended = stamp(now - time::Duration::days(8));
+            let api = work_api(op.claim());
+            let run = |entries: &str, used| {
+                std::fs::write(&settings, format!("push_through = [{entries}]\n{config}")).unwrap();
+                op.gauge(
+                    account,
+                    profile.as_deref(),
+                    &weekly(used, profile.is_none().then_some(&reset)),
+                );
+                let mut cmd = op.work(&api);
+                cmd.arg("--worktree").arg(&op.work);
+                if recorded {
+                    cmd.args(["--launch", "recorded"]);
+                }
+                cmd.output().unwrap()
+            };
+            for (fields, used, reason) in [
+                (format!("from = '{ended}'"), 99, "seven days after from"),
+                ("from = 'bad'".to_owned(), 1, "invalid push_through"),
+            ] {
+                let out = run(&format!("{{ account = '{account}', {fields} }}"), used);
+                let err = text(&out).1;
+                assert!(!out.status.success(), "{err}");
+                assert!(err.contains(account) && err.contains(reason), "{err}");
+                assert!(api.requests().is_empty(), "{err}");
+                assert!(!op.work.join(".cm").exists());
+            }
+            let out = run(
+                &format!("{{ account = '{other}' }}, {{ account = '{account}', from = '{from}' }}"),
+                99,
+            );
+            let err = text(&out).1;
+            assert!(out.status.success(), "{err}");
+            assert!(
+                err.contains("from is required") && err.contains(other),
+                "{err}"
+            );
+            assert_eq!(
+                err.matches(&format!("{account} pushed through")).count(),
+                1,
+                "{err}"
+            );
+            let end = if profile.is_none() {
+                &reset
+            } else {
+                "seven days after from"
+            };
+            assert!(err.contains(end), "{err}");
+            let seen = api.requests();
+            assert_eq!(seen.len(), if recorded { 2 } else { 3 });
+            if recorded {
+                assert_eq!(seen[0].json()["launch"], "recorded");
+            } else {
+                assert!(seen[0].path.ends_with("/starts"));
+            }
+            assert!(seen[seen.len() - 2].path.ends_with("/claims"));
+            assert!(seen.last().unwrap().path.ends_with("/asks"));
+        }
+    }
+}
+
+#[test]
 fn manual_push_through_authorizes_the_start_once_across_api_retries() {
     let op = Operator::new(false, FILES);
     let boundary = time::OffsetDateTime::now_utc() + time::Duration::seconds(5);
