@@ -6,6 +6,8 @@
 mod common;
 #[path = "work/operator.rs"]
 mod operator;
+#[path = "work/supervision.rs"]
+mod supervision;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

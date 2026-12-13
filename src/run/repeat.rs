@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
@@ -26,6 +25,7 @@ use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
+use crate::spawn::Spec;
 use crate::telemetry::{self, Span};
 use crate::tokens;
 use crate::work::{CloneOrigins, WorkerClone};
@@ -1209,10 +1209,6 @@ impl<'a> Ready<'a> {
         }
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "spawn-supervised will move the detached cm work launch"
-    )]
     fn spawn(
         &self,
         epoch: &Id,
@@ -1251,7 +1247,7 @@ impl<'a> Ready<'a> {
             std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
         let tokens = tokens::root()?;
         let tokens = std::path::absolute(&tokens).map_err(|e| Error::io(&tokens, e))?;
-        let mut command = tokio::process::Command::new(cm);
+        let mut command = Spec::new(cm);
         command.args(["--epoch", epoch.as_str(), "work"]);
         if self.direct {
             command.arg("--direct");
@@ -1298,18 +1294,14 @@ impl<'a> Ready<'a> {
             .env("CM_TOKEN_DIR", tokens)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(stderr))
-            .process_group(0);
+            .env_remove("GIT_INDEX_FILE");
         if let Some(profile) = &self.profile {
             command.env("CLAUDE_CONFIG_DIR", &profile.path);
         } else {
             command.env_remove("CLAUDE_CONFIG_DIR");
         }
         telemetry::runner_child(
-            command.as_std_mut(),
+            &mut command,
             telemetry::Launch {
                 id: Some(launch.as_str()),
                 card: None,
@@ -1317,11 +1309,10 @@ impl<'a> Ready<'a> {
                 account: Some(&self.account().to_string()),
             },
         );
-        command.spawn().map_err(|e| Error::Tool {
+        command.detached(log, stderr).map_err(|e| Error::Tool {
             command: "cm work".to_owned(),
             why: e.to_string(),
         })?;
-        // The loop watches setup only. Dropping the handle leaves the worker running.
         Ok(Launch::Worker)
     }
 }

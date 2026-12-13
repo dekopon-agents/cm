@@ -2287,7 +2287,7 @@ async fn report_worker(
             trace.outcome("worker_failed");
             trace.error("worker failed");
         }
-        Ran::Cut => trace.outcome("lease_cutoff"),
+        Ran::Cut { .. } => trace.outcome("lease_cutoff"),
         Ran::Exited(_) => {}
     }
     let closing = |reason: String| types::Closing {
@@ -2296,17 +2296,18 @@ async fn report_worker(
     };
     let report = match harness::said(dir, kind) {
         Outcome::Release(problem) => {
-            let ended = match ran {
+            let reason = match ran {
                 Ran::Exited(status) if !status.success() => {
-                    format!("the worker's command failed: {status}")
+                    format!("the worker's command failed: {status}, and {problem}")
                 }
-                Ran::Exited(status) => format!("the worker's command ended with {status}"),
-                Ran::Cut => {
-                    "the claim's lease had ten minutes left, so cm killed the worker's command"
-                        .to_owned()
+                Ran::Exited(status) => {
+                    format!("the worker's command ended with {status}, and {problem}")
                 }
+                Ran::Cut { cutoff, program } => format!(
+                    "the claim's lease had ten minutes left, so cm killed the worker's command, and {problem}. Command {program:?} (cutoff at Unix timestamp {cutoff})"
+                ),
             };
-            Ok(Report::release(closing(format!("{ended}, and {problem}"))))
+            Ok(Report::release(closing(reason)))
         }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
         Outcome::Submit { summary, adopt } => {

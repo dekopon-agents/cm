@@ -3,7 +3,6 @@
 
 use std::env;
 use std::future::Future;
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use http::Uri;
@@ -27,6 +26,7 @@ use crate::api::types::{ClaimReply, Problem, ProblemPlainCode, Usage, VerdictWor
 use crate::error::Error;
 use crate::id::Id;
 use crate::setup;
+use crate::spawn::Spec;
 
 const TRACEPARENT: &str = "TRACEPARENT";
 const TRACESTATE: &str = "TRACESTATE";
@@ -481,7 +481,7 @@ impl Span {
         result
     }
 
-    pub fn harness_child(&self, command: &mut Command, args: &[String], launch: Launch<'_>) {
+    pub fn harness_child(&self, command: &mut Spec, args: &[String], launch: Launch<'_>) {
         command.env_remove(ACCOUNT);
         // A logs-only configuration or a disabled/invalid trace exporter must
         // still suppress prompt logging. Leave unconfigured invocations alone.
@@ -552,7 +552,7 @@ impl Span {
     }
 }
 
-pub fn runner_child(command: &mut Command, launch: Launch<'_>) {
+pub fn runner_child(command: &mut Spec, launch: Launch<'_>) {
     let context = Context::current();
     if context.get::<Tracing>().is_some() {
         inject(&context, command);
@@ -572,7 +572,7 @@ impl Drop for Span {
     }
 }
 
-fn inject(context: &Context, command: &mut Command) {
+fn inject(context: &Context, command: &mut Spec) {
     let mut carrier = std::collections::HashMap::new();
     TraceContextPropagator::new().inject_context(context, &mut carrier);
     for (header, variable) in [("traceparent", TRACEPARENT), ("tracestate", TRACESTATE)] {
