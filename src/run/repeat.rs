@@ -12,7 +12,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::Instrument;
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
-use super::history::{self, Budget};
+use super::history::{self, Budget, Targets};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
 use super::wait::{Notices, Read};
 use super::{
@@ -77,6 +77,7 @@ pub(super) async fn run(
     let mut setups = SetupLanes::default();
     let mut history = History::open(epoch)?;
     let mut notices = Notices::default();
+    let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
@@ -123,6 +124,7 @@ pub(super) async fn run(
         let pass = Pass {
             config: config.as_ref(),
             notices: &mut notices,
+            targets: &mut targets,
             interrupt: &mut interrupt,
             setups: &mut setups,
             history: &mut history,
@@ -143,6 +145,7 @@ pub(super) async fn run(
 pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
+    targets: &'a mut Targets,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
     history: &'a mut History,
@@ -182,7 +185,7 @@ impl Config {
 
 struct PlannedLane<'a, 'c> {
     row: &'a types::LaneDemand,
-    cards: &'a [String],
+    cards: Vec<&'a str>,
     ready: Ready<'c>,
     budget: Budget,
 }
@@ -231,6 +234,7 @@ impl Pass<'_> {
         if self.interrupted().await {
             return Ok(());
         }
+        self.targets.refresh(events, demand.received);
         if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
             self.notices.demand(lanes);
             return Ok(());
@@ -315,7 +319,11 @@ impl Pass<'_> {
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
             in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
-            if pending >= row.claimable.len() {
+            let cards =
+                history.candidates(row, &events.entries, demand, pending, self.targets, |id| {
+                    demand.failed_before_claim(self.history.failure(id))
+                });
+            if pending >= row.claimable.len() && cards.is_empty() {
                 tracing::debug!(lane, pending, "starts already pending");
                 continue;
             }
@@ -359,7 +367,6 @@ impl Pass<'_> {
                     continue;
                 }
             };
-            let cards = super::candidates(row, pending);
             if !cards.is_empty() {
                 history
                     .resolve_leases(epoch, lane, events, demand.received)
@@ -521,13 +528,20 @@ impl Pass<'_> {
                                 }
                             }
                         };
-                        if !confirm_start(epoch, lane, &launch, &mut plan.budget, authorize, &start)
-                            .await?
-                        {
+                        let mut reserved_at = None;
+                        let reserve = |at| reserved_at = Some(at);
+                        let confirmed =
+                            confirm_start(epoch, lane, &launch, reserve, authorize, &start).await;
+                        if let Some(at) = reserved_at {
+                            plan.budget.reserve(at);
+                            self.targets.remember(&launch, lane, card, at);
+                        }
+                        if !confirmed? {
                             return Ok(None);
                         }
                         let _start = start.enter();
-                        in_flight.insert(card.as_str());
+                        self.targets.confirm(&launch);
+                        in_flight.insert(card);
                         self.history.confirm(lane, &launch, ready.logs(), card);
                         launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
                             .map(Some)
@@ -1512,7 +1526,7 @@ async fn confirm_start(
     epoch: &Id,
     lane: &str,
     launch: &Id,
-    budget: &mut Budget,
+    reserve: impl FnOnce(u64),
     authorize: impl FnOnce() -> Option<u64>,
     start: &tracing::Span,
 ) -> Result<bool, Error> {
@@ -1553,7 +1567,7 @@ async fn confirm_start(
                 Err(Error::Refused(_) | Error::Token(_) | Error::Upgrade { .. })
             ))
     {
-        budget.reserve(at);
+        reserve(at);
     }
     let Some(started) = reply? else {
         return Ok(false);
