@@ -628,7 +628,7 @@ fn no_usable_result_gives_the_claim_back_with_the_exit_and_result_problem() {
 }
 
 /// Only this worker can trigger the debug cutoff. At report time the API checks
-/// that every holder of the group's lock is dead, then lets any stdout holder go.
+/// that every holder of the group's lock is dead, then removes the marker.
 /// The lock is released on exit even if an orphan is still waiting to be reaped.
 #[cfg(debug_assertions)]
 fn run_to_cutoff(
@@ -640,6 +640,9 @@ fn run_to_cutoff(
 ) -> (Request, String) {
     let signals = tempfile::tempdir().unwrap();
     let cutoff = signals.path().join("cutoff");
+    // The detached stdout holder also wakes up if the test runner is killed.
+    let runner = std::fs::File::create(cutoff.with_extension("runner")).unwrap();
+    runner.lock().unwrap();
     let group = work.join(".cm/group");
     let trigger = cutoff.clone();
     let (send, seen) = std::sync::mpsc::channel();
@@ -671,13 +674,14 @@ fn run_to_cutoff(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    // The escaped process also holds stderr. If cm dies without reporting,
-    // remove the marker directory before waiting for that process to close it.
+    // The escaped process also holds stderr. Let it go before joining the
+    // reader, even if cm died without reporting.
     let stderr = cm.stderr.take().unwrap();
     let reader = std::thread::spawn(move || std::io::read_to_string(stderr).unwrap());
     let status = cm.wait().unwrap();
-    signals.close().unwrap();
+    drop(runner);
     let stderr = reader.join().unwrap();
+    signals.close().unwrap();
     assert!(status.success(), "{stderr}");
     let [sent]: [Request; 1] = results(&api).try_into().unwrap();
     let (gone, released) = seen.try_recv().unwrap();
@@ -705,8 +709,10 @@ fn a_command_that_outlives_its_lease_is_killed_with_its_group() {
     POSIX::setsid() == $$ or die $!;
     kill(0, $worker, $child, $$) == 3 or die $!;
 
+    open my $runner, "<", "$cutoff.runner" or die $!;
     open my $ready, ">", $cutoff or die $!;
-    select undef, undef, undef, 0.05 while -e $cutoff;
+    flock $runner, LOCK_SH or die $!;
+    exit if -e $cutoff;
     -p STDOUT or die "missing stdout pipe";
     print STDERR "held stdout through release\n";
 "#;
