@@ -161,7 +161,7 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
 
 /// Git can echo an HTTP URL whose extra slashes made the transport reject it.
 /// Keep those slashes in the displayed prefix, outside the authority.
-pub(crate) fn authority_start<'a>(scheme: &str, rest: &'a str) -> &'a str {
+fn authority_start<'a>(scheme: &str, rest: &'a str) -> &'a str {
     if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
         rest.trim_start_matches('/')
     } else {
@@ -169,10 +169,38 @@ pub(crate) fn authority_start<'a>(scheme: &str, rest: &'a str) -> &'a str {
     }
 }
 
+/// Split a known origin into its prefix, user information and remaining address.
+/// Even malformed passwords can contain whitespace, '?' or '#'. Only a slash
+/// ends the search for the last '@' before the path.
+pub(crate) fn split_credentials(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let rest = authority_start(scheme.rsplit("::").next()?, rest);
+    let prefix = &url[..url.len() - rest.len()];
+    let at = rest.split('/').next()?.rfind('@')?;
+    Some((prefix, &rest[..at], &rest[at + 1..]))
+}
+
+/// Git can report just the failed lookup, without a scheme, or echo a rejected
+/// URL containing spaces. Strip the known user information before scanning for
+/// any other URLs supplied by Git.
+fn clone_stderr(out: &Output, origin: &str) -> String {
+    let Some((_, user, _)) = split_credentials(origin).filter(|(_, user, _)| !user.is_empty())
+    else {
+        return stderr(out);
+    };
+    let text = String::from_utf8_lossy(&out.stderr);
+    // Keep the delimiter so a match at the end of another URL's user information
+    // doesn't hide the rest of that credential from the URL scanner.
+    redact_urls(&text.replace(&format!("{user}@"), "<redacted>@"))
+}
+
 /// Git may print credentials supplied by a helper or an `insteadOf` rewrite, even
 /// if the origin cm gave it had none. Keep the rest of the diagnostic intact.
 pub(crate) fn stderr(out: &Output) -> String {
-    let text = String::from_utf8_lossy(&out.stderr);
+    redact_urls(&String::from_utf8_lossy(&out.stderr))
+}
+
+fn redact_urls(text: &str) -> String {
     let text = text.trim();
     let mut redacted = String::with_capacity(text.len());
     let mut copied = 0;
@@ -212,7 +240,7 @@ pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
         true => Ok(()),
         false => Err(Error::Tool {
             command: shown,
-            why: format!("{}: {}", output.status, stderr(&output)),
+            why: format!("{}: {}", output.status, clone_stderr(&output, origin)),
         }),
     }
 }
@@ -619,6 +647,11 @@ pub mod tests {
             "fatal: 'https://[::1]/path@rev' refused; 'http://host?arg=@value' unavailable\n\
              warning: 'file:///dir@rev' and 'http://host/#@ref' are unchanged\n\
              fatal: unable to access 'HTTP:////host/project.git/': URL rejected"
+        );
+        // The configured username can also be the end of another URL's password.
+        assert_eq!(
+            super::clone_stderr(&output, "https://pass@host/project.git"),
+            stderr(&output)
         );
     }
 

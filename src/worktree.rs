@@ -698,21 +698,15 @@ fn pulls<T: serde::de::DeserializeOwned + Serialize>(text: &str, args: &str) -> 
 /// (`user:token@`); an `ssh` URL keeps its login name and loses any password. Any other
 /// form is as Git gave it: an scp-like address carries a login name and no secret.
 pub fn uncredentialed(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
+    let Some((prefix, user, address)) = crate::git::split_credentials(url) else {
         return url.to_owned();
     };
-    let scheme = scheme.rsplit("::").next().unwrap_or(scheme);
-    let rest = crate::git::authority_start(scheme, rest);
-    let prefix = &url[..url.len() - rest.len()];
-    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-    let Some((user, host)) = authority.rsplit_once('@') else {
-        return url.to_owned();
-    };
+    let scheme = prefix.rsplit("::").next().unwrap_or(prefix);
     let kept = match scheme.to_ascii_lowercase().contains("ssh") {
         true => format!("{}@", user.split(':').next().unwrap_or_default()),
         false => String::new(),
     };
-    format!("{prefix}{kept}{host}{path}")
+    format!("{prefix}{kept}{address}")
 }
 
 /// Where `origin` pushes: its one push URL as Git prints it, `insteadOf` applied, and that
@@ -1589,7 +1583,9 @@ mod tests {
                 "HTTP:////user@host/project.git",
                 "HTTP:////host/project.git",
             ),
-            ("https:////u:p@host?x=@v", "https:////host?x=@v"),
+            ("https:////u:p?ss@host/x", "https:////host/x"),
+            ("http://u:p#ss@host/x", "http://host/x"),
+            ("ssh://git:p?ss@host/x", "ssh://git@host/x"),
             ("https::http:////user@host/p", "https::http:////host/p"),
             ("https://u:t@k@host/o/r.git", "https://host/o/r.git"),
             ("git@host:o/r.git", "git@host:o/r.git"),

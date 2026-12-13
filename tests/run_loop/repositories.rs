@@ -202,7 +202,7 @@ fn no_base_retries_the_same_launch_and_releases_a_base_from_the_wrong_origin() {
     for mode in ["empty", "same", "different"] {
         let rig = Rig::new();
         let fallback = rig.path("origin.git");
-        let other = rig.path("different.git");
+        let other = "https://user:SYNTHETIC?tail@example.invalid/different.git";
         let entries = match mode {
             "empty" => String::new(),
             "same" => format!("\"A/X\" = {fallback:?}"),
@@ -261,7 +261,12 @@ fn no_base_retries_the_same_launch_and_releases_a_base_from_the_wrong_origin() {
         if different {
             assert!(requests(&api, "/asks").is_empty());
             let reason = reason(&report[0]);
-            for required in ["a/x", fallback.to_str().unwrap(), other.to_str().unwrap()] {
+            assert!(!reason.contains("SYNTHETIC"));
+            for required in [
+                "a/x",
+                fallback.to_str().unwrap(),
+                "https://example.invalid/different.git",
+            ] {
                 assert!(reason.contains(required), "{reason}");
             }
         } else {
@@ -693,6 +698,115 @@ done
                 .filter_map(|(site, text)| text.contains(marker).then_some((case, *site))),
         );
         assert!(!clone.join("packet-seen").exists());
+    }
+    assert!(leaks.is_empty(), "URL userinfo exposed in {leaks:?}");
+}
+
+#[test]
+fn malformed_clone_origins_stay_redacted_in_setup_failures() {
+    let mut leaks = Vec::new();
+    for (case, mapped, origin) in [
+        ("lookup", true, "git://demo:SYNTHETIC@127.0.0.1/remote.git"),
+        (
+            "space",
+            false,
+            "http:////demo:SYNTHETIC TEST@127.0.0.1/remote.git",
+        ),
+        (
+            "query",
+            true,
+            "http://demo:SYNTHETIC?tail@127.0.0.1/remote.git",
+        ),
+        (
+            "fragment",
+            false,
+            "http://demo:SYNTHETIC#tail@127.0.0.1/remote.git",
+        ),
+    ] {
+        let rig = Rig::new();
+        if mapped {
+            settings(&rig, &format!("\"a/x\" = {origin:?}"));
+        } else {
+            rig.settings(&format!(
+                "{}{}\n[repositories]\n",
+                default_harnesses(),
+                rig.lane_origin("build", Path::new(origin), "")
+            ));
+        }
+        let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/claims") {
+                return (
+                    200,
+                    reply("bug", "bug", Some(target("bug", "a/x")), None).to_string(),
+                );
+            }
+            if req.path.ends_with("/release") {
+                return (401, problem("token_expired", "the token has expired"));
+            }
+            state.answer(req)
+        });
+        // Reproduce Git's scheme-less lookup error without a DNS request. Leave a
+        // directory after either kind of failure so the release can be retained.
+        let command = rig.git_wrapper(
+            &api,
+            r#"
+for arg; do
+    if [ "$arg" = clone ]; then
+        for dest; do :; done
+        for url; do
+            case "$url" in
+                git://*)
+                    host=${url#git://}
+                    echo "fatal: unable to look up ${host%%/*}" >&2
+                    mkdir -p "$dest"
+                    exit 128 ;;
+            esac
+        done
+        "$CM_TEST_REAL_GIT" "$@"
+        status=$?
+        mkdir -p "$dest"
+        exit "$status"
+    fi
+done
+"#,
+        );
+        let runner = rig.run_with(command, "60");
+        let release = &calls(&api, "/release", 1)[0];
+        let claim = requests(&api, "/claims")[0].json();
+        let clone = clone_path(&rig.path("trees/build"), &claim);
+        let launch = claim["launch"].as_str().unwrap();
+        let path = rig.path(&format!("logs/build/{launch}.log"));
+        let log = until(|| {
+            let log = fs::read_to_string(&path).unwrap();
+            log.contains("unsent: release got no final answer")
+                .then_some(log)
+        });
+        let (stdout, stderr) = text(&runner.stop());
+        assert!(reason(release).contains("repository a/x"));
+        assert!(reason(release).contains("127.0.0.1/remote.git"));
+        if case == "lookup" {
+            assert!(reason(release).contains("unable to look up"));
+        }
+        assert!(!clone.join("packet-seen").exists());
+        for (site, text) in [
+            ("release", release.json().to_string()),
+            ("log", log),
+            (
+                "setup",
+                fs::read_to_string(path.with_extension("setup.json")).unwrap(),
+            ),
+            (
+                "saved",
+                fs::read_to_string(clone.join(".cm/unsent.json")).unwrap(),
+            ),
+            ("stdout", stdout),
+            ("stderr", stderr),
+        ] {
+            if text.contains("SYNTHETIC") || text.contains("demo:") {
+                leaks.push((case, site));
+            }
+        }
     }
     assert!(leaks.is_empty(), "URL userinfo exposed in {leaks:?}");
 }

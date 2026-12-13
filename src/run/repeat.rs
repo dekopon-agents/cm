@@ -353,6 +353,11 @@ impl Pass<'_> {
                     }
                     Err(error) => {
                         eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
+                        // A worker can exit before acknowledging its input, after
+                        // the API has already recorded this pass's setup retry.
+                        if retry {
+                            break;
+                        }
                     }
                 }
             }

@@ -328,6 +328,31 @@ fn a_restart_without_a_saved_deadline_retries_an_aged_failure_immediately() {
 }
 
 #[test]
+fn a_worker_exiting_before_reading_origins_spends_the_only_setup_retry() {
+    let rig = Rig::new();
+    repositories::settings(&rig, "");
+    // Each card id makes clap exit before reading the origins on stdin.
+    let mut state = rig.basic(vec![lane("build", &["bad/a", "bad/b", "bad/c"], 3, 0)]);
+    seed_failures(&rig, &mut state.events, 3);
+    force_retry_at(
+        &retry_file(&rig, "old-4"),
+        3,
+        SystemTime::now() - Duration::from_secs(1),
+    );
+    let api = state.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let (_, stderr) = text(&runner.stop());
+    assert!(stderr.contains("setup failing (3 in a row)"), "{stderr}");
+    assert!(
+        stderr.contains("before acknowledging clone origins"),
+        "{stderr}"
+    );
+    assert_eq!(requests(&api, "/starts").len(), 1, "{stderr}");
+    assert!(requests(&api, "/claims").is_empty());
+}
+
+#[test]
 fn a_restart_keeps_the_deadline_and_observes_a_retry_worker_that_outlives_its_loop() {
     let rig = Rig::new();
     let unavailable = rig.path("unavailable.git");
