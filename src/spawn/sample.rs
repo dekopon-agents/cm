@@ -7,12 +7,6 @@ use std::{fmt, io};
 #[cfg_attr(target_os = "macos", path = "sample/macos.rs")]
 mod platform;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Detail {
-    Counters,
-    Scheduling,
-}
-
 #[derive(Debug, Default)]
 pub(super) struct Sample(BTreeMap<(libc::pid_t, u64), Counters>);
 
@@ -23,7 +17,6 @@ struct Counters {
     disk_written: u64,
     read: u64,
     written: u64,
-    runnable: bool,
 }
 
 #[derive(Default)]
@@ -33,8 +26,8 @@ pub(super) struct Activity {
 }
 
 impl Sample {
-    pub(super) fn group(group: libc::pid_t, detail: Detail) -> io::Result<Self> {
-        platform::group(group, detail)
+    pub(super) fn group(group: libc::pid_t) -> io::Result<Self> {
+        platform::group(group)
     }
 
     pub(super) fn activity(&self, previous: &Self) -> Activity {
@@ -46,8 +39,7 @@ impl Sample {
                 activity.immediate = true;
                 continue;
             };
-            activity.immediate |= now.runnable
-                || now.disk_read > before.disk_read
+            activity.immediate |= now.disk_read > before.disk_read
                 || now.disk_written > before.disk_written
                 || now.read > before.read
                 || now.written > before.written;
@@ -60,14 +52,12 @@ impl Sample {
 impl fmt::Display for Sample {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut totals = Counters::default();
-        let mut runnable = 0;
         for member in self.0.values() {
             totals.cpu_ns += member.cpu_ns;
             totals.disk_read = totals.disk_read.saturating_add(member.disk_read);
             totals.disk_written = totals.disk_written.saturating_add(member.disk_written);
             totals.read = totals.read.saturating_add(member.read);
             totals.written = totals.written.saturating_add(member.written);
-            runnable += usize::from(member.runnable);
         }
         write!(
             f,
@@ -77,9 +67,6 @@ impl fmt::Display for Sample {
             totals.disk_read,
             totals.disk_written,
         )?;
-        if runnable > 0 {
-            write!(f, ", {runnable} runnable")?;
-        }
         if cfg!(target_os = "linux") {
             write!(
                 f,
@@ -120,6 +107,24 @@ fn member_read_failed(pid: libc::pid_t, group: libc::pid_t, cause: io::Error) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_or_a_new_member_is_immediate_progress() {
+        let sample = |start, disk_read| {
+            Sample(BTreeMap::from([(
+                (1, start),
+                Counters {
+                    disk_read,
+                    ..Counters::default()
+                },
+            )]))
+        };
+        let before = sample(1, 1);
+        assert!(!before.activity(&before).immediate);
+        assert!(sample(1, 2).activity(&before).immediate);
+        assert!(sample(2, 0).activity(&before).immediate);
+        assert!(!Sample::default().activity(&before).immediate);
+    }
 
     #[test]
     fn cpu_activity_combines_member_deltas() {

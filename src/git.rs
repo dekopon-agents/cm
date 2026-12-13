@@ -136,7 +136,7 @@ pub fn command(dir: &Path) -> Result<Spec, Error> {
 pub fn clone_command(parent: &Path) -> Spec {
     let mut command = base_command(parent);
     // Use Git's transport for local paths too, so attempts share no objects on disk.
-    command.args(["clone", "--no-local", "--"]);
+    command.args(["clone", "--no-local", "--progress"]);
     command
 }
 
@@ -166,6 +166,90 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
 pub(crate) fn stderr(out: &Output) -> String {
     let text = String::from_utf8_lossy(&out.stderr);
     redact_git_output(text.trim())
+}
+
+/// Git redraws a counter with CR. A diagnostic can start immediately after it,
+/// before the next LF. Only strip complete progress records on transfers where
+/// we requested them; hooks and servers can print arbitrary messages too.
+pub(crate) fn transfer_stderr(out: &Output) -> String {
+    let text = String::from_utf8_lossy(&out.stderr);
+    let kept = text
+        .lines()
+        .flat_map(|line| line.split('\r'))
+        .filter(|line| !git_progress(line.trim_end()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    redact_git_output(kept.trim())
+}
+
+fn git_progress(line: &str) -> bool {
+    let line = line.strip_prefix("remote: ").unwrap_or(line);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(mut total) = line.strip_prefix("Total ") {
+        // Match the complete pack-objects summary, including its optional source count.
+        for separator in [" (delta ", "), reused ", " (delta ", "), pack-reused "] {
+            let Some((n, rest)) = total.split_once(separator) else {
+                return false;
+            };
+            if !digits(n) {
+                return false;
+            }
+            total = rest;
+        }
+        return digits(total)
+            || total
+                .strip_suffix(')')
+                .and_then(|s| s.split_once(" (from "))
+                .is_some_and(|(reused, sources)| digits(reused) && digits(sources));
+    }
+    let Some((stage, count)) = line.split_once(": ") else {
+        return false;
+    };
+    if !matches!(
+        stage,
+        "Enumerating objects"
+            | "Counting objects"
+            | "Compressing objects"
+            | "Receiving objects"
+            | "Unpacking objects"
+            | "Writing objects"
+            | "Resolving deltas"
+            | "Updating files"
+            | "Checking out files"
+            | "Filtering content"
+            | "Checking connectivity"
+            | "Checking objects"
+            | "Updating the index"
+    ) {
+        return false;
+    }
+    let count = count.strip_suffix(", done.").unwrap_or(count).trim_start();
+    let count = match count.split_once(", ") {
+        Some((count, rate)) => {
+            let Some((size, speed)) = rate.split_once(" | ") else {
+                return false;
+            };
+            let amount = |s: &str| {
+                s.split_once(' ').is_some_and(|(value, unit)| {
+                    value.split('.').all(digits)
+                        && matches!(unit, "bytes" | "KiB" | "MiB" | "GiB" | "TiB")
+                })
+            };
+            if !amount(size) || !speed.strip_suffix("/s").is_some_and(amount) {
+                return false;
+            }
+            count
+        }
+        None => count,
+    };
+    if let Some((percent, fraction)) = count.split_once("% (") {
+        return digits(percent)
+            && fraction
+                .strip_suffix(')')
+                .and_then(|s| s.split_once('/'))
+                .is_some_and(|(n, total)| digits(n) && digits(total));
+    }
+    digits(count.strip_suffix('%').unwrap_or(count))
 }
 
 fn redact_git_output(text: &str) -> String {
@@ -206,6 +290,7 @@ pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
     std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     let shown = format!("git clone into {}", dir.display());
     let output = clone_command(parent)
+        .arg("--")
         .arg(origin)
         .arg(dir)
         .start(&shown, Mode::run(Class::Network))?;
@@ -213,7 +298,7 @@ pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
         true => Ok(()),
         false => Err(Error::Tool {
             command: shown,
-            why: format!("{}: {}", output.status, stderr(&output)),
+            why: format!("{}: {}", output.status, transfer_stderr(&output)),
         }),
     }
 }
@@ -265,7 +350,7 @@ pub(crate) fn push_to(
         .args(["-c", "remote.origin.pushurl=", "-c"])
         .arg(format!("remote.origin.pushurl={placeholder}"))
         .args(["push", reporting, "--no-follow-tags", "origin", &refspec])
-        .start(&self::shown(dir, &said), Mode::run(Class::Network));
+        .start(&self::shown(dir, &said), Mode::run(Class::Push));
     if let Some(hooks) = hooks {
         let path = hooks.path().to_owned();
         if let Err(error) = hooks.close() {
@@ -367,7 +452,7 @@ pub enum Pushed {
 pub fn push_main(dir: &Path, commit: &Oid) -> Result<Pushed, Error> {
     let to = format!("{commit}:refs/heads/main");
     let args = ["push", "--porcelain", "--no-follow-tags", "origin", &to];
-    let out = run_class(dir, &args, Class::Network)?;
+    let out = run_class(dir, &args, Class::Push)?;
     let rejected = String::from_utf8_lossy(&out.stdout).lines().any(|line| {
         matches!(line.split('\t').collect::<Vec<_>>()[..],
             ["!", _, said] if said.starts_with("[rejected] "))
@@ -519,12 +604,24 @@ fn fetch_with(
         let args = ["rev-parse", "--is-shallow-repository"];
         Ok(checked_text(dir, &args, run(&args, Class::Local)?)? == "true")
     };
-    let mut args = vec!["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"];
+    // index-pack reports bytes even in the middle of one large object.
+    // unpack-objects, Git's default for small fetches, can stay silent.
+    let mut args = vec![
+        "-c",
+        "fetch.unpackLimit=1",
+        "fetch",
+        "--progress",
+        "--no-tags",
+        "--no-recurse-submodules",
+    ];
     if shallow()? {
         args.push("--unshallow");
     }
     args.extend(["origin", what]);
-    checked_bytes(dir, &args, run(&args, Class::Network)?)?;
+    let out = run(&args, Class::Network)?;
+    if !out.status.success() {
+        return Err(failed(dir, &args, transfer_stderr(&out)));
+    }
     match shallow()? {
         false => Ok(()),
         true => Err(Error::Input(format!(

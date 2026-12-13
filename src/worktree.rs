@@ -277,8 +277,8 @@ pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<(), Error> {
     std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
     std::fs::create_dir(&dir).map_err(|error| Error::io(&dir, error))?;
     let shown = format!("git clone into {}", dir.display());
-    let cloned = crate::git::base_command(parent)
-        .args(["clone", "--no-local", "--no-checkout", "--config"])
+    let cloned = crate::git::clone_command(parent)
+        .args(["--no-checkout", "--config"])
         .arg(format!("{PENDING_CHECKOUT}=true"))
         .args(["--", origin])
         .arg(&dir)
@@ -290,7 +290,7 @@ pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<(), Error> {
             }
             Err(Error::Tool {
                 command: shown,
-                why: format!("{}: {}", out.status, crate::git::stderr(&out)),
+                why: format!("{}: {}", out.status, crate::git::transfer_stderr(&out)),
             })
         });
     if cloned.is_err()

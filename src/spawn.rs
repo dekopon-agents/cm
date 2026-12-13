@@ -11,13 +11,14 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, 
 use std::time::{Duration, Instant};
 
 mod sample;
-use sample::{Detail, Sample};
 use crate::error::Error;
+use sample::Sample;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
     Local,
     Network,
+    Push,
     Probe,
     Gauge,
 }
@@ -25,19 +26,26 @@ pub(crate) enum Class {
 impl Class {
     fn limits(self, shorter: Shorter) -> Timing {
         let (stall, ceiling) = match self {
-            Self::Local => (15, 60),
-            Self::Network => (60, 600),
-            Self::Probe => (5, 10),
-            Self::Gauge => (20, 30),
+            Self::Local => (Some(15), 60),
+            Self::Network => (Some(60), 600),
+            // Bytes may still be leaving long after Git's last push progress line.
+            Self::Push => (None, 600),
+            Self::Probe => (Some(5), 10),
+            Self::Gauge => (Some(20), 30),
         };
-        let stall = Duration::from_secs(stall);
+        let stall = stall.map(|seconds| {
+            let window = Duration::from_secs(seconds);
+            shorter
+                .stall
+                .unwrap_or(window)
+                .clamp(Duration::from_secs(1), window)
+        });
         let ceiling = Duration::from_secs(ceiling);
-        let stall = shorter.stall.map_or(stall, |value| value.min(stall));
         let ceiling = shorter.ceiling.map_or(ceiling, |value| value.min(ceiling));
-        let interval = shorter.sample_every.unwrap_or(SAMPLE_EVERY);
-        // Shorten the interval along with the stall window. Keep the runner's
-        // existing tick as the fastest sampling rate, even for zero.
-        let sample_every = interval.min(SAMPLE_EVERY).min(stall / 2).max(TICK);
+        let sample_every = shorter
+            .sample_every
+            .unwrap_or(SAMPLE_EVERY)
+            .clamp(TICK, SAMPLE_EVERY);
         Timing {
             stall,
             ceiling,
@@ -55,21 +63,9 @@ pub(crate) struct Shorter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Timing {
-    stall: Duration,
+    stall: Option<Duration>,
     ceiling: Duration,
     sample_every: Duration,
-}
-
-impl Timing {
-    fn sample_detail(self) -> Detail {
-        // A scheduler can update CPU accounting less often than a very short
-        // stall window. Check for runnable work in that case too.
-        if self.stall <= Duration::from_millis(20) && !self.stall.is_zero() {
-            Detail::Scheduling
-        } else {
-            Detail::Counters
-        }
-    }
 }
 
 pub(crate) enum Mode<'a> {
@@ -182,9 +178,15 @@ impl Spec {
             command: shown.to_owned(),
             cause,
         })?;
-        run(&mut child, shown, class, timing, stdin, began, |group| {
-            Sample::group(group, timing.sample_detail())
-        })
+        run(
+            &mut child,
+            shown,
+            class,
+            timing,
+            stdin,
+            began,
+            Sample::group,
+        )
     }
 
     /// The loop may exit while the worker runs. Tokio reaps the child if the loop is still alive.
@@ -582,7 +584,7 @@ fn run(
 ) -> Result<Output, Failure> {
     let end = if timing.ceiling.is_zero() {
         Ok(Collected::TimedOut {
-            clock: Clock::Ceiling,
+            clock: Clock::Ceiling(timing.ceiling),
             last_sample: None,
             status: None,
             stderr: Vec::new(),
@@ -616,10 +618,6 @@ fn run(
             timeout: Timeout {
                 class,
                 clock,
-                limit: match clock {
-                    Clock::Stall => timing.stall,
-                    Clock::Ceiling => timing.ceiling,
-                },
                 last_sample: last_sample.map(Box::new),
             },
             status,
@@ -651,28 +649,30 @@ impl fmt::Display for Step {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Clock {
-    Stall,
-    Ceiling,
+    Stall(Duration),
+    Ceiling(Duration),
 }
 
 #[derive(Debug)]
 pub(crate) struct Timeout {
     class: Class,
     clock: Clock,
-    limit: Duration,
     last_sample: Option<Box<Sample>>,
 }
 
 impl fmt::Display for Timeout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let clock = match self.clock {
-            Clock::Stall => "stall window",
-            Clock::Ceiling => "ceiling",
+        if let (Class::Push, Clock::Ceiling(limit)) = (self.class, self.clock) {
+            return write!(f, "timed out after {limit:?} (Network)");
+        }
+        let (clock, limit) = match self.clock {
+            Clock::Stall(limit) => ("stall window", limit),
+            Clock::Ceiling(limit) => ("ceiling", limit),
         };
         write!(
             f,
-            "timed out at the {clock} of {:?} ({:?}); ",
-            self.limit, self.class
+            "timed out at the {clock} of {limit:?} ({:?}); ",
+            self.class
         )?;
         match &self.last_sample {
             Some(sample) => write!(f, "last sample saw {sample}"),
@@ -786,8 +786,6 @@ pub(crate) enum Signal {
 
 const TICK: Duration = Duration::from_millis(2);
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
-const STARTUP_OBSERVATION: Duration = Duration::from_millis(100);
-const PERMISSION_RETRY: Duration = Duration::from_millis(500);
 const GRACE: Duration = Duration::from_secs(5);
 const REAP: Duration = Duration::from_secs(1);
 
@@ -801,26 +799,46 @@ enum Collected {
     },
 }
 
-enum Stall {
-    Sampling {
-        idle_since: Instant,
-        first_stall: Instant,
-        next_sample: Instant,
-        last: Option<Sample>,
-        cpu: CpuWindow,
-        denial: Option<SamplingDenial>,
-    },
-    Disabled(Option<Sample>),
+struct Stall {
+    window: Duration,
+    idle_since: Instant,
+    next_sample: Instant,
+    last: Option<Sample>,
+    cpu: CpuWindow,
+    failures: SampleFailures,
 }
 
 enum StallCheck {
     Waiting(Option<Instant>),
-    Expired,
+    Expired(Duration),
 }
 
-struct SamplingDenial {
-    first: io::Error,
-    retry_until: Instant,
+enum SampleFailures {
+    None,
+    Once(io::Error),
+    Reported,
+}
+
+impl SampleFailures {
+    fn record(&mut self, cause: io::Error) {
+        match self {
+            Self::None => *self = Self::Once(cause),
+            Self::Once(first) => {
+                // A closed stderr must not prevent the child reaching its ceiling.
+                let initial = if first.to_string() == cause.to_string() {
+                    String::new()
+                } else {
+                    format!(" (first failure: {first})")
+                };
+                let _ = writeln!(
+                    io::stderr(),
+                    "cm: process group sampling failed twice: {cause}{initial}"
+                );
+                *self = Self::Reported;
+            }
+            Self::Reported => {}
+        }
+    }
 }
 
 struct CpuWindow {
@@ -829,18 +847,16 @@ struct CpuWindow {
 }
 
 impl CpuWindow {
-    fn observe(&mut self, ns: u128, observed: Instant, timing: Timing, stall_due: bool) -> bool {
+    fn observe(&mut self, ns: u128, observed: Instant, stall_due: bool) -> bool {
         self.ns += ns;
-        // Changing the sampling rate should not change the CPU share needed
-        // for progress. Short stall windows must still see work before they end.
-        let window = timing.stall.clamp(TICK, SAMPLE_EVERY);
+        // Changing the sample rate must not change the CPU share needed for progress.
         let elapsed = observed.duration_since(self.began);
-        if elapsed < window && !stall_due {
+        if elapsed < SAMPLE_EVERY && !stall_due {
             return false;
         }
         // A waiting subprocess can wake and use CPU without making progress.
         const CPU_PROGRESS_PERCENT: u128 = 5;
-        let busy = self.ns * 100 >= elapsed.max(window).as_nanos() * CPU_PROGRESS_PERCENT;
+        let busy = self.ns * 100 >= elapsed.max(SAMPLE_EVERY).as_nanos() * CPU_PROGRESS_PERCENT;
         *self = Self {
             began: observed,
             ns: 0,
@@ -850,133 +866,67 @@ impl CpuWindow {
 }
 
 impl Stall {
-    fn new(began: Instant, timing: Timing) -> Self {
-        Self::Sampling {
+    fn new(began: Instant, window: Duration) -> Self {
+        Self {
+            window,
             idle_since: began,
-            // Exec has succeeded, but the program can still be loading or
-            // waiting for its first time slice. This floor applies only on launch.
-            first_stall: if timing.stall.is_zero() {
-                began
-            } else {
-                Instant::now() + STARTUP_OBSERVATION
-            },
             next_sample: began,
             last: None,
             cpu: CpuWindow { began, ns: 0 },
-            denial: None,
+            failures: SampleFailures::None,
         }
     }
 
     fn sample(
         &mut self,
-        timing: Timing,
+        interval: Duration,
         progress: bool,
         sample: impl FnOnce() -> io::Result<Sample>,
     ) -> StallCheck {
-        let Self::Sampling {
-            idle_since,
-            first_stall,
-            next_sample,
-            last,
-            cpu,
-            denial,
-        } = self
-        else {
-            return StallCheck::Waiting(None);
-        };
         let now = Instant::now();
         if progress {
-            *idle_since = now;
+            self.idle_since = now;
         }
-        let stall_at = (*idle_since + timing.stall).max(*first_stall);
-        // A stall needs a fresh sample. While a read is being retried, a
-        // past deadline must neither trigger a stall nor bypass the cadence.
-        let due = if denial.is_some() {
-            *next_sample
-        } else {
-            (*next_sample).min(stall_at)
-        };
+        // Always take a fresh sample before declaring a stall.
+        let stall_at = self.idle_since + self.window;
+        let due = self.next_sample.min(stall_at);
         if now < due {
             return StallCheck::Waiting(Some(due));
         }
 
         let result = sample();
         let observed = Instant::now();
-        *next_sample = observed + timing.sample_every;
+        self.next_sample = observed + interval;
         match result {
             Ok(current) => {
-                *denial = None;
-                if let Some(previous) = last.as_ref() {
+                if let Some(previous) = &self.last {
                     let activity = current.activity(previous);
-                    if cpu.observe(activity.cpu_ns, observed, timing, observed >= stall_at)
+                    if self
+                        .cpu
+                        .observe(activity.cpu_ns, observed, observed >= stall_at)
                         || activity.immediate
                     {
-                        *idle_since = observed;
+                        self.idle_since = observed;
                     }
                 } else {
-                    cpu.began = observed;
-                    // If startup sampling was denied, one baseline alone
-                    // cannot establish that the group has been idle.
-                    *first_stall =
-                        (*first_stall).max(observed + timing.sample_every.min(timing.stall));
+                    self.cpu.began = observed;
                 }
-                *last = Some(current);
+                self.last = Some(current);
             }
             Err(cause) => {
-                // In particular, Linux can temporarily deny /proc/pid/io
-                // while a group member execs. Retry complete samples on
-                // the normal cadence and keep the last good baseline.
-                if cause.kind() == io::ErrorKind::PermissionDenied
-                    && denial.as_ref().is_none_or(|d| observed < d.retry_until)
-                {
-                    denial.get_or_insert_with(|| SamplingDenial {
-                        first: cause,
-                        retry_until: observed + PERMISSION_RETRY,
-                    });
-                    return StallCheck::Waiting(Some(*next_sample));
-                }
-                sampling_failed(&cause, denial.as_ref());
-                *self = Self::Disabled(last.take());
-                return StallCheck::Waiting(None);
+                // A missing sample cannot establish idleness. Keep the last good
+                // baseline and try again at the normal cadence, even after warning.
+                self.idle_since = observed;
+                self.failures.record(cause);
             }
         }
-        let stall_at = (*idle_since + timing.stall).max(*first_stall);
+        let stall_at = self.idle_since + self.window;
         if observed >= stall_at {
-            StallCheck::Expired
+            StallCheck::Expired(self.window)
         } else {
-            StallCheck::Waiting(Some((*next_sample).min(stall_at)))
+            StallCheck::Waiting(Some(self.next_sample.min(stall_at)))
         }
     }
-
-    fn last(self) -> Option<Sample> {
-        match self {
-            Self::Sampling { last, denial, .. } => {
-                if let Some(denial) = denial {
-                    // The ceiling can arrive before the retry period is over.
-                    sampling_failed(&denial.first, None);
-                }
-                last
-            }
-            Self::Disabled(last) => last,
-        }
-    }
-}
-
-fn sampling_failed(cause: &io::Error, denial: Option<&SamplingDenial>) {
-    // There is nowhere else to report a closed stderr. It must not prevent
-    // the run from reaching its ceiling.
-    let prefix = "cm: process group sampling failed; using the ceiling";
-    let cause = cause.to_string();
-    let initial = denial
-        .map(|denial| denial.first.to_string())
-        .filter(|initial| initial != &cause);
-    let _ = match initial {
-        Some(initial) => writeln!(
-            io::stderr(),
-            "{prefix}: {cause} (initial denial: {initial})"
-        ),
-        None => writeln!(io::stderr(), "{prefix}: {cause}"),
-    };
 }
 
 fn collect(
@@ -999,7 +949,7 @@ fn collect(
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let ceiling_at = began + timing.ceiling;
-    let mut stall = Stall::new(began, timing);
+    let mut stall = timing.stall.map(|window| Stall::new(began, window));
     let group = child.id() as libc::pid_t;
     loop {
         // One nonblocking operation per pipe, so sustained traffic on one pipe cannot
@@ -1038,23 +988,25 @@ fn collect(
                 broken,
             ));
         }
-        let stall_check = if Instant::now() < ceiling_at {
-            stall.sample(timing, progress, || sample(group))
+        let stall_check = if let Some(stall) = &mut stall
+            && Instant::now() < ceiling_at
+        {
+            stall.sample(timing.sample_every, progress, || sample(group))
         } else {
             StallCheck::Waiting(None)
         };
         let now = Instant::now();
         let clock = if now >= ceiling_at {
-            Some(Clock::Ceiling)
-        } else if matches!(stall_check, StallCheck::Expired) {
-            Some(Clock::Stall)
+            Some(Clock::Ceiling(timing.ceiling))
+        } else if let StallCheck::Expired(window) = stall_check {
+            Some(Clock::Stall(window))
         } else {
             None
         };
         if let Some(clock) = clock {
             return Ok(Collected::TimedOut {
                 clock,
-                last_sample: stall.last(),
+                last_sample: stall.and_then(|s| s.last),
                 status,
                 stderr,
             });

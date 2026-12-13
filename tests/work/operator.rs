@@ -1780,7 +1780,7 @@ fn failed_direct_fetch(pattern: &str) {
             &format!(
                 r#"
 if test -f "$HOME/claimed"; then
-    case "$*" in *"fetch --quiet"*"{pattern}"*) echo "fetch failed" >&2; exit 1 ;; esac
+    case "$*" in *"-c fetch.unpackLimit=1 fetch --progress"*"{pattern}"*) echo "fetch failed" >&2; exit 1 ;; esac
 fi
 PATH="${{PATH#*:}}" exec git "$@"
 "#

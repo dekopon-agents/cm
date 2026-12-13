@@ -98,7 +98,7 @@ fn check_timeout(error: Failure, bound: Duration, code: Option<i32>) {
     assert!(
         matches!(error, Failure::TimedOut {
             ref command,
-            timeout: Timeout { class: Class::Probe, clock: Clock::Ceiling, limit, .. },
+            timeout: Timeout { class: Class::Probe, clock: Clock::Ceiling(limit), .. },
             status,
             ..
         } if command == "fixture shell"
@@ -141,6 +141,19 @@ fn an_exit_just_inside_the_bound_completes() {
 
 #[test]
 fn shorter_equal_longer_and_zero_limits_are_capped() {
+    for ceiling in [
+        None,
+        Some(Duration::from_secs(600)),
+        Some(Duration::from_secs(601)),
+    ] {
+        let timing = Class::Push.limits(Shorter {
+            stall: Some(Duration::from_secs(1)),
+            ceiling,
+            ..Shorter::default()
+        });
+        assert_eq!(timing.stall, None);
+        assert_eq!(timing.ceiling, Duration::from_secs(600));
+    }
     for (class, stall, ceiling) in [
         (Class::Local, 15, 60),
         (Class::Network, 60, 600),
@@ -148,7 +161,7 @@ fn shorter_equal_longer_and_zero_limits_are_capped() {
         (Class::Gauge, 20, 30),
     ] {
         let defaults = Timing {
-            stall: Duration::from_secs(stall),
+            stall: Some(Duration::from_secs(stall)),
             ceiling: Duration::from_secs(ceiling),
             sample_every: Duration::from_millis(250),
         };
@@ -157,7 +170,7 @@ fn shorter_equal_longer_and_zero_limits_are_capped() {
             let asked = |bound: Duration| Some(bound + given);
             assert_eq!(
                 class.limits(Shorter {
-                    stall: asked(defaults.stall),
+                    stall: asked(Duration::from_secs(stall)),
                     ceiling: asked(defaults.ceiling),
                     sample_every: asked(defaults.sample_every),
                 }),
@@ -167,12 +180,12 @@ fn shorter_equal_longer_and_zero_limits_are_capped() {
         let shorter = |bound: Duration| Some(bound - Duration::from_millis(1));
         assert_eq!(
             class.limits(Shorter {
-                stall: shorter(defaults.stall),
+                stall: shorter(Duration::from_secs(stall)),
                 ceiling: shorter(defaults.ceiling),
                 sample_every: shorter(defaults.sample_every),
             }),
             Timing {
-                stall: shorter(defaults.stall).unwrap(),
+                stall: shorter(Duration::from_secs(stall)),
                 ceiling: shorter(defaults.ceiling).unwrap(),
                 sample_every: shorter(defaults.sample_every).unwrap(),
             }
@@ -184,7 +197,7 @@ fn shorter_equal_longer_and_zero_limits_are_capped() {
                 sample_every: Some(Duration::ZERO),
             }),
             Timing {
-                stall: Duration::ZERO,
+                stall: Some(Duration::from_secs(1)),
                 ceiling: Duration::ZERO,
                 sample_every: TICK
             },
@@ -192,8 +205,8 @@ fn shorter_equal_longer_and_zero_limits_are_capped() {
     }
 }
 
-const STALL: Duration = Duration::from_millis(500);
-const CEILING: Duration = Duration::from_millis(1750);
+const STALL: Duration = Duration::from_secs(1);
+const CEILING: Duration = Duration::from_millis(2250);
 const INTERVAL: Duration = Duration::from_millis(50);
 
 fn liveness_mode(stall: Duration, ceiling: Duration) -> Mode<'static> {
@@ -208,17 +221,17 @@ fn liveness_mode(stall: Duration, ceiling: Duration) -> Mode<'static> {
     }
 }
 
-fn assert_clock(error: &Failure, expected: Clock, limit: Duration, has_sample: bool) {
+fn assert_clock(error: &Failure, expected: Clock, has_sample: bool) {
     let message = error.to_string();
     assert!(
         matches!(error, Failure::TimedOut { timeout, .. }
-            if timeout.clock == expected && timeout.limit == limit
+            if timeout.clock == expected
                 && timeout.last_sample.is_some() == has_sample),
         "{error:?}"
     );
-    let clock = match expected {
-        Clock::Stall => "stall window",
-        Clock::Ceiling => "ceiling",
+    let (clock, limit) = match expected {
+        Clock::Stall(limit) => ("stall window", limit),
+        Clock::Ceiling(limit) => ("ceiling", limit),
     };
     assert!(
         message.contains(&format!("{clock} of {limit:?}")),
@@ -248,7 +261,7 @@ fn an_idle_child_hits_the_stall_window_and_is_reaped() {
         )
         .unwrap_err();
     check_elapsed(start, STALL);
-    assert_clock(&error, Clock::Stall, STALL, true);
+    assert_clock(&error, Clock::Stall(STALL), true);
     let leader = std::fs::read_to_string(tree.path().join("leader")).unwrap();
     assert!(!alive(leader.trim()));
 }
@@ -272,7 +285,7 @@ fn steady_output_renews_stall_until_the_ceiling() {
         "fixture perl",
         Class::Probe,
         Timing {
-            stall: STALL,
+            stall: Some(STALL),
             ceiling: CEILING,
             sample_every: INTERVAL,
         },
@@ -282,7 +295,7 @@ fn steady_output_renews_stall_until_the_ceiling() {
     )
     .unwrap_err();
     check_elapsed(start, CEILING);
-    assert_clock(&error, Clock::Ceiling, CEILING, true);
+    assert_clock(&error, Clock::Ceiling(CEILING), true);
     assert!(matches!(error, Failure::TimedOut { stderr, .. }
         if stderr.len() > b"working\n".len() * 12));
 }
@@ -294,29 +307,8 @@ fn a_quiet_cpu_bound_child_reaches_the_ceiling() {
         .start("fixture shell", liveness_mode(STALL, CEILING))
         .unwrap_err();
     check_elapsed(start, CEILING);
-    assert_clock(&error, Clock::Ceiling, CEILING, true);
+    assert_clock(&error, Clock::Ceiling(CEILING), true);
     assert!(matches!(error, Failure::TimedOut { stderr, .. } if stderr.is_empty()));
-}
-
-#[test]
-fn a_tiny_stall_allows_a_quiet_busy_child_to_start() {
-    let ceiling = Duration::from_millis(350);
-    std::thread::scope(|scope| {
-        let mut delayed = Spec::new("perl");
-        delayed.args(["-e", "select undef, undef, undef, .035; 1 while 1"]);
-        for (spec, clock, limit) in [
-            (shell("while :; do :; done"), Clock::Ceiling, ceiling),
-            (delayed, Clock::Ceiling, ceiling),
-            (shell("exec sleep 30"), Clock::Stall, TICK),
-        ] {
-            scope.spawn(move || {
-                let error = spec
-                    .start("fixture short-window child", liveness_mode(TICK, ceiling))
-                    .unwrap_err();
-                assert_clock(&error, clock, limit, true);
-            });
-        }
-    });
 }
 
 #[test]
@@ -334,7 +326,7 @@ fn quiet_buffered_file_writes_keep_the_child_alive() {
         .current_dir(tree.path())
         .start("fixture perl", liveness_mode(STALL, CEILING))
         .unwrap_err();
-    assert_clock(&error, Clock::Ceiling, CEILING, true);
+    assert_clock(&error, Clock::Ceiling(CEILING), true);
     assert!(matches!(error, Failure::TimedOut { stderr, .. } if stderr.is_empty()));
     assert!(std::fs::metadata(tree.path().join("pack")).unwrap().len() > 8192 * 12);
 }
@@ -347,7 +339,7 @@ fn cpu_work_before_the_first_periodic_sample_renews_the_stall() {
             "-e",
             r#"my $start = clock_gettime(CLOCK_MONOTONIC);
                1 while clock_gettime(CLOCK_MONOTONIC) < $start + .15;
-               sleep($start + .64 - clock_gettime(CLOCK_MONOTONIC));"#,
+               sleep($start + 1.12 - clock_gettime(CLOCK_MONOTONIC));"#,
         ])
         .start(
             "fixture perl",
@@ -396,7 +388,7 @@ fn an_idle_poll_loop_stalls_despite_using_some_cpu() {
                         },
                     )
                     .unwrap_err();
-                assert_clock(&out, Clock::Stall, stall, true);
+                assert_clock(&out, Clock::Stall(stall), true);
                 assert!(matches!(out, Failure::TimedOut { stderr, .. } if stderr.is_empty()));
             });
         }
@@ -406,13 +398,9 @@ fn an_idle_poll_loop_stalls_despite_using_some_cpu() {
 #[test]
 fn cpu_progress_has_a_fixed_observation_window() {
     let began = Instant::now();
-    let timing = Class::Local.limits(Shorter {
-        sample_every: Some(TICK),
-        ..Shorter::default()
-    });
     let mut cpu = CpuWindow { began, ns: 0 };
-    assert!(!cpu.observe(1_200_000, began + TICK, timing, false));
-    assert!(!cpu.observe(0, began + TICK * 2, timing, true));
+    assert!(!cpu.observe(1_200_000, began + TICK, false));
+    assert!(!cpu.observe(0, began + TICK * 2, true));
     for (ns, elapsed, busy) in [
         (0, SAMPLE_EVERY, false),
         (12_499_999, SAMPLE_EVERY, false),
@@ -421,12 +409,9 @@ fn cpu_progress_has_a_fixed_observation_window() {
         (12_500_000, SAMPLE_EVERY * 2, false),
     ] {
         let mut cpu = CpuWindow { began, ns: 0 };
-        assert!(!cpu.observe(ns / 2, began + TICK, timing, false));
-        assert_eq!(
-            cpu.observe(ns - ns / 2, began + elapsed, timing, false),
-            busy
-        );
-        assert!(!cpu.observe(0, began + elapsed + SAMPLE_EVERY, timing, false));
+        assert!(!cpu.observe(ns / 2, began + TICK, false));
+        assert_eq!(cpu.observe(ns - ns / 2, began + elapsed, false), busy);
+        assert!(!cpu.observe(0, began + elapsed + SAMPLE_EVERY, false));
     }
 }
 
@@ -441,7 +426,7 @@ fn a_quiet_cpu_bound_grandchild_keeps_its_group_alive() {
         )
         .unwrap_err();
     check_elapsed(start, CEILING);
-    assert_clock(&error, Clock::Ceiling, CEILING, true);
+    assert_clock(&error, Clock::Ceiling(CEILING), true);
     assert!(error.to_string().contains("2 group members"), "{error}");
     assert!(!alive(&tree.grandchild()));
 }
@@ -456,7 +441,7 @@ fn a_child_that_stops_progressing_stalls_after_its_last_activity() {
         ])
         .start("fixture perl", liveness_mode(STALL, Duration::from_secs(3)))
         .unwrap_err();
-    assert_clock(&error, Clock::Stall, STALL, true);
+    assert_clock(&error, Clock::Stall(STALL), true);
     assert!(start.elapsed() >= Duration::from_millis(750) + STALL + GRACE);
     assert!(matches!(error, Failure::TimedOut { stderr, .. }
         if stderr == b"working\n".repeat(20)));
@@ -467,65 +452,58 @@ fn a_ceiling_wins_when_both_clocks_are_due() {
     let error = shell("exec sleep 30")
         .start("fixture shell", liveness_mode(STALL, STALL))
         .unwrap_err();
-    assert_clock(&error, Clock::Ceiling, STALL, true);
+    assert_clock(&error, Clock::Ceiling(STALL), true);
 }
 
 #[test]
 fn stall_expiry_requires_a_fresh_sample() {
     let began = Instant::now();
-    let timing = Class::Probe.limits(Shorter::default());
-    let mut stall = Stall::Sampling {
-        idle_since: began,
-        first_stall: began,
-        next_sample: began + timing.stall,
-        last: Some(Sample::default()),
-        cpu: CpuWindow { began, ns: 0 },
-        denial: None,
-    };
-    let waiting = stall.sample(timing, false, || panic!("sample taken before it was due"));
-    assert!(matches!(waiting, StallCheck::Waiting(Some(at)) if at == began + timing.stall));
+    let mut stall = Stall::new(began, STALL);
+    stall.next_sample = began + STALL;
+    stall.last = Some(Sample::default());
+    let waiting = stall.sample(INTERVAL, false, || panic!("sample taken before it was due"));
+    assert!(matches!(waiting, StallCheck::Waiting(Some(at)) if at == began + STALL));
 
-    let Stall::Sampling {
-        idle_since,
-        next_sample,
-        ..
-    } = &mut stall
-    else {
-        panic!("sampling stopped before the deadline");
-    };
-    *idle_since = began - timing.stall;
-    *next_sample = began + timing.stall;
+    stall.idle_since = began - STALL;
+    let retry = stall.sample(INTERVAL, false, || Err(io::Error::other("missed")));
+    assert!(matches!(retry, StallCheck::Waiting(Some(at)) if at > began));
+    assert!(stall.idle_since >= began && stall.last.is_some());
+
+    stall.idle_since = began - STALL;
     let mut sampled = false;
-    let due = stall.sample(timing, false, || {
+    let due = stall.sample(INTERVAL, false, || {
         sampled = true;
         Ok(Sample::default())
     });
     assert!(sampled);
-    assert!(matches!(due, StallCheck::Expired));
+    assert!(matches!(due, StallCheck::Expired(STALL)));
 }
 
 #[test]
-fn a_zero_stall_still_takes_a_sample() {
-    let error = shell("exec sleep 30")
-        .start("fixture shell", liveness_mode(Duration::ZERO, CEILING))
-        .unwrap_err();
-    assert_clock(&error, Clock::Stall, Duration::ZERO, true);
-}
-
-#[test]
-fn group_sampling_recovers_from_consecutive_permission_denials() {
-    let test = "spawn::tests::group_sampling_recovers_from_consecutive_permission_denials";
+fn failed_samples_renew_the_window_and_warn_once_on_the_second_failure() {
+    let test = "spawn::tests::failed_samples_renew_the_window_and_warn_once_on_the_second_failure";
     if std::env::var("CM_TEST_ISOLATED_SIGNAL").as_deref() != Ok(test) {
         let out = isolated(test, "exec @ARGV or die $!");
         let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.matches("process group sampling failed").count(),
+            2,
+            "{stderr}"
+        );
+        assert!(!stderr.contains("transient"), "{stderr}");
         assert!(
-            !stderr.contains("process group sampling failed"),
+            stderr.contains("persistent 2") && stderr.contains("intermittent 4"),
             "{stderr}"
         );
         return;
     }
+
     std::thread::scope(|scope| {
-        for successful in [0, 1] {
+        for (case, failures) in [
+            ("persistent", &[][..]),
+            ("transient", &[3][..]),
+            ("intermittent", &[1, 4][..]),
+        ] {
             scope.spawn(move || {
                 let tree = Tree::new();
                 let mut child = tree.started("touch ready; exec sleep 30");
@@ -536,103 +514,36 @@ fn group_sampling_recovers_from_consecutive_permission_denials() {
                     "fixture shell",
                     Class::Probe,
                     Timing {
-                        stall: STALL,
+                        stall: Some(STALL),
                         ceiling: CEILING,
-                        sample_every: INTERVAL,
+                        sample_every: Duration::from_millis(200),
                     },
                     None,
                     began,
                     |group| {
                         calls += 1;
-                        if (successful + 1..=successful + 3).contains(&calls) {
-                            Err(io::Error::from_raw_os_error(libc::EACCES))
+                        if failures.is_empty() {
+                            Err(io::Error::other(format!("{case} {calls}")))
+                        } else if failures.contains(&calls) {
+                            Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("{case} {calls}"),
+                            ))
                         } else {
-                            Sample::group(group, Detail::Counters)
+                            Sample::group(group)
                         }
                     },
                 )
                 .unwrap_err();
-                assert!(calls > successful + 3);
-                check_elapsed(began, STALL);
-                assert_clock(&error, Clock::Stall, STALL, true);
-            });
-        }
-    });
-}
-
-#[test]
-fn sampling_failure_warns_once_and_preserves_the_ceiling_and_last_good_sample() {
-    let test =
-        "spawn::tests::sampling_failure_warns_once_and_preserves_the_ceiling_and_last_good_sample";
-    let cases = [
-        ("unavailable", io::ErrorKind::NotFound, 0, CEILING),
-        ("failed read", io::ErrorKind::Other, 1, CEILING),
-        (
-            "persistent denial",
-            io::ErrorKind::PermissionDenied,
-            1,
-            CEILING,
-        ),
-        (
-            "denial at ceiling",
-            io::ErrorKind::PermissionDenied,
-            0,
-            Duration::from_millis(200),
-        ),
-    ];
-    if std::env::var("CM_TEST_ISOLATED_SIGNAL").as_deref() != Ok(test) {
-        let out = isolated(test, "exec @ARGV or die $!");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let warnings: Vec<_> = stderr
-            .lines()
-            .filter(|line| line.contains("process group sampling failed"))
-            .collect();
-        assert_eq!(warnings.len(), cases.len(), "{stderr}");
-        for (case, ..) in cases {
-            assert_eq!(
-                warnings.iter().filter(|line| line.contains(case)).count(),
-                1,
-                "{stderr}"
-            );
-        }
-        return;
-    }
-
-    std::thread::scope(|scope| {
-        for (case, kind, successful, ceiling) in cases {
-            scope.spawn(move || {
-                let tree = Tree::new();
-                let mut child = tree.started("touch ready; exec sleep 30");
-                let began = Instant::now();
-                let mut calls = 0;
-                let error = run(
-                    &mut child,
-                    "fixture shell",
-                    Class::Probe,
-                    Timing {
-                        stall: STALL,
-                        ceiling,
-                        sample_every: INTERVAL,
-                    },
-                    None,
-                    began,
-                    |_| {
-                        calls += 1;
-                        if calls <= successful {
-                            Ok(Sample::default())
-                        } else {
-                            Err(io::Error::new(kind, case))
-                        }
-                    },
-                )
-                .unwrap_err();
-                if kind == io::ErrorKind::PermissionDenied {
-                    assert!(calls > successful + 1);
+                assert!(calls > 5);
+                if failures.is_empty() {
+                    check_elapsed(began, CEILING);
+                    assert_clock(&error, Clock::Ceiling(CEILING), false);
                 } else {
-                    assert_eq!(calls, successful + 1);
+                    assert_clock(&error, Clock::Stall(STALL), true);
+                    let last_failure = Duration::from_millis(200 * (failures.last().unwrap() - 1));
+                    assert!(began.elapsed() >= last_failure + STALL + GRACE);
                 }
-                check_elapsed(began, ceiling);
-                assert_clock(&error, Clock::Ceiling, ceiling, successful != 0);
                 assert_eq!(peek(&child).unwrap_err().raw_os_error(), Some(libc::ECHILD));
             });
         }
@@ -672,7 +583,7 @@ fn zero_starts_and_reaps_even_a_child_ready_to_exit() {
             }),
             None,
             start,
-            |group| Sample::group(group, Detail::Counters),
+            Sample::group,
         )
         .unwrap_err();
         check_elapsed(start, Duration::ZERO);
@@ -718,7 +629,7 @@ fn a_grandchild_holding_a_pipe_delays_completion_past_the_bound() {
                     )
                     .unwrap_err();
                 check_elapsed(start, SHORT);
-                assert_clock(&error, Clock::Ceiling, SHORT, true);
+                assert_clock(&error, Clock::Ceiling(SHORT), true);
                 check_timeout(error, SHORT, Some(code));
                 assert!(!alive(&tree.grandchild()), "{script}");
             });
@@ -1106,7 +1017,7 @@ fn a_timeout_is_a_tool_error() {
         .start(
             shown,
             Mode::Run {
-                class: Class::Network,
+                class: Class::Push,
                 shorter: Shorter {
                     ceiling: Some(SHORT),
                     ..Shorter::default()
@@ -1118,9 +1029,11 @@ fn a_timeout_is_a_tool_error() {
     assert!(matches!(&error, Failure::TimedOut { stderr, .. }
         if String::from_utf8_lossy(stderr).contains(url)));
     let error = Error::from(error);
-    assert!(matches!(&error, Error::Tool { command, why }
-        if command == shown && why.contains("ceiling of 1s (Network)")
-            && why.contains("last sample saw")));
+    assert!(
+        matches!(&error, Error::Tool { command, why }
+        if command == shown && why.starts_with("timed out after 1s (Network); child exit not seen at the deadline")),
+        "{error:?}"
+    );
     assert!(!error.to_string().contains("example-password"));
 }
 

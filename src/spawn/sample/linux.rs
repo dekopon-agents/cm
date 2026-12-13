@@ -2,10 +2,10 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use super::{Counters, Detail, Sample, in_group, member_read_failed};
+use super::{Counters, Sample, in_group, member_read_failed};
 
-pub(super) fn group(group: libc::pid_t, detail: Detail) -> io::Result<Sample> {
-    read_group(group, |pid, dir| member(pid, dir, detail))
+pub(super) fn group(group: libc::pid_t) -> io::Result<Sample> {
+    read_group(group, member)
 }
 
 fn read_group(
@@ -40,11 +40,7 @@ fn read_group(
     Ok(sample)
 }
 
-fn member(
-    pid: libc::pid_t,
-    dir: &Path,
-    detail: Detail,
-) -> io::Result<(libc::pid_t, u64, Counters)> {
+fn member(pid: libc::pid_t, dir: &Path) -> io::Result<(libc::pid_t, u64, Counters)> {
     let mut stat = read_stat(dir)?;
     let mut counters = Counters::default();
     if !stat.exited {
@@ -62,14 +58,13 @@ fn member(
         }
     }
     counters.cpu_ns = cpu_time(pid)?;
-    counters.runnable = detail == Detail::Scheduling && stat.runnable;
     Ok((stat.group, stat.start, counters))
 }
 
 #[allow(unsafe_code, reason = "read a process CPU clock with POSIX clock APIs")]
 fn cpu_time(pid: libc::pid_t) -> io::Result<u128> {
-    // Clock time has finer resolution than /proc/pid/stat ticks, even for
-    // a shortened stall window that closes before a whole tick can elapse.
+    // The 5% threshold is 12.5 ms in a 250 ms sample. Whole /proc ticks
+    // would round some quieter processes up past that threshold.
     let mut clock = 0;
     let mut time = libc::timespec {
         tv_sec: 0,
@@ -90,7 +85,6 @@ struct Stat {
     group: libc::pid_t,
     start: u64,
     exited: bool,
-    runnable: bool,
 }
 
 fn read_stat(dir: &Path) -> io::Result<Stat> {
@@ -110,7 +104,6 @@ fn read_stat(dir: &Path) -> io::Result<Stat> {
         group,
         start,
         exited: matches!(state, "Z" | "X" | "x"),
-        runnable: state == "R",
     })
 }
 
@@ -203,11 +196,11 @@ mod tests {
         let mut reply = [0];
         socket.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"r");
-        let before = Sample::group(child.id() as libc::pid_t, Detail::Counters).unwrap();
+        let before = Sample::group(child.id() as libc::pid_t).unwrap();
         socket.write_all(b"x").unwrap();
         socket.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"x");
-        let after = Sample::group(child.id() as libc::pid_t, Detail::Counters).unwrap();
+        let after = Sample::group(child.id() as libc::pid_t).unwrap();
         drop(socket);
         assert!(child.wait().unwrap().success());
 
