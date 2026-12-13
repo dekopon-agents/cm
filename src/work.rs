@@ -996,15 +996,17 @@ async fn take(
     let before_claim = |error: &Error| {
         setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
     };
-    let pending = match existing {
+    let pending_checkout = match existing {
         Some(dir) => worktree::ready(dir, &args.reap, worker).inspect_err(before_claim)?,
         None => manual && clone.is_some(),
     };
-    // A printed retry can arrive while the creator is still awaiting a reply.
-    let _retry_lock = existing
-        .filter(|_| manual && pending && fresh.is_none())
+    // Both a printed retry and a hand claim can reach a pending clone while
+    // its creator can still discard it. Lock before sending a start or claim.
+    let _pending_lock = existing
+        .filter(|_| pending_checkout && fresh.is_none() && !matches!(mode, Take::LoopWorker))
         .map(worktree::lock_pending)
         .transpose()?;
+    let pending = worker && pending_checkout;
     let main_tip = || {
         existing
             .map(crate::git::main_tip)

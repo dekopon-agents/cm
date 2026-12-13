@@ -1377,6 +1377,17 @@ fn overlapping_retries_cannot_claim_a_clone_still_subject_to_cleanup() {
             .env("CM_PATIENCE_SECONDS", "0")
             .output()
             .unwrap();
+        let start = &api.requests()[0];
+        let dir = op.clone_of(start);
+        let hand = op
+            .cmd(&other)
+            .args(["claim", "--lane", "lane-a", "--launch"])
+            .arg(start.json()["launch"].as_str().unwrap())
+            .args(["--card", "card-1", "--worktree"])
+            .arg(&dir)
+            .env("CM_PATIENCE_SECONDS", "0")
+            .output()
+            .unwrap();
         finish.send(()).unwrap();
         let idle = child.wait_with_output().unwrap();
         assert!(idle.status.success(), "{:?}", text(&idle));
@@ -1384,12 +1395,14 @@ fn overlapping_retries_cannot_claim_a_clone_still_subject_to_cleanup() {
             other.requests().is_empty(),
             "retry dispatched before cleanup"
         );
-        assert!(
-            !out.status.success() && text(&out).1.contains("in use"),
-            "{:?}",
-            text(&out)
-        );
-        assert!(!op.clone_of(&api.requests()[0]).exists());
+        for refused in [out, hand] {
+            assert!(
+                !refused.status.success() && text(&refused).1.contains("in use"),
+                "{:?}",
+                text(&refused)
+            );
+        }
+        assert!(!dir.exists());
         let out = op.retry(&work_api(op.claim()), &retry);
         assert!(out.status.success(), "{:?}", text(&out));
     }

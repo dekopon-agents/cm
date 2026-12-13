@@ -213,12 +213,13 @@ pub fn waiting(dir: &Path) -> Result<(), Error> {
 }
 
 /// Before anything is claimed: the worktree is a checkout's top, no report is waiting to
-/// be sent, and every reap path meets the rules.
+/// be sent, and every reap path meets the rules. Report a pending checkout even
+/// for a hand claim. Only a worker defers reap checks until it populates it.
 pub fn ready(dir: &Path, reap: &[String], worker: bool) -> Result<bool, Error> {
     crate::git::top(dir)?;
     waiting(dir)?;
-    let pending = worker && pending_checkout(dir)?;
-    if !pending {
+    let pending = pending_checkout(dir)?;
+    if !worker || !pending {
         reap.iter().try_for_each(|path| reapable(dir, path))?;
     }
     Ok(pending)
