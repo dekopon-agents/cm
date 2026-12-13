@@ -120,20 +120,21 @@ pub(super) async fn run(
                 }
             }
         }
-        let mut printed = BTreeSet::new();
+        let mut setup_holds = BTreeSet::new();
         let pass = Pass {
             config: config.as_ref(),
             notices: &mut notices,
+            weekly_holds: BTreeSet::new(),
             targets: &mut targets,
             interrupt: &mut interrupt,
             setups: &mut setups,
             history: &mut history,
-            printed: &mut printed,
+            setup_holds: &mut setup_holds,
             began: pass_time,
             every,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
-        setups.print_holds(&mut printed);
+        setups.print_holds(&mut setup_holds);
         drop(timer);
         if interrupt.wait(every.saturating_sub(began.elapsed())).await {
             break;
@@ -145,11 +146,12 @@ pub(super) async fn run(
 pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
+    weekly_holds: BTreeSet<String>,
     targets: &'a mut Targets,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
     history: &'a mut History,
-    printed: &'a mut BTreeSet<String>,
+    setup_holds: &'a mut BTreeSet<String>,
     began: SystemTime,
     every: Duration,
 }
@@ -214,7 +216,14 @@ impl Pass<'_> {
     fn refresh_outcomes(&mut self) {
         self.history.refresh();
         self.setups.refresh(self.history, self.every);
-        self.setups.print_holds(self.printed);
+        self.setups.print_holds(self.setup_holds);
+        // Ship reports failures per launch, outside print_holds.
+        if !matches!(
+            self.setups.starts(self.history, SHIP, self.began),
+            Starts::Open
+        ) {
+            self.setup_holds.insert(SHIP.to_owned());
+        }
     }
 
     fn refresh_starts(&mut self, lane: &str) -> Starts {
@@ -285,6 +294,11 @@ impl Pass<'_> {
         if self.interrupted().await {
             return Ok(());
         }
+        // A retry can succeed after this pass has already held the lane.
+        let lanes = lanes.iter().filter(|row| {
+            !self.weekly_holds.contains(&row.lane)
+                && !self.setup_holds.contains(&row.lane.to_ascii_lowercase())
+        });
         super::stalls(
             ctx,
             epoch,
@@ -336,6 +350,7 @@ impl Pass<'_> {
                     .history
                     .skip_ships(&history, &row.claimable, self.began)
             {
+                self.setup_holds.insert(SHIP.to_owned());
                 continue;
             }
             if matches!(
@@ -584,6 +599,7 @@ impl Pass<'_> {
         // A later lane may be the first to encounter an account's weekly hold.
         for (lane, account) in waiting {
             if let Some(detail) = gauges.get(&account).and_then(Gate::hold) {
+                self.weekly_holds.insert(lane.to_owned());
                 self.notices.weekly(lane, account, detail);
             }
         }
