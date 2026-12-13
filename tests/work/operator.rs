@@ -830,6 +830,145 @@ printf '{"ask":"Written by Codex"}\n' > "$output"
     }
 }
 
+const REFUSAL: &str = r#"{ "type":"turn.failed", "error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy. See details."} }"#;
+
+/// Run a configured Codex stand-in, checking the command and packet on every invocation.
+fn codex_runs(op: &Operator, script: &str) -> (PathBuf, Request, usize) {
+    op.settings(r#"["codex","exec","--json","--model","{model}","-"]"#);
+    tool(
+        &op.path("bin"),
+        "codex",
+        &format!(
+            r#"set -eu
+test "$*" = "exec --output-last-message .cm/result.json --output-schema .cm/result.schema.json --json --model test-model -"
+test "$(cat)" = "Do the work."
+refusal='{REFUSAL}'
+echo run >> .cm/runs
+run=$(wc -l < .cm/runs)
+test "$run" -le 2
+{script}
+exit 1"#
+        ),
+    );
+    let api = work_api(op.claim());
+    let out = op.work(&api).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let [start, claim, report]: [Request; 3] = api.requests().try_into().unwrap();
+    assert!(start.path.ends_with("/starts"));
+    assert!(claim.path.ends_with("/claims"));
+    let work = op.clone_of(&start);
+    let runs = std::fs::read_to_string(work.join(".cm/runs"))
+        .unwrap()
+        .lines()
+        .count();
+    let spend = records(&op.tokens);
+    assert_eq!(spend.len(), runs);
+    assert!(spend.iter().all(|r| r["launch"] == start.json()["launch"]));
+    (work, report, runs)
+}
+
+#[test]
+fn codex_refusal_retries_in_place_only_without_a_valid_result() {
+    for (expected, finish) in [
+        (2, r#"echo '{"type":"turn.completed"}'; exit 0"#),
+        (1, r#"echo "$refusal""#),
+        (2, r#"echo "$refusal""#),
+    ] {
+        let op = Operator::new(false, FILES);
+        forge(op.dir.path(), OPENS_ONE);
+        let (work, sent, runs) = codex_runs(
+            &op,
+            &format!(
+                r#"if test "$run" -eq 1; then echo retained > src.txt; fi
+if test "$run" -eq {expected}; then
+    test "$(cat src.txt)" = retained
+    echo '{{"summary":"Keep the edit"}}' > .cm/result.json
+    {finish}
+else
+    echo "$refusal"
+fi"#
+            ),
+        );
+        assert_eq!(runs, expected);
+        assert!(sent.path.ends_with("/claim-operator/result"));
+        let body = sent.json();
+        let head = body["revision"]["head"].as_str().unwrap();
+        assert_eq!(sh(&work, &["show", &format!("{head}:src.txt")]), "retained");
+    }
+}
+
+#[test]
+fn two_codex_refusals_ask_once_with_the_last_raw_line() {
+    let op = Operator::new(false, FILES);
+    let (work, sent, runs) = codex_runs(
+        &op,
+        r#"
+if test "$run" -eq 1; then
+    echo incomplete > .cm/result.json
+    echo "$refusal" | sed 's/details/first/'
+else
+    printf '%s' "$refusal"
+fi"#,
+    );
+    assert_eq!(runs, 2);
+    assert!(sent.path.ends_with("/claim-operator/asks"));
+    let body = sent.json();
+    let reason = body["reason"].as_str().unwrap();
+    for fact in [
+        "provider refused twice",
+        "codex-exec",
+        "test-model",
+        work.canonicalize().unwrap().to_str().unwrap(),
+        "Only Xavier may release, change or drop the card",
+        REFUSAL,
+    ] {
+        assert!(reason.contains(fact), "{reason}");
+    }
+}
+
+#[test]
+fn a_codex_refusal_event_from_another_harness_releases() {
+    let op = Operator::new(false, FILES);
+    let profile = op.claude();
+    op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+    tool(
+        &op.path("bin"),
+        "harness",
+        &format!("echo '{REFUSAL}'\nexit 1"),
+    );
+    let api = work_api(op.claim());
+    let out = op.work(&api).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(records(&op.tokens).len(), 1);
+    assert!(api.requests()[2].path.ends_with("/claim-operator/release"));
+}
+
+#[test]
+fn only_the_final_codex_refusal_counts_on_either_run() {
+    for expected in [2, 1] {
+        let op = Operator::new(false, FILES);
+        let (_, sent, runs) = codex_runs(
+            &op,
+            &format!(
+                r#"echo "$refusal"
+if test "$run" -eq {expected}; then
+    echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"Invalid prompt: your prompt was flagged as potentially violating our usage policy"}}}}'
+    echo '{{"type":"item.completed","item":{{"type":"command_execution","aggregated_output":"Invalid prompt: your prompt was flagged as potentially violating our usage policy"}}}}'
+    printf '%s' '{{"type":"turn.failed","error":{{"message":"another failure"}}}}'
+fi"#
+            ),
+        );
+        assert_eq!(runs, expected);
+        assert!(sent.path.ends_with("/claim-operator/release"));
+        assert!(
+            sent.json()["reason"]
+                .as_str()
+                .unwrap()
+                .contains("command failed")
+        );
+    }
+}
+
 #[test]
 fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() {
     let op = Operator::new(false, FILES);
