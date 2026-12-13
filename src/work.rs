@@ -17,6 +17,7 @@ use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::plan::{Remedy, Verdict, call, with};
+use crate::setup::{self, Outcome as Setup, Stage};
 use crate::telemetry::{self, Launch, Span};
 use crate::worktree::{self, ClaimFile, Place};
 use types::{CardKind, RecipeKind};
@@ -174,7 +175,7 @@ pub(crate) enum Report {
         files: Vec<Adopted>,
     },
     Release {
-        body: types::Closing,
+        body: types::ReleaseBody,
     },
     Ask {
         body: types::Closing,
@@ -186,6 +187,26 @@ impl Report {
         Self::SubmitResult {
             body,
             files: Vec::new(),
+        }
+    }
+
+    pub(crate) fn release(types::Closing { reason, usage }: types::Closing) -> Self {
+        Self::Release {
+            body: types::ReleaseBody {
+                reason,
+                usage,
+                setup: None,
+            },
+        }
+    }
+
+    fn setup_release(reason: String) -> Self {
+        Self::Release {
+            body: types::ReleaseBody {
+                reason,
+                usage: None,
+                setup: Some(true),
+            },
         }
     }
 
@@ -470,7 +491,7 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 }
 
 pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
-    take(ctx, &args, None, Error::retried)
+    take(ctx, &args, None, None, Error::retried)
         .await?
         .show(ctx, &args.lane)
 }
@@ -593,6 +614,7 @@ impl ClaimRequest<'_> {
         dir: &Path,
         reap: &[String],
         origins: &CloneOrigins,
+        status: Option<&Path>,
     ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
         let (reply, fallback_tip) = match self.send(None).await {
             Err(Error::Refused(types::Problem::Plain(problem)))
@@ -604,8 +626,11 @@ impl ClaimRequest<'_> {
                     self.launch,
                     types::Problem::Plain(problem)
                 );
-                crate::git::clone_into(dir, &origins.fallback)?;
-                let main = ready_tip(dir, reap)?;
+                let main = crate::git::clone_into(dir, &origins.fallback)
+                    .and_then(|()| ready_tip(dir, reap))
+                    .inspect_err(|error| {
+                        setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
+                    })?;
                 (self.send(Some(main.to_string())).await?, Some(main))
             }
             reply => (reply?, None),
@@ -647,6 +672,7 @@ impl ClaimRequest<'_> {
             Ok(main) => Ok((reply, Some(main))),
             Err((error, cloned)) => {
                 eprintln!("cm: claim {}: {error}", claimed.claim);
+                setup::publish(status, &Setup::failed(Stage::AfterClaim, &error));
                 let held = Held::Bare {
                     epoch: self.epoch.clone(),
                     lane: self.lane.clone(),
@@ -657,7 +683,7 @@ impl ClaimRequest<'_> {
                     launch: self.launch,
                     card: &claimed.card,
                 };
-                stopped(&held, error, None, Some(site)).await
+                stopped(&held, error, Stop::Setup(site)).await
             }
         }
     }
@@ -730,12 +756,15 @@ async fn take(
     ctx: &Ctx,
     args: &ClaimArgs,
     origins: Option<&CloneOrigins>,
+    status: Option<&Path>,
     kept: fn(&Error) -> bool,
 ) -> Result<Taken, Error> {
     let epoch = ctx.epoch()?;
     let clone = args.worktree.as_deref().zip(origins);
     let tip = match (&args.worktree, clone) {
-        (Some(dir), None) => Some(ready_tip(dir, &args.reap)?),
+        (Some(dir), None) => Some(ready_tip(dir, &args.reap).inspect_err(|error| {
+            setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
+        })?),
         _ => None,
     };
     let account = telemetry::account();
@@ -785,7 +814,11 @@ async fn take(
         account: account.as_deref(),
     };
     let acquired = match clone {
-        Some((dir, origins)) => request.claim_then_clone(dir, &args.reap, origins).await,
+        Some((dir, origins)) => {
+            request
+                .claim_then_clone(dir, &args.reap, origins, status)
+                .await
+        }
         None => {
             let base = tip
                 .as_ref()
@@ -851,20 +884,40 @@ async fn take(
             let text = std::fs::read_to_string(&held).map_err(|e| Error::io(&held, e))?;
             handed(&text, hash, &held.display().to_string())?;
         }
-        let set_up: Result<(), Error> = (|| {
+        let verify: Result<(), Error> = (|| {
             if !laid {
                 handed(packet, hash, "the claim's packet")?;
             }
             if args.direct && file.card_kind == CardKind::Work {
                 direct_grant(dir, &file, &main)?;
             }
-            if !laid {
-                worktree::check_out(dir, &file)?;
-                worktree::lay_out(dir, &file, packet)?;
-            }
             Ok(())
         })();
-        if let Err(error) = set_up {
+        let prepared = verify.map_err(Preparation::Verify).and_then(|()| {
+            if laid {
+                return Ok(());
+            }
+            worktree::check_out(dir, &file)
+                .and_then(|()| worktree::lay_out(dir, &file, packet))
+                .map_err(Preparation::Setup)
+        });
+        if let Err(problem) = prepared {
+            let reason =
+                |error: &Error| format!("the worktree could not be set up for the claim: {error}");
+            let (error, report) = match problem {
+                Preparation::Verify(error) => {
+                    let report = Report::release(types::Closing {
+                        reason: reason(&error),
+                        usage: None,
+                    });
+                    (error, report)
+                }
+                Preparation::Setup(error) => {
+                    setup::publish(status, &Setup::failed(Stage::AfterClaim, &error));
+                    let report = Report::setup_release(reason(&error));
+                    (error, report)
+                }
+            };
             eprintln!(
                 "cm: claim {} of launch {launch}: the worktree could not be set up, so it is given back: {error}",
                 claimed.claim
@@ -875,15 +928,17 @@ async fn take(
                 dir: dir.clone(),
                 file: Box::new(file),
             };
-            let body = types::Closing {
-                reason: format!("the worktree could not be set up for the claim: {error}"),
-                usage: None,
-            };
-            delivered(&held, Signer::Lane, Report::Release { body }, kept).await?;
+            delivered(&held, Signer::Lane, report, kept).await?;
             return Err(error);
         }
+        setup::publish(status, &Setup::Ready);
     }
     Ok(Taken { launch, reply })
+}
+
+enum Preparation {
+    Verify(Error),
+    Setup(Error),
 }
 
 /// The packet text cm holds for a claim must be the one the reply's `hash` names, the
@@ -1501,7 +1556,7 @@ pub async fn close(ctx: &Ctx, closing: Closing) -> Result<(), Error> {
     };
     let (signer, report) = match signer {
         None => (Signer::Lane, Report::Ask { body }),
-        Some(signer) => (signer, Report::Release { body }),
+        Some(signer) => (signer, Report::release(body)),
     };
     ctx.answer(&deliver(&held, signer, report).await?)
 }
@@ -1607,6 +1662,9 @@ pub struct Worker {
     direct: bool,
     #[arg(long, hide = true, value_parser = CloneOrigins::parse)]
     clone_origins: Option<CloneOrigins>,
+    /// The runner's per-launch setup outcome file.
+    #[arg(long, hide = true)]
+    setup_status: Option<PathBuf>,
     /// The lane's harness, run in the worktree with the packet on its standard input. It
     /// leaves its result in `.cm/result.json`, as `.cm/result.schema.json` describes it.
     #[arg(last = true, required = true)]
@@ -1634,7 +1692,14 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         reap: worker.reap,
         direct: worker.direct,
     };
-    let taken = take(ctx, &claim, worker.clone_origins.as_ref(), Error::unfinal).await?;
+    let taken = take(
+        ctx,
+        &claim,
+        worker.clone_origins.as_ref(),
+        worker.setup_status.as_deref(),
+        Error::unfinal,
+    )
+    .await?;
     taken.show(ctx, &claim.lane)?;
     if !matches!(taken.reply, Some(types::ClaimReply::Claimed(_))) {
         return Ok(());
@@ -1681,7 +1746,7 @@ async fn report_worker(
         Err(error) => {
             trace.outcome("harness_error");
             let stop = Error::Input(format!("the worker's command did not run: {error}"));
-            return stopped(held, stop, None, None).await;
+            return stopped(held, stop, Stop::Work(None)).await;
         }
     };
     if let Some(usage) = &usage {
@@ -1711,9 +1776,7 @@ async fn report_worker(
                         .to_owned()
                 }
             };
-            Ok(Report::Release {
-                body: closing(format!("{ended}, and {problem}")),
-            })
+            Ok(Report::release(closing(format!("{ended}, and {problem}"))))
         }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
         Outcome::Submit { summary, adopt } => {
@@ -1732,7 +1795,7 @@ async fn report_worker(
     };
     match report {
         Ok(report) => ctx.answer(&delivered(held, Signer::Lane, report, Error::unfinal).await?),
-        Err(stop) => stopped(held, stop, usage, None).await,
+        Err(stop) => stopped(held, stop, Stop::Work(usage)).await,
     }
 }
 
@@ -1768,24 +1831,22 @@ async fn submitted(
     match ready {
         Ok(ready) => ctx.answer(&sent(held, ready, &args, Error::unfinal).await?),
         Err(Pushing::Stop(stop) | Pushing::Unsure { said: stop, .. }) => {
-            stopped(held, stop, usage, None).await
+            stopped(held, stop, Stop::Work(usage)).await
         }
     }
 }
 
-/// Step 9: `cm work` has no agent to hand Git to, so a stop before any report is sent gives
-/// the claim back with Git's words rather than holding the lease until it lapses.
-async fn stopped<T>(
-    held: &Held,
-    stop: Error,
-    usage: Option<types::Usage>,
-    site: Option<ReportSite<'_>>,
-) -> Result<T, Error> {
-    let report = Report::Release {
-        body: types::Closing {
-            reason: stop.to_string(),
-            usage,
-        },
+enum Stop<'a> {
+    Setup(ReportSite<'a>),
+    Work(Option<types::Usage>),
+}
+
+/// A stop that leaves no result gives back the claim with what stopped it.
+async fn stopped<T>(held: &Held, stop: Error, phase: Stop<'_>) -> Result<T, Error> {
+    let reason = stop.to_string();
+    let (report, site) = match phase {
+        Stop::Setup(site) => (Report::setup_release(reason), Some(site)),
+        Stop::Work(usage) => (Report::release(types::Closing { reason, usage }), None),
     };
     match site {
         Some(site) => delivered_in(held, Signer::Lane, report, Error::unfinal, site).await?,

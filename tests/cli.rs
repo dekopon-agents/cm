@@ -91,7 +91,7 @@ fn every_call_says_its_version_and_never_prints_the_token() {
         seen.header("authorization"),
         Some(format!("Bearer {}", secret.trim()).as_str())
     );
-    assert_eq!(seen.path, "/v1/epochs/demo/board");
+    assert_eq!(seen.path, "/v1/epochs/demo/board?setup=true");
     assert_eq!(stdout.lines().count(), 1);
     let board: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(board["forces"], 0);
@@ -101,6 +101,37 @@ fn cost_lines() -> serde_json::Value {
     let line =
         json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "unknown": 0});
     json!({"work": line, "gate": line, "preflight": line, "triage": line, "waste": line})
+}
+
+#[test]
+fn the_board_shows_the_lanes_setup_release_count() {
+    let api = StandIn::start(|req, _| {
+        assert_eq!(req.path, "/v1/epochs/demo/board?setup=true");
+        (
+            200,
+            json!({
+                "cards": [], "costs": cost_lines(), "forces": 0, "preflight_rejections": 0,
+                "lanes": [
+                    {"lane": "build", "paused": false, "setup_releases": 10},
+                    {"lane": "review", "paused": false, "setup_releases": 0},
+                    {"lane": "owner", "paused": false}
+                ]
+            })
+            .to_string(),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let out = cm(&api.url, dir.path(), &["--epoch", "demo", "board"]);
+    let (stdout, err) = text(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "build: 10 setup releases")
+    );
+    assert!(!stdout.contains("review:") && !stdout.contains("owner:"));
+    assert!(stdout.contains("0 paused"), "{stdout}");
 }
 
 #[test]
@@ -3784,7 +3815,7 @@ fn stale_references_and_opened_gates_are_shown() {
     let line = json!({"card": "card-1", "state": "planned", "lane": "lane-a", "waits_on": [], "stale": behind});
     let board = json!({"cards": [line], "lanes": [], "costs": cost_lines(), "forces": 0, "preflight_rejections": 0});
     let api = StandIn::start(move |req, _| match req.path.as_str() {
-        "/v1/epochs/demo/board" => (200, board.to_string()),
+        "/v1/epochs/demo/board?setup=true" => (200, board.to_string()),
         _ => (
             200,
             json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1",
@@ -4120,6 +4151,7 @@ fn a_setup_failures_release_reaps_nothing_and_says_nothing_untrue() {
             .path
             .ends_with("/claims/claim-1/release")
     );
+    assert_eq!(api.requests().last().unwrap().json()["setup"], true);
 }
 
 /// Case table 23, C5 (design L): a hand claim names the launch it made before it claims, so a

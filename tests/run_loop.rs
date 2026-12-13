@@ -9,6 +9,8 @@ mod gauges;
 mod repositories;
 #[path = "run_loop/reviews.rs"]
 mod reviews;
+#[path = "run_loop/setup.rs"]
+mod setup;
 #[path = "run_loop/trace.rs"]
 mod trace;
 
@@ -154,6 +156,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
             .env("CM_TOKEN_DIR", "tokens")
             .env("CM_PATIENCE_SECONDS", "3")
             .env("HOME", self.path("home"))
+            .env("XDG_STATE_HOME", self.path("state"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env("CODEX_HOME", self.path("codex"))
             .env_remove("GIT_DIR")
@@ -754,6 +757,7 @@ test ! -e private-commit || exit 2
                 .unwrap()
                 .contains("command failed")
         );
+        assert!(releases[0].json().get("setup").is_none());
         assert!(
             releases
                 .iter()

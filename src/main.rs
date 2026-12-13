@@ -17,6 +17,7 @@ mod id;
 mod lanes;
 mod plan;
 mod run;
+mod setup;
 mod spawn;
 mod strict;
 mod telemetry;

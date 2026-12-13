@@ -447,7 +447,7 @@
       },
       "Closing": {
         "additionalProperties": false,
-        "description": "An ask or a release: its reason, and `usage`, left out when the harness reported none,\nwhich the board counts apart and which grants nothing.",
+        "description": "An ask carries its reason and `usage`, left out when the harness reported none,\nwhich the board counts apart and which grants nothing.",
         "properties": {
           "reason": {
             "type": "string"
@@ -2024,6 +2024,11 @@
           },
           "paused": {
             "type": "boolean"
+          },
+          "setup_releases": {
+            "description": "Total setup releases on this lane. Only returned with `?setup=true`\nand while the epoch's event history is available.",
+            "format": "uint64",
+            "type": "integer"
           }
         },
         "required": [
@@ -3334,6 +3339,27 @@
           "hash"
         ],
         "title": "Registered",
+        "type": "object"
+      },
+      "ReleaseBody": {
+        "additionalProperties": false,
+        "description": "Give the claim back with a reason and any reported usage.",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "setup": {
+            "description": "Set true only if worktree setup failed before the harness started.\nThis spends no attempt. Omit for a normal release.",
+            "type": "boolean"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "ReleaseBody",
         "type": "object"
       },
       "RemedyWord": {
@@ -4711,6 +4737,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "setup",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -5525,7 +5561,7 @@
           "content": {
             "application/json; charset=utf-8": {
               "schema": {
-                "$ref": "#/components/schemas/Closing"
+                "$ref": "#/components/schemas/ReleaseBody"
               }
             }
           },
