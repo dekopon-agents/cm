@@ -34,7 +34,10 @@ impl Price {
     }
 
     fn cost(self, usage: &Counts) -> Option<f64> {
-        let fresh = usage.input_tokens.checked_sub(usage.cached_input_tokens)?;
+        let fresh = usage
+            .input_tokens
+            .checked_sub(usage.cached_input_tokens)?
+            .checked_sub(usage.cache_write_input_tokens)?;
         let cost = (fresh as f64 * self.input
             + usage.cached_input_tokens as f64 * self.cached_input
             + usage.cache_write_input_tokens as f64 * self.cache_write
@@ -55,6 +58,8 @@ pub(crate) struct Kit {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Run {
+    // Shared by the worker and recorder. Retries can reuse both launch and timestamp.
+    id: Id,
     epoch: Id,
     card: String,
     lane: Id,
@@ -63,14 +68,15 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    pub(crate) fn new(file: &ClaimFile, kit: Option<Kit>) -> Self {
-        Self {
+    pub(crate) fn new(file: &ClaimFile, kit: Option<Kit>) -> Result<Self, Error> {
+        Ok(Self {
+            id: Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?,
             epoch: file.epoch.clone(),
             card: file.card.clone(),
             lane: file.lane.clone(),
             launch: file.launch.clone(),
             kit,
-        }
+        })
     }
 
     pub(crate) fn prepare() -> Result<PathBuf, Error> {
@@ -109,7 +115,7 @@ impl Run {
             cost_usd,
         };
         // The operator may have rotated the directory since launch.
-        record.save(&Self::prepare()?)
+        record.save(&Self::prepare()?, &self.id)
     }
 }
 
@@ -166,10 +172,14 @@ fn directory() -> Result<PathBuf, Error> {
 }
 
 impl Record {
-    fn save(&self, dir: &Path) -> Result<(), Error> {
-        // A retry can reuse both launch and timestamp.
-        let id = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
-        setup::write(&dir.join(format!("{id}.json")), self)
+    fn save(&self, dir: &Path, id: &Id) -> Result<(), Error> {
+        let path = dir.join(format!("{id}.json"));
+        // The worker checks only after reaping the recorder. Even a recorder
+        // killed just after the atomic rename has already published its run.
+        if path.try_exists().map_err(|e| Error::io(&path, e))? {
+            return Ok(());
+        }
+        setup::write(&path, self)
     }
 }
 
@@ -305,7 +315,31 @@ mod tests {
             output_tokens: 0,
         };
         assert_eq!(price.cost(&counts), Some(0.));
+        counts.cache_write_input_tokens = 1;
+        assert_eq!(price.cost(&counts), None);
+        counts.cache_write_input_tokens = 0;
         counts.cached_input_tokens += 1;
+        assert_eq!(price.cost(&counts), None);
+    }
+
+    #[test]
+    fn codex_cache_writes_replace_the_input_rate() {
+        let price = Price {
+            input: 2.,
+            cached_input: 0.5,
+            cache_write: 3.,
+            output: 8.,
+        };
+        let mut counts = Counts {
+            input_tokens: 12_000_000,
+            cached_input_tokens: 4_000_000,
+            cache_write_input_tokens: 7_000_000,
+            output_tokens: 0,
+        };
+        assert_eq!(price.cost(&counts), Some(25.));
+        counts.input_tokens = 11_000_000;
+        assert_eq!(price.cost(&counts), Some(23.));
+        counts.cache_write_input_tokens = u64::MAX;
         assert_eq!(price.cost(&counts), None);
     }
 
@@ -318,7 +352,7 @@ mod tests {
             for cost in [1.25, 2.5] {
                 let barrier = &barrier;
                 scope.spawn(move || {
-                    let record = Record {
+                    let mut record = Record {
                         epoch: "demo".parse().unwrap(),
                         card: "one".into(),
                         lane: "test".parse().unwrap(),
@@ -335,8 +369,12 @@ mod tests {
                         }),
                         cost_usd: Some(cost),
                     };
+                    let id = Id::random().unwrap();
                     barrier.wait();
-                    record.save(dir).unwrap();
+                    record.save(dir, &id).unwrap();
+                    // A fallback with less information preserves the original.
+                    record.cost_usd = None;
+                    record.save(dir, &id).unwrap();
                 });
             }
         });

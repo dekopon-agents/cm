@@ -356,6 +356,11 @@ sleep 30 & wait
         body["usage"],
         json!({"input_tokens": 21, "cached_input_tokens": 8, "output_tokens": 4})
     );
+    let [record]: [Value; 1] = records(&tokens).try_into().unwrap();
+    assert_eq!(
+        record["usage"],
+        json!({"input_tokens":21,"cached_input_tokens":8,"cache_write_input_tokens":0,"output_tokens":4})
+    );
     let reason = body["reason"].as_str().unwrap();
     assert!(reason.starts_with("the claim's lease had ten minutes left, so cm killed the worker's command, and the worker left no result"), "{reason}");
     assert!(

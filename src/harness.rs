@@ -76,7 +76,7 @@ pub fn ran(
             trace.harness_child(&mut command, args, launch);
         }
     }
-    let mut child = command.current_dir(dir).supervised(program, Some(spend))?;
+    let mut child = command.current_dir(dir).supervised(program, Some(&spend))?;
     if let Some(mut stdin) = child.take_stdin() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&packet);
@@ -98,28 +98,32 @@ pub fn ran(
         }
     });
     let mut lines = Lines::default();
-    let mut cut = false;
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
-    let (ran, drain_end) = child.wait(program, cutoff, DRAIN, |event| match event {
-        HarnessOutput::Cutoff => cut = true,
-        HarnessOutput::Bytes(bytes) => {
-            if let Err(cause) = pass.send(bytes.to_vec()) {
-                eprintln!("cm work: passing on the worker's stdout: {cause}");
-            }
-            if !cut {
-                lines.push(bytes);
-            }
+    let waited = child.wait(program, cutoff, DRAIN, |event| {
+        if let HarnessOutput::Bytes(bytes) = event
+            && let Err(cause) = pass.send(bytes.to_vec())
+        {
+            eprintln!("cm work: passing on the worker's stdout: {cause}");
         }
-    })?;
+        lines.observe(event);
+    });
     drop(pass);
+    // The independent reader normally publishes before wait returns. If it
+    // died, use the last usage that reached this worker, even on a wait error.
+    let last = lines.last();
+    let usage = last.as_ref().and_then(Meter::api);
+    if let Err(cause) = spend.finish(crate::tokens::now(), last) {
+        eprintln!("cm work: recording spend: {cause}");
+    }
+    let (ran, drain_end) = waited?;
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
     let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
-    Ok((ran, lines.last().and_then(|meter| meter.api())))
+    Ok((ran, usage))
 }
 
 pub(crate) fn record() -> Result<(), Error> {
     let mut lines = Lines::default();
-    let run = crate::spawn::relay(DRAIN, |bytes| lines.push(bytes))?;
+    let run = crate::spawn::relay(DRAIN, |event| lines.observe(event))?;
     if let Some((run, ended_at)) = run {
         run.finish(ended_at, lines.last())?;
     }
@@ -128,13 +132,21 @@ pub(crate) fn record() -> Result<(), Error> {
 
 #[derive(Default)]
 struct Lines {
+    cut: bool,
     line: Vec<u8>,
     long: bool,
     last: Option<Meter>,
 }
 
 impl Lines {
-    fn push(&mut self, bytes: &[u8]) {
+    fn observe(&mut self, event: HarnessOutput<'_>) {
+        let HarnessOutput::Bytes(bytes) = event else {
+            self.cut = true;
+            return;
+        };
+        if self.cut {
+            return;
+        }
         for part in bytes.split_inclusive(|b| *b == b'\n') {
             let needed = self.line.len() + part.len();
             self.long |= needed > LINE;

@@ -1877,7 +1877,7 @@ fn check_spend(op: &Operator, api: &StandIn, cost: &Value) {
 fn spend_uses_the_resolved_kit_and_the_last_usage_even_on_failure() {
     for (claude, priced, line, cost) in [
         (true, true, CLAUDE, json!(0.8921)),
-        (false, true, CODEX, json!(1.29)),
+        (false, true, CODEX, json!(1.27)),
         (false, false, CODEX, Value::Null),
         (false, true, "no usage", Value::Null),
     ] {
@@ -1946,7 +1946,7 @@ fn spend_uses_the_resolved_kit_and_the_last_usage_even_on_failure() {
 #[test]
 fn spend_survives_sigkill_of_work_before_or_immediately_after_usage() {
     use std::os::unix::process::ExitStatusExt;
-    for (line, cost) in [("", Value::Null), (CODEX, json!(1.29))] {
+    for (line, cost) in [("", Value::Null), (CODEX, json!(1.27))] {
         let op = Operator::new(false, FILES);
         op.settings_prefix(PRICES);
         let api = work_api(op.claim());
@@ -2013,4 +2013,101 @@ fn spend_never_borrows_the_kit_for_a_handwritten_command() {
     for field in ["harness", "model", "effort", "cost_usd"] {
         assert_eq!(record.get(field), Some(&Value::Null), "{field}: {record}");
     }
+}
+
+#[test]
+fn spend_ignores_a_header_without_a_launch_before_retry() {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let op = Operator::new(false, FILES);
+    let api = work_api(op.claim());
+    // Replay the control socket and empty stdout pipe left when work dies
+    // after sending the header but before it can spawn the command.
+    let (mut control, peer) = UnixStream::pair().unwrap();
+    let mut recorder = op
+        .cmd(&api)
+        .arg("record-spend")
+        .stderr(OwnedFd::from(peer))
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let header = json!({"id":"unstarted","epoch":"demo","card":"card-1",
+        "lane":"lane-a","launch":"retry","kit":null});
+    writeln!(control, "{header}").unwrap();
+    drop(control);
+    assert!(recorder.wait().unwrap().success());
+
+    op.settings_prefix(PRICES);
+    tool(&op.path("bin"), "harness", &format!("echo '{CODEX}'"));
+    let out = op
+        .work(&api)
+        .args(["--launch", "retry", "--worktree"])
+        .arg(&op.work)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    check_spend(&op, &api, &json!(1.27));
+}
+
+#[test]
+fn spend_survives_recorder_death_after_usage_is_echoed() {
+    let op = Operator::new(false, FILES);
+    op.settings_prefix(PRICES);
+    let api = work_api(op.claim());
+    tool(
+        &op.path("bin"),
+        "harness",
+        &format!(
+            r#"
+echo '{CODEX}'
+while [ ! -e .cm/exit ]; do sleep 0.03; done
+"#
+        ),
+    );
+    let log = op.path("stdout");
+    let mut worker = op
+        .work(&api)
+        .arg("--worktree")
+        .arg(&op.work)
+        .stdout(std::fs::File::create(&log).unwrap())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let echoed = wait_for(10, || {
+        std::fs::read_to_string(&log).unwrap().contains(CODEX)
+    });
+    let owner = worker.id().to_string();
+    let ps = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,args="])
+        .output()
+        .unwrap();
+    let processes = String::from_utf8_lossy(&ps.stdout);
+    let recorder = processes.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let pid = fields.next()?;
+        (fields.next()? == owner && fields.any(|arg| arg == "record-spend")).then_some(pid)
+    });
+    let killed = recorder.is_some_and(|pid| {
+        Command::new("kill")
+            .args(["-KILL", pid])
+            .status()
+            .unwrap()
+            .success()
+    });
+    if echoed {
+        std::fs::write(op.work.join(".cm/exit"), []).unwrap();
+    } else {
+        worker.kill().unwrap();
+    }
+    let out = worker.wait_with_output().unwrap();
+    assert!(echoed && killed && out.status.success(), "{:?}", text(&out));
+    let [record]: [Value; 1] = records(&op.tokens).try_into().unwrap();
+    assert_eq!(
+        record["usage"],
+        serde_json::from_str::<Value>(CODEX).unwrap()["usage"]
+    );
+    assert_eq!(record["launch"], api.requests()[0].json()["launch"]);
+    check_spend(&op, &api, &json!(1.27));
 }

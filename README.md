@@ -199,7 +199,9 @@ Each harness execution writes one JSON file under `$XDG_STATE_HOME/cm/spend`
 file. Resending a report adds none. Each record names the epoch, card, lane, launch,
 harness, model and effort, with the end time in Unix seconds, usage and `cost_usd`.
 An explicit command has no known kit. Missing values are `null`. A separate process
-reads the last complete usage line even if `cm work` is killed.
+reads the last complete usage line even if `cm work` is killed. If the reader dies,
+`cm work` saves the usage it received. At lease cutoff, both use the last usage
+before TERM and continue passing through the command's output during the grace period.
 
 Claude supplies `total_cost_usd` alongside usage. Codex needs `exec --json` and a
 `[prices]` entry in the runner's `settings.toml` for the exact model name. For example,
@@ -210,10 +212,11 @@ these illustrative rates are dollars per million tokens.
 "example-model" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
 ```
 
-The record keeps each harness's input count as printed. Codex includes cache hits in
-input, so cm subtracts those before applying the input rate. Cache hits, cache writes
-and output each use their own rate. Claude reports uncached input separately. Without
-usage or a price the cost stays unknown. Changing prices affects future launches only.
+The record keeps each harness's input count as printed. Codex includes both cache hits
+and cache writes in input. cm subtracts both before applying the input rate, then
+prices hits, writes and output at their own rates. If hits and writes together exceed
+input, the cost is unknown. Claude reports uncached input separately. Without usage
+or a price the cost stays unknown. Changing prices affects future launches only.
 
 ### Traces
 

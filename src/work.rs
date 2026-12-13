@@ -2243,15 +2243,17 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let account = telemetry::account();
     let launch = held.launch(account.as_deref());
     let trace = Span::new("cm.worker", Some(launch));
-    let ran = harness::ran(
-        dir,
-        &plan.command,
-        plan.profile_dir(),
-        lease_until,
-        spend,
-        &trace,
-        launch,
-    );
+    let ran = spend.and_then(|spend| {
+        harness::ran(
+            dir,
+            &plan.command,
+            plan.profile_dir(),
+            lease_until,
+            spend,
+            &trace,
+            launch,
+        )
+    });
     trace
         .result(report_worker(
             ctx,
