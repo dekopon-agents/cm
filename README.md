@@ -46,9 +46,9 @@ logs = "/path/to/logs"
 
 Use an absolute local path or a network address for each origin. The lane's `origin` is
 required. The optional `[repositories]` table uses case-insensitive repository names, with
-one entry per repository. With the table present, use Git's credential helpers or SSH keys
-for authentication. Mapped origins and lane fallbacks must omit inline credentials. The
-`worktrees` and `logs` directories can be relative to the runner's working directory.
+one entry per repository. The runner passes the table and fallback to each worker on
+standard input. The `worktrees` and `logs` directories can be relative to the runner's
+working directory.
 A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.

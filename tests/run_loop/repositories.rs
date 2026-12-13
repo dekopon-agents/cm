@@ -554,7 +554,8 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
 #[test]
 fn clone_and_fetch_diagnostics_omit_userinfo_from_logs_and_release_reports() {
     let mut leaks = Vec::new();
-    for during_fetch in [false, true] {
+    for case in ["rewrite", "fetch", "mapped", "kept"] {
+        let keep = matches!(case, "fetch" | "kept");
         let rig = Rig::new();
         let marker = "SYNTHETIC_USERINFO";
         let origin = rig.path("origin.git");
@@ -571,13 +572,17 @@ fn clone_and_fetch_diagnostics_omit_userinfo_from_logs_and_release_reports() {
                     reply("bug", "bug", Some(target("bug", "a/x")), None).to_string(),
                 );
             }
-            if during_fetch && req.path.ends_with("/release") {
+            if keep && req.path.ends_with("/release") {
+                if case == "kept" {
+                    return (401, problem("token_expired", "the token has expired"));
+                }
                 return (503, problem("store", "release is down"));
             }
             state.answer(req)
         });
         let url = format!("{}/remote.git", api.url);
-        let mut command = if during_fetch {
+        let mapped = url.replacen("://", &format!("://{marker}@"), 1);
+        let mut command = if case == "fetch" {
             let mut command = rig.git_wrapper(
                 &api,
                 r#"
@@ -598,14 +603,35 @@ done
                     format!("!f() {{ echo username={marker}; }}; f"),
                 );
             command
-        } else {
+        } else if case == "rewrite" {
             let mut command = rig.cmd(&api);
-            let rewritten = url.replacen("://", &format!("://{marker}@"), 1);
             command
                 .env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", format!("url.{rewritten}.insteadOf"))
+                .env("GIT_CONFIG_KEY_0", format!("url.{mapped}.insteadOf"))
                 .env("GIT_CONFIG_VALUE_0", &origin);
             command
+        } else {
+            settings(&rig, &format!("\"a/x\" = {mapped:?}"));
+            if keep {
+                // Git normally removes the destination after a 401. Leave a fresh
+                // directory so the worker can retain an unanswered release.
+                rig.git_wrapper(
+                    &api,
+                    r#"
+for arg; do
+    if [ "$arg" = clone ]; then
+        "$CM_TEST_REAL_GIT" "$@"
+        status=$?
+        for dest; do :; done
+        mkdir -p "$dest"
+        exit "$status"
+    fi
+done
+"#,
+                )
+            } else {
+                rig.cmd(&api)
+            }
         };
         command
             .env("LC_ALL", "C")
@@ -622,7 +648,7 @@ done
             "logs/build/{}.log",
             claim["launch"].as_str().unwrap()
         ));
-        let end = if during_fetch {
+        let end = if keep {
             "unsent: release got no final answer"
         } else {
             "is given back with what stopped it"
@@ -632,7 +658,13 @@ done
             log.contains(end).then_some(log)
         });
         let (stdout, stderr) = text(&runner.stop());
+        assert!(!requests(&api, "/remote.git/info/refs").is_empty());
         let reason = reason(release);
+        if matches!(case, "mapped" | "kept") {
+            assert_eq!(requests(&api, "/release").len(), 1);
+            let destination = format!("repository a/x from {url:?}");
+            assert!(reason.contains(&destination) && log.contains(&destination));
+        }
         let (_, host) = api.url.split_once("://").unwrap();
         for (site, text) in [("release", &reason), ("worker log", &log)] {
             assert!(text.contains("repository a/x"), "{site}: {text}");
@@ -640,12 +672,16 @@ done
             assert!(text.contains(host), "{site}: {text}");
         }
         let mut surfaces = vec![
-            ("release", reason),
+            ("release", release.json().to_string()),
             ("worker log", log),
+            (
+                "setup record",
+                fs::read_to_string(log_path.with_extension("setup.json")).unwrap(),
+            ),
             ("runner stdout", stdout),
             ("runner stderr", stderr),
         ];
-        if during_fetch {
+        if keep {
             let saved = fs::read_to_string(clone.join(".cm/unsent.json")).unwrap();
             let kept: Value = serde_json::from_str(&saved).unwrap();
             assert_eq!(kept["report"]["body"], release.json());
@@ -654,7 +690,7 @@ done
         leaks.extend(
             surfaces
                 .iter()
-                .filter_map(|(site, text)| text.contains(marker).then_some((during_fetch, *site))),
+                .filter_map(|(site, text)| text.contains(marker).then_some((case, *site))),
         );
         assert!(!clone.join("packet-seen").exists());
     }
@@ -748,60 +784,151 @@ fn invalid_repository_origins_and_duplicate_names_prevent_starts() {
 }
 
 #[test]
-fn repository_routing_refuses_inline_credentials_without_printing_them() {
-    for case in [
-        "unused-mapping",
-        "selected-mapping",
-        "fallback",
-        "duplicate",
-        "wrong-type",
+fn origin_userinfo_stays_out_of_worker_arguments() {
+    let rig = Rig::new();
+    let origin = rig.path("origin.git");
+    let marker = "SYNTHETIC_USERINFO";
+    let fallback = format!("http://user:{marker}@example.invalid/fallback.git");
+    // Exercise a transfer larger than the socket buffer.
+    let unused = format!("http://user@example.invalid/{}.git", "x".repeat(512 * 1024));
+    rig.settings(&format!(
+        "{}{}\n[repositories]\n\"a/x\" = {origin:?}\n\"a/y\" = {unused:?}",
+        default_harnesses(),
+        rig.lane_origin("build", Path::new(&fallback), "")
+    ));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!("ps -ww -p \"$PPID\" -o command= > worker-args\n{HARNESS}"),
+    );
+    let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            assert!(req.json().get("base").is_none());
+            return (
+                200,
+                reply("bug", "bug", Some(target("bug", "a/x")), None).to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    let (stdout, stderr) = text(&runner.stop());
+    let claim = requests(&api, "/claims")[0].json();
+    let clone = clone_path(&rig.path("trees/build"), &claim);
+    assert_eq!(
+        sh(&clone, &["remote", "get-url", "origin"]),
+        origin.to_str().unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(clone.join("packet-seen")).unwrap(),
+        "bug\n"
+    );
+    let args = fs::read_to_string(clone.join("worker-args")).unwrap();
+    assert!(args.contains(" work ") && args.contains(" --clone-origins "));
+    assert!(args.contains(claim["launch"].as_str().unwrap()));
+    for value in [
+        origin.to_str().unwrap(),
+        "example.invalid",
+        &fallback,
+        marker,
+    ] {
+        assert!(!args.contains(value), "origin in worker arguments");
+    }
+    assert!(!stdout.contains(marker) && !stderr.contains(marker));
+}
+
+#[test]
+fn a_worker_exiting_before_reading_origins_does_not_stop_the_loop() {
+    let rig = Rig::new();
+    settings(&rig, "");
+    // Clap rejects this card before the worker reads even a small, buffered input.
+    let api = rig.basic(vec![lane("build", &["bad/id"], 1, 0)]).serve();
+    let runner = rig.run(&api, "1");
+    let start = calls(&api, "/starts", 1)[0].json();
+    calls(&api, DEMAND, 2);
+    let (stdout, stderr) = text(&runner.stop());
+    let launch = start["launch"].as_str().unwrap();
+    let log = fs::read_to_string(rig.path(&format!("logs/build/{launch}.log"))).unwrap();
+    assert!(log.contains("not an id"), "{log}");
+    assert!(
+        stderr.lines().any(|line| line.contains(launch)
+            && line.contains("cm work")
+            && line.contains("before acknowledging clone origins")),
+        "{stderr}"
+    );
+    assert!(!stdout.contains(launch));
+    assert!(requests(&api, "/claims").is_empty());
+}
+
+#[test]
+fn incomplete_or_invalid_origins_get_no_acknowledgment_or_claim() {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let rig = Rig::new();
+    let api = rig.basic(Vec::new()).serve();
+    let marker = "SYNTHETIC_USERINFO";
+    for input in [
+        format!(r#"{{"fallback":"http://{marker}@example.invalid/x","repositories":"#),
+        format!(r#"{{"fallback":"/one","repositories":"http://{marker}@example.invalid/x"}}"#),
+    ] {
+        let (mut runner, worker) = UnixStream::pair().unwrap();
+        runner.write_all(input.as_bytes()).unwrap();
+        runner.shutdown(Shutdown::Write).unwrap();
+        let out = rig
+            .cmd(&api)
+            .args([
+                "work",
+                "--clone-origins",
+                "--worktree",
+                "tree",
+                "--lane",
+                "build",
+                "--launch",
+                "test",
+                "--card",
+                "bug",
+                "--",
+                "harness",
+            ])
+            .stdin(OwnedFd::from(worker))
+            .output()
+            .unwrap();
+        let (_, stderr) = text(&out);
+        assert!(!out.status.success());
+        assert!(stderr.contains("cannot read clone origins from stdin"));
+        assert!(!stderr.contains(marker));
+        assert_eq!(runner.read(&mut [0]).unwrap(), 0);
+        assert!(requests(&api, "/claims").is_empty());
+    }
+}
+
+#[test]
+fn settings_errors_do_not_quote_origin_values() {
+    let marker = "SYNTHETIC_USERINFO";
+    let url = format!("http://{marker}@example.invalid/remote.git");
+    for (settings, expected) in [
+        (
+            format!("[repositories]\n\"a/x\" = '/one'\n\"a/x\" = {url:?}"),
+            "duplicate key \"a/x\"",
+        ),
+        (
+            format!("repositories = {url:?}"),
+            "invalid type, expected a map",
+        ),
     ] {
         let rig = Rig::new();
-        let origin = rig.path("origin.git");
-        let marker = "SYNTHETIC_USERINFO";
-        let url = format!("http://{marker}@127.0.0.1:1/remote.git");
-        let (entries, lane_config, expected) = match case {
-            "unused-mapping" => (
-                format!("\"a/x\" = {origin:?}\n\"a/y\" = {url:?}"),
-                rig.lane_settings("build", ""),
-                "repositories entry \"a/y\": origin must not contain inline credentials",
-            ),
-            "selected-mapping" => (
-                format!("\"a/x\" = {url:?}"),
-                rig.lane_settings("build", ""),
-                "repositories entry \"a/x\": origin must not contain inline credentials",
-            ),
-            "fallback" => (
-                format!("\"a/x\" = {origin:?}"),
-                format!(
-                    "\n[lanes.build]\norigin = {url:?}\nworktrees = 'trees/build'\nlogs = 'logs/build'\n"
-                ),
-                "lane \"build\": origin must not contain inline credentials",
-            ),
-            "duplicate" => (
-                format!("\"a/x\" = {origin:?}\n\"a/x\" = {url:?}"),
-                rig.lane_settings("build", ""),
-                "duplicate key \"a/x\"",
-            ),
-            _ => (String::new(), String::new(), "invalid type, expected a map"),
-        };
-        if case == "wrong-type" {
-            rig.settings(&format!("repositories = {url:?}"));
-        } else {
-            rig.settings(&format!(
-                "{}{lane_config}\n[repositories]\n{entries}",
-                default_harnesses()
-            ));
-        }
+        rig.settings(&settings);
         let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
         let runner = rig.run(&api, "60");
-        calls(&api, EVENTS, 1);
+        calls(&api, "/health", 1);
         let (stdout, stderr) = text(&runner.stop());
-        assert!(!stdout.contains(marker), "{case}: {stdout}");
-        assert!(!stderr.contains(marker), "{case}: printed URL userinfo");
-        assert!(stderr.contains("settings.toml"), "{case}: {stderr}");
-        assert!(stderr.contains(expected), "{case}: {stderr}");
-        assert!(requests(&api, "/starts").is_empty(), "{case}");
-        assert!(!rig.path("logs").exists(), "{case}");
+        assert!(!stdout.contains(marker) && !stderr.contains(marker));
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(requests(&api, "/starts").is_empty());
     }
 }

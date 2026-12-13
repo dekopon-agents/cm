@@ -420,27 +420,12 @@ impl Settings {
                 ));
             }
             match origin.as_str() {
-                Some(origin) if has_inline_credentials(origin) => problems.push(format!(
-                    "repositories entry {repository:?}: origin must not contain inline credentials"
-                )),
                 Some(origin) if absolute_or_remote(origin) => {
                     origins.insert(key, origin.to_owned());
                 }
                 _ => problems.push(format!(
                     "repositories entry {repository:?}: origin must be an absolute path or a network address"
                 )),
-            }
-        }
-        // The worker receives the entire map and its fallback in its process arguments.
-        for (lane, settings) in &self.lanes {
-            if settings
-                .origin
-                .as_deref()
-                .is_some_and(has_inline_credentials)
-            {
-                problems.push(format!(
-                    "lane {lane:?}: origin must not contain inline credentials"
-                ));
             }
         }
         if problems.is_empty() {
@@ -754,21 +739,27 @@ impl<'a> Ready<'a> {
                 command.arg("--attempts-in").arg(path);
             }
         }
-        match self.repositories {
+        let input = match self.repositories {
             Some(repositories) => {
+                use std::os::fd::OwnedFd;
+                use std::os::unix::net::UnixStream;
+
+                let (sender, stdin) = UnixStream::pair().map_err(|e| Error::Tool {
+                    command: "cm work".to_owned(),
+                    why: format!("cannot open stdin for clone origins: {e}"),
+                })?;
+                command.arg("--clone-origins").stdin(OwnedFd::from(stdin));
                 let origins = CloneOrigins {
                     fallback: self.origin.to_owned(),
                     repositories: repositories.clone(),
                 };
-                let arg = serde_json::to_string(&origins).map_err(|e| {
-                    Error::Input(format!("could not pass clone origins to cm work: {e}"))
-                })?;
-                command.arg("--clone-origins").arg(arg);
+                Some((sender, origins))
             }
             None => {
-                command.current_dir(clone);
+                command.current_dir(clone).stdin(Stdio::null());
+                None
             }
-        }
+        };
         if let Some(note) = note {
             command.args(["--start-note", note]);
         }
@@ -791,7 +782,6 @@ impl<'a> Ready<'a> {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
-            .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr))
             .process_group(0);
@@ -813,6 +803,11 @@ impl<'a> Ready<'a> {
             command: "cm work".to_owned(),
             why: e.to_string(),
         })?;
+        // Close our copy of the worker's socket so an early exit is observable.
+        drop(command);
+        if let Some((sender, origins)) = input {
+            origins.send(sender)?;
+        }
         // The loop watches setup only. Dropping the handle leaves the worker running.
         Ok(Launch::Worker)
     }
@@ -825,30 +820,6 @@ fn absolute_or_remote(origin: &str) -> bool {
         || origin
             .split_once(':')
             .is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && !path.is_empty())
-}
-
-fn has_inline_credentials(origin: &str) -> bool {
-    let Some((scheme, rest)) = origin.split_once("://") else {
-        return false;
-    };
-    if scheme.contains('/') {
-        return false;
-    }
-    let scheme = scheme
-        .rsplit("::")
-        .next()
-        .unwrap_or(scheme)
-        .to_ascii_lowercase();
-    let rest = match scheme.as_str() {
-        "http" | "https" => rest.trim_start_matches('/'),
-        _ => rest,
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let Some((user, _)) = authority.rsplit_once('@') else {
-        return false;
-    };
-    // HTTP can use a token as the username alone. Git's SSH transports use a login name.
-    !matches!(scheme.as_str(), "ssh" | "git+ssh" | "ssh+git") || user.contains(':')
 }
 
 fn fill(arg: &str, kit: &types::KitRow) -> String {

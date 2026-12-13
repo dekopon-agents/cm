@@ -159,6 +159,16 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
     run_class(dir, args, Class::Local)
 }
 
+/// Git can echo an HTTP URL whose extra slashes made the transport reject it.
+/// Keep those slashes in the displayed prefix, outside the authority.
+pub(crate) fn authority_start<'a>(scheme: &str, rest: &'a str) -> &'a str {
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        rest.trim_start_matches('/')
+    } else {
+        rest
+    }
+}
+
 /// Git may print credentials supplied by a helper or an `insteadOf` rewrite, even
 /// if the origin cm gave it had none. Keep the rest of the diagnostic intact.
 pub(crate) fn stderr(out: &Output) -> String {
@@ -171,13 +181,7 @@ pub(crate) fn stderr(out: &Output) -> String {
             .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
             .next()
             .unwrap_or_default();
-        let rest = &text[separator + "://".len()..];
-        // Git can echo an HTTP URL whose extra slashes made the transport reject it.
-        let rest = if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            rest.trim_start_matches('/')
-        } else {
-            rest
-        };
+        let rest = authority_start(scheme, &text[separator + "://".len()..]);
         let authority = rest
             .split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
             .next()

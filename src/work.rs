@@ -6,7 +6,12 @@
 pub(crate) mod answer;
 
 use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -576,15 +581,68 @@ fn direct_grant(dir: &Path, file: &ClaimFile, main: &Oid) -> Result<(), Error> {
 }
 
 /// The runner's validated origins for this launch, passed to its own executable.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct CloneOrigins {
     pub(crate) fallback: String,
     pub(crate) repositories: BTreeMap<String, String>,
 }
 
 impl CloneOrigins {
-    fn parse(arg: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(arg)
+    // Stdin is a socket so the worker can confirm decoding before it claims.
+    // A successful write alone can leave all the bytes unread in the kernel.
+    const ACK: u8 = 1;
+
+    pub(crate) fn send(&self, mut socket: UnixStream) -> Result<(), Error> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|e| Error::Input(format!("cannot encode clone origins: {e}")))?;
+        // A stalled worker must not hold the loop indefinitely.
+        let timeout = Some(Duration::from_secs(30));
+        let mut ack = [0];
+        socket
+            .set_write_timeout(timeout)
+            .and_then(|()| socket.set_read_timeout(timeout))
+            .and_then(|()| socket.write_all(&bytes))
+            .and_then(|()| socket.shutdown(Shutdown::Write))
+            .and_then(|()| socket.read_exact(&mut ack))
+            .map_err(|e| {
+                use io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected, UnexpectedEof};
+                let why = match e.kind() {
+                    BrokenPipe | ConnectionReset | NotConnected | UnexpectedEof => {
+                        "exited or closed stdin before acknowledging clone origins"
+                    }
+                    _ => "could not complete the transfer of clone origins on stdin",
+                };
+                Error::Tool {
+                    command: "cm work".to_owned(),
+                    why: format!("{why}: {e}"),
+                }
+            })?;
+        if ack != [Self::ACK] {
+            return Err(Error::Tool {
+                command: "cm work".to_owned(),
+                why: "invalid acknowledgment of clone origins".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn receive() -> Result<Self, Error> {
+        let stdin = io::stdin();
+        let origins = serde_json::from_reader(stdin.lock()).map_err(|e| {
+            // A type error can quote a whole origin.
+            let why = if e.is_data() {
+                format!("invalid data at line {} column {}", e.line(), e.column())
+            } else {
+                e.to_string()
+            };
+            Error::Input(format!("cannot read clone origins from stdin: {why}"))
+        })?;
+        stdin
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(|fd| UnixStream::from(fd).write_all(&[Self::ACK]))
+            .map_err(|e| Error::Input(format!("cannot acknowledge clone origins: {e}")))?;
+        Ok(origins)
     }
 
     fn mapped(&self, target: &types::Target) -> Option<&str> {
@@ -1699,8 +1757,8 @@ pub struct Worker {
     /// Where the loop leaves its independent clones.
     #[arg(long = "attempts-in", hide = true)]
     attempt_roots: Vec<PathBuf>,
-    #[arg(long, hide = true, value_parser = CloneOrigins::parse)]
-    clone_origins: Option<CloneOrigins>,
+    #[arg(long, hide = true)]
+    clone_origins: bool,
     /// The runner's per-launch setup outcome file.
     #[arg(long, hide = true)]
     setup_status: Option<PathBuf>,
@@ -1731,15 +1789,20 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         reap: worker.reap,
         direct: worker.direct,
     };
+    let origins = worker
+        .clone_origins
+        .then(CloneOrigins::receive)
+        .transpose()?;
     let taken = take(
         ctx,
         &claim,
-        worker.clone_origins.as_ref(),
+        origins.as_ref(),
         worker.setup_status.as_deref(),
         &worker.attempt_roots,
         Error::unfinal,
     )
     .await?;
+    drop(origins);
     taken.show(ctx, &claim.lane)?;
     if !matches!(taken.reply, Some(types::ClaimReply::Claimed(_))) {
         return Ok(());

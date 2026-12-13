@@ -701,7 +701,10 @@ pub fn uncredentialed(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_owned();
     };
-    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let scheme = scheme.rsplit("::").next().unwrap_or(scheme);
+    let rest = crate::git::authority_start(scheme, rest);
+    let prefix = &url[..url.len() - rest.len()];
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
     let Some((user, host)) = authority.rsplit_once('@') else {
         return url.to_owned();
     };
@@ -709,7 +712,7 @@ pub fn uncredentialed(url: &str) -> String {
         true => format!("{}@", user.split(':').next().unwrap_or_default()),
         false => String::new(),
     };
-    format!("{scheme}://{kept}{host}{path}")
+    format!("{prefix}{kept}{host}{path}")
 }
 
 /// Where `origin` pushes: its one push URL as Git prints it, `insteadOf` applied, and that
@@ -1582,6 +1585,12 @@ mod tests {
             ("https://host/o/r.git", "https://host/o/r.git"),
             ("https://user:token@host/o/r.git", "https://host/o/r.git"),
             ("https://token@host/o/r.git", "https://host/o/r.git"),
+            (
+                "HTTP:////user@host/project.git",
+                "HTTP:////host/project.git",
+            ),
+            ("https:////u:p@host?x=@v", "https:////host?x=@v"),
+            ("https::http:////user@host/p", "https::http:////host/p"),
             ("https://u:t@k@host/o/r.git", "https://host/o/r.git"),
             ("git@host:o/r.git", "git@host:o/r.git"),
             ("ssh://git@host:2222/o/r.git", "ssh://git@host:2222/o/r.git"),
