@@ -15,22 +15,22 @@ fn the_loop_holds_for_setup_failures_then_recovers_after_a_success() {
     let claims = Cell::new(0);
     let releases = Cell::new(0);
     let asks = Cell::new(0);
-    let passes = Cell::new(0);
+    let passes = Cell::new(0_usize);
     let delayed = rig.path("home/delay-clone");
     let unblock = rig.path("home/finish-clone");
-    let racing_pass = rig.path("racing-pass");
+    let (observed, setup_passes) = mpsc::channel();
     let logs = rig.path("logs/build");
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
             let pass = passes.get() + 1;
             passes.set(pass);
             let third_in_flight = claims.get() == 3 && !unblock.exists();
-            if third_in_flight {
-                // Finish the third setup after the loop has sent this demand request.
-                // Let demand see another claimable card as soon as it has failed.
+            if third_in_flight || (claims.get() == 4 && !unblock.exists()) {
+                // Make both the third failure and the successful retry visible at
+                // demand. The worker's ask can arrive several passes after setup.
                 let launches = starts.borrow();
                 let launch = launches.last().unwrap()["launch"].as_str().unwrap();
-                fs::write(&racing_pass, pass.to_string()).unwrap();
+                observed.send(pass).unwrap();
                 fs::write(&unblock, "").unwrap();
                 until(|| {
                     logs.join(format!("{launch}.setup.json"))
@@ -63,6 +63,7 @@ fn the_loop_holds_for_setup_failures_then_recovers_after_a_success() {
                 fs::write(&delayed, "").unwrap();
             }
             if sequence == 4 {
+                fs::remove_file(&unblock).unwrap();
                 symlink(&origin, &mapped).unwrap();
             }
             let target = repositories::target("bug", "a/x");
@@ -122,20 +123,18 @@ esac
         }
     }
     assert_eq!(start_passes.len(), 5, "{start_passes:?}");
-    let race = fs::read_to_string(rig.path("racing-pass"))
-        .unwrap()
-        .parse::<usize>()
-        .unwrap();
+    let race = setup_passes.try_recv().unwrap();
+    let recovered = setup_passes.try_recv().unwrap();
     assert!(
         start_passes[3] > race,
         "{start_passes:?}, third failure in pass {race}"
     );
     // The successful fourth launch ends the streak even though a later launch fails again.
-    assert_eq!(holds.len(), start_passes[4] - race, "{stderr}");
+    assert_eq!(holds.len(), recovered - race, "{stderr}");
 }
 
 #[test]
-fn setup_failures_use_the_hourly_budget_and_neither_watchdog_pauses_the_lane() {
+fn expired_pre_claim_failures_count_for_once_but_allow_a_loop_retry() {
     let rig = Rig::new();
     let origin = rig.path("origin.git");
     let unavailable = rig.path("unavailable.git");
@@ -168,7 +167,8 @@ fn setup_failures_use_the_hourly_budget_and_neither_watchdog_pauses_the_lane() {
     assert!(requests(&api, "/claims").is_empty());
     assert!(requests(&api, "/release").is_empty());
 
-    // The starts have aged out of the API's pending count but still use the hourly budget.
+    // The one-off count includes all six starts. In the loop their claim windows have
+    // closed, and none had a claim to release or let lapse.
     // Neither a one-off pass nor a restarted loop may pause the lane for those failures.
     fs::rename(&unavailable, &origin).unwrap();
     let mut restarted = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
@@ -196,6 +196,7 @@ fn setup_failures_use_the_hourly_budget_and_neither_watchdog_pauses_the_lane() {
     assert!(text(&out).0.contains("build: start 0"), "{:?}", text(&out));
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 2);
+    calls(&api, "/asks", 1);
     let out = runner.stop();
     assert!(
         text(&out).1.contains("setup failing (6 in a row)"),
@@ -203,7 +204,7 @@ fn setup_failures_use_the_hourly_budget_and_neither_watchdog_pauses_the_lane() {
         text(&out)
     );
     assert!(requests(&api, "/faults").is_empty());
-    assert!(requests(&api, "/starts").is_empty());
+    assert_eq!(requests(&api, "/starts").len(), 1);
 }
 
 fn seconds() -> u64 {
@@ -439,6 +440,27 @@ fn seed_failures(rig: &Rig, events: &mut Vec<Value>, count: u64) {
         log.set_times(fs::FileTimes::new().set_modified(completed))
             .unwrap();
     }
+}
+
+#[test]
+fn a_known_pre_claim_failure_frees_the_hourly_slot() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
+    let mut api = rig.basic(vec![lane("build", &["retry"], 1, 1)]);
+    api.events.push(start_event(2, "build", rig.now - 30));
+    create(&rig.path("logs/build"));
+    fs::write(
+        rig.path("logs/build/old-2.setup.json"),
+        json!({"setup":"failed", "stage":"before_claim", "reason":"clone failed"}).to_string(),
+    )
+    .unwrap();
+    let api = api.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/starts").len(), 1, "{stderr}");
+    calls(&api, "/asks", 1);
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "retry");
 }
 
 fn empty_board() -> (u16, String) {

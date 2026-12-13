@@ -1896,6 +1896,30 @@ fn posted(standin: &StandIn, end: &str) -> Vec<Value> {
 }
 
 #[test]
+fn only_a_confirmed_fault_exempts_the_lane_from_stalls() {
+    let w = world();
+    for refusal in [Some("no_such_lane"), Some("epoch_closed"), None] {
+        let mut api = dead_lane();
+        api.demand = json!({"lanes": [lane("build", &["old"], Some(1), 0, 3)]});
+        api.unfaultable = refusal;
+        let (standin, _) = serve(api, &w.path("tokens"));
+        let out = run(&w, &standin.url, &["--no-ship"]);
+        assert_eq!(
+            out.status.success(),
+            refusal != Some("epoch_closed"),
+            "{:?}",
+            text(&out)
+        );
+        assert_eq!(posted(&standin, "/faults").len(), 1);
+        assert_eq!(
+            posted(&standin, "/stalls").len(),
+            usize::from(refusal.is_some()),
+            "{refusal:?}"
+        );
+    }
+}
+
+#[test]
 fn a_second_pass_makes_no_second_copy_and_files_no_second_fault() {
     let w = world();
     let (standin, _) = serve(dead_lane(), &w.path("tokens"));
@@ -2112,7 +2136,7 @@ const OLD: u64 = 2 * 24 * 60 * 60;
 #[test]
 fn a_stall_is_a_card_claimable_in_an_epoch_with_no_write_for_a_day() {
     let w = world();
-    let mut api = Api::plain(json!({"lanes": [lane("build", &["old"], Some(3), 0, 0)]}));
+    let mut api = Api::plain(json!({"lanes": [lane("build", &["pending", "old"], Some(3), 0, 0)]}));
     api.events = vec![write(1, OLD, "create"), start(2, "build", 60, "l1")];
     let (standin, _) = serve(api, &w.path("tokens"));
     for _ in 0..2 {
