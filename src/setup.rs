@@ -39,6 +39,12 @@ pub(crate) fn path(logs: &Path, launch: &Id) -> PathBuf {
     logs.join(format!("{launch}.setup.json"))
 }
 
+/// A detached worker can outlive its loop. Keep the stop request beside its
+/// setup record so a new loop can reach it without signalling a recycled pid.
+pub(crate) fn cancellation(status: &Path) -> PathBuf {
+    status.with_extension("cancelled")
+}
+
 pub(crate) fn state_dir(epoch: &Id) -> Result<PathBuf, Error> {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)

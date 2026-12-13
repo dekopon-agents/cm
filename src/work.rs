@@ -2272,24 +2272,36 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let account = telemetry::account();
     let launch = held.launch(account.as_deref());
     let trace = Span::new("cm.worker", Some(launch));
+    let cancellation = worker.setup_status.as_deref().map(setup::cancellation);
+    let cancelled = || match &cancellation {
+        Some(path) => path.try_exists().map_err(|error| Error::io(path, error)),
+        None => Ok(false),
+    };
+    if cancelled()? {
+        trace.outcome("cancelled");
+        return Ok(());
+    }
     let ran = harness::ran(
         dir,
         &plan.command,
         plan.profile_dir(),
         lease_until,
+        cancellation.as_deref(),
         &trace,
         launch,
     );
     trace
-        .result(report_worker(
-            ctx,
-            &held,
-            dir,
-            kind,
-            ran,
-            &trace,
-            merge_tip.as_ref(),
-        ))
+        .result(async {
+            // A cancellation during lease grace or output draining also rules
+            // out a report, including a release after a command failure.
+            let ran = if cancelled()? {
+                let (_, usage) = ran?;
+                Ok((Ran::Cancelled, usage))
+            } else {
+                ran
+            };
+            report_worker(ctx, &held, dir, kind, ran, &trace, merge_tip.as_ref()).await
+        })
         .await
 }
 
@@ -2313,31 +2325,35 @@ async fn report_worker(
     if let Some(usage) = &usage {
         trace.usage(usage);
     }
-    match ran {
+    let ended = match ran {
+        Ran::Cancelled => {
+            trace.outcome("cancelled");
+            eprintln!("cm work: card cancelled, leaving the worktree without reporting");
+            return Ok(());
+        }
         Ran::Exited(status) if !status.success() => {
             trace.outcome("worker_failed");
             trace.error("worker failed");
+            format!("the worker's command failed: {status}")
         }
-        Ran::Cut { .. } => trace.outcome("lease_cutoff"),
-        Ran::Exited(_) => {}
-    }
+        Ran::Cut { .. } => {
+            trace.outcome("lease_cutoff");
+            "the claim's lease had ten minutes left, so cm killed the worker's command".to_owned()
+        }
+        Ran::Exited(status) => format!("the worker's command ended with {status}"),
+    };
     let closing = |reason: String| types::Closing {
         reason,
         usage: usage.clone(),
     };
     let report = match harness::said(dir, kind) {
         Outcome::Release(problem) => {
-            let reason = match ran {
-                Ran::Exited(status) if !status.success() => {
-                    format!("the worker's command failed: {status}, and {problem}")
-                }
-                Ran::Exited(status) => {
-                    format!("the worker's command ended with {status}, and {problem}")
-                }
-                Ran::Cut { cutoff, program } => format!(
-                    "the claim's lease had ten minutes left, so cm killed the worker's command, and {problem}. Command {program:?} (cutoff at Unix timestamp {cutoff})"
-                ),
-            };
+            let mut reason = format!("{ended}, and {problem}");
+            if let Ran::Cut { cutoff, program } = ran {
+                reason.push_str(&format!(
+                    ". Command {program:?} (cutoff at Unix timestamp {cutoff})"
+                ));
+            }
             Ok(Report::release(closing(reason)))
         }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),

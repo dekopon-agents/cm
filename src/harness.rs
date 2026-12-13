@@ -29,8 +29,8 @@ const LINE: usize = 16 * 1024 * 1024;
 
 /// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
 /// input and its standard output passed through. With ten minutes of the lease left (none on
-/// a person's lane) the group gets TERM and a grace period before KILL. When the command
-/// ends normally, any remaining group members are killed. Returns how it ended and step 6's
+/// a person's lane) or on cancellation the group gets TERM and a grace period before KILL.
+/// On normal exit, remaining group members are killed. Returns how it ended and step 6's
 /// usage: the last line it printed with counts from Codex or Claude's JSON output
 /// before the cutoff, or before normal completion on an uncut run.
 pub fn ran(
@@ -38,6 +38,7 @@ pub fn ran(
     command: &[String],
     profile: Option<&Path>,
     lease_until: Option<u64>,
+    cancel: Option<&Path>,
     trace: &Span,
     launch: Launch<'_>,
 ) -> Result<(Ran, Option<Usage>), Error> {
@@ -97,7 +98,7 @@ pub fn ran(
     });
     let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
-    let (ran, drain_end) = child.wait(program, cutoff, DRAIN, |event| match event {
+    let (ran, drain_end) = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => {
             last = usage(&line).or(last.take());
             cut = true;

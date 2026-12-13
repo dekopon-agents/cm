@@ -400,6 +400,48 @@ sleep 30 & wait
 }
 
 #[test]
+#[cfg(debug_assertions)]
+fn cancellation_during_lease_grace_preserves_reap_paths_and_skips_reporting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let status = dir.path().join("launch-1.setup.json");
+    let script = r#"
+finish() {
+    touch "$CANCEL"
+    printf '{"ask":"Finished during grace"}' > .cm/result.json
+    exit 0
+}
+trap finish TERM
+mkdir -p target/debug
+touch "$CM_TEST_LEASE_CUTOFF"
+sleep 30 & wait
+"#;
+    let out = cm_work(
+        &[],
+        (&api.url, &tokens),
+        &work,
+        "lane-a",
+        &[
+            "--reap",
+            "target",
+            "--setup-status",
+            status.to_str().unwrap(),
+        ],
+    )
+    .env("CM_RUN_WORKER_LAUNCH", "launch-1")
+    .env("CANCEL", status.with_extension("cancelled"))
+    .env("CM_TEST_LEASE_CUTOFF", dir.path().join("cutoff"))
+    .args(["sh", "-c", script])
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(work.join(".cm/result.json").exists());
+    assert!(work.join("target/debug").is_dir());
+    assert!(results(&api).is_empty());
+}
+
+#[test]
 fn cutoff_reaps_a_group_still_forking_during_grace() {
     std::thread::scope(|scope| {
         for _ in 0..3 {

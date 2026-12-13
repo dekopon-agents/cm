@@ -59,6 +59,12 @@ impl History {
                 (Some(EventView::SubmitView(e)), _) => (&e.card, e.generation, Outcome::Reported),
                 (Some(EventView::VerdictView(e)), _) => (&e.card, e.generation, Outcome::Reported),
                 (Some(EventView::AskView(e)), _) => (&e.card, e.generation, Outcome::Reported),
+                (_, Some(Receipt::Cancelled(receipt))) => {
+                    for card in &receipt.cards {
+                        history.close_current(card, Outcome::Cancelled);
+                    }
+                    continue;
+                }
                 (Some(EventView::CancelView(e)), _) => {
                     history.close_current(&e.card, Outcome::Cancelled);
                     continue;
@@ -74,7 +80,8 @@ impl History {
                 (Some(EventView::ForceView(e)), _) => {
                     let outcome = match e.form {
                         FormView::Nothing(_) => Outcome::Wasted,
-                        FormView::CancelForm(_) | FormView::ShipForm(_) => Outcome::Cancelled,
+                        FormView::CancelForm(_) => Outcome::Cancelled,
+                        FormView::ShipForm(_) => Outcome::Reported,
                         FormView::ResetForm(_) => continue,
                     };
                     history.close_current(&e.card, outcome);
@@ -162,6 +169,12 @@ impl History {
 
     pub(super) fn claimed_card(&self, launch: &str) -> Option<&str> {
         self.launches.get(launch).map(|(card, _)| card.as_str())
+    }
+
+    pub(super) fn cancelled(&self) -> impl Iterator<Item = &str> {
+        self.launches.iter().filter_map(|(launch, claim)| {
+            (self.outcomes.get(claim) == Some(&Outcome::Cancelled)).then_some(launch.as_str())
+        })
     }
 
     pub(super) fn pending(
@@ -426,6 +439,31 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect()
+    }
+
+    #[test]
+    fn only_the_current_working_generation_is_stopped_by_a_forced_cancel() {
+        let mut events = Vec::new();
+        for (launch, card, generation) in [("old", "a", 1), ("current", "a", 2), ("other", "b", 1)]
+        {
+            events.push(json!({
+                "seq": events.len() + 1, "at": 100, "actor": "worker", "verb": "claim",
+                "event": {"verb": "claim", "lane": "build", "launch": launch},
+                "receipt": {"kind": "claimed", "card": card, "generation": generation}
+            }));
+        }
+        for (card, form) in [
+            ("A", json!({"kind": "cancel", "dependents": "keep"})),
+            ("b", json!({"kind": "ship"})),
+        ] {
+            events.push(json!({
+                "seq": events.len() + 1, "at": 101, "actor": "owner", "verb": "force",
+                "event": {"verb": "force", "card": card, "form": form, "reason": "done"}
+            }));
+        }
+        let events: Vec<types::Logged> = serde_json::from_value(json!(events)).unwrap();
+        let history = History::read(&events);
+        assert_eq!(history.cancelled().collect::<Vec<_>>(), ["current"]);
     }
 
     #[test]

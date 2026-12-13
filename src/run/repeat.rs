@@ -234,6 +234,8 @@ impl Pass<'_> {
         if self.interrupted().await {
             return Ok(());
         }
+        let history = history::History::read(&events.entries);
+        self.history.stop_cancelled(&history);
         self.targets.refresh(events, demand.received);
         if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
             self.notices.demand(lanes);
@@ -274,7 +276,7 @@ impl Pass<'_> {
                 span.in_scope(|| tracing::info!("cm run: faults: {error}"));
             }
             let in_flight = self
-                .starts(ctx, epoch, lanes, events, demand, &faulted)
+                .starts(ctx, epoch, lanes, (events, history), demand, &faulted)
                 .await;
             self.refresh_outcomes();
             in_flight
@@ -302,12 +304,11 @@ impl Pass<'_> {
         ctx: &Ctx,
         epoch: &Id,
         lanes: &'a [types::LaneDemand],
-        events: &types::Events,
+        (events, mut history): (&types::Events, history::History),
         demand: DemandTime,
         faulted: &[LaneFault],
     ) -> BTreeSet<&'a str> {
         let mut in_flight = BTreeSet::new();
-        let mut history = history::History::read(&events.entries);
         let mut planned = Vec::new();
         for row in lanes.iter().filter(|row| row.capacity_left.is_some()) {
             let lane = row.lane.as_str();

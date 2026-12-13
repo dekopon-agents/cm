@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -368,6 +368,7 @@ pub(crate) struct Supervised {
 pub(crate) enum Ran {
     Exited(ExitStatus),
     Cut { cutoff: u64, program: String },
+    Cancelled,
 }
 
 pub(crate) enum HarnessOutput<'a> {
@@ -388,6 +389,7 @@ impl Supervised {
         self,
         shown: &str,
         cutoff: Option<u64>,
+        cancellation: Option<&Path>,
         drain: Duration,
         mut output: impl FnMut(HarnessOutput<'_>),
     ) -> Result<(Ran, Instant), Error> {
@@ -405,6 +407,11 @@ impl Supervised {
                 nonblocking(pipe.as_fd())?;
             }
             loop {
+                if let Some(path) = cancellation
+                    && path.try_exists()?
+                {
+                    break Ok(Ran::Cancelled);
+                }
                 if let Some(status) = peek(&child)? {
                     break Ok(Ran::Exited(status));
                 }
@@ -428,7 +435,7 @@ impl Supervised {
                 }
             }
         })();
-        if matches!(observed, Ok(Ran::Cut { .. })) {
+        if matches!(observed, Ok(Ran::Cut { .. } | Ran::Cancelled)) {
             // Include data already written but still buffered in the pipe. TERM
             // can add output immediately, so sample before signalling and freeze
             // the usage after forwarding exactly that many bytes.
