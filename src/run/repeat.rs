@@ -123,7 +123,7 @@ pub(super) async fn run(
 
 pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
-    pub(super) notices: &'a mut Notices,
+    notices: &'a mut Notices,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
     history: &'a mut History,
@@ -164,6 +164,15 @@ struct PlannedLane<'a, 'c> {
 }
 
 impl Pass<'_> {
+    // Record every failed read before checking for interrupts, even when the
+    // loop already printed this outage on a previous pass.
+    pub(super) fn read<T>(&mut self, trace: &Span, read: Read, result: &Result<T, Error>) {
+        if result.is_err() {
+            trace.error(super::DUTY_FAILED);
+        }
+        self.notices.read(read, result);
+    }
+
     pub(super) async fn interrupted(&mut self) -> bool {
         // Give the reactor a turn to deliver signals after synchronous Git and file
         // operations, even when the next API call would otherwise start immediately.
@@ -188,6 +197,7 @@ impl Pass<'_> {
         lanes: &[types::LaneDemand],
         events: &types::Events,
         demand: DemandTime,
+        trace: &Span,
     ) -> Result<(), Error> {
         if self.interrupted().await {
             return Ok(());
@@ -197,7 +207,7 @@ impl Pass<'_> {
             return Ok(());
         }
         let board = async { call!(with(epoch, "read")?, get_board, epoch.as_str(), None) }.await;
-        self.notices.read(Read::Board, &board);
+        self.read(trace, Read::Board, &board);
         if self.interrupted().await {
             return Ok(());
         }
@@ -227,6 +237,7 @@ impl Pass<'_> {
             )
             .await
             {
+                trace.error(super::DUTY_FAILED);
                 eprintln!("cm run: faults: {error}");
             }
             let in_flight = self

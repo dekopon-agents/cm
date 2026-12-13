@@ -15,22 +15,22 @@ fn the_loop_holds_for_setup_failures_then_recovers_after_a_success() {
     let claims = Cell::new(0);
     let releases = Cell::new(0);
     let asks = Cell::new(0);
-    let passes = Cell::new(0);
+    let passes = Cell::new(0_usize);
     let delayed = rig.path("home/delay-clone");
     let unblock = rig.path("home/finish-clone");
-    let racing_pass = rig.path("racing-pass");
+    let (observed, setup_passes) = mpsc::channel();
     let logs = rig.path("logs/build");
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
             let pass = passes.get() + 1;
             passes.set(pass);
             let third_in_flight = claims.get() == 3 && !unblock.exists();
-            if third_in_flight {
-                // Finish the third setup after the loop has sent this demand request.
-                // Let demand see another claimable card as soon as it has failed.
+            if third_in_flight || (claims.get() == 4 && !unblock.exists()) {
+                // Make both the third failure and the successful retry visible at
+                // demand. The worker's ask can arrive several passes after setup.
                 let launches = starts.borrow();
                 let launch = launches.last().unwrap()["launch"].as_str().unwrap();
-                fs::write(&racing_pass, pass.to_string()).unwrap();
+                observed.send(pass).unwrap();
                 fs::write(&unblock, "").unwrap();
                 until(|| {
                     logs.join(format!("{launch}.setup.json"))
@@ -63,6 +63,7 @@ fn the_loop_holds_for_setup_failures_then_recovers_after_a_success() {
                 fs::write(&delayed, "").unwrap();
             }
             if sequence == 4 {
+                fs::remove_file(&unblock).unwrap();
                 symlink(&origin, &mapped).unwrap();
             }
             let target = repositories::target("bug", "a/x");
@@ -122,16 +123,14 @@ esac
         }
     }
     assert_eq!(start_passes.len(), 5, "{start_passes:?}");
-    let race = fs::read_to_string(rig.path("racing-pass"))
-        .unwrap()
-        .parse::<usize>()
-        .unwrap();
+    let race = setup_passes.try_recv().unwrap();
+    let recovered = setup_passes.try_recv().unwrap();
     assert!(
         start_passes[3] > race,
         "{start_passes:?}, third failure in pass {race}"
     );
     // The successful fourth launch ends the streak even though a later launch fails again.
-    assert_eq!(holds.len(), start_passes[4] - race, "{stderr}");
+    assert_eq!(holds.len(), recovered - race, "{stderr}");
 }
 
 #[test]

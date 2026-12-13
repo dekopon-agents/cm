@@ -45,6 +45,8 @@ const AGE: u64 = 24 * 60 * 60;
 /// How old the newest copy of the store may be before the pass asks for another: a day.
 const COPY: u64 = 24 * 60 * 60;
 
+const DUTY_FAILED: &str = "pass duty failed";
+
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("mode").required(true).args(["once", "loop"])))]
 pub struct RunArgs {
@@ -162,14 +164,14 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
     let mut failed: Vec<&str> = Vec::new();
     let mut fail = |duty: &'static str, error: Error| {
         eprintln!("cm run: {duty}: {error}");
-        trace.error("pass duty failed");
+        trace.error(DUTY_FAILED);
         failed.push(duty);
     };
     let read = async { call!(with(epoch, "run")?, get_demand, epoch.as_str()) };
     let requested = SystemTime::now();
     let result = read.await;
     if let Mode::Loop(pass) = &mut mode {
-        pass.notices.read(wait::Read::Demand, &result);
+        pass.read(trace, wait::Read::Demand, &result);
     }
     let demand = match result {
         Ok(demand) => Some(demand),
@@ -203,7 +205,7 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
             };
             let result = read.await;
             if let Mode::Loop(pass) = &mut mode {
-                pass.notices.read(wait::Read::Events, &result);
+                pass.read(trace, wait::Read::Events, &result);
             }
             result.map_err(|e| e.to_string())
         }
@@ -242,11 +244,14 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
             }
         }
         (Mode::Loop(pass), _, Ok(events)) => {
-            if let Err(error) = pass.work(ctx, epoch, lanes, events, demand_time).await {
+            if let Err(error) = pass
+                .work(ctx, epoch, lanes, events, demand_time, trace)
+                .await
+            {
                 fail("stalls", error);
             }
         }
-        (Mode::Loop(_), _, Err(_)) => trace.error("pass duty failed"),
+        (Mode::Loop(_), _, Err(_)) => {}
     }
     if mode.interrupted(trace).await {
         return Ok(());
