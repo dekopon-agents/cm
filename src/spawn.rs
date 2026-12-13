@@ -398,6 +398,9 @@ impl Supervised {
             group,
         } = self;
         let mut stdout = HarnessPipe(child.stdout.take());
+        // The two lease tests can advance to the cutoff once their workers are ready.
+        #[cfg(debug_assertions)]
+        let trigger = std::env::var_os("CM_TEST_LEASE_CUTOFF").map(PathBuf::from);
         let observed = (|| {
             if let Some(pipe) = stdout.0.as_ref() {
                 nonblocking(pipe.as_fd())?;
@@ -406,11 +409,20 @@ impl Supervised {
                 if let Some(status) = peek(&child)? {
                     break Ok(Ran::Exited(status));
                 }
-                if let Some(cutoff) = cutoff.filter(|&cutoff| crate::tokens::now() >= cutoff) {
-                    break Ok(Ran::Cut {
-                        cutoff,
-                        program: shown.to_owned(),
-                    });
+                if let Some(cutoff) = cutoff {
+                    let reached = crate::tokens::now() >= cutoff;
+                    #[cfg(debug_assertions)]
+                    let reached = reached
+                        || match &trigger {
+                            Some(path) => path.try_exists()?,
+                            None => false,
+                        };
+                    if reached {
+                        break Ok(Ran::Cut {
+                            cutoff,
+                            program: shown.to_owned(),
+                        });
+                    }
                 }
                 if stdout.forward(usize::MAX, &mut output) == 0 {
                     std::thread::sleep(HARNESS_TICK);

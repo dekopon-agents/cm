@@ -627,78 +627,141 @@ fn no_usable_result_gives_the_claim_back_with_the_exit_and_result_problem() {
     assert!(wrong_reasons.is_empty(), "{}", wrong_reasons.join("\n"));
 }
 
-/// A command still running with ten minutes of the lease left is killed with everything in its
-/// group, and the claim is given back saying so. A process that left the group holding the
-/// output does not hold the report up.
+/// Only this worker can trigger the debug cutoff. At report time the API checks
+/// that every holder of the group's lock is dead, then removes the marker.
+/// The lock is released on exit even if an orphan is still waiting to be reaped.
+#[cfg(debug_assertions)]
+fn run_to_cutoff(
+    work: &Path,
+    tokens: &Path,
+    base: &str,
+    worker: &str,
+    bin: Option<&Path>,
+) -> (Request, String) {
+    let signals = tempfile::tempdir().unwrap();
+    let cutoff = signals.path().join("cutoff");
+    // The detached stdout holder also wakes up if the test runner is killed.
+    let runner = std::fs::File::create(cutoff.with_extension("runner")).unwrap();
+    runner.lock().unwrap();
+    let group = work.join(".cm/group");
+    let trigger = cutoff.clone();
+    let (send, seen) = std::sync::mpsc::channel();
+    let api = api(reply("work", "claim-1", base, FAR), move |req, _| {
+        if req.path.ends_with("/release") || req.path.ends_with("/result") {
+            let gone = std::fs::File::open(&group)
+                .and_then(|file| file.try_lock().map_err(std::io::Error::from));
+            send.send((gone, std::fs::remove_file(&trigger))).unwrap();
+        }
+        None
+    });
+    let script = format!(
+        r#"
+    open my $group, ">", ".cm/group" or die $!;
+    flock $group, LOCK_EX or die $!;
+    my $cutoff = $ENV{{CM_TEST_LEASE_CUTOFF}};
+    {worker}
+"#
+    );
+    let mut command = cm_work(&[], (&api.url, tokens), work, "lane-a", &[]);
+    if let Some(bin) = bin {
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        command.env("PATH", path);
+    }
+    let mut cm = command
+        .env("CM_TEST_LEASE_CUTOFF", cutoff)
+        .args(["perl", "-MPOSIX", "-MFcntl=:flock", "-e", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The escaped process also holds stderr. Let it go before joining the
+    // reader, even if cm died without reporting.
+    let stderr = cm.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || std::io::read_to_string(stderr).unwrap());
+    let status = cm.wait().unwrap();
+    drop(runner);
+    let stderr = reader.join().unwrap();
+    signals.close().unwrap();
+    assert!(status.success(), "{stderr}");
+    let [sent]: [Request; 1] = results(&api).try_into().unwrap();
+    let (gone, released) = seen.try_recv().unwrap();
+    released.unwrap();
+    gone.expect("the worker or its child survived the cutoff");
+    (sent, stderr)
+}
+
+/// The cutoff kills the entire group. The release must reach the API while a process
+/// outside the group still holds stdout.
+#[cfg(debug_assertions)]
 #[test]
 fn a_command_that_outlives_its_lease_is_killed_with_its_group() {
-    for (row, script) in [
-        (
-            "in the group",
-            "sleep 60 2>/dev/null & echo $! > .cm/left; sleep 60",
-        ),
-        (
-            "out of the group",
-            "perl -MPOSIX -e 'POSIX::setsid(); open(F, \">.cm/left\"); print F $$; close F; sleep 60' 2>/dev/null & sleep 60",
-        ),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
-        let api = api(reply("work", "claim-1", &base, now() + 600 + 2), |_, _| {
-            None
-        });
-        let start = std::time::Instant::now();
-        let out = run((&api.url, &tokens), &work, "lane-a", &[], script, &[], None);
-        let left = std::fs::read_to_string(work.join(".cm/left")).unwrap_or_default();
-        let still = ended(&left);
-        assert!(out.status.success(), "{row}: {:?}", text(&out));
-        assert!(
-            start.elapsed().as_secs() < 30,
-            "{row}: {:?}",
-            start.elapsed()
-        );
-        let sent = results(&api);
-        assert_eq!(sent.len(), 1, "{row}");
-        assert!(sent[0].path.ends_with("/release"), "{row}");
-        let reason = sent[0].json()["reason"].as_str().unwrap().to_owned();
-        assert!(reason.contains("ten minutes"), "{row}: {reason}");
-        assert!(reason.contains("left no result"), "{row}: {reason}");
-        if row == "in the group" {
-            assert!(!still, "{row}: the group was not killed");
-        }
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    // The worker and its child ignore TERM. Only the grandchild leaves the group
+    // and drops its copy of the lock before triggering the cutoff.
+    let worker = r#"
+    $SIG{TERM} = "IGNORE";
+    my $worker = $$;
+    if (fork // die $!) { wait; exit }
+    my $child = $$;
+    if (fork // die $!) { wait; exit }
+    close $group or die $!;
+    POSIX::setsid() == $$ or die $!;
+    kill(0, $worker, $child, $$) == 3 or die $!;
+
+    open my $runner, "<", "$cutoff.runner" or die $!;
+    open my $ready, ">", $cutoff or die $!;
+    flock $runner, LOCK_SH or die $!;
+    exit if -e $cutoff;
+    -p STDOUT or die "missing stdout pipe";
+    print STDERR "held stdout through release\n";
+"#;
+    let (sent, stderr) = run_to_cutoff(&work, &tokens, &base, worker, None);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "held stdout through release"),
+        "{stderr}"
+    );
+    assert!(sent.path.ends_with("/release"));
+    let body = sent.json();
+    let reason = body["reason"].as_str().unwrap();
+    assert!(reason.contains("ten minutes"), "{reason}");
+    assert!(reason.contains("left no result"), "{reason}");
+    assert!(
+        reason.ends_with(&format!("(cutoff at Unix timestamp {})", FAR - 600)),
+        "{reason}"
+    );
 }
 
 /// The cutoff kills a worker still running after it wrote a valid result. Its work is submitted
 /// in the time left on the lease.
+#[cfg(debug_assertions)]
 #[test]
 fn a_summary_written_before_the_lease_cutoff_is_submitted() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
-    let cutoff = now() + 5;
-    let lease = cutoff + 600;
-    let api = api(reply("work", "claim-1", &base, lease), |_, _| None);
     let bin = forge(dir.path(), OPENS_ONE);
-    let script = r#"echo done > src.txt
-printf '{"summary":"Finish the work"}' > .cm/result.json
-exec sleep 60"#;
-    let start = std::time::Instant::now();
-    let out = run(
-        (&api.url, &tokens),
-        &work,
-        "lane-a",
-        &[],
-        script,
-        &[],
-        Some(&bin),
+    let worker = r#"
+    open my $src, ">", "src.txt" or die $!;
+    print $src "done\n";
+    close $src or die $!;
+    open my $result, ">", ".cm/result.json" or die $!;
+    print $result q|{"summary":"Finish the work"}|;
+    close $result or die $!;
+
+    open my $ready, ">", $cutoff or die $!;
+    sleep while 1;
+"#;
+    let (sent, _) = run_to_cutoff(&work, &tokens, &base, worker, Some(&bin));
+    assert_eq!(sent.path, "/v1/epochs/demo/claims/claim-1/result");
+    let body = sent.json();
+    assert_eq!(body["kind"], "submission");
+    let head = body["revision"]["head"].as_str().unwrap();
+    assert_eq!(
+        sh(&work, &["log", "-1", "--format=%B", head]),
+        "Finish the work"
     );
-    assert!(out.status.success(), "{:?}", text(&out));
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
-    assert!((cutoff..lease).contains(&now()));
-    let sent = results(&api);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/result");
-    assert_eq!(sent[0].json()["kind"], "submission");
 }
 
 #[test]
