@@ -1,12 +1,13 @@
 //! A setup result can precede hours of work. Only a loop worker with a locked
 //! log can hand its build directory back, and the lock must then be released.
 
+use std::ffi::CStr;
 use std::fs::{File, Metadata, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, unlinkat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, unlinkat};
 use serde::{Deserialize, Serialize};
 
 use super::{history, setup::log_path};
@@ -162,11 +163,12 @@ pub(super) async fn clean(
     lane: &str,
     receipt: &ReceiptClaimedCard,
 ) -> Result<(), Error> {
-    let path = logs.join(format!("{launch}.build.json"));
-    if !regular_file(&path)? {
+    let record = logs.join(format!("{launch}.build.json"));
+    if !regular_file(&record)? {
         return Ok(());
     }
-    let Some((_, finished)) = setup::read::<Finished>(&path)? else {
+    let record = Watched::read(record)?;
+    let Some((_, finished)) = setup::read::<Finished>(&record.path)? else {
         return Ok(());
     };
     let path = log_path(logs, launch);
@@ -182,6 +184,10 @@ pub(super) async fn clean(
         Err(TryLockError::Error(error)) => return Err(Error::io(&path, error)),
     }
     let meta = log.metadata().map_err(|e| Error::io(&path, e))?;
+    let log_path = Watched::read(path)?;
+    if identity(&meta) != identity(&log_path.meta) {
+        return Ok(());
+    }
     let matches = || -> Result<bool, Error> {
         if directory(dir)? != finished.owner.clone
             || target(dir)?.as_ref() != Some(&finished.target)
@@ -213,13 +219,75 @@ pub(super) async fn clean(
     {
         return Ok(());
     }
+    let index_lock = dir.join(".git/index.lock");
+    let watched = [
+        record,
+        log_path,
+        Watched::read(dir.join(worktree::CLAIM))?,
+        Watched::read(dir.join(".git/index"))?,
+    ];
+    let output = dir.join("target");
+    let io = |e| Error::io(&output, e);
+    let (root, build) = open_build(dir, &finished).map_err(io)?;
+    let device = finished.target.device;
+
+    // Find repositories and mount points before removing even the first artifact.
+    walk(&build, device, &|_, _, _| Ok(())).map_err(io)?;
+    worktree::no_builds(dir)?;
     git::top(dir)?;
     worktree::reapable(dir, "target")?;
-    worktree::no_builds(dir)?;
     if !matches()? {
         return Ok(());
     }
-    remove(dir, &finished).map_err(|e| Error::io(&dir.join("target"), e))
+
+    // A large build can take seconds to remove. Stop on a concurrent Git
+    // writer or changed handoff, including changes during the checks above.
+    let remove = |parent: &File, name: &CStr, flags| -> io::Result<()> {
+        if Target::read(&output.symlink_metadata()?)? != finished.target {
+            return Err(io::Error::other("target replaced during cleanup"));
+        }
+        for file in &watched {
+            file.check()?;
+        }
+        if index_lock.try_exists()? {
+            return Err(io::Error::other("Git index locked during cleanup"));
+        }
+        unlinkat(parent, name, flags)?;
+        Ok(())
+    };
+    walk(&build, device, &remove).map_err(io)?;
+    remove(&root, c"target", AtFlags::REMOVEDIR).map_err(io)
+}
+
+// Git normally renames a new index into place. Check for in-place edits too.
+struct Watched {
+    path: PathBuf,
+    meta: Metadata,
+}
+
+impl Watched {
+    fn read(path: PathBuf) -> Result<Self, Error> {
+        let meta = path.symlink_metadata().map_err(|e| Error::io(&path, e))?;
+        if !meta.is_file() {
+            return Err(Error::Input(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        Ok(Self { path, meta })
+    }
+
+    fn check(&self) -> io::Result<()> {
+        let now = self.path.symlink_metadata()?;
+        let stamp = |m: &Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
+        if stamp(&now) != stamp(&self.meta) {
+            return Err(io::Error::other(format!(
+                "{} changed during cleanup",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 const DIRECTORY: OFlags = OFlags::RDONLY
@@ -227,30 +295,60 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-// Anchor the walk at the very directories we checked. A path replaced with
-// a link during cleanup must never redirect deletion into another checkout.
-fn remove(dir: &Path, finished: &Finished) -> io::Result<()> {
+// Keep both directory handles through inspection and removal. A replaced
+// path must not redirect either walk into another checkout.
+fn open_build(dir: &Path, finished: &Finished) -> io::Result<(File, File)> {
     let root = File::from(rustix::fs::open(dir, DIRECTORY, Mode::empty())?);
-    let target = File::from(openat(&root, "target", DIRECTORY, Mode::empty())?);
-    let meta = target.metadata()?;
     let parent = root.metadata()?;
+    let build = child(&root, c"target", parent.dev())?;
     if identity(&parent) != finished.owner.clone
-        || Target::read(&meta)? != finished.target
-        || parent.dev() != meta.dev()
+        || Target::read(&build.metadata()?)? != finished.target
     {
-        return Ok(());
+        return Err(io::Error::other("clone or target replaced before cleanup"));
     }
-    empty(&target, meta.dev())?;
-    unlinkat(&root, "target", AtFlags::REMOVEDIR)?;
-    Ok(())
+    Ok((root, build))
 }
 
-fn empty(dir: &File, device: u64) -> io::Result<()> {
-    // An ignored target can itself contain a checkout with unpushed work.
-    match rustix::fs::statat(dir, ".git", AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => return Err(io::Error::other("checkout inside target")),
-        Err(rustix::io::Errno::NOENT) => {}
-        Err(error) => return Err(error.into()),
+// Linux bind mounts can share the parent's device. Ask the kernel to
+// reject the crossing at open, including for target itself. Never fall back
+// to an unrestricted open if the kernel cannot enforce this.
+fn child(parent: &File, name: &CStr, device: u64) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    let fd = rustix::fs::openat2(
+        parent,
+        name,
+        DIRECTORY,
+        Mode::empty(),
+        rustix::fs::ResolveFlags::NO_XDEV,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let fd = rustix::fs::openat(parent, name, DIRECTORY, Mode::empty())?;
+    let file = File::from(fd);
+    if file.metadata()?.dev() != device {
+        return Err(io::Error::other("mount inside target"));
+    }
+    Ok(file)
+}
+
+fn contains(dir: &File, name: &str) -> io::Result<bool> {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// Walk relative to the opened directories in both passes. Never follow a
+// link, and check for Git data before descending into refs or objects.
+fn walk(
+    dir: &File,
+    device: u64,
+    visit: &impl Fn(&File, &CStr, AtFlags) -> io::Result<()>,
+) -> io::Result<()> {
+    if contains(dir, ".git")?
+        || (contains(dir, "HEAD")? && (contains(dir, "objects")? || contains(dir, "commondir")?))
+    {
+        return Err(io::Error::other("Git repository inside target"));
     }
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
@@ -259,15 +357,23 @@ fn empty(dir: &File, device: u64) -> io::Result<()> {
             continue;
         }
         if entry.file_type() == FileType::Directory {
-            let child = File::from(openat(dir, name, DIRECTORY, Mode::empty())?);
-            if child.metadata()?.dev() != device {
-                return Err(io::Error::other("mount inside target"));
-            }
-            empty(&child, device)?;
-            unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+            let subdir = child(dir, name, device)?;
+            walk(&subdir, device, visit)?;
+            visit(dir, name, AtFlags::REMOVEDIR)?;
         } else {
-            unlinkat(dir, name, AtFlags::empty())?;
+            visit(dir, name, AtFlags::empty())?;
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_mount_is_refused_even_when_the_device_matches() {
+    // Supply the mounted device itself so a device-only check would pass.
+    // No privileges or changes to the mount namespace are needed.
+    let root = File::open("/").unwrap();
+    let device = std::fs::metadata("/proc").unwrap().dev();
+    let error = child(&root, c"proc", device).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
 }

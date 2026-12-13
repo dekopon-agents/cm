@@ -223,7 +223,9 @@ worker it removes only the top-level `target/` the worker left, provided Git ign
 it, it holds no tracked files and no build is running there. The worker records the
 clone and build directory in `<logs>/<launch>.build.json`. The loop needs that record,
 the original unlocked log and a matching claim, including after a restart. It leaves
-manual and older unrecorded clones alone. Commits, pending edits and logs stay in place.
+manual and older unrecorded clones alone. A nested Git repository (including a bare
+one) or a mount point blocks removal. Cleanup stops if the index or ownership records
+change. Commits, pending edits and logs stay in place.
 
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one

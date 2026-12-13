@@ -203,7 +203,10 @@ pub fn reapable(dir: &Path, path: &str) -> Result<(), Error> {
     {
         return bad("it may not be inside .git or .cm");
     }
-    if !crate::git::literal(dir, &["ls-files", "-z", "--", path])?.is_empty() {
+    // The filesystem can open Target/ as target/ even when the index
+    // preserves the original spelling. Keep user-supplied paths literal.
+    let spec = format!(":(literal,icase){path}");
+    if !crate::git::bytes(dir, &["ls-files", "-z", "--", &spec])?.is_empty() {
         return bad("it holds a tracked file");
     }
     if !crate::git::ignored(dir, path)? {
@@ -1447,11 +1450,11 @@ fn may_reap(dir: &Path, file: &ClaimFile, path: &str, clock: &impl Fn() -> u64) 
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Reap::Skip(format!("{path} is not a real directory"));
     }
-    if let Err(why) = reapable(dir, path) {
-        return Reap::Skip(why.to_string());
-    }
     if let Err(error) = no_builds(dir) {
         return Reap::Stop(error.to_string());
+    }
+    if let Err(why) = reapable(dir, path) {
+        return Reap::Skip(why.to_string());
     }
     if file.lease_until.is_some_and(|end| end <= clock()) {
         return Reap::Stop("the claim's lease has ended by this machine's clock".to_owned());
