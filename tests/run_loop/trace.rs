@@ -1022,7 +1022,7 @@ fn check_resend(case: &'static str, span: &str) {
         "harness",
         r#"
 cat > packet-seen
-printf '{"verdict":"accept","findings":[]}' > .cm/result.json
+printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
 "#,
     );
     let state = rig.basic(vec![lane("review", &["work"], 1, 0)]);

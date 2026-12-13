@@ -48,6 +48,11 @@ For a `codex exec` command without an explicit last-message option, cm sets
 does not already specify a schema. An explicit last-message option or a wrapper can continue
 to arrange for the result to appear in `.cm/result.json`.
 
+Preflight, review and ship harnesses must include `blocked` alongside `verdict` and
+`findings`. Set it to `null` if you checked anything. If you could check nothing,
+set it to a string explaining why. cm then ignores the verdict and findings and
+releases the claim. The attempt still counts, and no round is spent.
+
 ## Runner
 
 `cm run --once` prints model lane start counts, files faults and stalls, and checks the daily
