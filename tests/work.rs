@@ -4,6 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 
 mod common;
+#[path = "work/operator.rs"]
+mod operator;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -941,6 +943,7 @@ fn cm_work(
     command
         .env("CM_API", url)
         .env("CM_TOKEN_DIR", tokens)
+        .env("XDG_CONFIG_HOME", tokens.join("operator-config"))
         .args(["--epoch", "demo", "work", "--lane", lane])
         .args(["--launch", "launch-1", "--card", "card-1", "--worktree"])
         .arg(work)
@@ -1533,7 +1536,7 @@ fn an_adopted_branch_is_worked_and_submitted() {
         &format!(
             r#"case "$1 $2 $3" in
 "pr view 7") printf '{{"url":"{url}","headRefOid":"x","isCrossRepository":false,"state":"OPEN","headRefName":"card/demo/card-1"}}\n' ;;
-"pr view {url}") printf '{{"url":"{url}","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}\n' "$(git rev-parse HEAD)" ;;
+"pr view {url}") printf '{{"url":"{url}","headRefOid":"%s","isCrossRepository":false,"state":"OPEN","title":"More","body":"More"}}\n' "$(git rev-parse HEAD)" ;;
 *) exit 1 ;;
 esac"#
         ),
@@ -1556,7 +1559,10 @@ esac"#
         "a person's start\nmore"
     );
     let log = std::fs::read_to_string(dir.path().join("gh.log")).unwrap();
-    assert!(!log.contains("pr create"), "{log}");
+    assert!(
+        !log.contains("pr create") && !log.contains("pr edit"),
+        "{log}"
+    );
 }
 
 /// A gate card whose worktree the command moved off the judged commit posts no verdict: the
@@ -3261,6 +3267,7 @@ printf '{{"verdict":"fix","findings":[{{"row":"r1","text":"later"}}]}}' > .cm/re
     let out = Command::new(env!("CARGO_BIN_EXE_cm"))
         .env("CM_API", &second.url)
         .env("CM_TOKEN_DIR", &tokens)
+        .env("XDG_CONFIG_HOME", dir.path())
         .args(["--epoch", "demo", "work", "--lane", "review"])
         .args(["--launch", "launch-2", "--card", "card-1", "--worktree"])
         .arg(&work)

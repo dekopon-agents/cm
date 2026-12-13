@@ -88,7 +88,7 @@ const NO_GRAFTS: &str = "/dev/null/grafts";
 
 /// Git reads the repository `-C` names with its objects as stored (no replacement refs
 /// or grafts) and checks the disk itself (no file-system monitor or untracked cache).
-fn base_command(dir: &Path) -> Spec {
+pub(crate) fn base_command(dir: &Path) -> Spec {
     let mut command = Spec::new("git");
     for name in REMOVED {
         command.env_remove(name);

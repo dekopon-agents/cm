@@ -5,6 +5,8 @@
 //! One folder holds one lane's newest claim, in `.cm/claim.json`. A report given a
 //! `--launch` that file was not written for does nothing.
 
+mod retry;
+
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -23,7 +25,7 @@ use crate::spawn::{Class, Mode, Spec};
 pub const CLAIM: &str = ".cm/claim.json";
 pub const UNSENT: &str = ".cm/unsent.json";
 pub const PACKET: &str = ".cm/packet.md";
-const SCHEMA: &str = ".cm/result.schema.json";
+pub(crate) const SCHEMA: &str = ".cm/result.schema.json";
 pub const RESULT: &str = ".cm/result.json";
 pub(crate) const MERGE: &str = "merge";
 
@@ -38,9 +40,9 @@ pub struct ClaimFile {
     pub lane: Id,
     pub launch: Id,
     pub reap: Vec<String>,
-    /// Main's tip as cm fetched it for the claim: where a direct work card and a bug card are
-    /// put, and what a commit named for a work card must be beyond. Never a preflight's base;
-    /// on a repeated work claim, its client base, which is the tip its first request sent.
+    /// The floor a named work commit must be beyond. For manual direct work this is main
+    /// as fetched before the harness starts, regardless of the checkout pin. Otherwise it
+    /// is the tip fetched for the claim, or the original client base on a repeated claim.
     pub tip: Oid,
     pub direct: bool,
     pub card: String,
@@ -165,7 +167,7 @@ impl ClaimFile {
 }
 
 /// The commit the target's work starts from, whether a preflight read it or a client gave it.
-fn based(target: &Target) -> Result<Oid, Error> {
+pub(crate) fn based(target: &Target) -> Result<Oid, Error> {
     let commit = match target.base.as_ref().ok_or(Error::BadReply {
         operation: "claim",
         why: "the claim's target names no base".to_owned(),
@@ -226,18 +228,96 @@ pub fn waiting(dir: &Path) -> Result<(), Error> {
 
 /// Before anything is claimed: the worktree is a checkout's top, no report is waiting to
 /// be sent, and every reap path meets the rules.
-pub fn ready(dir: &Path, reap: &[String]) -> Result<(), Error> {
+pub fn ready(dir: &Path, reap: &[String], worker: bool) -> Result<bool, Error> {
     crate::git::top(dir)?;
     waiting(dir)?;
-    reap.iter().try_for_each(|path| reapable(dir, path))
+    let pending = worker && pending_checkout(dir)?;
+    if !pending {
+        reap.iter().try_for_each(|path| reapable(dir, path))?;
+    }
+    Ok(pending)
 }
 
-/// Whether the worktree differs from `HEAD`. An unresolved conflict is refused, and so is
-/// a tracked file on disk whose index entry tells Git not to look at it (assume-unchanged
-/// or skip-worktree), since neither `status` nor `add` would see an edit to it; one not on
-/// disk is a sparse checkout's and is left alone. Paths are read as bytes.
-fn dirty(dir: &Path) -> Result<bool, Error> {
-    let entries = crate::git::bytes(dir, &["ls-files", "-v", "-z"])?;
+pub(crate) enum Checkout {
+    Default,
+    Existing(PathBuf),
+    Missing(PathBuf),
+}
+
+impl Checkout {
+    pub(crate) fn find(dir: Option<PathBuf>) -> Result<Self, Error> {
+        let Some(dir) = dir else {
+            return Ok(Self::Default);
+        };
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => Ok(Self::Existing(dir)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::Missing(dir)),
+            Err(error) => Err(Error::io(&dir, error)),
+        }
+    }
+
+    pub(crate) fn needs_origin(&self) -> Result<bool, Error> {
+        match self {
+            Self::Missing(_) | Self::Default => Ok(true),
+            // A lost reply can leave the fallback clone awaiting its target.
+            Self::Existing(dir) => pending_checkout(dir),
+        }
+    }
+}
+
+const PENDING_CHECKOUT: &str = "cm.pendingCheckout";
+
+/// Clone only into a new folder. Git records that it has yet to populate the checkout so
+/// a resumed launch can finish setup without mistaking the empty index for local edits.
+pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<(), Error> {
+    let dir = std::path::absolute(dir).map_err(|error| Error::io(dir, error))?;
+    let parent = dir
+        .parent()
+        .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
+    std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+    std::fs::create_dir(&dir).map_err(|error| Error::io(&dir, error))?;
+    let shown = format!("git clone into {}", dir.display());
+    let cloned = crate::git::base_command(parent)
+        .args(["clone", "--no-local", "--no-checkout", "--config"])
+        .arg(format!("{PENDING_CHECKOUT}=true"))
+        .args(["--", origin])
+        .arg(&dir)
+        .start(&shown, Mode::run(Class::Network))
+        .map_err(Error::from)
+        .and_then(|out| {
+            if out.status.success() {
+                return Ok(());
+            }
+            Err(Error::Tool {
+                command: shown,
+                why: format!("{}: {}", out.status, crate::git::stderr(&out)),
+            })
+        });
+    if cloned.is_err()
+        && let Err(error) = std::fs::remove_dir(&dir)
+    {
+        eprintln!("cm: {}", Error::io(&dir, error));
+    }
+    cloned
+}
+
+fn pending_checkout(dir: &Path) -> Result<bool, Error> {
+    holds(
+        dir,
+        &["config", "--local", "--get", PENDING_CHECKOUT, "^true$"],
+    )
+}
+
+pub(crate) fn finished_checkout(dir: &Path) -> Result<(), Error> {
+    git(dir, &["config", "--local", "--unset", PENDING_CHECKOUT]).map(drop)
+}
+
+const INDEX_ENTRIES: [&str; 3] = ["ls-files", "-v", "-z"];
+
+/// Refuse unresolved conflicts and tracked files on disk whose index entries tell Git
+/// to skip them (assume-unchanged or skip-worktree), since `status` and `add` would miss
+/// an edit. A skipped file absent from disk belongs to a sparse checkout.
+fn check_index(dir: &Path, entries: &[u8]) -> Result<(), Error> {
     let tagged: Vec<(&[u8], &OsStr)> = entries
         .split(|b| *b == 0)
         .filter_map(|e| {
@@ -269,6 +349,11 @@ fn dirty(dir: &Path) -> Result<bool, Error> {
             hidden.join(", ")
         )));
     }
+    Ok(())
+}
+
+fn dirty(dir: &Path) -> Result<bool, Error> {
+    check_index(dir, &crate::git::bytes(dir, &INDEX_ENTRIES)?)?;
     let status = ["status", "--porcelain", "-z", "--untracked-files=all"];
     Ok(!crate::git::bytes(dir, &status)?.is_empty())
 }
@@ -343,17 +428,39 @@ fn marked(dir: &Path, mark: &str, is_ref: bool) -> Result<Option<String>, Error>
     Ok(there.then_some(what))
 }
 
-/// Before a submit commits or pushes anything: no Git operation is in progress in the
-/// worktree, whoever started it, since `HEAD` is then not the worker's result; and `HEAD`
-/// is where the claim put it, detached for a direct card and on its branch otherwise.
-pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
-    for (mark, is_ref, ends, _) in IN_PROGRESS {
-        if let Some(what) = marked(dir, mark, *is_ref)? {
+enum OperationCheck {
+    Submit,
+    Retry,
+}
+
+enum MergeState {
+    Absent,
+    InProgress,
+}
+
+/// Only a retry can leave a merge behind. Keep checking for other operations
+/// even when MERGE_HEAD is present, for example during a bisect.
+fn check_operations(dir: &Path, check: OperationCheck) -> Result<MergeState, Error> {
+    let mut merge = MergeState::Absent;
+    for &(mark, is_ref, ends, _) in IN_PROGRESS {
+        if let Some(what) = marked(dir, mark, is_ref)? {
+            if mark == "MERGE_HEAD" && matches!(check, OperationCheck::Retry) {
+                merge = MergeState::InProgress;
+                continue;
+            }
             return Err(Error::Input(format!(
                 "{what} says a Git operation is in progress: end it with {ends}, then submit again"
             )));
         }
     }
+    Ok(merge)
+}
+
+/// Before a submit commits or pushes anything: no Git operation is in progress in the
+/// worktree, whoever started it, since `HEAD` is then not the worker's result; and `HEAD`
+/// is where the claim put it, detached for a direct card and on its branch otherwise.
+pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
+    check_operations(dir, OperationCheck::Submit)?;
     let current = git(dir, &["branch", "--show-current"])?;
     match (branch, current.as_str()) {
         (None, "") => Ok(()),
@@ -370,12 +477,47 @@ pub fn idle(dir: &Path, branch: Option<&str>) -> Result<(), Error> {
 /// Step 3: puts the worktree where the claim's card kind says, and checks it. It runs only
 /// for a claim the folder's file does not name, so what the folder holds is an ended claim's.
 /// A scratch worktree is reset, whatever is there. Otherwise each Git operation left in
-/// progress gets its one ordinary ending, once. For a merge or a switch to another branch,
-/// the remaining staged, unstaged and untracked changes go into the ended claim's named stash.
-/// If Git refuses either step or the stash leaves visible changes, give back the claim.
-/// Only a merge checkout returns the origin tip, for comparison just before the push.
-pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<Option<Oid>, Error> {
-    let place = file.place()?;
+/// progress gets its one ordinary ending, once, and changes not on the card's branch are
+/// stashed under a name holding the ended claim's card, so none is carried into this card's
+/// commit. Where Git refuses either, or the stash leaves anything Git shows, the error gives
+/// the claim back, and the folder waits for a person to clean it.
+pub fn check_out(
+    dir: &Path,
+    file: &ClaimFile,
+    pending: bool,
+    manual: bool,
+    direct_base: Option<Oid>,
+    attempt_roots: &[PathBuf],
+) -> Result<Option<Oid>, Error> {
+    let place = match direct_base {
+        Some(commit) => {
+            if !pending {
+                fetched(dir, &commit)?;
+            }
+            Place::Detached {
+                commit,
+                scratch: false,
+            }
+        }
+        None => file.place()?,
+    };
+    if pending {
+        let commit = match &place {
+            // Populate the empty checkout before looking for an existing branch.
+            Place::Branch(target) if target.base.is_none() => file.tip.clone(),
+            Place::Branch(target) => based(target)?,
+            Place::Merge(_, accepted) => accepted.clone(),
+            Place::Detached { commit, .. } => commit.clone(),
+        };
+        fetched(dir, &commit)?;
+        detach(dir, &commit, false)?;
+        if matches!(place, Place::Detached { .. }) {
+            return Ok(None);
+        }
+    }
+    if let Place::Branch(target) = &place {
+        retry::keep(dir, file, target, attempt_roots)?;
+    }
     let scratch = matches!(place, Place::Detached { scratch: true, .. });
     for (mark, is_ref, _, end) in IN_PROGRESS {
         if !scratch && marked(dir, mark, *is_ref)?.is_some() {
@@ -456,7 +598,12 @@ pub fn check_out(dir: &Path, file: &ClaimFile) -> Result<Option<Oid>, Error> {
             git(dir, &["checkout", "--quiet", "-b", name, tip.as_str()])?;
         }
         (false, false) => {
-            let base = fetched(dir, &based(target)?)?;
+            // A kitless claim can omit the base, even on replay in an existing checkout.
+            let base = if manual && target.base.is_none() {
+                file.tip.clone()
+            } else {
+                fetched(dir, &based(target)?)?
+            };
             git(dir, &["checkout", "--quiet", "-b", name, base.as_str()])?;
         }
     }
@@ -730,7 +877,10 @@ pub fn gh(dir: &Path, class: Class, args: &[&str]) -> Result<String, Error> {
         true => Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
         false => Err(Error::Tool {
             command,
-            why: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            why: match String::from_utf8_lossy(&out.stderr).trim() {
+                "" => out.status.to_string(),
+                why => why.to_owned(),
+            },
         }),
     }
 }
@@ -908,10 +1058,19 @@ pub fn adopted(dir: &Path, repo: &str, number: u64, name: &str) -> Result<String
     }
 }
 
-/// After the push: the pull request the list proposed, or one opened now, accepted from one
+#[derive(Deserialize, Serialize)]
+struct Described {
+    #[serde(flatten)]
+    pull: Pull,
+    title: String,
+    body: String,
+}
+
+/// After the push: the existing pull request or one opened now, accepted from one
 /// read of it alone, which must say it is open, from `repo` and at `head`, the commit cm
 /// pushed. The forge may take a moment to move a pull request's head after a push, so that
-/// read is made again for a few seconds before cm says the head is another.
+/// read is made again for a few seconds before cm says the head is another. Refresh an
+/// existing pull request only on that accepted read. An edit failure leaves it usable.
 pub fn opened(
     dir: &Path,
     repo: &str,
@@ -921,6 +1080,7 @@ pub fn opened(
     title: &str,
     body: &str,
 ) -> Result<String, Error> {
+    let existing = proposed.is_some();
     let url = match proposed {
         Some(url) => url,
         None => {
@@ -934,19 +1094,30 @@ pub fn opened(
             made.lines().last().unwrap_or_default().to_owned()
         }
     };
+    let read = |fields: &str| gh(dir, Class::Local, &["pr", "view", &url, "--json", fields]);
     let mut seen = String::new();
     for _ in 0..10 {
-        let view: Pull = pulls(
-            &gh(
-                dir,
-                Class::Local,
-                &["pr", "view", &url, "--json", PULL_FIELDS],
-            )?,
-            "pr view",
-        )?;
+        let (view, changed) = if existing {
+            let current: Described =
+                pulls(&read(&format!("{PULL_FIELDS},title,body"))?, "pr view")?;
+            (current.pull, current.title != title || current.body != body)
+        } else {
+            (pulls(&read(PULL_FIELDS)?, "pr view")?, false)
+        };
         let at = view.head_ref_oid == head.as_str();
         match (view.state.as_str(), view.is_cross_repository, at) {
-            ("OPEN", false, true) => return Ok(view.url),
+            ("OPEN", false, true) => {
+                if changed
+                    && let Err(error) = gh(
+                        dir,
+                        Class::Network,
+                        &["pr", "edit", &view.url, "--title", title, "--body", body],
+                    )
+                {
+                    eprintln!("cm: could not update {}: {error}", view.url);
+                }
+                return Ok(view.url);
+            }
             ("OPEN", false, false) => seen = format!("at {}", view.head_ref_oid),
             ("OPEN", true, _) => {
                 return Err(Error::Input(format!(
