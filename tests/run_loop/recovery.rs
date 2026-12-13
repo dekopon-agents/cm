@@ -280,6 +280,7 @@ fi
     });
     runner.stop();
 
+    let response = result.json();
     let launch = |n| fs::read_to_string(rig.path(&format!("home/launch-{n}"))).unwrap();
     let tree = |n| rig.path("trees/build").join(launch(n));
     let old = tree(1);
@@ -291,7 +292,7 @@ fi
         for n in [attempts - 1, attempts] {
             let route = format!("/claim-attempt-{n}/release");
             let reports = requests(&api, &route);
-            assert_eq!(reports.len(), 1, "missing {route}: {}", result.body);
+            assert_eq!(reports.len(), 1, "missing {route}: {}", response);
             let body = reports[0].json();
             let reason = body["reason"].as_str().unwrap();
             assert!(reason.contains("ambiguous"), "{reason}");
@@ -313,18 +314,22 @@ fi
         return;
     }
     if matches!(scenario, "conflict" | "hidden") {
-        assert!(result.path.ends_with(&release), "{}", result.body);
+        assert!(result.path.ends_with(&release), "{}", response);
         let expected = if scenario == "conflict" {
             "a conflict is not resolved in source"
         } else {
             "Git is told not to look at source"
         };
-        assert!(result.body.contains(expected), "{}", result.body);
+        assert!(
+            response["reason"].as_str().unwrap().contains(expected),
+            "{}",
+            response
+        );
         assert!(!new.join(".cm/claim.json").exists());
         return;
     }
     if matches!(scenario, "clean" | "off-branch") {
-        assert!(result.path.ends_with(&ask), "{}", result.body);
+        assert!(result.path.ends_with(&ask), "{}", response);
         assert_eq!(sh(&new, &["branch", "--show-current"]), BRANCH);
         assert_eq!(
             sh(&new, &["rev-parse", "HEAD"]),
@@ -335,7 +340,7 @@ fi
         return;
     }
     if scenario == "crlf" {
-        assert!(result.path.ends_with(&ask), "{}", result.body);
+        assert!(result.path.ends_with(&ask), "{}", response);
         assert_eq!(
             sh(&new, &["rev-parse", "HEAD:edit"]),
             sh(&old, &["hash-object", "--no-filters", "edit"])
@@ -344,7 +349,7 @@ fi
         return;
     }
     if scenario == "tree" {
-        assert!(result.path.ends_with(&ask), "{}", result.body);
+        assert!(result.path.ends_with(&ask), "{}", response);
         assert_eq!(
             sh(&new, &["rev-parse", "HEAD^"]),
             sh(&old, &["rev-parse", BRANCH])
@@ -396,7 +401,7 @@ fi
     }
     if scenario == "racy" {
         assert!(rig.path("home/racy-ready").is_file());
-        assert!(result.path.ends_with(&ask), "{}", result.body);
+        assert!(result.path.ends_with(&ask), "{}", response);
         assert_eq!(sh(&new, &["show", "HEAD:pending"]), "bbbb");
         assert_eq!(sh(&new, &["show", "HEAD:extra"]), "untracked");
         assert_eq!(sh(&old, &["show", "HEAD:pending"]), "aaaa");
@@ -404,7 +409,7 @@ fi
         return;
     }
     if scenario == "latest" {
-        assert!(result.path.ends_with(&ask), "{}", result.body);
+        assert!(result.path.ends_with(&ask), "{}", response);
         assert!(rig.path("home/killed").exists());
         let skipped = tree(3);
         assert!(!skipped.join(".cm/claim.json").exists());
@@ -443,7 +448,7 @@ fi
             }
         }
     }
-    assert!(result.path.ends_with(&ask), "{}", result.body);
+    assert!(result.path.ends_with(&ask), "{}", response);
     assert_eq!(sh(&new, &["branch", "--show-current"]), BRANCH);
     assert_eq!(sh(&new, &["show", "HEAD:private-commit"]), "private");
     assert_eq!(sh(&new, &["show", "HEAD:pending"]), launch(1));

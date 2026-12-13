@@ -6,6 +6,7 @@ use super::{
 use crate::api::{self, types};
 use crate::error::Error;
 use crate::id::{Id, same};
+use crate::telemetry::{Launch, Span};
 use crate::{Ctx, plan};
 use types::{ClaimReply, RoleView, StateView, StateWord};
 
@@ -159,17 +160,22 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         epoch: epoch.clone(),
         lane: claim.lane,
         claim: claimed.claim,
+        launch: Some(taken.launch),
+    };
+    let launch = Launch {
+        card: Some(&claimed.card),
+        ..held.launch(None)
     };
     if !same(&claimed.card, args.card.as_str()) {
         let error = Error::AnswerClaimMismatch {
             expected: args.card.to_string(),
-            claimed: claimed.card,
+            claimed: claimed.card.clone(),
         };
-        return Err(release(&held, Step::Check, FailedWrite::from(error)).await);
+        return Err(release(&held, launch, Step::Check, FailedWrite::from(error)).await);
     }
     let noted = if let Some(summary) = args.summary {
         if let Err(error) = held.add_note(summary).await {
-            return Err(release(&held, Step::Note, FailedWrite::from(error)).await);
+            return Err(release(&held, launch, Step::Note, FailedWrite::from(error)).await);
         }
         true
     } else {
@@ -182,7 +188,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
     };
     match send_report(&held, Report::result(body)).await {
         Ok(receipt) => ctx.answer(&receipt),
-        Err(error) => Err(release(&held, Step::Result { noted }, error).await),
+        Err(error) => Err(release(&held, launch, Step::Result { noted }, error).await),
     }
 }
 
@@ -232,7 +238,7 @@ async fn send_report(held: &Held, report: Report) -> Result<types::Written, Fail
         })
 }
 
-async fn release(held: &Held, step: Step, failed: FailedWrite) -> Error {
+async fn release(held: &Held, launch: Launch<'_>, step: Step, failed: FailedWrite) -> Error {
     let stopped = failed.error;
     let unconfirmed = matches!(failed.confirmation, Confirmation::NoReceipt);
     let claim = held.claim();
@@ -255,7 +261,8 @@ async fn release(held: &Held, step: Step, failed: FailedWrite) -> Error {
         reason: reason.clone(),
         usage: None,
     };
-    match send_report(held, Report::release(body)).await {
+    let trace = Span::new("cm.release", Some(launch));
+    match trace.result(send_report(held, Report::release(body))).await {
         Ok(_) => {
             eprintln!("cm: released claim {claim}");
             stopped
@@ -271,8 +278,11 @@ async fn release(held: &Held, step: Step, failed: FailedWrite) -> Error {
             );
             let retry =
                 (matches!(release.confirmation, Confirmation::NoReceipt) && !closed).then(|| {
+                    let launch = launch
+                        .id
+                        .map_or_else(String::new, |id| format!(" --launch {id}"));
                     format!(
-                        "cm --epoch {} release --lane {} --claim {} --reason {}",
+                        "cm --epoch {} release --lane {} --claim {}{launch} --reason {}",
                         held.epoch(),
                         held.lane(),
                         shell_word(claim),

@@ -18,6 +18,7 @@ use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::plan::{Remedy, Verdict, call, with};
 use crate::setup::{self, Outcome as Setup, Stage};
+use crate::telemetry::{self, Launch, Span};
 use crate::worktree::{self, ClaimFile, Place};
 use types::{CardKind, RecipeKind};
 
@@ -54,7 +55,9 @@ pub struct ClaimArgs {
 pub struct Holder {
     #[arg(long, requires = "launch", conflicts_with_all = ["lane", "claim"])]
     worktree: Option<PathBuf>,
-    #[arg(long, requires = "worktree")]
+    /// Required with --worktree. With --claim, supply the launch ID for tracing
+    /// when the original claim was made elsewhere.
+    #[arg(long)]
     launch: Option<Id>,
     #[arg(long, requires = "claim")]
     lane: Option<Id>,
@@ -63,8 +66,16 @@ pub struct Holder {
 }
 
 pub enum Held {
-    Worktree { dir: PathBuf, file: Box<ClaimFile> },
-    Bare { epoch: Id, lane: Id, claim: String },
+    Worktree {
+        dir: PathBuf,
+        file: Box<ClaimFile>,
+    },
+    Bare {
+        epoch: Id,
+        lane: Id,
+        claim: String,
+        launch: Option<Id>,
+    },
 }
 
 impl Held {
@@ -90,11 +101,17 @@ impl Held {
                     file: Box::new(file),
                 })
             }
-            (None, None, Some(lane), Some(claim)) => Ok(Self::Bare {
-                epoch: ctx.epoch()?.clone(),
-                lane: lane.clone(),
-                claim: claim.clone(),
-            }),
+            (None, launch, Some(lane), Some(claim)) => {
+                let epoch = ctx.epoch()?;
+                Ok(Self::Bare {
+                    epoch: epoch.clone(),
+                    lane: lane.clone(),
+                    claim: claim.clone(),
+                    launch: launch
+                        .clone()
+                        .or_else(|| telemetry::recover(epoch, lane, claim)),
+                })
+            }
             _ => Err(Error::Input(
                 "name the claim: --worktree with --launch, or --lane with --claim".to_owned(),
             )),
@@ -138,6 +155,19 @@ impl Held {
             self.claim(),
             &body
         )
+    }
+
+    fn launch<'a>(&'a self, account: Option<&'a str>) -> Launch<'a> {
+        let (id, card) = match self {
+            Self::Worktree { file, .. } => (Some(file.launch.as_str()), Some(file.card.as_str())),
+            Self::Bare { launch, .. } => (launch.as_ref().map(Id::as_str), None),
+        };
+        Launch {
+            id,
+            card,
+            lane: self.lane().as_str(),
+            account,
+        }
     }
 }
 
@@ -233,6 +263,8 @@ struct Unsent {
     launch: Id,
     card: String,
     report: Report,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
 }
 
 impl Unsent {
@@ -299,7 +331,41 @@ fn left(card: &str, report: &Report) {
 /// the claim, and the same body is sent again. A registration refused `not_holder` means the
 /// claim closed in between, perhaps on another finisher's same report, so the body is sent
 /// once more then and its answer is the answer.
-async fn answered(held: &Held, signer: Signer, report: &Report) -> Result<types::Written, Error> {
+async fn answered(
+    held: &Held,
+    signer: Signer,
+    report: &Report,
+    launch: Launch<'_>,
+) -> Result<types::Written, Error> {
+    let trace = match report {
+        Report::SubmitResult {
+            body: types::ResultBody::VerdictBody(body),
+            ..
+        } => {
+            let trace = Span::new("cm.verdict", Some(launch));
+            trace.verdict(body.verdict);
+            trace
+        }
+        Report::Release { .. } => Span::new("cm.release", Some(launch)),
+        _ => return send_report(held, signer, report).await,
+    };
+    let result = trace.result(send_report(held, signer, report)).await;
+    if launch.card.is_none() {
+        match result.as_ref().map(|written| &written.receipt) {
+            Ok(types::Receipt::Released(receipt)) => trace.card(&receipt.card),
+            Ok(types::Receipt::Judged(receipt)) => trace.card(&receipt.card),
+            Ok(_) => {}
+            Err(error) => trace.closed_claim(error),
+        }
+    }
+    result
+}
+
+async fn send_report(
+    held: &Held,
+    signer: Signer,
+    report: &Report,
+) -> Result<types::Written, Error> {
     let once = || api::patiently(|| report.send(held, signer));
     let files = match report {
         Report::SubmitResult { files, .. } => files.as_slice(),
@@ -349,6 +415,18 @@ pub(crate) async fn deliver(
     delivered(held, signer, report, Error::retried).await
 }
 
+pub(crate) async fn deliver_ship(
+    held: &Held,
+    report: Report,
+    card: &str,
+) -> Result<types::Written, Error> {
+    let launch = Launch {
+        card: Some(card),
+        ..held.launch(None)
+    };
+    answered(held, Signer::Lane, &report, launch).await
+}
+
 /// [`deliver`], keeping the report on each failure `kept` names. In a worktree, a report that
 /// did not land says what it leaves.
 async fn delivered(
@@ -358,11 +436,12 @@ async fn delivered(
     kept: fn(&Error) -> bool,
 ) -> Result<types::Written, Error> {
     let Held::Worktree { dir, file } = held else {
-        return answered(held, signer, &report).await;
+        let account = telemetry::account();
+        return answered(held, signer, &report, held.launch(account.as_deref())).await;
     };
     worktree::reap(dir, file, crate::tokens::now);
     let site = ReportSite {
-        dir,
+        dir: Some(dir),
         launch: &file.launch,
         card: &file.card,
     };
@@ -371,7 +450,7 @@ async fn delivered(
 
 /// A launch can keep its release after cloning, even before checkout or packet layout.
 struct ReportSite<'a> {
-    dir: &'a Path,
+    dir: Option<&'a Path>,
     launch: &'a Id,
     card: &'a str,
 }
@@ -383,9 +462,19 @@ async fn delivered_in(
     kept: fn(&Error) -> bool,
     site: ReportSite<'_>,
 ) -> Result<types::Written, Error> {
-    let error = match answered(held, signer, &report).await {
+    let account = telemetry::account();
+    let launch = Launch {
+        id: Some(site.launch.as_str()),
+        card: Some(site.card),
+        lane: held.lane().as_str(),
+        account: account.as_deref(),
+    };
+    let error = match answered(held, signer, &report, launch).await {
         Err(error) => error,
         answer => return answer,
+    };
+    let Some(dir) = site.dir else {
+        return Err(error);
     };
     left(site.card, &report);
     if !kept(&error) {
@@ -400,9 +489,10 @@ async fn delivered_in(
         launch: site.launch.clone(),
         card: site.card.to_owned(),
         report,
+        account,
     };
     eprintln!("cm: {error}");
-    let path = unsent.keep(site.dir)?;
+    let path = unsent.keep(dir)?;
     Err(Error::Unsent(format!(
         "{route} got no final answer; kept in {}",
         path.display()
@@ -433,9 +523,11 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 }
 
 pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
-    take(ctx, &args, None, None, &[], Error::retried)
-        .await?
-        .show(ctx, &args.lane)
+    let taken = take(ctx, &args, None, None, &[], Error::retried).await?;
+    if let Some(types::ClaimReply::Claimed(claimed)) = &taken.reply {
+        telemetry::remember(ctx.epoch()?, &args.lane, &claimed.claim, &taken.launch);
+    }
+    taken.show(ctx, &args.lane)
 }
 
 #[derive(Deserialize)]
@@ -507,6 +599,7 @@ struct ClaimRequest<'a> {
     lane: &'a Id,
     launch: &'a Id,
     card: Option<&'a Id>,
+    account: Option<&'a str>,
 }
 
 enum CheckoutTip {
@@ -521,12 +614,25 @@ impl ClaimRequest<'_> {
             card: self.card.map(Id::to_string),
             launch: self.launch.to_string(),
         };
+        let trace = Span::new(
+            "cm.claim",
+            Some(Launch {
+                id: Some(self.launch.as_str()),
+                card: None,
+                lane: self.lane.as_str(),
+                account: self.account,
+            }),
+        );
+        if let Some(card) = &body.card {
+            trace.requested_card(card);
+        }
         let reply = api::patiently(|| {
             let work = with(self.epoch, self.lane.as_str())?;
             let body = &body;
             Ok(async move { call!(work, claim, self.epoch.as_str(), self.lane.as_str(), body) })
         })
         .await;
+        trace.claim_reply(&reply);
         match reply {
             Err(Error::Refused(types::Problem::Plain(problem)))
                 if problem.code == types::ProblemPlainCode::NothingClaimable =>
@@ -605,12 +711,13 @@ impl ClaimRequest<'_> {
                     epoch: self.epoch.clone(),
                     lane: self.lane.clone(),
                     claim: claimed.claim.clone(),
+                    launch: Some(self.launch.clone()),
                 };
-                let site = cloned.map(|dir| ReportSite {
-                    dir,
+                let site = ReportSite {
+                    dir: cloned,
                     launch: self.launch,
                     card: &claimed.card,
-                });
+                };
                 stopped(&held, error, Stop::Setup(site)).await
             }
         }
@@ -696,25 +803,43 @@ async fn take(
         })?),
         _ => None,
     };
-    let launch = match args.launch.clone() {
-        Some(launch) => launch,
+    let account = telemetry::account();
+    let (launch, start) = match args.launch.clone() {
+        Some(launch) => (launch, None),
         None => {
             let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
             let body = types::StartBody {
                 launch: launch.to_string(),
             };
-            let work = with(epoch, args.lane.as_str())?;
-            call!(
-                work,
-                record_start,
-                epoch.as_str(),
-                args.lane.as_str(),
-                &body
-            )?;
+            let start = Span::new(
+                "cm.start",
+                Some(Launch {
+                    id: Some(launch.as_str()),
+                    card: None,
+                    lane: args.lane.as_str(),
+                    account: account.as_deref(),
+                }),
+            );
+            if let Some(card) = &args.card {
+                start.requested_card(card.as_str());
+            }
+            start
+                .result(async {
+                    let work = with(epoch, args.lane.as_str())?;
+                    call!(
+                        work,
+                        record_start,
+                        epoch.as_str(),
+                        args.lane.as_str(),
+                        &body
+                    )
+                })
+                .await?;
+            let started_at = std::time::SystemTime::now();
             eprintln!(
                 "cm: claiming as launch {launch}. To recover the claim, rerun with --launch {launch}"
             );
-            launch
+            (launch, Some((start, started_at)))
         }
     };
     let request = ClaimRequest {
@@ -722,6 +847,7 @@ async fn take(
         lane: &args.lane,
         launch: &launch,
         card: args.card.as_ref(),
+        account: account.as_deref(),
     };
     let acquired = match clone {
         Some((dir, origins)) => {
@@ -740,6 +866,12 @@ async fn take(
                 .map(|reply| (reply, tip.map(CheckoutTip::BeforeClaim)))
         }
     };
+    if let Some((start, started_at)) = start {
+        if let Ok((Some(types::ClaimReply::Claimed(claimed)), _)) = &acquired {
+            start.card(&claimed.card);
+        }
+        start.end_at(started_at);
+    }
     let (reply, tip) = acquired?;
     if let (Some(types::ClaimReply::Claimed(claimed)), Some(dir), Some(tip)) =
         (&reply, &args.worktree, tip)
@@ -1632,18 +1764,47 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             worker.card
         );
     }
-    let (ran, usage) = match harness::ran(&dir, &worker.command, lease_until) {
+    let account = telemetry::account();
+    let launch = held.launch(account.as_deref());
+    let trace = Span::new("cm.worker", Some(launch));
+    let ran = harness::ran(&dir, &worker.command, lease_until, &trace, launch);
+    trace
+        .result(report_worker(ctx, &held, &dir, kind, ran, &trace))
+        .await
+}
+
+async fn report_worker(
+    ctx: &Ctx,
+    held: &Held,
+    dir: &Path,
+    kind: CardKind,
+    ran: Result<(Ran, Option<types::Usage>), Error>,
+    trace: &Span,
+) -> Result<(), Error> {
+    let (ran, usage) = match ran {
         Ok(ran) => ran,
         Err(error) => {
+            trace.outcome("harness_error");
             let stop = Error::Input(format!("the worker's command did not run: {error}"));
-            return stopped(&held, stop, Stop::Work(None)).await;
+            return stopped(held, stop, Stop::Work(None)).await;
         }
     };
+    if let Some(usage) = &usage {
+        trace.usage(usage);
+    }
+    match ran {
+        Ran::Exited(status) if !status.success() => {
+            trace.outcome("worker_failed");
+            trace.error("worker failed");
+        }
+        Ran::Cut => trace.outcome("lease_cutoff"),
+        Ran::Exited(_) => {}
+    }
     let closing = |reason: String| types::Closing {
         reason,
         usage: usage.clone(),
     };
-    let report = match harness::said(&dir, kind) {
+    let report = match harness::said(dir, kind) {
         Outcome::Release(problem) => {
             let ended = match ran {
                 Ran::Exited(status) if !status.success() => {
@@ -1659,10 +1820,10 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
         Outcome::Submit { summary, adopt } => {
-            return submitted(ctx, &held, summary, adopt, usage).await;
+            return submitted(ctx, held, summary, adopt, usage).await;
         }
         Outcome::Verdict(verdict) => judged(
-            &held,
+            held,
             verdict.verdict,
             verdict.findings,
             None,
@@ -1670,11 +1831,11 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             usage.clone(),
         )
         .map(Report::result),
-        Outcome::Result(result) => remedied(&held, result, None, usage.clone()).map(Report::result),
+        Outcome::Result(result) => remedied(held, result, None, usage.clone()).map(Report::result),
     };
     match report {
-        Ok(report) => ctx.answer(&delivered(&held, Signer::Lane, report, Error::unfinal).await?),
-        Err(stop) => stopped(&held, stop, Stop::Work(usage)).await,
+        Ok(report) => ctx.answer(&delivered(held, Signer::Lane, report, Error::unfinal).await?),
+        Err(stop) => stopped(held, stop, Stop::Work(usage)).await,
     }
 }
 
@@ -1716,7 +1877,7 @@ async fn submitted(
 }
 
 enum Stop<'a> {
-    Setup(Option<ReportSite<'a>>),
+    Setup(ReportSite<'a>),
     Work(Option<types::Usage>),
 }
 
@@ -1724,7 +1885,7 @@ enum Stop<'a> {
 async fn stopped<T>(held: &Held, stop: Error, phase: Stop<'_>) -> Result<T, Error> {
     let reason = stop.to_string();
     let (report, site) = match phase {
-        Stop::Setup(site) => (Report::setup_release(reason), site),
+        Stop::Setup(site) => (Report::setup_release(reason), Some(site)),
         Stop::Work(usage) => (Report::release(types::Closing { reason, usage }), None),
     };
     match site {
@@ -1745,13 +1906,18 @@ async fn stopped<T>(held: &Held, stop: Error, phase: Stop<'_>) -> Result<T, Erro
 async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
     let kept = Unsent::read(dir)?;
     let held = Held::Bare {
-        epoch: kept.epoch.clone(),
-        lane: kept.lane.clone(),
-        claim: kept.claim.clone(),
+        epoch: kept.epoch,
+        lane: kept.lane,
+        claim: kept.claim,
+        launch: Some(kept.launch),
     };
     let path = dir.join(worktree::UNSENT);
     let remove = || std::fs::remove_file(&path).map_err(|e| Error::io(&path, e));
-    let answer = answered(&held, kept.signer, &kept.report).await;
+    let launch = Launch {
+        card: Some(&kept.card),
+        ..held.launch(kept.account.as_deref())
+    };
+    let answer = answered(&held, kept.signer, &kept.report, launch).await;
     if answer.is_err() {
         left(&kept.card, &kept.report);
     }

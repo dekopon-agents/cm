@@ -13,6 +13,8 @@ mod repositories;
 mod reviews;
 #[path = "run_loop/setup.rs"]
 mod setup;
+#[path = "run_loop/trace.rs"]
+mod trace;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,6 +151,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
 
     fn command(&self, api: &StandIn, exe: &Path) -> Command {
         let mut command = Command::new(exe);
+        common::telemetry::isolate(&mut command);
         command
             .current_dir(self.dir.path())
             .env("CM_API", &api.url)
@@ -157,6 +160,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
             .env("HOME", self.path("home"))
             .env("XDG_STATE_HOME", self.path("state"))
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env("CODEX_HOME", self.path("codex"))
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -973,7 +977,7 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
                     .unwrap()
                     .contains("fast-forward"),
                 "{}",
-                report.body
+                report.json()
             );
         }
         assert!(!rig.path("home/retry-head").exists());
@@ -1000,7 +1004,7 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
     assert!(
         result.path.ends_with("/result"),
         "retry released: {}",
-        result.body
+        result.json()
     );
     let submitted = result.json();
     let head = submitted["revision"]["head"].as_str().unwrap();
@@ -1133,7 +1137,7 @@ printf '%s' '{answer}' > .cm/result.json
                 .next()
         });
         runner.stop();
-        assert!(result.path.ends_with(&done), "{kind}: {}", result.body);
+        assert!(result.path.ends_with(&done), "{kind}: {}", result.json());
         let claims = requests(&api, "/claims");
         let launch = |index: usize| claims[index].json()["launch"].as_str().unwrap().to_owned();
         assert_ne!(launch(0), launch(1));
