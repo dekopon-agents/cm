@@ -737,7 +737,7 @@ fn invalid_repository_origins_and_duplicate_names_prevent_starts() {
         settings(&rig, entries);
         let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
         let runner = rig.run(&api, "60");
-        calls(&api, EVENTS, 1);
+        calls(&api, "/health", 1);
         let (_, stderr) = text(&runner.stop());
         assert!(stderr.contains("settings.toml"), "{stderr}");
         for diagnostic in diagnostics {
@@ -795,7 +795,7 @@ fn repository_routing_refuses_inline_credentials_without_printing_them() {
         }
         let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
         let runner = rig.run(&api, "60");
-        calls(&api, EVENTS, 1);
+        calls(&api, "/health", 1);
         let (stdout, stderr) = text(&runner.stop());
         assert!(!stdout.contains(marker), "{case}: {stdout}");
         assert!(!stderr.contains(marker), "{case}: printed URL userinfo");

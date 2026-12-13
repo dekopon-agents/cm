@@ -174,6 +174,10 @@ impl History {
             .insert(launch.as_str().to_ascii_lowercase(), (at, outcome));
     }
 
+    pub(super) fn completed(&self, launch: &str) -> bool {
+        self.outcomes.contains_key(&launch.to_ascii_lowercase())
+    }
+
     pub(super) fn failure(&self, launch: &str) -> Option<(SystemTime, Stage)> {
         match self.outcomes.get(&launch.to_ascii_lowercase())? {
             (at, Outcome::Failed { stage, .. }) => Some((*at, *stage)),

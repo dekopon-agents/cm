@@ -74,10 +74,19 @@ codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effo
 origin = "/path/to/repository.git"
 worktrees = "/path/to/worktrees"
 logs = "/path/to/logs"
+ceiling = 2
 ```
 
-`[run] ceiling` limits the number of starts per model lane in a rolling hour. It defaults to
-6 and accepts non-negative integers. Set it to 0 to pause new model starts.
+Each model lane has a rolling hourly ceiling of six wasted starts by default. Set
+`ceiling` to a positive integer in the lane's table to override the default on the
+next pass. A malformed ceiling line holds just that lane. The optional `[run] ceiling`
+sets the shared default. Zero there pauses all model starts.
+
+The loop charges a start when its claim is released or lapses without a submission,
+verdict, bug result or ask. Unresolved starts reserve slots. A counter reset leaves
+a claim active. A setup failure recorded before demand frees the slot if the worker
+never claimed. The loop skips the front of each claimable list in demand order for
+pending starts. The one-off count still charges every start in the last hour.
 
 Use an absolute local path or a network address for each origin. The lane's `origin` is
 required. The optional `[repositories]` table uses case-insensitive repository names, with
@@ -93,8 +102,21 @@ Before the pass sends any starts, it reads each account needed for those starts 
 reached the ceiling. The ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
 Workers already running continue.
 
-The loop logs the start of each pass to stderr, along with each lane held by its account
-gauge or unable to start claimable cards because of capacity or the hourly limit.
+The loop logs the start of each pass to stderr. For each lane with work left, it logs
+a hold once for a fault, a weekly account gauge or an hourly ceiling. A different
+account or a new time when a slot frees changes the reason. Changes in gauge readings,
+resets and error wording do not. A worker launch, a pass with no claimable cards on
+the lane or a restart lets the loop announce that hold again. An observed weekly
+hold also covers full lanes on that account. Capacity alone produces no hold line.
+
+If demand, events or the board cannot be read, the loop skips starts and logs the
+failed read once until it succeeds. It remembers the previous lane holds across
+these failures.
+
+Both modes file stalls after a day without an epoch write other than starts. They
+skip cards covered by pending or newly confirmed starts and lanes where the pass
+successfully filed a fault. An existing pause, a weekly hold or a failed board read
+still allows stalls. A newer card write or lease end delays that card's stall.
 
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
 settings file. Use the account's weekly `resetsAt` from `codexbar` as `until`.
@@ -121,13 +143,19 @@ new launch directory, the worker can keep an unanswered release in `.cm/unsent.j
 Omit `[repositories]` to clone the lane's origin before claiming with its main tip. Workers
 fetch and push through the origin they cloned. Each worker uses an independent clone at
 `<worktrees>/<launch>` and appends output to `<logs>/<launch>.log`.
-A new attempt picks up the card's published branch in its own clone. Earlier attempts keep
-their clones and unpublished changes. Ctrl-C lets an in-flight start finish through its
+For a work card on a branch, the next attempt starts in its own clone with the commits
+on that branch from the newest matching earlier clone. If the earlier clone has that
+branch checked out and no merge in progress, `cm` commits its pending changes in the
+new clone before the worker starts. If no matching clone remains, the retry starts from
+origin. All other attempts, including direct work, start clean.
+If a restore leaves two matching clones for the same earlier generation of a card, `cm`
+releases each retry as ambiguous until someone moves the stale clone out of `worktrees`.
+The release reason names both launches. Ctrl-C lets an in-flight start finish through its
 API retries and launches its worker if confirmed. Workers already launched finish independently.
 
 After three consecutive setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
-pass to two, then four, up to ten minutes. All recorded starts count toward the hourly limit.
+pass to two, then four, up to ten minutes.
 A successful setup clears the streak. The loop checks for completed setups between starts
 and during API read outages. On restart it uses API start history and local setup records
 to recover the streak. It keeps the saved retry deadline or calculates it from the last

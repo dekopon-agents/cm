@@ -329,7 +329,7 @@ enum State {
         reading: Result<Reading, Failure>,
         announced: bool,
     },
-    Held,
+    Held(String),
 }
 
 impl Gate {
@@ -359,8 +359,11 @@ impl Gate {
         }
     }
 
-    pub(super) fn held(&self) -> bool {
-        matches!(self.state, State::Held)
+    pub(super) fn hold(&self) -> Option<&str> {
+        match &self.state {
+            State::Held(detail) => Some(detail),
+            _ => None,
+        }
     }
 
     pub(super) fn permission<'a>(
@@ -368,12 +371,11 @@ impl Gate {
         account: Account<'_>,
         until: Option<&'a ResetTime>,
         now: u64,
-        lanes: impl Iterator<Item = &'a str>,
     ) -> Permission<'a> {
         let reading = match &self.state {
             State::BelowCeiling => return Permission::Start,
             State::AtCeiling { reading, .. } => reading,
-            State::Held => return Permission::Hold,
+            State::Held(_) => return Permission::Hold,
         };
         let reset = match reading {
             Ok(value) => value.reset.as_ref(),
@@ -389,17 +391,12 @@ impl Gate {
         let usage = match reading {
             Ok(value) => match &value.reset {
                 Ok(reset) => format!("{}% weekly, reset {reset}", value.used),
-                Err(_) => format!("{}% weekly", value.used),
+                Err(why) => format!("{}% weekly, {why}", value.used),
             },
             Err(error) => format!("weekly gauge unread: {error}"),
         };
-        let lanes = lanes.collect::<Vec<_>>().join(", ");
         let ceiling = account.ceiling();
-        let command = self.command;
-        eprintln!(
-            "{command}: {account} held ({usage}, ceiling {ceiling}%), lanes {lanes}{refusal}"
-        );
-        self.state = State::Held;
+        self.state = State::Held(format!("{usage}, ceiling {ceiling}%{refusal}"));
         Permission::Hold
     }
 

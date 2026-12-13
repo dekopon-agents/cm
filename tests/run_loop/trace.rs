@@ -606,6 +606,96 @@ fn failed_clone_release_keeps_the_claimed_card_without_a_worktree() {
 }
 
 #[test]
+fn interrupted_reads_keep_the_pass_error() {
+    for path in [DEMAND, EVENTS, BOARD] {
+        let rig = Rig::new();
+        let api = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+        let (release, held) = mpsc::channel();
+        let api = StandIn::start(move |req, _| {
+            if req.path.split('?').next() == Some(path) {
+                held.recv_timeout(WAIT).unwrap();
+                return (503, problem("store", "private read failure"));
+            }
+            api.answer(req)
+        });
+        let otlp = collector();
+        let mut command = rig.cmd(&api);
+        with_collector(&mut command, &otlp);
+        let runner = rig.run_with(command, "60");
+        calls(&api, path, 1);
+        runner.interrupt();
+        release.send(()).unwrap();
+        let stderr = text(&runner.finish()).1;
+        assert!(stderr.contains("Skipping starts"), "{stderr}");
+        assert!(requests(&api, "/health").is_empty());
+        let all = spans(&otlp, TRACE_PATH, "private read failure");
+        let pass = named(&all, "cm.pass");
+        assert_eq!(attribute(pass, "cm.outcome")["stringValue"], "interrupted");
+        assert_eq!(pass["status"]["code"], 2, "{path}: {pass}");
+        assert_eq!(pass["status"]["message"], "pass duty failed");
+    }
+}
+
+#[test]
+fn repeated_board_errors_mark_each_pass_but_print_once() {
+    let rig = Rig::new();
+    let api = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path == BOARD {
+            return (503, problem("store", "private board failure"));
+        }
+        api.answer(req)
+    });
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &otlp);
+    let runner = rig.run_with(command, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(stderr.matches("Skipping starts").count(), 1, "{stderr}");
+    let all = spans(&otlp, TRACE_PATH, "private board failure");
+    assert_eq!(all.len(), 2, "{all:#?}");
+    for pass in all {
+        assert_eq!(pass["name"], "cm.pass");
+        assert_eq!(pass["status"]["code"], 2, "{pass}");
+        assert_eq!(pass["status"]["message"], "pass duty failed");
+    }
+}
+
+#[test]
+fn failed_fault_filing_marks_only_the_failed_pass() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+    for seq in 2..5 {
+        api.events.push(start_event(seq, "build", rig.now - 601));
+    }
+    let failed = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/faults") && !failed.replace(true) {
+            return (503, problem("store", "private fault failure"));
+        }
+        api.answer(req)
+    });
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &otlp);
+    let runner = rig.run_with(command, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/faults").len(), 2, "{stderr}");
+    assert_eq!(
+        stderr.matches("private fault failure").count(),
+        1,
+        "{stderr}"
+    );
+    let all = spans(&otlp, TRACE_PATH, "private fault failure");
+    assert_eq!(all.len(), 2, "{all:#?}");
+    assert_eq!(all[0]["status"]["code"], 2, "{all:#?}");
+    assert_eq!(all[0]["status"]["message"], "pass duty failed");
+    assert_eq!(all[1]["status"]["code"], 0);
+}
+
+#[test]
 fn interrupt_flushes_the_pass_and_a_refused_start() {
     let rig = Rig::new();
     let otlp = collector();
