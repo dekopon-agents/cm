@@ -227,12 +227,13 @@ pub fn waiting(dir: &Path) -> Result<(), Error> {
 }
 
 /// Before anything is claimed: the worktree is a checkout's top, no report is waiting to
-/// be sent, and every reap path meets the rules.
+/// be sent, and every reap path meets the rules. Report a pending checkout even
+/// for a hand claim. Only a worker defers reap checks until it populates it.
 pub fn ready(dir: &Path, reap: &[String], worker: bool) -> Result<bool, Error> {
     crate::git::top(dir)?;
     waiting(dir)?;
-    let pending = worker && pending_checkout(dir)?;
-    if !pending {
+    let pending = pending_checkout(dir)?;
+    if !worker || !pending {
         reap.iter().try_for_each(|path| reapable(dir, path))?;
     }
     Ok(pending)
@@ -267,15 +268,80 @@ impl Checkout {
 
 const PENDING_CHECKOUT: &str = "cm.pendingCheckout";
 
+/// A pending clone may still be discarded by its creator. Lock the directory
+/// itself so a crash releases it without leaving a lock file for the retry.
+pub(crate) fn lock_pending(dir: &Path) -> Result<std::fs::File, Error> {
+    let io = |error| Error::io(dir, error);
+    let file = std::fs::File::open(dir).map_err(io)?;
+    match file.try_lock() {
+        Ok(()) => {
+            // Cleanup may have moved the directory between open and lock.
+            check_locked(dir, &file, dir.metadata().map_err(io)?)?;
+            Ok(file)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Input(format!(
+            "{} is in use by another worker. Retry when it finishes",
+            dir.display()
+        ))),
+        Err(std::fs::TryLockError::Error(error)) => Err(io(error)),
+    }
+}
+
+fn check_locked(dir: &Path, lock: &std::fs::File, current: std::fs::Metadata) -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+    let held = lock.metadata().map_err(|error| Error::io(dir, error))?;
+    if (current.dev(), current.ino()) != (held.dev(), held.ino()) {
+        return Err(Error::Input(format!("{} was replaced", dir.display())));
+    }
+    Ok(())
+}
+
+/// Only the call that created the directory can discard it. An interrupted call
+/// leaves the clone for a retry, even while it still has a pending checkout.
+pub(crate) struct NewClone {
+    dir: PathBuf,
+    lock: std::fs::File,
+}
+
+impl NewClone {
+    pub(crate) fn discard(self) {
+        if let Err(error) = self.remove() {
+            eprintln!("cm: could not remove unused clone: {error}");
+        }
+    }
+
+    fn remove(self) -> Result<(), Error> {
+        let io = |error| Error::io(&self.dir, error);
+        check_locked(
+            &self.dir,
+            &self.lock,
+            self.dir.symlink_metadata().map_err(io)?,
+        )?;
+        for entry in std::fs::read_dir(&self.dir).map_err(io)? {
+            if entry.map_err(io)?.file_name() != ".git" {
+                return Err(Error::Input(format!("{} is in use", self.dir.display())));
+            }
+        }
+        // Never expose a partially deleted .git to a retry after interruption.
+        let id = Id::random().map_err(|error| Error::Input(format!("no randomness: {error}")))?;
+        let unused = self.dir.with_file_name(format!(".cm-unused-{id}"));
+        std::fs::rename(&self.dir, &unused).map_err(io)?;
+        let io = |error| Error::io(&unused, error);
+        check_locked(&unused, &self.lock, unused.symlink_metadata().map_err(io)?)?;
+        std::fs::remove_dir_all(&unused).map_err(io)
+    }
+}
+
 /// Clone only into a new folder. Git records that it has yet to populate the checkout so
 /// a resumed launch can finish setup without mistaking the empty index for local edits.
-pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<(), Error> {
+pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<NewClone, Error> {
     let dir = std::path::absolute(dir).map_err(|error| Error::io(dir, error))?;
     let parent = dir
         .parent()
         .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
     std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
     std::fs::create_dir(&dir).map_err(|error| Error::io(&dir, error))?;
+    let lock = lock_pending(&dir)?;
     let shown = format!("git clone into {}", dir.display());
     let cloned = crate::git::base_command(parent)
         .args(["clone", "--no-local", "--no-checkout", "--config"])
@@ -298,7 +364,7 @@ pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<(), Error> {
     {
         eprintln!("cm: {}", Error::io(&dir, error));
     }
-    cloned
+    cloned.map(|()| NewClone { dir, lock })
 }
 
 fn pending_checkout(dir: &Path) -> Result<bool, Error> {
