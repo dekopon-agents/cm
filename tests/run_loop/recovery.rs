@@ -280,6 +280,10 @@ fi
     );
     command.env("RECOVERY_SCENARIO", scenario);
     let runner = rig.run_with(command, "1");
+    // Give each start its own deadline. Even a worker killed during setup claims first.
+    for n in 1..=attempts {
+        calls(&api, "/claims", n);
+    }
     let report = format!("/claim-attempt-{attempts}");
     let release = format!("{report}/release");
     let ask = format!("{report}/asks");
