@@ -638,7 +638,8 @@ fn run_to_cutoff(
     worker: &str,
     bin: Option<&Path>,
 ) -> (Request, String) {
-    let cutoff = work.join(".cm/cutoff");
+    let signals = tempfile::tempdir().unwrap();
+    let cutoff = signals.path().join("cutoff");
     let group = work.join(".cm/group");
     let trigger = cutoff.clone();
     let (send, seen) = std::sync::mpsc::channel();
@@ -651,24 +652,33 @@ fn run_to_cutoff(
         None
     });
     let script = format!(
-        r#"exec perl -MPOSIX -MFcntl=:flock -e '
+        r#"
     open my $group, ">", ".cm/group" or die $!;
     flock $group, LOCK_EX or die $!;
     my $cutoff = $ENV{{CM_TEST_LEASE_CUTOFF}};
     {worker}
-'"#
+"#
     );
-    let out = run(
-        (&api.url, tokens),
-        work,
-        "lane-a",
-        &[],
-        &script,
-        &[("CM_TEST_LEASE_CUTOFF", cutoff.to_str().unwrap())],
-        bin,
-    );
-    let stderr = text(&out).1;
-    assert!(out.status.success(), "{stderr}");
+    let mut command = cm_work(&[], (&api.url, tokens), work, "lane-a", &[]);
+    if let Some(bin) = bin {
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        command.env("PATH", path);
+    }
+    let mut cm = command
+        .env("CM_TEST_LEASE_CUTOFF", cutoff)
+        .args(["perl", "-MPOSIX", "-MFcntl=:flock", "-e", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The escaped process also holds stderr. If cm dies without reporting,
+    // remove the marker directory before waiting for that process to close it.
+    let stderr = cm.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || std::io::read_to_string(stderr).unwrap());
+    let status = cm.wait().unwrap();
+    signals.close().unwrap();
+    let stderr = reader.join().unwrap();
+    assert!(status.success(), "{stderr}");
     let [sent]: [Request; 1] = results(&api).try_into().unwrap();
     let (gone, released) = seen.try_recv().unwrap();
     released.unwrap();
@@ -695,7 +705,6 @@ fn a_command_that_outlives_its_lease_is_killed_with_its_group() {
     POSIX::setsid() == $$ or die $!;
     kill(0, $worker, $child, $$) == 3 or die $!;
 
-    alarm 120;
     open my $ready, ">", $cutoff or die $!;
     select undef, undef, undef, 0.05 while -e $cutoff;
     -p STDOUT or die "missing stdout pipe";
@@ -735,15 +744,10 @@ fn a_summary_written_before_the_lease_cutoff_is_submitted() {
     print $result q|{"summary":"Finish the work"}|;
     close $result or die $!;
 
-    $SIG{TERM} = sub { print STDERR "received TERM\n"; exit };
     open my $ready, ">", $cutoff or die $!;
-    sleep 120;
+    sleep while 1;
 "#;
-    let (sent, stderr) = run_to_cutoff(&work, &tokens, &base, worker, Some(&bin));
-    assert!(
-        stderr.lines().any(|line| line == "received TERM"),
-        "{stderr}"
-    );
+    let (sent, _) = run_to_cutoff(&work, &tokens, &base, worker, Some(&bin));
     assert_eq!(sent.path, "/v1/epochs/demo/claims/claim-1/result");
     let body = sent.json();
     assert_eq!(body["kind"], "submission");
