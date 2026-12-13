@@ -4,7 +4,7 @@ use time::OffsetDateTime;
 const CODEX_ARGS: &str = "usage --provider codex --json | none";
 
 impl Rig {
-    fn profiles(&self, profiles: &[(&str, &str)]) {
+    pub(super) fn profiles(&self, profiles: &[(&str, &str)]) {
         let mut lanes = vec![("build", "codex-exec", "model-a", "high")];
         lanes.extend(
             profiles

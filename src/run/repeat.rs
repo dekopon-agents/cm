@@ -23,6 +23,7 @@ use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
+use crate::telemetry::{self, Span};
 use crate::tokens;
 use crate::work::CloneOrigins;
 
@@ -390,36 +391,52 @@ impl Pass<'_> {
                     break;
                 }
                 let mut pushed_through = None;
-                let reply =
-                    confirm_start(epoch, lane, &launch, &mut plan.budget, |now| {
-                        match gauge.permission(account, until, now) {
-                            Permission::Start => true,
-                            Permission::PushThrough(until) => {
-                                pushed_through = Some(until);
-                                true
+                let trace = Span::new(
+                    "cm.start",
+                    Some(telemetry::Launch {
+                        id: Some(launch.as_str()),
+                        card: None,
+                        lane,
+                        account: Some(&account.to_string()),
+                    }),
+                );
+                trace.requested_card(card);
+                let started =
+                    trace
+                        .result(async {
+                            let confirmed =
+                                confirm_start(epoch, lane, &launch, &mut plan.budget, |now| {
+                                    match gauge.permission(account, until, now) {
+                                        Permission::Start => true,
+                                        Permission::PushThrough(until) => {
+                                            pushed_through = Some(until);
+                                            true
+                                        }
+                                        Permission::Hold => false,
+                                    }
+                                })
+                                .await?;
+                            if !confirmed {
+                                trace.outcome("authorization_expired");
+                                return Ok(None);
                             }
-                            Permission::Hold => false,
-                        }
-                    })
-                    .await;
-                let started = match reply {
-                    Ok(true) => {
-                        in_flight.insert(card.as_str());
-                        self.history.confirm(lane, &launch, ready.logs);
-                        launch_worker(ctx, epoch, &plan, card, &launch, &events.entries)
-                    }
-                    Ok(false) => break,
-                    Err(error) => Err(error),
-                };
+                            in_flight.insert(card.as_str());
+                            self.history.confirm(lane, &launch, ready.logs);
+                            launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
+                                .map(Some)
+                        })
+                        .await;
                 if let Some(until) = pushed_through {
                     gauge.announce(account, until);
                 }
                 match started {
-                    Ok(Launch::SetupFailed { at, outcome }) => {
+                    Ok(None) => break,
+                    Ok(Some(Launch::SetupFailed { at, outcome })) => {
+                        trace.error("setup failed");
                         self.history.record(&launch, at, outcome);
                         break;
                     }
-                    Ok(Launch::Worker) => {
+                    Ok(Some(Launch::Worker)) => {
                         self.notices.started(lane);
                         if retry {
                             break;
@@ -1008,6 +1025,15 @@ impl<'a> Ready<'a> {
         } else {
             command.env_remove("CLAUDE_CONFIG_DIR");
         }
+        telemetry::runner_child(
+            command.as_std_mut(),
+            telemetry::Launch {
+                id: Some(launch.as_str()),
+                card: None,
+                lane,
+                account: Some(&self.account().to_string()),
+            },
+        );
         command.spawn().map_err(|e| Error::Tool {
             command: "cm work".to_owned(),
             why: e.to_string(),
@@ -1129,13 +1155,12 @@ async fn confirm_start(
 fn launch_worker(
     ctx: &Ctx,
     epoch: &Id,
-    plan: &PlannedLane<'_, '_>,
+    lane: &str,
+    ready: &Ready<'_>,
     card: &str,
     launch: &Id,
     events: &[types::Logged],
 ) -> Result<Launch, Error> {
-    let lane = plan.row.lane.as_str();
-    let ready = &plan.ready;
     let clone = ready.worktrees.join(launch.as_str());
     let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
     let warning = reviews::warning(card, events);

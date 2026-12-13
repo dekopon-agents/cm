@@ -12,6 +12,8 @@ use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
 use common::*;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use prost::Message;
 use serde_json::{Value, json};
 
 /// The stand-in `gh`. A GraphQL document is named by its operation and the fields its input
@@ -475,12 +477,17 @@ fn serve(api: Api, tokens: &Path) -> (StandIn, Arc<Mutex<Api>>) {
 }
 
 fn run(world: &World, url: &str, args: &[&str]) -> Output {
+    run_command(world, url, args).output().unwrap()
+}
+
+fn run_command(world: &World, url: &str, args: &[&str]) -> Command {
     let path = format!(
         "{}:{}",
         world.path("bin").display(),
         std::env::var("PATH").unwrap()
     );
-    Command::new(env!("CARGO_BIN_EXE_cm"))
+    let mut command = cm_command();
+    command
         .env("CM_API", url)
         .env("CM_TOKEN_DIR", world.path("tokens"))
         .env("CM_PATIENCE_SECONDS", "1")
@@ -488,9 +495,8 @@ fn run(world: &World, url: &str, args: &[&str]) -> Output {
         .env("GH_STANDIN", world.path("gh"))
         .env("PATH", path)
         .args(["--epoch", "demo", "run", "--once"])
-        .args(args)
-        .output()
-        .unwrap()
+        .args(args);
+    command
 }
 
 /// What a ship pass did: how it exited, the report it sent, the notes it wrote.
@@ -705,6 +711,237 @@ fn a_claim_that_is_not_a_ship_gates_is_given_back() {
     let s = ship_with(&w, &[], &[], |api| api.claim["card_kind"] = json!("review"));
     s.released("not a ship gate's");
     assert!(w.log("log").is_empty());
+}
+
+#[test]
+fn a_once_pass_exports_its_start_claim_and_terminal_report() {
+    use common::telemetry::{attribute, child_of, collector, named, spans};
+
+    const SENTINEL: &str = "private ship claim text";
+    for release in [true, false] {
+        let w = world();
+        let mut api = Api::ship(&w.r, &[]);
+        api.demand["lanes"][0]["claimable"] = json!(["taken~ship~1", CARD]);
+        api.claim["packet"] = json!(SENTINEL);
+        if release {
+            w.gh(&[(READ, vec![refused(4, SENTINEL)])]);
+        } else {
+            let conflicting = set(pr(&w.r), "mergeable", json!("CONFLICTING"));
+            w.gh(&[(READ, vec![ok(conflicting)])]);
+        }
+        let (api, _) = serve(api, &w.path("tokens"));
+        let otlp = collector();
+        let out = run_command(&w, &api.url, &["--checkout", w.checkout.to_str().unwrap()])
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", format!("{}/otlp/", otlp.url))
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+            .env("OTEL_BSP_SCHEDULE_DELAY", "60000")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), !release, "{:?}", text(&out));
+        let starts = posted(&api, "/lanes/ship/starts");
+        let claims = posted(&api, "/lanes/ship/claims");
+        let launch = starts[0]["launch"].as_str().unwrap();
+        assert_eq!(claims[0]["launch"], launch);
+        assert!(claims[0]["card"].is_null());
+        let report = if release { "release" } else { "result" };
+        assert_eq!(posted(&api, &format!("/claims/claim-1/{report}")).len(), 1);
+        let all = spans(&otlp, "/otlp/v1/traces", SENTINEL);
+        assert_eq!(all.len(), 4, "{all:#?}");
+        let pass = named(&all, "cm.pass");
+        assert!(attribute(pass, "cm.launch_id").is_null());
+        let terminal = if release { "cm.release" } else { "cm.verdict" };
+        for name in ["cm.start", "cm.claim", terminal] {
+            let span = named(&all, name);
+            child_of(span, pass);
+            assert_eq!(attribute(span, "cm.launch_id")["stringValue"], launch);
+            assert_eq!(attribute(span, "cm.card")["stringValue"], CARD);
+            assert_eq!(attribute(span, "cm.lane")["stringValue"], "ship");
+            assert!(attribute(span, "cm.account").is_null());
+            assert!(attribute(span, "cm.requested_card").is_null());
+        }
+        if !release {
+            assert_eq!(
+                attribute(named(&all, terminal), "cm.verdict")["stringValue"],
+                "fix"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unconfigured_or_disabled_once_pass_stays_silent() {
+    let w = world();
+    let (api, _) = serve(Api::plain(json!({"lanes": []})), &w.path("tokens"));
+    let otlp = telemetry::collector();
+    let out = run(&w, &api.url, &["--no-ship"]);
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{:?}",
+        text(&out)
+    );
+    for (key, value) in [
+        ("OTEL_TRACES_EXPORTER", "none"),
+        ("OTEL_SDK_DISABLED", "true"),
+    ] {
+        let disabled = run_command(&w, &api.url, &["--no-ship"])
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+            .env(key, value)
+            .output()
+            .unwrap();
+        assert!(disabled.status.success(), "{:?}", text(&disabled));
+        assert_eq!(text(&out), text(&disabled));
+    }
+    assert!(otlp.requests().is_empty());
+}
+
+fn assert_protobuf_pass(payload: &[u8]) {
+    let data = ExportTraceServiceRequest::decode(payload).unwrap();
+    let resources = &data.resource_spans;
+    assert_eq!(resources.len(), 1);
+    let spans = &resources[0].scope_spans[0].spans;
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].name, "cm.pass");
+    assert!(spans[0].parent_span_id.is_empty());
+    assert_eq!(spans[0].trace_id.len(), 16);
+}
+
+#[test]
+fn once_exports_protobuf_by_default() {
+    let w = world();
+    let (api, _) = serve(Api::plain(json!({"lanes": []})), &w.path("tokens"));
+    let otlp = StandIn::start(|_, _| (200, Vec::<u8>::new()));
+    let out = run_command(&w, &api.url, &["--no-ship"])
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{:?}",
+        text(&out)
+    );
+    let requests = otlp.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/traces");
+    assert_eq!(
+        requests[0].header("content-type"),
+        Some("application/x-protobuf")
+    );
+    assert_protobuf_pass(&requests[0].body);
+}
+
+#[tokio::test]
+async fn once_exports_over_grpc_when_configured() {
+    let w = world();
+    let (api, _) = serve(Api::plain(json!({"lanes": []})), &w.path("tokens"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.unwrap();
+        while let Some(request) = conn.accept().await {
+            let (request, mut respond) = request.unwrap();
+            let send = send.clone();
+            tokio::spawn(async move {
+                assert_eq!(
+                    request.uri().path(),
+                    "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+                );
+                assert_eq!(request.headers()["x-otel-test"], "fixture");
+                let mut stream = request.into_body();
+                let mut payload = Vec::new();
+                while let Some(chunk) = stream.data().await {
+                    payload.extend_from_slice(&chunk.unwrap());
+                }
+                send.send(payload).unwrap();
+                let response = http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .unwrap();
+                let mut body = respond.send_response(response, false).unwrap();
+                body.send_data([0; 5].to_vec().into(), false).unwrap();
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                body.send_trailers(trailers).unwrap();
+            });
+        }
+    });
+    let mut command = tokio::process::Command::from(run_command(&w, &api.url, &["--no-ship"]));
+    let out = command
+        .env(
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            format!("http://{addr}"),
+        )
+        .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc")
+        .env("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-otel-test=fixture")
+        .env("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "2000")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{:?}",
+        text(&out)
+    );
+    let payload = received.try_recv().unwrap();
+    assert_eq!(payload[0], 0, "uncompressed gRPC frame");
+    let body_length = u32::from_be_bytes(payload[1..5].try_into().unwrap()) as usize;
+    assert_eq!(body_length, payload[5..].len());
+    assert_protobuf_pass(&payload[5..]);
+    server.abort();
+    if let Err(error) = server.await {
+        assert!(error.is_cancelled());
+    }
+}
+
+#[test]
+fn a_refused_export_does_not_fail_the_pass() {
+    let w = world();
+    let (api, _) = serve(Api::plain(json!({"lanes": []})), &w.path("tokens"));
+    let otlp = StandIn::start(|_, _| (403, "private collector response"));
+    let out = run_command(&w, &api.url, &["--no-ship"])
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let stderr = text(&out).1;
+    assert!(stderr.contains("403"), "{stderr}");
+    assert!(!stderr.contains("private collector response"), "{stderr}");
+    assert_eq!(otlp.requests().len(), 1);
+}
+
+#[test]
+fn otlp_http_redirects_never_forward_traces_or_headers() {
+    let w = world();
+    let (api, _) = serve(Api::plain(json!({"lanes": []})), &w.path("tokens"));
+    for (status, protocol, header) in [
+        (307, "http/json", "OTEL_EXPORTER_OTLP_HEADERS"),
+        (308, "http/json", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"),
+        (307, "http/protobuf", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"),
+        (308, "http/protobuf", "OTEL_EXPORTER_OTLP_HEADERS"),
+    ] {
+        let destination = telemetry::collector();
+        let location = destination.url.replace("127.0.0.1", "localhost");
+        let source = StandIn::start_with(move |_, _| {
+            common::Reply::<Vec<u8>>::Redirect(status, location.clone())
+        });
+        let out = run_command(&w, &api.url, &["--no-ship"])
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &source.url)
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", protocol)
+            .env(header, "x-api-key=synthetic")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let requests = source.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].header("x-api-key"), Some("synthetic"));
+        assert!(!requests[0].body.is_empty());
+        assert!(
+            destination.requests().is_empty(),
+            "{protocol} followed HTTP {status}"
+        );
+    }
 }
 
 #[test]
@@ -1654,7 +1891,7 @@ fn posted(standin: &StandIn, end: &str) -> Vec<Value> {
         .iter()
         .filter(|r| r.method == "POST" && r.path.ends_with(end));
     posts
-        .map(|r| serde_json::from_str(&r.body).unwrap_or(Value::Null))
+        .map(|r| serde_json::from_slice(&r.body).unwrap_or(Value::Null))
         .collect()
 }
 

@@ -127,3 +127,40 @@ The runner registers its log directories under `$XDG_STATE_HOME/cm` (default
 counting unclaimed starts for the watchdog. At ten consecutive failures, the loop saves an
 alert that `cm board` shows on the runner host, including failures before a claim. When the
 API has the history, the board also shows each lane's total setup releases.
+
+### Traces
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to turn on OTLP
+traces. The traces-specific setting takes precedence. The default protocol is HTTP/protobuf.
+Set `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` to select
+`http/protobuf`, `http/json`, or `grpc`. A general HTTP endpoint gets `/v1/traces` appended.
+
+The `cm.pass` span covers the pass. Use `cm.launch_id` to find a launch's start, claim,
+worker and verdict or release spans. They carry `cm.lane` and, for model workers,
+`cm.account`. Claim spans record `cm.card` when the API grants the claim or returns
+`claim_closed` on a retry. A model start records `cm.requested_card` while the worker
+is still acquiring the claim.
+When a harness reports token usage, `cm.worker` records its input, cached input and output
+token counts. A saved report keeps the original worker account for `cm work --resend`.
+
+For a traced `cm claim`, cm saves the launch ID under the epoch's local state directory
+in `trace-launches`, keyed by a hash of the API address, lane and claim ID. This lets
+`cm release` and `cm verdict` recover the launch across processes and retries. They get
+the card ID from the receipt or a `claim_closed` refusal. On another machine or without
+that record, pass `--launch <id>` alongside `--lane` and `--claim` to include the launch
+in the trace.
+
+The runner passes the same trace context and launch attributes to headless Claude Code
+and Codex. Claude receives the runner's OTLP settings and `OTEL_RESOURCE_ATTRIBUTES`.
+On machines with managed Claude settings, those settings take precedence over the
+collector cm passes. A manual `cm work` invocation lacks the loop's harness identity,
+so cm withholds the collector even when the command runs Claude.
+
+Codex joins the trace at the collector only when its own `otel.trace_exporter` points
+there. Configure the headers and TLS settings for that destination in Codex. cm never
+reads Codex configuration or passes the runner's `OTEL_EXPORTER_OTLP_*` settings to Codex.
+
+When any `OTEL_*` variable is present, the runner turns off prompt logging and OTLP log
+export even if tracing is disabled or misconfigured. With none set, the harness arguments
+and environment stay unchanged. Packets go to the worker on standard input. Use the final
+collector URL because cm's HTTP exporter follows no redirects.
