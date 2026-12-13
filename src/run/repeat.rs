@@ -156,7 +156,7 @@ impl Config {
 }
 
 struct PlannedLane<'a, 'c> {
-    name: &'a str,
+    row: &'a types::LaneDemand,
     cards: &'a [String],
     ready: Ready<'c>,
     budget: Budget,
@@ -319,7 +319,7 @@ impl Pass<'_> {
                 }
             };
             planned.push(PlannedLane {
-                name: lane,
+                row,
                 cards,
                 ready,
                 budget,
@@ -345,8 +345,8 @@ impl Pass<'_> {
         }
 
         let mut waiting = Vec::new();
-        for mut plan in planned {
-            let lane = plan.name;
+        'lanes: for mut plan in planned {
+            let lane = plan.row.lane.as_str();
             let ready = &plan.ready;
             let account = ready.account();
             let Some(gauge) = gauges.get_mut(&account) else {
@@ -354,9 +354,14 @@ impl Pass<'_> {
                 continue;
             };
             let until = config.push_through.get(&account.to_string());
-            let mut remaining = plan.cards.len();
             for card in plan.cards {
-                if plan.budget.slots() == 0 || gauge.hold().is_some() {
+                if plan.budget.slots() == 0 {
+                    if let Some((limit, release)) = plan.budget.hold() {
+                        self.notices.ceiling(lane, limit, release);
+                    }
+                    continue 'lanes;
+                }
+                if gauge.hold().is_some() {
                     break;
                 }
                 if self.interrupt.wait(Duration::ZERO).await {
@@ -385,31 +390,21 @@ impl Pass<'_> {
                     break;
                 }
                 let mut pushed_through = None;
-                let mut sent_at = None;
-                let reply = confirm_start(epoch, lane, &launch, || {
-                    let now = tokens::now();
-                    match gauge.permission(account, until, now) {
-                        Permission::Start => {}
-                        Permission::PushThrough(until) => pushed_through = Some(until),
-                        Permission::Hold => return false,
-                    }
-                    sent_at = Some(now);
-                    true
-                })
-                .await;
-                if let Some(at) = sent_at
-                    && !matches!(
-                        &reply,
-                        Err(Error::Refused(_) | Error::Token(_) | Error::Upgrade { .. })
-                    )
-                {
-                    // An unanswered send may have been recorded. Only the next pass can tell.
-                    plan.budget.reserve(at);
-                }
+                let reply =
+                    confirm_start(epoch, lane, &launch, &mut plan.budget, |now| {
+                        match gauge.permission(account, until, now) {
+                            Permission::Start => true,
+                            Permission::PushThrough(until) => {
+                                pushed_through = Some(until);
+                                true
+                            }
+                            Permission::Hold => false,
+                        }
+                    })
+                    .await;
                 let started = match reply {
                     Ok(true) => {
                         in_flight.insert(card.as_str());
-                        remaining -= 1;
                         self.history.confirm(lane, &launch, ready.logs);
                         launch_worker(ctx, epoch, &plan, card, &launch, &events.entries)
                     }
@@ -435,12 +430,12 @@ impl Pass<'_> {
                     }
                 }
             }
-            if remaining > 0
-                && gauge.hold().is_none()
-                && let Some((limit, release)) = plan.budget.hold()
+            if plan
+                .row
+                .claimable
+                .iter()
+                .any(|card| !in_flight.contains(card.as_str()))
             {
-                self.notices.ceiling(lane, limit, release);
-            } else if plan.cards.is_empty() || remaining > 0 {
                 waiting.push((lane, account));
             }
         }
@@ -1075,13 +1070,22 @@ async fn confirm_start(
     epoch: &Id,
     lane: &str,
     launch: &Id,
-    authorize: impl FnOnce() -> bool,
+    budget: &mut Budget,
+    authorize: impl FnOnce(u64) -> bool,
 ) -> Result<bool, Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
     };
-    let mut authorize = Some(authorize);
-    let started = api::patiently(|| {
+    let mut sent_at = None;
+    let mut retried = false;
+    let mut authorize = Some(|now| {
+        if !authorize(now) {
+            return false;
+        }
+        sent_at = Some(now);
+        true
+    });
+    let attempt = || {
         let run = with(epoch, "run")?;
         let body = &body;
         let authorize = authorize.take();
@@ -1089,15 +1093,25 @@ async fn confirm_start(
             // Client setup reads the token and can cross the boundary. Authorize
             // the first send here, then retry that same start even past expiry.
             if let Some(authorize) = authorize
-                && !authorize()
+                && !authorize(tokens::now())
             {
                 return Ok(None);
             }
             call!(run, record_start, epoch.as_str(), lane, body).map(Some)
         })
-    })
-    .await?;
-    let Some(started) = started else {
+    };
+    let reply = api::patiently_with(attempt, || retried = true).await;
+    // A refusal on a retry cannot rule out an earlier write under this launch.
+    if let Some(at) = sent_at
+        && (retried
+            || !matches!(
+                &reply,
+                Err(Error::Refused(_) | Error::Token(_) | Error::Upgrade { .. })
+            ))
+    {
+        budget.reserve(at);
+    }
+    let Some(started) = reply? else {
         return Ok(false);
     };
     if !same(&started.launch, launch.as_str()) || !same(&started.lane, lane) {
@@ -1120,7 +1134,7 @@ fn launch_worker(
     launch: &Id,
     events: &[types::Logged],
 ) -> Result<Launch, Error> {
-    let lane = plan.name;
+    let lane = plan.row.lane.as_str();
     let ready = &plan.ready;
     let clone = ready.worktrees.join(launch.as_str());
     let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;

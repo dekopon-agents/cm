@@ -288,7 +288,7 @@ fn started_on<'a>(
 }
 
 /// Only pre-claim failures known before demand can free a pending slot.
-fn pending(
+fn demand_pending(
     lane: &types::LaneDemand,
     events: &[types::Logged],
     demand: DemandTime,
@@ -336,7 +336,7 @@ fn wanted<'a>(
     let hour = started_on(events, &lane.lane)
         .filter(|start| demand.received.saturating_sub(start.at) < HOUR)
         .count();
-    let cards = candidates(lane, pending(lane, events, demand, setup_failure));
+    let cards = candidates(lane, demand_pending(lane, events, demand, setup_failure));
     Some(&cards[..cards.len().min(ceiling.saturating_sub(hour))])
 }
 

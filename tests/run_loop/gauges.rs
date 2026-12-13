@@ -1159,6 +1159,13 @@ esac
     assert_eq!(requests(&api, "/claims").len(), 1);
     let holds = hold_lines(&stderr, "codex");
     assert_eq!(holds.len(), 3, "{stderr}");
+    let announced: Vec<_> = stderr
+        .split(PASS_LINE)
+        .enumerate()
+        .filter_map(|(pass, output)| output.contains("build held").then_some(pass))
+        .collect();
+    // Pass 12 was refused, 14 launched a worker, and 16 had no card.
+    assert_eq!(announced, [1, 15, 17], "{stderr}");
     assert!(holds[0].contains("2030-01-01"), "{stderr}");
     assert!(
         holds[1..].iter().all(|line| line.contains("98% weekly")),

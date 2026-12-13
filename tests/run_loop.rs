@@ -923,6 +923,10 @@ fn capacity_pending_starts_and_wasted_starts_bound_launches() {
         .collect();
     cards.sort();
     assert_eq!(cards, ["card-1", "card-2"]);
+    assert!(
+        !stderr.contains("full held") && !stderr.contains("pending held"),
+        "{stderr}"
+    );
     for (lane, frees) in [
         ("ceiling", rig.now - 120 + 3600),
         ("over", rig.now - 117 + 3600),
@@ -1847,8 +1851,18 @@ fn ten_reported_starts_leave_room_for_a_new_card() {
             "actor": "worker", "verb": event["verb"], "event": event, "opened": []}));
     }
     let api = api.serve();
+    let once = rig
+        .cmd(&api)
+        .args(["run", "--once", "--no-ship"])
+        .output()
+        .unwrap();
+    assert!(
+        once.status.success() && text(&once).0.contains("build: start 0"),
+        "{:?}",
+        text(&once)
+    );
     let runner = rig.run(&api, "60");
-    calls(&api, "/health", 1);
+    calls(&api, "/health", 2);
     assert_eq!(requests(&api, "/starts").len(), 1);
     assert_eq!(
         calls(&api, "/asks", 1)[0].json()["reason"],
@@ -2085,7 +2099,9 @@ fn shared_configuration_errors_hold_each_lane_once() {
         ])
         .serve();
     let runner = rig.run(&api, "1");
-    calls(&api, "/health", 2);
+    calls(&api, "/health", 1);
+    rig.settings("[lanes.build]\nunknown = true");
+    calls(&api, "/health", 3);
     let stderr = text(&runner.stop()).1;
     for lane in ["build", "review"] {
         assert_eq!(
@@ -2182,4 +2198,123 @@ fn expired_and_cut_claims_cost_a_slot_while_a_cancelled_card_does_not() {
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 1);
     assert!(starts[0].path.ends_with("/cancelled/starts"));
+}
+
+#[test]
+fn an_unanswered_start_reserves_budget_but_only_confirmation_prevents_a_stall() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
+    let mut api = rig.basic(vec![lane("build", &["first", "next"], 2, 0)]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    let first = RefCell::new(None);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/starts") {
+            let launch = req.json()["launch"].clone();
+            if first.borrow().is_none() {
+                first.replace(Some(launch));
+                return (503, problem("store", "start reply lost"));
+            }
+            if first.borrow().as_ref() == Some(&launch) {
+                return (409, problem("nothing_claimable", "retry refused"));
+            }
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    let attempts = requests(&api, "/starts");
+    assert_eq!(attempts.len(), 2, "{stderr}");
+    assert_eq!(attempts[0].json(), attempts[1].json());
+    assert!(stderr.contains("retry refused"), "{stderr}");
+    assert!(
+        stderr.contains("build held (hourly ceiling 1, slots reserved"),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/claims").is_empty());
+    let stalled: Vec<_> = requests(&api, "/stalls")
+        .iter()
+        .map(|req| req.json()["card"].clone())
+        .collect();
+    assert_eq!(stalled, ["first", "next"]);
+}
+
+#[test]
+fn a_confirmed_start_with_a_failed_clone_preserves_the_previous_hold() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["card"], 1, 0)]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    fs::rename(rig.path("origin.git"), rig.path("unavailable.git")).unwrap();
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            pass.set(pass.get() + 1);
+            return (200, api.demand.to_string());
+        }
+        if req.path == BOARD && pass.get() != 2 {
+            return (
+                200,
+                board(json!([{"lane":"build","paused":true}])).to_string(),
+            );
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 3);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(stderr.matches("build held (fault:").count(), 1, "{stderr}");
+    assert!(stderr.contains("git clone"), "{stderr}");
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert!(requests(&api, "/claims").is_empty());
+    assert!(requests(&api, "/stalls").is_empty());
+}
+
+#[test]
+fn a_new_release_time_or_lane_fault_changes_the_hold_and_a_read_recovers() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
+    let mut api = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+    let at = rig.now - 180;
+    wasted_start(&mut api.events, "build", at, 1);
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            pass.set(pass.get() + 1);
+        }
+        if req.path == EVENTS && pass.get() >= 3 {
+            let mut entries = api.events.clone();
+            wasted_start(&mut entries, "build", at + 60, 2);
+            return (
+                200,
+                json!({"lineage":"l-1","page":"all","entries":entries}).to_string(),
+            );
+        }
+        if req.path == BOARD {
+            match pass.get() {
+                2 | 4 => return (503, problem("store", "board unavailable")),
+                5 => {
+                    return (
+                        200,
+                        board(json!([{"lane":"build","paused":true}])).to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 7);
+    let stderr = text(&runner.stop()).1;
+    let holds: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("build held"))
+        .collect();
+    assert_eq!(holds.len(), 4, "{stderr}");
+    assert!(holds[0].contains(&gauges::stamp(at + 3600)), "{stderr}");
+    assert!(holds[1].contains(&gauges::stamp(at + 3660)), "{stderr}");
+    assert!(holds[2].contains("fault: lane is paused"), "{stderr}");
+    assert_eq!(holds[3], holds[1]);
+    assert_eq!(stderr.matches("board unavailable").count(), 2, "{stderr}");
+    assert!(requests(&api, "/starts").is_empty());
 }

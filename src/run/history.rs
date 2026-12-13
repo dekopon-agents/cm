@@ -145,7 +145,7 @@ impl History {
         demand: DemandTime,
         setups: Option<&setup::History>,
     ) -> usize {
-        let pending = super::pending(lane, events, demand, |id| setups?.failure(id));
+        let pending = super::demand_pending(lane, events, demand, |id| setups?.failure(id));
         // A start can land between demand and events. A completed setup cannot
         // still be waiting to claim, even if its claim missed the snapshot.
         let unclaimed = started_on(events, &lane.lane)
