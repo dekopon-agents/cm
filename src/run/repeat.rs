@@ -22,7 +22,7 @@ use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
 use crate::telemetry::{self, Span};
 use crate::tokens;
-use crate::work::CloneOrigins;
+use crate::work::{CloneOrigins, WorkerClone};
 use crate::worktree::Checkout;
 
 enum Interrupt {
@@ -652,7 +652,7 @@ fn account_for(profile: Option<&Profile>) -> Account<'_> {
 
 pub(crate) struct WorkerPlan {
     pub(crate) dir: PathBuf,
-    pub(crate) origin: Option<String>,
+    pub(crate) clone: Option<WorkerClone>,
     pub(crate) command: Vec<String>,
     pub(crate) adopts: bool,
     start: ManualStart,
@@ -670,7 +670,7 @@ impl WorkerPlan {
     pub(crate) fn explicit(dir: PathBuf, command: Vec<String>) -> Self {
         Self {
             dir,
-            origin: None,
+            clone: None,
             command,
             adopts: false,
             start: ManualStart::Unmetered,
@@ -770,6 +770,12 @@ pub(crate) fn manual(
         (Checkout::Default, Some(root)) => Checkout::find(Some(root.join(launch.as_str())))?,
         (checkout, _) => checkout,
     };
+    let repositories = match &runner {
+        Some(settings) if settings.repositories.is_some() && checkout.needs_origin()? => {
+            settings.repository_origins()
+        }
+        _ => Ok(None),
+    };
     let (dir, origin) = match checkout {
         Checkout::Existing(dir) => (Ok(dir), Ok(None)),
         Checkout::Missing(dir) => (Ok(dir), origin(config).map(|url| Some(url.to_owned()))),
@@ -799,26 +805,45 @@ pub(crate) fn manual(
         }
         None => (Ok(command), Ok(None), Ok(BTreeMap::new())),
     };
-    match (dir, origin, command, profile, push_through) {
-        (Ok(dir), Ok(origin), Ok(command), Ok(profile), Ok(mut push_through)) => Ok(WorkerPlan {
-            dir,
-            origin,
-            command,
-            adopts: head.adopts,
-            start: if configured.is_some() {
-                ManualStart::Metered {
-                    until: push_through.remove(&account_for(profile.as_ref()).to_string()),
-                    profile,
-                }
-            } else {
-                ManualStart::Unmetered
-            },
-        }),
-        (dir, origin, command, profile, push_through) => Err(Error::WorkerSettings {
+    match (dir, origin, repositories, command, profile, push_through) {
+        (Ok(dir), Ok(origin), Ok(repositories), Ok(command), Ok(profile), Ok(mut push_through)) => {
+            Ok(WorkerPlan {
+                clone: match (origin, repositories) {
+                    (Some(fallback), Some(repositories)) => {
+                        Some(WorkerClone::AfterClaim(CloneOrigins {
+                            fallback,
+                            repositories,
+                        }))
+                    }
+                    (Some(origin), None) => Some(WorkerClone::BeforeClaim(origin)),
+                    (None, Some(repositories)) => Some(WorkerClone::Pending(CloneOrigins {
+                        fallback: git::git(
+                            &dir,
+                            &["config", "--local", "--get", "remote.origin.url"],
+                        )?,
+                        repositories,
+                    })),
+                    (None, None) => None,
+                },
+                dir,
+                command,
+                adopts: head.adopts,
+                start: if configured.is_some() {
+                    ManualStart::Metered {
+                        until: push_through.remove(&account_for(profile.as_ref()).to_string()),
+                        profile,
+                    }
+                } else {
+                    ManualStart::Unmetered
+                },
+            })
+        }
+        (dir, origin, repositories, command, profile, push_through) => Err(Error::WorkerSettings {
             lane: lane.clone(),
             problems: [
                 dir.err().map(str::to_owned),
                 origin.err().map(str::to_owned),
+                repositories.err().map(|error| error.to_string()),
                 command.err(),
                 profile.err(),
                 push_through.err(),

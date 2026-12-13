@@ -75,6 +75,21 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         std::fs::write(path, format!("{prefix}\n{text}")).unwrap();
     }
 
+    fn kitless(&self, lane: &str, adopts: bool) {
+        let limits = if lane == "script" {
+            "limits = { capacity = 1, lease = 3600, attempts = 3 }\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            self.path("config/cm/lanes.toml"),
+            format!(
+                "[files]\n[[lanes]]\nworker = {lane:?}\nkit = false\n{limits}\
+                 lane = {{ name = 'lane-a', asks = 2, preflight = false, after = [], adopts = {adopts} }}\n"
+            ),
+        ).unwrap();
+    }
+
     fn claude(&self) -> PathBuf {
         let profile = self.path(".claude-testing");
         std::fs::create_dir(&profile).unwrap();
@@ -233,18 +248,7 @@ fn new_work_refuses_commands_and_kitless_lanes_before_demand_or_setup() {
     for lane in ["model", "person", "script"] {
         let op = Operator::new(false, FILES);
         if lane != "model" {
-            let limits = if lane == "script" {
-                "limits = { capacity = 1, lease = 3600, attempts = 3 }\n"
-            } else {
-                ""
-            };
-            std::fs::write(
-                op.path("config/cm/lanes.toml"),
-                format!(
-                    "[files]\n[[lanes]]\nworker = {lane:?}\nkit = false\n{limits}\
-                     lane = {{ name = 'lane-a', asks = 2, preflight = false, after = [], adopts = false }}\n"
-                ),
-            ).unwrap();
+            op.kitless(lane, false);
         }
         token(&op.tokens, "demo", "run", None);
         for name in ["codex", "Codex", "harness"] {
@@ -591,6 +595,7 @@ fn an_adopting_lane_releases_before_checkout_or_harness_when_it_cannot_land() {
         let seen = api.requests();
         assert_eq!(seen.len(), 3);
         assert!(seen[2].path.ends_with("/claim-operator/release"));
+        assert!(seen[2].json().get("setup").is_none());
         assert!(
             seen[2].json()["reason"].as_str().unwrap().contains(why),
             "{:?}",
@@ -1358,4 +1363,294 @@ fn epoch_precedence_is_flag_environment_config_and_reports_keep_the_claim_epoch(
             .contains("the worktree's claim is in epoch demo")
     );
     assert_eq!(api.requests().len(), 2);
+}
+
+const MANUAL_ARGS: [&[&str]; 3] = [
+    &[],
+    &["--launch", "recorded"],
+    &["--launch", "recorded", "--", "harness"],
+];
+
+#[test]
+fn manual_clones_follow_the_claimed_repository() {
+    for args in MANUAL_ARGS {
+        let op = Operator::new(false, FILES);
+        let other = repository(&op.path("other"), &[("src.txt", "other\n")]);
+        let origin = op.path("other/origin.git");
+        op.settings_prefix(&format!("[repositories]\n'O/R' = {origin:?}"));
+        let tip = sh(&other, &["rev-parse", "HEAD"]);
+        let mut claim = op.claim();
+        claim["target"]["base"] = json!({"from": "preflight", "commit": tip});
+        let api = work_api(claim);
+        let out = op.work(&api).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", text(&out));
+        let seen = api.requests();
+        let request = &seen[seen.len() - 2];
+        assert!(request.path.ends_with("/claims"));
+        assert!(request.json().get("base").is_none());
+        let work = op.clone_of(request);
+        assert_eq!(
+            sh(&work, &["remote", "get-url", "origin"]),
+            origin.to_str().unwrap()
+        );
+        assert_eq!(sh(&work, &["rev-parse", "HEAD"]), tip);
+        assert!(work.join(".cm/packet-seen").exists());
+        assert_eq!(op.path("gauge-calls").exists(), !args.contains(&"--"));
+    }
+}
+
+#[test]
+fn manual_base_retry_releases_a_mismatched_origin_without_running() {
+    for args in MANUAL_ARGS {
+        let op = Operator::new(false, FILES);
+        op.settings_prefix(&format!(
+            "[repositories]\n'o/r' = {:?}",
+            op.path("other.git")
+        ));
+        let claim = op.claim();
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/starts") {
+                started(req)
+            } else if req.path.ends_with("/claims") {
+                if req.json().get("base").is_none() {
+                    return (409, problem("no_base", "a work card needs a base"));
+                }
+                (200, claim.to_string())
+            } else {
+                (200, receipt("released"))
+            }
+        });
+        let out = op.work(&api).args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
+        let seen = api.requests();
+        let [first, second, release] = &seen[usize::from(args.is_empty())..] else {
+            panic!("expected two claims and a release: {:?}", text(&out));
+        };
+        assert!(first.json().get("base").is_none());
+        assert_eq!(second.json()["base"], op.base);
+        assert_eq!(first.json()["launch"], second.json()["launch"]);
+        assert!(release.path.ends_with("/release"));
+        assert_eq!(release.json()["setup"], true);
+        assert!(
+            release.json()["reason"]
+                .as_str()
+                .unwrap()
+                .contains("o/r maps to")
+        );
+        assert!(!op.clone_of(first).join(".cm/packet-seen").exists());
+        if args.contains(&"--") {
+            assert!(!op.path("gauge-calls").exists());
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(op.path("gauge-calls"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn manual_clone_validation_rejects_inline_credentials_before_git() {
+    let op = Operator::new(false, FILES);
+    let api = work_api(op.claim());
+    tool(
+        &op.path("bin"),
+        "git",
+        r#"touch "$HOME/git-called"; exit 1"#,
+    );
+    let path = op.path("config/cm/settings.toml");
+    let settings = std::fs::read_to_string(&path).unwrap();
+    let invalid = "https://userinfo@example.invalid/r";
+    for (fallback, mapped) in [(true, false), (false, true), (true, true)] {
+        let mut config = settings.clone();
+        if fallback {
+            config = config.replace(op.path("origin.git").to_str().unwrap(), invalid);
+        }
+        config.push_str("\n[repositories]\n");
+        if mapped {
+            config.push_str(&format!("'o/r' = '{invalid}'\n"));
+        }
+        std::fs::write(&path, config).unwrap();
+        for args in MANUAL_ARGS {
+            let out = op.work(&api).args(args).output().unwrap();
+            let err = text(&out).1;
+            assert!(!out.status.success(), "{args:?}: {err}");
+            assert!(!op.path("git-called").exists(), "{err}");
+            assert!(!err.contains("userinfo"), "{err}");
+            assert_eq!(
+                err.matches("inline credentials").count(),
+                usize::from(fallback) + usize::from(mapped),
+                "{err}"
+            );
+            assert!(api.requests().is_empty());
+        }
+    }
+}
+
+#[test]
+fn kitless_replay_uses_fetched_main_for_unpinned_direct_work() {
+    for missing in [false, true] {
+        let op = Operator::new(true, FILES);
+        op.kitless("person", true);
+        let tip = commit(&op.work, &[DIRECT_GRANT], "Grant direct work");
+        sh(&op.work, &["checkout", "--detach", &op.base]);
+        let mut claim = op.claim();
+        claim.as_object_mut().unwrap().remove("lease_until");
+        claim.as_object_mut().unwrap().remove("packet");
+        claim["target"].as_object_mut().unwrap().remove("base");
+        claim["repeated"] = json!(true);
+        let api = work_api(claim);
+        let dir = if missing {
+            op.path("new")
+        } else {
+            op.work.clone()
+        };
+        let out = op
+            .work(&api)
+            .args(["--launch", "recorded", "--worktree"])
+            .arg(&dir)
+            .args(["--", "harness"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(sh(&dir, &["rev-parse", "HEAD"]), tip);
+        assert!(sh(&dir, &["branch", "--show-current"]).is_empty());
+        assert_eq!(std::fs::read(dir.join(".cm/packet-seen")).unwrap(), b"");
+        assert!(!op.path("gauge-calls").exists());
+        assert!(api.requests()[1].path.ends_with("/asks"));
+    }
+}
+
+#[test]
+fn kitless_replay_uses_an_existing_pull_branch_without_a_base() {
+    let op = Operator::new(false, FILES);
+    op.kitless("script", false);
+    let branch = "card/demo/card-1";
+    sh(
+        &op.work,
+        &["push", "origin", &format!("HEAD:refs/heads/{branch}")],
+    );
+    commit(&op.work, &[("src.txt", "new\n")], "Advance main");
+    let mut claim = op.claim();
+    claim.as_object_mut().unwrap().remove("packet");
+    claim["target"].as_object_mut().unwrap().remove("base");
+    claim["target"]["pull"] = json!(7);
+    claim["repeated"] = json!(true);
+    let api = work_api(claim);
+    let out = op
+        .work(&api)
+        .args(["--launch", "recorded", "--", "harness"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let dir = op.path("clones/recorded");
+    assert_eq!(sh(&dir, &["rev-parse", "HEAD"]), op.base);
+    assert_eq!(sh(&dir, &["branch", "--show-current"]), branch);
+    assert!(dir.join(".cm/packet-seen").exists());
+    assert!(!op.path("gauge-calls").exists());
+}
+
+#[test]
+fn manual_direct_main_refresh_failure_is_a_setup_release() {
+    failed_direct_fetch("refs/heads/main:");
+}
+
+#[test]
+fn manual_direct_pin_fetch_failure_is_a_setup_release() {
+    failed_direct_fetch("origin $PIN");
+}
+
+fn failed_direct_fetch(pattern: &str) {
+    for missing in [false, true] {
+        let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
+        let flag = op.path("claimed");
+        let claim = op.claim();
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/starts") {
+                started(req)
+            } else if req.path.ends_with("/claims") {
+                std::fs::write(&flag, "").unwrap();
+                (200, claim.to_string())
+            } else {
+                (200, receipt("released"))
+            }
+        });
+        tool(
+            &op.path("bin"),
+            "git",
+            &format!(
+                r#"
+if test -f "$HOME/claimed"; then
+    case "$*" in *"fetch --quiet"*"{pattern}"*) echo "fetch failed" >&2; exit 1 ;; esac
+fi
+PATH="${{PATH#*:}}" exec git "$@"
+"#
+            ),
+        );
+        let dir = if missing {
+            op.path("new")
+        } else {
+            op.work.clone()
+        };
+        let out = op
+            .work(&api)
+            .arg("--worktree")
+            .arg(&dir)
+            .env("PIN", &op.base)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{:?}", text(&out));
+        let seen = api.requests();
+        assert_eq!(seen.len(), 3, "{:?}", text(&out));
+        assert!(seen[2].path.ends_with("/release"));
+        let body = seen[2].json();
+        assert!(
+            body["reason"].as_str().unwrap().contains("fetch failed"),
+            "{body}"
+        );
+        assert_eq!(body["setup"], true, "{body}");
+        assert!(!dir.join(".cm/packet-seen").exists());
+    }
+}
+
+#[test]
+fn manual_retry_cannot_use_a_pending_clone_for_a_different_repository() {
+    for explicit in [false, true] {
+        let op = Operator::new(false, FILES);
+        op.settings_prefix(&format!(
+            "[repositories]\n'o/r' = {:?}",
+            op.path("other.git")
+        ));
+        let mut claim = op.claim();
+        claim["repeated"] = json!(true);
+        let api = StandIn::start(move |req, n| match n {
+            0 => started(req),
+            1 => (409, problem("no_base", "a work card needs a base")),
+            2 => (503, problem("store", "lost the claim reply")),
+            3 => (200, claim.to_string()),
+            _ => (200, receipt("released")),
+        });
+        let out = op
+            .work(&api)
+            .env("CM_PATIENCE_SECONDS", "0")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{:?}", text(&out));
+        let mut retry = retry_line(&out);
+        if explicit {
+            retry.push_str(" -- harness");
+        }
+        let out = op.retry(&api, &retry);
+        assert!(!out.status.success(), "{:?}", text(&out));
+        let seen = api.requests();
+        assert_eq!(seen.len(), 5, "{:?}", text(&out));
+        assert_eq!(seen[2].json(), seen[3].json());
+        assert!(seen[4].path.ends_with("/release"));
+        assert_eq!(seen[4].json()["setup"], true);
+        assert!(text(&out).1.contains("o/r maps to"));
+        assert!(!op.clone_of(&seen[0]).join(".cm/packet-seen").exists());
+    }
 }

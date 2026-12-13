@@ -22,8 +22,9 @@ runner lane table and settings file. Place them beside `config.toml` as `lanes.t
 `settings.toml`, set `lanes` and `settings` paths in `config.toml`, or pass `--lanes` and
 `--settings`. Relative config paths start at the config directory.
 
-The worktree defaults to `<worktrees>/<launch>`. A missing folder, including one named by
-`--worktree`, is cloned from the lane's configured origin. The claim determines its checkout.
+The worktree defaults to `<worktrees>/<launch>`. For a missing folder, including one named by
+`--worktree`, cm clones the lane's origin unless `[repositories]` is present. With that table,
+cm claims first and selects the origin by repository as described below.
 An adopting lane requires a matching direct grant on fetched `origin/main` before its work
 harness starts. Before a new named manual launch and after a named manual claim is refused
 as unclaimable, cm uses the run token to check demand. If the lane serves another card first,

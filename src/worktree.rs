@@ -242,8 +242,12 @@ impl Checkout {
         }
     }
 
-    pub(crate) fn needs_origin(&self) -> bool {
-        matches!(self, Self::Missing(_) | Self::Default)
+    pub(crate) fn needs_origin(&self) -> Result<bool, Error> {
+        match self {
+            Self::Missing(_) | Self::Default => Ok(true),
+            // A lost reply can leave the fallback clone awaiting its target.
+            Self::Existing(dir) => pending_checkout(dir),
+        }
     }
 }
 
@@ -454,14 +458,21 @@ pub fn check_out(
     attempt_roots: &[PathBuf],
 ) -> Result<(), Error> {
     let place = match direct_base {
-        Some(commit) => Place::Detached {
-            commit,
-            scratch: false,
-        },
+        Some(commit) => {
+            if !pending {
+                fetched(dir, &commit)?;
+            }
+            Place::Detached {
+                commit,
+                scratch: false,
+            }
+        }
         None => file.place()?,
     };
     if pending {
         let commit = match &place {
+            // An existing branch supplies its own tip. Only creating a branch needs a base.
+            Place::Branch(target) if target.base.is_none() => file.tip.clone(),
             Place::Branch(target) => based(target)?,
             Place::Detached { commit, .. } => commit.clone(),
         };
@@ -547,7 +558,7 @@ pub fn check_out(
 }
 
 /// `commit`, fetched from origin by its id, and read back as that commit.
-pub(crate) fn fetched(dir: &Path, commit: &Oid) -> Result<Oid, Error> {
+fn fetched(dir: &Path, commit: &Oid) -> Result<Oid, Error> {
     crate::git::fetch(dir, commit.as_str())?;
     let peeled = crate::git::commit(dir, commit.as_str())?;
     match peeled == *commit {

@@ -580,8 +580,14 @@ fn direct_grant(dir: &Path, target: &types::Target, main: &Oid) -> Result<(), Er
     Ok(())
 }
 
-fn direct_setup(dir: &Path, target: &types::Target) -> Result<Oid, Error> {
-    let main = crate::git::main_tip(dir).and_then(|main| {
+fn direct_setup(dir: &Path, target: &types::Target) -> Result<Oid, Preparation> {
+    let main = crate::git::main_tip(dir);
+    let failure = if main.is_err() {
+        Preparation::Setup
+    } else {
+        Preparation::Verify
+    };
+    let main = main.and_then(|main| {
         direct_grant(dir, target, &main)?;
         Ok(main)
     });
@@ -591,12 +597,12 @@ fn direct_setup(dir: &Path, target: &types::Target) -> Result<Oid, Error> {
     });
     match (main, pull, worktree::direct_destination(dir)) {
         (Ok(main), None, Ok(())) => Ok(main),
-        (main, pull, destination) => Err(Error::DirectSetup(
+        (main, pull, destination) => Err(failure(Error::DirectSetup(
             [main.err(), pull, destination.err()]
                 .into_iter()
                 .flatten()
                 .collect(),
-        )),
+        ))),
     }
 }
 
@@ -690,9 +696,24 @@ impl Take<'_> {
     fn manual(self) -> bool {
         matches!(self, Self::ExplicitWorker | Self::ConfiguredWorker { .. })
     }
+
+    fn clone_into(self, dir: &Path, origin: &str) -> Result<(), Error> {
+        if self.manual() {
+            // Leave the checkout empty until direct work has verified its grant.
+            worktree::clone_for_work(dir, origin)
+        } else {
+            crate::git::clone_into(dir, origin)
+        }
+    }
 }
 
-/// The runner's validated origins for this launch, passed to its own executable.
+pub(crate) enum WorkerClone {
+    BeforeClaim(String),
+    AfterClaim(CloneOrigins),
+    Pending(CloneOrigins),
+}
+
+/// The validated origins for this launch. The loop passes these to its own executable.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct CloneOrigins {
     pub(crate) fallback: String,
@@ -708,6 +729,20 @@ impl CloneOrigins {
         self.repositories
             .get(&target.repository.to_ascii_lowercase())
             .map(String::as_str)
+    }
+
+    fn check_base(&self, target: Option<&types::Target>) -> Result<(), Error> {
+        if let Some(target) = target
+            && let Some(origin) = self.mapped(target)
+            && origin != self.fallback
+        {
+            return Err(Error::BaseOriginMismatch {
+                repository: target.repository.clone(),
+                base_origin: worktree::uncredentialed(&self.fallback),
+                target_origin: worktree::uncredentialed(origin),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -781,6 +816,7 @@ impl ClaimRequest<'_> {
         dir: &Path,
         reap: &[String],
         origins: &CloneOrigins,
+        mode: Take<'_>,
         status: Option<&Path>,
     ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
         let (reply, fallback_tip) = match self.send(None).await {
@@ -793,8 +829,9 @@ impl ClaimRequest<'_> {
                     self.launch,
                     types::Problem::Plain(problem)
                 );
-                let main = crate::git::clone_into(dir, &origins.fallback)
-                    .and_then(|()| ready_tip(dir, reap))
+                let main = mode
+                    .clone_into(dir, &origins.fallback)
+                    .and_then(|()| ready_tip(dir, reap, mode))
                     .inspect_err(|error| {
                         setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
                     })?;
@@ -817,19 +854,12 @@ impl ClaimRequest<'_> {
             why: Box::new(why),
         };
         let prepared = match fallback_tip {
-            Some(main) => match target {
-                Some(target) if origin != origins.fallback => Err((
-                    Error::BaseOriginMismatch {
-                        repository: target.repository.clone(),
-                        base_origin: worktree::uncredentialed(&origins.fallback),
-                        target_origin: worktree::uncredentialed(origin),
-                    },
-                    Some(dir),
-                )),
-                _ => Ok(CheckoutTip::BeforeClaim(main)),
-            },
-            None => match clone_after_claim(dir, origin) {
-                Ok(()) => ready_tip(dir, reap)
+            Some(main) => origins
+                .check_base(target)
+                .map(|()| CheckoutTip::BeforeClaim(main))
+                .map_err(|why| (why, Some(dir))),
+            None => match clone_after_claim(dir, origin, mode) {
+                Ok(()) => ready_tip(dir, reap, mode)
                     .map(CheckoutTip::AfterClaim)
                     .map_err(|why| (clone_setup(why), Some(dir))),
                 Err((why, site)) => Err((clone_setup(why), site)),
@@ -859,7 +889,11 @@ impl ClaimRequest<'_> {
 
 /// Git can leave a clone when it fails to check out files. Only use a directory
 /// that appeared at this launch's path during the clone, without following links.
-fn clone_after_claim<'a>(dir: &'a Path, origin: &str) -> Result<(), (Error, Option<&'a Path>)> {
+fn clone_after_claim<'a>(
+    dir: &'a Path,
+    origin: &str,
+    mode: Take<'_>,
+) -> Result<(), (Error, Option<&'a Path>)> {
     let metadata = || {
         match dir.symlink_metadata() {
             Ok(meta) => Ok(Some(meta)),
@@ -869,14 +903,14 @@ fn clone_after_claim<'a>(dir: &'a Path, origin: &str) -> Result<(), (Error, Opti
         .inspect_err(|error| eprintln!("cm: could not inspect the launch directory: {error}"))
     };
     let fresh = matches!(metadata(), Ok(None));
-    crate::git::clone_into(dir, origin).map_err(|error| {
+    mode.clone_into(dir, origin).map_err(|error| {
         let safe = fresh && matches!(metadata(), Ok(Some(meta)) if meta.is_dir());
         (error, safe.then_some(dir))
     })
 }
 
-fn ready_tip(dir: &Path, reap: &[String]) -> Result<Oid, Error> {
-    worktree::ready(dir, reap, false)?;
+fn ready_tip(dir: &Path, reap: &[String], mode: Take<'_>) -> Result<Oid, Error> {
+    worktree::ready(dir, reap, mode.manual())?;
     crate::git::main_tip(dir)
 }
 
@@ -938,7 +972,7 @@ async fn take(
     };
     let pending = match existing {
         Some(dir) => worktree::ready(dir, &args.reap, worker).inspect_err(before_claim)?,
-        None => false,
+        None => manual && clone.is_some(),
     };
     let main_tip = || {
         existing
@@ -985,7 +1019,7 @@ async fn take(
     let acquired = match clone {
         Some((dir, origins)) => {
             request
-                .claim_then_clone(dir, &args.reap, origins, status)
+                .claim_then_clone(dir, &args.reap, origins, mode, status)
                 .await
         }
         None => {
@@ -1063,41 +1097,45 @@ async fn take(
             let text = std::fs::read_to_string(&held).map_err(|e| Error::io(&held, e))?;
             handed(&text, hash, &held.display().to_string())?;
         }
-        let verify: Result<Option<Oid>, Error> = (|| {
+        let verify: Result<Option<Oid>, Preparation> = (|| {
             if !already_laid {
-                handed(packet, hash, "the claim's packet")?;
+                handed(packet, hash, "the claim's packet").map_err(Preparation::Verify)?;
+                // The no_base retry may have reached the API before its reply was lost.
+                if let Take::ConfiguredWorker { plan, .. } = mode
+                    && let Some(WorkerClone::Pending(origins)) = &plan.clone
+                {
+                    origins
+                        .check_base(file.target.as_ref())
+                        .map_err(Preparation::Setup)?;
+                }
                 // Main may have moved since this launch first sent its client base.
                 if claimed.repeated
                     && let (CardKind::Work, Some(target)) = (file.card_kind, &file.target)
                     && matches!(target.base, Some(types::TargetBase::ClientBase(_)))
                 {
-                    file.tip = worktree::based(target)?;
+                    file.tip = worktree::based(target).map_err(Preparation::Verify)?;
                 }
             }
             if worker && file.card_kind == CardKind::Work && args.direct && !file.direct {
-                return Err(Error::WorktreeNeedsDirect);
+                return Err(Preparation::Verify(Error::WorktreeNeedsDirect));
             }
             let direct_base = if file.direct && file.card_kind == CardKind::Work {
-                let target = direct_target(&file)?;
+                let target = direct_target(&file).map_err(Preparation::Verify)?;
                 let fresh = if manual {
                     Some(direct_setup(dir, target)?)
                 } else {
-                    direct_grant(dir, target, &main)?;
+                    direct_grant(dir, target, &main).map_err(Preparation::Verify)?;
                     None
                 };
                 let base = if !already_laid
+                    && target.base.is_some()
                     && (pending || matches!(mode, Take::ConfiguredWorker { .. }))
                 {
-                    let base = worktree::based(target)?;
-                    if !pending {
-                        worktree::fetched(dir, &base)?;
-                    }
-                    Some(base)
+                    Some(worktree::based(target).map_err(Preparation::Verify)?)
                 } else {
                     None
                 };
-                // The worktree starts at the claim's pin. The submission floor also
-                // excludes work already on main before this launch could run.
+                // Fresh main is the submission floor and the checkout for unpinned work.
                 if !already_laid && let Some(fresh) = fresh {
                     file.tip = fresh;
                 }
@@ -1122,9 +1160,7 @@ async fn take(
             }
             Ok(())
         };
-        let prepared = verify
-            .map_err(Preparation::Verify)
-            .and_then(|base| prepare(base).map_err(Preparation::Setup));
+        let prepared = verify.and_then(|base| prepare(base).map_err(Preparation::Setup));
         if let Err(problem) = prepared {
             let reason =
                 |error: &Error| format!("the worktree could not be set up for the claim: {error}");
@@ -1989,7 +2025,6 @@ fn plan(
     checkout: Checkout,
     loop_worker: bool,
 ) -> Result<(WorkerPlan, Option<WorkerConfig>), Error> {
-    let needs_settings = checkout.needs_origin() || worker.command.is_empty();
     // The loop already resolved its lane and authorized its start. Its child uses that
     // configuration even if the user's default lane table differs or cannot be read.
     if let Checkout::Existing(dir) | Checkout::Missing(dir) = &checkout
@@ -2001,6 +2036,7 @@ fn plan(
             None,
         ));
     }
+    let needs_settings = worker.command.is_empty() || checkout.needs_origin()?;
     let table = worker
         .lanes
         .clone()
@@ -2078,8 +2114,14 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         (None, true) => Take::LoopWorker,
         (None, false) => Take::ExplicitWorker,
     };
-    if let Some(origin) = &plan.origin {
-        worktree::clone_for_work(dir, origin)?;
+    let origins = match &plan.clone {
+        Some(WorkerClone::BeforeClaim(origin)) => {
+            worktree::clone_for_work(dir, origin)?;
+            None
+        }
+        Some(WorkerClone::AfterClaim(origins)) => Some(origins),
+        Some(WorkerClone::Pending(_)) => None,
+        None => worker.clone_origins.as_ref(),
     };
     let claim = ClaimArgs {
         lane: worker.lane,
@@ -2095,7 +2137,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         &claim,
         &launch,
         mode,
-        worker.clone_origins.as_ref(),
+        origins,
         worker.setup_status.as_deref(),
         &worker.attempt_roots,
     )
