@@ -1,10 +1,10 @@
-//! Only the last reason printed for each lane survives a successful pass.
+//! Remember lane holds and read failures independently across loop passes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 
-use super::stamp;
+use super::{gauge::Account, stamp};
 use crate::api::types;
 use crate::id::same;
 
@@ -27,6 +27,7 @@ pub(super) enum Read {
 pub(super) struct Notices {
     lanes: BTreeMap<String, Reason>,
     failed: BTreeSet<Read>,
+    unread: BTreeSet<String>,
 }
 
 fn one_line(detail: impl Display) -> String {
@@ -53,6 +54,24 @@ impl Notices {
                 tracing::info!("cm run: {name}: {}. Skipping starts", one_line(error));
             }
             Err(_) => {}
+        }
+    }
+
+    pub(super) fn gauge<T, E: Display>(&mut self, account: Account<'_>, reading: &Result<T, E>) {
+        let account = account.to_string();
+        match reading {
+            Err(error) if self.unread.insert(account.clone()) => {
+                tracing::info!(
+                    account,
+                    "cm run: owner note: codexbar failed to read the {account} weekly gauge twice ({}). \
+                     No new starts on {account} until the gauge reads again, even with push_through.",
+                    one_line(error)
+                );
+            }
+            Ok(_) if self.unread.remove(&account) => {
+                tracing::info!(account, "cm run: {account} weekly gauge reads again");
+            }
+            _ => {}
         }
     }
 
