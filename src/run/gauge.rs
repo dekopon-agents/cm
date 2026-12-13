@@ -1,4 +1,4 @@
-//! Weekly allowances for one loop pass. A push-through binds to the reset the gauge read.
+//! Weekly allowances for one loop pass. Only Codex binds a push-through to the gauge reset.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -92,9 +92,9 @@ impl ResetTime {
         })
     }
 
-    fn reached(&self, now: u64) -> bool {
-        // unix_timestamp floors to a whole second, including before the Unix epoch.
-        i128::from(now) >= i128::from(self.instant.unix_timestamp())
+    fn reached(&self, now: OffsetDateTime) -> bool {
+        // A nonzero fraction beyond nanoseconds puts the cutoff just after this instant.
+        now > self.instant || (now == self.instant && self.fraction().len() <= 9)
     }
 
     fn too_far_from(&self, reset: &Self) -> bool {
@@ -159,6 +159,7 @@ impl fmt::Display for NoReset {
 
 enum Hold<'a> {
     Lapsed(&'a ResetTime),
+    GaugeUnread,
     NoReset(&'a NoReset),
     DifferentWeek {
         until: &'a ResetTime,
@@ -171,6 +172,7 @@ impl fmt::Display for Hold<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Lapsed(until) => write!(f, "the entry lapsed at {until}"),
+            Self::GaugeUnread => f.write_str("the gauge was not read"),
             Self::NoReset(why) => write!(f, "no reset is known ({why})"),
             Self::DifferentWeek { until, reset } => {
                 write!(
@@ -184,18 +186,39 @@ impl fmt::Display for Hold<'_> {
 }
 
 fn check<'a>(
+    account: Account<'_>,
+    until: &'a ResetTime,
+    reading: &'a Result<Reading, Box<Unread>>,
+    now: OffsetDateTime,
+) -> Result<(), Hold<'a>> {
+    match (account, reading) {
+        (Account::Claude(_), Err(_)) => Err(Hold::GaugeUnread),
+        (Account::Claude(_), Ok(_)) if until.reached(now) => Err(Hold::Lapsed(until)),
+        (Account::Claude(_), Ok(_)) => Ok(()),
+        (Account::Codex, reading) => {
+            let reset = match reading {
+                Ok(value) => value.reset.as_ref(),
+                Err(_) => Err(&NoReset::GaugeUnread),
+            };
+            check_codex(until, reset, now.unix_timestamp())
+        }
+    }
+}
+
+fn check_codex<'a>(
     until: &'a ResetTime,
     reset: Result<&'a ResetTime, &'a NoReset>,
-    now: u64,
+    now: i64,
 ) -> Result<(), Hold<'a>> {
-    if until.reached(now) {
+    // Codex enforces both boundaries at the start of the whole second.
+    if now >= until.instant.unix_timestamp() {
         return Err(Hold::Lapsed(until));
     }
     let reset = reset.map_err(Hold::NoReset)?;
     if until.too_far_from(reset) {
         return Err(Hold::DifferentWeek { until, reset });
     }
-    if reset.reached(now) {
+    if now >= reset.instant.unix_timestamp() {
         return Err(Hold::ResetPassed(reset));
     }
     Ok(())
@@ -419,19 +442,15 @@ impl Gate {
         &mut self,
         account: Account<'_>,
         until: Option<&'a ResetTime>,
-        now: u64,
+        now: OffsetDateTime,
     ) -> Permission<'a> {
         let reading = match &self.state {
             State::BelowCeiling => return Permission::Start,
             State::AtCeiling { reading, .. } => reading,
             State::Held(_) => return Permission::Hold,
         };
-        let reset = match reading {
-            Ok(value) => value.reset.as_ref(),
-            Err(_) => Err(&NoReset::GaugeUnread),
-        };
         let refusal = match until {
-            Some(until) => match check(until, reset, now) {
+            Some(until) => match check(account, until, reading, now) {
                 Ok(()) => return Permission::PushThrough(until),
                 Err(reason) => format!(". push_through until {until} refused ({reason})"),
             },
@@ -465,6 +484,35 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_push_through_ends_exactly_at_until_without_a_reset() {
+        let account = Account::Claude("example");
+        let tick = time::Duration::nanoseconds(1);
+        let noon = ResetTime::parse("2026-12-14T12:00:00Z").unwrap().instant;
+        let half = noon + time::Duration::milliseconds(500);
+        for (text, boundary) in [
+            ("2026-12-14T12:00:00Z", noon),
+            ("2026-12-14T07:00:00.5000000000-05:00", half),
+            ("2026-12-14T12:00:00.5000000001Z", half + tick),
+        ] {
+            let until = ResetTime::parse(text).unwrap();
+            for now in [boundary - tick, boundary, boundary + tick] {
+                let reading = Reading {
+                    used: 99.0,
+                    reset: Err(NoReset::Missing),
+                };
+                let mut gate = Gate::new("cm run", account, Ok(reading));
+                let permission = gate.permission(account, Some(&until), now);
+                if now < boundary {
+                    assert!(matches!(permission, Permission::PushThrough(_)), "{text}");
+                } else {
+                    assert!(matches!(permission, Permission::Hold), "{text}");
+                    assert!(gate.hold().unwrap().contains("entry lapsed"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_earlier_boundary_holds_at_the_whole_second() {
@@ -502,10 +550,10 @@ mod tests {
             } else {
                 &reset
             };
-            let boundary = earlier.instant.unix_timestamp() as u64;
-            assert!(check(&until, Ok(&reset), boundary - 1).is_ok());
+            let boundary = earlier.instant.unix_timestamp();
+            assert!(check_codex(&until, Ok(&reset), boundary - 1).is_ok());
             for now in [boundary, boundary + 1] {
-                let line = match check(&until, Ok(&reset), now) {
+                let line = match check_codex(&until, Ok(&reset), now) {
                     Ok(()) => panic!("authorized a start after the earlier boundary {earlier}"),
                     Err(hold) => hold.to_string(),
                 };
@@ -520,25 +568,25 @@ mod tests {
     #[test]
     fn refusal_reason_follows_the_documented_precedence() {
         let reset = ResetTime::parse("2026-12-14T12:00:00.500Z").unwrap();
-        let now = reset.instant.unix_timestamp() as u64;
+        let now = reset.instant.unix_timestamp();
         let lapsed = ResetTime::parse("2026-12-14T12:00:00.900Z").unwrap();
         let wrong_week = ResetTime::parse("2026-12-14T13:00:00.501Z").unwrap();
         let within_an_hour = ResetTime::parse("2026-12-14T14:00:00.500+01:00").unwrap();
         assert!(matches!(
-            check(&lapsed, Err(&NoReset::Missing), now),
+            check_codex(&lapsed, Err(&NoReset::Missing), now),
             Err(Hold::Lapsed(_))
         ));
         assert!(matches!(
-            check(&wrong_week, Err(&NoReset::Missing), now),
+            check_codex(&wrong_week, Err(&NoReset::Missing), now),
             Err(Hold::NoReset(_))
         ));
         assert!(matches!(
-            check(&wrong_week, Ok(&reset), now),
+            check_codex(&wrong_week, Ok(&reset), now),
             Err(Hold::DifferentWeek { .. })
         ));
-        assert!(check(&within_an_hour, Ok(&reset), now - 1).is_ok());
+        assert!(check_codex(&within_an_hour, Ok(&reset), now - 1).is_ok());
         assert!(matches!(
-            check(&within_an_hour, Ok(&reset), now),
+            check_codex(&within_an_hour, Ok(&reset), now),
             Err(Hold::ResetPassed(_))
         ));
     }

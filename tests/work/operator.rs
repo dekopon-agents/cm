@@ -373,6 +373,30 @@ fn stamp(at: time::OffsetDateTime) -> String {
 }
 
 #[test]
+fn manual_claude_push_through_requires_usage_but_survives_a_reset() {
+    let op = Operator::new(false, FILES);
+    let profile = op.claude();
+    let now = time::OffsetDateTime::now_utc();
+    let until = stamp(now + time::Duration::minutes(20));
+    let reset = stamp(now - time::Duration::minutes(10));
+    op.settings_prefix(&format!(
+        "push_through = [{{ account = 'claude:testing', until = '{until}' }}]"
+    ));
+    let api = work_api(op.claim());
+    op.gauge("claude:testing", Some(&profile), "exit 17");
+    let held = op.work(&api).output().unwrap();
+    assert!(!held.status.success(), "{:?}", text(&held));
+    assert!(text(&held).1.contains("weekly gauge unread"));
+    assert!(api.requests().is_empty());
+
+    op.gauge("claude:testing", Some(&profile), &weekly(99, Some(&reset)));
+    let started = op.work(&api).output().unwrap();
+    assert!(started.status.success(), "{:?}", text(&started));
+    assert!(text(&started).1.contains("claude:testing pushed through"));
+    assert!(api.requests()[0].path.ends_with("/starts"));
+}
+
+#[test]
 fn manual_push_through_rechecks_the_entry_after_retry_output_blocks() {
     start_blocked_at_push_through_boundary(false);
 }
@@ -390,9 +414,9 @@ fn start_blocked_at_push_through_boundary(reset_first: bool) {
 
     let op = Operator::new(false, FILES);
     let (account, profile) = if reset_first {
-        ("claude:testing", Some(op.claude()))
-    } else {
         ("codex", None)
+    } else {
+        ("claude:testing", Some(op.claude()))
     };
     let boundary = time::OffsetDateTime::now_utc() + time::Duration::seconds(5);
     let later = boundary + time::Duration::minutes(30);
