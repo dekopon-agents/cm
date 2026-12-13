@@ -15,7 +15,7 @@ pub(crate) use repeat::{WorkerPlan, manual, read_lanes};
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use tracing::Instrument;
 
@@ -742,23 +742,35 @@ impl ShipWorker {
                 "ship-worker requires a matching loop launch".into(),
             ));
         }
-        claim_ship(
+        let worker = claim_ship(
             ctx,
             ctx.epoch()?,
             &self.checkout,
             self.launch,
             ShipStart::Loop {
                 card: self.card,
-                status: self.setup_status,
+                status: &self.setup_status,
             },
-        )
-        .await
+        );
+        // A queue wait lasts a minute and API retries can last longer.
+        // Keep polling the same worker until it finishes or is cancelled.
+        tokio::pin!(worker);
+        loop {
+            if ship::cancelled(Some(&self.setup_status))? {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                result = &mut worker => return result,
+            }
+        }
     }
 }
 
-enum ShipStart {
+enum ShipStart<'a> {
     Once { start: Span, started_at: SystemTime },
-    Loop { card: Id, status: PathBuf },
+    Loop { card: Id, status: &'a Path },
 }
 
 async fn claim_ship(
@@ -766,7 +778,7 @@ async fn claim_ship(
     epoch: &Id,
     dir: &Path,
     launch: Id,
-    start: ShipStart,
+    start: ShipStart<'_>,
 ) -> Result<(), Error> {
     let lane: Id = SHIP.parse().map_err(Error::Input)?;
     let body = types::ClaimBody {
@@ -819,7 +831,7 @@ async fn claim_ship(
         claim: claimed.claim.clone(),
         launch: Some(launch),
     };
-    let end = ship::run(epoch, &held, &claimed, dir, status.as_deref())
+    let end = ship::run(epoch, &held, &claimed, dir, status)
         .await
         .unwrap_or_else(|error| End::Release(format!("the ship script failed: {error}")));
     let verdict = |verdict, findings, merge: Option<String>| {
@@ -833,6 +845,7 @@ async fn claim_ship(
         verdict(word, vec![finding], None)
     };
     let (report, stop) = match end {
+        End::Cancelled => return Ok(()),
         End::Accept(merge) => (
             verdict(
                 types::VerdictWord::Accept,
@@ -848,10 +861,15 @@ async fn claim_ship(
         End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
         End::NoQueue(why) => (Report::release(closing(why.clone())), Some((why, true))),
     };
+    // Synchronous forge and Git commands can finish the script before the
+    // timer gets another turn. Check again before any fault or report.
     // No queue: the fault goes first, so a pass that dies after it still leaves the lane
     // paused, and the release after it makes the gate claimable again.
     let filed = match &stop {
         Some((why, true)) => {
+            if ship::cancelled(status)? {
+                return Ok(());
+            }
             let body = types::Reason {
                 reason: why.clone(),
             };
@@ -867,6 +885,9 @@ async fn claim_ship(
         }
         _ => Ok(()),
     };
+    if ship::cancelled(status)? {
+        return Ok(());
+    }
     ctx.answer(&work::deliver_ship(&held, report, &claimed.card).await?)?;
     match stop {
         None => Ok(()),

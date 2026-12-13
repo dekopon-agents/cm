@@ -2928,6 +2928,128 @@ fn the_same_ceiling_time_is_said_once_across_lease_errors_and_release() {
 }
 
 #[test]
+fn cancellation_stops_only_the_affected_workers() {
+    cancel_workers(false);
+}
+
+#[test]
+fn cancellation_reaches_detached_workers_after_restart() {
+    cancel_workers(true);
+}
+
+fn cancel_workers(restart: bool) {
+    let rig = Rig::new();
+    let lanes = ["build", "review", "other"];
+    rig.configure(&lanes.map(|name| (name, "codex-exec", "model-a", "high")));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+finish() {
+    sleep 1
+    echo saved > source
+    printf '{"summary":"Finished during grace"}' > .cm/result.json
+    exit 0
+}
+trap finish TERM
+touch ready
+i=0
+while [ ! -f "$HOME/finish" ] && [ "$i" -lt 600 ]; do
+    sleep .05
+    i=$((i + 1))
+done
+printf '{"ask":"normal exit"}' > .cm/result.json
+"#,
+    );
+    let service = rig.basic(lanes.map(|name| lane(name, &[name], 1, 0)).into());
+    let cancelled = rig.path("cancelled.json");
+    let api = StandIn::start(move |req, _| {
+        if cancelled.exists() {
+            match req.path.split('?').next().unwrap() {
+                DEMAND => return (200, json!({"lanes": []}).to_string()),
+                EVENTS => return (200, fs::read_to_string(&cancelled).unwrap()),
+                _ => {}
+            }
+        }
+        service.answer(req)
+    });
+    let runner = rig.run(&api, if restart { "60" } else { "1" });
+    let mut events = Vec::new();
+    let mut workers = BTreeMap::new();
+    for claim in calls(&api, "/claims", 3) {
+        let body = claim.json();
+        let card = body["card"].as_str().unwrap();
+        let launch = &body["launch"];
+        let seq = events.len() as u64 + 1;
+        let mut start = start_event(seq, card, rig.now);
+        start["launch"] = launch.clone();
+        events.extend([start, claim_event(seq + 1, card, rig.now, launch, card, 1)]);
+        let launch = launch.as_str().unwrap();
+        let tree = rig.path(&format!("trees/{card}/{launch}"));
+        let log = rig.path(&format!("logs/{card}/{launch}.log"));
+        until(|| tree.join("ready").exists().then_some(()));
+        workers.insert(card.to_owned(), (tree, log));
+    }
+    calls(&api, "/health", 1);
+    events.push(
+        json!({"seq": 7, "at": rig.now, "actor": "test", "verb": "cancel",
+        "event": {"verb": "cancel", "card": "build", "dependents": "cancel", "reason": "obsolete"},
+        "receipt": {"kind": "cancelled", "cards": ["build", "REVIEW"]}}),
+    );
+    fs::write(
+        rig.path("pending.json"),
+        json!({"lineage": "l-1", "page": "all", "entries": events}).to_string(),
+    )
+    .unwrap();
+    let publish = || fs::rename(rig.path("pending.json"), rig.path("cancelled.json")).unwrap();
+    let began = Instant::now();
+    let runner = if restart {
+        runner.stop();
+        publish();
+        rig.run(&api, "60")
+    } else {
+        publish();
+        runner
+    };
+    let finished = |name: &str| {
+        let log = fs::File::open(&workers[name].1).unwrap();
+        until(|| match log.try_lock() {
+            Ok(()) => Some(()),
+            Err(fs::TryLockError::WouldBlock) => None,
+            Err(fs::TryLockError::Error(error)) => panic!("{error}"),
+        });
+    };
+    finished("build");
+    finished("review");
+    let elapsed = began.elapsed();
+    let other_running = !workers["other"].0.join(".cm/result.json").exists();
+    fs::write(rig.path("home/finish"), "").unwrap();
+    finished("other");
+    runner.stop();
+    assert!(
+        elapsed >= Duration::from_secs(5),
+        "short grace: {elapsed:?}"
+    );
+    assert!(other_running);
+    let reports: Vec<_> = api
+        .requests()
+        .into_iter()
+        .filter(|req| req.path.contains("/claims/"))
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].path.ends_with("/claim-other/asks"));
+    for name in ["build", "review"] {
+        let tree = &workers[name].0;
+        assert_eq!(fs::read_to_string(tree.join("source")).unwrap(), "saved\n");
+        assert!(tree.join(".cm/result.json").exists());
+        assert_eq!(
+            sh(tree, &["rev-parse", "HEAD"]),
+            sh(tree, &["rev-parse", "main"])
+        );
+    }
+}
+
+#[test]
 fn expired_and_cut_claims_cost_a_slot_while_a_cancelled_card_does_not() {
     let rig = Rig::new();
     rig.configure(&[

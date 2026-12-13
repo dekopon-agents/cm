@@ -170,34 +170,68 @@ impl History {
         );
     }
 
+    fn logs<'a>(
+        &self,
+        start: &'a Start,
+        dirs: &'a mut BTreeMap<String, Vec<PathBuf>>,
+    ) -> &'a [PathBuf] {
+        let Start {
+            lane,
+            launch,
+            source,
+        } = start;
+        match source {
+            Source::Confirmed { logs, .. } => std::slice::from_ref(logs),
+            Source::Event(_) => dirs.entry(lane.clone()).or_insert_with(|| {
+                self.directories(lane).unwrap_or_else(|error| {
+                    super::logging::diagnostic!(
+                        lane = lane,
+                        launch = launch.as_str(),
+                        "cm run: cannot find worktree setup on {lane}: {error}"
+                    );
+                    Vec::new()
+                })
+            }),
+        }
+    }
+
+    pub(super) fn stop_cancelled(&self, claims: &super::history::History) {
+        let mut dirs = BTreeMap::new();
+        for key in claims.cancelled() {
+            let Some(start) = self.starts.get(key) else {
+                continue;
+            };
+            let Start { launch, lane, .. } = start;
+            for dir in self.logs(start, &mut dirs) {
+                if !worker_running(&log_path(dir, launch), lane, key) {
+                    continue;
+                }
+                let marker = setup::cancellation(&setup::path(dir, launch));
+                match fs::File::create_new(&marker) {
+                    Ok(_) => {
+                        tracing::info!(lane, launch = key, "cm run: stopping cancelled worker")
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) => tracing::info!(
+                        lane,
+                        launch = key,
+                        "cm run: cannot write {}: {error}",
+                        marker.display()
+                    ),
+                }
+            }
+        }
+    }
+
     pub(super) fn refresh(&mut self) {
         self.pending.clear();
         let mut dirs = BTreeMap::new();
-        for (
-            key,
-            Start {
-                lane,
-                launch,
-                source,
-            },
-        ) in &self.starts
-        {
+        for (key, start) in &self.starts {
             if self.outcomes.contains_key(key) {
                 continue;
             }
-            let paths = match source {
-                Source::Confirmed { logs, .. } => std::slice::from_ref(logs),
-                Source::Event(_) => dirs.entry(lane).or_insert_with(|| {
-                    self.directories(lane).unwrap_or_else(|error| {
-                        super::logging::diagnostic!(
-                            lane = lane,
-                            launch = launch.as_str(),
-                            "cm run: cannot find worktree setup on {lane}: {error}"
-                        );
-                        Vec::new()
-                    })
-                }),
-            };
+            let Start { lane, launch, .. } = start;
+            let paths = self.logs(start, &mut dirs);
             let mut running = false;
             let record = paths.iter().find_map(|dir| {
                 // Check liveness first. A worker that exits during this check either

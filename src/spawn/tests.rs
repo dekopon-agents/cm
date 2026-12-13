@@ -425,7 +425,7 @@ fn a_visible_harness_exit_wins_at_an_expired_cutoff() {
         std::thread::sleep(TICK);
     }
     assert!(matches!(
-        supervised.wait("fixture shell", Some(0), SHORT, |_| {}).unwrap(),
+        supervised.wait("fixture shell", Some(0), None, SHORT, |_| {}).unwrap(),
         (Ran::Exited(status), _) if status.code() == Some(37)
     ));
 }
@@ -446,7 +446,7 @@ fn a_cutoff_marks_the_bytes_already_queued_before_term() {
     let mut passed = Vec::new();
     let mut cutoff_at = None;
     let (ran, _) = supervised
-        .wait("fixture shell", Some(0), SHORT, |event| match event {
+        .wait("fixture shell", Some(0), None, SHORT, |event| match event {
             HarnessOutput::Bytes(bytes) => passed.extend_from_slice(bytes),
             HarnessOutput::Cutoff => cutoff_at = Some(passed.len()),
         })
@@ -485,7 +485,7 @@ fn a_stopped_watcher_cannot_block_shutdown() {
     }
     assert!(signal_fixture("STOP", &watcher));
     let (ran, _) = supervised
-        .wait("fixture shell", Some(0), SHORT, |_| {})
+        .wait("fixture shell", Some(0), None, SHORT, |_| {})
         .unwrap();
     assert!(matches!(ran, Ran::Cut { cutoff: 0, .. }));
     assert!(!alive(&watcher));
