@@ -17,7 +17,7 @@ use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::plan::{Remedy, Verdict, call, with};
-use crate::run::{self, WorkerPlan, WorkerSettings};
+use crate::run::{self, WorkerPlan};
 use crate::setup::{self, Outcome as Setup, Stage};
 use crate::telemetry::{self, Span};
 use crate::worktree::{self, Checkout, ClaimFile, Place};
@@ -717,6 +717,7 @@ struct ClaimRequest<'a> {
     launch: &'a Id,
     card: Option<&'a Id>,
     account: Option<&'a str>,
+    resume: Option<&'a WorkerPlan>,
 }
 
 enum CheckoutTip {
@@ -725,7 +726,7 @@ enum CheckoutTip {
 }
 
 impl ClaimRequest<'_> {
-    async fn send(&self, base: Option<String>) -> Result<Option<types::ClaimReply>, Error> {
+    async fn send(&mut self, base: Option<String>) -> Result<Option<types::ClaimReply>, Error> {
         let body = types::ClaimBody {
             base,
             card: self.card.map(Id::to_string),
@@ -743,10 +744,25 @@ impl ClaimRequest<'_> {
         if let Some(card) = &body.card {
             trace.requested_card(card);
         }
+        // A configured resume has no start request. Authorize only its first claim
+        // send, after client setup, even if the reply is lost.
+        let mut gate = self.resume.take().and_then(WorkerPlan::start_gate);
+        let (epoch, lane) = (self.epoch, self.lane);
         let reply = api::patiently(|| {
-            let work = with(self.epoch, self.lane.as_str())?;
+            let work = with(epoch, lane.as_str())?;
             let body = &body;
-            Ok(async move { call!(work, claim, self.epoch.as_str(), self.lane.as_str(), body) })
+            let gate = gate.take();
+            Ok(async move {
+                let announce = match gate {
+                    Some(gate) => gate.authorize(lane)?,
+                    None => None,
+                };
+                let reply = call!(work, claim, epoch.as_str(), lane.as_str(), body);
+                if let Some(announce) = announce {
+                    announce();
+                }
+                reply
+            })
         })
         .await;
         trace.claim_reply(&reply);
@@ -761,7 +777,7 @@ impl ClaimRequest<'_> {
     }
 
     async fn claim_then_clone(
-        &self,
+        &mut self,
         dir: &Path,
         reap: &[String],
         origins: &CloneOrigins,
@@ -953,8 +969,13 @@ async fn take(
     if manual {
         tip = main_tip()?;
     }
+    let resume = match (launch, mode) {
+        (Launch::Recorded(_), Take::ConfiguredWorker { plan, .. }) => Some(plan),
+        _ => None,
+    };
     let launch = launch.id();
-    let request = ClaimRequest {
+    let mut request = ClaimRequest {
+        resume,
         epoch,
         lane: &args.lane,
         launch,
@@ -1888,8 +1909,8 @@ pub struct Worker {
     /// The runner's per-launch setup outcome file.
     #[arg(long, hide = true)]
     setup_status: Option<PathBuf>,
-    /// Overrides the configured harness. It reads the packet on stdin and leaves its result
-    /// in `.cm/result.json` following `.cm/result.schema.json`.
+    /// With --launch, overrides the configured harness. Reads the packet on stdin and
+    /// leaves its result in `.cm/result.json` following `.cm/result.schema.json`.
     #[arg(last = true)]
     command: Vec<String>,
 }
@@ -1917,7 +1938,7 @@ async fn check_head(ctx: &Ctx, lane: &Id, requested: &Id) -> Result<(), Error> {
 
 struct WorkerConfig {
     lanes: PathBuf,
-    settings: WorkerSettings,
+    settings: Option<PathBuf>,
 }
 
 impl WorkerConfig {
@@ -1939,7 +1960,7 @@ impl WorkerConfig {
         if ctx.json {
             command.push("--json".to_owned());
         }
-        if let WorkerSettings::Required(settings) = &self.settings {
+        if let Some(settings) = &self.settings {
             command.extend([
                 "--settings".to_owned(),
                 shell_word(&settings.to_string_lossy()),
@@ -1957,10 +1978,6 @@ impl WorkerConfig {
                 .iter()
                 .map(|path| format!("--reap={}", shell_word(path))),
         );
-        if !worker.command.is_empty() {
-            command.push("--".to_owned());
-            command.extend(worker.command.iter().map(|arg| shell_word(arg)));
-        }
         Ok(command.join(" "))
     }
 }
@@ -1968,28 +1985,15 @@ impl WorkerConfig {
 fn plan(
     ctx: &Ctx,
     worker: &Worker,
-    launch: &Launch,
+    launch: &Id,
     checkout: Checkout,
     loop_worker: bool,
 ) -> Result<(WorkerPlan, Option<WorkerConfig>), Error> {
-    let new_start = matches!(launch, Launch::New(_));
     let needs_settings = checkout.needs_origin() || worker.command.is_empty();
-    let explicit_checkout = match &checkout {
-        Checkout::Existing(dir)
-            if !needs_settings
-                && !new_start
-                && worker.lanes.is_none()
-                && worker.settings.is_none() =>
-        {
-            Some(dir)
-        }
-        _ => None,
-    };
     // The loop already resolved its lane and authorized its start. Its child uses that
     // configuration even if the user's default lane table differs or cannot be read.
     if let Checkout::Existing(dir) | Checkout::Missing(dir) = &checkout
         && loop_worker
-        && !new_start
         && !worker.command.is_empty()
     {
         return Ok((
@@ -2002,7 +2006,10 @@ fn plan(
         .clone()
         .map_or_else(|| ctx.config()?.lanes(), Ok)
         .and_then(|path| run::read_lanes(&path).map(|table| (path, table)));
-    if let Some(dir) = explicit_checkout
+    if let Checkout::Existing(dir) = &checkout
+        && !needs_settings
+        && worker.lanes.is_none()
+        && worker.settings.is_none()
         && (matches!(table, Err(Error::MissingConfigDirectory))
             || matches!(&table, Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound))
     {
@@ -2012,23 +2019,23 @@ fn plan(
         ));
     }
     let (lanes, table) = table?;
-    let settings = match &worker.settings {
-        Some(path) => WorkerSettings::Required(path.clone()),
-        None if needs_settings => WorkerSettings::Required(ctx.config()?.settings()?),
-        None => match ctx.config()?.settings() {
-            Ok(path) => WorkerSettings::Default(path),
-            Err(Error::MissingConfigDirectory) => WorkerSettings::Unused,
-            Err(error) => return Err(error),
-        },
+    let settings = if needs_settings {
+        Some(
+            worker
+                .settings
+                .clone()
+                .map_or_else(|| ctx.config()?.settings(), Ok)?,
+        )
+    } else {
+        None
     };
     let plan = run::manual(
         &worker.lane,
-        launch.id(),
+        launch,
         &table,
-        &settings,
+        settings.as_deref(),
         checkout,
         worker.command.clone(),
-        new_start,
     )?;
     Ok((plan, Some(WorkerConfig { lanes, settings })))
 }
@@ -2043,17 +2050,20 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let mut worker = args.worker.ok_or_else(|| {
         Error::Input("give --lane to work a card, or --resend with --worktree".to_owned())
     })?;
+    if worker.launch.is_none() && !worker.command.is_empty() {
+        return Err(Error::WorkerCommandNeedsLaunch);
+    }
     ctx.epoch()?;
     let launch = Launch::resolve(worker.launch.take())?;
+    let checkout = Checkout::find(args.worktree)?;
+    let loop_worker =
+        std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.id().as_str());
+    let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker)?;
     if let Launch::New(_) = launch
         && let Some(card) = &worker.card
     {
         check_head(ctx, &worker.lane, card).await?;
     }
-    let checkout = Checkout::find(args.worktree)?;
-    let loop_worker =
-        std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.id().as_str());
-    let (plan, config) = plan(ctx, &worker, &launch, checkout, loop_worker)?;
     let dir = &plan.dir;
     let retry = if let (Launch::New(id), Some(config)) = (&launch, &config) {
         config.retry(ctx, &worker, id, dir)?

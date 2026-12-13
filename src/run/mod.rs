@@ -8,7 +8,7 @@ mod reviews;
 mod setup;
 mod ship;
 
-pub(crate) use repeat::{WorkerPlan, WorkerSettings, manual, read_lanes};
+pub(crate) use repeat::{WorkerPlan, manual, read_lanes};
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;

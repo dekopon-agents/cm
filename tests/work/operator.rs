@@ -44,6 +44,7 @@ lane = {{ name = "lane-a", asks = 2, preflight = false, after = [], adopts = {ad
         .unwrap();
         fixture.settings(r#"["harness"]"#);
         tool(&fixture.path("bin"), "harness", ASK);
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_cm"), fixture.path("bin/cm")).unwrap();
         fixture.gauge(
             "codex",
             None,
@@ -110,7 +111,19 @@ test "${{CLAUDE_CONFIG_DIR:-}}" = '{profile}'
     }
 
     fn cmd(&self, api: &StandIn) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cm"));
+        self.command(api, env!("CARGO_BIN_EXE_cm"))
+    }
+
+    fn retry(&self, api: &StandIn, line: &str) -> Output {
+        self.command(api, "sh")
+            .args(["-c", line])
+            .env("CM_PATIENCE_SECONDS", "5")
+            .output()
+            .unwrap()
+    }
+
+    fn command(&self, api: &StandIn, program: &str) -> Command {
+        let mut cmd = Command::new(program);
         cmd.current_dir(self.dir.path())
             .env("HOME", self.dir.path())
             .env("XDG_CONFIG_HOME", self.path("config"))
@@ -151,6 +164,15 @@ test "${{CLAUDE_CONFIG_DIR:-}}" = '{profile}'
     }
 }
 
+fn retry_line(out: &Output) -> String {
+    text(out)
+        .1
+        .lines()
+        .find(|line| line.starts_with("cm --epoch"))
+        .unwrap()
+        .to_owned()
+}
+
 fn started(req: &Request) -> (u16, String) {
     (
         200,
@@ -186,11 +208,11 @@ fn manual_model_starts_hold_at_the_weekly_ceiling_or_with_an_unreadable_gauge() 
             ("exit 17".to_owned(), "weekly gauge unread".to_owned()),
         ] {
             op.gauge(account, profile.as_deref(), &script);
-            for override_command in [false, true] {
+            for recorded in [false, true] {
                 let mut cm = op.work(&api);
                 cm.arg("--worktree").arg(&op.work);
-                if override_command {
-                    cm.args(["--", "harness"]);
+                if recorded {
+                    cm.args(["--launch", "recorded"]);
                 }
                 let out = cm.output().unwrap();
                 let err = text(&out).1;
@@ -207,61 +229,61 @@ fn manual_model_starts_hold_at_the_weekly_ceiling_or_with_an_unreadable_gauge() 
 }
 
 #[test]
-fn new_manual_starts_require_a_matching_account_for_model_commands() {
-    for (lane, program, expected) in [
-        ("claude", "codex", "claude:testing"),
-        ("codex", "claude", "codex"),
-        ("person", "codex", "no model account"),
-        ("script", "claude", "no model account"),
-    ] {
-        for configured in [false, true] {
-            if configured && matches!(lane, "person" | "script") {
+fn new_work_refuses_commands_and_kitless_lanes_before_demand_or_setup() {
+    for lane in ["model", "person", "script"] {
+        let op = Operator::new(false, FILES);
+        if lane != "model" {
+            let limits = if lane == "script" {
+                "limits = { capacity = 1, lease = 3600, attempts = 3 }\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                op.path("config/cm/lanes.toml"),
+                format!(
+                    "[files]\n[[lanes]]\nworker = {lane:?}\nkit = false\n{limits}\
+                     lane = {{ name = 'lane-a', asks = 2, preflight = false, after = [], adopts = false }}\n"
+                ),
+            ).unwrap();
+        }
+        token(&op.tokens, "demo", "run", None);
+        for name in ["codex", "Codex", "harness"] {
+            tool(&op.path("bin"), name, r#"touch "$HOME/ran""#);
+        }
+        let api = work_api(op.claim());
+        for command in [
+            &["codex", "exec", "-"][..],
+            &["Codex", "exec", "-"],
+            &["env", "codex", "exec", "-"],
+            &["sh", "-c", "codex exec -"],
+            &[],
+        ] {
+            if lane == "model" && command.is_empty() {
                 continue;
             }
-            let op = Operator::new(false, FILES);
-            tool(&op.path("bin"), program, ASK);
-            let command = op.path("bin").join(program);
-            let mode = if program == "codex" { "exec" } else { "-p" };
-            if configured {
-                op.settings(&format!("[{command:?}, {mode:?}, '-']"));
-            }
-            match lane {
-                "claude" => {
-                    let profile = op.claude();
-                    op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+            for named in [false, true] {
+                let mut cm = op.work(&api);
+                if named {
+                    cm.args(["--card", "card-1"]);
                 }
-                "person" | "script" => {
-                    let limits = if lane == "script" {
-                        "limits = { capacity = 1, lease = 3600, attempts = 3 }\n"
-                    } else {
-                        ""
-                    };
-                    std::fs::write(
-                        op.path("config/cm/lanes.toml"),
-                        format!(
-                            "[files]\n[[lanes]]\nworker = {lane:?}\nkit = false\n{limits}\
-                             lane = {{ name = 'lane-a', asks = 2, preflight = false, after = [], adopts = false }}\n"
-                        ),
-                    ).unwrap();
+                if !command.is_empty() {
+                    cm.arg("--").args(command);
                 }
-                _ => {}
+                let out = cm.output().unwrap();
+                let err = text(&out).1;
+                assert!(!out.status.success(), "{lane} {command:?}: {err}");
+                assert!(err.contains("--launch") && err.contains("command"), "{err}");
+                if command.is_empty() {
+                    assert!(
+                        err.contains("no kit") && err.contains("-- <command>"),
+                        "{err}"
+                    );
+                }
+                assert!(api.requests().is_empty(), "{err}");
+                for path in ["gauge-calls", "clones", "ran"] {
+                    assert!(!op.path(path).exists(), "{path}: {err}");
+                }
             }
-            let api = work_api(op.claim());
-            let mut cm = op.work(&api);
-            if !configured {
-                cm.arg("--").arg(command).args([mode, "-"]);
-            }
-            let out = cm.output().unwrap();
-            let (stdout, stderr) = text(&out);
-            assert!(!out.status.success(), "{stdout}\n{stderr}");
-            assert!(
-                stderr.contains(&format!("command runs {program}")),
-                "{stderr}"
-            );
-            assert!(stderr.contains(expected), "{stderr}");
-            assert!(api.requests().is_empty(), "{stdout}\n{stderr}");
-            assert!(!op.path("gauge-calls").exists());
-            assert!(!op.path("clones").exists());
         }
     }
 }
@@ -717,8 +739,9 @@ fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() 
 }
 
 #[test]
-fn a_lost_claim_reply_retries_direct_with_an_explicit_command_and_worktree() {
+fn a_configured_retry_gauges_once_across_claim_retries_and_runs_direct() {
     let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
+    op.settings(r#"["adopting harness"]"#);
     let profile = op.claude();
     op.gauge("claude:testing", Some(&profile), &weekly(0, None));
     token(&op.tokens, "demo", "run", None);
@@ -727,6 +750,7 @@ fn a_lost_claim_reply_retries_direct_with_an_explicit_command_and_worktree() {
         "adopting harness",
         r#"set -eu
 test -z "$(git branch --show-current)"
+echo ran >> "$HOME/harness-calls"
 test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-testing"
 printf 'A rule\n' > recipe.md
 printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/result.json
@@ -738,7 +762,8 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
         0 => (200, demand(&["card-1"])),
         1 => started(req),
         2 => (503, problem("store", "claim reply was lost")),
-        3 => (200, claim.to_string()),
+        3 => (503, problem("store", "claim reply was lost again")),
+        4 => (200, claim.to_string()),
         _ => store
             .lock()
             .unwrap()
@@ -750,7 +775,6 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
         .work(&api)
         .args(["--card", "card-1", "--worktree"])
         .arg(&work)
-        .args(["--", "adopting harness"])
         .env("CM_PATIENCE_SECONDS", "0")
         .output()
         .unwrap();
@@ -761,32 +785,34 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
     assert!(!work.join("src.txt").exists());
     let started = seen[1].json();
     let launch = started["launch"].as_str().unwrap();
-    let retry = text(&out)
-        .1
-        .lines()
-        .find(|line| line.starts_with("cm --epoch"))
-        .unwrap()
-        .to_owned();
-    op.gauge("claude:testing", Some(&profile), &weekly(99, None));
-    let out = op
-        .work(&api)
-        .args(["--launch", launch, "--card", "card-1", "--worktree"])
-        .arg(&work)
-        .args(["--", "adopting harness"])
-        .env("CM_PATIENCE_SECONDS", "0")
-        .output()
-        .unwrap();
+    let retry = retry_line(&out);
+    assert_eq!(
+        std::fs::read_to_string(op.path("gauge-calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let out = op.retry(&api, &retry);
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(sh(&work, &["branch", "--list", "card/*"]).is_empty());
     let seen = api.requests();
     assert_eq!(seen[2].path, seen[3].path);
+    assert!(seen[2].path.ends_with("/claims"));
+    assert_eq!(seen[2].json()["launch"], launch);
     assert_eq!(seen[2].json(), seen[3].json());
+    assert_eq!(seen[3].path, seen[4].path);
+    assert_eq!(seen[3].json(), seen[4].json());
+    assert_eq!(
+        std::fs::read_to_string(op.path("harness-calls")).unwrap(),
+        "ran\n"
+    );
     let result = seen.last().unwrap();
     assert!(result.path.ends_with("/result"));
     assert_eq!(result.json()["revision"]["commit"], origin_main(&op.work));
     assert!(result.json()["adopts"][0]["reference"].is_string());
     let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
-    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert_eq!(calls.lines().count(), 2, "{calls}");
     assert!(text(&out).0.contains("receipt.kind=submitted"));
     assert!(retry.contains(&format!("--launch {launch}")), "{retry}");
     assert!(
@@ -800,10 +826,136 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
         )),
         "{retry}"
     );
-    assert!(
-        retry.ends_with("--card card-1 -- 'adopting harness'"),
-        "{retry}"
-    );
+    assert!(retry.ends_with("--card card-1"), "{retry}");
+}
+
+#[test]
+fn printed_retry_checks_the_current_profile_harness_and_push_through() {
+    let op = Operator::new(false, FILES);
+    let profile = op.claude();
+    op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+    let claim = op.claim();
+    let api = StandIn::start(move |req, n| match n {
+        0 => started(req),
+        1 => (503, problem("store", "claim reply was lost")),
+        2 => (200, claim.to_string()),
+        _ => (200, receipt("asked")),
+    });
+    let lanes = op.path("worker lanes.toml");
+    let settings = op.path("worker settings.toml");
+    std::fs::rename(op.path("config/cm/lanes.toml"), &lanes).unwrap();
+    std::fs::rename(op.path("config/cm/settings.toml"), &settings).unwrap();
+    let table = std::fs::read_to_string(&lanes).unwrap();
+    let config = std::fs::read_to_string(&settings).unwrap();
+    let out = op
+        .work(&api)
+        .arg("--lanes")
+        .arg(&lanes)
+        .arg("--settings")
+        .arg(&settings)
+        .env("CM_PATIENCE_SECONDS", "0")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let retry = retry_line(&out);
+    let seen = api.requests();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].path.ends_with("/starts"));
+    assert!(seen[1].path.ends_with("/claims"));
+    assert_eq!(seen[0].json()["launch"], seen[1].json()["launch"]);
+    let work = op.clone_of(&seen[0]);
+    let other = op.path(".claude-other");
+    std::fs::create_dir(&other).unwrap();
+    let reset = stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
+    for (account, dir, harness, name) in [
+        ("claude:other", Some(&other), "claude-print", "other"),
+        ("codex", None, "codex-exec", "testing"),
+        ("claude:testing", Some(&profile), "claude-print", "testing"),
+    ] {
+        std::fs::write(&lanes, table.replace("claude-print", harness)).unwrap();
+        std::fs::write(
+            &settings,
+            config
+                .replace("claude-print", harness)
+                .replace("testing", name),
+        )
+        .unwrap();
+        op.gauge(
+            account,
+            dir.map(PathBuf::as_path),
+            &weekly(99, Some(&reset)),
+        );
+        let out = op.retry(&api, &retry);
+        let err = text(&out).1;
+        assert!(!out.status.success(), "{err}");
+        assert!(
+            err.contains(&format!("{account} held (99% weekly")),
+            "{err}"
+        );
+        assert_eq!(api.requests().len(), 2);
+        assert!(!work.join(".cm").exists());
+    }
+    std::fs::write(
+        &settings,
+        format!("push_through = [{{ account = 'claude:testing', until = '{reset}' }}]\n{config}"),
+    )
+    .unwrap();
+    let out = op.retry(&api, &retry);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("claude:testing pushed through"));
+    let seen = api.requests();
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[2].path, seen[1].path);
+    assert_eq!(seen[2].json(), seen[1].json());
+    assert!(seen[3].path.ends_with("/asks"));
+    assert!(work.join(".cm/packet-seen").is_file());
+    let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
+    assert_eq!(calls.lines().count(), 5, "{calls}");
+}
+
+#[test]
+fn a_given_command_keeps_the_callers_profile_and_adopts_in_either_checkout() {
+    for missing in [false, true] {
+        let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
+        op.claude();
+        let api = work_api(op.claim());
+        let work = if missing {
+            op.path("missing")
+        } else {
+            op.work.clone()
+        };
+        tool(
+            &op.path("bin"),
+            "codex",
+            r#"
+set -eu
+test -z "$(git branch --show-current)"
+printf '%s\n' "$CLAUDE_CONFIG_DIR" > .cm/profile
+printf 'A rule\n' > recipe.md
+printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/result.json
+"#,
+        );
+        let out = op
+            .work(&api)
+            .args(["--launch", "recorded", "--worktree"])
+            .arg(&work)
+            .args(["--", "codex", "exec", "-"])
+            .env("CLAUDE_CONFIG_DIR", "caller")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(
+            std::fs::read_to_string(work.join(".cm/profile")).unwrap(),
+            "caller\n"
+        );
+        assert!(!op.path("gauge-calls").exists());
+        let seen = api.requests();
+        assert!(seen[0].path.ends_with("/claims"));
+        assert_eq!(seen[0].json()["launch"], "recorded");
+        let result = seen.last().unwrap();
+        assert!(result.path.ends_with("/result"), "{:?}", text(&out));
+        assert_eq!(result.json()["revision"]["commit"], origin_main(&op.work));
+    }
 }
 
 #[test]
@@ -935,6 +1087,7 @@ fn direct_work_reads_base_after_start_and_keeps_it_as_the_submission_floor() {
     for missing in [false, true] {
         let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
         let source = op.work.clone();
+        op.settings(r#"["sh", "-c", "touch .cm/worker-ran; exec sleep 30"]"#);
         let advance = op.path("new-tip");
         let tip_file = advance.clone();
         let mut claim = op.claim();
@@ -961,7 +1114,6 @@ fn direct_work_reads_base_after_start_and_keeps_it_as_the_submission_floor() {
             .work(&api)
             .arg("--worktree")
             .arg(&work)
-            .args(["--", "sh", "-c", "touch .cm/worker-ran; exec sleep 30"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

@@ -30,11 +30,16 @@ as unclaimable, cm uses the run token to check demand. If the lane serves anothe
 cm names both cards. To retry a recorded launch, use the command printed when cm began
 recording the start.
 
-New model starts use the lane account's weekly gauge and `push_through` settings. If the
-configured command or override invokes `codex` or `claude`, it must match the lane account's
-provider. Work on a recorded launch does not check the weekly gauge again.
+A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
+the command, including on `--launch <id>` without a command, it resolves the harness and
+account from the current files. It checks that account's weekly gauge and `push_through`
+once, just before the first start or claim request. API retries reuse that decision.
 
-A command after `--` overrides the configured harness. Harnesses read the packet from stdin.
+To supply your own command, use `--launch <id> -- <command>` with a recorded launch.
+This also works on a lane without a kit. cm skips the gauge and leaves
+`CLAUDE_CONFIG_DIR` as you set it.
+
+Harnesses read the packet from stdin.
 For a `codex exec` command without an explicit last-message option, cm sets
 `--output-last-message .cm/result.json` and supplies `.cm/result.schema.json` if the command
 does not already specify a schema. An explicit last-message option or a wrapper can continue

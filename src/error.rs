@@ -66,6 +66,8 @@ pub enum Error {
         head: String,
     },
     UnknownWorkerLane(Id),
+    WorkerCommandNeedsLaunch,
+    WorkerWithoutKit(Id),
     WorkerSettings {
         lane: Id,
         problems: Vec<String>,
@@ -140,6 +142,8 @@ impl Error {
             | Self::Config { .. }
             | Self::LaneHead { .. }
             | Self::UnknownWorkerLane(_)
+            | Self::WorkerCommandNeedsLaunch
+            | Self::WorkerWithoutKit(_)
             | Self::WorkerSettings { .. }
             | Self::WorkerStartHeld { .. }
             | Self::DirectPull { .. }
@@ -202,6 +206,13 @@ impl fmt::Display for Error {
                 )
             }
             Self::UnknownWorkerLane(lane) => write!(f, "no row for lane {lane} in the lane table"),
+            Self::WorkerCommandNeedsLaunch => {
+                f.write_str("a given command needs --launch <id> for a recorded launch")
+            }
+            Self::WorkerWithoutKit(lane) => write!(
+                f,
+                "lane {lane} has no kit. Use a recorded launch with --launch <id> -- <command>"
+            ),
             Self::WorkerSettings { lane, problems } => {
                 write!(f, "settings for lane {lane}: {}", problems.join(", "))
             }

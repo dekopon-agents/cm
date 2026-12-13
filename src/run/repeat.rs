@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use super::gauge::{Account, AccountError, Gate, Permission, ResetTime};
+use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
 use super::{DEFAULT_CEILING, DemandTime, Mode, RUN_WORKER_LAUNCH, reviews, stamp, wanted};
 use crate::Ctx;
@@ -655,13 +655,15 @@ pub(crate) struct WorkerPlan {
     pub(crate) origin: Option<String>,
     pub(crate) command: Vec<String>,
     pub(crate) adopts: bool,
-    profile: Option<Profile>,
     start: ManualStart,
 }
 
 enum ManualStart {
     Unmetered,
-    Metered { until: Option<ResetTime> },
+    Metered {
+        profile: Option<Profile>,
+        until: Option<ResetTime>,
+    },
 }
 
 impl WorkerPlan {
@@ -671,20 +673,25 @@ impl WorkerPlan {
             origin: None,
             command,
             adopts: false,
-            profile: None,
             start: ManualStart::Unmetered,
         }
     }
 
     pub(crate) fn profile_dir(&self) -> Option<&Path> {
-        self.profile.as_ref().map(|profile| profile.path.as_path())
+        match &self.start {
+            ManualStart::Metered {
+                profile: Some(profile),
+                ..
+            } => Some(&profile.path),
+            _ => None,
+        }
     }
 
     pub(crate) fn start_gate(&self) -> Option<WorkerGate<'_>> {
-        let ManualStart::Metered { until } = &self.start else {
+        let ManualStart::Metered { profile, until } = &self.start else {
             return None;
         };
-        let account = account_for(self.profile.as_ref());
+        let account = account_for(profile.as_ref());
         let gate = Gate::read_for("cm work", account, self.profile_dir());
         Some(WorkerGate {
             account,
@@ -719,97 +726,45 @@ impl<'a> WorkerGate<'a> {
     }
 }
 
-/// A recognizable model CLI must use the provider whose weekly gauge authorizes the start.
-fn command_account(command: &[String], account: Option<Account<'_>>) -> Result<(), String> {
-    match command
-        .first()
-        .and_then(|arg| Path::new(arg).file_name())
-        .and_then(|name| name.to_str())
-    {
-        Some(provider @ ("codex" | "claude"))
-            if account.map(Account::provider) != Some(provider) =>
-        {
-            let account = account.map_or_else(
-                || "no model account".to_owned(),
-                |account| account.to_string(),
-            );
-            Err(format!(
-                "command runs {provider}, but the lane has {account}"
-            ))
-        }
-        _ => Ok(()),
-    }
-}
-
-pub(crate) enum WorkerSettings {
-    Unused,
-    Required(PathBuf),
-    Default(PathBuf),
-}
-
-impl WorkerSettings {
-    pub(crate) fn path(&self) -> Option<&Path> {
-        match self {
-            Self::Unused => None,
-            Self::Required(path) | Self::Default(path) => Some(path),
-        }
-    }
-
-    fn read(&self) -> Result<Option<Settings>, Error> {
-        match self {
-            Self::Unused => Ok(None),
-            Self::Required(path) => read_settings(path).map(Some),
-            Self::Default(path) => match read_settings(path) {
-                Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => {
-                    Ok(None)
-                }
-                result => result.map(Some),
-            },
-        }
-    }
-}
-
 /// Resolve only the defaults used by a manual worker. Its output stays on the terminal.
 pub(crate) fn manual(
     lane: &Id,
     launch: &Id,
     table: &crate::lanes::Lanes,
-    settings: &WorkerSettings,
+    settings: Option<&Path>,
     checkout: Checkout,
     command: Vec<String>,
-    new_start: bool,
 ) -> Result<WorkerPlan, Error> {
-    let (head, kit, model_lane) = table
+    let (head, kit) = table
         .body
         .lanes
         .iter()
         .map(|row| match row {
             types::LaneRow::ModelLane(row) => {
                 let kit = &row.kit;
-                (
-                    &row.lane,
-                    Some((&kit.harness, &kit.model, &kit.effort)),
-                    true,
-                )
+                (&row.lane, Some((&kit.harness, &kit.model, &kit.effort)))
             }
             types::LaneRow::PersonLane(row) => (
                 &row.lane,
                 row.kit
                     .as_ref()
                     .map(|kit| (&kit.harness, &kit.model, &kit.effort)),
-                false,
             ),
             types::LaneRow::ScriptLane(row) => (
                 &row.lane,
                 row.kit
                     .as_ref()
                     .map(|kit| (&kit.harness, &kit.model, &kit.effort)),
-                false,
             ),
         })
-        .find(|(head, _, _)| same(&head.name, lane.as_str()))
+        .find(|(head, _)| same(&head.name, lane.as_str()))
         .ok_or_else(|| Error::UnknownWorkerLane(lane.clone()))?;
-    let runner = settings.read()?;
+    let configured = if command.is_empty() {
+        Some(kit.ok_or_else(|| Error::WorkerWithoutKit(lane.clone()))?)
+    } else {
+        None
+    };
+    let runner = settings.map(read_settings).transpose()?;
     let config = runner.as_ref().and_then(|s| s.lane(lane.as_str()));
     let checkout = match (checkout, config.and_then(Lane::worktrees)) {
         (Checkout::Default, Some(root)) => Checkout::find(Some(root.join(launch.as_str())))?,
@@ -823,49 +778,26 @@ pub(crate) fn manual(
             origin(config).map(|url| Some(url.to_owned())),
         ),
     };
-    let configured_command = command.is_empty();
-    let command = match (configured_command, kit) {
-        (false, _) => Ok(command),
-        (true, Some((harness, model, effort))) => runner
-            .as_ref()
-            .and_then(|s| s.harness(harness))
-            .map(|args| args.iter().map(|arg| fill(arg, model, effort)).collect())
-            .ok_or_else(|| format!("harness {harness} has no command in settings")),
-        (true, None) => Err("the lane has no harness. Give `-- <command>`".to_owned()),
-    };
-    let profile_name = config.and_then(|lane| lane.profile.as_deref());
-    let account = match kit {
-        Some((harness, ..))
-            if new_start
-                || configured_command
-                || (harness == "claude-print" && profile_name.is_some()) =>
-        {
-            match Account::for_harness(harness, profile_name) {
-                Err(AccountError::UnsupportedHarness(_)) if !model_lane && !configured_command => {
-                    Ok(None)
-                }
-                account => account.map(Some),
-            }
+    let (command, profile, push_through) = match configured {
+        Some((harness, model, effort)) => {
+            let command = runner
+                .as_ref()
+                .and_then(|s| s.harness(harness))
+                .map(|args| args.iter().map(|arg| fill(arg, model, effort)).collect())
+                .ok_or_else(|| format!("harness {harness} has no command in settings"));
+            let name = config.and_then(|lane| lane.profile.as_deref());
+            let profile = Account::for_harness(harness, name)
+                .map_err(|error| error.to_string())
+                .and_then(|account| profile(account).map_err(|error| error.to_string()));
+            let push_through = match runner.as_ref().zip(settings) {
+                Some((runner, path)) => runner
+                    .push_through(table)
+                    .map_err(|error| format!("{}: {error}", path.display())),
+                None => Ok(BTreeMap::new()),
+            };
+            (command, profile, push_through)
         }
-        _ => Ok(None),
-    };
-    let metered = new_start && !matches!(account, Ok(None));
-    let command = command.and_then(|command| {
-        if new_start && let Ok(account) = &account {
-            command_account(&command, *account)?;
-        }
-        Ok(command)
-    });
-    let profile = match account {
-        Ok(Some(account)) => profile(account).map_err(|error| error.to_string()),
-        Ok(None) => Ok(None),
-        Err(error) => Err(error.to_string()),
-    };
-    let push_through = match (metered, &runner, settings.path()) {
-        (true, Some(runner), Some(path)) => runner
-            .push_through(table)
-            .map_err(|error| format!("{}: {error}", path.display())),
-        _ => Ok(BTreeMap::new()),
+        None => (Ok(command), Ok(None), Ok(BTreeMap::new())),
     };
     match (dir, origin, command, profile, push_through) {
         (Ok(dir), Ok(origin), Ok(command), Ok(profile), Ok(mut push_through)) => Ok(WorkerPlan {
@@ -873,14 +805,14 @@ pub(crate) fn manual(
             origin,
             command,
             adopts: head.adopts,
-            start: if metered {
+            start: if configured.is_some() {
                 ManualStart::Metered {
                     until: push_through.remove(&account_for(profile.as_ref()).to_string()),
+                    profile,
                 }
             } else {
                 ManualStart::Unmetered
             },
-            profile,
         }),
         (dir, origin, command, profile, push_through) => Err(Error::WorkerSettings {
             lane: lane.clone(),
