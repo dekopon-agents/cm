@@ -363,7 +363,7 @@ pub(crate) struct Supervised {
 
 pub(crate) enum Ran {
     Exited(ExitStatus),
-    Cut { cutoff: u64 },
+    Cut { cutoff: u64, program: String },
 }
 
 pub(crate) enum HarnessOutput<'a> {
@@ -402,7 +402,10 @@ impl Supervised {
                     break Ok(Ran::Exited(status));
                 }
                 if let Some(cutoff) = cutoff.filter(|&cutoff| crate::tokens::now() >= cutoff) {
-                    break Ok(Ran::Cut { cutoff });
+                    break Ok(Ran::Cut {
+                        cutoff,
+                        program: shown.to_owned(),
+                    });
                 }
                 if stdout.forward(usize::MAX, &mut output) == 0 {
                     std::thread::sleep(HARNESS_TICK);

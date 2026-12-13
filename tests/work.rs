@@ -4,6 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 
 mod common;
+#[path = "work/operator.rs"]
+mod operator;
 #[path = "work/supervision.rs"]
 mod supervision;
 
@@ -78,6 +80,112 @@ fn scene(dir: &Path, lane: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, S
 
 const FILES: &[(&str, &str)] = &[(".gitignore", "/target/\n"), ("src.txt", "a\n")];
 
+#[test]
+fn manual_merge_work_claim_and_submit_are_refused_before_contacting_the_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "merge", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let tree = work.to_str().unwrap();
+    for args in [
+        vec!["work", "--lane", "merge"],
+        vec![
+            "work",
+            "--lane",
+            "MERGE",
+            "--card",
+            "card-1",
+            "--worktree",
+            tree,
+        ],
+        vec![
+            "work",
+            "--lane",
+            "merge",
+            "--launch",
+            "launch-1",
+            "--worktree",
+            tree,
+            "--",
+            "true",
+        ],
+        vec!["claim", "--lane", "merge"],
+        vec![
+            "claim",
+            "--lane",
+            "merge",
+            "--card",
+            "card-1",
+            "--launch",
+            "launch-1",
+            "--worktree",
+            tree,
+        ],
+        vec![
+            "submit", "--lane", "merge", "--claim", "claim-1", "--commit", &base,
+        ],
+    ] {
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[&["--epoch", "demo"][..], &args].concat(),
+        );
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            text(&out)
+                .1
+                .contains("only `cm run --loop` starts merge work"),
+            "{args:?} {:?}",
+            text(&out)
+        );
+        assert!(api.requests().is_empty());
+        assert!(!work.join(".cm/claim.json").exists());
+    }
+}
+
+#[test]
+fn only_ship_gates_offer_and_report_conflict() {
+    for kind in ["ship", "review", "preflight"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "ship", FILES);
+        let api = api(reply(kind, "claim-1", &base, FAR), |req, _| {
+            req.path
+                .ends_with("/result")
+                .then(|| (200, receipt("judged")))
+        });
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "ship",
+            &[],
+            r#"printf '{"verdict":"conflict","findings":[]}' > .cm/result.json"#,
+            &[],
+            None,
+        );
+        let schema: Value =
+            serde_json::from_slice(&std::fs::read(work.join(".cm/result.schema.json")).unwrap())
+                .unwrap();
+        let words = &schema["properties"]["verdict"]["enum"];
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1);
+        if kind == "ship" {
+            assert!(out.status.success(), "{:?}", text(&out));
+            assert_eq!(words, &json!(["accept", "fix", "conflict"]));
+            assert!(sent[0].path.ends_with("/result"));
+            assert_eq!(sent[0].json()["verdict"], "conflict");
+        } else {
+            assert!(!out.status.success(), "{:?}", text(&out));
+            assert_eq!(words, &json!(["accept", "fix"]));
+            assert!(sent[0].path.ends_with("/release"));
+            assert!(
+                sent[0].json()["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only a ship claim")
+            );
+        }
+    }
+}
+
 fn direct_scene(dir: &Path, lane: &str) -> (PathBuf, PathBuf, String) {
     scene(dir, lane, &[FILES, &[DIRECT_GRANT]].concat())
 }
@@ -104,6 +212,7 @@ fn cm_work(
     command
         .env("CM_API", url)
         .env("CM_TOKEN_DIR", tokens)
+        .env("XDG_CONFIG_HOME", tokens.join("operator-config"))
         .args(["--epoch", "demo", "work", "--lane", lane])
         .args(["--launch", "launch-1", "--card", "card-1", "--worktree"])
         .arg(work)
@@ -694,7 +803,7 @@ fn an_adopted_branch_is_worked_and_submitted() {
         &format!(
             r#"case "$1 $2 $3" in
 "pr view 7") printf '{{"url":"{url}","headRefOid":"x","isCrossRepository":false,"state":"OPEN","headRefName":"card/demo/card-1"}}\n' ;;
-"pr view {url}") printf '{{"url":"{url}","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}\n' "$(git rev-parse HEAD)" ;;
+"pr view {url}") printf '{{"url":"{url}","headRefOid":"%s","isCrossRepository":false,"state":"OPEN","title":"More","body":"More"}}\n' "$(git rev-parse HEAD)" ;;
 *) exit 1 ;;
 esac"#
         ),
@@ -717,7 +826,10 @@ esac"#
         "a person's start\nmore"
     );
     let log = std::fs::read_to_string(dir.path().join("gh.log")).unwrap();
-    assert!(!log.contains("pr create"), "{log}");
+    assert!(
+        !log.contains("pr create") && !log.contains("pr edit"),
+        "{log}"
+    );
 }
 
 /// A gate card whose worktree the command moved off the judged commit posts no verdict: the
@@ -2422,6 +2534,7 @@ printf '{{"verdict":"fix","findings":[{{"row":"r1","text":"later"}}]}}' > .cm/re
     let out = Command::new(env!("CARGO_BIN_EXE_cm"))
         .env("CM_API", &second.url)
         .env("CM_TOKEN_DIR", &tokens)
+        .env("XDG_CONFIG_HOME", dir.path())
         .args(["--epoch", "demo", "work", "--lane", "review"])
         .args(["--launch", "launch-2", "--card", "card-1", "--worktree"])
         .arg(&work)

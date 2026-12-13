@@ -450,7 +450,7 @@ fn a_cutoff_marks_the_bytes_already_queued_before_term() {
             HarnessOutput::Cutoff => cutoff_at = Some(passed.len()),
         })
         .unwrap();
-    assert!(matches!(ran, Ran::Cut { cutoff: 0 }));
+    assert!(matches!(ran, Ran::Cut { cutoff: 0, .. }));
     assert_eq!(passed, b"beforeafter");
     assert_eq!(cutoff_at, Some(b"before".len()));
 }
@@ -486,7 +486,7 @@ fn a_stopped_watcher_cannot_block_shutdown() {
     let (ran, _) = supervised
         .wait("fixture shell", Some(0), SHORT, |_| {})
         .unwrap();
-    assert!(matches!(ran, Ran::Cut { cutoff: 0 }));
+    assert!(matches!(ran, Ran::Cut { cutoff: 0, .. }));
     assert!(!alive(&watcher));
     assert!(!alive(&tree.grandchild()));
 }

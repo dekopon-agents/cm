@@ -1,6 +1,5 @@
-//! What `cm work` does with the worker's command, which it knows nothing about: runs it with
-//! the packet, keeps the usage it printed, and reads the result it left in `.cm/`, as the
-//! schema laid out beside the packet describes it.
+//! Runs the worker with the packet, keeps its usage, and reads the result from `.cm/`.
+//! For Codex exec, cm can supply the result path and schema as command-line options.
 
 use std::io::Write;
 use std::path::Path;
@@ -13,7 +12,8 @@ use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
 use crate::error::Error;
 pub(crate) use crate::spawn::Ran;
 use crate::spawn::{HarnessOutput, Spec};
-use crate::worktree::{PACKET, RESULT};
+use crate::telemetry::{Launch, Span};
+use crate::worktree::{PACKET, RESULT, SCHEMA};
 
 /// How much of the lease is left at the cutoff: enough to stop the command and report.
 const LEFT: u64 = 10 * 60;
@@ -35,16 +35,46 @@ const LINE: usize = 16 * 1024 * 1024;
 /// before the cutoff, or before normal completion on an uncut run.
 pub fn ran(
     dir: &Path,
-    program: &str,
-    args: &[String],
+    command: &[String],
+    profile: Option<&Path>,
     lease_until: Option<u64>,
+    trace: &Span,
+    launch: Launch<'_>,
 ) -> Result<(Ran, Option<Usage>), Error> {
+    let [program, args @ ..] = command else {
+        return Err(Error::Input("no command to run".to_owned()));
+    };
     let packet = dir.join(PACKET);
     let packet = std::fs::read(&packet).map_err(|e| Error::io(&packet, e))?;
-    let mut child = Spec::new(program)
-        .args(args)
-        .current_dir(dir)
-        .supervised(program)?;
+    let mut command = Spec::new(program);
+    if let Some(profile) = profile {
+        command.env("CLAUDE_CONFIG_DIR", profile);
+    }
+    match args {
+        [exec, options @ ..]
+            if exec == "exec" && Path::new(program).file_name().is_some_and(|p| p == "codex") =>
+        {
+            let options_only = || options.iter().take_while(|arg| *arg != "--");
+            command.arg(exec);
+            if !options_only().any(|arg| {
+                arg.starts_with("-o")
+                    || arg == "--output-last-message"
+                    || arg.starts_with("--output-last-message=")
+            }) {
+                command.args(["--output-last-message", RESULT]);
+                if !options_only()
+                    .any(|arg| arg == "--output-schema" || arg.starts_with("--output-schema="))
+                {
+                    command.args(["--output-schema", SCHEMA]);
+                }
+            }
+            trace.harness_child(&mut command, options, launch);
+        }
+        _ => {
+            trace.harness_child(&mut command, args, launch);
+        }
+    }
+    let mut child = command.current_dir(dir).supervised(program)?;
     if let Some(mut stdin) = child.take_stdin() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&packet);
@@ -263,14 +293,21 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
             }),
             &["result", "ask"],
         ),
-        CardKind::Preflight | CardKind::Review | CardKind::Ship => (
-            serde_json::json!({
-                "verdict": {"type": "string", "enum": ["accept", "fix"]},
-                "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
-                    "required": ["row", "text"], "properties": {"row": {"type": "string"}, "text": {"type": "string"}}}},
-            }),
-            &["verdict", "findings"],
-        ),
+        CardKind::Preflight | CardKind::Review | CardKind::Ship => {
+            let verdicts: &[&str] = if kind == CardKind::Ship {
+                &["accept", "fix", "conflict"]
+            } else {
+                &["accept", "fix"]
+            };
+            (
+                serde_json::json!({
+                    "verdict": {"type": "string", "enum": verdicts},
+                    "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+                        "required": ["row", "text"], "properties": {"row": {"type": "string"}, "text": {"type": "string"}}}},
+                }),
+                &["verdict", "findings"],
+            )
+        }
     };
     serde_json::json!({"type": "object", "additionalProperties": false,
         "required": required, "properties": properties})

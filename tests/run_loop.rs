@@ -5,10 +5,18 @@
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
+#[path = "run_loop/merge.rs"]
+mod merge;
+#[path = "run_loop/recovery.rs"]
+mod recovery;
 #[path = "run_loop/repositories.rs"]
 mod repositories;
 #[path = "run_loop/reviews.rs"]
 mod reviews;
+#[path = "run_loop/setup.rs"]
+mod setup;
+#[path = "run_loop/trace.rs"]
+mod trace;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +33,7 @@ use common::*;
 use serde_json::{Value, json};
 
 const DEMAND: &str = "/v1/epochs/demo/demand";
+const BOARD: &str = "/v1/epochs/demo/board";
 const EVENTS: &str = "/v1/epochs/demo/events";
 const WAIT: Duration = Duration::from_secs(30);
 const CODEXBAR: &str = r#"
@@ -145,16 +154,23 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
 
     fn command(&self, api: &StandIn, exe: &Path) -> Command {
         let mut command = Command::new(exe);
+        common::telemetry::isolate(&mut command);
         command
             .current_dir(self.dir.path())
             .env("CM_API", &api.url)
             .env("CM_TOKEN_DIR", "tokens")
             .env("CM_PATIENCE_SECONDS", "3")
             .env("HOME", self.path("home"))
+            .env("XDG_STATE_HOME", self.path("state"))
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env("CODEX_HOME", self.path("codex"))
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
             .env(
                 "PATH",
                 format!(
@@ -324,9 +340,28 @@ fn requests(api: &StandIn, suffix: &str) -> Vec<Request> {
         .collect()
 }
 
+const PASS_LINE: &str = "cm run: pass at ";
+
+fn pass_time(line: &str) -> u64 {
+    let timestamp = line.strip_prefix(PASS_LINE).expect(line);
+    assert!(timestamp.ends_with('Z'), "{line}");
+    time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+        .unwrap()
+        .unix_timestamp()
+        .try_into()
+        .unwrap()
+}
+
 fn lane(name: &str, cards: &[&str], room: u32, pending: u32) -> Value {
     json!({"lane": name, "claimable": cards, "capacity_left": room, "starts_pending": pending,
         "starts_unclaimed": 0})
+}
+
+fn board(lanes: Value) -> Value {
+    let cost =
+        json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "unknown": 0});
+    json!({"cards": [], "lanes": lanes, "costs": {"work": cost, "preflight": cost,
+        "gate": cost, "triage": cost, "waste": cost}, "forces": 0, "preflight_rejections": 0})
 }
 
 struct Api {
@@ -360,6 +395,7 @@ impl Api {
                 }
                 demand
             }
+            BOARD => board(json!([])),
             EVENTS => json!({"lineage": "l-1", "page": "all", "entries": self.events}),
             "/health" => {
                 let mut health: Value = serde_json::from_str(HEALTH).unwrap();
@@ -535,7 +571,9 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         calls(&api, "/claim-card-2/asks", 1);
         let out = runner.stop();
         let (stdout, stderr) = text(&out);
-        assert!(stderr.is_empty(), "{stderr}");
+        let lines: Vec<_> = stderr.lines().collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        pass_time(lines[0]);
         let starts = requests(&api, "/starts");
         assert_eq!(starts.len(), 2);
         let direct_report = if granted { "asks" } else { "release" };
@@ -642,138 +680,483 @@ done
 }
 
 #[test]
-fn a_released_card_retries_from_its_published_branch_in_a_new_clone() {
-    for lose_reply in [false, true] {
+fn a_released_work_card_submits_both_changes_from_a_new_clone() {
+    for ending in [
+        FirstAttempt::Release,
+        FirstAttempt::Unpublished,
+        FirstAttempt::LostReleaseReply,
+    ] {
+        retry_work_card(ending);
+    }
+}
+
+#[test]
+fn a_work_retry_without_its_previous_clone_starts_at_origin() {
+    retry_work_card(FirstAttempt::Removed);
+}
+
+#[test]
+fn a_cut_work_card_retries_after_a_loop_restart_in_its_own_clone() {
+    for ending in [FirstAttempt::LeaseCut, FirstAttempt::StillRunning] {
+        retry_work_card(ending);
+    }
+}
+
+#[test]
+fn a_retry_refuses_divergent_origin_without_losing_either_attempts_work() {
+    retry_work_card(FirstAttempt::DivergentOrigin);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstAttempt {
+    Release,
+    Unpublished,
+    LostReleaseReply,
+    Removed,
+    LeaseCut,
+    StillRunning,
+    DivergentOrigin,
+}
+
+fn retry_work_card(ending: FirstAttempt) {
+    let rig = Rig::new();
+    let branch = "card/demo/card-1";
+    let lose_reply = ending == FirstAttempt::LostReleaseReply;
+    let remove_previous = ending == FirstAttempt::Removed;
+    let restart = matches!(ending, FirstAttempt::LeaseCut | FirstAttempt::StillRunning);
+    let publish = match ending {
+        FirstAttempt::Unpublished => String::new(),
+        _ => format!(
+            r#"
+git push -q origin HEAD:refs/heads/{branch}
+git rev-parse HEAD > "$HOME/published"
+"#
+        ),
+    };
+    tool(
+        &rig.path("bin"),
+        "gh",
+        r#"
+case "$1 $2" in
+"pr list") echo '[]' ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac
+"#,
+    );
+    let expect = if remove_previous {
+        r#"
+test "$(cat published-change)" = published
+test ! -e private-commit
+test ! -e "new file"
+test ! -e binary
+test -e source
+"#
+    } else {
+        r#"
+test "$(cat published-change)" = "first attempt edit"
+test "$(cat private-commit)" = private
+test -L "new file"
+test -f binary
+test ! -e source
+"#
+    };
+    let first_end = match ending {
+        FirstAttempt::LeaseCut => "touch \"$HOME/first-ready\"; sleep 30",
+        FirstAttempt::StillRunning => {
+            r#"
+touch "$HOME/first-ready"
+wait_for "$HOME/retry-head"
+echo 'old worker kept writing' > published-change
+touch "$HOME/old-wrote"
+"#
+        }
+        _ => "",
+    };
+    let after_retry = if ending == FirstAttempt::StillRunning {
+        r#"
+wait_for "$HOME/old-wrote"
+test "$(cat published-change)" = 'first attempt edit'
+"#
+    } else {
+        ""
+    };
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+set -eu
+test "$(git branch --show-current)" = {branch}
+wait_for() {{
+    i=0
+    while [ ! -f "$1" ] && [ "$i" -lt 300 ]; do
+        sleep .05
+        i=$((i + 1))
+    done
+    test -f "$1"
+}}
+if mkdir "$HOME/first-attempt" 2>/dev/null; then
+    echo published > published-change
+    echo private > private-commit
+    record() {{
+        git add "$1"
+        git commit -qm "$2"
+    }}
+    record published-change 'Publish the card branch'
+    {publish}
+    record private-commit 'Keep earlier work'
+    git rev-parse HEAD > "$HOME/first-head"
+    printf 'first attempt edit\n' > published-change
+    git rm -q source
+    ln -s private-commit "new file"
+    printf '\000\377\n' > binary
+    echo /ignored >> .git/info/exclude
+    touch ignored
+    {first_end}
+    exit 1
+fi
+{expect}
+test ! -e ignored
+test -z "$(git status --porcelain)"
+git rev-parse HEAD > "$HOME/retry-head"
+{after_retry}
+echo finished > finish
+printf '{{"summary":"Finish the work"}}' > .cm/result.json
+"#
+        ),
+    );
+    let trees = rig.path("trees/build");
+    let restarted = rig.path("home/restarted");
+    let work = rig.path("work");
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+    let releases = Cell::new(0);
+    let second_finished = Cell::new(false);
+    let (acked, release_ack) = mpsc::channel();
+    let api = StandIn::start_with(move |req, _| {
+        let starts = api.starts.borrow().get("build").map_or(0, BTreeSet::len);
+        let released = releases.get() >= if lose_reply { 2 } else { 1 };
+        let can_retry = match ending {
+            FirstAttempt::LeaseCut => restarted.exists() && released,
+            // The stand-in cuts the claim before its worker has stopped writing.
+            FirstAttempt::StillRunning => restarted.exists(),
+            _ => released,
+        };
+        if req.path == DEMAND && starts == 1 && can_retry {
+            // A release has made the card claimable even if its response never arrived.
+            return Reply::Answer(200, api.demand.to_string());
+        }
+        if req.path == DEMAND
+            && ending == FirstAttempt::DivergentOrigin
+            && starts == 2
+            && second_finished.get()
+        {
+            return Reply::Answer(200, api.demand.to_string());
+        }
+        if req.path.ends_with("/claim-card-1/release") {
+            let count = releases.get() + 1;
+            releases.set(count);
+            if remove_previous {
+                let started = api.starts.borrow();
+                fs::remove_dir_all(trees.join(started["build"].first().unwrap())).unwrap();
+            }
+            if ending == FirstAttempt::DivergentOrigin {
+                sh(&work, &["fetch", "-q", "origin", branch]);
+                sh(&work, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+                fs::write(work.join("remote-work"), "from another checkout\n").unwrap();
+                sh(&work, &["add", "remote-work"]);
+                sh(&work, &["commit", "-qm", "Advance the published branch"]);
+                sh(
+                    &work,
+                    &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+                );
+            }
+            if lose_reply && !second_finished.get() {
+                return Reply::Disconnect;
+            }
+            acked.send(()).unwrap();
+            let (status, body) = api.answer(req);
+            let mut body: Value = serde_json::from_str(&body).unwrap();
+            body["repeated"] = json!(count > 1);
+            return Reply::Answer(status, body.to_string());
+        }
+        if req.path.ends_with("/claims") {
+            let (_, body) = api.answer(req);
+            let mut claim: Value = serde_json::from_str(&body).unwrap();
+            if starts == 3 {
+                claim["claim"] = json!("third-claim");
+                claim["generation"] = json!(3);
+            } else if starts == 2 {
+                claim["claim"] = json!("second-claim");
+                claim["generation"] = json!(2);
+            } else if ending == FirstAttempt::LeaseCut {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                claim["lease_until"] = json!(now + 606);
+            }
+            return Reply::Answer(200, claim.to_string());
+        }
+        if req.path.ends_with("/second-claim/result")
+            || req.path.ends_with("/second-claim/release")
+            || req.path.ends_with("/third-claim/release")
+        {
+            second_finished.set(true);
+            let (kind, receipt) = if req.path.ends_with("/result") {
+                ("submitted", json!({"submission": 1}))
+            } else {
+                ("released", json!({}))
+            };
+            let mut receipt = receipt;
+            receipt["kind"] = json!(kind);
+            receipt["card"] = json!("card-1");
+            return Reply::Answer(
+                200,
+                json!({"repeated": false, "receipt": receipt, "opened": []}).to_string(),
+            );
+        }
+        api.answer(req).into()
+    });
+    let run = || {
+        let mut command = rig.cmd(&api);
+        command.env("CM_PATIENCE_SECONDS", "45");
+        rig.run_with(command, "1")
+    };
+    let runner = run();
+    let runner = if restart {
+        until(|| rig.path("home/first-ready").exists().then_some(()));
+        runner.stop();
+        fs::write(rig.path("home/restarted"), "").unwrap();
+        run()
+    } else {
+        runner
+    };
+    let result = until(|| {
+        requests(&api, "/second-claim/result")
+            .into_iter()
+            .chain(requests(&api, "/second-claim/release"))
+            .next()
+    });
+    let third = (ending == FirstAttempt::DivergentOrigin)
+        .then(|| calls(&api, "/third-claim/release", 1).remove(0));
+    runner.stop();
+    release_ack.recv_timeout(WAIT).unwrap();
+
+    let attempts = if third.is_some() { 3 } else { 2 };
+    assert_eq!(requests(&api, "/starts").len(), attempts);
+    let releases = requests(&api, "/claim-card-1/release");
+    if lose_reply {
+        assert!(releases.len() >= 3);
+    } else {
+        assert_eq!(releases.len(), 1);
+    }
+    let cause = if ending == FirstAttempt::LeaseCut {
+        "ten minutes"
+    } else {
+        "command failed"
+    };
+    assert!(
+        releases[0].json()["reason"]
+            .as_str()
+            .unwrap()
+            .contains(cause)
+    );
+    assert!(releases[0].json().get("setup").is_none());
+    assert!(
+        releases
+            .iter()
+            .all(|request| request.body == releases[0].body)
+    );
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), attempts);
+    let tree = |claim: &Request| {
+        rig.path("trees/build")
+            .join(claim.json()["launch"].as_str().unwrap())
+    };
+    let old = tree(&claims[0]);
+    let new = tree(&claims[1]);
+    assert_ne!(old, new);
+    if let Some(third) = third {
+        assert!(result.path.ends_with("/release"));
+        for report in [result, third] {
+            assert!(
+                report.json()["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fast-forward"),
+                "{}",
+                report.json()
+            );
+        }
+        assert!(!rig.path("home/retry-head").exists());
+        assert_eq!(sh(&old, &["show", "HEAD:private-commit"]), "private");
+        let third = tree(&claims[2]);
+        assert_ne!(third, old);
+        assert_ne!(third, new);
+        for clone in [&new, &third] {
+            assert_eq!(
+                sh(clone, &["show", "HEAD:published-change"]),
+                "first attempt edit"
+            );
+            assert!(!clone.join(".cm/claim.json").exists());
+        }
+        assert_eq!(
+            sh(
+                &rig.path("origin.git"),
+                &["show", &format!("{branch}:remote-work")]
+            ),
+            "from another checkout"
+        );
+        return;
+    }
+    assert!(
+        result.path.ends_with("/result"),
+        "retry released: {}",
+        result.json()
+    );
+    let submitted = result.json();
+    let head = submitted["revision"]["head"].as_str().unwrap();
+    assert_eq!(sh(&new, &["branch", "--show-current"]), branch);
+    assert_eq!(
+        sh(&new, &["remote", "get-url", "origin"]),
+        rig.path("origin.git").to_str().unwrap()
+    );
+    assert!(!new.join(".git/objects/info/alternates").exists());
+    assert_eq!(sh(&new, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        sh(
+            &rig.path("origin.git"),
+            &["rev-parse", &format!("refs/heads/{branch}")]
+        ),
+        head
+    );
+    let retry_head = fs::read_to_string(rig.path("home/retry-head")).unwrap();
+    assert_eq!(sh(&new, &["rev-parse", "HEAD^"]), retry_head.trim());
+    if remove_previous {
+        assert!(!old.exists());
+        assert_eq!(
+            retry_head,
+            fs::read_to_string(rig.path("home/published")).unwrap()
+        );
+        assert_eq!(sh(&new, &["show", "HEAD:published-change"]), "published");
+    } else {
+        let first_head = fs::read_to_string(rig.path("home/first-head")).unwrap();
+        assert_eq!(sh(&old, &["rev-parse", "HEAD"]), first_head.trim());
+        assert_eq!(sh(&new, &["rev-parse", "HEAD^^"]), first_head.trim());
+        assert_eq!(
+            sh(&new, &["log", "-1", "--format=%s", "HEAD^"]),
+            "An earlier attempt was cut short; its changes, kept"
+        );
+        assert_eq!(sh(&old, &["show", "HEAD:published-change"]), "published");
+        let left = if ending == FirstAttempt::StillRunning {
+            "old worker kept writing\n"
+        } else {
+            "first attempt edit\n"
+        };
+        assert_eq!(
+            fs::read_to_string(old.join("published-change")).unwrap(),
+            left
+        );
+        assert_eq!(
+            sh(&new, &["show", "HEAD:published-change"]),
+            "first attempt edit"
+        );
+        assert_eq!(sh(&new, &["show", "HEAD:private-commit"]), "private");
+        assert_eq!(sh(&new, &["show", "HEAD:new file"]), "private-commit");
+        assert_eq!(fs::read(new.join("binary")).unwrap(), [0, 255, b'\n']);
+    }
+}
+
+#[test]
+fn review_bug_and_direct_work_retries_start_clean() {
+    for (kind, direct) in [("review", false), ("bug", false), ("work", true)] {
         let rig = Rig::new();
-        let branch = "card/demo/card-1";
+        if direct {
+            commit(&rig.path("work"), &[DIRECT_GRANT], "Allow direct work");
+            rig.lane_table(&[("build", "codex-exec", "model-a", "high")], &["build"]);
+        }
+        let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+        let (answer, route) = if kind == "review" {
+            (json!({"verdict": "accept", "findings": []}), "result")
+        } else {
+            (json!({"ask": "Clean retry"}), "asks")
+        };
+        let done = format!("/claim-retry/{route}");
         tool(
             &rig.path("bin"),
             "harness",
             &format!(
                 r#"
-test "$(git branch --show-current)" = {branch} || exit 2
+set -eu
+test -z "$(git branch --show-current)"
 if mkdir "$HOME/first-attempt" 2>/dev/null; then
-    echo published > published-change
-    echo private > private-commit
-    record() {{
-        git add "$1" && git -c user.name=t -c user.email=t@example.invalid commit -qm "$2"
-    }}
-    record published-change 'Publish the card branch' || exit 2
-    git push -q origin HEAD:refs/heads/{branch} || exit 2
-    record private-commit 'Keep earlier work' || exit 2
-    git rev-parse HEAD > first-head
-    printf 'first attempt edit\n' > published-change
+    echo leftover > source
+    touch untracked
     exit 1
 fi
-test "$(cat published-change)" = published || exit 2
-test ! -e private-commit || exit 2
-{HARNESS}
-"#
+test "$(git rev-parse HEAD)" = {}
+test "$(cat source)" = "from the origin"
+test ! -e untracked
+test -z "$(git status --porcelain)"
+printf '%s' '{answer}' > .cm/result.json
+"#,
+                api.base
             ),
         );
-        let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
-        let releases = Cell::new(0);
-        let second_finished = Cell::new(false);
-        let (acked, release_ack) = mpsc::channel();
-        let api = StandIn::start_with(move |req, _| {
+        let released = Cell::new(false);
+        let api = StandIn::start(move |req, _| {
             let starts = api.starts.borrow().get("build").map_or(0, BTreeSet::len);
-            if req.path == DEMAND && starts == 1 && releases.get() >= if lose_reply { 2 } else { 1 }
-            {
-                // The first release recorded the transition. With a lost reply, keep
-                // disconnecting its retries until the second harness has run.
-                return Reply::Answer(200, api.demand.to_string());
+            if req.path == DEMAND && starts == 1 && released.get() {
+                return (200, api.demand.to_string());
             }
-            if req.path.ends_with("/release") {
-                let count = releases.get() + 1;
-                releases.set(count);
-                if lose_reply && !second_finished.get() {
-                    return Reply::Disconnect;
-                }
-                acked.send(()).unwrap();
-                let (status, body) = api.answer(req);
-                let mut body: Value = serde_json::from_str(&body).unwrap();
-                body["repeated"] = json!(count > 1);
-                return Reply::Answer(status, body.to_string());
+            if req.path.ends_with("/claim-card-1/release") {
+                released.set(true);
             }
-            if req.path.ends_with("/claims") && starts == 2 {
-                let (_, body) = api.answer(req);
-                let mut claim: Value = serde_json::from_str(&body).unwrap();
-                claim["claim"] = json!("second-claim");
-                claim["generation"] = json!(2);
-                return Reply::Answer(200, claim.to_string());
-            }
-            if req.path.ends_with("/second-claim/asks") {
-                second_finished.set(true);
-                return Reply::Answer(
+            if req.path.ends_with("/claim-retry/result") {
+                return (
                     200,
-                    json!({
-                        "repeated": false,
-                        "receipt": {"kind": "asked", "card": "card-1", "bug": "bug-1"},
-                        "opened": []
-                    })
+                    json!({"repeated": false, "opened": [],
+                        "receipt": {"kind": "judged", "card": "card-1", "verdict": "accept"}})
                     .to_string(),
                 );
             }
-            api.answer(req).into()
+            if req.path.ends_with("/claims") {
+                let (_, body) = api.answer(req);
+                let mut claim: Value = serde_json::from_str(&body).unwrap();
+                claim["card_kind"] = json!(kind);
+                claim["generation"] = json!(starts);
+                if starts == 2 {
+                    claim["claim"] = json!("claim-retry");
+                }
+                if kind == "review" {
+                    claim["judges"] = json!({"kind": "commit", "commit": api.base});
+                } else if kind == "bug" {
+                    claim.as_object_mut().unwrap().remove("target");
+                }
+                return (200, claim.to_string());
+            }
+            api.answer(req)
         });
-        let mut command = rig.cmd(&api);
-        command.env("CM_PATIENCE_SECONDS", "45");
-        let runner = rig.run_with(command, "1");
-        calls(&api, "/second-claim/asks", 1);
+        let runner = rig.run(&api, "1");
+        let result = until(|| {
+            requests(&api, &done)
+                .into_iter()
+                .chain(requests(&api, "/claim-retry/release"))
+                .next()
+        });
         runner.stop();
-        release_ack.recv_timeout(WAIT).unwrap();
-
-        assert_eq!(requests(&api, "/starts").len(), 2);
-        let releases = requests(&api, "/release");
-        if lose_reply {
-            assert!(releases.len() >= 3);
-        } else {
-            assert_eq!(releases.len(), 1);
-        }
-        assert!(
-            releases[0].json()["reason"]
-                .as_str()
-                .unwrap()
-                .contains("command failed")
-        );
-        assert!(
-            releases
-                .iter()
-                .all(|request| request.body == releases[0].body)
-        );
+        assert!(result.path.ends_with(&done), "{kind}: {}", result.json());
         let claims = requests(&api, "/claims");
-        assert_eq!(claims.len(), 2);
-        let first = claims[0].json();
-        let second = claims[1].json();
-        assert_ne!(first["launch"], second["launch"]);
-        let old = rig.path(&format!(
-            "trees/build/{}",
-            first["launch"].as_str().unwrap()
-        ));
-        let new = rig.path(&format!(
-            "trees/build/{}",
-            second["launch"].as_str().unwrap()
-        ));
-        let published = sh(
-            &rig.path("origin.git"),
-            &["rev-parse", &format!("refs/heads/{branch}")],
-        );
-        for clone in [&old, &new] {
-            assert_eq!(sh(clone, &["branch", "--show-current"]), branch);
-        }
-        assert_eq!(sh(&new, &["rev-parse", "HEAD"]), published);
+        let launch = |index: usize| claims[index].json()["launch"].as_str().unwrap().to_owned();
+        assert_ne!(launch(0), launch(1));
+        let first = rig.path("trees/build").join(launch(0));
         assert_eq!(
-            sh(&old, &["rev-parse", "HEAD"]),
-            fs::read_to_string(old.join("first-head")).unwrap().trim()
+            fs::read_to_string(first.join("source")).unwrap(),
+            "leftover\n"
         );
-        assert_ne!(sh(&old, &["rev-parse", "HEAD"]), published);
-        assert_eq!(
-            fs::read_to_string(old.join("published-change")).unwrap(),
-            "first attempt edit\n"
-        );
-        assert_eq!(sh(&old, &["show", "HEAD:private-commit"]), "private");
-        assert!(!new.join("private-commit").exists());
-        rig.assert_worker(&claims[1], "build", "card-1", "model-a high", "none");
+        assert!(first.join("untracked").exists());
     }
 }
 
@@ -782,8 +1165,44 @@ fn start_event(seq: u64, lane: &str, at: u64) -> Value {
         "lane": lane, "launch": format!("old-{seq}")})
 }
 
+fn claim_event(
+    seq: u64,
+    lane: &str,
+    at: u64,
+    launch: &Value,
+    card: &str,
+    generation: u64,
+) -> Value {
+    json!({"seq": seq, "at": at, "actor": "test", "verb": "claim",
+        "event": {"verb": "claim", "lane": lane, "launch": launch},
+        "receipt": {"kind": "claimed", "card": card, "generation": generation}, "opened": []})
+}
+
+fn release_event(seq: u64, at: u64, card: &str, generation: u64) -> Value {
+    json!({"seq": seq, "at": at, "actor": "test", "verb": "release",
+        "event": {"verb": "release", "card": card, "generation": generation, "reason": "empty"},
+        "receipt": {"kind": "released", "card": card}, "opened": []})
+}
+
+fn prior_start(events: &mut Vec<Value>, lane: &str, at: u64, card: &str, generation: u64) {
+    let seq = events.len() as u64 + 1;
+    let start = start_event(seq, lane, at);
+    let claim = claim_event(seq + 1, lane, at + 1, &start["launch"], card, generation);
+    events.extend([start, claim]);
+}
+
+fn wasted_start(events: &mut Vec<Value>, lane: &str, at: u64, generation: u64) {
+    prior_start(events, lane, at, "old", generation);
+    events.push(release_event(
+        events.len() as u64 + 1,
+        at + 2,
+        "OLD",
+        generation,
+    ));
+}
+
 #[test]
-fn capacity_pending_starts_and_the_hourly_ceiling_bound_launches() {
+fn capacity_pending_starts_and_wasted_starts_bound_launches() {
     let rig = Rig::new();
     rig.configure(&[
         ("room", "codex-exec", "model-a", "high"),
@@ -798,20 +1217,58 @@ fn capacity_pending_starts_and_the_hourly_ceiling_bound_launches() {
         lane("full", &["no-room"], 0, 0),
         lane("ceiling", &["at-ceiling"], 8, 0),
         lane("over", &["over-ceiling"], 8, 0),
+        lane("pending", &["card-a", "card-b"], 1, 9),
+        lane("empty", &[], 0, 0),
+        lane("ship", &["ready-to-ship"], 0, 0),
+        json!({"lane": "human", "claimable": ["for-a-person"], "starts_pending": 0,
+            "starts_unclaimed": 0}),
     ]);
-    let mut seq = 2;
+    wasted_start(&mut api.events, "hour", rig.now - 3600, 1);
+    let mut generation = 2;
     for (name, count) in [("HOUR", 5), ("ceiling", 6), ("over", 7)] {
-        for _ in 0..count {
-            api.events.push(start_event(seq, name, rig.now - 60));
-            seq += 1;
+        for offset in 0..count {
+            wasted_start(
+                &mut api.events,
+                name,
+                rig.now - 120 + offset * 3,
+                generation,
+            );
+            generation += 1;
         }
     }
-    // A start at the hour boundary is out, but the five starts above are in.
-    api.events.push(start_event(seq, "hour", rig.now - 3600));
-    let api = api.serve();
-    let runner = rig.run(&api, "60");
+    let began = rig.now;
+    let api = StandIn::start(move |req, _| {
+        let (status, body) = api.answer(req);
+        if req.path == DEMAND && !api.starts.borrow().is_empty() {
+            let mut demand: Value = serde_json::from_str(&body).unwrap();
+            demand["lanes"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|lane| lane["lane"] != "room");
+            return (status, demand.to_string());
+        }
+        if req.path == EVENTS {
+            // By the next snapshot the start on hour released its card.
+            let launched = api.starts.borrow();
+            if let Some(launch) = launched.get("hour").and_then(|ids| ids.first()) {
+                let mut log: Value = serde_json::from_str(&body).unwrap();
+                let events = log["entries"].as_array_mut().unwrap();
+                let seq = events.len() as u64 + 1;
+                events.extend([
+                    json!({"seq": seq, "at": began, "actor": "run", "verb": "start",
+                        "lane": "hour", "launch": launch}),
+                    claim_event(seq + 1, "hour", began, &json!(launch), "card-2", 1),
+                    release_event(seq + 2, began, "card-2", 1),
+                ]);
+                return (status, log.to_string());
+            }
+        }
+        (status, body)
+    });
+    let runner = rig.run(&api, "1");
     calls(&api, "/asks", 2);
-    runner.stop();
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
     let starts = requests(&api, "/starts");
     assert_eq!(starts.len(), 2);
     assert!(starts[0].path.ends_with("/room/starts"));
@@ -822,23 +1279,122 @@ fn capacity_pending_starts_and_the_hourly_ceiling_bound_launches() {
         .collect();
     cards.sort();
     assert_eq!(cards, ["card-1", "card-2"]);
+    assert!(
+        !stderr.contains("full held") && !stderr.contains("pending held"),
+        "{stderr}"
+    );
+    for (lane, frees) in [
+        ("ceiling", rig.now - 120 + 3600),
+        ("over", rig.now - 117 + 3600),
+    ] {
+        let lines: Vec<_> = stderr
+            .lines()
+            .filter(|line| {
+                line.contains(&format!("{lane} held (hourly ceiling 6 for wasted starts"))
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        let frees = gauges::stamp(frees);
+        assert!(lines[0].contains(&format!("frees by {frees}")), "{stderr}");
+    }
 }
 
 #[test]
-fn aged_unclaimed_starts_are_counted_for_the_hour_and_eligible_for_faults() {
+fn run_ceiling_is_reread_and_bounds_launches() {
     let rig = Rig::new();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&format!("{settings}\n[run]\nceiling = 0\n"));
     let mut api = rig.basic(vec![lane("build", &["card-1", "over-hour"], 2, 0)]);
-    api.demand["lanes"][0]["starts_unclaimed"] = json!(5);
-    for seq in 2..7 {
+    wasted_start(&mut api.events, "build", rig.now - 3600, 1);
+    for generation in 2..=30 {
+        wasted_start(
+            &mut api.events,
+            "build",
+            rig.now - 180 + generation * 3,
+            generation,
+        );
+    }
+    let demands = Cell::new(0);
+    let (release, held) = mpsc::channel();
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            demands.set(demands.get() + 1);
+            if demands.get() > 2 {
+                return (200, json!({"lanes": []}).to_string());
+            }
+        }
+        if req.path == EVENTS && demands.get() == 1 {
+            return (
+                200,
+                json!({"lineage": "l-1", "page": "all", "entries": &api.events[..1]}).to_string(),
+            );
+        }
+        if req.path == "/health" && demands.get() == 1 {
+            held.recv_timeout(WAIT).unwrap();
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "2");
+    calls(&api, "/health", 1);
+    assert!(requests(&api, "/starts").is_empty());
+    rig.settings(&format!("{settings}\n[run]\nceiling = 30\n"));
+    release.send(()).unwrap();
+    calls(&api, "/health", 2);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    calls(&api, "/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    assert!(
+        stderr.contains("build held (fault: run.ceiling = 0 pauses starts)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cm run: settings:"), "{stderr}");
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "card-1");
+}
+
+#[test]
+fn invalid_run_ceiling_is_named_and_redacted_without_stopping_the_pass() {
+    let rig = Rig::new();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    for bad in ["-1", "1.5", r#""private value, expected an integer""#] {
+        rig.settings(&format!("{settings}\n[run]\nceiling = {bad}\n"));
+        let mut api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+        api.copy_age = None;
+        let api = api.serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/v1/copies", 1);
+        let stderr = text(&runner.stop()).1;
+        assert!(requests(&api, "/starts").is_empty());
+        assert!(
+            stderr.contains("build held (fault: settings: settings.toml: run.ceiling"),
+            "{bad}: {stderr}"
+        );
+        assert!(!stderr.contains("private value"), "{stderr}");
+        assert!(!stderr.contains("cm run: hold: "), "{stderr}");
+    }
+}
+
+#[test]
+fn missed_claims_file_a_fault_before_another_start() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["card-1"], 2, 0)]);
+    api.demand["lanes"][0]["starts_unclaimed"] = json!(3);
+    api.events.push(
+        json!({"seq": 2, "at": rig.now - 1800, "actor": "run", "verb": "file",
+        "event": {"verb": "file", "filing": {"kind": "fault", "lane": "build"},
+            "reason": "an old fault"}, "opened": ["bug-fault"]}),
+    );
+    for seq in 3..6 {
         api.events.push(start_event(seq, "build", rig.now - 600));
     }
     let api = api.serve();
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
-    calls(&api, "/asks", 1);
-    runner.stop();
-    assert_eq!(requests(&api, "/starts").len(), 1);
-    assert_eq!(requests(&api, "/claims")[0].json()["card"], "card-1");
+    let stderr = text(&runner.stop()).1;
+    assert!(
+        stderr.contains("build held (fault: 3 starts in a row on build made no claim"),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/starts").is_empty());
     let faults = requests(&api, "/faults");
     assert_eq!(faults.len(), 1);
     assert!(
@@ -847,6 +1403,92 @@ fn aged_unclaimed_starts_are_counted_for_the_hour_and_eligible_for_faults() {
             .unwrap()
             .contains("within ten minutes")
     );
+}
+
+#[test]
+fn a_repaired_lane_starts_on_the_first_pass_with_the_old_miss_count() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["ready"], 2, 0)]);
+    api.demand["lanes"][0]["starts_unclaimed"] = json!(3);
+    for seq in 2..5 {
+        api.events.push(start_event(seq, "build", rig.now - 7200));
+    }
+    api.events.push(
+        json!({"seq": 5, "at": rig.now - 6000, "actor": "run", "verb": "file",
+        "event": {"verb": "file", "filing": {"kind": "fault", "lane": "BUILD"},
+            "reason": "an old fault"}, "opened": ["bug-fault"]}),
+    );
+    api.events
+        .push(release_event(6, rig.now - 60, "unrelated", 1));
+    let api = api.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/starts").len(), 1, "{stderr}");
+    assert_eq!(calls(&api, "/asks", 1).len(), 1);
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "ready");
+    assert!(requests(&api, "/faults").is_empty());
+    assert!(!stderr.contains("old fault"), "{stderr}");
+}
+
+#[test]
+fn a_ship_only_epoch_still_files_a_new_lane_fault() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("ship", &["gate-1"], 1, 0)]);
+    for seq in 2..5 {
+        api.events.push(start_event(seq, "ship", rig.now - 601));
+    }
+    let api = api.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/faults").len(), 1, "{stderr}");
+    assert!(stderr.contains("ship held (fault: 3 starts in a row on ship"));
+    assert!(requests(&api, "/starts").is_empty());
+    assert!(requests(&api, "/stalls").is_empty());
+}
+
+#[test]
+fn a_failed_fault_filing_keeps_all_newly_faulted_lanes_held_until_retry() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("other", "codex-exec", "model-a", "high"),
+    ]);
+    let mut api = rig.basic(vec![
+        lane("build", &["first"], 1, 0),
+        lane("other", &["second"], 1, 0),
+    ]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    for lane in ["build", "other"] {
+        for _ in 0..3 {
+            api.events.push(start_event(
+                api.events.len() as u64 + 1,
+                lane,
+                rig.now - 601,
+            ));
+        }
+    }
+    let failed = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/build/faults") && !failed.replace(true) {
+            return (503, problem("store", "fault filing failed"));
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/build/faults").len(), 2, "{stderr}");
+    assert_eq!(requests(&api, "/other/faults").len(), 1, "{stderr}");
+    assert!(requests(&api, "/starts").is_empty(), "{stderr}");
+    // Both filings were unconfirmed on the first pass and confirmed on retry.
+    let stalls = requests(&api, "/stalls");
+    assert_eq!(stalls.len(), 2, "{stderr}");
+    assert_eq!(stalls[0].json()["card"], "first");
+    assert_eq!(stalls[1].json()["card"], "second");
+    assert!(stderr.contains("fault filing failed"), "{stderr}");
+    assert_eq!(stderr.matches("other held (fault:").count(), 1, "{stderr}");
 }
 
 #[test]
@@ -896,19 +1538,19 @@ fn claude_profiles_are_per_worker_and_invalid_profiles_refuse_only_their_lane() 
     let out = runner.stop();
     let (stdout, stderr) = text(&out);
     assert!(
-        stderr.contains("unconfigured: no Claude profile in settings"),
+        stderr.contains("unconfigured held (fault: no Claude profile in settings"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("absent:") && stderr.contains(".claude-missing"),
+        stderr.contains("absent held (fault:") && stderr.contains(".claude-missing"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("memory: refused Claude profile \"memory\""),
+        stderr.contains("memory held (fault: refused Claude profile \"memory\""),
         "{stderr}"
     );
     assert!(
-        stderr.contains("slash: refused Claude profile \"nested/profile\""),
+        stderr.contains("slash held (fault: refused Claude profile \"nested/profile\""),
         "{stderr}"
     );
     assert!(
@@ -985,11 +1627,11 @@ fn each_bad_lane_names_its_reason_and_the_good_lane_starts() {
     let out = runner.stop();
     let stderr = text(&out).1;
     for diagnosis in [
-        "unlisted: no model row in the lane table",
-        "unsupported: unsupported harness claude-cli",
-        "uncommanded: harness claude-print has no command",
-        "unconfigured: no origin in settings, no worktrees in settings",
-        "relative: origin must be an absolute path or a network address",
+        "unlisted held (fault: no model row in the lane table",
+        "unsupported held (fault: unsupported harness claude-cli",
+        "uncommanded held (fault: harness claude-print has no command",
+        "unconfigured held (fault: no origin in settings, no worktrees in settings",
+        "relative held (fault: origin must be an absolute path or a network address",
     ] {
         assert!(stderr.contains(diagnosis), "{diagnosis}: {stderr}");
     }
@@ -1103,13 +1745,15 @@ fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
         let runner = rig.run(&api, "60");
         calls(&api, "/asks", 1);
         let stderr = text(&runner.stop()).1;
+        let mut lines = stderr.lines();
+        pass_time(lines.next().unwrap());
         if admin {
             assert!(
                 stderr.contains("renewal:") && stderr.contains("is an admin token"),
                 "{stderr}"
             );
         } else {
-            assert!(stderr.is_empty(), "{stderr}");
+            assert_eq!(lines.next(), None, "{stderr}");
         }
     }
 }
@@ -1184,7 +1828,15 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
     let released = Instant::now();
     release.send(()).unwrap();
     let second = began.recv_timeout(WAIT).unwrap();
-    runner.stop();
+    let out = runner.stop();
+    let (stdout, stderr) = text(&out);
+    assert!(!stdout.contains(PASS_LINE), "{stdout}");
+    let passes: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with(PASS_LINE))
+        .collect();
+    assert_eq!(passes.len(), 2, "{stderr}");
+    assert!(pass_time(passes[1]) >= pass_time(passes[0]) + 5, "{stderr}");
     assert!(second.duration_since(released) < Duration::from_secs(4));
     let paths: Vec<_> = api
         .requests()
@@ -1204,7 +1856,10 @@ fn interrupt_in_the_wait_exits_without_another_pass() {
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
     thread::sleep(Duration::from_millis(100));
-    runner.stop();
+    let stderr = text(&runner.stop()).1;
+    let lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "{stderr}");
+    pass_time(lines[0]);
     assert_eq!(requests(&api, DEMAND).len(), 1);
 }
 
@@ -1245,9 +1900,11 @@ fn interrupt_during_events_reports_the_read_failure_before_exiting() {
     release.send(()).unwrap();
     let out = runner.finish();
     let (_, stderr) = text(&out);
+    let (pass, failure) = stderr.split_once('\n').unwrap();
+    pass_time(pass);
     assert_eq!(
-        stderr,
-        "cm run: demand: the events could not be read: the API failed: store: events unavailable\n"
+        failure,
+        "cm run: events: the API failed: store: events unavailable. Skipping starts\n"
     );
     assert_eq!(api.requests().len(), 2);
 }
@@ -1528,4 +2185,616 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         assert!(help.contains(detail), "{detail}: {help}");
     }
     assert!(api.requests().is_empty());
+}
+
+#[test]
+fn ten_reported_starts_leave_room_for_a_new_card() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["next"], 1, 0)]);
+    for generation in 1..=10 {
+        let at = rig.now - 300 + 10 * generation;
+        let card = if generation == 1 { "same" } else { "reported" };
+        prior_start(&mut api.events, "BUILD", at, card, generation);
+        let event = match generation % 4 {
+            0 => json!({"verb": "verdict", "card": card, "generation": generation,
+                "verdict": "fix", "findings": []}),
+            1 => {
+                json!({"verb": "ask", "card": card, "generation": generation, "reason": "needs owner"})
+            }
+            _ => {
+                let mut submit = json!({"verb": "submit", "card": card, "generation": generation,
+                    "revision": {"kind": "commit", "commit": api.base}, "adopts": []});
+                if generation % 4 == 2 {
+                    submit["result"] = json!("resume");
+                }
+                submit
+            }
+        };
+        api.events
+            .push(json!({"seq": api.events.len() + 1, "at": at + 2,
+            "actor": "worker", "verb": event["verb"], "event": event, "opened": []}));
+    }
+    let api = api.serve();
+    let once = rig
+        .cmd(&api)
+        .args(["run", "--once", "--no-ship"])
+        .output()
+        .unwrap();
+    assert!(
+        once.status.success() && text(&once).0.contains("build: start 0"),
+        "{:?}",
+        text(&once)
+    );
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 2);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert_eq!(
+        calls(&api, "/asks", 1)[0].json()["reason"],
+        "test worker finished"
+    );
+    runner.stop();
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "next");
+}
+
+#[test]
+fn a_two_start_ceiling_reserves_slots_and_reloads_on_the_next_pass() {
+    let rig = Rig::new();
+    let settings = |ceiling| {
+        default_harnesses() + &rig.lane_settings("build", &format!("ceiling = {ceiling}"))
+    };
+    rig.settings(&settings(2));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        "cat > /dev/null\nprintf '{}\\n' > .cm/result.json",
+    );
+    let api = rig.basic(vec![lane("build", &["one", "two", "three"], 3, 0)]);
+    let at = rig.now;
+    let log = RefCell::new(api.events.clone());
+    let released = Cell::new(0);
+    let confirmed_pass = Cell::new(false);
+    let (observed, pass) = mpsc::sync_channel(1);
+    let api = StandIn::start(move |req, _| {
+        if req.path == EVENTS {
+            confirmed_pass.set(released.get() >= 2);
+            return (
+                200,
+                json!({"lineage": "l-1", "page": "all", "entries": log.borrow().as_slice()})
+                    .to_string(),
+            );
+        }
+        let body = api.answer(req);
+        let mut log = log.borrow_mut();
+        let seq = log.len() as u64 + 1;
+        if req.path.ends_with("/starts") {
+            let mut start = start_event(seq, "build", at);
+            start["launch"] = req.json()["launch"].clone();
+            log.push(start);
+        } else if req.path.ends_with("/claims") {
+            let body = req.json();
+            let card = body["card"].as_str().unwrap();
+            log.push(claim_event(seq, "build", at + 1, &body["launch"], card, 1));
+        } else if req.path.ends_with("/release") {
+            let card = req
+                .path
+                .split('/')
+                .nth(5)
+                .unwrap()
+                .strip_prefix("claim-")
+                .unwrap();
+            log.push(release_event(seq, at + 2, card, 1));
+            released.set(released.get() + 1);
+        } else if req.path == "/health" && confirmed_pass.get() {
+            let _receiver_may_have_finished = observed.try_send(());
+        }
+        body
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 1);
+    assert_eq!(requests(&api, "/starts").len(), 2);
+    calls(&api, "/release", 2);
+    pass.recv_timeout(WAIT).unwrap();
+    assert_eq!(requests(&api, "/starts").len(), 2);
+    rig.settings(&settings(3));
+    calls(&api, "/release", 3);
+    let stderr = text(&runner.stop()).1;
+    assert!(
+        stderr.contains("ceiling 2 for wasted starts, frees by"),
+        "{stderr}"
+    );
+    assert_eq!(requests(&api, "/starts").len(), 3);
+    assert!(
+        requests(&api, "/claims")
+            .iter()
+            .any(|req| req.json()["card"] == "three")
+    );
+}
+
+#[test]
+fn a_malformed_ceiling_holds_just_its_lane_until_repaired() {
+    for value in ["ceiling =", "ceiling 2", "ceiling: 2"] {
+        let rig = Rig::new();
+        rig.configure(&[
+            ("build", "codex-exec", "model-a", "high"),
+            ("other", "codex-exec", "model-a", "high"),
+        ]);
+        let settings = |value| {
+            default_harnesses()
+                + &rig.lane_settings("build", value)
+                + &rig.lane_settings("other", "")
+        };
+        rig.settings(&settings(value));
+        let api = rig
+            .basic(vec![
+                lane("build", &["held"], 1, 0),
+                lane("other", &["ready"], 1, 0),
+            ])
+            .serve();
+        let runner = rig.run(&api, "1");
+        calls(&api, "/asks", 1);
+        let starts = requests(&api, "/starts");
+        assert_eq!(starts.len(), 1);
+        assert!(starts[0].path.ends_with("/other/starts"));
+        rig.settings(&settings("ceiling = 2"));
+        calls(&api, "/asks", 2);
+        let stderr = text(&runner.stop()).1;
+        assert!(
+            stderr.contains("build held (fault: ceiling on line"),
+            "{stderr}"
+        );
+        assert!(requests(&api, "/starts")[1].path.ends_with("/build/starts"));
+    }
+}
+
+#[test]
+fn pending_starts_skip_the_front_of_reordered_demand() {
+    let rig = Rig::new();
+    let at = rig.now;
+    let api = rig.basic(vec![]);
+    let passes = Cell::new(0);
+    let first = RefCell::new(None);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            passes.set(passes.get() + 1);
+            let lanes = match passes.get() {
+                1 => vec![lane("build", &["two"], 2, 0)],
+                2 => vec![lane("build", &["one", "two"], 2, 1)],
+                _ => vec![],
+            };
+            return (200, json!({"lanes": lanes}).to_string());
+        }
+        if req.path.ends_with("/starts") && first.borrow().is_none() {
+            first.replace(Some(req.json()["launch"].clone()));
+        }
+        if let Some(launch) = first.borrow().as_ref() {
+            if req.path == EVENTS {
+                let mut start = start_event(2, "build", at);
+                start["launch"] = launch.clone();
+                return (
+                    200,
+                    json!({"lineage": "l-1", "page": "all", "entries": [start]}).to_string(),
+                );
+            }
+            if req.path.ends_with("/claims") && req.json()["launch"] == *launch {
+                return (503, problem("store", "claim temporarily unavailable"));
+            }
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    let reported = calls(&api, "/asks", 1);
+    runner.stop();
+    assert_eq!(requests(&api, "/starts").len(), 2);
+    assert!(
+        reported[0].path.contains("/claim-two/"),
+        "{}",
+        reported[0].path
+    );
+}
+
+#[test]
+fn a_report_that_moves_the_ceiling_time_earlier_is_said() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
+    let mut api = rig.basic(vec![lane("build", &["next"], 2, 0)]);
+    let waste = rig.now - 50 * 60;
+    let pending = rig.now - 60;
+    wasted_start(&mut api.events, "build", waste, 1);
+    let start = start_event(5, "build", pending);
+    api.events.push(start.clone());
+    let passes = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == EVENTS {
+            passes.set(passes.get() + 1);
+            if passes.get() > 1 {
+                let mut log = api.events.clone();
+                log.push(claim_event(
+                    6,
+                    "build",
+                    pending + 1,
+                    &start["launch"],
+                    "worker",
+                    1,
+                ));
+                let submit = json!({"verb": "submit", "card": "worker", "generation": 1,
+                    "revision": {"kind": "commit", "commit": api.base}, "adopts": []});
+                log.push(json!({"seq": 7, "at": pending + 2, "actor": "worker",
+                    "verb": "submit", "event": submit, "opened": []}));
+                return (
+                    200,
+                    json!({"lineage": "l-1", "page": "all", "entries": log}).to_string(),
+                );
+            }
+        }
+        if req.path == DEMAND && passes.get() == 0 {
+            return (
+                200,
+                json!({"lanes": [lane("build", &["worker", "next"], 2, 1)]}).to_string(),
+            );
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 3);
+    let stderr = text(&runner.stop()).1;
+    let holds: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("build held"))
+        .collect();
+    assert_eq!(holds.len(), 2, "{stderr}");
+    let waste = gauges::stamp(waste + 3600);
+    let pending = gauges::stamp(pending + 3600);
+    assert!(
+        holds[0].contains(&format!("frees by {pending}")),
+        "{stderr}"
+    );
+    assert!(holds[1].contains(&format!("frees by {waste}")), "{stderr}");
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn shared_configuration_errors_hold_each_lane_once() {
+    let rig = Rig::new();
+    rig.settings("[harnesses");
+    let api = rig
+        .basic(vec![
+            lane("build", &["first"], 1, 0),
+            lane("review", &["second"], 1, 0),
+        ])
+        .serve();
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 1);
+    rig.settings("[lanes.build]\nunknown = true");
+    calls(&api, "/health", 3);
+    let stderr = text(&runner.stop()).1;
+    for lane in ["build", "review"] {
+        assert_eq!(
+            stderr
+                .matches(&format!("{lane} held (fault: settings:"))
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn quiet_epoch_stalls_only_cards_left_after_pending_and_confirmed_starts() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["pending", "started", "left"], 2, 0)]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    api.events.push(start_event(2, "build", rig.now - 30));
+    let api = api.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    calls(&api, "/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "started");
+    let stalls = requests(&api, "/stalls");
+    assert_eq!(stalls.len(), 1, "{stderr}");
+    assert_eq!(stalls[0].json()["card"], "left");
+    assert!(!stderr.contains("held"), "{stderr}");
+}
+
+fn expired_view(launch: &Value, lease_until: u64) -> Value {
+    json!({
+        "detail": {
+            "counters": {"asks": 0, "attempts": 3, "replaced": 0, "rounds": 0},
+            "edits": 0, "generation": 3, "notes": [], "submissions": 0,
+            "role": {"kind": "work", "file": {"reference": "cmrn:demo:card/older@0", "hash": "00"},
+                "pin": 1, "moves": 0, "commits": [], "relies_on": []},
+            "seat": {"band": "gate", "position": 1},
+            "standing": {"kind": "working", "generation": 3, "cut": false, "launch": launch,
+                "lease_until": lease_until}
+        },
+        "line": {"card": "older", "lane": "expired", "stale": [], "state": "working", "waits_on": []},
+        "history": [], "lineage": "l-1"
+    })
+}
+
+#[test]
+fn a_counter_reset_leaves_the_claim_chargeable_in_both_histories() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("expired", "ceiling = 1")));
+    rig.lane_table(&[("expired", "codex-exec", "model-a", "high")], &[]);
+    let mut api = rig.basic(vec![lane("expired", &["next"], 1, 0)]);
+    prior_start(&mut api.events, "expired", rig.now - 90, "older", 3);
+    let mut view = expired_view(&api.events[1]["launch"], rig.now);
+    api.events.push(json!({"seq":4, "at":rig.now - 60, "actor":"owner", "verb":"force",
+        "event":{"verb":"force","card":"older","form":{"kind":"reset","counter":"attempts"},"reason":"retry"},
+        "receipt":{"kind":"forced","card":"older","generation":3,"state":view["detail"]["standing"],
+            "counters":{"asks":0,"attempts":0,"replaced":0,"rounds":0}}}));
+    view["history"] = json!(api.events[2..]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/cards/older") {
+            return (200, view.to_string());
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/cards/older").len(), 1, "{stderr}");
+    assert!(requests(&api, "/starts").is_empty(), "{stderr}");
+    assert!(
+        stderr.contains("expired held (hourly ceiling 1"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_same_ceiling_time_is_said_once_across_lease_errors_and_release() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["next"], 1, 0)]);
+    let at = rig.now - 180;
+    for generation in 1..=5 {
+        wasted_start(&mut api.events, "build", at + generation, generation);
+    }
+    prior_start(&mut api.events, "build", at + 60, "older", 3);
+    let mut view = expired_view(&api.events[api.events.len() - 2]["launch"], rig.now);
+    view["line"]["lane"] = json!("build");
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == EVENTS {
+            pass.set(pass.get() + 1);
+            if pass.get() >= 5 {
+                let mut log = api.events.clone();
+                log.push(release_event(log.len() as u64 + 1, at + 90, "older", 3));
+                return (
+                    200,
+                    json!({"lineage":"l-1","page":"all","entries":log}).to_string(),
+                );
+            }
+        }
+        if req.path.ends_with("/cards/older") {
+            if matches!(pass.get(), 2 | 4) {
+                return (503, problem("store", "lease unavailable"));
+            }
+            return (200, view.to_string());
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 5);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(stderr.matches("lease unavailable").count(), 2, "{stderr}");
+    assert_eq!(
+        stderr.matches("build held (hourly ceiling 6").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains(&gauges::stamp(at + 1 + 3600)), "{stderr}");
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn expired_and_cut_claims_cost_a_slot_while_a_cancelled_card_does_not() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("expired", "codex-exec", "model-a", "high"),
+        ("cut-short", "codex-exec", "model-a", "high"),
+        ("cancelled", "codex-exec", "model-a", "high"),
+    ]);
+    let settings = ["expired", "cut-short", "cancelled"]
+        .iter()
+        .map(|lane| rig.lane_settings(lane, "ceiling = 1"))
+        .collect::<String>();
+    rig.settings(&(default_harnesses() + &settings));
+    let mut api = rig.basic(vec![
+        lane("expired", &["next-expired"], 1, 0),
+        lane("cut-short", &["next-cut"], 1, 0),
+        lane("cancelled", &["next-cancelled"], 1, 0),
+    ]);
+    let at = rig.now - 90;
+    prior_start(&mut api.events, "expired", at, "older", 3);
+    let launch = api.events[1]["launch"].clone();
+    prior_start(&mut api.events, "cut-short", at, "cut-card", 1);
+    api.events.push(
+        json!({"seq": 6, "at": at + 2, "actor": "test", "verb": "lapse",
+        "event": {"verb": "lapse", "card": "cut-card", "generation": 1}, "opened": []}),
+    );
+    prior_start(&mut api.events, "cancelled", at, "cancelled-card", 1);
+    api.events.push(json!({"seq": 9, "at": at + 2, "actor": "test", "verb": "cancel",
+        "event": {"verb": "cancel", "card": "cancelled-card", "dependents": "keep", "reason": "obsolete"}, "opened": []}));
+    let lease_until = rig.now;
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/cards/older") {
+            let view = expired_view(&launch, lease_until);
+            return (200, view.to_string());
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    calls(&api, "/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    for name in ["expired", "cut-short"] {
+        assert!(
+            stderr.contains(&format!(
+                "{name} held (hourly ceiling 1 for wasted starts, frees by"
+            )),
+            "{stderr}"
+        );
+    }
+    assert_eq!(requests(&api, "/cards/older").len(), 1);
+    let starts = requests(&api, "/starts");
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0].path.ends_with("/cancelled/starts"));
+}
+
+#[test]
+fn an_unanswered_start_reserves_budget_but_only_confirmation_prevents_a_stall() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
+    let mut api = rig.basic(vec![lane("build", &["first", "next"], 2, 0)]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    let first = RefCell::new(None);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/starts") {
+            let launch = req.json()["launch"].clone();
+            if first.borrow().is_none() {
+                first.replace(Some(launch));
+                return (503, problem("store", "start reply lost"));
+            }
+            if first.borrow().as_ref() == Some(&launch) {
+                return (409, problem("nothing_claimable", "retry refused"));
+            }
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    let attempts = requests(&api, "/starts");
+    assert_eq!(attempts.len(), 2, "{stderr}");
+    assert_eq!(attempts[0].json(), attempts[1].json());
+    assert!(stderr.contains("retry refused"), "{stderr}");
+    assert!(
+        stderr.contains("build held (hourly ceiling 1 for wasted starts, frees by"),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/claims").is_empty());
+    let stalled: Vec<_> = requests(&api, "/stalls")
+        .iter()
+        .map(|req| req.json()["card"].clone())
+        .collect();
+    assert_eq!(stalled, ["first", "next"]);
+}
+
+#[test]
+fn a_confirmed_start_with_a_failed_clone_preserves_the_previous_hold() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["card"], 1, 0)]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    api.events.push(
+        json!({"seq":2,"at":rig.now - 2 * 86400,"actor":"run","verb":"file",
+        "event":{"verb":"file","filing":{"kind":"fault","lane":"build"},"reason":"an old fault"}}),
+    );
+    fs::rename(rig.path("origin.git"), rig.path("unavailable.git")).unwrap();
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            pass.set(pass.get() + 1);
+            if pass.get() == 3 {
+                return (
+                    200,
+                    json!({"lanes":[lane("build", &["card"], 0, 0)]}).to_string(),
+                );
+            }
+            return (200, api.demand.to_string());
+        }
+        if req.path == BOARD && pass.get() != 2 {
+            return (
+                200,
+                board(json!([{"lane":"build","paused":true}])).to_string(),
+            );
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 3);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(
+        stderr.matches("build held (fault: an old fault)").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("git clone"), "{stderr}");
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert!(requests(&api, "/claims").is_empty());
+    // The paused passes still file stalls. Only the confirmed start skips one.
+    assert_eq!(requests(&api, "/stalls").len(), 2, "{stderr}");
+}
+
+#[test]
+fn a_board_outage_still_files_stalls_after_pending_starts() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["pending", "left"], 2, 0)]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    api.events.push(start_event(2, "build", rig.now - 30));
+    let api = StandIn::start(move |req, _| {
+        if req.path == BOARD {
+            return (503, problem("store", "board unavailable"));
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert!(stderr.contains("board unavailable"), "{stderr}");
+    assert!(requests(&api, "/starts").is_empty());
+    let stalls = requests(&api, "/stalls");
+    assert_eq!(stalls.len(), 1, "{stderr}");
+    assert_eq!(stalls[0].json()["card"], "left");
+}
+
+#[test]
+fn a_new_release_time_or_lane_fault_changes_the_hold_and_a_read_recovers() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
+    let mut api = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+    let at = rig.now - 180;
+    wasted_start(&mut api.events, "build", at, 1);
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            pass.set(pass.get() + 1);
+        }
+        if req.path == EVENTS && pass.get() >= 3 {
+            let mut entries = api.events.clone();
+            wasted_start(&mut entries, "build", at + 60, 2);
+            return (
+                200,
+                json!({"lineage":"l-1","page":"all","entries":entries}).to_string(),
+            );
+        }
+        if req.path == BOARD {
+            match pass.get() {
+                2 | 4 => return (503, problem("store", "board unavailable")),
+                5 => {
+                    return (
+                        200,
+                        board(json!([{"lane":"build","paused":true}])).to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 7);
+    let stderr = text(&runner.stop()).1;
+    let holds: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("build held"))
+        .collect();
+    assert_eq!(holds.len(), 4, "{stderr}");
+    assert!(holds[0].contains(&gauges::stamp(at + 3600)), "{stderr}");
+    assert!(holds[1].contains(&gauges::stamp(at + 3660)), "{stderr}");
+    assert!(holds[2].contains("fault: lane is paused"), "{stderr}");
+    assert_eq!(holds[3], holds[1]);
+    assert_eq!(stderr.matches("board unavailable").count(), 2, "{stderr}");
+    assert!(requests(&api, "/starts").is_empty());
 }
