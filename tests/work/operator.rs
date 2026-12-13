@@ -1174,10 +1174,9 @@ fn a_pinned_direct_checkout_cannot_report_a_commit_main_held_before_the_claim() 
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let ready = wait_for(10, || work.join(".cm/worker-base").is_file());
+        wait_for_worker(&mut child, &work.join(".cm/worker-base"));
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(ready, "the harness did not run");
         assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
         assert_eq!(sh(&work, &["branch", "--show-current"]), "");
 
@@ -1225,7 +1224,7 @@ fn direct_work_reads_base_after_start_and_keeps_it_as_the_submission_floor() {
     for missing in [false, true] {
         let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
         let source = op.work.clone();
-        op.settings(r#"["sh", "-c", "touch .cm/worker-ran; exec sleep 30"]"#);
+        op.settings(r#"["sh", "-c", "echo ready > .cm/worker-ran; exec sleep 30"]"#);
         let advance = op.path("new-tip");
         let tip_file = advance.clone();
         let mut claim = op.claim();
@@ -1256,10 +1255,9 @@ fn direct_work_reads_base_after_start_and_keeps_it_as_the_submission_floor() {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let ready = wait_for(10, || work.join(".cm/worker-ran").is_file());
+        wait_for_worker(&mut child, &work.join(".cm/worker-ran"));
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(ready, "the harness did not run");
         assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
         assert!(sh(&work, &["branch", "--show-current"]).is_empty());
         let tip = std::fs::read_to_string(advance).unwrap();

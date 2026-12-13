@@ -2134,12 +2134,7 @@ fn a_signal_to_cm_work_kills_its_commands_group() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-        let left = work.join(".cm/left");
-        let start = std::time::Instant::now();
-        while !left.exists() && start.elapsed().as_secs() < 20 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let left = std::fs::read_to_string(&left).unwrap();
+        let left = wait_for_worker(&mut cm, &work.join(".cm/left"));
         Command::new("kill")
             .args(["-s", signal, &cm.id().to_string()])
             .status()
@@ -2744,8 +2739,7 @@ sleep 60 & echo $! > .cm/left.part; mv .cm/left.part .cm/left; sleep 60"#;
     .stderr(std::process::Stdio::null())
     .spawn()
     .unwrap();
-    assert!(wait_for(20, || work.join(".cm/left").exists()));
-    let left = std::fs::read_to_string(work.join(".cm/left")).unwrap();
+    let left = wait_for_worker(&mut cm, &work.join(".cm/left"));
     Command::new("kill")
         .args(["-s", "TERM", &cm.id().to_string()])
         .status()
@@ -2784,6 +2778,23 @@ printf '{{"verdict":"fix","findings":[{{"row":"r1","text":"later"}}],"blocked":n
     assert_eq!(paths, ["/v1/epochs/demo/claims/claim-2/result"]);
     assert_eq!(sent[0].json()["verdict"], "fix");
     assert_eq!(sent[0].json()["findings"][0]["text"], "later");
+}
+
+/// Checkout can take longer than the behaviour we're timing. Wait for the
+/// worker's first write, or fail if cm exits before it gets there.
+fn wait_for_worker(cm: &mut std::process::Child, marker: &Path) -> String {
+    loop {
+        match std::fs::read_to_string(marker) {
+            Ok(text) if text.ends_with('\n') => return text,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("reading {marker:?}: {error}"),
+        }
+        if let Some(status) = cm.try_wait().unwrap() {
+            panic!("cm exited ({status}) before the worker wrote {marker:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Waits up to `seconds` for `done`.

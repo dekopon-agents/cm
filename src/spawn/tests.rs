@@ -74,12 +74,18 @@ impl Tree {
             .process_group(0)
             .spawn()
             .unwrap();
-        let start = Instant::now();
-        while !self.path().join("ready").exists() {
-            assert!(start.elapsed() < Duration::from_secs(5));
+        self.wait_ready(&child);
+        child
+    }
+
+    fn wait_ready(&self, child: &Child) {
+        let ready = self.path().join("ready");
+        while !ready.try_exists().unwrap() {
+            if let Some(status) = peek(child).unwrap() {
+                panic!("fixture exited before readiness: {status}");
+            }
             std::thread::sleep(TICK);
         }
-        child
     }
 }
 
@@ -129,9 +135,38 @@ fn timeout_kills_the_child_and_its_grandchild() {
 
 #[test]
 fn an_exit_just_inside_the_bound_completes() {
-    let out = shell("sleep 0.75; printf done")
-        .start("fixture shell", options(SHORT, None))
+    // Start the delay on run's first write, with no process left to spawn.
+    let mut child = Command::new("perl")
+        .args([
+            "-e",
+            r#"$| = 1; print "R"; <STDIN> or die; select(undef, undef, undef, 0.75); print "done""#,
+        ])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let mut ready = [0];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(ready, *b"R");
+    let out = run(
+        &mut child,
+        "fixture perl",
+        Limit::Run {
+            class: Class::Probe,
+            effective: SHORT,
+        },
+        Some(b"go\n"),
+        Instant::now(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert!(out.status.success());
     assert_eq!(out.stdout, b"done");
 }
@@ -433,16 +468,14 @@ fn a_visible_harness_exit_wins_at_an_expired_cutoff() {
 #[test]
 fn a_cutoff_marks_the_bytes_already_queued_before_term() {
     let tree = Tree::new();
-    let supervised =
-        shell("trap 'printf after; exit 0' TERM; printf before; touch ready; sleep 30 & wait")
-            .current_dir(tree.path())
-            .supervised("fixture shell")
-            .unwrap();
-    let began = Instant::now();
-    while !tree.path().join("ready").exists() {
-        assert!(began.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(TICK);
-    }
+    // The child ignores TERM so wait cannot return before the shell runs its trap.
+    let supervised = shell(
+        "trap '' TERM; sleep 30 & trap 'printf after; exit 0' TERM; printf before; : > ready; wait",
+    )
+    .current_dir(tree.path())
+    .supervised("fixture shell")
+    .unwrap();
+    tree.wait_ready(&supervised.child);
     let mut passed = Vec::new();
     let mut cutoff_at = None;
     let (ran, _) = supervised
@@ -478,11 +511,7 @@ fn a_stopped_watcher_cannot_block_shutdown() {
         .supervised("fixture shell")
         .unwrap();
     let watcher = supervised.watch.child.id().to_string();
-    let began = Instant::now();
-    while !tree.path().join("ready").exists() {
-        assert!(began.elapsed() < GRACE);
-        std::thread::sleep(TICK);
-    }
+    tree.wait_ready(&supervised.child);
     assert!(signal_fixture("STOP", &watcher));
     let (ran, _) = supervised
         .wait("fixture shell", Some(0), None, SHORT, |_| {})

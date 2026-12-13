@@ -728,9 +728,9 @@ fn a_work_retry_without_its_previous_clone_starts_at_origin() {
 
 #[test]
 fn a_cut_work_card_retries_after_a_loop_restart_in_its_own_clone() {
-    for ending in [FirstAttempt::LeaseCut, FirstAttempt::StillRunning] {
-        retry_work_card(ending);
-    }
+    #[cfg(debug_assertions)]
+    retry_work_card(FirstAttempt::LeaseCut);
+    retry_work_card(FirstAttempt::StillRunning);
 }
 
 #[test]
@@ -798,7 +798,12 @@ test ! -e source
         FirstAttempt::StillRunning => {
             r#"
 touch "$HOME/first-ready"
-wait_for "$HOME/retry-head"
+# Stay live through retry checkout, but stop if the fixture goes away.
+while [ ! -f "$HOME/retry-head" ]; do
+    test -d "$HOME/first-attempt"
+    kill -0 "$CM_TEST_RUNNER"
+    sleep .05
+done
 echo 'old worker kept writing' > published-change
 touch "$HOME/old-wrote"
 "#
@@ -921,12 +926,6 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
             } else if starts == 2 {
                 claim["claim"] = json!("second-claim");
                 claim["generation"] = json!(2);
-            } else if ending == FirstAttempt::LeaseCut {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
-                claim["lease_until"] = json!(now + 606);
             }
             return Reply::Answer(200, claim.to_string());
         }
@@ -950,20 +949,45 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
         }
         api.answer(req).into()
     });
-    let run = || {
+    let trigger = rig.path("home/cutoff");
+    let run = |cut: bool| {
         let mut command = rig.cmd(&api);
         command.env("CM_PATIENCE_SECONDS", "45");
+        command.env("CM_TEST_RUNNER", std::process::id().to_string());
+        if cut {
+            command.env("CM_TEST_LEASE_CUTOFF", &trigger);
+        }
         rig.run_with(command, "1")
     };
-    let runner = run();
-    let runner = if restart {
-        until(|| rig.path("home/first-ready").exists().then_some(()));
-        runner.stop();
-        fs::write(rig.path("home/restarted"), "").unwrap();
-        run()
-    } else {
-        runner
+    let wait_for_worker = |runner: &mut Runner, marker: &str, release: &str| {
+        let ready = rig.path(marker);
+        let child = runner.0.as_mut().unwrap();
+        while !ready.try_exists().unwrap() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("loop exited ({status}) before {marker}");
+            }
+            if let Some(request) = requests(&api, release).first() {
+                panic!("worker released before {marker}: {}", request.json());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     };
+    let cut = ending == FirstAttempt::LeaseCut;
+    let mut runner = run(cut);
+    if restart {
+        // Only the first loop inherits the trigger. Cut after the worker has
+        // made both commits and its uncommitted edits, with that loop stopped.
+        calls(&api, "/claims", 1);
+        wait_for_worker(&mut runner, "home/first-ready", "/claim-card-1/release");
+        runner.stop();
+        if cut {
+            fs::write(&trigger, "").unwrap();
+        }
+        fs::write(rig.path("home/restarted"), "").unwrap();
+        runner = run(false);
+        calls(&api, "/claims", 2);
+        wait_for_worker(&mut runner, "home/retry-head", "/second-claim/release");
+    }
     let result = until(|| {
         requests(&api, "/second-claim/result")
             .into_iter()
