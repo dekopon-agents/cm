@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
 use crate::error::Error;
+use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT, SCHEMA};
 
 /// How much of the lease is left when the command is killed: enough to report.
@@ -45,11 +46,17 @@ pub enum Ran {
 /// a person's lane) the group is killed; once the command ends, whatever remains of the group
 /// is killed too. Returns how it ended and step 6's usage: the last line it printed that is a
 /// JSON object with usage counts from `codex exec --json` or `claude -p --output-format json`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "spawn-supervised will move the harness launches"
+)]
 pub fn ran(
     dir: &Path,
     command: &[String],
     profile: Option<&Path>,
     lease_until: Option<u64>,
+    trace: &Span,
+    launch: Launch<'_>,
 ) -> Result<(Ran, Option<Usage>), Error> {
     let [program, args @ ..] = command else {
         return Err(Error::Input("no command to run".to_owned()));
@@ -93,10 +100,10 @@ pub fn ran(
                     command.args(["--output-schema", SCHEMA]);
                 }
             }
-            command.args(options);
+            trace.harness_child(&mut command, options, launch);
         }
         _ => {
-            command.args(args);
+            trace.harness_child(&mut command, args, launch);
         }
     }
     let mut child = command

@@ -7,11 +7,10 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Output;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +18,7 @@ use crate::api::types::{CardKind, Pin, RevisionBody, Target, TargetBase};
 use crate::error::Error;
 use crate::git::{Oid, git, holds};
 use crate::id::Id;
+use crate::spawn::{Class, Mode, Spec};
 
 pub const CLAIM: &str = ".cm/claim.json";
 pub const UNSENT: &str = ".cm/unsent.json";
@@ -50,6 +50,9 @@ pub struct ClaimFile {
     pub target: Option<Target>,
     pub judges: Option<RevisionBody>,
     pub pins: Vec<Pin>,
+    /// A preflight claimed before cloning reads main's tip if the claim had no base.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) preflight_at_tip: bool,
 }
 
 /// Where a claim puts the worktree.
@@ -103,7 +106,8 @@ impl ClaimFile {
     }
 
     /// Where the card's kind puts the worktree: a work card on its target's branch, or at
-    /// main's tip with `--direct`; a preflight at the target's base; a review or ship card at
+    /// main's tip with `--direct`; a preflight at the target's base or at main's tip when
+    /// claimed before cloning without a base; a review or ship card at
     /// the head it judges; a bug card at main's tip.
     pub fn place(&self) -> Result<Place<'_>, Error> {
         let lacks = |what: &str| Error::BadReply {
@@ -117,10 +121,18 @@ impl ClaimFile {
                 commit: self.tip.clone(),
                 scratch: false,
             }),
-            (CardKind::Preflight, _) => Ok(Place::Detached {
-                commit: based(target()?)?,
-                scratch: true,
-            }),
+            (CardKind::Preflight, _) => {
+                let target = target()?;
+                let commit = if self.preflight_at_tip && target.base.is_none() {
+                    self.tip.clone()
+                } else {
+                    based(target)?
+                };
+                Ok(Place::Detached {
+                    commit,
+                    scratch: true,
+                })
+            }
             (CardKind::Review | CardKind::Ship, _) => {
                 let text = match self
                     .judges
@@ -244,25 +256,22 @@ pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<(), Error> {
         .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
     std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
     std::fs::create_dir(&dir).map_err(|error| Error::io(&dir, error))?;
-    let failed = |why| Error::Tool {
-        command: format!("git clone into {}", dir.display()),
-        why,
-    };
-    let cloned = crate::git::command(parent)
+    let shown = format!("git clone into {}", dir.display());
+    let cloned = crate::git::base_command(parent)
         .args(["clone", "--no-local", "--no-checkout", "--config"])
         .arg(format!("{PENDING_CHECKOUT}=true"))
         .args(["--", origin])
         .arg(&dir)
-        .output()
-        .map_err(|error| failed(error.to_string()))
+        .start(&shown, Mode::run(Class::Network))
+        .map_err(Error::from)
         .and_then(|out| {
             if out.status.success() {
                 return Ok(());
             }
-            let why = String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .replace(origin, &uncredentialed(origin));
-            Err(failed(format!("{}: {why}", out.status)))
+            Err(Error::Tool {
+                command: shown,
+                why: format!("{}: {}", out.status, crate::git::stderr(&out)),
+            })
         });
     if cloned.is_err()
         && let Err(error) = std::fs::remove_dir(&dir)
@@ -668,26 +677,18 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
     if diff.is_empty() {
         return Err(Error::Input(format!("no change between {base} and {head}")));
     }
-    let mut child = crate::git::command(dir)
+    let out = crate::git::command(dir)?
         .args(["patch-id", "--verbatim"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| failed("git patch-id", e.to_string()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&diff)
-            .map_err(|e| failed("git patch-id", e.to_string()))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| failed("git patch-id", e.to_string()))?;
-    if !out.status.success() {
-        return Err(failed(
+        .start(
             "git patch-id --verbatim",
-            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        ));
+            Mode::Run {
+                class: Class::Local,
+                shorter: None,
+                stdin: Some(&diff),
+            },
+        )?;
+    if !out.status.success() {
+        return Err(failed("git patch-id --verbatim", crate::git::stderr(&out)));
     }
     let printed = String::from_utf8_lossy(&out.stdout);
     let id = printed.split_whitespace().next().unwrap_or_default();
@@ -701,7 +702,7 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid) -> Result<Oid, Error> {
 
 /// `gh` run in `dir` as [`gh`] runs it, with the name a failure gives it and its whole output,
 /// for a caller that reads the exit code.
-pub fn gh_output(dir: &Path, args: &[&str]) -> Result<(String, Output), Error> {
+pub fn gh_output(dir: &Path, class: Class, args: &[&str]) -> Result<(String, Output), Error> {
     let mut command = format!(
         "gh {}",
         args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
@@ -712,30 +713,29 @@ pub fn gh_output(dir: &Path, args: &[&str]) -> Result<(String, Output), Error> {
             args.get(at + 1).copied().unwrap_or_default()
         );
     }
-    let out = Command::new("gh")
+    let out = Spec::new("gh")
         .current_dir(dir)
         .env_remove("GH_REPO")
         .env_remove("GH_FORCE_TTY")
         .env_remove("CLICOLOR_FORCE")
         .args(args)
-        .output()
-        .map_err(|e| Error::Tool {
-            command: command.clone(),
-            why: e.to_string(),
-        })?;
+        .start(&command, Mode::run(class))?;
     Ok((command, out))
 }
 
 /// `gh` run in the worktree, with none of the variables that pick another repository or
 /// decorate what it prints. Each call names its repository, by `-R` or a pull request's
 /// address. A failure names the subcommand and that repository, never every argument.
-pub fn gh(dir: &Path, args: &[&str]) -> Result<String, Error> {
-    let (command, out) = gh_output(dir, args)?;
+pub fn gh(dir: &Path, class: Class, args: &[&str]) -> Result<String, Error> {
+    let (command, out) = gh_output(dir, class, args)?;
     match out.status.success() {
         true => Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
         false => Err(Error::Tool {
             command,
-            why: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            why: match String::from_utf8_lossy(&out.stderr).trim() {
+                "" => out.status.to_string(),
+                why => why.to_owned(),
+            },
         }),
     }
 }
@@ -845,7 +845,7 @@ pub fn proposed(dir: &Path, repo: &str, name: &str, head: &Oid) -> Result<Option
         "--json",
         PULL_FIELDS,
     ];
-    let listed: Vec<Pull> = pulls(&gh(dir, &list)?, "pr list")?;
+    let listed: Vec<Pull> = pulls(&gh(dir, Class::Local, &list)?, "pr list")?;
     let here: Vec<&Pull> = listed.iter().filter(|p| !p.is_cross_repository).collect();
     let open: Vec<&Pull> = here.iter().copied().filter(|p| p.state == "OPEN").collect();
     let chosen = open
@@ -877,7 +877,11 @@ pub fn adopted(dir: &Path, repo: &str, number: u64, name: &str) -> Result<String
     let number = number.to_string();
     let fields = format!("{PULL_FIELDS},headRefName");
     let view: Named = pulls(
-        &gh(dir, &["pr", "view", &number, "-R", repo, "--json", &fields])?,
+        &gh(
+            dir,
+            Class::Local,
+            &["pr", "view", &number, "-R", repo, "--json", &fields],
+        )?,
         "pr view",
     )?;
     match (
@@ -893,10 +897,19 @@ pub fn adopted(dir: &Path, repo: &str, number: u64, name: &str) -> Result<String
     }
 }
 
-/// After the push: the pull request the list proposed, or one opened now, accepted from one
+#[derive(Deserialize, Serialize)]
+struct Described {
+    #[serde(flatten)]
+    pull: Pull,
+    title: String,
+    body: String,
+}
+
+/// After the push: the existing pull request or one opened now, accepted from one
 /// read of it alone, which must say it is open, from `repo` and at `head`, the commit cm
 /// pushed. The forge may take a moment to move a pull request's head after a push, so that
-/// read is made again for a few seconds before cm says the head is another.
+/// read is made again for a few seconds before cm says the head is another. Refresh an
+/// existing pull request only on that accepted read. An edit failure leaves it usable.
 pub fn opened(
     dir: &Path,
     repo: &str,
@@ -906,11 +919,13 @@ pub fn opened(
     title: &str,
     body: &str,
 ) -> Result<String, Error> {
+    let existing = proposed.is_some();
     let url = match proposed {
         Some(url) => url,
         None => {
             let made = gh(
                 dir,
+                Class::Network,
                 &[
                     "pr", "create", "-R", repo, "--head", name, "--title", title, "--body", body,
                 ],
@@ -918,15 +933,30 @@ pub fn opened(
             made.lines().last().unwrap_or_default().to_owned()
         }
     };
+    let read = |fields: &str| gh(dir, Class::Local, &["pr", "view", &url, "--json", fields]);
     let mut seen = String::new();
     for _ in 0..10 {
-        let view: Pull = pulls(
-            &gh(dir, &["pr", "view", &url, "--json", PULL_FIELDS])?,
-            "pr view",
-        )?;
+        let (view, changed) = if existing {
+            let current: Described =
+                pulls(&read(&format!("{PULL_FIELDS},title,body"))?, "pr view")?;
+            (current.pull, current.title != title || current.body != body)
+        } else {
+            (pulls(&read(PULL_FIELDS)?, "pr view")?, false)
+        };
         let at = view.head_ref_oid == head.as_str();
         match (view.state.as_str(), view.is_cross_repository, at) {
-            ("OPEN", false, true) => return Ok(view.url),
+            ("OPEN", false, true) => {
+                if changed
+                    && let Err(error) = gh(
+                        dir,
+                        Class::Network,
+                        &["pr", "edit", &view.url, "--title", title, "--body", body],
+                    )
+                {
+                    eprintln!("cm: could not update {}: {error}", view.url);
+                }
+                return Ok(view.url);
+            }
             ("OPEN", false, false) => seen = format!("at {}", view.head_ref_oid),
             ("OPEN", true, _) => {
                 return Err(Error::Input(format!(
@@ -949,82 +979,6 @@ pub fn opened(
     Err(Error::Input(format!(
         "the pull request {url} for {name} is {seen}, not at the pushed {head}"
     )))
-}
-
-/// How long one probe of the process table may take before its answer counts as unknown.
-const PROBE_PATIENCE: Duration = Duration::from_secs(10);
-
-/// One run of a probe of the process table. One deadline, [`PROBE_PATIENCE`], covers its
-/// exit and the end of both its pipes; a probe killed for lateness is not waited on. Err is
-/// the reason cleanup could not tell, ready to follow `could not tell whether a build runs
-/// there: `.
-fn probe(program: &str, args: &[&str]) -> Result<Output, String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
-    let (sender, read) = std::sync::mpsc::channel();
-    let drain = |which: usize, pipe: Option<Box<dyn Read + Send>>| {
-        let sender = sender.clone();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let done = match pipe {
-                Some(mut pipe) => pipe.read_to_end(&mut bytes).map(|_| bytes),
-                None => Ok(bytes),
-            };
-            let _ = sender.send((which, done));
-        });
-    };
-    drain(
-        0,
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    drain(
-        1,
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let deadline = Instant::now() + PROBE_PATIENCE;
-    let late = |mut child: std::process::Child| {
-        let _ = child.kill();
-        let _ = child.try_wait();
-        format!(
-            "{program} gave no answer in {} seconds",
-            PROBE_PATIENCE.as_secs()
-        )
-    };
-    let status = loop {
-        match child.try_wait().map_err(|e| format!("{program}: {e}"))? {
-            Some(status) => break status,
-            None if Instant::now() >= deadline => return Err(late(child)),
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    };
-    let mut pipes: [Option<Vec<u8>>; 2] = [None, None];
-    while pipes.iter().any(Option::is_none) {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match read.recv_timeout(left) {
-            Ok((which, Ok(bytes))) => pipes[which] = Some(bytes),
-            Ok((_, Err(e))) => return Err(format!("{program}: its output could not be read: {e}")),
-            Err(_) => return Err(late(child)),
-        }
-    }
-    let [Some(stdout), Some(stderr)] = pipes else {
-        return Err(format!("{program}: its output could not be read"));
-    };
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
 }
 
 /// What cm can know about one process's working directory. There is no third answer:
@@ -1134,7 +1088,13 @@ fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
 /// otherwise `ps` may prove the process gone.
 #[cfg(not(target_os = "linux"))]
 fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
-    let out = probe("lsof", &["-a", "-p", pid, "-d", "cwd", "-FDin"])?;
+    let out = Spec::new("lsof")
+        .args(["-a", "-p", pid, "-d", "cwd", "-FDin"])
+        .start(
+            &format!("lsof -a -p {pid} -d cwd -FDin"),
+            Mode::run(Class::Probe),
+        )
+        .map_err(|e| e.probe_reason("lsof"))?;
     if out.status.success() {
         let field = |tag: u8| -> Vec<&[u8]> {
             out.stdout
@@ -1154,7 +1114,10 @@ fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
             }
         }
     }
-    let alive = probe("ps", &["-p", pid, "-o", "pid="])?;
+    let alive = Spec::new("ps")
+        .args(["-p", pid, "-o", "pid="])
+        .start(&format!("ps -p {pid} -o pid="), Mode::run(Class::Probe))
+        .map_err(|e| e.probe_reason("ps"))?;
     match (
         alive.status.code(),
         alive.stdout.is_empty() && alive.stderr.is_empty(),
@@ -1177,7 +1140,13 @@ const PGREP: &[&str] = &["-a", "-x"];
 fn listed(name: &str) -> Result<Vec<String>, String> {
     let mut args = PGREP.to_vec();
     args.push(name);
-    let out = probe("pgrep", &args)?;
+    let out = Spec::new("pgrep")
+        .args(args.iter().copied())
+        .start(
+            &format!("pgrep {}", args.join(" ")),
+            Mode::run(Class::Probe),
+        )
+        .map_err(|e| e.probe_reason("pgrep"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let pids: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
     let ids = pids
@@ -1436,6 +1405,7 @@ mod tests {
             target: None,
             judges: None,
             pins: Vec::new(),
+            preflight_at_tip: false,
         };
         std::fs::create_dir_all(work.join(".cm")).unwrap();
         std::fs::write(

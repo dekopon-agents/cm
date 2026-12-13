@@ -2,7 +2,8 @@
 //! from the API's OpenAPI document. `--json` prints one JSON object; without it, short
 //! plain text.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
@@ -17,7 +18,10 @@ mod id;
 mod lanes;
 mod plan;
 mod run;
+mod setup;
+mod spawn;
 mod strict;
+mod telemetry;
 mod tokens;
 mod upgrade;
 mod work;
@@ -34,6 +38,13 @@ use serde_json::Value;
 use error::Error;
 use id::Id;
 
+const CLI_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("CM_BUILD_REVISION"),
+    ")"
+);
+
 /// Lowercase hex of `bytes`.
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -42,7 +53,7 @@ pub fn hex(bytes: &[u8]) -> String {
 #[derive(Parser)]
 #[command(
     name = "cm",
-    version,
+    version = CLI_VERSION,
     about = "The cm API's command line",
     max_term_width = 100
 )]
@@ -86,6 +97,8 @@ enum Command {
     Card(CardCommand),
     /// Claim a card on a lane (work token).
     Claim(work::ClaimArgs),
+    /// Answer a named card on owner (read and owner work tokens).
+    Answer(work::answer::Args),
     /// Leave a note for the card's next worker (work token).
     Note {
         #[command(flatten)]
@@ -531,6 +544,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Card(CardCommand::Bug { card, reason }) => plan::bug(&ctx, &card, reason).await,
         Command::Card(CardCommand::Show { card }) => plan::show_card(&ctx, &card).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
+        Command::Answer(args) => work::answer::run(&ctx, args).await,
         Command::Work(args) => work::work(&ctx, args).await,
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
@@ -586,9 +600,32 @@ async fn run(cli: Cli) -> Result<(), Error> {
 }
 
 /// Exit 0 on success; 1 when the command failed or the API refused it.
+fn main() -> ExitCode {
+    if let Err(error) = spawn::reset_sigchld() {
+        eprintln!("cm: could not reset SIGCHLD: {error}");
+        return ExitCode::FAILURE;
+    }
+    run_main()
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+async fn run_main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = if matches!(
+        cli.command,
+        Command::Run(_)
+            | Command::Work(_)
+            | Command::Claim(_)
+            | Command::Answer(_)
+            | Command::Start { .. }
+            | Command::Release(_)
+            | Command::Verdict(_)
+    ) {
+        telemetry::run(run(cli)).await
+    } else {
+        run(cli).await
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error @ (Error::Stale(_) | Error::Unsent(_))) => {
             eprintln!("{error}");

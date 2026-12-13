@@ -8,6 +8,7 @@ use crate::api::{self, Client, types};
 use crate::error::Error;
 use crate::git;
 use crate::id::Id;
+use crate::telemetry::{Launch, Span};
 use crate::tokens::Token;
 
 /// A client holding the token kept for `name` in the epoch's folder, read now.
@@ -149,7 +150,7 @@ pub async fn create_card(
     )?)
 }
 
-async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error> {
+pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error> {
     call!(
         with(epoch, "read")?,
         get_card,
@@ -319,13 +320,25 @@ pub async fn start(ctx: &Ctx, lane: &Id) -> Result<(), Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
     };
-    let started = call!(
-        with(epoch, "run")?,
-        record_start,
-        epoch.as_str(),
-        lane.as_str(),
-        &body
-    )?;
+    let started = Span::new(
+        "cm.start",
+        Some(Launch {
+            id: Some(launch.as_str()),
+            card: None,
+            lane: lane.as_str(),
+            account: None,
+        }),
+    )
+    .result(async {
+        call!(
+            with(epoch, "run")?,
+            record_start,
+            epoch.as_str(),
+            lane.as_str(),
+            &body
+        )
+    })
+    .await?;
     ctx.show(&started, || started.launch.clone())
 }
 
@@ -362,7 +375,7 @@ pub async fn copy(ctx: &Ctx) -> Result<(), Error> {
 
 pub async fn board(ctx: &Ctx) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
-    let board = call!(with(epoch, "read")?, get_board, epoch.as_str())?;
+    let board = call!(with(epoch, "read")?, get_board, epoch.as_str(), Some(true))?;
     ctx.show(&board, || {
         let mut rows: Vec<String> = board
             .cards
@@ -395,6 +408,14 @@ pub async fn board(ctx: &Ctx) -> Result<(), Error> {
             board.forces,
             board.preflight_rejections
         ));
+        rows.extend(board.lanes.iter().filter_map(|lane| {
+            let total = lane.setup_releases.filter(|&total| total > 0)?;
+            Some(format!("{}: {total} setup releases", lane.lane))
+        }));
+        match crate::setup::Alert::for_epoch(epoch) {
+            Ok(alerts) => rows.extend(alerts.iter().map(ToString::to_string)),
+            Err(error) => eprintln!("cm board: cannot read local setup alerts: {error}"),
+        }
         rows.join("\n")
     })
 }

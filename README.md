@@ -49,14 +49,20 @@ Start the runner with
 `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
 Each pass renews tokens due within six hours and rereads both configuration files. The lane
 table uses the same format as `cm epoch apply` and supplies each lane's harness, model and
-effort. The runner settings map each harness to its command and each lane to its repository
-and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
+effort. The runner settings map each harness to its command and each lane to its fallback
+origin and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
 `adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
 on the origin's `main` grants direct commits for the claim's target repository.
 
 ```toml
+[run]
+ceiling = 6
+
 [harnesses]
 codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
+
+[repositories]
+"owner/another-repository" = "/path/to/another-repository.git"
 
 [lanes.example-worker]
 origin = "/path/to/repository.git"
@@ -64,9 +70,15 @@ worktrees = "/path/to/worktrees"
 logs = "/path/to/logs"
 ```
 
-Use an absolute local path or a network address for `origin`. Each lane fetches and pushes
-through that address. The `worktrees` and `logs` directories can be relative to the runner's
-working directory. A `claude-print` lane requires a `profile` that names an existing
+`[run] ceiling` limits the number of starts per model lane in a rolling hour. It defaults to
+6 and accepts non-negative integers. Set it to 0 to pause new model starts.
+
+Use an absolute local path or a network address for each origin. The lane's `origin` is
+required. The optional `[repositories]` table uses case-insensitive repository names, with
+one entry per repository. With the table present, use Git's credential helpers or SSH keys
+for authentication. Mapped origins and lane fallbacks must omit inline credentials. The
+`worktrees` and `logs` directories can be relative to the runner's working directory.
+A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.
 
@@ -75,8 +87,11 @@ Before the pass sends any starts, it reads each account needed for those starts 
 reached the ceiling. The ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
 Workers already running continue.
 
-To authorize starts past a ceiling, add a top-level `push_through` entry to the settings file.
-Use the account's weekly `resetsAt` from `codexbar` as `until`.
+The loop logs the start of each pass to stderr, along with each lane held by its account
+gauge or unable to start claimable cards because of capacity or the hourly limit.
+
+To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
+settings file. Use the account's weekly `resetsAt` from `codexbar` as `until`.
 
 ```toml
 push_through = [{ account = "codex", until = "2026-12-14T00:00:00Z" }]
@@ -86,8 +101,75 @@ The reported reset must be within one hour of `until`. The earlier time ends the
 even during a pass. Delete the entry to withdraw authorization for the next pass. If the gauge
 supplies no reset, the loop holds starts at the ceiling.
 
-Each confirmed start gets an independent clone at `<worktrees>/<launch>` and appends output to
-`<logs>/<launch>.log`. A new attempt picks up the card's published branch in its own clone.
-Earlier attempts keep their clones and unpublished changes.
-Ctrl-C lets an in-flight start finish through its API retries and launches its worker if
-confirmed. Workers already launched finish independently.
+With `[repositories]`, the worker claims without a base commit, then clones the origin
+mapped to the claim's target repository. It uses the lane's origin if the repository is
+unmapped or the claim has no target. If a preflight is claimed before cloning and has no
+target base, its verdict names the selected origin's main tip. If the API refuses the claim
+with `no_base`, the worker clones the lane's origin and retries under the same launch with
+its main tip. A clone, fetch or checkout failure after claiming releases the claim before
+the harness starts, without spending an attempt (API 0.2.2). A claimed target that maps
+to a different origin after the base retry also gets a setup release. If Git leaves a
+new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
+`cm work --resend --worktree <clone>`, even if Git failed to check out files.
+
+Omit `[repositories]` to clone the lane's origin before claiming with its main tip. Workers
+fetch and push through the origin they cloned. Each worker uses an independent clone at
+`<worktrees>/<launch>` and appends output to `<logs>/<launch>.log`.
+A new attempt picks up the card's published branch in its own clone. Earlier attempts keep
+their clones and unpublished changes. Ctrl-C lets an in-flight start finish through its
+API retries and launches its worker if confirmed. Workers already launched finish independently.
+
+After three consecutive setup failures, the loop prints a hold with the latest error on each
+pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
+pass to two, then four, up to ten minutes. All recorded starts count toward the hourly limit.
+A successful setup clears the streak. The loop checks for completed setups between starts
+and during API read outages. On restart it uses API start history and local setup records
+to recover the streak. It keeps the saved retry deadline or calculates it from the last
+failure if no deadline was saved.
+
+The loop makes its final setup hold check for each card before drawing a launch ID.
+Once the card passes that check, its start is in flight. A third failure recorded later
+holds the next card on that lane.
+
+The runner registers its log directories under `$XDG_STATE_HOME/cm` (default
+`~/.local/state/cm`). Both run modes check the setup records alongside those logs before
+counting unclaimed starts for the watchdog. At ten consecutive failures, the loop saves an
+alert that `cm board` shows on the runner host, including failures before a claim. When the
+API has the history, the board also shows each lane's total setup releases.
+
+### Traces
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to turn on OTLP
+traces. The traces-specific setting takes precedence. The default protocol is HTTP/protobuf.
+Set `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` to select
+`http/protobuf`, `http/json`, or `grpc`. A general HTTP endpoint gets `/v1/traces` appended.
+
+The `cm.pass` span covers the pass. Use `cm.launch_id` to find a launch's start, claim,
+worker and verdict or release spans. They carry `cm.lane` and, for model workers,
+`cm.account`. Claim spans record `cm.card` when the API grants the claim or returns
+`claim_closed` on a retry. A model start records `cm.requested_card` while the worker
+is still acquiring the claim.
+When a harness reports token usage, `cm.worker` records its input, cached input and output
+token counts. A saved report keeps the original worker account for `cm work --resend`.
+
+For a traced `cm claim`, cm saves the launch ID under the epoch's local state directory
+in `trace-launches`, keyed by a hash of the API address, lane and claim ID. This lets
+`cm release` and `cm verdict` recover the launch across processes and retries. They get
+the card ID from the receipt or a `claim_closed` refusal. On another machine or without
+that record, pass `--launch <id>` alongside `--lane` and `--claim` to include the launch
+in the trace.
+
+The runner passes the same trace context and launch attributes to headless Claude Code
+and Codex. Claude receives the runner's OTLP settings and `OTEL_RESOURCE_ATTRIBUTES`.
+On machines with managed Claude settings, those settings take precedence over the
+collector cm passes. A manual `cm work` invocation lacks the loop's harness identity,
+so cm withholds the collector even when the command runs Claude.
+
+Codex joins the trace at the collector only when its own `otel.trace_exporter` points
+there. Configure the headers and TLS settings for that destination in Codex. cm never
+reads Codex configuration or passes the runner's `OTEL_EXPORTER_OTLP_*` settings to Codex.
+
+When any `OTEL_*` variable is present, the runner turns off prompt logging and OTLP log
+export even if tracing is disabled or misconfigured. With none set, the harness arguments
+and environment stay unchanged. Packets go to the worker on standard input. Use the final
+collector URL because cm's HTTP exporter follows no redirects.

@@ -4,7 +4,7 @@ use time::OffsetDateTime;
 const CODEX_ARGS: &str = "usage --provider codex --json | none";
 
 impl Rig {
-    fn profiles(&self, profiles: &[(&str, &str)]) {
+    pub(super) fn profiles(&self, profiles: &[(&str, &str)]) {
         let mut lanes = vec![("build", "codex-exec", "model-a", "high")];
         lanes.extend(
             profiles
@@ -98,6 +98,13 @@ fn hold_lines(stderr: &str, account: &str) -> Vec<String> {
         .collect()
 }
 
+fn lane_holds(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|line| line.starts_with("cm run: hold: ") && line.ends_with(" gauge held"))
+        .collect()
+}
+
 fn two_passes_with_demand(api: Api, before_answer: impl Fn(&Request) + Send + 'static) -> StandIn {
     // A slow worker or test thread may let the loop reach another pass before stop().
     let demands = Cell::new(0);
@@ -178,6 +185,11 @@ fn weekly_ceilings_are_per_account_and_gauges_read_before_any_start() {
         assert_eq!(rig.gauge_calls(), expected_args);
         let lines = hold_lines(&stderr, held);
         assert_eq!(lines.len(), 1, "{stderr}");
+        let expected_holds: Vec<_> = held_lanes
+            .split(", ")
+            .map(|lane| format!("cm run: hold: {lane}: {held} gauge held"))
+            .collect();
+        assert_eq!(lane_holds(&stderr), expected_holds, "{stderr}");
         for detail in [
             format!("{ceiling}% weekly"),
             format!("ceiling {ceiling}%"),
@@ -222,6 +234,12 @@ fn codex_and_claude_profile_named_codex_have_independent_push_throughs() {
         );
         assert_eq!(hold_lines(&stderr, held).len(), 1, "{stderr}");
         assert!(hold_lines(&stderr, pushed).is_empty(), "{stderr}");
+        let held_lane = if lane == "build" { "review" } else { "build" };
+        assert_eq!(
+            lane_holds(&stderr),
+            [format!("cm run: hold: {held_lane}: {held} gauge held")],
+            "{stderr}"
+        );
         let profile_dir = if profile == "none" {
             profile.to_owned()
         } else {
@@ -506,6 +524,11 @@ fn crossing_boundary_during_client_setup(until_first: bool) {
     assert!(!stderr.contains("pushed through"), "{stderr}");
     let lines = hold_lines(&stderr, "codex");
     assert_eq!(lines.len(), 1, "{stderr}");
+    assert_eq!(
+        lane_holds(&stderr),
+        ["cm run: hold: build: codex gauge held"],
+        "{stderr}"
+    );
     let (reason, time) = if until_first {
         ("entry lapsed", &entry_end)
     } else {
@@ -585,6 +608,16 @@ fn crossing_boundary(until_first: bool) {
     let stderr = text(&runner.stop()).1;
     let held = hold_lines(&stderr, "codex");
     assert_eq!(held.len(), 2, "{stderr}");
+    assert_eq!(
+        lane_holds(&stderr),
+        [
+            "cm run: hold: build: codex gauge held",
+            "cm run: hold: second: codex gauge held",
+            "cm run: hold: build: codex gauge held",
+            "cm run: hold: second: codex gauge held",
+        ],
+        "{stderr}"
+    );
     let (reason, time) = if until_first {
         ("entry lapsed", &until)
     } else {
@@ -697,6 +730,11 @@ fn unchanged_entries_cannot_authorize_the_next_week_even_after_restart() {
         assert!(start_lanes(&restarted).is_empty());
         let restarted_held = hold_lines(&after_restart, "codex");
         assert_eq!(restarted_held.len(), 1, "{after_restart}");
+        assert_eq!(
+            lane_holds(&after_restart),
+            ["cm run: hold: build: codex gauge held"],
+            "{after_restart}"
+        );
         assert!(
             restarted_held[0].contains(next_reason) && restarted_held[0].contains(&next_reset),
             "{after_restart}"
@@ -852,6 +890,11 @@ fi
         let stderr = text(&runner.stop()).1;
         let held = hold_lines(&stderr, "codex");
         assert_eq!(held.len(), 1, "{stderr}");
+        assert_eq!(
+            lane_holds(&stderr),
+            ["cm run: hold: build: codex gauge held"],
+            "{stderr}"
+        );
         for detail in [
             reason,
             "stand-in stderr",

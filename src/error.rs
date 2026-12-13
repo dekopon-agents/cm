@@ -85,10 +85,33 @@ pub enum Error {
         repository: String,
         why: GrantProblem,
     },
+    /// The destination clone could not be made ready after claiming.
+    CloneSetup {
+        destination: String,
+        origin: String,
+        why: Box<Error>,
+    },
+    /// A claim retried with the lane's main tip names a different mapped origin.
+    BaseOriginMismatch {
+        repository: String,
+        base_origin: String,
+        target_origin: String,
+    },
     /// `.cm/claim.json` was written for another launch.
     Stale(String),
     /// A report never reached the API and was kept in `.cm/unsent.json`.
     Unsent(String),
+    /// A named answer acquired a claim for another card.
+    AnswerClaimMismatch {
+        expected: String,
+        claimed: String,
+    },
+    /// An answer stopped after claiming, and the release did not confirm it was given back.
+    AnswerRelease {
+        stopped: Box<Error>,
+        release: Box<Error>,
+        retry: Option<String>,
+    },
 }
 
 impl Error {
@@ -123,8 +146,12 @@ impl Error {
             | Self::DirectSetup(_)
             | Self::WorktreeNeedsDirect
             | Self::DirectGrant { .. }
+            | Self::CloneSetup { .. }
+            | Self::BaseOriginMismatch { .. }
             | Self::Stale(_)
-            | Self::Unsent(_) => false,
+            | Self::Unsent(_)
+            | Self::AnswerClaimMismatch { .. }
+            | Self::AnswerRelease { .. } => false,
         }
     }
 
@@ -222,8 +249,38 @@ impl fmt::Display for Error {
                     }
                 }
             }
+            Self::CloneSetup {
+                destination,
+                origin,
+                why,
+            } => write!(f, "could not prepare {destination} from {origin:?}: {why}"),
+            Self::BaseOriginMismatch {
+                repository,
+                base_origin,
+                target_origin,
+            } => write!(
+                f,
+                "repository {repository} maps to {target_origin:?}, but the claim's base came from the lane origin {base_origin:?}"
+            ),
             Self::Stale(why) => write!(f, "stale: {why}"),
             Self::Unsent(why) => write!(f, "unsent: {why}"),
+            Self::AnswerClaimMismatch { expected, claimed } => {
+                write!(
+                    f,
+                    "asked to answer {expected}, but the launch claimed {claimed}"
+                )
+            }
+            Self::AnswerRelease {
+                stopped,
+                release,
+                retry,
+            } => {
+                write!(f, "{stopped}\ncm: release failed: {release}")?;
+                if let Some(command) = retry {
+                    write!(f, "\n{command}")?;
+                }
+                Ok(())
+            }
         }
     }
 }

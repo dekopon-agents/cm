@@ -1,9 +1,36 @@
 //! `cm` against a stand-in API inside the test: no private service is needed.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use common::*;
 use serde_json::json;
+
+#[test]
+fn version_names_the_build_commit() {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let revision = if source.join(".git").exists() {
+        format!(
+            "commit {}",
+            sh(source, &["--git-dir=.git", "rev-parse", "HEAD"])
+        )
+    } else {
+        "no commit".to_owned()
+    };
+    let outside_checkout = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+        .current_dir(outside_checkout.path())
+        .arg("--version")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        stdout,
+        format!("cm {} ({revision})\n", env!("CARGO_PKG_VERSION"))
+    );
+}
 
 #[test]
 fn an_answer_with_one_extra_key_is_an_error_naming_it() {
@@ -64,7 +91,7 @@ fn every_call_says_its_version_and_never_prints_the_token() {
         seen.header("authorization"),
         Some(format!("Bearer {}", secret.trim()).as_str())
     );
-    assert_eq!(seen.path, "/v1/epochs/demo/board");
+    assert_eq!(seen.path, "/v1/epochs/demo/board?setup=true");
     assert_eq!(stdout.lines().count(), 1);
     let board: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(board["forces"], 0);
@@ -74,6 +101,37 @@ fn cost_lines() -> serde_json::Value {
     let line =
         json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "unknown": 0});
     json!({"work": line, "gate": line, "preflight": line, "triage": line, "waste": line})
+}
+
+#[test]
+fn the_board_shows_the_lanes_setup_release_count() {
+    let api = StandIn::start(|req, _| {
+        assert_eq!(req.path, "/v1/epochs/demo/board?setup=true");
+        (
+            200,
+            json!({
+                "cards": [], "costs": cost_lines(), "forces": 0, "preflight_rejections": 0,
+                "lanes": [
+                    {"lane": "build", "paused": false, "setup_releases": 10},
+                    {"lane": "review", "paused": false, "setup_releases": 0},
+                    {"lane": "owner", "paused": false}
+                ]
+            })
+            .to_string(),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let out = cm(&api.url, dir.path(), &["--epoch", "demo", "board"]);
+    let (stdout, err) = text(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "build: 10 setup releases")
+    );
+    assert!(!stdout.contains("review:") && !stdout.contains("owner:"));
+    assert!(stdout.contains("0 paused"), "{stdout}");
 }
 
 #[test]
@@ -1159,7 +1217,8 @@ case "$1 $2" in
   printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}]\n' "$ours" "$h" ;;
 "pr view")
   [ "$3" = "$ours" ] || exit 1
-  printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$ours" "$(git rev-parse HEAD)" ;;
+  printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN","title":"old","body":"old"}\n' "$ours" "$(git rev-parse HEAD)" ;;
+"pr edit") [ "$3" = "$ours" ] ;;
 *) exit 1 ;;
 esac"#,
     );
@@ -1178,6 +1237,7 @@ esac"#,
         ],
     );
     assert!(out.status.success(), "{:?}", text(&out));
+    assert!(!text(&out).1.contains("gh pr edit"), "{:?}", text(&out));
     let sent = api.requests().last().unwrap().json();
     assert_eq!(
         sent["revision"]["pull"],
@@ -1552,12 +1612,14 @@ case "$1 $2" in
     printf '[{{"url":"https://forge.example.invalid/o/r/pull/2","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}]\n' "$(git rev-parse HEAD)"
   else echo '[]'; fi ;;
 "pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
-"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s"}}\n' "$3" "$(git rev-parse HEAD)" "$(cat '{state}')" ;;
+"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"%s","title":"old","body":"old"}}\n' "$3" "$(git rev-parse HEAD)" "$(cat '{state}')" ;;
+"pr edit") echo "$*" >> '{edits}' ;;
 *) exit 1 ;;
 esac"#,
             origin = origin.display(),
             state = dir.path().join("state").display(),
             listed = dir.path().join("listed").display(),
+            edits = dir.path().join("edits").display(),
         ),
     );
     let w = work.to_str().unwrap();
@@ -1599,6 +1661,10 @@ esac"#,
         text(&out)
     );
     std::fs::remove_file(dir.path().join("listed")).unwrap();
+    assert!(
+        !dir.path().join("edits").exists(),
+        "edited a new or closed pull request"
+    );
     let second = dir.path().join("second.git");
     sh(
         dir.path(),
@@ -1772,6 +1838,141 @@ fn card_branches(dir: &std::path::Path) -> String {
         &dir.join("origin.git"),
         &["for-each-ref", "refs/heads/card/"],
     )
+}
+
+fn submit_pull(
+    api: &StandIn,
+    tokens: &std::path::Path,
+    work: &std::path::Path,
+    bin: &std::path::Path,
+    launch: &str,
+    summary: &str,
+) -> std::process::Output {
+    cm_with_path(
+        &api.url,
+        tokens,
+        bin,
+        &[
+            "submit",
+            "--worktree",
+            work.to_str().unwrap(),
+            "--launch",
+            launch,
+            "--summary",
+            summary,
+        ],
+    )
+}
+
+/// Record the branch on the bare origin at edit time. The local HEAD is already at the
+/// new commit before the push.
+const RECORD_EDIT: &str = r#"
+  pushed=$(git --git-dir="$(git remote get-url origin)" rev-parse "refs/heads/$(git branch --show-current)") || exit 1
+  printf '%s\0' "$pushed" "$@" >> "$0.edits""#;
+
+fn one_edit(bin: &std::path::Path, head: &str, url: &str, title: &str, body: &str) {
+    assert_eq!(
+        std::fs::read_to_string(bin.join("gh.edits")).unwrap(),
+        [
+            head, "pr", "edit", url, "--title", title, "--body", body, ""
+        ]
+        .join("\0")
+    );
+}
+
+#[test]
+fn a_resubmission_refreshes_the_pull_request_once_after_the_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "https://forge.example.invalid/o/r/pull/1";
+    let script = format!(
+        r#"h=$(git rev-parse HEAD)
+case "$1 $2" in
+"pr list")
+  if [ -f "$0.open" ]; then
+    printf '[{{"url":"{url}","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}]\n' "$(cat "$0.open")"
+  else echo '[]'; fi ;;
+"pr create") echo "$h" > "$0.open"; echo {url} ;;
+"pr view")
+  fields=',"title":"First","body":"First"'
+  if [ -f "$0.edits" ] && [ ! -f "$0.caught-up" ]; then
+    h=$(cat "$0.open")
+    touch "$0.caught-up"
+  elif [ -f "$0.edits" ]; then
+    fields=',"title":"Second try","body":"Second try\n\nTwo tests passed.\n"'
+  fi
+  case ",$5," in *,title,*) ;; *) fields='' ;; esac
+  case ",$5," in *,body,*) ;; *) fields='' ;; esac
+  printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"%s}}\n' "$3" "$h" "$fields" ;;
+"pr edit") {RECORD_EDIT} ;;
+*) exit 1 ;;
+esac"#
+    );
+    let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+    let submit = |api: &StandIn, launch: &str, summary: &str| {
+        let out = submit_pull(api, &tokens, &work, &bin, launch, summary);
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(
+            api.requests().last().unwrap().json()["revision"]["pull"],
+            url
+        );
+    };
+    let base = sh(&work, &["rev-parse", "HEAD"]);
+    submit(&api, "launch-1", "First");
+    assert!(!bin.join("gh.edits").exists());
+    let first = sh(&work, &["rev-parse", "HEAD"]);
+    let later = ("claim-2", "card-1", base.as_str(), "card/demo/card-1");
+    let (next, out) = claimed_later(&work, &tokens, later, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    std::fs::write(work.join("src.txt"), "more work\n").unwrap();
+    let summary = "Second try\n\nTwo tests passed.\n";
+    submit(&next, "launch-2", summary);
+    let head = sh(&work, &["rev-parse", "HEAD"]);
+    assert_ne!(head, first);
+    one_edit(&bin, &head, url, "Second try", summary);
+    // On retry the first view still shows the old commit and description.
+    submit(&next, "launch-2", summary);
+    assert!(bin.join("gh.caught-up").exists());
+    one_edit(&bin, &head, url, "Second try", summary);
+}
+
+#[test]
+fn a_failed_pull_request_edit_is_printed_and_the_submission_is_registered() {
+    for (title, body, failure, reason) in [
+        (
+            "Old",
+            "New",
+            "echo 'edit refused by forge' >&2; exit 1",
+            "edit refused by forge",
+        ),
+        ("New", "Old", "exit 2", "exit status: 2"),
+        ("Old", "Old", "kill -TERM $$", "signal: 15"),
+        ("Old", "Old", "kill -KILL $$", "signal: 9"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://forge.example.invalid/o/r/pull/2";
+        let script = format!(
+            r#"pull=$(printf '{{"url":"{url}","headRefOid":"%s","isCrossRepository":false,"state":"OPEN","title":"{title}","body":"{body}"}}' "$(git rev-parse HEAD)")
+case "$1 $2" in
+"pr list") echo "[$pull]" ;;
+"pr view") echo "$pull" ;;
+"pr edit") {failure} ;;
+*) exit 1 ;;
+esac"#
+        );
+        let (api, work, tokens, bin) = pull_claimed(dir.path(), &script);
+        let out = submit_pull(&api, &tokens, &work, &bin, "launch-1", "New");
+        assert!(out.status.success(), "{:?}", text(&out));
+        let err = text(&out).1;
+        assert!(err.contains("gh pr edit") && err.contains(reason), "{err}");
+        let sent = api.requests();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].path.ends_with("/result"));
+        assert_eq!(sent[1].json()["revision"]["pull"], url);
+        assert_eq!(
+            sent[1].json()["revision"]["head"],
+            sh(&work, &["rev-parse", "HEAD"])
+        );
+    }
 }
 
 /// In2, Fg6, Fg11 (K1, K5): a pull-request card's submit reads `--usage`, asks the forge's
@@ -3193,7 +3394,8 @@ fn adopted_gh(bin: &std::path::Path, state: &str, log: &std::path::Path) {
             r#"echo "$*" >> '{log}'
 case "$1 $2 $3" in
 "pr view 7") printf '{{"url":"https://forge.example.invalid/o/r/pull/7","headRefOid":"%s","isCrossRepository":false,"state":"{state}","headRefName":"card/adopted"}}\n' "$(git rev-parse HEAD)" ;;
-"pr view https"*) printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"{state}"}}\n' "$3" "$(git rev-parse HEAD)" ;;
+"pr view https"*) printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"{state}","title":"Old","body":"Old"}}\n' "$3" "$(git rev-parse HEAD)" ;;
+"pr edit "*) {RECORD_EDIT} ;;
 *) exit 1 ;;
 esac"#,
             log = log.display(),
@@ -3225,20 +3427,8 @@ fn a_card_that_adopts_a_pull_request_never_opens_another() {
         std::fs::write(work.join("src.txt"), "the card's work\n").unwrap();
         let (bin, log) = (dir.path().join("bin"), dir.path().join("gh.log"));
         adopted_gh(&bin, state, &log);
-        let out = cm_with_path(
-            &api.url,
-            &tokens,
-            &bin,
-            &[
-                "submit",
-                "--worktree",
-                work.to_str().unwrap(),
-                "--launch",
-                "launch-1",
-                "--summary",
-                "s",
-            ],
-        );
+        let summary = "Updated work\n\nTests passed.";
+        let out = submit_pull(&api, &tokens, &work, &bin, "launch-1", summary);
         let calls = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(
             !calls.contains("pr create") && !calls.contains("pr list"),
@@ -3251,15 +3441,17 @@ fn a_card_that_adopts_a_pull_request_never_opens_another() {
                 let said = text(&out).1;
                 assert!(said.contains("#7") && said.contains("CLOSED"), "{said}");
                 assert!(pushed.starts_with(&base), "nothing was pushed: {pushed}");
+                assert!(!calls.contains("pr edit"), "{calls}");
                 assert_eq!(api.requests().len(), 1, "only the claim reached the API");
             }
             _ => {
                 assert!(out.status.success(), "{:?}", text(&out));
                 let sent = api.requests().last().unwrap().json();
-                assert_eq!(
-                    sent["revision"]["pull"],
-                    "https://forge.example.invalid/o/r/pull/7"
-                );
+                let url = "https://forge.example.invalid/o/r/pull/7";
+                assert_eq!(sent["revision"]["pull"], url);
+                let head = sh(&work, &["rev-parse", "HEAD"]);
+                assert_ne!(head, base);
+                one_edit(&bin, &head, url, "Updated work", summary);
             }
         }
     }
@@ -3542,7 +3734,9 @@ fn a_registration_a_racing_same_report_refused_sends_the_report_once_more() {
                     method: "POST".to_owned(),
                     path: format!("/v1/revisions/{name}?claim=claim-1"),
                     headers: Vec::new(),
-                    body: json!({"commit": commit, "hash": pin["hash"]}).to_string(),
+                    body: json!({"commit": commit, "hash": pin["hash"]})
+                        .to_string()
+                        .into_bytes(),
                 });
             }
             store.answer(req);
@@ -3611,7 +3805,7 @@ case "$1 $2" in
 "pr list")
   case " $* " in *" --state open "*) l='{open_only}' ;; *) l='{all}' ;; esac
   printf '%s\n' "$l" | sed "s/HEADOID/$h/g" ;;
-"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}\n' "$3" "$h" ;;
+"pr view") printf '{{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN","title":"s","body":"s"}}\n' "$3" "$h" ;;
 *) exit 1 ;;
 esac"#
         );
@@ -3767,7 +3961,7 @@ fn stale_references_and_opened_gates_are_shown() {
     let line = json!({"card": "card-1", "state": "planned", "lane": "lane-a", "waits_on": [], "stale": behind});
     let board = json!({"cards": [line], "lanes": [], "costs": cost_lines(), "forces": 0, "preflight_rejections": 0});
     let api = StandIn::start(move |req, _| match req.path.as_str() {
-        "/v1/epochs/demo/board" => (200, board.to_string()),
+        "/v1/epochs/demo/board?setup=true" => (200, board.to_string()),
         _ => (
             200,
             json!({"repeated": false, "receipt": {"kind": "submitted", "card": "card-1",
@@ -4103,6 +4297,7 @@ fn a_setup_failures_release_reaps_nothing_and_says_nothing_untrue() {
             .path
             .ends_with("/claims/claim-1/release")
     );
+    assert_eq!(api.requests().last().unwrap().json()["setup"], true);
 }
 
 /// Case table 23, C5 (design L): a hand claim names the launch it made before it claims, so a
