@@ -1954,17 +1954,22 @@ fn spend_survives_sigkill_of_work_before_or_immediately_after_usage() {
             &op.path("bin"),
             "harness",
             &format!(
-                r#"printf '%s' '{line}'
-kill -KILL "$PPID"
+                r#"owner=$(cat "$HOME/owner") || exit 1
+printf '%s' '{line}'
+kill -KILL "$owner"
 sleep 30"#
             ),
         );
-        let out = op
+        let worker = op
             .work(&api)
             .arg("--worktree")
             .arg(&op.work)
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        std::fs::write(op.path("owner"), worker.id().to_string()).unwrap();
+        let out = worker.wait_with_output().unwrap();
         assert_eq!(out.status.signal(), Some(libc::SIGKILL), "{:?}", text(&out));
         assert_eq!(api.requests().len(), 2, "only start and claim");
         assert!(wait_for(5, || !records(&op.tokens).is_empty()));
@@ -2016,28 +2021,42 @@ fn spend_never_borrows_the_kit_for_a_handwritten_command() {
 }
 
 #[test]
-fn spend_ignores_a_header_without_a_launch_before_retry() {
-    use std::io::Write;
+fn spend_ignores_an_unconfirmed_exec_before_retry() {
+    use std::io::{Read, Write};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
 
     let op = Operator::new(false, FILES);
     let api = work_api(op.claim());
-    // Replay the control socket and empty stdout pipe left when work dies
-    // after sending the header but before it can spawn the command.
-    let (mut control, peer) = UnixStream::pair().unwrap();
-    let mut recorder = op
-        .cmd(&api)
-        .arg("record-spend")
-        .stderr(OwnedFd::from(peer))
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let header = json!({"id":"unstarted","epoch":"demo","card":"card-1",
-        "lane":"lane-a","launch":"retry","kit":null});
-    writeln!(control, "{header}").unwrap();
-    drop(control);
-    assert!(recorder.wait().unwrap().success());
+    // Give the supervisor a complete launch and EOF together. No worker is
+    // left to cancel the failed exec. A silent success still counts.
+    for (id, program, reply) in [("missing", "./missing", b'X'), ("silent", "/bin/sh", b'S')] {
+        let (mut control, peer) = UnixStream::pair().unwrap();
+        let run = json!({"id":id,"epoch":"demo","card":"card-1",
+            "lane":"lane-a","launch":"retry","kit":null});
+        let spec = json!({"program":std::ffi::OsString::from(program),
+            "args":[],"env":[],"dir":null});
+        let header = json!([run, spec, 0, std::process::id()]);
+        writeln!(control, "{header}").unwrap();
+        control.shutdown(std::net::Shutdown::Write).unwrap();
+        let out = op
+            .command(&api, "sh")
+            .args([
+                "-c",
+                r#"exec "$1" record-spend 3 4 3<&0 4>/dev/null </dev/null"#,
+                "fixture",
+                env!("CARGO_BIN_EXE_cm"),
+            ])
+            .stdin(OwnedFd::from(peer))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let mut ack = [0];
+        control.read_exact(&mut ack).unwrap();
+        assert_eq!(ack[0], reply);
+    }
+    let [silent]: [Value; 1] = records(&op.tokens).try_into().unwrap();
+    assert!(silent["usage"].is_null() && silent["cost_usd"].is_null());
 
     op.settings_prefix(PRICES);
     tool(&op.path("bin"), "harness", &format!("echo '{CODEX}'"));
@@ -2048,7 +2067,12 @@ fn spend_ignores_a_header_without_a_launch_before_retry() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
-    check_spend(&op, &api, &json!(1.27));
+    let out = op.cmd(&api).args(["spend", "--json"]).output().unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["total"],
+        json!({"runs":2, "unknown":1, "cost_usd":1.27})
+    );
 }
 
 #[test]
@@ -2078,24 +2102,7 @@ while [ ! -e .cm/exit ]; do sleep 0.03; done
     let echoed = wait_for(10, || {
         std::fs::read_to_string(&log).unwrap().contains(CODEX)
     });
-    let owner = worker.id().to_string();
-    let ps = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,args="])
-        .output()
-        .unwrap();
-    let processes = String::from_utf8_lossy(&ps.stdout);
-    let recorder = processes.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let pid = fields.next()?;
-        (fields.next()? == owner && fields.any(|arg| arg == "record-spend")).then_some(pid)
-    });
-    let killed = recorder.is_some_and(|pid| {
-        Command::new("kill")
-            .args(["-KILL", pid])
-            .status()
-            .unwrap()
-            .success()
-    });
+    let killed = signal_recorder(worker.id(), "-KILL");
     if echoed {
         std::fs::write(op.work.join(".cm/exit"), []).unwrap();
     } else {
@@ -2109,5 +2116,86 @@ while [ ! -e .cm/exit ]; do sleep 0.03; done
         serde_json::from_str::<Value>(CODEX).unwrap()["usage"]
     );
     assert_eq!(record["launch"], api.requests()[0].json()["launch"]);
+    check_spend(&op, &api, &json!(1.27));
+}
+
+fn signal_recorder(owner: u32, signal: &str) -> bool {
+    let owner = owner.to_string();
+    let ps = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,args="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&ps.stdout).lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let Some(pid) = fields.next() else {
+            return false;
+        };
+        fields.next() == Some(&owner)
+            && fields.any(|arg| arg == "record-spend")
+            && Command::new("kill")
+                .args([signal, pid])
+                .status()
+                .unwrap()
+                .success()
+    })
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn spend_keeps_the_workers_cutoff_when_the_recorder_is_late() {
+    let op = Operator::new(false, FILES);
+    op.settings_prefix(PRICES);
+    let api = work_api(op.claim());
+    let grace = r#"{"usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}"#;
+    tool(
+        &op.path("bin"),
+        "harness",
+        &format!(
+            r#"
+finish() {{
+    echo '{grace}'
+    touch .cm/handled
+    exit 0
+}}
+trap finish TERM
+echo '{CODEX}'
+sleep 30 & wait
+"#
+        ),
+    );
+    let log = op.path("stdout");
+    let cutoff = op.path("cutoff");
+    let worker = op
+        .work(&api)
+        .arg("--worktree")
+        .arg(&op.work)
+        .env("CM_TEST_LEASE_CUTOFF", &cutoff)
+        .stdout(std::fs::File::create(&log).unwrap())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let echoed = wait_for(15, || {
+        std::fs::read_to_string(&log).unwrap().contains(CODEX)
+    });
+    let stopped = signal_recorder(worker.id(), "-STOP");
+    std::fs::write(cutoff, []).unwrap();
+    let handled = wait_for(4, || op.work.join(".cm/handled").exists());
+    let resumed = signal_recorder(worker.id(), "-CONT");
+    let out = worker.wait_with_output().unwrap();
+    assert!(
+        echoed && stopped && handled && resumed && out.status.success(),
+        "{:?}",
+        text(&out)
+    );
+    assert!(std::fs::read_to_string(log).unwrap().contains(grace));
+    assert_eq!(
+        results(&api).last().unwrap().json()["usage"]["output_tokens"],
+        20000
+    );
+    let [record]: [Value; 1] = records(&op.tokens).try_into().unwrap();
+    assert_eq!(
+        record["usage"],
+        serde_json::from_str::<Value>(CODEX).unwrap()["usage"]
+    );
     check_spend(&op, &api, &json!(1.27));
 }

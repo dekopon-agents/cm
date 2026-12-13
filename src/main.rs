@@ -154,7 +154,7 @@ Example settings.toml prices in USD per million tokens
     )]
     Spend,
     #[command(hide = true)]
-    RecordSpend,
+    RecordSpend { socket: i32, hold: i32 },
     /// Write a child card under a bug or carding card's claim (work token).
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
@@ -562,7 +562,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Claim(args) => work::claim(&ctx, args).await,
         Command::Answer(args) => work::answer::run(&ctx, args).await,
         Command::Spend => spend::show(&ctx),
-        Command::RecordSpend => harness::record(),
+        Command::RecordSpend { socket, hold } => harness::record(socket, hold),
         Command::Work(args) => work::work(&ctx, args).await,
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,

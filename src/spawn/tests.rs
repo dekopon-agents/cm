@@ -447,7 +447,8 @@ fn a_cutoff_marks_the_bytes_already_queued_before_term() {
     let (ran, _) = supervised
         .wait("fixture shell", Some(0), SHORT, |event| match event {
             HarnessOutput::Bytes(bytes) => passed.extend_from_slice(bytes),
-            HarnessOutput::Cutoff => cutoff_at = Some(passed.len()),
+            HarnessOutput::Cutoff(_) => cutoff_at = Some(passed.len()),
+            HarnessOutput::Frozen(_) => panic!("only the recorder receives snapshots"),
         })
         .unwrap();
     assert!(matches!(ran, Ran::Cut { cutoff: 0, .. }));

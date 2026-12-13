@@ -119,7 +119,7 @@ impl Run {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Counts {
     pub(crate) input_tokens: u64,
     pub(crate) cached_input_tokens: u64,
@@ -128,6 +128,7 @@ pub(crate) struct Counts {
     pub(crate) output_tokens: u64,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) enum Meter {
     Codex(Counts),
     Claude(Counts, Option<f64>),

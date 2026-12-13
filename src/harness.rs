@@ -121,9 +121,9 @@ pub fn ran(
     Ok((ran, usage))
 }
 
-pub(crate) fn record() -> Result<(), Error> {
+pub(crate) fn record(socket: i32, hold: i32) -> Result<(), Error> {
     let mut lines = Lines::default();
-    let run = crate::spawn::relay(DRAIN, |event| lines.observe(event))?;
+    let run = crate::spawn::relay(socket, hold, DRAIN, |event| lines.observe(event))?;
     if let Some((run, ended_at)) = run {
         run.finish(ended_at, lines.last())?;
     }
@@ -140,13 +140,21 @@ struct Lines {
 
 impl Lines {
     fn observe(&mut self, event: HarnessOutput<'_>) {
-        let HarnessOutput::Bytes(bytes) = event else {
-            self.cut = true;
-            return;
+        let bytes = match event {
+            HarnessOutput::Bytes(_) if self.cut => return,
+            HarnessOutput::Bytes(bytes) => bytes,
+            HarnessOutput::Cutoff(snapshot) => {
+                self.cut = true;
+                *snapshot = usage(&self.line).or_else(|| self.last.clone());
+                return;
+            }
+            HarnessOutput::Frozen(snapshot) => {
+                self.cut = true;
+                self.line.clear();
+                self.last = snapshot;
+                return;
+            }
         };
-        if self.cut {
-            return;
-        }
         for part in bytes.split_inclusive(|b| *b == b'\n') {
             let needed = self.line.len() + part.len();
             self.long |= needed > LINE;

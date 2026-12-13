@@ -198,10 +198,12 @@ Each harness execution writes one JSON file under `$XDG_STATE_HOME/cm/spend`
 (default `~/.local/state/cm/spend`). A retry that runs the harness again has its own
 file. Resending a report adds none. Each record names the epoch, card, lane, launch,
 harness, model and effort, with the end time in Unix seconds, usage and `cost_usd`.
-An explicit command has no known kit. Missing values are `null`. A separate process
-reads the last complete usage line even if `cm work` is killed. If the reader dies,
-`cm work` saves the usage it received. At lease cutoff, both use the last usage
-before TERM and continue passing through the command's output during the grace period.
+An explicit command has no known kit. Missing values are `null`.
+
+A separate recorder starts the harness and reads its last complete usage line even
+if `cm work` is killed. A failed start adds no record. If the recorder dies,
+`cm work` saves the usage it received. At lease cutoff, `cm work` freezes usage
+before TERM. Output during the grace period still passes through to the operator.
 
 Claude supplies `total_cost_usd` alongside usage. Codex needs `exec --json` and a
 `[prices]` entry in the runner's `settings.toml` for the exact model name. For example,

@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
@@ -12,6 +12,7 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::error::Error;
+use crate::spend::Meter;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
@@ -50,7 +51,7 @@ impl Mode<'_> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Spec {
     program: OsString,
     args: Vec<OsString>,
@@ -167,27 +168,20 @@ impl Spec {
     ) -> Result<Supervised, Error> {
         let (watch, group) =
             Watcher::start().map_err(|cause| tool_error("the process group's watcher", cause))?;
-        let mut command = self.command();
-        command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        watch
-            .arm(&mut command, group)
-            .map_err(|cause| tool_error(shown, cause))?;
-        let mut recorder = run
-            .map(|run| Recorder::start(run, &mut command))
-            .transpose()?;
-        let result = command.spawn();
-        drop(command);
-        let mut child = result.map_err(|cause| {
-            if let Some(recorder) = &mut recorder
-                && let Err(e) = recorder.control.write_all(b"X")
-            {
-                eprintln!("cm work: cancelling spend recorder: {e}");
-            }
-            tool_error(shown, cause)
-        })?;
-        if let Some(recorder) = &mut recorder {
-            child.stdout = recorder.child.stdout.take();
-        }
+        let (child, recorder) = if let Some(run) = run {
+            crate::spend::Run::prepare()?;
+            let (child, control) = Recorder::start(run, self, &watch, group)
+                .map_err(|cause| tool_error(shown, cause))?;
+            (child, Some(control))
+        } else {
+            let mut command = self.command();
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            watch
+                .arm(&mut command, group)
+                .and_then(|()| command.spawn())
+                .map(|child| (child, None))
+                .map_err(|cause| tool_error(shown, cause))?
+        };
         Ok(Supervised {
             child,
             recorder,
@@ -381,65 +375,111 @@ fn reap_before(child: &mut Child, until: Instant) -> io::Result<ExitStatus> {
     }
 }
 
-/// The recorder takes the read end of the harness pipe *before* the harness starts.
-/// It has its own process group. Its stdout feeds the usual cm work output path.
-/// A private socket on fd 2 carries the run description and lifetime in one
-/// direction, cutoff acknowledgements and diagnostics in the other.
+/// The recorder is the harness's parent. It holds the watcher's pipe until
+/// spawn returns, so losing work cannot sweep a child between fork and exec.
+/// Work still owns the group, sets the deadline and handles the API report.
 struct Recorder {
-    child: Child,
     control: UnixStream,
+    pending: Vec<u8>,
+}
+
+enum Notice {
+    Exited(ExitStatus),
+    Flushed,
 }
 
 impl Recorder {
     #[allow(
-        clippy::disallowed_methods,
-        reason = "start the independent stdout reader"
-    )]
-    fn start(run: &crate::spend::Run, command: &mut Command) -> Result<Self, Error> {
-        crate::spend::Run::prepare()?;
-        let mut start = || -> io::Result<Self> {
-            let (control, peer) = UnixStream::pair()?;
-            let (read, write) = io::pipe()?;
-            command.stdout(write);
-            let child = Spec::new(std::env::current_exe()?)
-                .arg("record-spend")
-                .command()
-                .arg0("spend-recorder")
-                .process_group(0)
-                .stdin(read)
-                .stdout(Stdio::piped())
-                .stderr(OwnedFd::from(peer))
-                .spawn()?;
-            let mut recorder = Self { child, control };
-            let mut header = serde_json::to_vec(run)?;
-            header.push(b'\n');
-            recorder.control.write_all(&header)?;
-            recorder.mark_launch(command);
-            Ok(recorder)
-        };
-        start().map_err(|cause| tool_error("starting spend recorder", cause))
-    }
-
-    #[allow(
         unsafe_code,
-        reason = "mark the launch in the authorized child before exec"
+        clippy::disallowed_methods,
+        reason = "pass two private descriptors to the supervisor across exec"
     )]
-    fn mark_launch(&self, command: &mut Command) {
-        // A header alone cannot distinguish a dead worker from a silent run.
-        // This hook follows the watcher's parent and group checks. The child
-        // sends the marker even if work dies before spawn returns. If exec
-        // fails, work sends X to cancel it.
-        let fd = self.control.as_raw_fd();
-        // SAFETY: The recorder owns this socket through spawn. The forked
-        // child uses only async-signal-safe write on its inherited copy.
+    fn start(
+        run: &crate::spend::Run,
+        spec: &Spec,
+        watch: &Watcher,
+        group: ProcessGroup,
+    ) -> io::Result<(Child, Self)> {
+        let (mut control, peer) = UnixStream::pair()?;
+        let hold = watch
+            .child
+            .stdin
+            .as_ref()
+            .ok_or(io::ErrorKind::BrokenPipe)?
+            .as_raw_fd();
+        let socket = peer.as_raw_fd();
+        let mut command = Spec::new(std::env::current_exe()?)
+            .args(["record-spend", &socket.to_string(), &hold.to_string()])
+            .command();
+        command
+            .arg0("spend-recorder")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        // SAFETY: both descriptors are live through spawn. Only the forked
+        // copy clears CLOEXEC, using async-signal-safe fcntl.
         unsafe {
             command.pre_exec(move || {
-                if libc::write(fd, b"S".as_ptr().cast(), 1) != 1 {
-                    return Err(io::Error::last_os_error());
+                for fd in [socket, hold] {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
         }
+        let mut header = serde_json::to_vec(&(run, spec, group.0, std::process::id()))?;
+        header.push(b'\n');
+        let mut child = command.spawn()?;
+        drop(peer);
+        // A positive acknowledgment is sent only after a successful spawn.
+        let started = control.write_all(&header).and_then(|()| {
+            let mut ack = [0];
+            control.read_exact(&mut ack)?;
+            if ack != *b"S" {
+                let mut reason = String::new();
+                control.read_to_string(&mut reason)?;
+                return Err(io::Error::other(reason));
+            }
+            control.set_nonblocking(true)
+        });
+        if let Err(e) = started {
+            drop(control);
+            if let Err(cause) = reap_before(&mut child, Instant::now() + REAP) {
+                eprintln!("cm work: reaping spend recorder: {cause}");
+            }
+            return Err(e);
+        }
+        Ok((
+            child,
+            Self {
+                control,
+                pending: Vec::new(),
+            },
+        ))
+    }
+
+    // Exit can race with a flush. Read at most one message and keep partial
+    // statuses across polls without blocking the lease check.
+    fn notice(&mut self) -> io::Result<Option<Notice>> {
+        let mut buf = [0; 5];
+        let available = &mut buf[self.pending.len()..];
+        match self.control.read(available) {
+            Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Ok(n) => self.pending.extend_from_slice(&available[..n]),
+            Err(e) if pending(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let notice = match self.pending.as_slice() {
+            b"F" => Notice::Flushed,
+            [b'E', a, b, c, d] => {
+                Notice::Exited(ExitStatus::from_raw(i32::from_ne_bytes([*a, *b, *c, *d])))
+            }
+            [b'E', ..] => return Ok(None),
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "harness status")),
+        };
+        self.pending.clear();
+        Ok(Some(notice))
     }
 
     // Make the existing pre-TERM snapshot include bytes still in the first pipe.
@@ -449,15 +489,10 @@ impl Recorder {
         output: &mut impl FnMut(HarnessOutput<'_>),
     ) -> io::Result<()> {
         self.control.write_all(b"F")?;
-        self.control.set_nonblocking(true)?;
         let until = Instant::now() + REAP;
         loop {
-            let mut ack = [0];
-            match self.control.read(&mut ack) {
-                Ok(1) if ack == *b"F" => return Ok(()),
-                Ok(_) => return Err(io::ErrorKind::BrokenPipe.into()),
-                Err(e) if pending(&e) => {}
-                Err(e) => return Err(e),
+            if let Some(Notice::Flushed) = self.notice()? {
+                return Ok(());
             }
             if Instant::now() >= until {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -468,6 +503,15 @@ impl Recorder {
         }
     }
 
+    // Send the worker's actual pre-TERM reading, even if the flush timed
+    // out. A delayed recorder can then drain and echo grace output without
+    // using it for the record. Null is an authoritative reading too.
+    fn resume(&mut self, snapshot: Option<Meter>) -> io::Result<()> {
+        let mut message = serde_json::to_vec(&snapshot)?;
+        message.push(b'\n');
+        self.control.write_all(&message)
+    }
+
     fn end(&self) {
         if let Err(e) = self.control.shutdown(std::net::Shutdown::Write) {
             eprintln!("cm work: closing spend recorder: {e}");
@@ -475,111 +519,169 @@ impl Recorder {
     }
 }
 
-impl Drop for Recorder {
-    fn drop(&mut self) {
-        match reap_before(&mut self.child, Instant::now() + REAP) {
-            Ok(status) => {
-                let mut why = String::new();
-                if let Err(e) = self.control.read_to_string(&mut why) {
-                    eprintln!("cm work: reading spend recorder error: {e}");
-                }
-                if !status.success() || !why.is_empty() {
-                    eprintln!(
-                        "cm work: spend recorder ended with {status}: {}",
-                        why.trim()
-                    );
-                }
-            }
-            Err(e) => {
-                eprintln!("cm work: reaping spend recorder: {e}");
-                if let Err(e) = self.child.kill().and_then(|()| self.child.wait()) {
-                    eprintln!("cm work: stopping spend recorder: {e}");
-                }
-            }
+/// Duplicate the inherited descriptor with CLOEXEC before launching the harness.
+/// The arguments to the internal command might also come from a terminal.
+#[allow(
+    unsafe_code,
+    reason = "take a checked duplicate of a private inherited descriptor"
+)]
+fn inherited(fd: i32) -> io::Result<OwnedFd> {
+    if fd < 3 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: fcntl validates the descriptor and returns a fresh owned copy.
+    // Close the original in this private child so the harness cannot inherit it.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags == -1 {
+            return Err(io::Error::last_os_error());
         }
+        // Descriptors opened by the runtime are not ours to close.
+        if flags & libc::FD_CLOEXEC != 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
+        if copy == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let copy = OwnedFd::from_raw_fd(copy);
+        if libc::close(fd) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(copy)
     }
 }
 
-/// After the launch marker, EOF means either normal completion or the kernel
-/// closing cm work's files. Drain the pipe even if nobody reads the echo.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "confirm exec in the surviving supervisor"
+)]
 pub(crate) fn relay(
+    socket: i32,
+    hold: i32,
     drain: Duration,
     mut observe: impl FnMut(HarnessOutput<'_>),
 ) -> Result<Option<(crate::spend::Run, u64)>, Error> {
     let mut relay = || -> io::Result<_> {
-        let control = UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
+        let control = UnixStream::from(inherited(socket)?);
+        let hold = inherited(hold)?;
         let mut reader = io::BufReader::new(&control);
         let mut line = String::new();
         reader.read_line(&mut line)?;
-        let run = serde_json::from_str(&line)?;
-        let mut marker = [0];
-        if reader.read(&mut marker)? == 0 || marker == *b"X" {
+        let (run, spec, group, owner): (crate::spend::Run, Spec, i32, u32) =
+            serde_json::from_str(&line)?;
+        if std::os::unix::process::parent_id() != owner {
             return Ok(None);
         }
-        if marker != *b"S" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "spend launch marker",
-            ));
-        }
-        let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
-        nonblocking(input.as_fd())?;
-        control.set_nonblocking(true)?;
-        let mut input = HarnessPipe(Some(input));
-        let mut echo = Some(File::from(io::stdout().as_fd().try_clone_to_owned()?));
-        let mut forward = |event: HarnessOutput<'_>| {
-            observe(event);
-            if let HarnessOutput::Bytes(bytes) = event
-                && let Some(out) = &mut echo
-                && let Err(e) = out.write_all(bytes)
-            {
-                if e.kind() != io::ErrorKind::BrokenPipe {
-                    eprintln!("cm work: echoing harness output: {e}");
-                }
-                echo = None;
+        let result = spec
+            .command()
+            .process_group(group)
+            .stdout(Stdio::piped())
+            .spawn();
+        drop(hold);
+        let mut child = match result {
+            Ok(child) => child,
+            Err(cause) => {
+                (&control).write_all(format!("X{cause}").as_bytes())?;
+                return Ok(None);
             }
         };
-        loop {
-            let mut action = [0];
-            match reader.read(&mut action) {
-                Ok(0) => break,
-                Ok(_) if action == *b"X" => return Ok(None),
-                Ok(_) if action == *b"F" => {
-                    match input.queued() {
-                        Ok(queued) => input.forward_queued(queued, &mut forward),
-                        Err(e) => eprintln!("cm work: checking recorder input at cutoff: {e}"),
-                    }
-                    forward(HarnessOutput::Cutoff);
-                    // Wait for the worker to snapshot the echo pipe before
-                    // forwarding any bytes beyond the cutoff.
-                    control.set_nonblocking(false)?;
-                    if let Err(e) = (&control).write_all(b"F") {
-                        // A dead owner cannot receive diagnostics on this same socket.
-                        if e.kind() != io::ErrorKind::BrokenPipe {
-                            eprintln!("cm work: acknowledging cutoff: {e}");
-                        }
-                        break;
-                    }
-                    continue;
-                }
-                Ok(_) if action == *b"R" => control.set_nonblocking(true)?,
-                Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "spend control")),
-                Err(e) if pending(&e) => {}
-                Err(e) => {
-                    eprintln!("cm work: reading spend recorder control: {e}");
-                    break;
-                }
-            }
-            if input.forward(usize::MAX, &mut forward) == 0 {
-                std::thread::sleep(HARNESS_TICK);
-            }
+        if let Err(e) = (&control).write_all(b"S") {
+            // The owner may already be dead. The harness did start, so
+            // drain its pipe and publish even if nobody receives the reply.
+            eprintln!("cm work: confirming harness launch: {e}");
         }
-        // A descendant outside the group can hold stdout past the end of the run.
-        let ended_at = crate::tokens::now();
-        input.drain(Instant::now() + drain, false, &mut forward);
+        let ended_at = match relay_started(&mut child, reader, drain, &mut observe) {
+            Ok(ended_at) => ended_at,
+            Err(cause) => {
+                eprintln!("cm work: relaying harness output: {cause}");
+                crate::tokens::now()
+            }
+        };
+        if let Err(e) = reap_before(&mut child, Instant::now() + REAP) {
+            eprintln!("cm work: reaping the harness: {e}");
+        }
         Ok(Some((run, ended_at)))
     };
     relay().map_err(|cause| tool_error("recording spend", cause))
+}
+
+fn relay_started(
+    child: &mut Child,
+    mut reader: io::BufReader<&UnixStream>,
+    drain: Duration,
+    observe: &mut impl FnMut(HarnessOutput<'_>),
+) -> io::Result<u64> {
+    let mut control = *reader.get_ref();
+    let input = File::from(OwnedFd::from(
+        child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?,
+    ));
+    nonblocking(input.as_fd())?;
+    control.set_nonblocking(true)?;
+    let mut input = HarnessPipe(Some(input));
+    let mut echo = Some(File::from(io::stdout().as_fd().try_clone_to_owned()?));
+    let mut forward = |event: HarnessOutput<'_>| {
+        if let HarnessOutput::Bytes(bytes) = &event
+            && let Some(out) = &mut echo
+            && let Err(e) = out.write_all(bytes)
+        {
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                eprintln!("cm work: echoing harness output: {e}");
+            }
+            echo = None;
+        }
+        observe(event);
+    };
+    let mut exited = false;
+    loop {
+        let mut action = [0];
+        match reader.read(&mut action) {
+            Ok(0) => break,
+            Ok(_) if action == *b"F" => {
+                match input.queued() {
+                    Ok(queued) => input.forward_queued(queued, &mut forward),
+                    Err(e) => eprintln!("cm work: checking recorder input at cutoff: {e}"),
+                }
+                // Wait for the worker to snapshot the echo pipe before
+                // forwarding any bytes beyond the cutoff.
+                control.set_nonblocking(false)?;
+                if let Err(e) = control.write_all(b"F") {
+                    // A timed-out owner can leave a snapshot behind even
+                    // if it no longer has a reader for the acknowledgment.
+                    eprintln!("cm work: acknowledging cutoff: {e}");
+                }
+                let mut line = String::new();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                let snapshot = serde_json::from_str(&line)?;
+                forward(HarnessOutput::Frozen(snapshot));
+                control.set_nonblocking(true)?;
+            }
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "spend control")),
+            Err(e) if pending(&e) => {}
+            Err(e) => {
+                eprintln!("cm work: reading spend recorder control: {e}");
+                break;
+            }
+        }
+        if !exited && let Some(status) = child.try_wait()? {
+            exited = true;
+            let mut message = [b'E'; 5];
+            message[1..].copy_from_slice(&status.into_raw().to_ne_bytes());
+            if let Err(e) = control.write_all(&message) {
+                eprintln!("cm work: reporting harness exit: {e}");
+                break;
+            }
+        }
+        if input.forward(usize::MAX, &mut forward) == 0 {
+            std::thread::sleep(HARNESS_TICK);
+        }
+    }
+    // A descendant outside the group can hold stdout past the end of the run.
+    let ended_at = crate::tokens::now();
+    input.drain(Instant::now() + drain, false, &mut forward);
+    Ok(ended_at)
 }
 
 pub(crate) struct Supervised {
@@ -594,10 +696,10 @@ pub(crate) enum Ran {
     Cut { cutoff: u64, program: String },
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum HarnessOutput<'a> {
     Bytes(&'a [u8]),
-    Cutoff,
+    Cutoff(&'a mut Option<Meter>),
+    Frozen(Option<Meter>),
 }
 
 const HARNESS_TICK: Duration = Duration::from_millis(20);
@@ -628,7 +730,7 @@ impl Supervised {
                 .take()
                 .map(|pipe| File::from(OwnedFd::from(pipe))),
         );
-        // The two lease tests can advance to the cutoff once their workers are ready.
+        // Lease tests can advance to the cutoff once their workers are ready.
         #[cfg(debug_assertions)]
         let trigger = std::env::var_os("CM_TEST_LEASE_CUTOFF").map(PathBuf::from);
         let observed = (|| {
@@ -636,7 +738,20 @@ impl Supervised {
                 nonblocking(pipe.as_fd())?;
             }
             loop {
-                if let Some(status) = peek(&child)? {
+                let status = match &mut recorder {
+                    Some(recorder) => match recorder.notice() {
+                        Ok(Some(Notice::Exited(status))) => Some(status),
+                        Ok(None | Some(Notice::Flushed)) => None,
+                        Err(e) => {
+                            eprintln!("cm work: reading harness status: {e}");
+                            // The recorder died. Sweep the group and save what
+                            // reached work through the echo pipe.
+                            Some(reap_before(&mut child, Instant::now() + REAP)?)
+                        }
+                    },
+                    None => peek(&child)?,
+                };
+                if let Some(status) = status {
                     break Ok(Ran::Exited(status));
                 }
                 if let Some(cutoff) = cutoff {
@@ -675,6 +790,14 @@ impl Supervised {
                     0
                 }
             };
+            stdout.forward_queued(queued, &mut output);
+            let mut snapshot = None;
+            output(HarnessOutput::Cutoff(&mut snapshot));
+            if let Some(recorder) = &mut recorder
+                && let Err(e) = recorder.resume(snapshot)
+            {
+                eprintln!("cm work: resuming worker output after cutoff: {e}");
+            }
             if let Err(cause) = group.signal(Signal::Term)
                 && cause.raw_os_error() != Some(libc::ESRCH)
             {
@@ -682,13 +805,6 @@ impl Supervised {
                 eprintln!("cm work: {}", CleanupError::SentSignal { signal, cause });
             }
             let grace_end = Instant::now() + GRACE;
-            stdout.forward_queued(queued, &mut output);
-            output(HarnessOutput::Cutoff);
-            if let Some(recorder) = &mut recorder
-                && let Err(e) = recorder.control.write_all(b"R")
-            {
-                eprintln!("cm work: resuming worker output after cutoff: {e}");
-            }
             stdout.drain(grace_end, true, &mut output);
         }
         let cleanup = watch.shutdown();
@@ -698,12 +814,15 @@ impl Supervised {
                 eprintln!("cm work: stopping the harness: {cause}");
             }
         }
-        let reaped = reap_before(&mut child, Instant::now() + REAP);
         if let Some(recorder) = &recorder {
             recorder.end();
         }
         let drain_end = Instant::now() + drain;
         stdout.drain(drain_end, false, &mut output);
+        let reaped = reap_before(&mut child, Instant::now() + REAP).or_else(|e| {
+            eprintln!("cm work: reaping supervisor: {e}");
+            child.kill().and_then(|()| child.wait())
+        });
         match observed {
             Ok(ran) => {
                 reaped.map_err(|cause| tool_error(shown, cause))?;
