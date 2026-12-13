@@ -117,11 +117,16 @@ fn build_commit() -> Result<Option<String>, GitError> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed={DOCUMENT}");
+    let out = PathBuf::from(std::env::var("OUT_DIR")?);
     let revision = match build_commit() {
         Ok(Some(commit)) => format!("commit {commit}"),
-        Ok(None) => "no commit".to_owned(),
-        Err(error) => {
-            println!("cargo:warning=could not determine the build commit: {error}");
+        unavailable => {
+            if let Err(error) = unavailable {
+                println!("cargo:warning=could not determine the build commit: {error}");
+            }
+            // Git can recover without any file changing. Cargo retries a missing
+            // path on every build, so deliberately never create this file.
+            watch(&out.join("retry-git"));
             "no commit".to_owned()
         }
     };
@@ -149,7 +154,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     let generator = progenitor::Generator::build(&settings, &spec)?;
     let code = prettyplease::unparse(&syn::parse2(generator.generate_sdk().into_stream())?);
-    let out = PathBuf::from(std::env::var("OUT_DIR")?).join("api.rs");
-    std::fs::write(out, code)?;
+    std::fs::write(out.join("api.rs"), code)?;
     Ok(())
 }
