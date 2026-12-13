@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
 
-use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
+use crate::api::types::{CardKind, FindingBody, RemedyWord, VerdictWord};
 use crate::error::Error;
 pub(crate) use crate::spawn::Ran;
 use crate::spawn::{HarnessOutput, Spec};
+use crate::spend::{Counts, Meter};
 use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT, SCHEMA};
 
@@ -40,7 +41,7 @@ pub fn ran(
     lease_until: Option<u64>,
     trace: &Span,
     launch: Launch<'_>,
-) -> Result<(Ran, Option<Usage>), Error> {
+) -> Result<(Ran, Option<Meter>), Error> {
     let [program, args @ ..] = command else {
         return Err(Error::Input("no command to run".to_owned()));
     };
@@ -50,10 +51,11 @@ pub fn ran(
     if let Some(profile) = profile {
         command.env("CLAUDE_CONFIG_DIR", profile);
     }
-    match args {
-        [exec, options @ ..]
-            if exec == "exec" && Path::new(program).file_name().is_some_and(|p| p == "codex") =>
-        {
+    let executable = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str());
+    let options = match args {
+        [exec, options @ ..] if exec == "exec" && executable == Some("codex") => {
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
             if !options_only().any(|arg| {
@@ -68,12 +70,11 @@ pub fn ran(
                     command.args(["--output-schema", SCHEMA]);
                 }
             }
-            trace.harness_child(&mut command, options, launch);
+            options
         }
-        _ => {
-            trace.harness_child(&mut command, args, launch);
-        }
-    }
+        _ => args,
+    };
+    let relay = trace.harness_child(&mut command, executable, options, launch);
     let mut child = command.current_dir(dir).supervised(program)?;
     if let Some(mut stdin) = child.take_stdin() {
         std::thread::spawn(move || {
@@ -129,6 +130,7 @@ pub fn ran(
             }
         }
     })?;
+    drop(relay);
     if !cut {
         last = usage(&line).or(last);
     }
@@ -138,8 +140,8 @@ pub fn ran(
     Ok((ran, last))
 }
 
-/// A line's usage, with Claude's uncached input and both cache counts added together.
-fn usage(line: &[u8]) -> Option<Usage> {
+/// Keep each harness's input convention and the cost on the same line as the counts.
+fn usage(line: &[u8]) -> Option<Meter> {
     #[derive(Deserialize)]
     struct Line<T> {
         #[serde(
@@ -147,13 +149,7 @@ fn usage(line: &[u8]) -> Option<Usage> {
             bound(deserialize = "T: Deserialize<'de>")
         )]
         usage: T,
-    }
-
-    #[derive(Deserialize)]
-    struct CodexCounts {
-        input_tokens: u64,
-        cached_input_tokens: u64,
-        output_tokens: u64,
+        total_cost_usd: Option<serde_json::Value>,
     }
 
     #[derive(Deserialize)]
@@ -164,30 +160,33 @@ fn usage(line: &[u8]) -> Option<Usage> {
         output_tokens: u64,
     }
 
-    fn counts<'de, T: Deserialize<'de>>(line: &'de str) -> serde_json::Result<T> {
+    fn counts<'de, T: Deserialize<'de>>(line: &'de str) -> serde_json::Result<Line<T>> {
         let mut json = serde_json::Deserializer::from_str(line);
-        let Line { usage } = object(&mut json)?;
+        let result = object(&mut json)?;
         json.end()?;
-        Ok(usage)
+        Ok(result)
     }
 
     let line = std::str::from_utf8(line).ok()?;
-    if let Ok(usage) = counts::<CodexCounts>(line) {
-        return Some(Usage {
-            input_tokens: usage.input_tokens,
-            cached_input_tokens: usage.cached_input_tokens,
-            output_tokens: usage.output_tokens,
-        });
+    if let Ok(line) = counts::<Counts>(line) {
+        return Some(Meter::Codex(line.usage));
     }
-    let usage = counts::<ClaudeCounts>(line).ok()?;
-    Some(Usage {
-        input_tokens: usage
-            .input_tokens
-            .checked_add(usage.cache_creation_input_tokens)?
-            .checked_add(usage.cache_read_input_tokens)?,
-        cached_input_tokens: usage.cache_read_input_tokens,
-        output_tokens: usage.output_tokens,
-    })
+    let Line {
+        usage,
+        total_cost_usd,
+    } = counts::<ClaudeCounts>(line).ok()?;
+    let cost = total_cost_usd.and_then(|v| v.as_f64()).filter(|v| *v >= 0.);
+    let meter = Meter::Claude(
+        Counts {
+            input_tokens: usage.input_tokens,
+            cached_input_tokens: usage.cache_read_input_tokens,
+            cache_write_input_tokens: usage.cache_creation_input_tokens,
+            output_tokens: usage.output_tokens,
+        },
+        cost,
+    );
+    meter.api()?;
+    Some(meter)
 }
 
 /// Require an object before decoding a struct. Serde also accepts positional arrays by
@@ -221,7 +220,9 @@ mod tests {
         let codex = br#"{"type":"turn.completed","usage":{"input_tokens":21,"cached_input_tokens":8,"output_tokens":4,"reasoning_output_tokens":1}}"#;
         let claude = br#"{"type":"result","usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":8,"output_tokens":4,"service_tier":"standard"},"result":"Done"}"#;
         for (harness, line) in [("codex", &codex[..]), ("claude", &claude[..])] {
-            let counts = usage(line).unwrap_or_else(|| panic!("no usage for {harness}"));
+            let counts = usage(line)
+                .and_then(|m| m.api())
+                .unwrap_or_else(|| panic!("no usage for {harness}"));
             assert_eq!(counts.input_tokens, 21, "{harness}");
             assert_eq!(counts.cached_input_tokens, 8, "{harness}");
             assert_eq!(counts.output_tokens, 4, "{harness}");
@@ -252,6 +253,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_claude_cost_leaves_counts_intact() {
+        for cost in [json!(null), json!(-1), json!("unknown"), json!(0)] {
+            let line = json!({"total_cost_usd":cost,"usage":{"input_tokens":3,
+                "cache_creation_input_tokens":10,"cache_read_input_tokens":8,"output_tokens":4}});
+            let Some(super::Meter::Claude(counts, price)) = usage(line.to_string().as_bytes())
+            else {
+                panic!("missing Claude usage for {line}");
+            };
+            assert_eq!(counts.input_tokens, 3);
+            assert_eq!(price, (cost == 0).then_some(0.));
+        }
+    }
+
+    #[test]
     fn claude_input_total_must_fit_the_usage_record() {
         for (input, created, read, expected) in [
             (0, 0, 0, Some(0)),
@@ -263,7 +278,9 @@ mod tests {
                 "cache_creation_input_tokens": created, "cache_read_input_tokens": read,
                 "output_tokens": 0}});
             assert_eq!(
-                usage(line.to_string().as_bytes()).map(|u| u.input_tokens),
+                usage(line.to_string().as_bytes())
+                    .and_then(|m| m.api())
+                    .map(|u| u.input_tokens),
                 expected
             );
         }

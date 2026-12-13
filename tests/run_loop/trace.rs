@@ -8,11 +8,16 @@ const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-
 /// The two stand-in harnesses export an interaction using the context and metadata they
 /// received. Codex writes its attributes on the span, while Claude writes them on the resource.
 const WORKER: &str = r#"#!/usr/bin/env python3
-import json, os, signal, sys, tomllib, urllib.parse, urllib.request
+import http.client, json, os, signal, socket, subprocess, sys, tomllib, urllib.parse
 from pathlib import Path
 
 packet = sys.stdin.read()
 Path("packet-seen").write_text(packet)
+assert not any("runner-only-" in value for value in [*sys.argv, *os.environ.values()])
+for root in [Path(".cm"), Path(os.environ["CODEX_HOME"]), Path.home()]:
+    for file in root.rglob("*"):
+        if file.is_file():
+            assert b"runner-only-" not in file.read_bytes()
 Path("args.json").write_text(json.dumps(sys.argv[1:]))
 values = {key: value for key, value in os.environ.items()
           if key.startswith("OTEL_") or key in (
@@ -21,43 +26,92 @@ values = {key: value for key, value in os.environ.items()
               "ENABLE_BETA_TRACING_DETAILED",
           )}
 Path("trace-env.json").write_text(json.dumps(values))
-assert not any("runner-only-" in value for value in os.environ.values())
 
-if values.get("TRACEPARENT"):
+def merge(base, layer):
+    for key, value in layer.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            merge(base[key], value)
+        else:
+            base[key] = value
+
+target = None
+headers = {"content-type": "application/json", "X-Worker": "worker-header",
+           "X-Otel-Test": "overwrite", "Authorization": "worker-header"}
+labels = {}
+if len(sys.argv) > 3:
+    if sys.argv[1] == "exec":
+        assert sys.argv[2:6] == ["--output-last-message", ".cm/result.json", "--output-schema", ".cm/result.schema.json"]
+        options = sys.argv[6:]
+        if "--" in options:
+            options = options[:options.index("--")]
+        overrides = [value for flag, value in zip(options, options[1:]) if flag == "-c"]
+    else:
+        overrides = sys.argv[4::2]
+    path = Path(os.environ["CODEX_HOME"]) / "config.toml"
+    config = tomllib.loads(path.read_text()) if path.exists() else {}
+    for override in overrides:
+        merge(config, tomllib.loads(override))
+    options = config["otel"]
+    assert options["exporter"] == options["metrics_exporter"] == "none"
+    assert options["log_user_prompt"] is False
+    if helper := options.get("headers_helper"):
+        headers.update(json.loads(subprocess.check_output(helper, shell=True)))
+    exporter = options.get("trace_exporter", "none")
+    if exporter != "none":
+        assert list(exporter) == ["otlp-http"]
+        exporter = exporter["otlp-http"]
+        target = exporter["endpoint"]
+        assert exporter["protocol"] == "json"
+        headers.update(exporter.get("headers", {}))
+    labels = options.get("span_attributes", {})
+elif values.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA") == "1":
+    # Claude applies managed settings over launch defaults.
+    if "MANAGED_ENDPOINT" in os.environ:
+        values["OTEL_EXPORTER_OTLP_ENDPOINT"] = os.environ["MANAGED_ENDPOINT"]
+    target = values.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or values["OTEL_EXPORTER_OTLP_ENDPOINT"] + "/v1/traces"
+
+if target:
     _, trace_id, parent, _ = values["TRACEPARENT"].split("-")
     attrs = dict(item.split("=", 1) for item in values["OTEL_RESOURCE_ATTRIBUTES"].split(","))
-    attrs["service.name"] = "stand-in-worker"
+    attrs.update({"service.name": "worker-resource", "cm.card": "worker-resource", "extra": "worker-resource"})
     resource = {"attributes": [
         {"key": key, "value": {"stringValue": urllib.parse.unquote(value)}}
         for key, value in attrs.items()
     ]}
     span = {"name": "worker.interaction", "traceId": trace_id, "parentSpanId": parent,
-            "spanId": os.urandom(8).hex(), "traceState": values.get("TRACESTATE")}
-    target = values.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-    headers = {"Content-Type": "application/json"}
-    if values.get("OTEL_EXPORTER_OTLP_TRACES_HEADERS"):
-        header, value = values["OTEL_EXPORTER_OTLP_TRACES_HEADERS"].split("=", 1)
-        headers[header] = value
-    if values.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA") != "1":
-        options = tomllib.loads("\n".join(sys.argv[4::2]))["otel"]
-        assert options["exporter"] == options["metrics_exporter"] == "none"
-        assert options["log_user_prompt"] is False
-        path = Path(os.environ["CODEX_HOME"]) / "config.toml"
-        configured = tomllib.loads(path.read_text()) if path.exists() else {}
-        exporter = configured.get("otel", {}).get("trace_exporter", {}).get("otlp-http", {})
-        # Codex merges CLI overrides into its exporter, retaining sibling fields.
-        exporter.update(options.get("trace_exporter", {}).get("otlp-http", {}))
-        target = exporter.get("endpoint")
-        if target:
-            assert exporter["protocol"] == "json"
-        headers.update(exporter.get("headers", {}))
-        span["attributes"] = [{"key": key, "value": {"stringValue": value}}
-                              for key, value in options["span_attributes"].items()]
-    if target:
-        body = {"resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": [span]}]}]}
-        request = urllib.request.Request(target, json.dumps(body).encode(), headers)
-        with urllib.request.urlopen(request, timeout=3) as response:
-            assert response.status == 200
+            "spanId": os.urandom(8).hex(), "traceState": values.get("TRACESTATE", ""),
+            "attributes": [{"key": key, "value": {"stringValue": value}}
+                           for key, value in labels.items()]}
+    body = {"resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": [span]}]}]}
+    Path("relay-url").write_text(target)
+    def send(url, data, status, method="POST"):
+        parsed = urllib.parse.urlsplit(url)
+        client = http.client.HTTPConnection(parsed.netloc, timeout=5)
+        client.request(method, parsed.path + ("?" + parsed.query if parsed.query else ""), data, headers)
+        with client.getresponse() as response:
+            assert response.status == status
+            assert response.read() == (b"{}" if status == 200 else b"")
+            assert not response.headers.get("Location")
+            if "PROBE_RELAY" in os.environ:
+                assert response.will_close
+        client.close()
+    if "PROBE_RELAY" in os.environ:
+        for path in ["/v1/logs", "/v1/metrics", "/v1/traces?query", "/"]:
+            send(urllib.parse.urljoin(target, path), json.dumps(body).encode(), 404)
+        send(target, b"", 404, "GET")
+        send(target, b"invalid", 400)
+        send(target, b'{"resourceLogs":[{}]}', 400)
+        send(target, b'{"resourceMetrics":[{}]}', 400)
+        send(target, b'{"resourceSpans":[{"scopeSpans":[{"spans":[{}]}]}]}', 400)
+        headers["content-type"] = "application/x-protobuf"
+        send(target, b"invalid", 400)
+        del headers["content-type"]
+        send(target, b" " * (4 * 1024 * 1024 + 1), 413)
+    if "crash" in packet:
+        # Leave a partial request open while the next export completes.
+        partial = socket.create_connection(("127.0.0.1", urllib.parse.urlsplit(target).port))
+        partial.sendall(b"POST /v1/traces HTTP/1.1\r\nContent-Length: 99\r\nContent-Type: application/json\r\n\r\n{")
+    send(target, json.dumps(body).encode(), int(os.getenv("EXPORT_STATUS", "200")))
 
 if "crash" in packet:
     os.kill(os.getpid(), signal.SIGKILL)
@@ -75,6 +129,11 @@ fn codex_collector(rig: &Rig, endpoint: &str) {
         rig.path("codex/config.toml"),
         format!(
             r#"
+[otel]
+headers_helper = "touch helper-ran && echo '{{}}'"
+span_attributes = {{ "user.label" = "my-label", "cm.account" = "overridden" }}
+exporter = {{ otlp-http = {{ endpoint = {endpoint:?}, protocol = "json" }} }}
+metrics_exporter = {{ otlp-http = {{ endpoint = {endpoint:?}, protocol = "json" }} }}
 [otel.trace_exporter.otlp-http]
 endpoint = {endpoint:?}
 protocol = "json"
@@ -235,23 +294,26 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
                 .unwrap()
                 .contains("cm.requested_card")
         );
-        let exporter_env = [
-            ("OTEL_EXPORTER_OTLP_ENDPOINT", otlp.url.as_str()),
-            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint.as_str()),
-            ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-otel-test=fixture"),
-            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/json"),
-        ];
-        for (key, value) in exporter_env {
-            if account == "codex" {
-                assert!(env[key].is_null(), "{key}");
-            } else {
-                assert_eq!(env[key], value, "{key}");
-            }
-        }
+        assert!(env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"].is_null());
+        assert!(env["OTEL_EXPORTER_OTLP_TRACES_HEADERS"].is_null());
         if account == "codex" {
+            assert!(env["OTEL_EXPORTER_OTLP_ENDPOINT"].is_null());
             assert!(env["OTEL_TRACES_EXPORTER"].is_null());
+            assert_eq!(
+                attribute(interaction, "user.label")["stringValue"],
+                "my-label"
+            );
+            assert_eq!(attribute(interaction, "cm.account")["stringValue"], "codex");
+            assert!(!tree.join("helper-ran").exists());
         } else {
             assert_eq!(env["OTEL_TRACES_EXPORTER"], "otlp");
+            assert_eq!(env["OTEL_EXPORTER_OTLP_PROTOCOL"], "http/json");
+            assert!(
+                env["OTEL_EXPORTER_OTLP_ENDPOINT"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("http://127.0.0.1:")
+            );
         }
         assert_eq!(env["OTEL_METRICS_EXPORTER"], "none");
         assert_eq!(env["OTEL_LOGS_EXPORTER"], "none");
@@ -309,7 +371,12 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
                 .collect::<Vec<_>>()
                 .join("\n");
             let config: toml::Table = toml::from_str(&options).unwrap();
-            assert!(config["otel"].get("trace_exporter").is_none());
+            assert_eq!(
+                config["otel"]["trace_exporter"]["otlp-http"]["endpoint"]
+                    .as_str()
+                    .unwrap(),
+                fs::read_to_string(tree.join("relay-url")).unwrap()
+            );
             let attrs = &config["otel"]["span_attributes"];
             for (key, value) in [
                 ("cm.launch_id", launch),
@@ -329,29 +396,25 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
         }
     }
     for request in otlp.requests() {
-        let codex = request.json()["resourceSpans"][0]["scopeSpans"][0]["spans"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|span| {
-                span["name"] == "worker.interaction"
-                    && attribute(span, "cm.account")["stringValue"] == "codex"
-            });
-        assert_eq!(request.header("x-otel-test"), (!codex).then_some("fixture"));
-        assert_eq!(
-            request.header("x-otel-codex-test"),
-            codex.then_some("codex-fixture")
-        );
+        assert_eq!(request.header("x-otel-test"), Some("fixture"));
+        assert_scrubbed(&request);
     }
 }
 
+fn assert_scrubbed(request: &Request) {
+    for name in ["x-otel-codex-test", "x-worker", "authorization"] {
+        assert!(request.header(name).is_none(), "{name}");
+    }
+    assert!(!String::from_utf8_lossy(&request.body).contains("worker-resource"));
+}
+
 #[test]
-fn codex_and_cm_keep_their_collector_credentials_separate() {
+fn codex_routes_only_to_the_relay_and_keeps_user_span_labels() {
     check_codex_export(true, None);
 }
 
 #[test]
-fn codex_without_an_exporter_never_gets_the_runner_collector() {
+fn codex_without_user_configuration_joins_the_runner_trace() {
     check_codex_export(false, None);
 }
 
@@ -387,6 +450,8 @@ fn check_codex_export(configured: bool, disabled: Option<(&str, &str)>) {
     if configured {
         codex_collector(&rig, &format!("{}{TRACE_PATH}", codex.url));
     }
+    let config = rig.path("codex/config.toml");
+    let original = fs::read(&config).ok();
     let mut command = rig.cmd(&api);
     with_collector(&mut command, &cm);
     command
@@ -420,26 +485,21 @@ fn check_codex_export(configured: bool, disabled: Option<(&str, &str)>) {
         let text = data.to_string();
         assert!(!text.contains("runner-only-"));
         assert!(!text.contains(&cm.url));
-        assert!(!text.contains("otel.trace_exporter"));
+        assert!(!text.contains(&codex.url));
         assert!(!text.contains(PACKET));
     }
+    assert_eq!(fs::read(&config).ok(), original);
+    assert!(!tree.join("helper-ran").exists());
+    assert!(codex.requests().is_empty());
     if disabled.is_some() {
         assert!(env["TRACEPARENT"].is_null());
-        assert_eq!(
-            args,
-            json!([
-                "model-a",
-                "high",
-                "-c",
-                "otel.exporter=\"none\"",
-                "-c",
-                "otel.metrics_exporter=\"none\"",
-                "-c",
-                "otel.log_user_prompt=false"
-            ])
+        assert!(
+            args.as_array()
+                .unwrap()
+                .iter()
+                .any(|arg| arg == "otel.trace_exporter=\"none\"")
         );
         assert!(cm.requests().is_empty());
-        assert!(codex.requests().is_empty());
         return;
     }
 
@@ -447,11 +507,6 @@ fn check_codex_export(configured: bool, disabled: Option<(&str, &str)>) {
         let all = spans(&cm, PATH, PACKET);
         (all.iter().any(|span| span["name"] == "cm.worker")).then_some(all)
     });
-    assert!(
-        exported
-            .iter()
-            .all(|span| span["name"] != "worker.interaction")
-    );
     let worker = named(&exported, "cm.worker");
     assert!(
         env["TRACEPARENT"]
@@ -461,24 +516,400 @@ fn check_codex_export(configured: bool, disabled: Option<(&str, &str)>) {
     );
     for request in cm.requests() {
         assert_eq!(request.header("x-otel-test"), Some("runner-only-traces"));
-        assert!(request.header("x-otel-codex-test").is_none());
-    }
-    if !configured {
-        assert!(codex.requests().is_empty());
-        return;
-    }
-    let interaction = spans(&codex, TRACE_PATH, PACKET);
-    assert_eq!(
-        interaction.len(),
-        1,
-        "the Codex exporter must keep its own destination"
-    );
-    child_of(named(&interaction, "worker.interaction"), worker);
-    for request in codex.requests() {
-        assert_eq!(request.header("x-otel-codex-test"), Some("codex-fixture"));
-        assert!(request.header("x-otel-test").is_none());
         assert!(request.header("x-common").is_none());
+        assert_scrubbed(&request);
     }
+    let interaction = named(&exported, "worker.interaction");
+    child_of(interaction, worker);
+    assert_eq!(attribute(interaction, "cm.account")["stringValue"], "codex");
+    if configured {
+        assert_eq!(
+            attribute(interaction, "user.label")["stringValue"],
+            "my-label"
+        );
+    }
+    assert_closed(&tree);
+}
+
+fn assert_closed(tree: &Path) {
+    let url = fs::read_to_string(tree.join("relay-url")).unwrap();
+    let addr = url
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .strip_suffix("/v1/traces")
+        .unwrap();
+    assert!(std::net::TcpStream::connect(("127.0.0.1", addr.parse::<u16>().unwrap())).is_err());
+}
+
+#[test]
+fn relay_rejects_non_traces_and_does_not_follow_or_return_redirects() {
+    let rig = Rig::new();
+    fixture(&rig);
+    let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
+    let destination = collector();
+    let location = destination.url.clone();
+    let source = StandIn::start_with(move |_, _| Reply::<Vec<u8>>::Redirect(307, location.clone()));
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &source);
+    command.env("PROBE_RELAY", "1").env("EXPORT_STATUS", "502");
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let all = spans(&source, TRACE_PATH, PACKET);
+    named(&all, "worker.interaction");
+    for request in source.requests() {
+        assert_scrubbed(&request);
+        assert_eq!(request.header("x-otel-test"), Some("fixture"));
+    }
+    assert!(destination.requests().is_empty());
+}
+
+#[test]
+fn relay_exports_protobuf_with_the_common_runner_headers_by_default() {
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use prost::Message;
+
+    let rig = Rig::new();
+    fixture(&rig);
+    let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
+    let otlp = StandIn::start(|_, _| (200, Vec::<u8>::new()));
+    let mut command = rig.cmd(&api);
+    command.env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url).env(
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "x-common=runner-only-a%20b,x-second=two",
+    );
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let mut names = Vec::new();
+    for request in otlp.requests() {
+        assert_eq!(request.path, "/v1/traces");
+        assert_eq!(
+            request.header("content-type"),
+            Some("application/x-protobuf")
+        );
+        assert_eq!(request.header("x-common"), Some("runner-only-a b"));
+        assert_eq!(request.header("x-second"), Some("two"));
+        assert_scrubbed(&request);
+        let batch = ExportTraceServiceRequest::decode(request.body.as_slice()).unwrap();
+        for group in batch.resource_spans {
+            for scope in group.scope_spans {
+                names.extend(scope.spans.into_iter().map(|span| span.name));
+            }
+        }
+    }
+    assert!(names.iter().any(|name| name == "worker.interaction"));
+}
+
+#[tokio::test]
+async fn codex_grpc_exporter_uses_the_relay_and_fresh_metadata() {
+    use hyper::server::conn::http2;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use opentelemetry_proto::tonic::collector::trace::v1::{
+        ExportTraceServiceRequest as Batch, ExportTraceServiceResponse as Ack,
+        trace_service_client::TraceServiceClient,
+    };
+
+    let rig = Rig::new();
+    let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
+    create(&rig.path("codex"));
+    fs::write(
+        rig.path("codex/config.toml"),
+        r#"
+[otel.trace_exporter.otlp-grpc]
+endpoint = "http://127.0.0.1:1"
+headers = { x-worker = "worker-header" }
+"#,
+    )
+    .unwrap();
+    // Keep the harness alive while the test sends a gRPC export on its behalf.
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+cat > packet-seen
+shift 2
+while [ "$#" -ge 2 ]; do echo "$2" >> options; shift 2; done
+touch ready
+i=0; while [ ! -f finish ] && [ "$i" -lt 600 ]; do sleep .05; i=$((i+1)); done
+echo '{"ask":"finished"}' > .cm/result.json
+"#,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |req| {
+                    let tx = tx.clone();
+                    async move {
+                        let method = tower::service_fn(move |request: tonic::Request<Batch>| {
+                            tx.send(request).unwrap();
+                            std::future::ready(Ok(tonic::Response::new(Ack::default())))
+                        });
+                        Ok::<_, std::convert::Infallible>(
+                            tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                                .unary(method, req)
+                                .await,
+                        )
+                    }
+                });
+                http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                    .unwrap();
+            });
+        }
+    });
+    let mut command = rig.cmd(&api);
+    command
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{addr}"))
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+        .env("OTEL_EXPORTER_OTLP_HEADERS", "x-common=runner-only-common");
+    let runner = rig.run_with(command, "60");
+    let claim = calls(&api, "/claims", 1)[0].json();
+    let tree = worker_tree(&rig, "build", claim["launch"].as_str().unwrap());
+    until(|| tree.join("ready").exists().then_some(()));
+    let config: toml::Table =
+        toml::from_str(&fs::read_to_string(tree.join("options")).unwrap()).unwrap();
+    let endpoint = config["otel"]["trace_exporter"]["otlp-grpc"]["endpoint"]
+        .as_str()
+        .unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    assert_ne!(endpoint, format!("http://{addr}"));
+    let mut client = TraceServiceClient::connect(endpoint.to_owned())
+        .await
+        .unwrap();
+    let batch: Batch = serde_json::from_value(json!({"resourceSpans": [{
+        "resource": {"attributes":[{"key":"extra","value":{"stringValue":"worker-resource"}}]},
+        "scopeSpans": [{"spans": [{"name":"worker.interaction",
+        "traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7"}]}]
+    }]}))
+    .unwrap();
+    let mut request = tonic::Request::new(batch);
+    request
+        .metadata_mut()
+        .insert("x-worker", "worker-header".parse().unwrap());
+    client.export(request).await.unwrap();
+    let received = rx.recv().await.unwrap();
+    assert!(received.metadata().get("x-worker").is_none());
+    assert_eq!(
+        received.metadata().get("x-common").unwrap(),
+        "runner-only-common"
+    );
+    let batch = serde_json::to_value(received.into_inner()).unwrap();
+    assert!(!batch.to_string().contains("worker-resource"));
+    assert_eq!(
+        batch["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"],
+        "worker.interaction"
+    );
+    fs::write(tree.join("finish"), "").unwrap();
+    tokio::task::spawn_blocking(move || {
+        calls(&api, "/asks", 1);
+        runner.stop();
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[test]
+fn configured_manual_workers_use_the_same_relay() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "demo")]);
+    fixture(&rig);
+    for lane in ["build", "review"] {
+        let api = rig.basic(Vec::new()).serve();
+        let otlp = collector();
+        let mut command = rig.cmd(&api);
+        with_collector(&mut command, &otlp);
+        let out = command
+            .env(
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+                "x-otel-test=runner-only-traces",
+            )
+            .args([
+                "work",
+                "--lane",
+                lane,
+                "--launch",
+                "manual",
+                "--card",
+                "work",
+                "--lanes",
+                "lanes.toml",
+                "--settings",
+                "settings.toml",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let all = spans(&otlp, TRACE_PATH, PACKET);
+        child_of(named(&all, "worker.interaction"), named(&all, "cm.worker"));
+        for request in otlp.requests() {
+            assert_eq!(request.header("x-otel-test"), Some("runner-only-traces"));
+            assert_scrubbed(&request);
+        }
+    }
+}
+
+fn explicit_codex(rig: &Rig, otlp: &StandIn, args: &[&str]) {
+    let api = rig.basic(Vec::new()).serve();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, otlp);
+    let out = command
+        .args([
+            "work",
+            "--lane",
+            "build",
+            "--launch",
+            "manual",
+            "--card",
+            "work",
+            "--lanes",
+            "lanes.toml",
+            "--settings",
+            "settings.toml",
+            "--",
+            "codex",
+            "exec",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+}
+
+#[test]
+fn codex_overrides_exporters_and_helper_after_stdin() {
+    let rig = Rig::new();
+    common::executable(&rig.path("bin/codex"), WORKER);
+    let otlp = collector();
+    let other = collector();
+    let exporter = format!(
+        r#"{{otlp-http={{endpoint="{}/v1/traces",protocol="json"}}}}"#,
+        other.url
+    );
+    explicit_codex(
+        &rig,
+        &otlp,
+        &[
+            "-",
+            "-c",
+            &format!("otel.trace_exporter={exporter}"),
+            "-c",
+            &format!("otel.exporter={exporter}"),
+            "-c",
+            &format!("otel.metrics_exporter={exporter}"),
+            "-c",
+            r#"otel.headers_helper="exit 1""#,
+        ],
+    );
+    assert!(other.requests().is_empty());
+    let all = spans(&otlp, TRACE_PATH, PACKET);
+    child_of(named(&all, "worker.interaction"), named(&all, "cm.worker"));
+}
+
+#[test]
+fn codex_json_survives_an_inherited_protobuf_content_type() {
+    let rig = Rig::new();
+    common::executable(&rig.path("bin/codex"), WORKER);
+    let otlp = collector();
+    let other = collector();
+    create(&rig.path("codex"));
+    fs::write(
+        rig.path("codex/config.toml"),
+        format!(
+            r#"
+[otel.trace_exporter.otlp-http]
+endpoint = "{}/v1/traces"
+protocol = "binary"
+headers = {{ "content-type" = "application/x-protobuf" }}
+"#,
+            other.url
+        ),
+    )
+    .unwrap();
+    explicit_codex(&rig, &otlp, &["--", "-"]);
+    assert!(other.requests().is_empty());
+    let all = spans(&otlp, TRACE_PATH, PACKET);
+    child_of(named(&all, "worker.interaction"), named(&all, "cm.worker"));
+}
+
+#[test]
+fn codex_matches_grpc_in_attached_and_separate_profiles() {
+    for args in [
+        &["-ptest"][..],
+        &["-p=test"],
+        &["-p", "test"],
+        &["--profile=test"],
+        &["--profile", "test", "--", "--ignore-user-config"],
+    ] {
+        let rig = Rig::new();
+        create(&rig.path("codex"));
+        fs::write(
+            rig.path("codex/test.config.toml"),
+            r#"
+[otel.trace_exporter.otlp-grpc]
+endpoint = "http://127.0.0.1:1"
+"#,
+        )
+        .unwrap();
+        tool(
+            &rig.path("bin"),
+            "codex",
+            r#"
+cat > packet-seen
+printf '%s\n' "$@" > "$HOME/args"
+echo '{"ask":"finished"}' > .cm/result.json
+"#,
+        );
+        explicit_codex(&rig, &collector(), args);
+        let actual = fs::read_to_string(rig.path("home/args")).unwrap();
+        if args.contains(&"--") {
+            assert!(actual.ends_with("--\n--ignore-user-config\n"));
+        }
+        assert!(
+            actual.contains("otel.trace_exporter={otlp-grpc="),
+            "{args:?}: {actual}"
+        );
+    }
+}
+
+#[test]
+fn managed_claude_endpoint_wins_without_runner_credentials() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "demo")]);
+    fixture(&rig);
+    let api = rig.basic(vec![lane("review", &["work"], 1, 0)]).serve();
+    let otlp = collector();
+    let managed = collector();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &otlp);
+    command
+        .env("MANAGED_ENDPOINT", &managed.url)
+        .env("OTEL_EXPORTER_OTLP_HEADERS", "x-common=runner-only-common")
+        .env(
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "x-traces=runner-only-traces",
+        );
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let interactions = spans(&managed, "/v1/traces", PACKET);
+    named(&interactions, "worker.interaction");
+    for request in managed.requests() {
+        assert!(request.header("x-common").is_none());
+        assert!(request.header("x-traces").is_none());
+    }
+    assert!(
+        spans(&otlp, TRACE_PATH, PACKET)
+            .iter()
+            .all(|span| span["name"] != "worker.interaction")
+    );
 }
 
 #[test]
@@ -769,6 +1200,7 @@ fn loop_worker_trace_records_a_crash_and_a_fresh_start_on_retry() {
         assert_eq!(starts.len(), if crash { 2 } else { 1 });
         assert!(starts.iter().all(|req| req.json()["launch"] == *launch));
         let work = named(&seen, "cm.worker");
+        assert_closed(&worker_tree(&rig, "build", launch.as_str().unwrap()));
         assert!(work["traceState"].as_str().unwrap_or("").is_empty());
         if crash {
             prior = Some((launch.clone(), start["traceId"].clone()));
@@ -824,6 +1256,8 @@ fn claude_prompt_logging_stays_off_without_a_trace() {
         let mut command = rig.cmd(&api);
         with_collector(&mut command, &otlp);
         command
+            .env("OTEL_EXPORTER_OTLP_HEADERS", "x-common=runner-only-common")
+            .env("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "x-logs=runner-only-logs")
             .env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
             .env("ENABLE_BETA_TRACING_DETAILED", "1");
         match mode {
@@ -842,6 +1276,13 @@ fn claude_prompt_logging_stays_off_without_a_trace() {
         let env = json_file(&tree, "trace-env.json");
         assert!(env["TRACEPARENT"].is_null());
         assert!(otlp.requests().is_empty());
+        assert!(
+            env.as_object()
+                .unwrap()
+                .keys()
+                .all(|key| !key.starts_with("OTEL_EXPORTER_"))
+        );
+        assert_eq!(env["OTEL_TRACES_EXPORTER"], "none");
         assert_eq!(env["OTEL_LOGS_EXPORTER"], "none", "{mode}");
         for key in [
             "OTEL_LOG_USER_PROMPTS",

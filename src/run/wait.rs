@@ -21,6 +21,7 @@ pub(super) enum Read {
     Demand,
     Events,
     Board,
+    Spend,
 }
 
 #[derive(Default)]
@@ -28,6 +29,8 @@ pub(super) struct Notices {
     lanes: BTreeMap<String, Reason>,
     failed: BTreeSet<Read>,
     unread: BTreeSet<String>,
+    // The reset position for which we already announced the hold.
+    held_since_reset: Option<u64>,
 }
 
 fn one_line(detail: impl Display) -> String {
@@ -50,11 +53,40 @@ impl Notices {
                     Read::Demand => "demand",
                     Read::Events => "events",
                     Read::Board => "board",
+                    Read::Spend => "spend",
                 };
                 tracing::info!("cm run: {name}: {}. Skipping starts", one_line(error));
             }
             Err(_) => {}
         }
+    }
+
+    pub(super) fn refresh_spend(&mut self, limit: Option<f64>) {
+        let Some(limit) = limit else {
+            self.held_since_reset = None;
+            self.failed.remove(&Read::Spend);
+            return;
+        };
+        let reading = crate::spend::current();
+        self.read(Read::Spend, &reading);
+        let Ok((reset, amount)) = reading else {
+            return;
+        };
+        if amount < limit {
+            self.held_since_reset = None;
+        } else if self.held_since_reset != Some(reset) {
+            self.held_since_reset = Some(reset);
+            // Keep the literal prefix while respecting the loop's log filter.
+            if tracing::enabled!(tracing::Level::INFO) {
+                eprintln!(
+                    "cm run: owner note: spent ${amount:.2} (limit ${limit:.2}). No new starts. Run cm spend to inspect and cm spend reset to resume."
+                );
+            }
+        }
+    }
+
+    pub(super) fn spend_held(&self) -> bool {
+        self.held_since_reset.is_some() || self.failed.contains(&Read::Spend)
     }
 
     pub(super) fn gauge<T, E: Display>(&mut self, account: Account<'_>, reading: &Result<T, E>) {

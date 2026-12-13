@@ -386,6 +386,7 @@ fn a_restart_keeps_the_deadline_and_observes_a_retry_worker_that_outlives_its_lo
     repositories::settings(&rig, &format!("\"a/x\" = {unavailable:?}"));
     let state = rig.basic(Vec::new());
     let mut events = state.events.clone();
+    events[0]["at"] = json!(rig.now - 2 * 86400);
     seed_failures(&rig, &mut events, 3);
     let retry = retry_file(&rig, "old-4");
     force_retry_at(&retry, 3, SystemTime::now() + Duration::from_secs(300));
@@ -399,7 +400,7 @@ fn a_restart_keeps_the_deadline_and_observes_a_retry_worker_that_outlives_its_lo
             // Another claimable card and capacity are available even while the retry clones.
             return (
                 200,
-                json!({"lanes":[lane("build", &["bug"], 1, 0)]}).to_string(),
+                json!({"lanes":[lane("build", &["bug", "waiting"], 2, 0)]}).to_string(),
             );
         }
         if req.path == EVENTS {
@@ -422,6 +423,7 @@ fn a_restart_keeps_the_deadline_and_observes_a_retry_worker_that_outlives_its_lo
     calls(&api, "/health", 1);
     let out = held.stop();
     assert!(requests(&api, "/starts").is_empty());
+    assert!(requests(&api, "/stalls").is_empty());
     assert!(
         text(&out)
             .1
@@ -459,6 +461,7 @@ esac
     calls(&api, "/health", 4);
     let out = second.stop();
     assert_eq!(requests(&api, "/starts").len(), 1);
+    assert!(requests(&api, "/stalls").is_empty());
     assert!(
         text(&out)
             .1
@@ -491,6 +494,50 @@ fn seed_failures(rig: &Rig, events: &mut Vec<Value>, count: u64) {
         log.set_times(fs::FileTimes::new().set_modified(completed))
             .unwrap();
     }
+}
+
+#[test]
+fn a_successful_retry_allows_stalls_only_on_the_next_pass() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("other", "codex-exec", "model-a", "high"),
+    ]);
+    let mut state = rig.basic(vec![
+        lane("Build", &["retry", "waiting"], 1, 1),
+        lane("other", &["work"], 1, 0),
+    ]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    seed_failures(&rig, &mut state.events, 3);
+    state.events.push(start_event(5, "build", rig.now));
+    force_retry_at(
+        &retry_file(&rig, "old-4"),
+        3,
+        SystemTime::now() + Duration::from_secs(300),
+    );
+    let retry = rig.path("logs/build/old-5.setup.json");
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/other/starts") {
+            // Build was already held, but the final refresh will see its success.
+            fs::write(&retry, r#"{"setup":"ready"}"#).unwrap();
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    calls(&api, "/asks", 1);
+    assert!(stderr.contains("setup failing (3 in a row)"), "{stderr}");
+    let mut pass = 0;
+    let mut stalls = Vec::new();
+    for req in api.requests() {
+        if req.path == DEMAND {
+            pass += 1;
+        } else if req.path.ends_with("/stalls") {
+            stalls.push((pass, req.json()["card"].clone()));
+        }
+    }
+    assert_eq!(stalls, [(2, json!("waiting"))], "{stderr}");
 }
 
 #[test]

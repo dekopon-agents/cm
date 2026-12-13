@@ -1,0 +1,500 @@
+//! Machine-local list prices and one immutable observation per harness execution.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, ErrorKind, IsTerminal, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::types::Usage;
+use crate::worktree::ClaimFile;
+use crate::{Ctx, Error, Id, setup, tokens};
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Price {
+    input: f64,
+    cached_input: f64,
+    cache_write: f64,
+    output: f64,
+}
+
+impl Price {
+    pub(crate) fn problems(&self, model: &str) -> Vec<String> {
+        [
+            ("input", self.input),
+            ("cached_input", self.cached_input),
+            ("cache_write", self.cache_write),
+            ("output", self.output),
+        ]
+        .into_iter()
+        .filter(|(_, rate)| !rate.is_finite() || *rate < 0.)
+        .map(|(field, _)| format!("prices.{model}.{field} must be finite and non-negative"))
+        .collect()
+    }
+
+    fn cost(self, usage: &Counts) -> Option<f64> {
+        let fresh = usage
+            .input_tokens
+            .checked_sub(usage.cached_input_tokens)?
+            .checked_sub(usage.cache_write_input_tokens)?;
+        let cost = (fresh as f64 * self.input
+            + usage.cached_input_tokens as f64 * self.cached_input
+            + usage.cache_write_input_tokens as f64 * self.cache_write
+            + usage.output_tokens as f64 * self.output)
+            / 1_000_000.;
+        cost.is_finite().then_some(cost)
+    }
+}
+
+/// Resolved with the command so changes to settings cannot reprice a running worker.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Kit {
+    pub(crate) harness: String,
+    pub(crate) model: String,
+    pub(crate) effort: String,
+    pub(crate) price: Option<Price>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Counts {
+    pub(crate) input_tokens: u64,
+    pub(crate) cached_input_tokens: u64,
+    #[serde(default)]
+    pub(crate) cache_write_input_tokens: u64,
+    pub(crate) output_tokens: u64,
+}
+
+pub(crate) enum Meter {
+    Codex(Counts),
+    Claude(Counts, Option<f64>),
+}
+
+impl Meter {
+    /// Preserve the API's inclusive input convention without losing cache writes locally.
+    pub(crate) fn api(&self) -> Option<Usage> {
+        let (counts, input_tokens) = match self {
+            Self::Codex(c) => (c, c.input_tokens),
+            Self::Claude(c, _) => (
+                c,
+                c.input_tokens
+                    .checked_add(c.cache_write_input_tokens)?
+                    .checked_add(c.cached_input_tokens)?,
+            ),
+        };
+        Some(Usage {
+            input_tokens,
+            cached_input_tokens: counts.cached_input_tokens,
+            output_tokens: counts.output_tokens,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Record {
+    epoch: Id,
+    card: String,
+    lane: Id,
+    launch: Id,
+    harness: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    ended_at: u64,
+    usage: Option<Counts>,
+    cost_usd: Option<f64>,
+}
+
+fn path() -> Result<PathBuf, Error> {
+    Ok(setup::state_root()?.join("spend.jsonl"))
+}
+
+pub(crate) fn reset(ctx: &Ctx) -> Result<(), Error> {
+    let input = io::stdin();
+    if !input.is_terminal() {
+        return Err(Error::SpendResetNeedsTerminal);
+    }
+    writeln!(
+        io::stderr(),
+        "Type reset and press Enter to clear the local spend counter across all epochs."
+    )
+    .map_err(|e| Error::io(Path::new("stderr"), e))?;
+    let mut answer = String::new();
+    input
+        .read_line(&mut answer)
+        .map_err(|e| Error::io(Path::new("stdin"), e))?;
+    if answer != "reset\n" {
+        return Err(Error::SpendResetCancelled);
+    }
+
+    // The append position orders simultaneous finishes even in the same second.
+    // Publish it atomically without moving the file under a running worker.
+    let path = path()?;
+    let offset = match fs::metadata(&path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) => return Err(Error::io(&path, e)),
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+    }
+    setup::write(&path.with_extension("reset"), &offset)?;
+    ctx.show(&serde_json::json!({"reset": true}), || {
+        "Local spend reset.".into()
+    })
+}
+
+pub(crate) fn record(
+    file: &ClaimFile,
+    kit: Option<Kit>,
+    command: &[String],
+    last: Option<Meter>,
+) -> Result<(), Error> {
+    let (usage, cost_usd) = match last {
+        Some(Meter::Claude(counts, cost)) => (Some(counts), cost),
+        Some(Meter::Codex(counts)) => {
+            let cost = kit
+                .as_ref()
+                .filter(|kit| kit.harness == "codex-exec")
+                .and_then(|kit| kit.price)
+                .and_then(|price| price.cost(&counts));
+            (Some(counts), cost)
+        }
+        None => (None, None),
+    };
+    let (harness, model, effort) = match kit {
+        Some(kit) => (Some(kit.harness), Some(kit.model), Some(kit.effort)),
+        None => {
+            let program = command
+                .first()
+                .and_then(|p| Path::new(p).file_name())
+                .map(|p| p.to_string_lossy().into_owned());
+            (program, None, None)
+        }
+    };
+    Record {
+        epoch: file.epoch.clone(),
+        card: file.card.clone(),
+        lane: file.lane.clone(),
+        launch: file.launch.clone(),
+        harness,
+        model,
+        effort,
+        ended_at: tokens::now(),
+        usage,
+        cost_usd,
+    }
+    .append(&path()?)
+}
+
+impl Record {
+    fn append(&self, path: &Path) -> Result<(), Error> {
+        // Serialize the whole line before appending so concurrent workers do not
+        // interleave individual JSON fields.
+        let mut line = serde_json::to_vec(self)
+            .map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
+        line.push(b'\n');
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(&line))
+            .map_err(|e| Error::io(path, e))
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Total {
+    runs: u64,
+    unknown: u64,
+    cost_usd: f64,
+}
+
+impl Total {
+    fn add(&mut self, cost: Option<f64>) {
+        self.runs += 1;
+        match cost {
+            Some(cost) => self.cost_usd += cost,
+            None => self.unknown += 1,
+        }
+    }
+
+    fn plain(&self, name: &str) -> String {
+        let unit = if self.runs == 1 { "run" } else { "runs" };
+        format!(
+            "{name}  ${:.2}  {} {unit}  {} unknown",
+            self.cost_usd, self.runs, self.unknown
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct Row {
+    name: Option<String>,
+    #[serde(flatten)]
+    total: Total,
+}
+
+type Groups = BTreeMap<Option<String>, Total>;
+
+fn ranked(groups: Groups) -> Vec<Row> {
+    let mut rows: Vec<_> = groups
+        .into_iter()
+        .map(|(name, total)| Row { name, total })
+        .collect();
+    rows.sort_by(|a, b| b.total.cost_usd.total_cmp(&a.total.cost_usd));
+    rows
+}
+
+#[derive(Serialize)]
+struct Report {
+    since: Option<u64>,
+    total: Total,
+    by_model: Vec<Row>,
+    by_lane: Vec<Row>,
+    by_card: Vec<Row>,
+}
+
+fn records(path: &Path, mut visit: impl FnMut(Record)) -> Result<u64, Error> {
+    let offset = setup::read::<u64>(&path.with_extension("reset"))?.map_or(0, |(_, n)| n);
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound && offset == 0 => return Ok(0),
+        Err(e) => return Err(Error::io(path, e)),
+    };
+    if offset != 0 {
+        let length = file.metadata().map_err(|e| Error::io(path, e))?.len();
+        if offset > length {
+            return Err(Error::SpendResetPastEnd {
+                path: path.to_owned(),
+                offset,
+                length,
+            });
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| Error::io(path, e))?;
+    }
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|e| Error::io(path, e))?;
+        visit(serde_json::from_str(&line).map_err(|e| {
+            let since = if offset == 0 { "" } else { " since reset" };
+            Error::Input(format!(
+                "{}: line {}{since}: {e}",
+                path.display(),
+                index + 1
+            ))
+        })?);
+    }
+    Ok(offset)
+}
+
+pub(crate) fn current() -> Result<(u64, f64), Error> {
+    let mut total = Total::default();
+    let offset = records(&path()?, |record| total.add(record.cost_usd))?;
+    Ok((offset, total.cost_usd))
+}
+
+impl Report {
+    fn read(path: &Path) -> Result<Self, Error> {
+        let mut since = None;
+        let mut total = Total::default();
+        let (mut models, mut lanes, mut cards) = (Groups::new(), Groups::new(), Groups::new());
+        records(path, |r| {
+            since = Some(r.ended_at.min(since.unwrap_or(r.ended_at)));
+            let card = format!("{}/{}", r.epoch, r.card).to_ascii_lowercase();
+            total.add(r.cost_usd);
+            models.entry(r.model).or_default().add(r.cost_usd);
+            lanes
+                .entry(Some(r.lane.as_str().to_ascii_lowercase()))
+                .or_default()
+                .add(r.cost_usd);
+            cards.entry(Some(card)).or_default().add(r.cost_usd);
+        })?;
+        Ok(Self {
+            since,
+            total,
+            by_model: ranked(models),
+            by_lane: ranked(lanes),
+            by_card: ranked(cards),
+        })
+    }
+
+    fn plain(&self) -> String {
+        let mut lines = vec![self.total.plain("Total")];
+        if let Some(since) = self.since {
+            lines.push(format!("Since {since} (Unix seconds)"));
+        }
+        for (heading, rows) in [
+            ("By model", &self.by_model),
+            ("By lane", &self.by_lane),
+            ("By card", &self.by_card),
+        ] {
+            lines.push(heading.to_owned());
+            for row in rows {
+                lines.push(row.total.plain(row.name.as_deref().unwrap_or("(unknown)")));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+pub(crate) fn show(ctx: &Ctx) -> Result<(), Error> {
+    let report = Report::read(&path()?)?;
+    ctx.show(&report, || report.plain())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_cost_is_known_but_impossible_cache_counts_are_not() {
+        let price = Price {
+            input: 2.,
+            cached_input: 0.,
+            cache_write: 3.,
+            output: 8.,
+        };
+        let mut counts = Counts {
+            input_tokens: 100,
+            cached_input_tokens: 100,
+            cache_write_input_tokens: 0,
+            output_tokens: 0,
+        };
+        assert_eq!(price.cost(&counts), Some(0.));
+        counts.cache_write_input_tokens = 1;
+        assert_eq!(price.cost(&counts), None);
+        counts.cache_write_input_tokens = 0;
+        counts.cached_input_tokens += 1;
+        assert_eq!(price.cost(&counts), None);
+    }
+
+    #[test]
+    fn codex_cache_writes_replace_the_input_rate() {
+        let price = Price {
+            input: 2.,
+            cached_input: 0.5,
+            cache_write: 3.,
+            output: 8.,
+        };
+        let mut counts = Counts {
+            input_tokens: 12_000_000,
+            cached_input_tokens: 4_000_000,
+            cache_write_input_tokens: 7_000_000,
+            output_tokens: 0,
+        };
+        assert_eq!(price.cost(&counts), Some(25.));
+        counts.input_tokens = 11_000_000;
+        assert_eq!(price.cost(&counts), Some(23.));
+        counts.cache_write_input_tokens = u64::MAX;
+        assert_eq!(price.cost(&counts), None);
+    }
+
+    #[test]
+    fn groups_fold_id_case_and_keep_the_same_card_in_different_epochs_separate() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("spend.jsonl");
+        for (epoch, lane, cost_usd) in [
+            ("demo", "a", None),
+            ("other", "A", Some(1.5)),
+            ("DEMO", "b", Some(2.)),
+        ] {
+            Record {
+                epoch: epoch.parse().unwrap(),
+                card: "item".into(),
+                lane: lane.parse().unwrap(),
+                launch: "repeated".parse().unwrap(),
+                harness: Some("tool".into()),
+                model: None,
+                effort: None,
+                ended_at: 10,
+                usage: None,
+                cost_usd,
+            }
+            .append(&path)
+            .unwrap();
+        }
+        let report = Report::read(&path).unwrap();
+        assert!(
+            report
+                .plain()
+                .contains("(unknown)  $3.50  3 runs  1 unknown")
+        );
+        assert_eq!(report.by_lane.len(), 2);
+        assert_eq!(report.by_lane[1].name.as_deref(), Some("a"));
+        assert_eq!(report.by_lane[1].total.runs, 2);
+        assert_eq!(report.by_lane[1].total.unknown, 1);
+        assert_eq!(report.by_card.len(), 2);
+        assert_eq!(report.by_card[0].name.as_deref(), Some("demo/item"));
+        assert_eq!(report.by_card[0].total.cost_usd, 2.);
+        assert_eq!(report.by_card[0].total.unknown, 1);
+    }
+
+    #[test]
+    fn interrupted_reset_leaves_the_previous_boundary_in_force() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("spend.jsonl");
+        let marker = path.with_extension("reset");
+        let record = r#"{"epoch":"demo","card":"one","lane":"a","launch":"first","ended_at":42,"cost_usd":1.25}"#;
+        let line = format!("{record}\n");
+        fs::write(&path, line.repeat(2)).unwrap();
+        setup::write(&marker, &line.len()).unwrap();
+        // An interrupted write before the atomic rename cannot advance the counter.
+        fs::write(
+            path.with_extension("part-unfinished"),
+            (2 * line.len()).to_string(),
+        )
+        .unwrap();
+        let report = Report::read(&path).unwrap();
+        assert_eq!(report.total.cost_usd, 1.25);
+        assert_eq!(report.by_card[0].total.runs, 1);
+        fs::write(&path, "").unwrap();
+        assert!(matches!(
+            Report::read(&path),
+            Err(Error::SpendResetPastEnd { .. })
+        ));
+    }
+
+    #[test]
+    fn simultaneous_finishes_of_the_same_launch_append_two_whole_records() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("spend.jsonl");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for cost in [1.25, 2.5] {
+                let barrier = &barrier;
+                let path = &path;
+                scope.spawn(move || {
+                    let record = Record {
+                        epoch: "demo".parse().unwrap(),
+                        card: "one".into(),
+                        lane: "test".parse().unwrap(),
+                        launch: "same".parse().unwrap(),
+                        harness: None,
+                        model: None,
+                        effort: None,
+                        ended_at: 77,
+                        usage: Some(Counts {
+                            input_tokens: 1,
+                            cached_input_tokens: 0,
+                            cache_write_input_tokens: 0,
+                            output_tokens: 1,
+                        }),
+                        cost_usd: Some(cost),
+                    };
+                    barrier.wait();
+                    record.append(path).unwrap();
+                });
+            }
+        });
+        let report = Report::read(&path).unwrap();
+        assert_eq!(report.since, Some(77));
+        assert_eq!(report.total.runs, 2);
+        assert_eq!(report.total.cost_usd, 3.75);
+        assert_eq!(report.by_card.len(), 1);
+        assert_eq!(report.by_card[0].total.runs, 2);
+    }
+}

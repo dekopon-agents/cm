@@ -1,6 +1,6 @@
 # cm
 
-`cm` is the command line of the cm API: every command is one call on a client generated at build
+`cm` is the command line of the cm API. It makes API calls through a client generated at build
 time from the API's OpenAPI document, vendored as [`openapi/cm-api.json`](openapi/cm-api.json), so
 a route the two sides disagree on does not compile, and an answer with a key the document does not
 give is an error naming it. `cm --help` lists the commands. The API's address is `CM_API`; tokens
@@ -67,12 +67,24 @@ origin and directories. Model lanes use either `codex-exec` or `claude-print`. F
 `adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
 on the origin's `main` grants direct commits for the claim's target repository.
 
+Add `--reload-from <checkout>` to give the loop its own clean, trusted checkout of cm.
+The loop and its workers run from copies under `target/cm-loop`. After each pass the loop
+fetches `origin/main`. If the fetched commit is a strict descendant of the running build,
+the loop fast-forwards the checkout, runs `cargo build --release --locked` and checks the
+release's reported commit. It then replaces itself with a copy of that release using the
+same arguments. Running workers finish on their original version.
+
+The loop needs Git, Cargo and a build whose `cm --version` shows a commit. A failed
+reload leaves the current version running. The loop logs the failure once and retries
+after later passes, even if the checkout already advanced. Without `--reload-from`
+the loop does no update checks.
+
 ```toml
 [run]
 ceiling = 6
 
 [harnesses]
-codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
+codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
 
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
@@ -148,21 +160,31 @@ If demand, events or the board cannot be read, the loop skips starts and logs th
 failed read once until it succeeds. It remembers the previous lane holds across
 these failures.
 
-Both modes file stalls after a day without an epoch write other than starts. They
-skip cards covered by pending or newly confirmed starts and lanes where the pass
-successfully filed a fault. An existing pause, a weekly hold or a failed board read
-still allows stalls. A newer card write or lease end delays that card's stall.
+After a day without an epoch write other than starts, both modes file at most one
+stall per lane per pass. They try cards in claimable order until a filing succeeds.
+They skip cards covered by pending or newly confirmed starts and lanes where the
+pass filed a fault. A newer card write or lease end delays that card's stall.
+The loop also skips lanes it holds this pass for a weekly account gauge or failed
+setups. An existing pause, an hourly ceiling or a failed board read still allows stalls
+unless the loop is holding all starts for spend.
 
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
-settings file. Use the account's weekly `resetsAt` from `codexbar` as `until`.
+settings file. Delete the entry to withdraw authorization for the next pass.
 
 ```toml
-push_through = [{ account = "codex", until = "2026-12-14T00:00:00Z" }]
+push_through = [
+  { account = "codex", until = "2026-12-14T00:00:00Z" },
+  { account = "claude:example", until = "2026-12-13T18:00:00-05:00" },
+]
 ```
 
-The reported reset must be within one hour of `until`. The earlier time ends the authorization,
-even during a pass. Delete the entry to withdraw authorization for the next pass. If the gauge
-supplies no reset, the loop holds starts at the ceiling.
+For `claude:<profile>`, set `until` to the RFC 3339 time when you want the exception to end.
+It allows starts only before that time, even during a pass. Claude's weekly reset plays no
+part, so a late cutoff carries the exception into the next week.
+
+For `codex`, use the weekly `resetsAt` from `codexbar` as `until`. The reported reset must be
+within one hour of `until`. The earlier time ends the authorization, even during a pass.
+If the gauge supplies no reset, Codex stays held at the ceiling.
 
 With `[repositories]`, the worker claims without a base commit, then clones the origin
 mapped to the claim's target repository. It uses the lane's origin if the repository is
@@ -222,6 +244,49 @@ counting unclaimed starts for the watchdog. At ten consecutive failures, the loo
 alert that `cm board` shows on the runner host, including failures before a claim. When the
 API has the history, the board also shows each lane's total setup releases.
 
+### Local spend
+
+`cm spend` totals known list prices in US dollars across all epochs on this machine
+since the last reset.
+It shows the number of runs and how many had unknown costs, then breaks those totals
+down by model, lane and card (epoch/card) in descending order of cost. Use
+`cm spend --json` for unrounded amounts. Neither command needs the API.
+
+Set `spend_limit_usd = 5000` under `[run]` in the runner settings to have
+`cm run --loop` hold new starts, including ship, at $5,000. The limit is optional
+and accepts any finite non-negative dollar amount. The loop checks before each
+new start. In-flight starts and workers finish, so the recorded total can go over
+the limit. Unknown costs do not count. If the history is unreadable, the loop
+holds starts until it can read it again. The loop skips stall filing during either hold.
+
+Run `cm spend reset` and type `reset` on a terminal to start counting from zero.
+The command saves the current byte position in `spend.reset` beside the history
+without erasing any records. Workers that finish later count toward the new total.
+The loop checks again on the next pass. The limit does not apply to `cm run --once`
+or manual `cm work`.
+
+When a harness ends, `cm work` appends one JSON line to `$XDG_STATE_HOME/cm/spend.jsonl`
+(default `~/.local/state/cm/spend.jsonl`). Each line records the end time in Unix
+seconds, epoch, card, lane, launch, harness, model, effort, last usage and `cost_usd`.
+Missing values are `null`. An explicit command supplies only the program name for
+the harness. A retry that runs the harness again adds another line. Resending a
+report adds none. If `cm work` is killed, the run can be missing.
+
+Claude supplies `total_cost_usd` alongside usage. Codex needs `exec --json` and a
+`[prices]` entry in the runner's `settings.toml` for the exact model name. These
+example rates are US dollars per million tokens.
+
+```toml
+[prices]
+"example-model" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
+```
+
+Codex includes cache hits and writes in its input count. cm subtracts both before
+applying the input rate and prices hits, writes and output at their own rates.
+If hits and writes together exceed input, or usage or a price is missing, the cost
+is unknown. Claude reports uncached input separately. The file keeps each harness's
+original input count. Changing prices affects future launches only.
+
 ### Traces
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to turn on OTLP
@@ -244,15 +309,21 @@ the card ID from the receipt or a `claim_closed` refusal. On another machine or 
 that record, pass `--launch <id>` alongside `--lane` and `--claim` to include the launch
 in the trace.
 
-The runner passes the same trace context and launch attributes to headless Claude Code
-and Codex. Claude receives the runner's OTLP settings and `OTEL_RESOURCE_ATTRIBUTES`.
-On machines with managed Claude settings, those settings take precedence over the
-collector cm passes. A manual `cm work` invocation lacks the loop's harness identity,
-so cm withholds the collector even when the command runs Claude.
+For each traced Codex or Claude Code launch, cm starts a temporary loopback relay
+and passes the worker the trace context of `cm.worker`. Only cm knows the runner's
+collector URL and headers. The relay accepts trace batches up to 4 MiB, replaces
+worker resources with the runner's resource attributes and launch labels, and keeps
+span attributes. It builds a fresh request with the runner's headers and follows
+no redirects. This also applies to `cm work` with a configured harness. An unknown
+command supplied explicitly receives no relay.
 
-Codex joins the trace at the collector only when its own `otel.trace_exporter` points
-there. Configure the headers and TLS settings for that destination in Codex. cm never
-reads Codex configuration or passes the runner's `OTEL_EXPORTER_OTLP_*` settings to Codex.
+Codex receives per-launch overrides for all three exporters and the header helper.
+cm checks the user config and selected profile for a gRPC trace exporter so the
+override matches its type. Other Codex launches use HTTP/JSON. User span labels
+remain alongside cm's labels. Claude Code receives the relay as its default OTLP
+endpoint so managed settings can select a different collector. Neither harness
+inherits the runner's exporter settings, even when tracing is disabled or invalid.
+cm does not edit either harness's configuration.
 
 When any `OTEL_*` variable is present, the runner turns off prompt logging and OTLP log
 export even if tracing is disabled or misconfigured. With none set, the harness arguments
