@@ -237,15 +237,21 @@ the card ID from the receipt or a `claim_closed` refusal. On another machine or 
 that record, pass `--launch <id>` alongside `--lane` and `--claim` to include the launch
 in the trace.
 
-The runner passes the same trace context and launch attributes to headless Claude Code
-and Codex. Claude receives the runner's OTLP settings and `OTEL_RESOURCE_ATTRIBUTES`.
-On machines with managed Claude settings, those settings take precedence over the
-collector cm passes. A manual `cm work` invocation lacks the loop's harness identity,
-so cm withholds the collector even when the command runs Claude.
+For each traced Codex or Claude Code launch, cm starts a temporary loopback relay
+and passes the worker the trace context of `cm.worker`. Only cm knows the runner's
+collector URL and headers. The relay accepts trace batches up to 4 MiB, replaces
+worker resources with the runner's resource attributes and launch labels, and keeps
+span attributes. It builds a fresh request with the runner's headers and follows
+no redirects. This also applies to `cm work` with a configured harness. An unknown
+command supplied explicitly receives no relay.
 
-Codex joins the trace at the collector only when its own `otel.trace_exporter` points
-there. Configure the headers and TLS settings for that destination in Codex. cm never
-reads Codex configuration or passes the runner's `OTEL_EXPORTER_OTLP_*` settings to Codex.
+Codex receives per-launch overrides for all three exporters and the header helper.
+cm checks the user config and selected profile for a gRPC trace exporter so the
+override matches its type. Other Codex launches use HTTP/JSON. User span labels
+remain alongside cm's labels. Claude Code receives the relay as its default OTLP
+endpoint so managed settings can select a different collector. Neither harness
+inherits the runner's exporter settings, even when tracing is disabled or invalid.
+cm does not edit either harness's configuration.
 
 When any `OTEL_*` variable is present, the runner turns off prompt logging and OTLP log
 export even if tracing is disabled or misconfigured. With none set, the harness arguments

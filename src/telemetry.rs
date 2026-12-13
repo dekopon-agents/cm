@@ -1,5 +1,8 @@
-//! Opt-in traces. Span attributes come from lifecycle identifiers and outcomes, never
-//! from packets, command lines, report bodies or error messages.
+//! Opt-in traces. cm's own spans contain lifecycle identifiers and outcomes,
+//! never packets, command lines, report bodies or error messages. Worker
+//! spans retain their original span attributes.
+
+mod relay;
 
 use std::env;
 use std::future::Future;
@@ -60,6 +63,8 @@ enum ConfigError {
     Protocol,
     Runtime(std::io::Error),
     HttpClient(reqwest::Error),
+    GrpcClient(tonic::transport::Error),
+    Listener(std::io::Error),
     Exporter(ExporterBuildError),
 }
 
@@ -76,6 +81,8 @@ impl std::fmt::Display for ConfigError {
             Self::Protocol => f.write_str("OTLP traces support grpc, http/protobuf and http/json"),
             Self::Runtime(error) => write!(f, "could not start the OTLP runtime: {error}"),
             Self::HttpClient(error) => write!(f, "could not build the OTLP HTTP client: {error}"),
+            Self::GrpcClient(error) => write!(f, "could not build the OTLP gRPC client: {error}"),
+            Self::Listener(error) => write!(f, "could not listen on loopback: {error}"),
             // The SDK may include the configured URL in a configuration error.
             Self::Exporter(ExporterBuildError::InvalidConfiguration(_)) => {
                 f.write_str("invalid OTLP exporter configuration")
@@ -178,21 +185,9 @@ impl Target {
             transport => {
                 // Keep the SDK's request timeout and bind both the trace and any
                 // configured headers to the collector the operator configured.
-                let timeout = [
-                    OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
-                    OTEL_EXPORTER_OTLP_TIMEOUT,
-                ]
-                .into_iter()
-                .find_map(|key| env::var(key).ok()?.parse().ok().map(Duration::from_millis))
-                .unwrap_or(OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT);
-                let client = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(ConfigError::HttpClient)?;
                 builder
                     .with_http()
-                    .with_http_client(client)
+                    .with_http_client(http_client()?)
                     .with_protocol(if transport == Transport::HttpJson {
                         Protocol::HttpJson
                     } else {
@@ -206,8 +201,28 @@ impl Target {
     }
 }
 
+fn timeout() -> Duration {
+    [
+        OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+        OTEL_EXPORTER_OTLP_TIMEOUT,
+    ]
+    .into_iter()
+    .find_map(|key| env::var(key).ok()?.parse().ok().map(Duration::from_millis))
+    .unwrap_or(OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT)
+}
+
+fn http_client() -> Result<reqwest::Client, ConfigError> {
+    reqwest::Client::builder()
+        .timeout(timeout())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(ConfigError::HttpClient)
+}
+
 struct Tracing {
     tracer: SdkTracer,
+    runtime: tokio::runtime::Handle,
+    target: Target,
 }
 
 struct Export {
@@ -243,7 +258,14 @@ fn tracing() -> Result<Option<(Tracing, Export)>, ConfigError> {
         }
     };
     let tracer = provider.tracer("cm");
-    Ok(Some((Tracing { tracer }, Export { runtime, provider })))
+    Ok(Some((
+        Tracing {
+            tracer,
+            runtime: runtime.handle().clone(),
+            target,
+        },
+        Export { runtime, provider },
+    )))
 }
 
 pub async fn run<T>(future: impl Future<Output = T>) -> T {
@@ -481,26 +503,29 @@ impl Span {
         result
     }
 
-    pub fn harness_child(&self, command: &mut Spec, args: &[String], launch: Launch<'_>) {
+    pub fn harness_child(
+        &self,
+        command: &mut Spec,
+        executable: Option<&str>,
+        args: &[String],
+        launch: Launch<'_>,
+    ) -> Option<relay::Relay> {
         command.env_remove(ACCOUNT);
-        // A logs-only configuration or a disabled/invalid trace exporter must
-        // still suppress prompt logging. Leave unconfigured invocations alone.
-        if !env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"OTEL_")) {
-            command.args(args);
-            return;
-        }
-        let claude = launch
-            .account
-            .is_some_and(|name| name.starts_with("claude:"));
-        // Only identified Claude workers may inherit the runner's collector.
-        if !claude {
-            command.env_remove("OTEL_TRACES_EXPORTER");
-            for (key, _) in env::vars_os() {
-                if key.as_encoded_bytes().starts_with(b"OTEL_EXPORTER_OTLP_") {
+        // Strip all runner exporter settings even if tracing failed to start.
+        let mut configured = false;
+        for (key, _) in env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"OTEL_") {
+                configured = true;
+                if key.as_encoded_bytes().starts_with(b"OTEL_EXPORTER_") {
                     command.env_remove(key);
                 }
             }
         }
+        if !configured {
+            command.args(args);
+            return None;
+        }
+        command.env_remove("OTEL_TRACES_EXPORTER");
         command
             .env("OTEL_LOGS_EXPORTER", "none")
             .env("OTEL_METRICS_EXPORTER", "none")
@@ -510,21 +535,46 @@ impl Span {
             .env("OTEL_LOG_TOOL_CONTENT", "0")
             .env("OTEL_LOG_RAW_API_BODIES", "0")
             .env("ENABLE_BETA_TRACING_DETAILED", "0");
+        // Configured harnesses can be wrappers. For an explicit command
+        // without an account, recognize only the harness executable itself.
+        let harness = launch.account.or(executable);
+        let codex = harness == Some("codex");
+        let claude = harness.is_some_and(|name| name == "claude" || name.starts_with("claude:"));
+        let mut relay = None;
         if let Some(context) = &self.0
-            && launch.account.is_some()
+            && let Some(tracing) = context.get::<Tracing>()
+            && (codex || claude)
         {
             inject(context, command);
-            command.env(RESOURCE_ATTRIBUTES, launch.resource_attributes());
-            if claude {
+            let attributes = launch.resource_attributes();
+            command.env(RESOURCE_ATTRIBUTES, &attributes);
+            let input = if codex {
+                relay::codex_input(args)
+            } else {
+                relay::Input::Http
+            };
+            match relay::Relay::start(tracing, &attributes, input) {
+                Ok(listener) => relay = Some(listener),
+                Err(error) => eprintln!("cm: worker traces disabled: {error}"),
+            }
+        }
+        if claude {
+            if let Some(listener) = &relay {
+                // Let managed Claude settings override the common endpoint. A
+                // trace-specific endpoint here would shadow a managed common one.
                 command
+                    .env("OTEL_EXPORTER_OTLP_ENDPOINT", listener.origin())
+                    .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
                     .env("OTEL_TRACES_EXPORTER", "otlp")
                     .env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
                     .env("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1");
+            } else {
+                command.env("OTEL_TRACES_EXPORTER", "none");
             }
         }
-        if launch.account != Some("codex") {
+        if !codex {
             command.args(args);
-            return;
+            return relay;
         }
         // Keep options ahead of the stdin prompt or an explicit end of options.
         let offset = args
@@ -532,15 +582,24 @@ impl Span {
             .position(|arg| matches!(arg.as_str(), "-" | "--"));
         let (before, after) = args.split_at(offset.unwrap_or(args.len()));
         command.args(before);
-        if self.0.is_some() {
+        if let Some(listener) = &relay {
+            command.args(["-c", &listener.codex_exporter()]);
             let attributes = toml::Value::Table(toml::Table::from_iter(
                 launch
                     .fields()
                     .map(|(key, value)| (key.into(), value.into())),
             ));
             command.args(["-c", &format!("otel.span_attributes={attributes}")]);
+        } else {
+            command.args(["-c", "otel.trace_exporter=\"none\""]);
         }
+        // Codex rejects an empty helper command. Supply an empty header map
+        // without running the configured helper, even when tracing is off.
         command.args([
+            "-c",
+            "otel.headers_helper=\"echo {}\"",
+            "-c",
+            "otel.headers_helper_refresh_interval_ms=60000",
             "-c",
             "otel.exporter=\"none\"",
             "-c",
@@ -549,6 +608,7 @@ impl Span {
             "otel.log_user_prompt=false",
         ]);
         command.args(after);
+        relay
     }
 }
 

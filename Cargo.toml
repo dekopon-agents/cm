@@ -19,12 +19,17 @@ ed25519-dalek = { version = "=3.0.0", features = ["pem"] }
 flate2 = "=1.1.11"
 getrandom = "=0.4.4"
 http = "=1.6.0"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
 libc = "=0.2.191"
 opentelemetry = { version = "=0.33.1", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["trace", "grpc-tonic", "http-json", "http-proto", "gzip-http", "gzip-tonic", "reqwest-client", "reqwest-rustls", "tls-aws-lc", "tls-roots"] }
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["trace", "gen-tonic", "with-serde"] }
 opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["trace", "experimental_trace_batch_span_processor_with_async_runtime", "rt-tokio"] }
 percent-encoding = "=2.3.2"
 progenitor-client = "=0.17.1"
+prost = "=0.14.6"
 reqwest = { version = "=0.13.5", default-features = false, features = ["json", "query", "rustls"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"
@@ -32,15 +37,16 @@ sha2 = "=0.11.3"
 tar = "=0.4.46"
 tempfile = "=3.27.0"
 time = { version = "=0.3.55", features = ["parsing"] }
-tokio = { version = "=1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "process", "signal", "sync", "io-util"] }
+tokio = { version = "=1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "process", "signal", "sync", "io-util", "net"] }
 toml = "=1.2.3"
+tonic = { version = "=0.14.10", default-features = false, features = ["channel", "tls-aws-lc", "tls-native-roots"] }
+tonic-prost = "=0.14.10"
+tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "=0.3.22", default-features = false, features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
 h2 = "=0.4.21"
-opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["trace", "gen-tonic-messages"] }
-prost = "=0.14.6"
 rustix = { version = "=1.1.6", features = ["fs"] }
 
 [build-dependencies]

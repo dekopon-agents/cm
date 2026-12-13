@@ -50,10 +50,11 @@ pub fn ran(
     if let Some(profile) = profile {
         command.env("CLAUDE_CONFIG_DIR", profile);
     }
-    match args {
-        [exec, options @ ..]
-            if exec == "exec" && Path::new(program).file_name().is_some_and(|p| p == "codex") =>
-        {
+    let executable = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str());
+    let options = match args {
+        [exec, options @ ..] if exec == "exec" && executable == Some("codex") => {
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
             if !options_only().any(|arg| {
@@ -68,12 +69,11 @@ pub fn ran(
                     command.args(["--output-schema", SCHEMA]);
                 }
             }
-            trace.harness_child(&mut command, options, launch);
+            options
         }
-        _ => {
-            trace.harness_child(&mut command, args, launch);
-        }
-    }
+        _ => args,
+    };
+    let relay = trace.harness_child(&mut command, executable, options, launch);
     let mut child = command.current_dir(dir).supervised(program)?;
     if let Some(mut stdin) = child.take_stdin() {
         std::thread::spawn(move || {
@@ -129,6 +129,7 @@ pub fn ran(
             }
         }
     })?;
+    drop(relay);
     if !cut {
         last = usage(&line).or(last);
     }
