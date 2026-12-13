@@ -251,7 +251,7 @@ pub async fn run<T>(future: impl Future<Output = T>) -> T {
         Ok(Some(tracing)) => tracing,
         Ok(None) => return future.await,
         Err(error) => {
-            eprintln!("cm: OTLP traces disabled: {error}");
+            crate::run::logging::diagnostic!("cm: OTLP traces disabled: {error}");
             return future.await;
         }
     };
@@ -273,8 +273,8 @@ pub async fn run<T>(future: impl Future<Output = T>) -> T {
     .await
     {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => eprintln!("cm: OTLP shutdown: {error}"),
-        Err(error) => eprintln!("cm: OTLP shutdown task: {error}"),
+        Ok(Err(error)) => crate::run::logging::diagnostic!("cm: OTLP shutdown: {error}"),
+        Err(error) => crate::run::logging::diagnostic!("cm: OTLP shutdown task: {error}"),
     }
     result
 }

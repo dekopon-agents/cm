@@ -4,6 +4,7 @@
 mod forge;
 mod gauge;
 mod history;
+pub(crate) mod logging;
 mod repeat;
 mod reviews;
 mod setup;
@@ -15,6 +16,8 @@ pub(crate) use repeat::{WorkerPlan, manual, read_lanes};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use tracing::Instrument;
 
 use crate::Ctx;
 use crate::api::{self, types};
@@ -59,8 +62,11 @@ pub struct RunArgs {
     #[arg(long)]
     once: bool,
     /// Repeat passes until interrupted. Read each account's weekly usage gauge before starts.
+    ///
+    /// Logs to stderr at info by default. Use RUST_LOG=cm=debug cm run --loop … for
+    /// API timings, demand, gauges and why pending starts or capacity prevented a launch.
     #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
-    loop_mode: bool,
+    pub(crate) loop_mode: bool,
     /// Seconds between pass starts.
     #[arg(long, requires = "loop", value_parser = clap::value_parser!(u64).range(1..))]
     every: Option<u64>,
@@ -93,6 +99,7 @@ pub struct RunArgs {
 pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     if args.loop_mode {
+        tracing::Span::current().record("epoch", epoch.as_str());
         let (Some(every), Some(key), Some(lanes), Some(settings)) =
             (args.every, args.key, args.lanes, args.settings)
         else {
@@ -170,7 +177,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mode: Mode<'_>) -> Result<(), Error> {
 async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Result<(), Error> {
     let mut failed: Vec<&str> = Vec::new();
     let mut fail = |duty: &'static str, error: Error| {
-        eprintln!("cm run: {duty}: {error}");
+        logging::diagnostic!("cm run: {duty}: {error}");
         trace.error(DUTY_FAILED);
         failed.push(duty);
     };
@@ -179,6 +186,19 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
     let result = read.await;
     if let Mode::Loop(pass) = &mut mode {
         pass.read(trace, wait::Read::Demand, &result);
+        if let Ok(demand) = &result {
+            tracing::debug!(lanes = demand.lanes.len(), "demand read");
+            for row in &demand.lanes {
+                tracing::debug!(
+                    lane = row.lane,
+                    capacity_left = row.capacity_left,
+                    claimable = row.claimable.len(),
+                    starts_pending = row.starts_pending,
+                    starts_unclaimed = row.starts_unclaimed,
+                    "lane demand"
+                );
+            }
+        }
     }
     let demand = match result {
         Ok(demand) => Some(demand),
@@ -213,6 +233,9 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
             let result = read.await;
             if let Mode::Loop(pass) = &mut mode {
                 pass.read(trace, wait::Read::Events, &result);
+                if let Ok(events) = &result {
+                    tracing::debug!(count = events.entries.len(), "events read");
+                }
             }
             result.map_err(|e| e.to_string())
         }
@@ -414,7 +437,12 @@ fn starts(
 
 /// One lane's or one card's call: a refusal about that one is printed and the duty goes on to
 /// the next; one about the whole epoch fails the duty. Its answer, if it had one.
-fn alone<T>(what: &str, sent: Result<T, Error>) -> Result<Option<T>, Error> {
+fn alone<T>(
+    lane: &str,
+    card: Option<&str>,
+    what: &str,
+    sent: Result<T, Error>,
+) -> Result<Option<T>, Error> {
     use types::ProblemPlainCode as Code;
     let whole = |problem: &types::Problem| {
         let codes = [
@@ -428,7 +456,11 @@ fn alone<T>(what: &str, sent: Result<T, Error>) -> Result<Option<T>, Error> {
     match sent {
         Ok(answer) => Ok(Some(answer)),
         Err(Error::Refused(problem)) if !whole(&problem) => {
-            eprintln!("cm run: {what}: refused {problem}");
+            logging::diagnostic!(
+                lane = lane,
+                card = card,
+                "cm run: {what}: refused {problem}"
+            );
             Ok(None)
         }
         Err(error) => Err(error),
@@ -461,6 +493,13 @@ fn last_fault<'a>(events: &'a [types::Logged], lane: &str) -> Option<(usize, &'a
             }
             _ => None,
         })
+}
+
+fn filed_bug(written: &types::Written) -> Option<&str> {
+    match &written.receipt {
+        types::Receipt::Filed(receipt) => Some(&receipt.bug),
+        _ => None,
+    }
 }
 
 /// Duty 3, from the events alone: after the lane's newest fault, its starts newest first. A
@@ -517,15 +556,20 @@ async fn faults(
         let body = types::Reason {
             reason: fault.reason.clone(),
         };
-        let sent = call!(
-            with(epoch, "run")?,
-            report_fault,
-            epoch.as_str(),
-            lane,
-            &body
-        );
-        if let Some(written) = alone(&format!("the fault on {lane}"), sent)? {
+        let sent = async {
+            call!(
+                with(epoch, "run")?,
+                report_fault,
+                epoch.as_str(),
+                lane,
+                &body
+            )
+        }
+        .instrument(tracing::info_span!("fault", lane))
+        .await;
+        if let Some(written) = alone(lane, None, &format!("the fault on {lane}"), sent)? {
             fault.status = FaultStatus::Filed;
+            tracing::info!(lane, bug = filed_bug(&written), "fault filed");
             ctx.answer(&written)?;
         }
     }
@@ -571,10 +615,14 @@ async fn stalls(
             if in_flight.contains(card.as_str()) {
                 continue;
             }
+            let stall = tracing::info_span!("stall", lane = lane.lane, card);
             let mut since = newest;
             if held.iter().any(|h| same(h, card)) {
-                let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card);
-                let Some(view) = alone(&format!("the card {card}"), view)? else {
+                let view = async { call!(with(epoch, "read")?, get_card, epoch.as_str(), card) }
+                    .instrument(stall.clone())
+                    .await;
+                let Some(view) = alone(&lane.lane, Some(card), &format!("the card {card}"), view)?
+                else {
                     continue;
                 };
                 let wrote = view
@@ -597,14 +645,29 @@ async fn stalls(
                     stamp(since)
                 ),
             };
-            let sent = call!(
-                with(epoch, "run")?,
-                report_stall,
-                epoch.as_str(),
+            let sent = async {
+                call!(
+                    with(epoch, "run")?,
+                    report_stall,
+                    epoch.as_str(),
+                    &lane.lane,
+                    &body
+                )
+            }
+            .instrument(stall)
+            .await;
+            if let Some(written) = alone(
                 &lane.lane,
-                &body
-            );
-            if let Some(written) = alone(&format!("the stall of {card}"), sent)? {
+                Some(card),
+                &format!("the stall of {card}"),
+                sent,
+            )? {
+                tracing::info!(
+                    lane = lane.lane,
+                    card,
+                    bug = filed_bug(&written),
+                    "stall filed"
+                );
                 ctx.answer(&written)?;
             }
         }

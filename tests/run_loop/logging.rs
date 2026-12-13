@@ -1,0 +1,351 @@
+use super::*;
+
+pub(super) fn has<'a>(log: &'a str, fields: &[&str]) -> &'a str {
+    log.lines()
+        .find(|line| fields.iter().all(|field| line.contains(field)))
+        .unwrap_or_else(|| panic!("missing {fields:?} from:\n{log}"))
+}
+
+#[test]
+fn two_passes_explain_launches_holds_and_unused_capacity() {
+    for filter in [None, Some("cm=debug")] {
+        let rig = Rig::new();
+        rig.profiles(&[("review", "second")]);
+        rig.lane_table(
+            &[
+                ("build", "codex-exec", "model-a", "high"),
+                ("review", "claude-print", "model-b", "low"),
+                ("full", "codex-exec", "model-a", "high"),
+            ],
+            &[],
+        );
+        rig.settings(
+            &[
+                default_harnesses(),
+                rig.lane_settings("build", ""),
+                rig.lane_settings("review", "profile = 'second'"),
+                rig.lane_settings("full", ""),
+                rig.lane_settings("hourly", "ceiling = 1"),
+            ]
+            .concat(),
+        );
+        fs::write(rig.path("home/gauge-claude:second.json"), "[]").unwrap();
+        let mut api = rig.basic(vec![
+            lane("build", &["run-me"], 1, 0),
+            lane("review", &["waiting"], 1, 0),
+            lane("full", &["later"], 0, 0),
+            lane("hourly", &["next"], 1, 0),
+            lane("pending", &["already"], 1, 1),
+        ]);
+        let at = rig.now - 100;
+        wasted_start(&mut api.events, "hourly", at, 1);
+        let api = api.serve();
+        let mut command = rig.cmd(&api);
+        if let Some(filter) = filter {
+            command.env("RUST_LOG", filter);
+        }
+        let runner = rig.run_with(command, "1");
+        let claims = calls(&api, "/claims", 1);
+        calls(&api, "/asks", 1);
+        calls(&api, "/health", 2);
+        let (stdout, log) = text(&runner.stop());
+        assert!(
+            log.lines().all(|line| line.contains(r#"epoch="demo""#)),
+            "{log}"
+        );
+        let claim = claims[0].json();
+        let launch = claim["launch"].as_str().unwrap();
+        let worker = has(
+            &log,
+            &[
+                " INFO ",
+                "worker launched",
+                r#"lane="build""#,
+                r#"card="run-me""#,
+                r#"account="codex""#,
+                &format!("launch={launch}"),
+                &format!(r#"log_path="logs/build/{launch}.log""#),
+            ],
+        );
+        let pid = worker
+            .split_once("pid=")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert!(pid.parse::<u32>().unwrap() > 0);
+        assert_eq!(stdout.lines().count(), 1);
+        assert!(stdout.starts_with(&format!(
+            "lane=build launch={launch} card=run-me profile=- clone="
+        )));
+        has(
+            &log,
+            &[" INFO ", "token renewed", r#"lane="build""#, "expires_at="],
+        );
+        assert_eq!(log.matches("token renewed").count(), 4, "{log}");
+        has(&log, &[" INFO ", "pass ended", "duration_ms="]);
+        assert_eq!(
+            log.matches("pass ended").count(),
+            log.matches(PASS_LINE).count()
+        );
+        assert_eq!(log.matches(" held (").count(), 2, "{log}");
+        has(
+            &log,
+            &[
+                " INFO ",
+                r#"lane="hourly""#,
+                &format!(
+                    "cm run: hourly held (hourly ceiling 1 for wasted starts, frees by {})",
+                    gauges::stamp(at + 3600)
+                ),
+            ],
+        );
+        has(
+            &log,
+            &[
+                " INFO ",
+                r#"lane="review""#,
+                r#"account="claude:second""#,
+                "cm run: review held (claude:second weekly gauge: weekly gauge unread:",
+            ],
+        );
+        if filter.is_none() {
+            assert!(
+                !log.contains(" DEBUG ") && !log.contains("API call"),
+                "{log}"
+            );
+            continue;
+        }
+        has(
+            &log,
+            &[
+                " DEBUG ",
+                "API call",
+                "method=GET",
+                "/v1/epochs/{epoch}/demand",
+                "status=200",
+                "duration_ms=",
+            ],
+        );
+        has(
+            &log,
+            &[
+                " DEBUG ",
+                "API call",
+                "method=POST",
+                "/lanes/{lane}/starts",
+                "status=200",
+                launch,
+            ],
+        );
+        has(&log, &[" DEBUG ", "demand read", "lanes=5"]);
+        has(&log, &[" DEBUG ", "events read", "count=4"]);
+        has(
+            &log,
+            &[
+                " DEBUG ",
+                "lane demand",
+                r#"lane="full""#,
+                "claimable=1",
+                "capacity_left=0",
+            ],
+        );
+        has(&log, &[" DEBUG ", "no room", r#"lane="full""#]);
+        has(
+            &log,
+            &[" DEBUG ", "starts already pending", r#"lane="pending""#],
+        );
+        has(
+            &log,
+            &[
+                " DEBUG ",
+                "weekly gauge read",
+                "account=codex",
+                "used_percent=0",
+            ],
+        );
+        has(
+            &log,
+            &[
+                " DEBUG ",
+                "weekly gauge read",
+                "account=claude:second",
+                "unread=true",
+            ],
+        );
+    }
+}
+
+#[test]
+fn trace_leaves_the_packet_and_harness_output_in_the_launch_log() {
+    let rig = Rig::new();
+    rig.settings(&format!(
+        "[harnesses]\ncodex-exec = ['harness', 'private-prompt']\n{}",
+        rig.lane_settings("build", "")
+    ));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+cat
+echo 'private-card-body' >&2
+echo "$1"
+printf '{"ask":"finished"}' > .cm/result.json
+"#,
+    );
+    let api = rig.basic(vec![lane("build", &["run-me"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let mut answer = claimed(req, &api.base);
+            answer["packet"] = json!("private-packet\n");
+            return (200, answer.to_string());
+        }
+        api.answer(req)
+    });
+    let mut command = rig.cmd(&api);
+    command.env("RUST_LOG", "trace");
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/asks", 1);
+    let (stdout, log) = text(&runner.stop());
+    has(&log, &[" DEBUG ", "API call"]);
+    let claim = requests(&api, "/claims")[0].json();
+    let launch = claim["launch"].as_str().unwrap();
+    let worker = fs::read_to_string(rig.path(&format!("logs/build/{launch}.log"))).unwrap();
+    for marker in ["private-packet", "private-card-body", "private-prompt"] {
+        assert!(worker.contains(marker), "{worker}");
+        assert!(!log.contains(marker) && !stdout.contains(marker));
+    }
+    assert!(!worker.contains("API call"));
+    assert!(!log.contains("Bearer ") && !log.contains("authorization:"));
+}
+
+#[test]
+fn module_filters_keep_the_resolved_epoch_and_failed_status() {
+    for env in [false, true] {
+        let rig = Rig::new();
+        let api = rig.basic(vec![]);
+        let api = StandIn::start(move |req, _| {
+            if req.path == DEMAND {
+                return (503, problem("store", "try later"));
+            }
+            api.answer(req)
+        });
+        let mut command = rig.without_epoch(&api, Path::new(env!("CARGO_BIN_EXE_cm")));
+        command
+            .env("RUST_LOG", "cm::api=debug")
+            .env_remove("CM_EPOCH");
+        if env {
+            command.env("CM_EPOCH", "demo");
+        } else {
+            command.env("XDG_CONFIG_HOME", rig.path("config"));
+            create(&rig.path("config/cm"));
+            fs::write(rig.path("config/cm/config.toml"), "epoch = 'demo'").unwrap();
+        }
+        let runner = rig.run_with(command, "60");
+        calls(&api, "/health", 1);
+        let log = text(&runner.stop()).1;
+        has(
+            &log,
+            &[
+                " DEBUG ",
+                r#"epoch="demo""#,
+                "API call",
+                "status=503",
+                "duration_ms=",
+            ],
+        );
+        assert_eq!(log.lines().count(), 2, "{log}");
+    }
+}
+
+#[test]
+fn once_and_work_ignore_rust_log() {
+    let run = |trace| {
+        let rig = Rig::new();
+        let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+        let invoke = |args: &[&str]| {
+            let mut command = rig.cmd(&api);
+            if trace {
+                command.env("RUST_LOG", "trace");
+            }
+            let out = command.args(args).output().unwrap();
+            assert!(out.status.success(), "{:?}", text(&out));
+            (out.stdout, out.stderr)
+        };
+        let once = invoke(&["run", "--once", "--no-ship"]);
+        let work = invoke(&[
+            "work",
+            "--lane",
+            "build",
+            "--card",
+            "card-1",
+            "--launch",
+            "launch-1",
+            "--worktree",
+            "work",
+            "--",
+            "harness",
+            "model-a",
+            "high",
+        ]);
+        (once, work)
+    };
+    assert_eq!(run(false), run(true));
+}
+
+#[test]
+fn help_and_readme_show_the_loop_filter() {
+    let out = Command::new(env!("CARGO_BIN_EXE_cm"))
+        .args(["run", "--help"])
+        .output()
+        .unwrap();
+    let example = "RUST_LOG=cm=debug cm run --loop …";
+    assert!(text(&out).0.contains(example), "{:?}", text(&out));
+    assert!(include_str!("../../README.md").contains(example));
+}
+
+#[test]
+fn multiline_diagnostics_stay_on_one_line_and_off_silences_shared_errors() {
+    for level in ["info", "off"] {
+        let rig = Rig::new();
+        let api = rig.basic(vec![lane("build", &["first"], 1, 0)]);
+        let api = StandIn::start(move |req, _| {
+            if req.path == "/health" || req.path.ends_with("/starts") {
+                return (
+                    409,
+                    problem("nothing_claimable", "changed\r\nwhile starting"),
+                );
+            }
+            api.answer(req)
+        });
+        let mut command = rig.cmd(&api);
+        command.env("RUST_LOG", level);
+        let runner = rig.run_with(command, "60");
+        calls(&api, "/health", 1);
+        let log = text(&runner.stop()).1;
+        if level == "off" {
+            assert!(log.is_empty(), "{log}");
+        } else {
+            has(
+                &log,
+                &[
+                    " INFO ",
+                    "cm run: starts:",
+                    "changed",
+                    "while starting",
+                    r#"card="first""#,
+                ],
+            );
+            has(
+                &log,
+                &[" INFO ", "cm run: copy:", "changed", "while starting"],
+            );
+            assert!(
+                !log.contains('\r') && log.lines().all(|line| line.contains(" INFO ")),
+                "{log}"
+            );
+            assert!(!log.contains("worker launched"));
+        }
+    }
+}

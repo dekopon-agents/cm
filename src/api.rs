@@ -217,7 +217,7 @@ where
         match attempt()?.await {
             Err(error) if error.retried() && start.elapsed() + wait < patience => {
                 on_retry();
-                eprintln!("{error}; sending again in {}s", wait.as_secs());
+                crate::run::logging::diagnostic!("{error}; sending again in {}s", wait.as_secs());
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(60));
             }

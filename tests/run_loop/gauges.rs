@@ -1206,8 +1206,7 @@ esac
         "{stderr}"
     );
     assert!(stderr.contains("first start refused"), "{stderr}");
-    let failures: Vec<_> = stderr
-        .lines()
+    let failures: Vec<_> = run_lines(&stderr)
         .filter(|line| line.contains("Skipping starts"))
         .collect();
     assert_eq!(failures.len(), 3, "{stderr}");
