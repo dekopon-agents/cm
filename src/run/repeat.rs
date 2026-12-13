@@ -90,15 +90,16 @@ pub(super) async fn run(
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
         tracing::info!("cm run: pass at {}", stamp(tokens::now()));
-        if let Err(error) =
-            tokens::read_key(key).and_then(|key| tokens::renew(&key, epoch, 6 * 3600))
-        {
+        let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
+        // Even an unreadable table must not prevent renewal of existing tokens.
+        let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
+        if let Err(error) = renew(key, epoch, rows) {
             tracing::info!("cm run: renewal: {error}");
         }
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
-        let config = Config::read(lanes, settings);
+        let config = table.and_then(|table| Config::read(table, settings));
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
@@ -154,6 +155,39 @@ pub(super) async fn run(
     Ok(())
 }
 
+fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
+    let key = tokens::read_key(key)?;
+    tokens::renew(&key, epoch, 6 * 3600)?;
+    let dir = tokens::folder(epoch)?;
+    // A person row takes precedence even if it follows a model or script with the same ID.
+    let mut excluded = BTreeSet::from(["owner", "mac", "admin"].map(String::from));
+    for row in rows {
+        if let types::LaneRow::PersonLane(row) = row {
+            excluded.insert(row.lane.name.to_ascii_lowercase());
+        }
+    }
+    for row in rows {
+        let name = match row {
+            types::LaneRow::ModelLane(row) => row.lane.name.as_str(),
+            types::LaneRow::ScriptLane(row) if same(&row.lane.name, SHIP) => SHIP,
+            _ => continue,
+        };
+        if excluded.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
+        let grant = tokens::Grant::Work {
+            epoch: epoch.clone(),
+            lane: name.parse().map_err(Error::Input)?,
+        };
+        let path = dir.join(format!("{name}.jwt"));
+        if !path.try_exists().map_err(|e| Error::io(&path, e))? {
+            tokens::mint(&key, epoch, &grant, name, tokens::RENEWED)?;
+            tracing::info!(lane = name, "work token minted");
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
@@ -175,8 +209,7 @@ struct Config {
 }
 
 impl Config {
-    fn read(lanes: &Path, settings: &Path) -> Result<Self, Error> {
-        let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")))?;
+    fn read(table: crate::lanes::Lanes, settings: &Path) -> Result<Self, Error> {
         let runner =
             read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")))?;
         let invalid = |error| Error::Input(format!("settings: {}: {error}", settings.display()));

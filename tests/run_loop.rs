@@ -1731,9 +1731,103 @@ fn both_files_are_reread_for_the_next_pass() {
 }
 
 #[test]
+fn the_first_pass_mints_work_for_models_and_ship_before_the_worker_claims() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let rig = Rig::new();
+    rig.lane_table(
+        &[
+            ("new", "codex-exec", "model-a", "high"),
+            ("idle", "codex-exec", "model-b", "low"),
+            ("OwNeR", "codex-exec", "model-b", "low"),
+            ("MaC", "codex-exec", "model-b", "low"),
+            ("AdMiN", "codex-exec", "model-b", "low"),
+            ("shared", "codex-exec", "model-b", "low"),
+        ],
+        &[],
+    );
+    rig.settings(&(default_harnesses() + &rig.lane_settings("new", "")));
+    let mut table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    for (name, worker) in [
+        ("ship", "script"),
+        ("other", "script"),
+        ("human", "person"),
+        ("Shared", "person"),
+    ] {
+        table.push_str(&format!(
+            r#"
+[[lanes]]
+worker = "{worker}"
+kit = false
+lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = false }}
+"#
+        ));
+        if worker == "script" {
+            table.push_str("limits = { capacity = 1, lease = 3600, attempts = 3 }\n");
+        }
+    }
+    fs::write(rig.path("lanes.toml"), &table).unwrap();
+    let api = rig.basic(vec![lane("new", &["card-1"], 1, 0)]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, DEMAND, 1);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let dir = rig.path("tokens/demo");
+    for name in ["new", "idle", "ship"] {
+        let path = dir.join(format!("{name}.jwt"));
+        assert!(path.is_file(), "missing {name} token at first demand");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let token = fs::read_to_string(path).unwrap();
+        let body = URL_SAFE_NO_PAD
+            .decode(token.split('.').nth(1).unwrap())
+            .unwrap();
+        let claims: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(claims["scope"], "work");
+        assert_eq!(claims["epoch"], "demo");
+        assert_eq!(claims["lane"], name);
+        assert_eq!(claims["sub"], name);
+        assert!((rig.now + 86_400..=now + 86_400).contains(&claims["exp"].as_u64().unwrap()));
+    }
+    for name in ["OwNeR", "MaC", "AdMiN", "human", "shared", "other"] {
+        assert!(!dir.join(format!("{name}.jwt")).exists(), "{name}");
+    }
+    calls(&api, "/asks", 1);
+    runner.stop();
+    assert_eq!(requests(&api, DEMAND).len(), 1);
+    let claims = requests(&api, "/new/claims");
+    assert_eq!(claims.len(), 1);
+    let token = fs::read_to_string(dir.join("new.jwt")).unwrap();
+    assert!(claims[0].header("authorization") == Some(&format!("Bearer {token}")));
+    rig.assert_worker(&claims[0], "new", "card-1", "model-a high", "none");
+
+    // On restart the ship script now shares its ID with a person.
+    let existing = fs::metadata(dir.join("new.jwt")).unwrap().ino();
+    fs::remove_file(dir.join("idle.jwt")).unwrap();
+    fs::remove_file(dir.join("ship.jwt")).unwrap();
+    fs::write(rig.path("lanes.toml"), table.replace("human", "SHIP")).unwrap();
+    let api = rig.basic(vec![]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, DEMAND, 1);
+    runner.stop();
+    assert!(dir.join("idle.jwt").is_file());
+    assert!(!dir.join("ship.jwt").exists());
+    assert_eq!(fs::metadata(dir.join("new.jwt")).unwrap().ino(), existing);
+}
+
+#[test]
 fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
     for admin in [false, true] {
         let rig = Rig::new();
+        rig.lane_table(
+            &[
+                ("build", "codex-exec", "model-a", "high"),
+                ("idle", "codex-exec", "model-b", "low"),
+            ],
+            &[],
+        );
         for (scope, lifetime) in [("run", "330m"), ("read", "7h")] {
             let out = cm(
                 "http://127.0.0.1:1",
@@ -1785,6 +1879,7 @@ fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
         let runner = rig.run(&api, "60");
         calls(&api, "/asks", 1);
         let stderr = text(&runner.stop()).1;
+        assert_eq!(rig.path("tokens/demo/idle.jwt").is_file(), !admin);
         let mut lines = run_lines(&stderr);
         pass_time(lines.next().unwrap());
         if admin {
