@@ -11,6 +11,7 @@ use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::Instrument;
 
+use super::cleanup;
 use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::history::{self, Budget, Targets};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
@@ -220,6 +221,68 @@ impl Pass<'_> {
     fn refresh_starts(&mut self, lane: &str) -> Starts {
         self.refresh_outcomes();
         self.setups.starts(self.history, lane, self.began)
+    }
+
+    pub(super) async fn clean(&mut self, epoch: &Id, events: &types::Events) {
+        let Ok(config) = self.config else {
+            return;
+        };
+        // A launch must identify exactly one claim, even across a restore.
+        let mut claims = BTreeMap::new();
+        for row in &events.entries {
+            if let Some(types::EventView::ClaimEvent(claim)) = &row.event {
+                claims
+                    .entry(claim.launch.to_ascii_lowercase())
+                    .and_modify(|row| *row = None)
+                    .or_insert(Some((claim, &row.receipt)));
+            }
+        }
+        for (claim, receipt) in claims.into_values().flatten() {
+            let Some(types::Receipt::ClaimedCard(receipt)) = receipt else {
+                continue;
+            };
+            let Some(lane) = config.runner.lane(&claim.lane) else {
+                continue;
+            };
+            let (Some(root), Some(logs)) = (lane.worktrees(), lane.logs.as_deref()) else {
+                continue;
+            };
+            if logs.as_os_str().is_empty() {
+                continue;
+            }
+            let launch: Id = match claim.launch.parse() {
+                Ok(id) => id,
+                Err(error) => {
+                    tracing::info!("cm run: cleanup: {error}");
+                    continue;
+                }
+            };
+            let dir = root.join(launch.as_str());
+            match cleanup::target(&dir) {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::info!(%launch, "cm run: cleanup: {error}");
+                    continue;
+                }
+            }
+            if self.interrupted().await {
+                break;
+            }
+            if let Err(error) = cleanup::clean(
+                epoch,
+                &events.lineage,
+                &dir,
+                logs,
+                &launch,
+                &claim.lane,
+                receipt,
+            )
+            .await
+            {
+                tracing::info!(%launch, "cm run: cleanup: {error}");
+            }
+        }
     }
 
     pub(super) async fn work(
@@ -1451,9 +1514,7 @@ fn detach(
         .map_err(|e| Error::io(&log_path, e))?;
     // The worker inherits the lock on its log until it exits. A new loop
     // process can tell whether the worker is still setting up after a restart.
-    if let Err(error) = log.try_lock() {
-        tracing::info!("cm run: cannot track setup worker {launch}: {error}");
-    }
+    cleanup::track(&mut command, &log, launch);
     let stderr = log.try_clone().map_err(|e| Error::io(&log_path, e))?;
     command.env(RUN_WORKER_LAUNCH, launch.as_str());
     telemetry::runner_child(

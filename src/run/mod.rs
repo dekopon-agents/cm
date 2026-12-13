@@ -1,6 +1,7 @@
 //! One pass of starts, faults, stalls and the daily copy. A one-off pass prints
 //! counts and optionally works the ship lane. The loop launches workers.
 
+pub(crate) mod cleanup;
 mod forge;
 mod gauge;
 mod history;
@@ -291,6 +292,9 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
     }
     if let Err(error) = copy(ctx, epoch).await {
         fail("copy", error);
+    }
+    if let (Mode::Loop(pass), Ok(events)) = (&mut mode, &events) {
+        pass.clean(epoch, events).await;
     }
     if let Mode::Once {
         checkout, no_ship, ..

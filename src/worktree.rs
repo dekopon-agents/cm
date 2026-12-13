@@ -1410,6 +1410,19 @@ fn builds_inside(dir: &Path) -> Result<Vec<String>, String> {
     Ok(inside)
 }
 
+pub(crate) fn no_builds(dir: &Path) -> Result<(), Error> {
+    match builds_inside(dir) {
+        Ok(pids) if pids.is_empty() => Ok(()),
+        Ok(pids) => Err(Error::Input(format!(
+            "cargo or rustc runs inside the worktree: {}",
+            pids.join(" ")
+        ))),
+        Err(why) => Err(Error::Input(format!(
+            "could not tell whether a build runs there: {why}"
+        ))),
+    }
+}
+
 /// What the gate before one path's delete answers.
 #[derive(Debug, PartialEq, Eq)]
 enum Reap {
@@ -1437,17 +1450,8 @@ fn may_reap(dir: &Path, file: &ClaimFile, path: &str, clock: &impl Fn() -> u64) 
     if let Err(why) = reapable(dir, path) {
         return Reap::Skip(why.to_string());
     }
-    match builds_inside(dir) {
-        Ok(pids) if pids.is_empty() => {}
-        Ok(pids) => {
-            return Reap::Stop(format!(
-                "cargo or rustc runs inside the worktree: {}",
-                pids.join(" ")
-            ));
-        }
-        Err(why) => {
-            return Reap::Stop(format!("could not tell whether a build runs there: {why}"));
-        }
+    if let Err(error) = no_builds(dir) {
+        return Reap::Stop(error.to_string());
     }
     if file.lease_until.is_some_and(|end| end <= clock()) {
         return Reap::Stop("the claim's lease has ended by this machine's clock".to_owned());

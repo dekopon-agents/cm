@@ -2254,6 +2254,11 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     }
     let Taken { merge_tip, .. } = taken;
     let file = ClaimFile::held(dir, launch.id())?;
+    let build = if matches!(mode, Take::LoopWorker) {
+        run::cleanup::Build::capture(dir, &file, worker.setup_status.as_deref())
+    } else {
+        None
+    };
     let lease_until = file.lease_until;
     let kind = file.card_kind;
     let note = worker.start_note.zip(claim.card).filter(|(_, card)| {
@@ -2286,7 +2291,11 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             &held,
             dir,
             kind,
-            ran,
+            ran.inspect(|_| {
+                if let Some(build) = build {
+                    build.finished(dir);
+                }
+            }),
             &trace,
             merge_tip.as_ref(),
         ))

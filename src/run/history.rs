@@ -294,7 +294,7 @@ impl History {
     }
 }
 
-async fn standing(epoch: &Id, card: &str) -> Result<types::CardView, Error> {
+pub(super) async fn standing(epoch: &Id, card: &str) -> Result<types::CardView, Error> {
     call!(with(epoch, "read")?, get_card, epoch.as_str(), card)
 }
 

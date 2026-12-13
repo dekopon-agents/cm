@@ -196,6 +196,13 @@ releases each retry as ambiguous until someone moves the stale clone out of `wor
 The release reason names both launches. Ctrl-C lets an in-flight start finish through its
 API retries and launches its worker if confirmed. Workers already launched finish independently.
 
+After each pass the loop checks for shipped or cancelled cards. For each finished
+worker it removes only the top-level `target/` the worker left, provided Git ignores
+it, it holds no tracked files and no build is running there. The worker records the
+clone and build directory in `<logs>/<launch>.build.json`. The loop needs that record,
+the original unlocked log and a matching claim, including after a restart. It leaves
+manual and older unrecorded clones alone. Commits, pending edits and logs stay in place.
+
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
 pass to two, then four, up to ten minutes.
