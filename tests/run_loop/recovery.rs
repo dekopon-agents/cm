@@ -55,8 +55,18 @@ fn retry_retains_work_after_origin_fails_during_setup() {
 }
 
 #[test]
-fn retry_retains_work_after_an_unfinished_merge_blocks_setup() {
+fn retry_keeps_only_commits_after_an_unfinished_merge() {
     recover("merge");
+}
+
+#[test]
+fn retry_keeps_only_commits_after_a_conflicting_merge() {
+    recover("merge-conflict");
+}
+
+#[test]
+fn retry_refuses_a_merge_during_a_bisect() {
+    recover("merge-bisect");
 }
 
 #[test]
@@ -73,7 +83,7 @@ fn recover(scenario: &str) {
     let rig = Rig::new();
     let generations: &[u64] = match scenario {
         "tree" | "crlf" | "split" | "after-add" | "clean" | "off-branch" | "conflict"
-        | "hidden" | "racy" => &[1, 2],
+        | "hidden" | "racy" | "merge" | "merge-conflict" | "merge-bisect" => &[1, 2],
         "latest" => &[1, 2, 3, 4],
         "restore" => &[1, 2, 1, 2, 3],
         "restore-partial" => &[1, 2, 3, 2, 3, 4],
@@ -162,15 +172,31 @@ if [ "$launch" = "$(cat "$HOME/launch-1")" ]; then
         git update-index --assume-unchanged source
         echo hidden > source
         ;;
-    esac
-    if [ "$RECOVERY_SCENARIO" = merge ]; then
-        git checkout -qb side
+    merge|merge-conflict|merge-bisect)
+        git rev-parse HEAD > "$HOME/tip"
+        git checkout -qb side HEAD^
         echo side > side
         git add side
+        if [ "$RECOVERY_SCENARIO" = merge-conflict ]; then
+            echo conflicting > private-commit
+            git add private-commit
+        fi
         git commit -qm 'Side commit'
         git checkout -q -
-        git merge --no-ff --no-commit side
-    fi
+        if [ "$RECOVERY_SCENARIO" = merge-bisect ]; then git bisect start; fi
+        if [ "$RECOVERY_SCENARIO" = merge-conflict ]; then
+            git merge --no-commit side || test "$?" = 1
+            test -n "$(git ls-files -u)"
+        else
+            git merge --no-commit side
+        fi
+        cp .git/index "$HOME/index"
+        cp private-commit "$HOME/private-commit"
+        echo edited > source
+        echo "$launch" > pending
+        kill -KILL "$$"
+        ;;
+    esac
     if [ "$RECOVERY_SCENARIO" = racy ]; then
         # Keep both mtimes equal, far enough back that a fresh index copy is newer.
         git config core.trustctime false
@@ -202,9 +228,7 @@ printf '{"ask":"Retry reached its harness"}' > .cm/result.json
 "#,
     );
     let home = rig.path("home");
-    let trees = rig.path("trees/build");
     let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
-    let case = scenario.to_owned();
     let released = Cell::new(0);
     let api = StandIn::start(move |req, _| {
         let starts = api.starts.borrow().get("build").map_or(0, BTreeSet::len);
@@ -226,10 +250,6 @@ printf '{"ask":"Retry reached its harness"}' > .cm/result.json
             return (status, body.to_string());
         }
         if req.path.ends_with("/release") {
-            if case == "merge" && req.path.ends_with("/claim-attempt-2/release") {
-                let launch = fs::read_to_string(home.join("launch-1")).unwrap();
-                sh(&trees.join(launch), &["merge", "--abort"]);
-            }
             released.set(released.get() + 1);
         }
         if req.path.ends_with("/release") || req.path.ends_with("/asks") {
@@ -324,12 +344,15 @@ fi
         }
         return;
     }
-    if matches!(scenario, "conflict" | "hidden") {
+    if matches!(scenario, "conflict" | "hidden" | "merge-bisect") {
         assert!(result.path.ends_with(&release), "{}", response);
-        let expected = if scenario == "conflict" {
-            "a conflict is not resolved in source"
-        } else {
-            "Git is told not to look at source"
+        if scenario == "merge-bisect" {
+            assert!(old.join(".git/MERGE_HEAD").exists());
+        }
+        let expected = match scenario {
+            "conflict" => "a conflict is not resolved in source",
+            "hidden" => "Git is told not to look at source",
+            _ => "BISECT_LOG says a Git operation is in progress",
         };
         assert!(
             response["reason"].as_str().unwrap().contains(expected),
@@ -339,15 +362,58 @@ fi
         assert!(!new.join(".cm/claim.json").exists());
         return;
     }
-    if matches!(scenario, "clean" | "off-branch") {
+    if matches!(
+        scenario,
+        "clean" | "off-branch" | "merge" | "merge-conflict"
+    ) {
         assert!(result.path.ends_with(&ask), "{}", response);
         assert_eq!(sh(&new, &["branch", "--show-current"]), BRANCH);
-        assert_eq!(
-            sh(&new, &["rev-parse", "HEAD"]),
-            sh(&old, &["rev-parse", BRANCH])
-        );
+        let tip = sh(&new, &["rev-parse", "HEAD"]);
+        assert_eq!(tip, sh(&old, &["rev-parse", BRANCH]));
         assert!(!new.join("pending").exists());
-        assert_eq!(old.join("pending").exists(), scenario == "off-branch");
+        if matches!(scenario, "clean" | "off-branch") {
+            assert_eq!(old.join("pending").exists(), scenario == "off-branch");
+            return;
+        }
+        assert_eq!(
+            tip,
+            fs::read_to_string(rig.path("home/tip")).unwrap().trim()
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("private-commit")).unwrap(),
+            "private\n"
+        );
+        assert!(!new.join(".git/MERGE_HEAD").exists());
+        assert!(sh(&new, &["status", "--porcelain"]).is_empty());
+
+        assert_eq!(
+            sh(&old, &["rev-parse", "MERGE_HEAD"]),
+            sh(&old, &["rev-parse", "side"])
+        );
+        for (path, saved) in [
+            (".git/index", "index"),
+            ("private-commit", "private-commit"),
+        ] {
+            assert_eq!(
+                fs::read(old.join(path)).unwrap(),
+                fs::read(rig.path(&format!("home/{saved}"))).unwrap()
+            );
+        }
+        assert_eq!(fs::read_to_string(old.join("side")).unwrap(), "side\n");
+        assert_eq!(fs::read_to_string(old.join("source")).unwrap(), "edited\n");
+        assert_eq!(
+            fs::read_to_string(old.join("pending")).unwrap().trim(),
+            launch(1)
+        );
+
+        let log = fs::read_to_string(rig.path(&format!("logs/build/{}.log", launch(2)))).unwrap();
+        let notices: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("unfinished merge"))
+            .collect();
+        assert_eq!(notices.len(), 1, "{log}");
+        assert!(notices[0].contains(old.to_str().unwrap()), "{log}");
+        assert!(notices[0].contains("uncommitted"), "{log}");
         return;
     }
     if scenario == "split" {
@@ -471,16 +537,12 @@ fi
             assert_eq!(reports.len(), 1);
             let body = reports[0].json();
             let reason = body["reason"].as_str().unwrap();
-            if scenario == "origin" {
-                assert!(reason.contains("test origin unavailable"), "{reason}");
-                assert_eq!(sh(&middle, &["show", "HEAD:private-commit"]), "private");
-                assert_eq!(
-                    fs::read_to_string(middle.join("pending")).unwrap().trim(),
-                    launch(1)
-                );
-            } else {
-                assert!(reason.contains("Git operation is in progress"), "{reason}");
-            }
+            assert!(reason.contains("test origin unavailable"), "{reason}");
+            assert_eq!(sh(&middle, &["show", "HEAD:private-commit"]), "private");
+            assert_eq!(
+                fs::read_to_string(middle.join("pending")).unwrap().trim(),
+                launch(1)
+            );
         }
     }
     assert!(result.path.ends_with(&ask), "{}", response);

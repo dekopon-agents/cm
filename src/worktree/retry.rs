@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use super::{ClaimFile, INDEX_ENTRIES, check_index, no_operation};
+use super::{ClaimFile, INDEX_ENTRIES, MergeState, OperationCheck, check_index, check_operations};
 use crate::api::types::{CardKind, Target};
 use crate::error::Error;
 use crate::git::{self, Oid};
@@ -166,7 +166,12 @@ fn capture(dir: &Path, old: &Path, branch: &str, scratch: &Path) -> Result<Snaps
     if git::git(old, &["branch", "--show-current"])? != branch {
         return Ok(Snapshot::Commits(tip));
     }
-    no_operation(old)?;
+    if let MergeState::InProgress = check_operations(old, OperationCheck::Retry)? {
+        eprintln!(
+            "cm: keeping only branch commits, leaving the unfinished merge and all uncommitted changes in {old:?}"
+        );
+        return Ok(Snapshot::Commits(tip));
+    }
 
     let index = copy_index(&git_dir, scratch)?;
     snapshot.env("GIT_INDEX_FILE", &index);
