@@ -171,9 +171,10 @@ and during API read outages. On restart it uses API start history and local setu
 to recover the streak. It keeps the saved retry deadline or calculates it from the last
 failure if no deadline was saved.
 
-The loop makes its final setup hold check for each card before drawing a launch ID.
-Once the card passes that check, its start is in flight. A third failure recorded later
-holds the next card on that lane.
+After client setup, the loop checks the setup hold and weekly gauge authorization again
+immediately before sending a start for the first time. The start is then in flight.
+A third failure recorded later holds the next start on that lane. The loop still retries
+the same launch if it gets no answer.
 
 The runner registers its log directories under `$XDG_STATE_HOME/cm` (default
 `~/.local/state/cm`). Both run modes check the setup records alongside those logs before
