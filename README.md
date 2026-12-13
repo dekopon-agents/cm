@@ -8,13 +8,50 @@ are minted locally from an Ed25519 key (`cm key new`, `cm token mint`, `cm token
 on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`. `cm upgrade` puts
 the release the API asks for in place of this binary, after checking its sha256 file.
 
+The epoch comes from `--epoch`, then `CM_EPOCH`, then `epoch` in the user's
+`~/.config/cm/config.toml` (or `$XDG_CONFIG_HOME/cm/config.toml`). Worktree reports use
+the epoch recorded with the claim when `--epoch` is omitted.
+
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
 `main` merges through a merge queue.
+
+## Manual work
+
+`cm work --lane <name>` starts a launch with the lane's work token and claims its head. Use a
+runner lane table and settings file. Place them beside `config.toml` as `lanes.toml` and
+`settings.toml`, set `lanes` and `settings` paths in `config.toml`, or pass `--lanes` and
+`--settings`. Relative config paths start at the config directory.
+
+The worktree defaults to `<worktrees>/<launch>`. For a missing folder, including one named by
+`--worktree`, cm clones the lane's origin unless `[repositories]` is present. With that table,
+cm claims first and selects the origin by repository as described below. Manual clones
+reject inline credentials even without the table.
+An adopting lane requires a matching direct grant on fetched `origin/main` before its work
+harness starts. Before a new named manual launch and after a named manual claim is refused
+as unclaimable, cm uses the run token to check demand. If the lane serves another card first,
+cm names both cards. To retry a recorded launch, use the command printed when cm began
+recording the start.
+
+A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
+the command, including on `--launch <id>` without a command, it resolves the harness and
+account from the current files. It checks that account's weekly gauge and `push_through`
+once, just before the first start or claim request. API retries reuse that decision.
+
+To supply your own command, use `--launch <id> -- <command>` with a recorded launch.
+This also works on a lane without a kit. cm skips the gauge and leaves
+`CLAUDE_CONFIG_DIR` as you set it. If a claim supplies no base and cm needs to create a
+branch, it starts that branch at the fetched tip of `origin/main`.
+
+Harnesses read the packet from stdin.
+For a `codex exec` command without an explicit last-message option, cm sets
+`--output-last-message .cm/result.json` and supplies `.cm/result.schema.json` if the command
+does not already specify a schema. An explicit last-message option or a wrapper can continue
+to arrange for the result to appear in `.cm/result.json`.
 
 ## Runner
 
 `cm run --once` prints model lane start counts, files faults and stalls, and checks the daily
-copy. Add `--checkout <dir>` to work the ship lane.
+copy. Add `--worktree <dir>` to work the ship lane. `--checkout` is an alias.
 
 Start the runner with
 `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.

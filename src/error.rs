@@ -1,8 +1,10 @@
 //! Every way a command fails. A token never appears in one.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use crate::api::types::Problem;
+use crate::id::Id;
 
 pub(crate) const DIRECT_GRANT: &str = ".cm-direct.toml";
 
@@ -21,7 +23,10 @@ pub enum Error {
     /// The API refused the call's token: a renewed token may be answered otherwise.
     Token(Problem),
     /// The API refused this `cm` as too old.
-    Upgrade { min: String, sentence: String },
+    Upgrade {
+        min: String,
+        sentence: String,
+    },
     /// The API answered 5xx: it may not have seen the call.
     Unavailable(String),
     /// No answer at all: the connection failed or was lost.
@@ -37,11 +42,46 @@ pub enum Error {
         why: String,
     },
     /// A Git or `gh` command failed.
-    Tool { command: String, why: String },
+    Tool {
+        command: String,
+        why: String,
+    },
     /// A file could not be read or written.
-    Io { path: String, why: std::io::Error },
+    Io {
+        path: String,
+        why: std::io::Error,
+    },
     /// What the command was given does not hold.
     Input(String),
+    MissingEpoch,
+    EpochEnvironment(String),
+    MissingConfigDirectory,
+    Config {
+        path: PathBuf,
+        why: Box<toml::de::Error>,
+    },
+    LaneHead {
+        lane: Id,
+        requested: Id,
+        head: String,
+    },
+    UnknownWorkerLane(Id),
+    WorkerCommandNeedsLaunch,
+    WorkerWithoutKit(Id),
+    WorkerSettings {
+        lane: Id,
+        problems: Vec<String>,
+    },
+    WorkerStartHeld {
+        lane: Id,
+        account: String,
+    },
+    DirectPull {
+        repository: String,
+        pull: u64,
+    },
+    DirectSetup(Vec<Error>),
+    WorktreeNeedsDirect,
     /// The destination's main does not grant direct commits for the work card.
     DirectGrant {
         repository: String,
@@ -64,7 +104,10 @@ pub enum Error {
     /// A report never reached the API and was kept in `.cm/unsent.json`.
     Unsent(String),
     /// A named answer acquired a claim for another card.
-    AnswerClaimMismatch { expected: String, claimed: String },
+    AnswerClaimMismatch {
+        expected: String,
+        claimed: String,
+    },
     /// An answer stopped after claiming, and the release did not confirm it was given back.
     AnswerRelease {
         stopped: Box<Error>,
@@ -93,6 +136,19 @@ impl Error {
             | Self::Tool { .. }
             | Self::Io { .. }
             | Self::Input(_)
+            | Self::MissingEpoch
+            | Self::EpochEnvironment(_)
+            | Self::MissingConfigDirectory
+            | Self::Config { .. }
+            | Self::LaneHead { .. }
+            | Self::UnknownWorkerLane(_)
+            | Self::WorkerCommandNeedsLaunch
+            | Self::WorkerWithoutKit(_)
+            | Self::WorkerSettings { .. }
+            | Self::WorkerStartHeld { .. }
+            | Self::DirectPull { .. }
+            | Self::DirectSetup(_)
+            | Self::WorktreeNeedsDirect
             | Self::DirectGrant { .. }
             | Self::CloneSetup { .. }
             | Self::BaseOriginMismatch { .. }
@@ -131,6 +187,57 @@ impl fmt::Display for Error {
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
             Self::Input(why) => f.write_str(why),
+            Self::MissingEpoch => {
+                f.write_str("--epoch, CM_EPOCH or an epoch in the user's cm config is needed")
+            }
+            Self::EpochEnvironment(why) => write!(f, "CM_EPOCH: {why}"),
+            Self::MissingConfigDirectory => {
+                f.write_str("XDG_CONFIG_HOME or HOME is needed to find the user's cm config")
+            }
+            Self::Config { path, why } => write!(f, "{}: {}", path.display(), why.message()),
+            Self::LaneHead {
+                lane,
+                requested,
+                head,
+            } => {
+                write!(
+                    f,
+                    "requested card {requested}, but lane {lane} serves {head} first"
+                )
+            }
+            Self::UnknownWorkerLane(lane) => write!(f, "no row for lane {lane} in the lane table"),
+            Self::WorkerCommandNeedsLaunch => {
+                f.write_str("a given command needs --launch <id> for a recorded launch")
+            }
+            Self::WorkerWithoutKit(lane) => write!(
+                f,
+                "lane {lane} has no kit. Use a recorded launch with --launch <id> -- <command>"
+            ),
+            Self::WorkerSettings { lane, problems } => {
+                write!(f, "settings for lane {lane}: {}", problems.join(", "))
+            }
+            Self::WorkerStartHeld { lane, account } => {
+                write!(
+                    f,
+                    "cannot start lane {lane}: {account} is held by the weekly gauge"
+                )
+            }
+            Self::DirectPull { repository, pull } => {
+                write!(
+                    f,
+                    "{repository} pull request #{pull} requires branch work, but this claim needs direct commits"
+                )
+            }
+            Self::DirectSetup(problems) => f.write_str(
+                &problems
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(". "),
+            ),
+            Self::WorktreeNeedsDirect => f.write_str(
+                "this launch has a branch checkout, but this request requires direct commits",
+            ),
             Self::DirectGrant { repository, why } => {
                 write!(
                     f,

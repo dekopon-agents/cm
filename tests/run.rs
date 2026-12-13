@@ -524,7 +524,7 @@ fn ship_with(
     let out = run(
         world,
         &standin.url,
-        &["--checkout", world.checkout.to_str().unwrap()],
+        &["--worktree", world.checkout.to_str().unwrap()],
     );
     let requests = standin.requests();
     let report = requests
@@ -1928,7 +1928,7 @@ fn a_second_pass_makes_no_second_copy_and_files_no_second_fault() {
         let (stdout, err) = text(&out);
         assert!(out.status.success(), "{err}");
         assert!(
-            stdout.contains("no --checkout: the pass works no script lane"),
+            stdout.contains("no --worktree: the pass works no script lane"),
             "{stdout}"
         );
     }
@@ -2026,7 +2026,7 @@ fn with_no_checkout_no_script_card_is_claimed() {
     let (standin, _) = serve(Api::ship(&w.r, &[]), &w.path("tokens"));
     let out = run(&w, &standin.url, &[]);
     assert!(out.status.success(), "{:?}", text(&out));
-    assert!(text(&out).0.contains("no --checkout"));
+    assert!(text(&out).0.contains("no --worktree"));
     assert!(
         !standin
             .requests()
