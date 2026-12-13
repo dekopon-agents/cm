@@ -8,6 +8,11 @@ fn retry_keeps_the_exact_working_tree_and_leaves_the_source_alone() {
 }
 
 #[test]
+fn retry_preserves_crlf_when_text_auto_needs_the_staged_blob() {
+    recover("crlf");
+}
+
+#[test]
 fn retry_keeps_an_untracked_file_moved_as_soon_as_add_finishes() {
     recover("after-add");
 }
@@ -62,7 +67,9 @@ fn retry_refuses_ambiguous_source_launches_after_a_partial_restore() {
 fn recover(scenario: &str) {
     let rig = Rig::new();
     let generations: &[u64] = match scenario {
-        "tree" | "after-add" | "clean" | "off-branch" | "conflict" | "hidden" | "racy" => &[1, 2],
+        "tree" | "crlf" | "after-add" | "clean" | "off-branch" | "conflict" | "hidden" | "racy" => {
+            &[1, 2]
+        }
         "latest" => &[1, 2, 3, 4],
         "restore" => &[1, 2, 1, 2, 3],
         "restore-partial" => &[1, 2, 3, 2, 3, 4],
@@ -96,9 +103,20 @@ if [ "$launch" = "$(cat "$HOME/launch-1")" ]; then
         echo cached > cached
         echo original > staged
         git add edit cached staged
+    elif [ "$RECOVERY_SCENARIO" = crlf ]; then
+        printf 'original\r\n' > edit
+        git add edit
+        echo '* text=auto' > .gitattributes
+        git add .gitattributes
     fi
     git commit -qm 'Private commit'
     case "$RECOVERY_SCENARIO" in
+    crlf)
+        printf 'staged\r\n' > edit
+        git add edit
+        printf 'working copy\r\n' > edit
+        exit 1
+        ;;
     tree)
         echo edited > edit
         echo untracked > pending
@@ -314,6 +332,15 @@ fi
         );
         assert!(!new.join("pending").exists());
         assert_eq!(old.join("pending").exists(), scenario == "off-branch");
+        return;
+    }
+    if scenario == "crlf" {
+        assert!(result.path.ends_with(&ask), "{}", result.body);
+        assert_eq!(
+            sh(&new, &["rev-parse", "HEAD:edit"]),
+            sh(&old, &["hash-object", "--no-filters", "edit"])
+        );
+        assert_eq!(fs::read(new.join("edit")).unwrap(), b"working copy\r\n");
         return;
     }
     if scenario == "tree" {

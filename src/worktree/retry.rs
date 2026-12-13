@@ -211,6 +211,9 @@ fn stage(dir: &Path, old: &Path, scratch: &Path) -> Result<PathBuf, Error> {
         git::command(old)?
             .env("GIT_INDEX_FILE", &index)
             .env("GIT_OBJECT_DIRECTORY", dir.join(".git/objects"))
+            // text=auto consults the staged blob before normalizing CRLF.
+            // Only add can borrow objects, relative to its -C directory.
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", ".git/objects")
             .args([
                 "-c",
                 "core.splitIndex=false",
