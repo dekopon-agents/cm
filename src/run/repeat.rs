@@ -12,7 +12,7 @@ use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
-use super::history::{self, Budget};
+use super::history::{self, Budget, Targets};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
 use super::wait::{Notices, Read};
 use super::{DEFAULT_CEILING, DemandTime, LaneFault, Mode, SHIP, last_fault, reviews, stamp};
@@ -63,6 +63,7 @@ pub(super) async fn run(
     let mut setups = SetupLanes::default();
     let mut history = History::open(epoch)?;
     let mut notices = Notices::default();
+    let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
@@ -105,6 +106,7 @@ pub(super) async fn run(
         let pass = Pass {
             config: config.as_ref(),
             notices: &mut notices,
+            targets: &mut targets,
             interrupt: &mut interrupt,
             setups: &mut setups,
             history: &mut history,
@@ -124,6 +126,7 @@ pub(super) async fn run(
 pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
+    targets: &'a mut Targets,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
     history: &'a mut History,
@@ -158,7 +161,7 @@ impl Config {
 
 struct PlannedLane<'a, 'c> {
     row: &'a types::LaneDemand,
-    cards: &'a [String],
+    cards: Vec<&'a str>,
     ready: Ready<'c>,
     budget: Budget,
 }
@@ -202,6 +205,7 @@ impl Pass<'_> {
         if self.interrupted().await {
             return Ok(());
         }
+        self.targets.refresh(events, demand.received);
         if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
             self.notices.demand(lanes);
             return Ok(());
@@ -286,7 +290,11 @@ impl Pass<'_> {
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
             in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
-            if pending >= row.claimable.len() {
+            let cards =
+                history.candidates(row, &events.entries, demand, pending, self.targets, |id| {
+                    demand.failed_before_claim(self.history.failure(id))
+                });
+            if pending >= row.claimable.len() && cards.is_empty() {
                 continue;
             }
             if let Some(fault) = faulted.iter().find(|f| same(&f.lane, lane)) {
@@ -315,7 +323,6 @@ impl Pass<'_> {
                     continue;
                 }
             };
-            let cards = super::candidates(row, pending);
             if !cards.is_empty() {
                 history
                     .resolve_leases(epoch, lane, events, demand.received)
@@ -417,31 +424,36 @@ impl Pass<'_> {
                     }),
                 );
                 trace.requested_card(card);
-                let started =
-                    trace
-                        .result(async {
-                            let confirmed =
-                                confirm_start(epoch, lane, &launch, &mut plan.budget, |now| {
-                                    match gauge.permission(account, until, now) {
-                                        Permission::Start => true,
-                                        Permission::PushThrough(until) => {
-                                            pushed_through = Some(until);
-                                            true
-                                        }
-                                        Permission::Hold => false,
-                                    }
-                                })
-                                .await?;
-                            if !confirmed {
-                                trace.outcome("authorization_expired");
-                                return Ok(None);
-                            }
-                            in_flight.insert(card.as_str());
-                            self.history.confirm(lane, &launch, ready.logs);
-                            launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
-                                .map(Some)
-                        })
-                        .await;
+                let started = trace
+                    .result(async {
+                        let confirmed = confirm_start(
+                            epoch,
+                            lane,
+                            &launch,
+                            |at| {
+                                plan.budget.reserve(at);
+                                self.targets.remember(&launch, lane, card, at);
+                            },
+                            |now| match gauge.permission(account, until, now) {
+                                Permission::Start => true,
+                                Permission::PushThrough(until) => {
+                                    pushed_through = Some(until);
+                                    true
+                                }
+                                Permission::Hold => false,
+                            },
+                        )
+                        .await?;
+                        if !confirmed {
+                            trace.outcome("authorization_expired");
+                            return Ok(None);
+                        }
+                        in_flight.insert(card);
+                        self.history.confirm(lane, &launch, ready.logs);
+                        launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
+                            .map(Some)
+                    })
+                    .await;
                 if let Some(until) = pushed_through {
                     gauge.announce(account, until);
                 }
@@ -1124,7 +1136,7 @@ async fn confirm_start(
     epoch: &Id,
     lane: &str,
     launch: &Id,
-    budget: &mut Budget,
+    reserve: impl FnOnce(u64),
     authorize: impl FnOnce(u64) -> bool,
 ) -> Result<bool, Error> {
     let body = types::StartBody {
@@ -1163,7 +1175,7 @@ async fn confirm_start(
                 Err(Error::Refused(_) | Error::Token(_) | Error::Upgrade { .. })
             ))
     {
-        budget.reserve(at);
+        reserve(at);
     }
     let Some(started) = reply? else {
         return Ok(false);

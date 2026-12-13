@@ -2345,7 +2345,126 @@ fn a_malformed_ceiling_holds_just_its_lane_until_repaired() {
 }
 
 #[test]
-fn pending_starts_skip_the_front_of_reordered_demand() {
+fn a_claim_between_reads_takes_its_own_slot_in_both_modes() {
+    for (cards, room, pending, other_pending) in [
+        (&["one", "two"][..], 2, 1, false),
+        (&["one", "extra", "two"], 2, 1, false),
+        (&["two", "one", "extra"], 2, 0, false),
+        // Demand already reflects the active claim. Do not charge it twice.
+        (&["one", "extra"], 1, 0, false),
+        // One pending start still needs the first unreserved card.
+        (&["two", "other", "one", "extra"], 3, 2, true),
+    ] {
+        let rig = Rig::new();
+        let mut api = rig.basic(vec![lane("build", cards, room, pending)]);
+        prior_start(&mut api.events, "BUILD", rig.now - 10, "TWO", 2);
+        api.events.push(release_event(4, rig.now, "two", 1));
+        if other_pending {
+            api.events.push(start_event(5, "build", rig.now));
+        }
+        let api = api.serve();
+        let once = rig
+            .cmd(&api)
+            .args(["run", "--once", "--no-ship"])
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&once);
+        assert!(once.status.success(), "{stderr}");
+        assert_eq!(stdout.trim(), "build: start 1 for one");
+        assert!(requests(&api, "/starts").is_empty());
+
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 2);
+        runner.stop();
+        assert_eq!(requests(&api, "/starts").len(), 1);
+        calls(&api, "/asks", 1);
+        assert_eq!(requests(&api, "/claims")[0].json()["card"], "one");
+    }
+}
+
+#[test]
+fn a_retried_start_claims_between_reads_and_can_be_released() {
+    for released in [false, true] {
+        let rig = Rig::new();
+        let at = rig.now;
+        let api = rig.basic(vec![]);
+        let passes = Cell::new(0);
+        let first = RefCell::new(None);
+        let api = StandIn::start(move |req, _| {
+            if req.path == DEMAND {
+                passes.set(passes.get() + 1);
+                let lanes = match passes.get() {
+                    1 => vec![lane("build", &["two"], 2, 0)],
+                    2 => vec![lane("build", &["one", "two"], 2, 1)],
+                    _ => vec![],
+                };
+                return (200, json!({"lanes": lanes}).to_string());
+            }
+            if req.path.ends_with("/starts") && first.borrow().is_none() {
+                first.replace(Some(req.json()["launch"].clone()));
+                return (503, problem("store", "start reply lost"));
+            }
+            if req.path == EVENTS
+                && let Some(launch) = first.borrow().as_ref()
+            {
+                let mut start = start_event(2, "build", at);
+                start["launch"] = launch.clone();
+                let mut entries = vec![start, claim_event(3, "build", at, launch, "two", 1)];
+                if released {
+                    entries.push(release_event(4, at, "two", 1));
+                }
+                return (
+                    200,
+                    json!({"lineage": "l-1", "page": "all", "entries": entries}).to_string(),
+                );
+            }
+            api.answer(req)
+        });
+        let runner = rig.run(&api, "1");
+        calls(&api, "/health", 2);
+        runner.stop();
+        let starts = requests(&api, "/starts");
+        let expected = if released { 3 } else { 2 };
+        assert_eq!(starts.len(), expected + 1);
+        assert_eq!(starts[0].json(), starts[1].json());
+        let launches: BTreeSet<_> = starts
+            .iter()
+            .map(|r| r.json()["launch"].to_string())
+            .collect();
+        assert_eq!(launches.len(), expected);
+        calls(&api, "/asks", expected);
+        let claims: BTreeMap<_, _> = requests(&api, "/claims")
+            .iter()
+            .map(|r| (r.json()["launch"].to_string(), r.json()["card"].clone()))
+            .collect();
+        assert_eq!(claims.len(), expected);
+        assert_eq!(claims[&starts[0].json()["launch"].to_string()], "two");
+        assert_eq!(claims.values().filter(|card| *card == "one").count(), 1);
+        assert_eq!(
+            claims.values().filter(|card| *card == "two").count(),
+            expected - 1
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NextPass {
+    Reordered,
+    MissingStart,
+    Restarted,
+    Expired,
+}
+
+#[test]
+fn an_unclaimed_launch_reserves_its_card_when_demand_reorders() {
+    reordered_demand("two", "one", NextPass::Reordered, "one");
+    reordered_demand("one", "two", NextPass::Reordered, "two");
+    reordered_demand("one", "two", NextPass::MissingStart, "two");
+    reordered_demand("one", "two", NextPass::Restarted, "one");
+    reordered_demand("one", "two", NextPass::Expired, "one");
+}
+
+fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPass, expected: &str) {
     let rig = Rig::new();
     let at = rig.now;
     let api = rig.basic(vec![]);
@@ -2355,8 +2474,8 @@ fn pending_starts_skip_the_front_of_reordered_demand() {
         if req.path == DEMAND {
             passes.set(passes.get() + 1);
             let lanes = match passes.get() {
-                1 => vec![lane("build", &["two"], 2, 0)],
-                2 => vec![lane("build", &["one", "two"], 2, 1)],
+                1 => vec![lane("build", &[first_card], 2, 0)],
+                2 => vec![lane("build", &[other, first_card], 2, 1)],
                 _ => vec![],
             };
             return (200, json!({"lanes": lanes}).to_string());
@@ -2368,9 +2487,18 @@ fn pending_starts_skip_the_front_of_reordered_demand() {
             if req.path == EVENTS {
                 let mut start = start_event(2, "build", at);
                 start["launch"] = launch.clone();
+                let entries = match next {
+                    NextPass::Reordered | NextPass::Restarted => vec![start],
+                    NextPass::MissingStart => vec![],
+                    NextPass::Expired => {
+                        // The pending slot now belongs to a different start.
+                        start["at"] = json!(at - 600);
+                        vec![start, start_event(3, "build", at)]
+                    }
+                };
                 return (
                     200,
-                    json!({"lineage": "l-1", "page": "all", "entries": [start]}).to_string(),
+                    json!({"lineage": "l-1", "page": "all", "entries": entries}).to_string(),
                 );
             }
             if req.path.ends_with("/claims") && req.json()["launch"] == *launch {
@@ -2379,12 +2507,19 @@ fn pending_starts_skip_the_front_of_reordered_demand() {
         }
         api.answer(req)
     });
-    let runner = rig.run(&api, "1");
+    let runner = if matches!(next, NextPass::Restarted) {
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        runner.stop();
+        rig.run(&api, "60")
+    } else {
+        rig.run(&api, "1")
+    };
     let reported = calls(&api, "/asks", 1);
     runner.stop();
     assert_eq!(requests(&api, "/starts").len(), 2);
     assert!(
-        reported[0].path.contains("/claim-two/"),
+        reported[0].path.contains(&format!("/claim-{expected}/")),
         "{}",
         reported[0].path
     );

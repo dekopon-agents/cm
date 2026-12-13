@@ -190,8 +190,7 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
     if mode.interrupted(trace).await {
         return Ok(());
     }
-    // The events once, after the demand: a write that lands between the two can only lower a
-    // count or hold a stall back.
+    // Read events after demand so card selection can see intervening claims.
     let events = match &demand {
         Some(_) => {
             let read = async {
@@ -346,14 +345,6 @@ fn pending_cards<'a>(
     in_flight
 }
 
-fn candidates(lane: &types::LaneDemand, pending: usize) -> &[String] {
-    let wanted = lane
-        .claimable
-        .len()
-        .min(lane.capacity_left.unwrap_or(0) as usize);
-    &lane.claimable[pending.min(wanted)..wanted]
-}
-
 /// The one-off count charges every recent start, without reading gauges or leases.
 fn wanted<'a>(
     lane: &'a types::LaneDemand,
@@ -361,16 +352,31 @@ fn wanted<'a>(
     demand: DemandTime,
     ceiling: usize,
     setup_failure: impl Fn(&str) -> Option<(SystemTime, Stage)>,
-) -> Option<&'a [String]> {
+) -> Option<Vec<&'a str>> {
     lane.capacity_left.filter(|_| !same(&lane.lane, SHIP))?;
     let Some(events) = events else {
-        return Some(&[]);
+        return Some(Vec::new());
     };
     let hour = started_on(events, &lane.lane)
         .filter(|start| demand.received.saturating_sub(start.at) < HOUR)
         .count();
-    let cards = candidates(lane, demand_pending(lane, events, demand, setup_failure));
-    Some(&cards[..cards.len().min(ceiling.saturating_sub(hour))])
+    // Only the events from the first recent start onward can contain its
+    // claim or a later end to that claim.
+    let recent = events.iter().position(|row| {
+        row.verb == types::VerbWord::Start && demand.received.saturating_sub(row.at) < CLAIM
+    });
+    let events = &events[recent.unwrap_or(events.len())..];
+    let pending = demand_pending(lane, events, demand, &setup_failure);
+    let mut cards = history::History::read(events).candidates(
+        lane,
+        events,
+        demand,
+        pending,
+        &history::Targets::default(),
+        |id| demand.failed_before_claim(setup_failure(id)),
+    );
+    cards.truncate(ceiling.saturating_sub(hour));
+    Some(cards)
 }
 
 fn starts(
@@ -386,12 +392,11 @@ fn starts(
         };
         let row = serde_json::json!({"lane": lane.lane, "start": cards.len(), "cards": cards});
         ctx.show(&row, || {
-            let names: Vec<&str> = cards.iter().map(|c| c.as_str()).collect();
             format!(
                 "{}: start {} for {}",
                 lane.lane,
                 cards.len(),
-                names.join(" ")
+                cards.join(" ")
             )
         })?;
         if let Some(events) = events {

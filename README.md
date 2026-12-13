@@ -50,8 +50,11 @@ sets the shared default. Zero there pauses all model starts.
 The loop charges a start when its claim is released or lapses without a submission,
 verdict, bug result or ask. Unresolved starts reserve slots. A counter reset leaves
 a claim active. A setup failure recorded before demand frees the slot if the worker
-never claimed. The loop skips the front of each claimable list in demand order for
-pending starts. The one-off count still charges every start in the last hour.
+never claimed. For ten minutes after a start, both modes check events for a claim
+that arrived after demand and leave its card and slot to that worker. Until a
+claim arrives, the loop remembers the requested card in memory. For pending
+starts it cannot identify, including after a restart, it skips the first remaining
+cards in demand order. The one-off count still charges every start in the last hour.
 
 Use an absolute local path or a network address for each origin. The lane's `origin` is
 required. The optional `[repositories]` table uses case-insensitive repository names, with

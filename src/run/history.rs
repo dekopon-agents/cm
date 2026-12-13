@@ -1,6 +1,6 @@
-//! Join starts to claim generations before charging an hourly slot.
+//! Join starts to claim generations for card selection and hourly accounting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 use super::{CLAIM, DemandTime, HOUR, setup, started_on};
@@ -162,6 +162,72 @@ impl History {
         pending.max(unclaimed)
     }
 
+    /// A working claim on a card still listed in demand arrived between
+    /// reads. Claims absent from the list already used their capacity.
+    pub(super) fn candidates<'a>(
+        &self,
+        lane: &'a types::LaneDemand,
+        events: &[types::Logged],
+        demand: DemandTime,
+        pending: usize,
+        targets: &Targets,
+        failed_before_claim: impl Fn(&str) -> bool,
+    ) -> Vec<&'a str> {
+        let mut claimed = 0;
+        let mut reserved = BTreeSet::new();
+        let mut unclaimed = BTreeSet::new();
+        for start in started_on(events, &lane.lane)
+            .filter(|start| demand.received.saturating_sub(start.at) < CLAIM)
+        {
+            if let Some(claim) = self.claim(start) {
+                let (card, _) = claim;
+                if lane.claimable.iter().any(|name| same(name, card)) {
+                    claimed += 1;
+                    if self.outcomes.get(claim) == Some(&Outcome::Working) {
+                        reserved.insert(card.as_str());
+                    }
+                }
+            } else if let Some(id) = &start.launch
+                && !failed_before_claim(id)
+            {
+                unclaimed.insert(id.to_ascii_lowercase());
+            }
+        }
+
+        // Even a released claim can explain a stale pending slot. Never
+        // subtract a slot that belongs to a different, still unclaimed start.
+        let stale = claimed.min(pending.saturating_sub(unclaimed.len()));
+        let pending = pending - stale;
+        let room =
+            (lane.capacity_left.unwrap_or(0) as usize).saturating_sub(reserved.len() + pending);
+        let mut unknown = pending;
+        let mut missing = pending.saturating_sub(unclaimed.len());
+        for (id, target) in &targets.by_launch {
+            if unknown == 0 {
+                break;
+            }
+            if !same(&target.lane, &lane.lane) || failed_before_claim(id) {
+                continue;
+            }
+            // Demand may include starts missing from the event snapshot.
+            if !unclaimed.contains(id) {
+                if missing == 0 {
+                    continue;
+                }
+                missing -= 1;
+            }
+            reserved.insert(&target.card);
+            unknown -= 1;
+        }
+        lane.claimable
+            .iter()
+            .map(String::as_str)
+            .filter(|card| !reserved.contains(card.to_ascii_lowercase().as_str()))
+            .skip(unknown)
+            .take(room)
+            .collect()
+    }
+
     pub(super) fn budget(
         &self,
         events: &[types::Logged],
@@ -206,6 +272,52 @@ fn recent_starts<'a>(
     started_on(events, lane).filter(move |row| now.saturating_sub(row.at) < HOUR)
 }
 
+/// Only the running process knows which card a start requested.
+#[derive(Default)]
+pub(super) struct Targets {
+    lineage: String,
+    by_launch: BTreeMap<String, Target>,
+}
+
+struct Target {
+    lane: String,
+    at: u64,
+    card: String,
+}
+
+impl Targets {
+    pub(super) fn remember(&mut self, launch: &Id, lane: &str, card: &str, now: u64) {
+        self.by_launch.insert(
+            launch.to_string(),
+            Target {
+                lane: lane.to_owned(),
+                at: now,
+                card: card.to_ascii_lowercase(),
+            },
+        );
+    }
+
+    pub(super) fn refresh(&mut self, events: &types::Events, now: u64) {
+        if self.lineage != events.lineage {
+            self.by_launch.clear();
+            self.lineage.clone_from(&events.lineage);
+        }
+        // Use the service timestamp once the start appears in events.
+        for event in &events.entries {
+            if let Some(EventView::ClaimEvent(claim)) = &event.event {
+                self.by_launch.remove(&claim.launch.to_ascii_lowercase());
+            } else if event.verb == types::VerbWord::Start
+                && let Some(id) = &event.launch
+                && let Some(target) = self.by_launch.get_mut(&id.to_ascii_lowercase())
+            {
+                target.at = event.at;
+            }
+        }
+        self.by_launch
+            .retain(|_, target| now.saturating_sub(target.at) < CLAIM);
+    }
+}
+
 pub(super) struct Budget {
     limit: NonZeroUsize,
     expiries: Vec<u64>,
@@ -226,5 +338,52 @@ impl Budget {
         let index = self.expiries.len().checked_sub(self.limit.get())?;
         let (_, until, _) = self.expiries.select_nth_unstable(index);
         Some((self.limit, *until))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn remembered_targets_expire_by_start_time_and_do_not_cross_a_restore() {
+        let mut events: types::Events = serde_json::from_value(json!({
+            "lineage": "original", "page": "all",
+            "entries": [{"seq": 1, "at": 100, "actor": "run", "verb": "start",
+                         "lane": "build", "launch": "LOCAL"}]
+        }))
+        .unwrap();
+        let lane: types::LaneDemand = serde_json::from_value(json!({
+            "lane": "build", "claimable": ["first", "target"], "capacity_left": 2,
+            "starts_pending": 1, "starts_unclaimed": 0
+        }))
+        .unwrap();
+        let mut targets = Targets::default();
+        targets.refresh(&events, 98);
+        let launch = "local".parse().unwrap();
+        targets.remember(&launch, "BUILD", "Target", 98);
+        let select = |targets: &mut Targets, events: &types::Events, received| {
+            targets.refresh(events, received);
+            let demand = DemandTime {
+                requested: UNIX_EPOCH,
+                received,
+            };
+            History::read(&events.entries).candidates(
+                &lane,
+                &events.entries,
+                demand,
+                1,
+                targets,
+                |_| false,
+            )
+        };
+        assert_eq!(select(&mut targets, &events, 699), ["first"]);
+        assert_eq!(select(&mut targets, &events, 700), ["target"]);
+        targets.remember(&launch, "build", "target", 701);
+        events.lineage = "restored".to_owned();
+        events.entries.clear();
+        assert_eq!(select(&mut targets, &events, 702), ["target"]);
     }
 }
