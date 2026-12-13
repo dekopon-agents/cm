@@ -8,13 +8,55 @@ are minted locally from an Ed25519 key (`cm key new`, `cm token mint`, `cm token
 on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`. `cm upgrade` puts
 the release the API asks for in place of this binary, after checking its sha256 file.
 
+The epoch comes from `--epoch`, then `CM_EPOCH`, then `epoch` in the user's
+`~/.config/cm/config.toml` (or `$XDG_CONFIG_HOME/cm/config.toml`). Worktree reports use
+the epoch recorded with the claim when `--epoch` is omitted.
+
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
 `main` merges through a merge queue.
+
+## Manual work
+
+`cm work --lane <name>` starts a launch with the lane's work token and claims its head. Use a
+runner lane table and settings file. Place them beside `config.toml` as `lanes.toml` and
+`settings.toml`, set `lanes` and `settings` paths in `config.toml`, or pass `--lanes` and
+`--settings`. Relative config paths start at the config directory.
+
+The worktree defaults to `<worktrees>/<launch>`. For a missing folder, including one named by
+`--worktree`, cm clones the lane's origin unless `[repositories]` is present. With that table,
+cm claims first and selects the origin by repository as described below. Manual clones
+reject inline credentials even without the table.
+An adopting lane requires a matching direct grant on fetched `origin/main` before its work
+harness starts. Before a new named manual launch and after a named manual claim is refused
+as unclaimable, cm uses the run token to check demand. If the lane serves another card first,
+cm names both cards. To retry a recorded launch, use the command printed when cm began
+recording the start.
+
+A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
+the command, including on `--launch <id>` without a command, it resolves the harness and
+account from the current files. It checks that account's weekly gauge and `push_through`
+once, just before the first start or claim request. API retries reuse that decision.
+
+To supply your own command, use `--launch <id> -- <command>` with a recorded launch.
+This also works on a lane without a kit. cm skips the gauge and leaves
+`CLAUDE_CONFIG_DIR` as you set it. If a claim supplies no base and cm needs to create a
+branch, it starts that branch at the fetched tip of `origin/main`.
+
+Harnesses read the packet from stdin.
+For a `codex exec` command without an explicit last-message option, cm sets
+`--output-last-message .cm/result.json` and supplies `.cm/result.schema.json` if the command
+does not already specify a schema. An explicit last-message option or a wrapper can continue
+to arrange for the result to appear in `.cm/result.json`.
+
+Preflight, review and ship harnesses must include `blocked` alongside `verdict` and
+`findings`. Set it to `null` if you checked anything. If you could check nothing,
+set it to a string explaining why. cm then ignores the verdict and findings and
+releases the claim. The attempt still counts, and no round is spent.
 
 ## Runner
 
 `cm run --once` prints model lane start counts, files faults and stalls, and checks the daily
-copy. Add `--checkout <dir>` to work the ship lane.
+copy. Add `--worktree <dir>` to work the ship lane. `--checkout` is an alias.
 
 Start the runner with
 `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
@@ -70,7 +112,13 @@ Before the pass sends any starts, it reads each account needed for those starts 
 reached the ceiling. The ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
 Workers already running continue.
 
-The loop logs the start of each pass to stderr. For each lane with work left, it logs
+The loop logs one event per line to stderr at `info` by default. It records pass
+starts and durations, worker PIDs and log paths, token renewals, faults and stalls.
+Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand,
+event counts, gauge readings and starts blocked by capacity or pending launches.
+Only the loop uses this filter. Harness output still goes to the worker's launch log.
+
+For each lane with work left, the loop logs
 a hold once for a fault, a weekly account gauge or an hourly ceiling. A different
 account or a new time when a slot frees changes the reason. Changes in gauge readings,
 resets and error wording do not. A worker launch, a pass with no claimable cards on
@@ -108,10 +156,18 @@ to a different origin after the base retry also gets a setup release. If Git lea
 new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
 `cm work --resend --worktree <clone>`, even if Git failed to check out files.
 
-Omit `[repositories]` to clone the lane's origin before claiming with its main tip. Workers
-fetch and push through the origin they cloned. Each worker uses an independent clone at
-`<worktrees>/<launch>` and appends output to `<logs>/<launch>.log`.
-For a work card on a branch, the next attempt starts in its own clone with the commits
+Only `cm run --loop` starts merge work. Settings with `[lanes.merge]` require
+`[repositories]` so the worker can claim before cloning. When a ship gate reports
+`conflict`, the merge worker checks out the accepted head from origin in a fresh clone.
+It can resume at a later branch tip if the first commit after the accepted head on the
+first-parent line merges main into it. The worker submits to the existing pull request
+only if the branch still points to its starting tip. Merge clones never supply or
+inherit work from other attempts.
+
+For other lanes, omit `[repositories]` to clone the lane's origin before claiming with
+its main tip. Workers fetch and push through the origin they cloned. Each worker uses
+an independent clone at `<worktrees>/<launch>` and appends output to `<logs>/<launch>.log`.
+For ordinary work on a branch, the next attempt starts in its own clone with the commits
 on that branch from the newest matching earlier clone. If the earlier clone has that
 branch checked out and no merge in progress, `cm` commits its pending changes in the
 new clone before the worker starts. If no matching clone remains, the retry starts from
@@ -129,9 +185,10 @@ and during API read outages. On restart it uses API start history and local setu
 to recover the streak. It keeps the saved retry deadline or calculates it from the last
 failure if no deadline was saved.
 
-The loop makes its final setup hold check for each card before drawing a launch ID.
-Once the card passes that check, its start is in flight. A third failure recorded later
-holds the next card on that lane.
+After client setup, the loop checks the setup hold and weekly gauge authorization again
+immediately before sending a start for the first time. The start is then in flight.
+A third failure recorded later holds the next start on that lane. The loop still retries
+the same launch if it gets no answer.
 
 The runner registers its log directories under `$XDG_STATE_HOME/cm` (default
 `~/.local/state/cm`). Both run modes check the setup records alongside those logs before

@@ -40,8 +40,7 @@ fn note_reply(card: &str) -> (u16, String) {
 }
 
 fn warnings(stderr: &str) -> Vec<&str> {
-    stderr
-        .lines()
+    messages(stderr)
         .filter(|line| line.contains("reviews are not narrowing"))
         .collect()
 }
@@ -185,7 +184,11 @@ fn only_non_narrowing_reviews_warn_and_note_before_the_harness() {
             "growing: round 3 reviews are not narrowing: review-a 2, 3; review-b 1, 4",
         ),
     ];
-    assert_eq!(warnings(&text(&out).1), expected.map(|(_, line)| line));
+    let stderr = text(&out).1;
+    for (card, line) in expected {
+        logging::has(&stderr, &[" WARN ", &format!("card={card:?}"), line]);
+    }
+    assert_eq!(warnings(&stderr), expected.map(|(_, line)| line));
     assert_eq!(requests(&standin, EVENTS).len(), 1);
     let notes = requests(&standin, "/notes");
     assert_eq!(notes.len(), 2);
@@ -241,6 +244,73 @@ fn assert_quiet_reviews() {
             "none",
         );
     }
+}
+
+#[test]
+fn a_ship_conflict_restarts_review_warnings_for_its_card() {
+    let rig = Rig::new();
+    rig.configure(&[("merge", "codex-exec", "model-a", "high")]);
+    rig.settings(&format!(
+        "{}{}\n[repositories]\n",
+        default_harnesses(),
+        rig.lane_settings("merge", "")
+    ));
+    let cards = ["first", "second"];
+    let mut api = rig.basic(vec![lane("merge", &cards, 2, 0)]);
+    let work = rig.path("work");
+    for card in cards {
+        sh(
+            &work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("HEAD:refs/heads/card/demo/{card}"),
+            ],
+        );
+        api.submit(card, 1);
+        api.verdict(&format!("{card}~review-a~1"), "fix", 1);
+        api.submit(card, 2);
+        api.verdict(&format!("{card}~review-a~2"), "accept", 0);
+        api.verdict(&format!("{card}~SHIP~2"), "conflict", 0);
+        api.submit(card, 3);
+        api.verdict(&format!("{card}~review-a~3"), "fix", 1);
+    }
+    api.submit("second", 4);
+    api.verdict("second~review-a~4", "accept", 0);
+    api.verdict("second~ship~4", "conflict", 0);
+    api.submit("second", 5);
+    api.verdict("second~review-a~5", "fix", 1);
+    api.verdict("other~ship~1", "conflict", 0);
+    api.submit("second", 6);
+    api.verdict("second~review-a~6", "fix", 2);
+
+    let standin = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let body = req.json();
+            let card = body["card"].as_str().unwrap();
+            let mut target = target(card, "o/r");
+            target["base"] = json!({"from": "accepted", "commit": api.base});
+            return (200, reply(card, "work", Some(target), None).to_string());
+        }
+        api.answer(req)
+    });
+    let once = rig
+        .cmd(&standin)
+        .args(["run", "--once", "--no-ship"])
+        .output()
+        .unwrap();
+    assert!(once.status.success(), "{:?}", text(&once));
+    let runner = rig.run(&standin, "60");
+    calls(&standin, "/asks", 2);
+    let out = runner.stop();
+    for pass in [once, out] {
+        assert_eq!(
+            warnings(&text(&pass).1),
+            ["second: round 2 reviews are not narrowing: review-a 1, 2"]
+        );
+    }
+    assert!(requests(&standin, "/notes").is_empty());
 }
 
 #[test]

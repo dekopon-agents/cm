@@ -5,17 +5,20 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tracing::Instrument;
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::history::{self, Budget, Targets};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
 use super::wait::{Notices, Read};
-use super::{DEFAULT_CEILING, DemandTime, LaneFault, Mode, SHIP, last_fault, reviews, stamp};
+use super::{
+    DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault, reviews,
+    stamp,
+};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -23,9 +26,11 @@ use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
+use crate::spawn::Spec;
 use crate::telemetry::{self, Span};
 use crate::tokens;
-use crate::work::CloneOrigins;
+use crate::work::{CloneOrigins, WorkerClone};
+use crate::worktree::{Checkout, MERGE};
 
 enum Interrupt {
     Listening(Signal),
@@ -48,6 +53,15 @@ impl Interrupt {
     }
 }
 
+// Include interrupted and failed passes, but never the wait between them.
+struct PassTimer(Instant);
+
+impl Drop for PassTimer {
+    fn drop(&mut self) {
+        tracing::info!(duration_ms = self.0.elapsed().as_millis(), "pass ended");
+    }
+}
+
 pub(super) async fn run(
     ctx: &Ctx,
     epoch: &Id,
@@ -67,12 +81,13 @@ pub(super) async fn run(
     let mut registered = BTreeSet::new();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
+        let timer = PassTimer(began);
         let pass_time = SystemTime::now();
-        eprintln!("cm run: pass at {}", stamp(tokens::now()));
+        tracing::info!("cm run: pass at {}", stamp(tokens::now()));
         if let Err(error) =
             tokens::read_key(key).and_then(|key| tokens::renew(&key, epoch, 6 * 3600))
         {
-            eprintln!("cm run: renewal: {error}");
+            tracing::info!("cm run: renewal: {error}");
         }
         if interrupt.wait(Duration::ZERO).await {
             break;
@@ -95,7 +110,10 @@ pub(super) async fn run(
                                 registered.insert(location);
                             }
                             Err(error) => {
-                                eprintln!("cm run: cannot register setup logs on {lane}: {error}")
+                                tracing::info!(
+                                    lane,
+                                    "cm run: cannot register setup logs on {lane}: {error}"
+                                )
                             }
                         }
                     }
@@ -116,6 +134,7 @@ pub(super) async fn run(
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
         setups.print_holds(&mut printed);
+        drop(timer);
         if interrupt.wait(every.saturating_sub(began.elapsed())).await {
             break;
         }
@@ -149,6 +168,11 @@ impl Config {
             read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")))?;
         let invalid = |error| Error::Input(format!("settings: {}: {error}", settings.display()));
         let repositories = runner.repository_origins().map_err(invalid)?;
+        if repositories.is_none() && runner.lane(MERGE).is_some() {
+            return Err(invalid(Error::Input(
+                "the merge lane requires [repositories] so cm can claim before cloning".to_owned(),
+            )));
+        }
         let push_through = runner.push_through(&table).map_err(invalid)?;
         Ok(Self {
             table,
@@ -193,6 +217,11 @@ impl Pass<'_> {
         self.setups.print_holds(self.printed);
     }
 
+    fn refresh_starts(&mut self, lane: &str) -> Starts {
+        self.refresh_outcomes();
+        self.setups.starts(self.history, lane, self.began)
+    }
+
     pub(super) async fn work(
         &mut self,
         ctx: &Ctx,
@@ -201,7 +230,7 @@ impl Pass<'_> {
         events: &types::Events,
         demand: DemandTime,
         trace: &Span,
-    ) -> Result<(), Error> {
+    ) -> super::FilingResult {
         if self.interrupted().await {
             return Ok(());
         }
@@ -230,7 +259,7 @@ impl Pass<'_> {
                     lane: row.lane,
                 })
                 .collect();
-            if let Err(error) = super::faults(
+            if let Err((span, error)) = super::faults(
                 ctx,
                 epoch,
                 lanes,
@@ -242,7 +271,7 @@ impl Pass<'_> {
             .await
             {
                 trace.error(super::DUTY_FAILED);
-                eprintln!("cm run: faults: {error}");
+                span.in_scope(|| tracing::info!("cm run: faults: {error}"));
             }
             let in_flight = self
                 .starts(ctx, epoch, lanes, events, demand, &faulted)
@@ -295,6 +324,7 @@ impl Pass<'_> {
                     demand.failed_before_claim(self.history.failure(id))
                 });
             if pending >= row.claimable.len() && cards.is_empty() {
+                tracing::debug!(lane, pending, "starts already pending");
                 continue;
             }
             if let Some(fault) = faulted.iter().find(|f| same(&f.lane, lane)) {
@@ -342,6 +372,14 @@ impl Pass<'_> {
                     continue;
                 }
             };
+            if cards.is_empty() {
+                let account = ready.account();
+                if row.capacity_left == Some(0) {
+                    tracing::debug!(lane, %account, "no room");
+                } else {
+                    tracing::debug!(lane, %account, pending, "starts already pending");
+                }
+            }
             planned.push(PlannedLane {
                 row,
                 cards,
@@ -391,19 +429,14 @@ impl Pass<'_> {
                 if self.interrupt.wait(Duration::ZERO).await {
                     return in_flight;
                 }
-                // This is the final setup hold check for this card, before we
-                // draw a launch ID. Once it passes, the start is in flight.
-                // A third failure recorded later holds the lane's next card.
-                self.refresh_outcomes();
-                let retry = match self.setups.starts(self.history, lane, self.began) {
-                    Starts::Open => false,
-                    Starts::Hold => break,
-                    Starts::Retry => true,
-                };
+                let mut setup = self.refresh_starts(lane);
+                if matches!(setup, Starts::Hold) {
+                    break;
+                }
                 let launch = match Id::random() {
                     Ok(launch) => launch,
                     Err(error) => {
-                        eprintln!("cm run: starts: {lane}: no launch randomness: {error}");
+                        tracing::info!(lane, card, account = %account, "cm run: starts: {lane}: no launch randomness: {error}");
                         break;
                     }
                 };
@@ -424,30 +457,40 @@ impl Pass<'_> {
                     }),
                 );
                 trace.requested_card(card);
+                let start = tracing::info_span!("start", lane, card, %launch, account = account.to_string());
                 let started = trace
                     .result(async {
-                        let confirmed = confirm_start(
-                            epoch,
-                            lane,
-                            &launch,
-                            |at| {
-                                plan.budget.reserve(at);
-                                self.targets.remember(&launch, lane, card, at);
-                            },
-                            |now| match gauge.permission(account, until, now) {
-                                Permission::Start => true,
+                        let authorize = || {
+                            setup = self.refresh_starts(lane);
+                            if matches!(setup, Starts::Hold) {
+                                trace.outcome("setup_held");
+                                return None;
+                            }
+                            let now = tokens::now();
+                            match gauge.permission(account, until, now) {
+                                Permission::Start => Some(now),
                                 Permission::PushThrough(until) => {
                                     pushed_through = Some(until);
-                                    true
+                                    Some(now)
                                 }
-                                Permission::Hold => false,
-                            },
-                        )
-                        .await?;
-                        if !confirmed {
-                            trace.outcome("authorization_expired");
+                                Permission::Hold => {
+                                    trace.outcome("authorization_expired");
+                                    None
+                                }
+                            }
+                        };
+                        let mut reserved_at = None;
+                        let reserve = |at| reserved_at = Some(at);
+                        let confirmed =
+                            confirm_start(epoch, lane, &launch, reserve, authorize, &start).await;
+                        if let Some(at) = reserved_at {
+                            plan.budget.reserve(at);
+                            self.targets.remember(&launch, lane, card, at);
+                        }
+                        if !confirmed? {
                             return Ok(None);
                         }
+                        let _start = start.enter();
                         self.targets.confirm(&launch);
                         in_flight.insert(card);
                         self.history.confirm(lane, &launch, ready.logs);
@@ -455,6 +498,7 @@ impl Pass<'_> {
                             .map(Some)
                     })
                     .await;
+                let _start = start.enter();
                 if let Some(until) = pushed_through {
                     gauge.announce(account, until);
                 }
@@ -467,12 +511,14 @@ impl Pass<'_> {
                     }
                     Ok(Some(Launch::Worker)) => {
                         self.notices.started(lane);
-                        if retry {
+                        if matches!(setup, Starts::Retry) {
                             break;
                         }
                     }
                     Err(error) => {
-                        eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
+                        tracing::info!(
+                            "cm run: starts: {lane} launch={launch} card={card}: {error}"
+                        );
                     }
                 }
             }
@@ -588,6 +634,13 @@ impl Settings {
         self.lanes
             .iter()
             .find_map(|(name, config)| same(name, lane).then_some(config))
+    }
+
+    fn harness(&self, name: &str) -> Option<&[String]> {
+        self.harnesses
+            .get(name)
+            .filter(|args| args.first().is_some_and(|program| !program.is_empty()))
+            .map(Vec::as_slice)
     }
 
     fn ceiling(&self, lane: &str) -> Result<NonZeroUsize, Error> {
@@ -727,7 +780,26 @@ struct Lane {
     ceiling: Option<toml::Value>,
 }
 
-fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
+impl Lane {
+    fn worktrees(&self) -> Option<&Path> {
+        self.worktrees
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+    }
+}
+
+fn origin(config: Option<&Lane>) -> Result<&str, &'static str> {
+    match config
+        .and_then(|c| c.origin.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        None => Err("no origin in settings"),
+        Some(origin) if absolute_or_remote(origin) => Ok(origin),
+        Some(_) => Err("origin must be an absolute path or a network address"),
+    }
+}
+
+pub(crate) fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
     crate::lanes::parse(&text, &path.display().to_string())
 }
@@ -751,20 +823,29 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
     parse_settings(text).map_err(|(text, error)| {
         // TOML's display includes the entire source line, which may contain an origin URL.
         let message = error.message();
-        if message == "duplicate key"
+        let detail = if message == "duplicate key"
             && let Some(key) = error.span().and_then(|span| text.get(span))
         {
-            return Error::Input(format!("{}: {message} {key}", path.display()));
-        }
-        // Serde's type errors can quote the unexpected value even without the source line.
-        if let Some(detail) = message.strip_prefix("invalid type: ") {
-            let message = match detail.rsplit_once(", expected ") {
+            format!("{message} {key}")
+        } else if let Some(detail) = message.strip_prefix("invalid type: ") {
+            // Serde's type errors can quote the unexpected value even without the source line.
+            match detail.rsplit_once(", expected ") {
                 Some((_, expected)) => format!("invalid type, expected {expected}"),
                 None => "invalid type".to_owned(),
-            };
-            return Error::Input(format!("{}: {message}", path.display()));
-        }
-        Error::Input(format!("{}: {message}", path.display()))
+            }
+        } else {
+            message.to_owned()
+        };
+
+        // Count characters up to the byte span, starting at 1:1 for a file-wide error.
+        let start = error.span().map_or(0, |span| span.start);
+        let mut lines = text[..text.floor_char_boundary(start)].split('\n');
+        let column = lines.next_back().map_or(1, |tail| tail.chars().count() + 1);
+        let line = lines.count() + 1;
+        Error::Input(format!(
+            "{}: line {line}, column {column}: {detail}",
+            path.display()
+        ))
     })
 }
 
@@ -853,13 +934,17 @@ fn ceiling_lane(text: &str, start: usize, end: usize) -> Option<String> {
         })
 }
 
-struct Profile<'a> {
-    name: &'a str,
+// Loop plans borrow the name from the pass. A manual plan outlives its settings.
+struct Profile<T> {
+    name: T,
     path: PathBuf,
 }
 
-impl<'a> Profile<'a> {
-    fn read(name: &'a str) -> Result<Self, Error> {
+impl<T> Profile<T> {
+    fn read<'a>(name: &'a str) -> Result<Self, Error>
+    where
+        T: From<&'a str>,
+    {
         let home = std::env::var_os("HOME")
             .ok_or_else(|| Error::Input("HOME is needed to find the Claude profile".to_owned()))?;
         let path = PathBuf::from(home).join(format!(".claude-{name}"));
@@ -871,7 +956,231 @@ impl<'a> Profile<'a> {
                 path.display()
             )));
         }
-        Ok(Self { name, path })
+        Ok(Self {
+            name: name.into(),
+            path,
+        })
+    }
+}
+
+fn profile<'a, T: From<&'a str>>(account: Account<'a>) -> Result<Option<Profile<T>>, Error> {
+    match account {
+        Account::Codex => Ok(None),
+        Account::Claude(name) => Profile::read(name).map(Some),
+    }
+}
+
+fn account_for(profile: Option<&Profile<String>>) -> Account<'_> {
+    profile.map_or(Account::Codex, |profile| Account::Claude(&profile.name))
+}
+
+pub(crate) struct WorkerPlan {
+    pub(crate) dir: PathBuf,
+    pub(crate) clone: Option<WorkerClone>,
+    pub(crate) command: Vec<String>,
+    pub(crate) adopts: bool,
+    start: ManualStart,
+}
+
+enum ManualStart {
+    Unmetered,
+    Metered {
+        profile: Option<Profile<String>>,
+        until: Option<ResetTime>,
+    },
+}
+
+impl WorkerPlan {
+    pub(crate) fn explicit(dir: PathBuf, command: Vec<String>) -> Self {
+        Self {
+            dir,
+            clone: None,
+            command,
+            adopts: false,
+            start: ManualStart::Unmetered,
+        }
+    }
+
+    pub(crate) fn profile_dir(&self) -> Option<&Path> {
+        match &self.start {
+            ManualStart::Metered {
+                profile: Some(profile),
+                ..
+            } => Some(&profile.path),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn start_gate(&self) -> Option<WorkerGate<'_>> {
+        let ManualStart::Metered { profile, until } = &self.start else {
+            return None;
+        };
+        let account = account_for(profile.as_ref());
+        let gate = Gate::read_for("cm work", account, self.profile_dir());
+        Some(WorkerGate {
+            account,
+            until: until.as_ref(),
+            gate,
+        })
+    }
+}
+
+pub(crate) struct WorkerGate<'a> {
+    account: Account<'a>,
+    until: Option<&'a ResetTime>,
+    gate: Gate,
+}
+
+impl<'a> WorkerGate<'a> {
+    pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<impl FnOnce() + 'a>, Error> {
+        let account = self.account;
+        match self.gate.permission(account, self.until, tokens::now()) {
+            Permission::Start => Ok(None),
+            Permission::PushThrough(until) => Ok(Some(move || self.gate.announce(account, until))),
+            Permission::Hold => {
+                if let Some(detail) = self.gate.hold() {
+                    eprintln!("cm work: {account} held ({detail}), lane {lane}");
+                }
+                Err(Error::WorkerStartHeld {
+                    lane: lane.clone(),
+                    account: account.to_string(),
+                })
+            }
+        }
+    }
+}
+
+/// Resolve only the defaults used by a manual worker. Its output stays on the terminal.
+pub(crate) fn manual(
+    lane: &Id,
+    launch: &Id,
+    table: &crate::lanes::Lanes,
+    settings: Option<&Path>,
+    checkout: Checkout,
+    command: Vec<String>,
+) -> Result<WorkerPlan, Error> {
+    let (head, kit) = table
+        .body
+        .lanes
+        .iter()
+        .map(|row| match row {
+            types::LaneRow::ModelLane(row) => {
+                let kit = &row.kit;
+                (&row.lane, Some((&kit.harness, &kit.model, &kit.effort)))
+            }
+            types::LaneRow::PersonLane(row) => (
+                &row.lane,
+                row.kit
+                    .as_ref()
+                    .map(|kit| (&kit.harness, &kit.model, &kit.effort)),
+            ),
+            types::LaneRow::ScriptLane(row) => (
+                &row.lane,
+                row.kit
+                    .as_ref()
+                    .map(|kit| (&kit.harness, &kit.model, &kit.effort)),
+            ),
+        })
+        .find(|(head, _)| same(&head.name, lane.as_str()))
+        .ok_or_else(|| Error::UnknownWorkerLane(lane.clone()))?;
+    let configured = if command.is_empty() {
+        Some(kit.ok_or_else(|| Error::WorkerWithoutKit(lane.clone()))?)
+    } else {
+        None
+    };
+    let runner = settings.map(read_settings).transpose()?;
+    let config = runner.as_ref().and_then(|s| s.lane(lane.as_str()));
+    let checkout = match (checkout, config.and_then(Lane::worktrees)) {
+        (Checkout::Default, Some(root)) => Checkout::find(Some(root.join(launch.as_str())))?,
+        (checkout, _) => checkout,
+    };
+    let repositories = match &runner {
+        Some(settings) if settings.repositories.is_some() && checkout.needs_origin()? => {
+            settings.repository_origins()
+        }
+        _ => Ok(None),
+    };
+    let fallback = || {
+        let url = origin(config)?;
+        // With a map, repository_origins checks every fallback together.
+        if matches!(repositories, Ok(None)) && has_inline_credentials(url) {
+            return Err("origin must not contain inline credentials");
+        }
+        Ok(Some(url.to_owned()))
+    };
+    let (dir, origin) = match checkout {
+        Checkout::Existing(dir) => (Ok(dir), Ok(None)),
+        Checkout::Missing(dir) => (Ok(dir), fallback()),
+        Checkout::Default => (Err("no worktrees in settings. Give --worktree"), fallback()),
+    };
+    let (command, profile, push_through) = match configured {
+        Some((harness, model, effort)) => {
+            let command = runner
+                .as_ref()
+                .and_then(|s| s.harness(harness))
+                .map(|args| args.iter().map(|arg| fill(arg, model, effort)).collect())
+                .ok_or_else(|| format!("harness {harness} has no command in settings"));
+            let name = config.and_then(|lane| lane.profile.as_deref());
+            let profile = Account::for_harness(harness, name)
+                .map_err(|error| error.to_string())
+                .and_then(|account| profile(account).map_err(|error| error.to_string()));
+            let push_through = match runner.as_ref().zip(settings) {
+                Some((runner, path)) => runner
+                    .push_through(table)
+                    .map_err(|error| format!("{}: {error}", path.display())),
+                None => Ok(BTreeMap::new()),
+            };
+            (command, profile, push_through)
+        }
+        None => (Ok(command), Ok(None), Ok(BTreeMap::new())),
+    };
+    match (dir, origin, repositories, command, profile, push_through) {
+        (Ok(dir), Ok(origin), Ok(repositories), Ok(command), Ok(profile), Ok(mut push_through)) => {
+            Ok(WorkerPlan {
+                clone: match (origin, repositories) {
+                    (Some(fallback), Some(repositories)) => {
+                        Some(WorkerClone::AfterClaim(CloneOrigins {
+                            fallback,
+                            repositories,
+                        }))
+                    }
+                    (Some(origin), None) => Some(WorkerClone::BeforeClaim(origin)),
+                    (None, Some(repositories)) => Some(WorkerClone::Pending(CloneOrigins {
+                        fallback: git::git(
+                            &dir,
+                            &["config", "--local", "--get", "remote.origin.url"],
+                        )?,
+                        repositories,
+                    })),
+                    (None, None) => None,
+                },
+                dir,
+                command,
+                adopts: head.adopts,
+                start: if configured.is_some() {
+                    ManualStart::Metered {
+                        until: push_through.remove(&account_for(profile.as_ref()).to_string()),
+                        profile,
+                    }
+                } else {
+                    ManualStart::Unmetered
+                },
+            })
+        }
+        (dir, origin, repositories, command, profile, push_through) => Err(Error::WorkerSettings {
+            lane: lane.clone(),
+            problems: [
+                dir.err().map(str::to_owned),
+                origin.err().map(str::to_owned),
+                repositories.err().map(|error| error.to_string()),
+                command.err(),
+                profile.err(),
+                push_through.err(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        }),
     }
 }
 
@@ -881,7 +1190,7 @@ struct Ready<'a> {
     worktrees: &'a Path,
     attempt_roots: BTreeSet<&'a Path>,
     logs: &'a Path,
-    profile: Option<Profile<'a>>,
+    profile: Option<Profile<&'a str>>,
     command: Vec<String>,
     direct: bool,
 }
@@ -897,31 +1206,18 @@ impl<'a> Ready<'a> {
         let repositories = config.repositories.as_ref();
         let settings = &config.runner;
         let config = settings.lane(lane);
-        let command = settings
-            .harnesses
-            .get(&kit.harness)
-            .filter(|args| args.first().is_some_and(|program| !program.is_empty()));
-        let origin = config
-            .and_then(|c| c.origin.as_deref())
-            .filter(|s| !s.trim().is_empty());
-        let worktrees = config
-            .and_then(|c| c.worktrees.as_deref())
-            .filter(|p| !p.as_os_str().is_empty());
+        let command = settings.harness(&kit.harness);
+        let origin = origin(config);
+        let worktrees = config.and_then(Lane::worktrees);
         let logs = config
             .and_then(|c| c.logs.as_deref())
             .filter(|p| !p.as_os_str().is_empty());
-        let profile = config.and_then(|c| c.profile.as_deref());
-        let profile = Account::for_harness(&kit.harness, profile)
-            .map_err(|error| Error::Input(error.to_string()))
-            .and_then(|account| match account {
-                Account::Codex => Ok(None),
-                Account::Claude(name) => Profile::read(name).map(Some),
-            });
-        let origin = match origin {
-            None => Err("no origin in settings"),
-            Some(origin) if absolute_or_remote(origin) => Ok(origin),
-            Some(_) => Err("origin must be an absolute path or a network address"),
-        };
+        let profile = Account::for_harness(
+            &kit.harness,
+            config.and_then(|lane| lane.profile.as_deref()),
+        )
+        .map_err(|error| Error::Input(error.to_string()))
+        .and_then(profile);
         match (command, origin, worktrees, logs, profile) {
             (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile)) => Ok(Self {
                 origin,
@@ -929,13 +1225,17 @@ impl<'a> Ready<'a> {
                 worktrees,
                 attempt_roots: settings
                     .lanes
-                    .values()
-                    .filter_map(|lane| lane.worktrees.as_deref())
+                    .iter()
+                    .filter(|(name, _)| !same(name, MERGE))
+                    .filter_map(|(_, lane)| lane.worktrees.as_deref())
                     .filter(|root| !root.as_os_str().is_empty())
                     .collect(),
                 logs,
                 profile,
-                command: args.iter().map(|arg| fill(arg, kit)).collect(),
+                command: args
+                    .iter()
+                    .map(|arg| fill(arg, &kit.model, &kit.effort))
+                    .collect(),
                 direct: row.lane.adopts,
             }),
             (command, origin, worktrees, logs, profile) => {
@@ -968,10 +1268,6 @@ impl<'a> Ready<'a> {
         }
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "spawn-supervised will move the detached cm work launch"
-    )]
     fn spawn(
         &self,
         epoch: &Id,
@@ -1003,18 +1299,18 @@ impl<'a> Ready<'a> {
         // The worker inherits the lock on its log until it exits. A new loop
         // process can tell whether the worker is still setting up after a restart.
         if let Err(error) = log.try_lock() {
-            eprintln!("cm run: cannot track setup worker {launch}: {error}");
+            tracing::info!("cm run: cannot track setup worker {launch}: {error}");
         }
         let stderr = log.try_clone().map_err(|e| Error::io(&log_path, e))?;
         let cm =
             std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
         let tokens = tokens::root()?;
         let tokens = std::path::absolute(&tokens).map_err(|e| Error::io(&tokens, e))?;
-        let mut command = tokio::process::Command::new(cm);
+        let mut command = Spec::new(cm);
         command.args(["--epoch", epoch.as_str(), "work"]);
         if self.direct {
             command.arg("--direct");
-        } else {
+        } else if !same(lane, MERGE) {
             for root in &self.attempt_roots {
                 let path = std::path::absolute(root).map_err(|e| Error::io(root, e))?;
                 command.arg("--attempts-in").arg(path);
@@ -1053,21 +1349,18 @@ impl<'a> Ready<'a> {
                 "--",
             ])
             .args(&self.command)
+            .env(RUN_WORKER_LAUNCH, launch.as_str())
             .env("CM_TOKEN_DIR", tokens)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(stderr))
-            .process_group(0);
+            .env_remove("GIT_INDEX_FILE");
         if let Some(profile) = &self.profile {
             command.env("CLAUDE_CONFIG_DIR", &profile.path);
         } else {
             command.env_remove("CLAUDE_CONFIG_DIR");
         }
         telemetry::runner_child(
-            command.as_std_mut(),
+            &mut command,
             telemetry::Launch {
                 id: Some(launch.as_str()),
                 card: None,
@@ -1075,11 +1368,11 @@ impl<'a> Ready<'a> {
                 account: Some(&self.account().to_string()),
             },
         );
-        command.spawn().map_err(|e| Error::Tool {
+        let pid = command.detached(log, stderr).map_err(|e| Error::Tool {
             command: "cm work".to_owned(),
             why: e.to_string(),
         })?;
-        // The loop watches setup only. Dropping the handle leaves the worker running.
+        tracing::info!(pid, log_path = ?log_path, "worker launched");
         Ok(Launch::Worker)
     }
 }
@@ -1117,15 +1410,15 @@ fn has_inline_credentials(origin: &str) -> bool {
     !matches!(scheme.as_str(), "ssh" | "git+ssh" | "ssh+git") || user.contains(':')
 }
 
-fn fill(arg: &str, kit: &types::KitRow) -> String {
+fn fill(arg: &str, model: &str, effort: &str) -> String {
     let mut filled = String::with_capacity(arg.len());
     for part in arg.split_inclusive('}') {
         if let Some(prefix) = part.strip_suffix("{model}") {
             filled.push_str(prefix);
-            filled.push_str(&kit.model);
+            filled.push_str(model);
         } else if let Some(prefix) = part.strip_suffix("{effort}") {
             filled.push_str(prefix);
-            filled.push_str(&kit.effort);
+            filled.push_str(effort);
         } else {
             filled.push_str(part);
         }
@@ -1138,36 +1431,38 @@ async fn confirm_start(
     lane: &str,
     launch: &Id,
     reserve: impl FnOnce(u64),
-    authorize: impl FnOnce(u64) -> bool,
+    authorize: impl FnOnce() -> Option<u64>,
+    start: &tracing::Span,
 ) -> Result<bool, Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
     };
     let mut sent_at = None;
     let mut retried = false;
-    let mut authorize = Some(|now| {
-        if !authorize(now) {
-            return false;
-        }
-        sent_at = Some(now);
-        true
+    let mut authorize = Some(|| {
+        sent_at = authorize();
+        sent_at.is_some()
     });
     let attempt = || {
         let run = with(epoch, "run")?;
         let body = &body;
         let authorize = authorize.take();
         Ok(async move {
-            // Client setup reads the token and can cross the boundary. Authorize
-            // the first send here, then retry that same start even past expiry.
+            // Recheck setup holds and the gauge after client setup, just before
+            // the first send. A later failure holds the next start while this
+            // launch keeps its retries.
             if let Some(authorize) = authorize
-                && !authorize(tokens::now())
+                && !authorize()
             {
                 return Ok(None);
             }
-            call!(run, record_start, epoch.as_str(), lane, body).map(Some)
+            async { call!(run, record_start, epoch.as_str(), lane, body) }
+                .instrument(start.clone())
+                .await
+                .map(Some)
         })
     };
-    let reply = api::patiently_with(attempt, || retried = true).await;
+    let reply = api::retrying(attempt, || retried = true, start).await;
     // A refusal on a retry cannot rule out an earlier write under this launch.
     if let Some(at) = sent_at
         && (retried
@@ -1215,11 +1510,11 @@ fn launch_worker(
         ..
     } = &worker
     {
-        eprintln!("cm run: starts: {lane} launch={launch} card={card}: {reason}");
+        tracing::info!("cm run: starts: {lane} launch={launch} card={card}: {reason}");
         return Ok(worker);
     }
     if let Some(warning) = warning {
-        eprintln!("{}", warning.line);
+        tracing::warn!("{}", warning.line);
     }
     let profile = ready.profile.as_ref().map(|profile| profile.name);
     let clone = clone.display().to_string();
@@ -1227,7 +1522,7 @@ fn launch_worker(
         &serde_json::json!({"lane": lane, "launch": launch, "card": card, "profile": profile, "clone": clone}),
         || format!("lane={lane} launch={launch} card={card} profile={} clone={clone}", profile.unwrap_or("-")),
     ) {
-        eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
+        tracing::info!("cm run: starts: {lane} launch={launch} card={card}: {error}");
     }
     Ok(worker)
 }
@@ -1270,5 +1565,60 @@ mod tests {
             assert_eq!(settings.ceiling("two").unwrap().get(), 4);
         }
         assert!(parse_settings("[lanes.one]\nceiling_extra: 2".to_owned()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    fn assert_settings_error(text: &str, expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, text).unwrap();
+        let Err(error) = read_settings(&path) else {
+            panic!("expected invalid settings");
+        };
+        assert_eq!(error.to_string(), format!("{}: {expected}", path.display()));
+    }
+
+    #[test]
+    fn unquoted_origin_on_line_five() {
+        assert_settings_error(
+            "[lanes.first]\norigin = '/first'\n\n[lanes.second]\norigin = /tmp/x",
+            "line 5, column 10: string values must be quoted, expected literal string",
+        );
+    }
+
+    #[test]
+    fn numeric_origin() {
+        assert_settings_error(
+            "[lanes.build]\norigin = 98765",
+            "line 2, column 10: invalid type, expected a string",
+        );
+    }
+
+    #[test]
+    fn string_repositories() {
+        assert_settings_error(
+            "repositories = '/private'",
+            "line 1, column 16: invalid type, expected a map",
+        );
+    }
+
+    #[test]
+    fn duplicate_repository_key() {
+        assert_settings_error(
+            "[repositories]\n\"a/x\" = '/first'\n  \"a/x\" = '/second'",
+            "line 3, column 3: duplicate key \"a/x\"",
+        );
+    }
+
+    #[test]
+    fn settings_column_counts_characters() {
+        assert_settings_error(
+            "# café\r\nrepositories = { \"é/猫\" = /tmp/x }",
+            "line 2, column 26: string values must be quoted, expected literal string",
+        );
     }
 }

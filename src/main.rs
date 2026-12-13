@@ -10,6 +10,7 @@
 )]
 
 mod api;
+mod config;
 mod error;
 mod git;
 mod harness;
@@ -26,6 +27,7 @@ mod upgrade;
 mod work;
 mod worktree;
 
+use std::cell::OnceCell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -66,7 +68,7 @@ says. Git runs as you: a commit, checkout, fetch or push cm makes in a worktree 
 repository's hooks and uses your identity, signing, filters and credentials."
 )]
 struct Cli {
-    /// The epoch: the API's, and the folder its tokens are read from.
+    /// The epoch and its token folder. Defaults to CM_EPOCH, then the user's cm config.
     #[arg(long, global = true)]
     epoch: Option<Id>,
     /// Print one JSON object.
@@ -109,7 +111,9 @@ enum Command {
     /// cm wraps Git for the card, so run this rather than committing, rebasing and pushing by
     /// hand. In a worktree it commits what you left. On a direct card it rebases onto origin's
     /// main and pushes, and pushes again only when Git refuses because main moved. On a
-    /// pull-request card it pushes the branch and opens the pull request. After a direct push:
+    /// pull-request card it pushes the branch and opens the pull request. Only `cm run --loop`
+    /// starts merge work and keeps the starting branch tip through submission.
+    /// After a direct push:
     /// when cm cannot tell whether it landed, or after it the API gives no answer, refuses the
     /// token or asks for a newer cm, it stops, leaves HEAD where it is and prints, as its last
     /// line, the one `cm submit ... --commit <sha>` that finishes; a report that gets no answer
@@ -134,7 +138,9 @@ enum Command {
     /// what it left in .cm/result.json as `submit`, `verdict`, `bug-result`, `ask` or `release`
     /// would. A command that fails, leaves no result, or still runs with ten minutes of the lease
     /// left gives the claim back; so do a command that cannot start and any stop of cm's own Git
-    /// before the report, with what stopped it. A report that gets no answer, or is refused for
+    /// before the report, with what stopped it. Only `cm run --loop` starts merge work
+    /// in a fresh clone and submits its resolution to the existing pull request.
+    /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
     /// Write a child card under a bug or carding card's claim (work token).
@@ -166,7 +172,7 @@ enum Command {
     Copy,
     /// Run the starts, faults, stalls and daily copy duties (run and read tokens).
     /// With --loop, renew tokens and check weekly usage before launching workers. With --once, print the
-    /// start counts and exit non-zero if a duty failed. Only --once with --checkout can work
+    /// start counts and exit non-zero if a duty failed. Only --once with --worktree can work
     /// the ship lane (ship token). The ship script can wait two hours, so run that pass in the
     /// background or with no timeout shorter than that.
     Run(run::RunArgs),
@@ -384,14 +390,32 @@ enum TaintCommand {
 /// What every command is given beside its own arguments.
 pub struct Ctx {
     epoch: Option<Id>,
+    default_epoch: OnceCell<Id>,
+    config: OnceCell<config::Config>,
     pub json: bool,
 }
 
 impl Ctx {
+    fn config(&self) -> Result<&config::Config, Error> {
+        if let Some(config) = self.config.get() {
+            return Ok(config);
+        }
+        let config = config::Config::read()?;
+        Ok(self.config.get_or_init(|| config))
+    }
+
     pub fn epoch(&self) -> Result<&Id, Error> {
-        self.epoch.as_ref().ok_or(Error::Input(
-            "--epoch is needed: it names the epoch and its token folder".to_owned(),
-        ))
+        if let Some(epoch) = self.epoch.as_ref().or_else(|| self.default_epoch.get()) {
+            return Ok(epoch);
+        }
+        let epoch = match std::env::var("CM_EPOCH") {
+            Ok(text) => text.parse().map_err(Error::EpochEnvironment)?,
+            Err(std::env::VarError::NotPresent) => {
+                self.config()?.epoch.clone().ok_or(Error::MissingEpoch)?
+            }
+            Err(error) => return Err(Error::EpochEnvironment(error.to_string())),
+        };
+        Ok(self.default_epoch.get_or_init(|| epoch))
     }
 
     /// Prints `value` as one JSON object with --json, otherwise `plain`.
@@ -465,6 +489,8 @@ pub fn stem(file: &std::path::Path, given: Option<Id>) -> Result<Id, Error> {
 async fn run(cli: Cli) -> Result<(), Error> {
     let ctx = Ctx {
         epoch: cli.epoch,
+        default_epoch: OnceCell::new(),
+        config: OnceCell::new(),
         json: cli.json,
     };
     match cli.command {
@@ -589,6 +615,14 @@ fn main() -> ExitCode {
 #[tokio::main(flavor = "current_thread")]
 async fn run_main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(&cli.command, Command::Run(args) if args.loop_mode) {
+        run::logging::run(execute(cli)).await
+    } else {
+        execute(cli).await
+    }
+}
+
+async fn execute(cli: Cli) -> ExitCode {
     let result = if matches!(
         cli.command,
         Command::Run(_)
@@ -610,7 +644,7 @@ async fn run_main() -> ExitCode {
             ExitCode::FAILURE
         }
         Err(error) => {
-            eprintln!("cm: {error}");
+            run::logging::diagnostic!("cm: {error}");
             ExitCode::FAILURE
         }
     }

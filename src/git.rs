@@ -2,7 +2,9 @@
 //! <commit>:<path>`, and only a commit the remote's main holds, fetched by its full name
 //! and compared by id, is read.
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -86,7 +88,7 @@ const NO_GRAFTS: &str = "/dev/null/grafts";
 
 /// Git reads the repository `-C` names with its objects as stored (no replacement refs
 /// or grafts) and checks the disk itself (no file-system monitor or untracked cache).
-fn base_command(dir: &Path) -> Spec {
+pub(crate) fn base_command(dir: &Path) -> Spec {
     let mut command = Spec::new("git");
     for name in REMOVED {
         command.env_remove(name);
@@ -163,7 +165,10 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
 /// if the origin cm gave it had none. Keep the rest of the diagnostic intact.
 pub(crate) fn stderr(out: &Output) -> String {
     let text = String::from_utf8_lossy(&out.stderr);
-    let text = text.trim();
+    redact_git_output(text.trim())
+}
+
+fn redact_git_output(text: &str) -> String {
     let mut redacted = String::with_capacity(text.len());
     let mut copied = 0;
     for (separator, _) in text.match_indices("://") {
@@ -225,15 +230,32 @@ pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
 /// so no inherited `pushurl` comes after them. The placeholder is random and no secret.
 /// The rule that names `url`, which may carry a credential, is in the environment and on no
 /// command line. A failure prints `shown`, the URL without credentials.
-pub fn push_to(dir: &Path, url: &str, shown: &str, refspec: &str) -> Result<(), Error> {
+pub(crate) fn push_to(
+    dir: &Path,
+    url: &str,
+    shown: &str,
+    branch: &str,
+    head: &Oid,
+    start: Option<&Oid>,
+) -> Result<(), Error> {
     let name = crate::id::Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     let placeholder = format!("cm-push-{name}");
     let first: usize = std::env::var("GIT_CONFIG_COUNT")
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
-    let said = ["push", "--quiet", "--no-follow-tags", shown, refspec];
-    let out = command(dir)?
+    let refspec = format!("{head}:refs/heads/{branch}");
+    let reporting = if start.is_some() {
+        "--porcelain"
+    } else {
+        "--quiet"
+    };
+    let said = ["push", reporting, "--no-follow-tags", shown, &refspec];
+    let mut push = command(dir)?;
+    let hooks = start
+        .map(|start| guard_push(dir, &mut push, start))
+        .transpose()?;
+    let output = push
         .env("GIT_CONFIG_COUNT", (first + 1).to_string())
         .env(
             format!("GIT_CONFIG_KEY_{first}"),
@@ -242,13 +264,96 @@ pub fn push_to(dir: &Path, url: &str, shown: &str, refspec: &str) -> Result<(), 
         .env(format!("GIT_CONFIG_VALUE_{first}"), &placeholder)
         .args(["-c", "remote.origin.pushurl=", "-c"])
         .arg(format!("remote.origin.pushurl={placeholder}"))
-        .args(["push", "--quiet", "--no-follow-tags", "origin", refspec])
-        .start(&self::shown(dir, &said), Mode::run(Class::Network))?;
-    match out.status.success() {
-        true => Ok(()),
-        false => Err(failed(dir, &said, stderr(&out))),
+        .args(["push", reporting, "--no-follow-tags", "origin", &refspec])
+        .start(&self::shown(dir, &said), Mode::run(Class::Network));
+    if let Some(hooks) = hooks {
+        let path = hooks.path().to_owned();
+        if let Err(error) = hooks.close() {
+            eprintln!("cm: could not remove {}: {error}", path.display());
+        }
     }
+    let out = output?;
+    if !out.status.success() {
+        let mut why = stderr(&out);
+        if start.is_some()
+            && let Some(status) = out.stdout.split(|b| *b == b'\n').find_map(|line| {
+                let status = line.strip_prefix(b"!\t")?;
+                let tab = status.iter().position(|b| *b == b'\t')?;
+                Some(String::from_utf8_lossy(&status[tab + 1..]))
+            })
+        {
+            why.push('\n');
+            why.push_str(&redact_git_output(&status));
+        }
+        return Err(failed(dir, &said, why));
+    }
+    // Git omits up-to-date refs from the hook's input. A no-op is only
+    // expected when the worker is reporting the same head it started with.
+    if let Some(start) = start
+        && start != head
+        && out
+            .stdout
+            .split(|b| *b == b'\n')
+            .any(|line| line.starts_with(b"=\t"))
+    {
+        return Err(Error::Input(format!(
+            "origin's {branch} moved from {start} to {head} during the merge claim"
+        )));
+    }
+    Ok(())
 }
+
+/// Check the ref advertised to this push and let Git enforce the fast-forward and
+/// reject any move after the advertisement. Preserve the repository's own hook.
+fn guard_push(dir: &Path, push: &mut Spec, start: &Oid) -> Result<tempfile::TempDir, Error> {
+    let original = bytes(
+        dir,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "hooks/pre-push",
+        ],
+    )?;
+    let original = OsStr::from_bytes(original.strip_suffix(b"\n").unwrap_or(&original));
+    let hooks = tempfile::Builder::new()
+        .prefix("cm-push-hooks-")
+        .tempdir()
+        .map_err(|e| Error::io(&std::env::temp_dir(), e))?;
+    let hook = hooks.path().join("pre-push");
+    std::fs::write(&hook, GUARD_PUSH).map_err(|e| Error::io(&hook, e))?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| Error::io(&hook, e))?;
+    push.env("CM_PUSH_HOOKS", hooks.path())
+        .env("CM_PUSH_ORIGINAL_HOOK", original)
+        .env("CM_PUSH_EXPECTED", start.as_str())
+        .arg("--config-env=core.hooksPath=CM_PUSH_HOOKS");
+    Ok(hooks)
+}
+
+// This push has one explicit refspec and disables tag following. Git gives the hook
+// that ref's proposed update, or empty input when there is no update to send.
+const GUARD_PUSH: &str = r#"#!/bin/sh
+set -eu
+update=$(cat)
+if [ -n "$update" ]; then
+    read -r local_ref local_oid remote_ref remote_oid <<EOF
+$update
+EOF
+    if [ "$remote_oid" != "$CM_PUSH_EXPECTED" ]; then
+        printf "origin's %s moved from %s to %s during the merge claim\n" \
+            "${remote_ref#refs/heads/}" "$CM_PUSH_EXPECTED" "$remote_oid" >&2
+        exit 1
+    fi
+fi
+if [ -x "$CM_PUSH_ORIGINAL_HOOK" ]; then
+    if [ -n "$update" ]; then
+        printf '%s\n' "$update" | "$CM_PUSH_ORIGINAL_HOOK" "$@"
+    else
+        exec "$CM_PUSH_ORIGINAL_HOOK" "$@" </dev/null
+    fi
+fi
+"#;
 
 /// How Git answered a push to main that it did not fail outright.
 pub enum Pushed {

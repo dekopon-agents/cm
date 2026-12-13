@@ -74,7 +74,7 @@ fn claims_on_one_lane_select_their_origins_and_checkout_commits() {
 set -e
 cat > packet-seen
 case "$(cat packet-seen)" in
-    review|preflight) printf '{"verdict":"accept","findings":[]}' ;;
+    review|preflight) printf '{"verdict":"accept","findings":[],"blocked":null}' ;;
     bug) printf '{"result":"none"}' ;;
     work) printf '{"ask":"test worker finished"}' ;;
     *) exit 1 ;;

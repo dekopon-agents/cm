@@ -299,7 +299,7 @@
       },
       "ClaimBody": {
         "additionalProperties": false,
-        "description": "`launch` is the id of a start recorded on the lane, and keys the claim: one launch\nholds at most one claim, and asked for again on the same lane naming the same card or\nnone it is answered with that claim. `card` narrows the claim to that card and the\ngate, bug and child cards under it. `base` is the commit of the target repository the\nworker's checkout is at, which the packet names as its base unless the card's\npreflight read another. A claim of a work card on a lane that hands out packets is\nrefused without one unless the card's accepted preflight read a commit. Both may be\nleft out: no `card` asks for any card the lane may hand out, which the token's lane\nbounds, and a missing `base` is refused where a packet needs one.",
+        "description": "`launch` is the id of a start recorded on the lane, and keys the claim: one launch\nholds at most one claim, and asked for again on the same lane naming the same card or\nnone it is answered with that claim. `card` narrows the claim to that card and the\ngate, bug and child cards under it. `base` is the commit of the target repository the\nworker's checkout is at. A merge and its gates use the accepted head, otherwise an\naccepted preflight takes precedence over the checkout. Work claims with packets\nneed a client base unless one of these commits supplies it. Both fields may be\nleft out: no `card` asks for any card the lane may hand out, which the token's lane\nbounds, and a missing `base` is refused where a packet needs one.",
         "properties": {
           "base": {
             "type": "string"
@@ -544,19 +544,29 @@
         "enum": [
           "attempts",
           "asks",
-          "rounds"
+          "rounds",
+          "conflicts",
+          "merge_fixes"
         ],
         "type": "string"
       },
       "Counts": {
         "additionalProperties": false,
-        "description": "A card's three counters with a cap, and how many times a replace handed it on.",
+        "description": "A card's counters with a cap, and how many times a replace handed it on.\nOmitted conflicts and merge_fixes are zero. Each conflict starts a new merge_fixes count.",
         "properties": {
           "asks": {
             "format": "uint32",
             "type": "integer"
           },
           "attempts": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "conflicts": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "merge_fixes": {
             "format": "uint32",
             "type": "integer"
           },
@@ -1980,7 +1990,7 @@
       },
       "LaneHead": {
         "additionalProperties": false,
-        "description": "What every lane gives: its name, its cap on asks, the lane of its cards' preflight\ncards (`null` for none), the stages of gates after a submit (`[]` for none), and\nwhether its results adopt revisions. Each changes what reviews a card gets, so none\nmay be left out: a lane that left out `after` would ship its cards unreviewed.",
+        "description": "What every lane gives: its name, its cap on asks, the lane of its cards' preflight\ncards (`null` for none), the stages of gates after a submit (`[]` for none), and\nwhether its results adopt revisions. Each changes what reviews a card gets, so none\nmay be left out: a lane that left out `after` would ship its cards unreviewed.\nA table with a post-submit script gate must include a lane named `merge`.",
         "properties": {
           "adopts": {
             "type": "boolean"
@@ -2452,6 +2462,7 @@
             "card_exists": "#/components/schemas/Problem_Plain",
             "child_of_taken": "#/components/schemas/Problem_Plain",
             "claim_closed": "#/components/schemas/Problem_ClaimClosed",
+            "conflict_ship": "#/components/schemas/Problem_Plain",
             "cycle": "#/components/schemas/Problem_Plain",
             "epoch_closed": "#/components/schemas/Problem_Plain",
             "epoch_exists": "#/components/schemas/Problem_Plain",
@@ -2599,6 +2610,7 @@
               "no_live_lease",
               "lease_open",
               "gate_submits",
+              "conflict_ship",
               "not_gate",
               "target",
               "merge",
@@ -3502,7 +3514,7 @@
       },
       "ResultBody_VerdictBody": {
         "additionalProperties": false,
-        "description": "A gate card's verdict. A `fix` gives at least one finding. `target` is the commit of\nthe target repository a preflight read, and only a preflight gives one.\n`merge_commit` is the merge commit a ship gate observed, and only a ship gate's accept\ngives one. Each may be left out where it is not given; one missing where it is needed,\nor given where it is not, is refused. `usage` as a submission's.",
+        "description": "A gate card's verdict. Only a ship gate judging work may return `conflict`. A `fix` gives at least one finding. `target` is the commit of\nthe target repository a preflight read, and only a preflight gives one.\n`merge_commit` is the merge commit a ship gate observed, and only a ship gate's accept\ngives one. Each may be left out where it is not given; one missing where it is needed,\nor given where it is not, is refused. `usage` as a submission's.",
         "properties": {
           "findings": {
             "items": {
@@ -4385,7 +4397,7 @@
       },
       "Target": {
         "additionalProperties": false,
-        "description": "Where a claim's work goes, from its work card at the pin it was handed: the target\nrepository, `<owner>/<name>`; `base`, the commit the work starts from, none when no\npreflight read one and the claim gave none; `branch`, the branch of the pull request\nthe card adopts, or else `card/<epoch>/<id>`, the work card's epoch's name and its id,\neach in lower case with `%`, `.` and `~` written `%25`, `%2E` and `%7E`: the epoch's\nname whole, and the id whole while the ref `refs/heads/card/<epoch>/<id>` is at most\n255 bytes, else the same escape of as many of its first characters as leave room for\n`%-` and the first sixteen hex digits of the SHA-256 of the whole id in lower case; and\n`pull`, the number of the pull request the card adopts, when it adopts one.",
+        "description": "Where a claim's work goes, from its work card at the pin it was handed: the target\nrepository, `<owner>/<name>`; `base`, the commit the work starts from, omitted when\nthe claim gave none and the card supplied none; `branch`, the branch of the pull request\nthe card adopts, or else `card/<epoch>/<id>`, the work card's epoch's name and its id,\neach in lower case with `%`, `.` and `~` written `%25`, `%2E` and `%7E`: the epoch's\nname whole, and the id whole while the ref `refs/heads/card/<epoch>/<id>` is at most\n255 bytes, else the same escape of as many of its first characters as leave room for\n`%-` and the first sixteen hex digits of the SHA-256 of the whole id in lower case; and\n`pull`, the number of the pull request the card adopts, when it adopts one.",
         "properties": {
           "base": {
             "$ref": "#/components/schemas/TargetBase"
@@ -4411,6 +4423,9 @@
       "TargetBase": {
         "anyOf": [
           {
+            "$ref": "#/components/schemas/TargetBase_AcceptedBase"
+          },
+          {
             "$ref": "#/components/schemas/TargetBase_PreflightBase"
           },
           {
@@ -4420,11 +4435,34 @@
         "description": "The commit a claim's work starts from, by where it came from.",
         "discriminator": {
           "mapping": {
+            "accepted": "#/components/schemas/TargetBase_AcceptedBase",
             "client": "#/components/schemas/TargetBase_ClientBase",
             "preflight": "#/components/schemas/TargetBase_PreflightBase"
           },
           "propertyName": "from"
         },
+        "type": "object"
+      },
+      "TargetBase_AcceptedBase": {
+        "additionalProperties": false,
+        "description": "The accepted head at the latest ship conflict.",
+        "properties": {
+          "commit": {
+            "type": "string"
+          },
+          "from": {
+            "enum": [
+              "accepted"
+            ],
+            "example": "accepted",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "commit"
+        ],
+        "title": "TargetBase_AcceptedBase",
         "type": "object"
       },
       "TargetBase_ClientBase": {
@@ -4540,7 +4578,8 @@
       "VerdictWord": {
         "enum": [
           "accept",
-          "fix"
+          "fix",
+          "conflict"
         ],
         "type": "string"
       },
@@ -4569,6 +4608,8 @@
           "cap_attempts",
           "cap_asks",
           "cap_rounds",
+          "cap_conflicts",
+          "cap_merge_fixes",
           "refusal",
           "hand",
           "stall",
@@ -4605,7 +4646,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "openapi": "3.0.0",
   "paths": {

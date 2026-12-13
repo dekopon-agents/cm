@@ -312,7 +312,10 @@ fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
     })
 }
 
-pub(super) struct Gate(State);
+pub(super) struct Gate {
+    state: State,
+    command: &'static str,
+}
 
 pub(super) enum Permission<'a> {
     Start,
@@ -331,9 +334,26 @@ enum State {
 
 impl Gate {
     pub(super) fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
+        Self::read_for("cm run", account, profile_dir)
+    }
+
+    pub(super) fn read_for(
+        command: &'static str,
+        account: Account<'_>,
+        profile_dir: Option<&Path>,
+    ) -> Self {
         let reading = read(profile_dir);
-        Self(
-            if reading
+        tracing::debug!(
+            account = %account,
+            ceiling = account.ceiling(),
+            used_percent = reading.as_ref().ok().map(|value| value.used),
+            reset = reading.as_ref().ok().and_then(|value| value.reset.as_ref().ok()).map(tracing::field::display),
+            unread = reading.is_err(),
+            "weekly gauge read"
+        );
+        Self {
+            command,
+            state: if reading
                 .as_ref()
                 .is_ok_and(|reading| reading.used < account.ceiling())
             {
@@ -344,11 +364,11 @@ impl Gate {
                     announced: false,
                 }
             },
-        )
+        }
     }
 
     pub(super) fn hold(&self) -> Option<&str> {
-        match &self.0 {
+        match &self.state {
             State::Held(detail) => Some(detail),
             _ => None,
         }
@@ -360,7 +380,7 @@ impl Gate {
         until: Option<&'a ResetTime>,
         now: u64,
     ) -> Permission<'a> {
-        let reading = match &self.0 {
+        let reading = match &self.state {
             State::BelowCeiling => return Permission::Start,
             State::AtCeiling { reading, .. } => reading,
             State::Held(_) => return Permission::Hold,
@@ -384,15 +404,19 @@ impl Gate {
             Err(error) => format!("weekly gauge unread: {error}"),
         };
         let ceiling = account.ceiling();
-        self.0 = State::Held(format!("{usage}, ceiling {ceiling}%{refusal}"));
+        self.state = State::Held(format!("{usage}, ceiling {ceiling}%{refusal}"));
         Permission::Hold
     }
 
     pub(super) fn announce(&mut self, account: Account<'_>, until: &ResetTime) {
-        if let State::AtCeiling { announced, .. } = &mut self.0
+        if let State::AtCeiling { announced, .. } = &mut self.state
             && !std::mem::replace(announced, true)
         {
-            eprintln!("cm run: {account} pushed through (push_through until {until})");
+            let command = self.command;
+            super::logging::diagnostic!(
+                account = account.to_string(),
+                "{command}: {account} pushed through (push_through until {until})"
+            );
         }
     }
 }

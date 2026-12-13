@@ -131,16 +131,17 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
     if let Some(launch) = &args.launch {
         eprintln!("cm: claiming as launch {launch}");
     }
+    let launch = super::Launch::resolve(args.launch)?;
     let claim = ClaimArgs {
         lane,
-        launch: args.launch,
+        launch: None,
         card,
         base: None,
         worktree: None,
         reap: Vec::new(),
         direct: false,
     };
-    let taken = take(ctx, &claim, None, None, &[], Error::retried).await?;
+    let taken = take(ctx, &claim, &launch, super::Take::Claim, None, None, &[]).await?;
     let claimed = match taken.reply {
         Some(ClaimReply::Claimed(claimed)) => claimed,
         Some(ClaimReply::Capped(capped)) => {

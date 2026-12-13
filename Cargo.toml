@@ -30,16 +30,18 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = "=0.11.3"
 tar = "=0.4.46"
+tempfile = "=3.27.0"
 time = { version = "=0.3.55", features = ["parsing"] }
 tokio = { version = "=1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "process", "signal", "sync", "io-util"] }
 toml = "=1.2.3"
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.22", default-features = false, features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
 h2 = "=0.4.21"
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["trace", "gen-tonic-messages"] }
 prost = "=0.14.6"
 rustix = { version = "=1.1.6", features = ["fs"] }
-tempfile = "=3.27.0"
 
 [build-dependencies]
 openapiv3 = "=2.2.0"

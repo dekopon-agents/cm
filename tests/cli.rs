@@ -173,8 +173,20 @@ fn a_refusal_names_its_code_and_a_missing_token_names_its_file() {
 fn a_command_on_a_route_with_no_epoch_still_needs_one() {
     let api = StandIn::start(|_, _| (200, "{}".to_owned()));
     let dir = tempfile::tempdir().unwrap();
-    let out = cm(&api.url, dir.path(), &["copy"]);
-    assert!(text(&out).1.contains("--epoch is needed"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("CM_API", &api.url)
+        .env("CM_TOKEN_DIR", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("CM_EPOCH")
+        .arg("copy")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text(&out)
+            .1
+            .contains("--epoch, CM_EPOCH or an epoch in the user's cm config")
+    );
     assert!(api.requests().is_empty());
 }
 
@@ -590,6 +602,40 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
         !work.join("target").exists(),
         "the reap path went with the claim"
     );
+}
+
+#[test]
+fn a_conflict_verdict_is_only_sent_for_ship() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = StandIn::start(|_, _| {
+        (200, json!({"repeated": false, "receipt": {"kind": "judged", "card": "card-1~ship~1", "verdict": "conflict"}, "opened": []}).to_string())
+    });
+    let tokens = dir.path();
+    for lane in ["review", "ship"] {
+        token(tokens, "demo", "work", Some(lane));
+        let out = cm(
+            &api.url,
+            tokens,
+            &[
+                "--epoch", "demo", "verdict", "conflict", "--lane", lane, "--claim", "claim-1",
+            ],
+        );
+        if lane == "ship" {
+            assert!(out.status.success(), "{:?}", text(&out));
+        } else {
+            assert!(!out.status.success());
+            assert!(
+                text(&out)
+                    .1
+                    .contains("only a ship claim can give a conflict verdict")
+            );
+            assert!(api.requests().is_empty());
+        }
+    }
+    let sent = api.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/result");
+    assert_eq!(sent[0].json()["verdict"], "conflict");
 }
 
 #[test]
@@ -3503,7 +3549,10 @@ fn a_preflight_is_reset_at_its_base_and_its_verdict_sends_that_commit() {
         &std::fs::read_to_string(work.join(".cm/result.schema.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(schema["required"], json!(["verdict", "findings"]));
+    assert_eq!(
+        schema["required"],
+        json!(["verdict", "findings", "blocked"])
+    );
     let out = cm(
         &api.url,
         &tokens,

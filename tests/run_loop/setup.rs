@@ -101,8 +101,7 @@ esac
     calls(&api, DEMAND, requests(&api, DEMAND).len() + 1);
     let out = runner.stop();
     let stderr = text(&out).1;
-    let holds = stderr
-        .lines()
+    let holds = run_lines(&stderr)
         .filter(|line| line.starts_with("cm run: hold: build: setup failing "))
         .collect::<Vec<_>>();
     assert!(holds.len() >= 2, "{stderr}");
@@ -222,41 +221,60 @@ fn record_start(starts: &RefCell<Vec<Value>>, request: &Request, at: u64) {
 }
 
 #[test]
+fn a_third_failure_during_client_setup_holds_the_unsent_start() {
+    fail_first_worker(SecondStart::ReadingToken);
+}
+
+#[test]
 fn a_third_setup_failure_stops_new_starts_in_the_same_batch() {
+    fail_first_worker(SecondStart::AwaitingReply);
+}
+
+#[test]
+fn an_unanswered_start_retries_after_the_third_setup_failure() {
+    fail_first_worker(SecondStart::LostReply);
+}
+
+#[derive(Clone, Copy)]
+enum SecondStart {
+    ReadingToken,
+    AwaitingReply,
+    LostReply,
+}
+
+fn fail_first_worker(second: SecondStart) {
     let rig = Rig::new();
-    let state = rig.basic(vec![lane("build", &["a", "b", "c"], 3, 0)]);
-    let mut history = state.events.clone();
-    seed_failures(&rig, &mut history, 2);
-    let events = RefCell::new(history);
+    let mut state = rig.basic(vec![lane("build", &["a", "b", "c"], 3, 0)]);
+    seed_failures(&rig, &mut state.events, 2);
     let first_launch = rig.path("home/first-launch");
-    let fail_first = rig.path("home/fail-first");
-    let logs = rig.path("logs/build");
-    let api = StandIn::start(move |req, _| {
-        if req.path == EVENTS {
-            return event_page(&events);
-        }
+    let (pause_at, expected_sends) = match second {
+        SecondStart::ReadingToken => (1, 1),
+        SecondStart::AwaitingReply => (2, 2),
+        SecondStart::LostReply => (2, 3),
+    };
+    let (release, held) = mpsc::channel();
+    let sends = Cell::new(0);
+    let api = StandIn::start_with(move |req, _| {
         if req.path.ends_with("/starts") {
-            record_start(&events, req, seconds());
-            if events.borrow().len() == 4 {
+            sends.set(sends.get() + 1);
+            if sends.get() == 1 {
                 fs::write(&first_launch, req.json()["launch"].as_str().unwrap()).unwrap();
-            } else if events.borrow().len() == 5 {
-                // The second start is already in flight. Publish the first worker's
-                // failure before confirming this start, and keep the third slot open.
-                fs::write(&fail_first, "").unwrap();
-                let launch = fs::read_to_string(&first_launch).unwrap();
-                let outcome = logs.join(format!("{launch}.setup.json"));
-                until(|| outcome.exists().then_some(()));
+            }
+            if sends.get() == pause_at {
+                held.recv_timeout(WAIT).unwrap();
+                if matches!(second, SecondStart::LostReply) {
+                    return Reply::Disconnect;
+                }
             }
         }
         if req.path.ends_with("/claims") {
-            return (409, problem("nothing_claimable", "another worker took it"));
+            return (409, problem("nothing_claimable", "another worker took it")).into();
         }
-        state.answer(req)
+        state.answer(req).into()
     });
-    let runner = rig.run_with(
-        rig.git_wrapper(
-            &api,
-            r#"
+    let mut command = rig.git_wrapper(
+        &api,
+        r#"
 if [ -f "$HOME/first-launch" ] && [ "${PWD##*/}" = "$(cat "$HOME/first-launch")" ]; then
     i=0
     while [ ! -f "$HOME/fail-first" ] && [ "$i" -lt 1000 ]; do
@@ -267,26 +285,59 @@ if [ -f "$HOME/first-launch" ] && [ "${PWD##*/}" = "$(cat "$HOME/first-launch")"
     exit 1
 fi
 "#,
-        ),
-        "60",
     );
+    command.env("CM_PATIENCE_SECONDS", "12");
+    let runner = rig.run_with(command, "60");
+    let starts = calls(&api, "/starts", pause_at);
+    let launch = starts[0].json()["launch"].as_str().unwrap().to_owned();
+    let fail = || {
+        fs::write(rig.path("home/fail-first"), "").unwrap();
+        let outcome = rig.path(&format!("logs/build/{launch}.setup.json"));
+        until(|| outcome.exists().then_some(()));
+    };
+    match second {
+        SecondStart::ReadingToken => gauges::during_client_setup(&rig, release, fail),
+        SecondStart::AwaitingReply | SecondStart::LostReply => {
+            fail();
+            release.send(()).unwrap();
+        }
+    }
     calls(&api, "/health", 1);
-    calls(&api, "/claims", 1);
-    let out = runner.stop();
-    let stderr = text(&out).1;
-    assert_eq!(requests(&api, "/starts").len(), 2, "{stderr}");
+    let stderr = text(&runner.stop()).1;
+    let starts = requests(&api, "/starts");
+    assert_eq!(starts.len(), expected_sends, "{stderr}");
+    if let Some(sent) = starts.get(1) {
+        if matches!(second, SecondStart::LostReply) {
+            assert_eq!(sent.json(), starts[2].json(), "retry changed the launch");
+        }
+        let claims = calls(&api, "/claims", 1);
+        assert_eq!(claims.len(), 1, "{stderr}");
+        assert_eq!(claims[0].json()["card"], "b");
+        assert_eq!(claims[0].json()["launch"], sent.json()["launch"]);
+    } else {
+        assert!(requests(&api, "/claims").is_empty(), "{stderr}");
+    }
     assert!(
-        requests(&api, "/claims")
-            .iter()
-            .any(|claim| claim.json()["card"] == "b"),
-        "the in-flight start must finish: {stderr}"
-    );
-    assert!(
-        stderr.lines().any(|line| {
+        run_lines(&stderr).any(|line| {
             line.starts_with("cm run: hold: build: setup failing (3 in a row):")
                 && line.contains("fixture-batch-setup-failure")
         }),
         "{stderr}"
+    );
+    let hold = logging::has(
+        &stderr,
+        &[
+            " INFO ",
+            r#"epoch="demo""#,
+            "cm run: hold: build:",
+            r#"lane="build""#,
+            &format!(r#"launch="{launch}""#),
+        ],
+    );
+    assert_eq!(hold.matches("launch=").count(), 1, "{hold}");
+    assert!(
+        !hold.contains("card=") && !hold.contains("account="),
+        "{hold}"
     );
     assert!(requests(&api, "/faults").is_empty());
 }
@@ -562,8 +613,7 @@ esac
             }),
             "{outage}: {board}\n{stderr}"
         );
-        let holds: Vec<_> = stderr
-            .lines()
+        let holds: Vec<_> = run_lines(&stderr)
             .filter(|line| line.starts_with("cm run: hold: build: setup failing"))
             .collect();
         assert!(holds.len() >= 4, "{outage}: {stderr}");

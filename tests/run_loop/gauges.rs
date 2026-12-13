@@ -449,10 +449,37 @@ fn until_passing_during_client_setup_holds_the_first_start() {
     crossing_boundary_during_client_setup(true);
 }
 
-fn crossing_boundary_during_client_setup(until_first: bool) {
+// Install the FIFO before releasing the previous response. The writer can
+// open only once the loop is reading the token for its next start.
+pub(super) fn during_client_setup(rig: &Rig, release: mpsc::Sender<()>, action: impl FnOnce()) {
     use rustix::fs::{Mode, OFlags, open};
     use std::io::Write;
 
+    let token = rig.path("tokens/demo/run.jwt");
+    let saved = token.with_extension("saved");
+    fs::rename(&token, &saved).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&token)
+            .status()
+            .unwrap()
+            .success()
+    );
+    release.send(()).unwrap();
+    let writer = until(
+        || match open(&token, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(writer) => Some(writer),
+            Err(rustix::io::Errno::NXIO) => None,
+            Err(error) => panic!("opening test FIFO: {error}"),
+        },
+    );
+    action();
+    let contents = fs::read(&saved).unwrap();
+    fs::rename(saved, token).unwrap();
+    fs::File::from(writer).write_all(&contents).unwrap();
+}
+
+fn crossing_boundary_during_client_setup(until_first: bool) {
     let rig = Rig::new();
     let api = rig.basic(vec![lane_demand("build", 2)]);
     let (release, held) = mpsc::channel();
@@ -473,34 +500,13 @@ fn crossing_boundary_during_client_setup(until_first: bool) {
     let runner = rig.run(&api, "60");
     calls(&api, EVENTS, 1);
 
-    // Demand has read the run token. Make the next read wait for the test to
-    // supply the token, then restore the file before any later duty reads it.
-    let token = rig.path("tokens/demo/run.jwt");
-    let saved = token.with_extension("saved");
-    fs::rename(&token, &saved).unwrap();
-    assert!(
-        Command::new("mkfifo")
-            .arg(&token)
-            .status()
-            .unwrap()
-            .success()
-    );
-    release.send(()).unwrap();
-    let writer = until(
-        || match open(&token, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
-            Ok(writer) => Some(writer),
-            Err(rustix::io::Errno::NXIO) => None,
-            Err(error) => panic!("opening test FIFO: {error}"),
-        },
-    );
-    assert!(
-        wall_seconds() < boundary,
-        "client setup must start before the boundary"
-    );
-    until_passes(boundary);
-    let contents = fs::read(&saved).unwrap();
-    fs::rename(saved, token).unwrap();
-    fs::File::from(writer).write_all(&contents).unwrap();
+    during_client_setup(&rig, release, || {
+        assert!(
+            wall_seconds() < boundary,
+            "client setup must start before the boundary"
+        );
+        until_passes(boundary);
+    });
 
     calls(&api, "/health", 1);
     let stderr = text(&runner.stop()).1;
@@ -1080,6 +1086,34 @@ fi
 }
 
 #[test]
+fn a_loop_worker_keeps_its_explicit_lane_when_operator_defaults_differ() {
+    let rig = Rig::new();
+    let config = rig.path("operator-config");
+    create(&config.join("cm"));
+    let table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    assert!(table.contains("adopts = false"));
+    fs::write(
+        config.join("cm/lanes.toml"),
+        table.replace("adopts = false", "adopts = true"),
+    )
+    .unwrap();
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let mut command = rig.cmd(&api);
+    command.env("XDG_CONFIG_HOME", config);
+    let runner = rig.run_with(command, "60");
+    let report = until(|| {
+        api.requests()
+            .into_iter()
+            .find(|req| req.path.ends_with("/asks") || req.path.ends_with("/release"))
+    });
+    runner.stop();
+    assert!(report.path.ends_with("/asks"), "{:?}", report.json());
+    let claims = requests(&api, "/claims");
+    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
+    assert_eq!(rig.gauge_calls(), [CODEX_ARGS]);
+}
+
+#[test]
 fn once_prints_counts_without_reading_a_weekly_gauge() {
     let rig = Rig::new();
     rig.gauge("codex", 99.0, None);
@@ -1172,8 +1206,7 @@ esac
         "{stderr}"
     );
     assert!(stderr.contains("first start refused"), "{stderr}");
-    let failures: Vec<_> = stderr
-        .lines()
+    let failures: Vec<_> = run_lines(&stderr)
         .filter(|line| line.contains("Skipping starts"))
         .collect();
     assert_eq!(failures.len(), 3, "{stderr}");

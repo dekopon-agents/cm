@@ -366,6 +366,16 @@ pub fn renew(key: &SigningKey, epoch: &Id, within: i64) -> Result<Vec<PathBuf>, 
             path,
             sign(key, &Claims::new(grant, &claims.sub, exp))?.as_bytes(),
         )?;
+        let lane = match grant {
+            Grant::Work { lane, .. } => Some(lane.as_str()),
+            _ => None,
+        };
+        tracing::info!(
+            token = grant.name(),
+            lane,
+            expires_at = exp,
+            "token renewed"
+        );
     }
     Ok(due.into_iter().map(|(path, _, _)| path).collect())
 }
