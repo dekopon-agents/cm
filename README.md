@@ -196,6 +196,11 @@ releases each retry as ambiguous until someone moves the stale clone out of `wor
 The release reason names both launches. Ctrl-C lets an in-flight start finish through its
 API retries and launches its worker if confirmed. Workers already launched finish independently.
 
+When a loop pass sees a card cancellation, it asks that card's worker to stop, even
+after a loop restart. The harness gets the same five-second grace period as at lease
+cutoff. The worker leaves the clone intact and skips reporting. A cancelled ship
+worker stops polling without sending a verdict or removing an existing queue entry.
+
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
 pass to two, then four, up to ten minutes.

@@ -18,8 +18,9 @@ use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
 use crate::work::Held;
 
-/// How a pass ends: its report, or a give-back that fails the pass.
+/// How a pass ends: its report, a give-back, or cancellation without a report.
 pub enum End {
+    Cancelled,
     Accept(Oid),
     Fix(String),
     Conflict(String),
@@ -30,17 +31,18 @@ pub enum End {
     NoQueue(String),
 }
 
-/// Why the steps stopped short of a report: the forge refused `gh`'s login, the script cannot
-/// tell what happened or ran out of time (step 8), or the API failed a note.
+/// Why the steps stopped short of a report. Only an uncertain outcome
+/// or timeout (`Out`) calls for the final queue read in step 8.
 enum Halt {
+    Cancelled,
     Auth(String),
     Out(String),
-    Api(Error),
+    Failed(Error),
 }
 
 impl From<Error> for Halt {
     fn from(error: Error) -> Self {
-        Self::Api(error)
+        Self::Failed(error)
     }
 }
 
@@ -224,6 +226,20 @@ fn wrong_repository(dir: &Path, repo: &str) -> Result<Option<String>, Error> {
     )))
 }
 
+pub(super) fn cancelled(status: Option<&Path>) -> Result<bool, Error> {
+    let Some(status) = status else {
+        return Ok(false);
+    };
+    let marker = setup::cancellation(status);
+    let cancelled = marker
+        .try_exists()
+        .map_err(|error| Error::io(&marker, error))?;
+    if cancelled {
+        eprintln!("cm run: ship: card cancelled, stopping without reporting");
+    }
+    Ok(cancelled)
+}
+
 pub(super) async fn run(
     epoch: &Id,
     held: &Held,
@@ -256,7 +272,7 @@ pub(super) async fn run(
         Ok(named) => named,
         Err(why) => return Ok(End::Release(why)),
     };
-    let pass = Pass::start(epoch, held, &claimed.card, named, dir).await?;
+    let pass = Pass::start(epoch, held, &claimed.card, named, dir, status).await?;
     // Keep the one-off check and ordinary release after the note read.
     if status.is_none()
         && let Some(why) = wrong_repository(dir, &pass.forge.repo)?
@@ -267,6 +283,7 @@ pub(super) async fn run(
 }
 
 struct Pass<'a> {
+    status: Option<&'a Path>,
     epoch: &'a Id,
     held: &'a Held,
     forge: Forge<'a>,
@@ -287,6 +304,7 @@ impl<'a> Pass<'a> {
         card: &str,
         named: Named,
         dir: &'a Path,
+        status: Option<&'a Path>,
     ) -> Result<Self, Error> {
         let minute = minute();
         let deadline = Instant::now() + minute * 120;
@@ -303,6 +321,7 @@ impl<'a> Pass<'a> {
         let notes = notes
             .filter(|n| !matches!(note(&n.note), Note::Closed) || asked.contains(&n.generation));
         Ok(Self {
+            status,
             epoch,
             held,
             forge: Forge {
@@ -325,11 +344,12 @@ impl<'a> Pass<'a> {
         };
         match end {
             Ok(end) => Ok(end),
+            Err(Halt::Cancelled) => Ok(End::Cancelled),
             Err(Halt::Auth(why)) => Ok(End::Release(format!(
                 "the forge refused gh's login, so the ship script stopped: {why}"
             ))),
             Err(Halt::Out(why)) => Ok(End::Ask(why)),
-            Err(Halt::Api(error)) => Err(error),
+            Err(Halt::Failed(error)) => Err(error),
         }
     }
 
@@ -380,7 +400,17 @@ impl<'a> Pass<'a> {
         })
     }
 
-    async fn note(&mut self, text: String) -> Result<(), Error> {
+    // A blocking forge command can outlast the worker's timer. Do not
+    // start another operation, especially an enqueue, after cancellation.
+    fn check_cancelled(&self) -> Result<(), Halt> {
+        if cancelled(self.status)? {
+            return Err(Halt::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn note(&mut self, text: String) -> Result<(), Halt> {
+        self.check_cancelled()?;
         let (epoch, claim) = (self.epoch.to_string(), self.held.claim().to_owned());
         api::patiently(|| {
             let (ship, epoch, claim) = (with(self.epoch, "ship")?, epoch.clone(), claim.clone());
@@ -403,6 +433,7 @@ impl<'a> Pass<'a> {
     /// while the forge fails to answer, until the two hours run out.
     async fn patient<T>(&self, call: impl Fn(&Forge<'a>) -> Result<T, Failed>) -> Result<T, Halt> {
         loop {
+            self.check_cancelled()?;
             match call(&self.forge) {
                 Ok(answer) => return Ok(answer),
                 Err(Failed::Other(why)) if !self.wait().await => return Err(Halt::Out(why)),
@@ -417,6 +448,7 @@ impl<'a> Pass<'a> {
         &self,
         call: impl Fn(&Forge<'a>) -> Result<T, Failed>,
     ) -> Result<Result<T, String>, Halt> {
+        self.check_cancelled()?;
         match call(&self.forge) {
             Ok(answer) => Ok(Ok(answer)),
             Err(Failed::Other(why)) => Ok(Err(why)),
@@ -723,6 +755,7 @@ impl<'a> Pass<'a> {
     /// note no entry, removal or merge has answered stays the next claim's to watch, so its
     /// drop is asked about and never armed past.
     async fn out(&mut self, why: String) -> Result<End, Halt> {
+        self.check_cancelled()?;
         let pull = match self.forge.pull() {
             Ok(pull) => pull,
             Err(Failed::Other(read)) => {
@@ -752,6 +785,7 @@ impl<'a> Pass<'a> {
             Ok(()) => format!("took its entry {entry} out of the queue"),
             Err(failed) => format!("could not take its entry {entry} out of the queue: {failed}"),
         };
+        self.check_cancelled()?;
         let back = match self.forge.pull() {
             Ok(back) => back,
             Err(Failed::Other(read)) => {

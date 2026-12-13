@@ -45,6 +45,32 @@ fn gate() -> (u16, String) {
 
 #[test]
 fn queued_ship_allows_model_work_and_reports_after_interrupt() {
+    queued_ship(Finish::Interrupt);
+}
+
+#[test]
+fn cancelled_ship_stops_waiting_without_reporting() {
+    queued_ship(Finish::Cancel);
+}
+
+#[test]
+fn ship_cancelled_during_the_final_read_skips_the_verdict() {
+    queued_ship(Finish::CancelDuringRead);
+}
+
+#[test]
+fn ship_cancelled_during_status_does_not_enqueue() {
+    queued_ship(Finish::CancelDuringStatus);
+}
+
+enum Finish {
+    Interrupt,
+    Cancel,
+    CancelDuringRead,
+    CancelDuringStatus,
+}
+
+fn queued_ship(finish: Finish) {
     let rig = Rig::new();
     configure(&rig, 2);
     let work = rig.path("work");
@@ -81,15 +107,21 @@ fn queued_ship_allows_model_work_and_reports_after_interrupt() {
         &rig.path("bin"),
         "gh",
         r#"
+marker="$HOME/../logs/ship/$CM_RUN_WORKER_LAUNCH.setup.cancelled"
 case "$*" in
   *"query Pull"*)
-    if test -e "$HOME/finish"; then cat "$HOME/merged"
+    if test -e "$HOME/finish"; then
+      touch "$HOME/read-merge"
+      if test -e "$HOME/cancel-on-read"; then touch "$marker"; fi
+      cat "$HOME/merged"
     elif test -e "$HOME/enqueued"; then touch "$HOME/waiting"; cat "$HOME/queued"
     else cat "$HOME/open"; fi ;;
   "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
   *"mutation Enqueue"*) echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"E"}}}}'
     touch "$HOME/enqueued" ;;
-  *"statuses/"*) echo '{}' ;;
+  *"statuses/"*)
+    if test -e "$HOME/cancel-on-status"; then touch "$marker" "$HOME/waiting"; fi
+    echo '{}' ;;
   *) exit 4 ;;
 esac
 "#,
@@ -133,14 +165,13 @@ esac
     });
     let mut command = rig.cmd(&api);
     command.env("CM_SHIP_MINUTE_MS", "200");
+    if matches!(finish, Finish::CancelDuringStatus) {
+        fs::write(rig.path("home/cancel-on-status"), "").unwrap();
+    }
     let runner = rig.run_with(command, "1");
     calls(&api, "/asks", 1);
     let out = runner.stop();
     assert!(requests(&api, "/result").is_empty());
-    fs::write(rig.path("home/finish"), "").unwrap();
-    let result = calls(&api, "/result", 1)[0].json();
-    assert_eq!(result["verdict"], "accept");
-    assert_eq!(result["merge_commit"], merge);
     assert_eq!(requests(&api, START).len(), 1, "{:?}", text(&out));
     assert_eq!(requests(&api, CLAIM).len(), 1);
     let start = requests(&api, START)[0].json();
@@ -150,7 +181,59 @@ esac
         json!({"launch":launch, "card":GATE})
     );
     assert_eq!(requests(&api, "/build/claims")[0].json()["card"], "later");
-    let log = fs::read_to_string(rig.path(&format!("logs/ship/{launch}.log"))).unwrap();
+    let log = rig.path(&format!("logs/ship/{launch}.log"));
+    let marker = log.with_extension("setup.cancelled");
+    let ready = rig.path("home/finish");
+    match finish {
+        Finish::Interrupt => {
+            fs::write(ready, "").unwrap();
+            let result = calls(&api, "/result", 1)[0].json();
+            assert_eq!(result["verdict"], "accept");
+            assert_eq!(result["merge_commit"], merge);
+        }
+        Finish::Cancel => {
+            let mut replay = rig.basic(Vec::new());
+            let mut started = start_event(2, "ship", rig.now);
+            started["launch"] = json!(launch);
+            replay.events.extend([
+                started,
+                claim_event(3, "ship", rig.now, &start["launch"], GATE, 1),
+                json!({"seq":4,"at":rig.now,"actor":"test","verb":"cancel",
+                    "event":{"verb":"cancel","card":GATE,"dependents":"keep","reason":"obsolete"},
+                    "opened":[]}),
+            ]);
+            let replay = replay.serve();
+            let restarted = rig.run(&replay, "60");
+            until(|| marker.exists().then_some(()));
+            fs::write(ready, "").unwrap();
+            restarted.stop();
+        }
+        Finish::CancelDuringRead => {
+            fs::write(rig.path("home/cancel-on-read"), "").unwrap();
+            fs::write(ready, "").unwrap();
+        }
+        Finish::CancelDuringStatus => fs::write(ready, "").unwrap(),
+    }
+    until(|| match fs::File::open(&log).unwrap().try_lock() {
+        Ok(()) => Some(()),
+        Err(fs::TryLockError::WouldBlock) => None,
+        Err(fs::TryLockError::Error(error)) => panic!("{error}"),
+    });
+    if !matches!(finish, Finish::Interrupt) {
+        assert!(marker.exists());
+        assert_eq!(
+            rig.path("home/enqueued").exists(),
+            !matches!(finish, Finish::CancelDuringStatus)
+        );
+        for suffix in ["/result", "/release", "/claim-gate/asks"] {
+            assert!(requests(&api, suffix).is_empty(), "reported {suffix}");
+        }
+        assert_eq!(
+            rig.path("home/read-merge").exists(),
+            matches!(finish, Finish::CancelDuringRead)
+        );
+    }
+    let log = fs::read_to_string(log).unwrap();
     assert!(
         log.contains(&format!("claimed {GATE} as launch {launch}")),
         "{log}"
