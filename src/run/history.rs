@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
-use super::{CLAIM, HOUR, started_on};
+use super::{CLAIM, DemandTime, HOUR, setup, started_on};
 use crate::api::{
     self,
     types::{self, EventView, FormView, Receipt, StateView},
@@ -138,31 +138,27 @@ impl History {
             .get(&start.launch.as_deref()?.to_ascii_lowercase())
     }
 
-    pub(super) fn claimed(&self, launch: &str) -> bool {
-        self.launches.contains_key(launch)
-    }
-
-    pub(super) fn unclaimed<'a>(
-        &'a self,
-        events: &'a [types::Logged],
-        lane: &'a str,
-        now: u64,
-    ) -> impl Iterator<Item = &'a types::Logged> {
-        started_on(events, lane).filter(move |start| {
-            now.saturating_sub(start.at) < CLAIM && self.claim(start).is_none()
-        })
-    }
-
     pub(super) fn pending(
         &self,
         events: &[types::Logged],
         lane: &types::LaneDemand,
-        now: u64,
+        demand: DemandTime,
+        setups: Option<&setup::History>,
     ) -> usize {
-        let pending = self.unclaimed(events, &lane.lane, now).count();
-        // Events are read after demand. Honor a start recorded between the reads
-        // without assigning a second worker to a card already reserved by demand.
-        pending.max(lane.starts_pending as usize)
+        let pending = super::pending(lane, events, demand, |id| setups?.failure(id));
+        // A start can land between demand and events. A completed setup cannot
+        // still be waiting to claim, even if its claim missed the snapshot.
+        let unclaimed = started_on(events, &lane.lane)
+            .filter(|start| {
+                demand.received.saturating_sub(start.at) < CLAIM
+                    && self.claim(start).is_none()
+                    && !start
+                        .launch
+                        .as_deref()
+                        .is_some_and(|id| setups.is_some_and(|s| s.completed(id)))
+            })
+            .count();
+        pending.max(unclaimed)
     }
 
     pub(super) fn budget(

@@ -1,8 +1,16 @@
 //! Run the actual loop and its workers with a local Git origin and a stand-in API.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
+#[path = "run_loop/repositories.rs"]
+mod repositories;
+#[path = "run_loop/reviews.rs"]
+mod reviews;
+#[path = "run_loop/setup.rs"]
+mod setup;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -146,6 +154,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
             .env("CM_TOKEN_DIR", "tokens")
             .env("CM_PATIENCE_SECONDS", "3")
             .env("HOME", self.path("home"))
+            .env("XDG_STATE_HOME", self.path("state"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -317,6 +326,18 @@ fn requests(api: &StandIn, suffix: &str) -> Vec<Request> {
         .into_iter()
         .filter(|req| req.path.split('?').next().unwrap().ends_with(suffix))
         .collect()
+}
+
+const PASS_LINE: &str = "cm run: pass at ";
+
+fn pass_time(line: &str) -> u64 {
+    let timestamp = line.strip_prefix(PASS_LINE).expect(line);
+    assert!(timestamp.ends_with('Z'), "{line}");
+    time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+        .unwrap()
+        .unix_timestamp()
+        .try_into()
+        .unwrap()
 }
 
 fn lane(name: &str, cards: &[&str], room: u32, pending: u32) -> Value {
@@ -538,7 +559,9 @@ fn the_loop_launches_direct_workers_and_leaves_the_grant_to_cm_work() {
         calls(&api, "/claim-card-2/asks", 1);
         let out = runner.stop();
         let (stdout, stderr) = text(&out);
-        assert!(stderr.is_empty(), "{stderr}");
+        let lines: Vec<_> = stderr.lines().collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        pass_time(lines[0]);
         let starts = requests(&api, "/starts");
         assert_eq!(starts.len(), 2);
         let direct_report = if granted { "asks" } else { "release" };
@@ -739,6 +762,7 @@ test ! -e private-commit || exit 2
                 .unwrap()
                 .contains("command failed")
         );
+        assert!(releases[0].json().get("setup").is_none());
         assert!(
             releases
                 .iter()
@@ -837,6 +861,11 @@ fn capacity_pending_starts_and_wasted_starts_bound_launches() {
         lane("full", &["no-room"], 0, 0),
         lane("ceiling", &["at-ceiling"], 8, 0),
         lane("over", &["over-ceiling"], 8, 0),
+        lane("pending", &["card-a", "card-b"], 1, 9),
+        lane("empty", &[], 0, 0),
+        lane("ship", &["ready-to-ship"], 0, 0),
+        json!({"lane": "human", "claimable": ["for-a-person"], "starts_pending": 0,
+            "starts_unclaimed": 0}),
     ]);
     wasted_start(&mut api.events, "hour", rig.now - 3600, 1);
     let mut generation = 2;
@@ -905,6 +934,80 @@ fn capacity_pending_starts_and_wasted_starts_bound_launches() {
         assert_eq!(lines.len(), 1, "{stderr}");
         let frees = gauges::stamp(frees);
         assert!(lines[0].contains(&format!("frees at {frees}")), "{stderr}");
+    }
+}
+
+#[test]
+fn run_ceiling_is_reread_and_bounds_launches() {
+    let rig = Rig::new();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&format!("{settings}\n[run]\nceiling = 0\n"));
+    let mut api = rig.basic(vec![lane("build", &["card-1", "over-hour"], 2, 0)]);
+    wasted_start(&mut api.events, "build", rig.now - 3600, 1);
+    for generation in 2..=30 {
+        wasted_start(
+            &mut api.events,
+            "build",
+            rig.now - 180 + generation * 3,
+            generation,
+        );
+    }
+    let demands = Cell::new(0);
+    let (release, held) = mpsc::channel();
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            demands.set(demands.get() + 1);
+            if demands.get() > 2 {
+                return (200, json!({"lanes": []}).to_string());
+            }
+        }
+        if req.path == EVENTS && demands.get() == 1 {
+            return (
+                200,
+                json!({"lineage": "l-1", "page": "all", "entries": &api.events[..1]}).to_string(),
+            );
+        }
+        if req.path == "/health" && demands.get() == 1 {
+            held.recv_timeout(WAIT).unwrap();
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "2");
+    calls(&api, "/health", 1);
+    assert!(requests(&api, "/starts").is_empty());
+    rig.settings(&format!("{settings}\n[run]\nceiling = 30\n"));
+    release.send(()).unwrap();
+    calls(&api, "/health", 2);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    calls(&api, "/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    assert!(
+        stderr.contains("build held (fault: run.ceiling = 0 pauses starts)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cm run: settings:"), "{stderr}");
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "card-1");
+}
+
+#[test]
+fn invalid_run_ceiling_is_named_and_redacted_without_stopping_the_pass() {
+    let rig = Rig::new();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    for bad in ["-1", "1.5", r#""private value, expected an integer""#] {
+        rig.settings(&format!("{settings}\n[run]\nceiling = {bad}\n"));
+        let mut api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+        api.copy_age = None;
+        let api = api.serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/v1/copies", 1);
+        let stderr = text(&runner.stop()).1;
+        assert!(requests(&api, "/starts").is_empty());
+        assert!(
+            stderr.contains("build held (fault: settings: settings.toml: run.ceiling"),
+            "{bad}: {stderr}"
+        );
+        assert!(!stderr.contains("private value"), "{stderr}");
+        assert!(!stderr.contains("cm run: hold: "), "{stderr}");
     }
 }
 
@@ -1274,13 +1377,15 @@ fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
         let runner = rig.run(&api, "60");
         calls(&api, "/asks", 1);
         let stderr = text(&runner.stop()).1;
+        let mut lines = stderr.lines();
+        pass_time(lines.next().unwrap());
         if admin {
             assert!(
                 stderr.contains("renewal:") && stderr.contains("is an admin token"),
                 "{stderr}"
             );
         } else {
-            assert!(stderr.is_empty(), "{stderr}");
+            assert_eq!(lines.next(), None, "{stderr}");
         }
     }
 }
@@ -1300,9 +1405,8 @@ fn a_failed_duty_keeps_the_daily_copy_and_later_passes_running() {
         api.answer(req)
     });
     let runner = rig.run(&api, "1");
-    calls(&api, "/health", 2);
+    calls(&api, "/stalls", 1);
     let out = runner.stop();
-    assert!(requests(&api, "/stalls").is_empty());
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
     assert_eq!(&paths[..4], [DEMAND, "/health", "/v1/copies", DEMAND]);
     assert!(
@@ -1356,7 +1460,15 @@ fn an_overlong_pass_is_followed_promptly_by_a_whole_new_pass() {
     let released = Instant::now();
     release.send(()).unwrap();
     let second = began.recv_timeout(WAIT).unwrap();
-    runner.stop();
+    let out = runner.stop();
+    let (stdout, stderr) = text(&out);
+    assert!(!stdout.contains(PASS_LINE), "{stdout}");
+    let passes: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with(PASS_LINE))
+        .collect();
+    assert_eq!(passes.len(), 2, "{stderr}");
+    assert!(pass_time(passes[1]) >= pass_time(passes[0]) + 5, "{stderr}");
     assert!(second.duration_since(released) < Duration::from_secs(4));
     let paths: Vec<_> = api
         .requests()
@@ -1376,7 +1488,10 @@ fn interrupt_in_the_wait_exits_without_another_pass() {
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
     thread::sleep(Duration::from_millis(100));
-    runner.stop();
+    let stderr = text(&runner.stop()).1;
+    let lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "{stderr}");
+    pass_time(lines[0]);
     assert_eq!(requests(&api, DEMAND).len(), 1);
 }
 
@@ -1417,9 +1532,11 @@ fn interrupt_during_events_reports_the_read_failure_before_exiting() {
     release.send(()).unwrap();
     let out = runner.finish();
     let (_, stderr) = text(&out);
+    let (pass, failure) = stderr.split_once('\n').unwrap();
+    pass_time(pass);
     assert_eq!(
-        stderr,
-        "cm run: demand: the events could not be read: the API failed: store: events unavailable\n"
+        failure,
+        "cm run: events: the API failed: store: events unavailable. Skipping starts\n"
     );
     assert_eq!(api.requests().len(), 2);
 }
@@ -1853,7 +1970,7 @@ fn a_malformed_ceiling_holds_just_its_lane_until_repaired() {
 }
 
 #[test]
-fn an_unclaimed_launch_reserves_its_card_when_demand_reorders() {
+fn pending_starts_skip_the_front_of_reordered_demand() {
     let rig = Rig::new();
     let at = rig.now;
     let api = rig.basic(vec![]);
@@ -1892,7 +2009,7 @@ fn an_unclaimed_launch_reserves_its_card_when_demand_reorders() {
     runner.stop();
     assert_eq!(requests(&api, "/starts").len(), 2);
     assert!(
-        reported[0].path.contains("/claim-one/"),
+        reported[0].path.contains("/claim-two/"),
         "{}",
         reported[0].path
     );
@@ -1958,99 +2075,46 @@ fn waste_and_pending_have_separate_expiries_and_resolution_is_said() {
 }
 
 #[test]
-fn shared_read_and_configuration_faults_name_all_affected_lanes_once() {
-    for operation in ["events", "board", "configuration"] {
-        let rig = Rig::new();
-        if operation == "configuration" {
-            rig.settings("[harnesses");
-        }
-        let api = rig.basic(vec![
+fn shared_configuration_errors_hold_each_lane_once() {
+    let rig = Rig::new();
+    rig.settings("[harnesses");
+    let api = rig
+        .basic(vec![
             lane("build", &["first"], 1, 0),
             lane("review", &["second"], 1, 0),
-            lane("triage", &["third"], 1, 0),
-        ]);
-        let failures = Cell::new(0);
-        let api = StandIn::start(move |req, _| {
-            if (operation == "events" && req.path == EVENTS)
-                || (operation == "board" && req.path == BOARD)
-            {
-                failures.set(failures.get() + 1);
-                return (
-                    503,
-                    problem("store", &format!("shared read failed #{}", failures.get())),
-                );
-            }
-            api.answer(req)
-        });
-        let runner = rig.run(&api, "1");
-        calls(&api, "/health", 2);
-        let stderr = text(&runner.stop()).1;
-        let holds: Vec<_> = stderr
-            .lines()
-            .filter(|line| line.contains("held (fault:"))
-            .collect();
-        assert_eq!(holds.len(), 1, "{operation}: {stderr}");
-        assert!(holds[0].contains("lanes build, review, triage"), "{stderr}");
-        assert!(
-            holds[0].contains(match operation {
-                "configuration" => "settings",
-                _ => "shared read failed",
-            }),
-            "{stderr}"
-        );
-        assert!(requests(&api, "/starts").is_empty());
-        assert!(requests(&api, "/stalls").is_empty());
-    }
-}
-
-#[test]
-fn a_restart_does_not_turn_old_demand_weekly_holds_or_pending_starts_into_stalls() {
-    let rig = Rig::new();
-    rig.configure(&[
-        ("build", "codex-exec", "model-a", "high"),
-        ("pending", "codex-exec", "model-a", "high"),
-        ("paused", "codex-exec", "model-a", "high"),
-        ("quiet", "codex-exec", "model-a", "high"),
-    ]);
-    fs::write(
-        rig.path("home/gauge-codex.json"),
-        r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#,
-    )
-    .unwrap();
-    let mut api = rig.basic(vec![
-        lane("build", &["weekly"], 1, 0),
-        lane("pending", &["in-flight"], 1, 1),
-        lane("paused", &["blocked"], 1, 0),
-        lane("quiet", &["unexplained"], 0, 0),
-    ]);
-    api.events[0]["at"] = json!(rig.now - 2 * 86400);
-    api.events.push(start_event(2, "pending", rig.now - 30));
-    let api = StandIn::start(move |req, _| {
-        if req.path == BOARD {
-            return (
-                200,
-                board(json!([{"lane": "PAUSED", "paused": true}])).to_string(),
-            );
-        }
-        api.answer(req)
-    });
-    for count in [2, 4] {
-        let runner = rig.run(&api, "1");
-        calls(&api, "/health", count);
-        let stderr = text(&runner.stop()).1;
-        assert_eq!(stderr.matches("codex held").count(), 1, "{stderr}");
+        ])
+        .serve();
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    for lane in ["build", "review"] {
         assert_eq!(
             stderr
-                .matches("paused held (fault: lane is paused)")
+                .matches(&format!("{lane} held (fault: settings:"))
                 .count(),
             1,
             "{stderr}"
         );
-        assert!(!stderr.contains("owner notice"), "{stderr}");
     }
     assert!(requests(&api, "/starts").is_empty());
-    assert!(requests(&api, "/faults").is_empty());
-    assert!(requests(&api, "/stalls").is_empty());
+}
+
+#[test]
+fn quiet_epoch_stalls_only_cards_left_after_pending_and_confirmed_starts() {
+    let rig = Rig::new();
+    let mut api = rig.basic(vec![lane("build", &["pending", "started", "left"], 2, 0)]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    api.events.push(start_event(2, "build", rig.now - 30));
+    let api = api.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    calls(&api, "/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "started");
+    let stalls = requests(&api, "/stalls");
+    assert_eq!(stalls.len(), 1, "{stderr}");
+    assert_eq!(stalls[0].json()["card"], "left");
+    assert!(!stderr.contains("held"), "{stderr}");
 }
 
 #[test]

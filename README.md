@@ -20,41 +20,69 @@ Start the runner with
 `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
 Each pass renews tokens due within six hours and rereads both configuration files. The lane
 table uses the same format as `cm epoch apply` and supplies each lane's harness, model and
-effort. The runner settings map each harness to its command and each lane to its repository
-and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
+effort. The runner settings map each harness to its command and each lane to its fallback
+origin and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
 `adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
 on the origin's `main` grants direct commits for the claim's target repository.
 
 ```toml
+[run]
+ceiling = 6
+
 [harnesses]
 codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
+
+[repositories]
+"owner/another-repository" = "/path/to/another-repository.git"
 
 [lanes.example-worker]
 origin = "/path/to/repository.git"
 worktrees = "/path/to/worktrees"
 logs = "/path/to/logs"
-ceiling = 6
+ceiling = 2
 ```
 
-Use an absolute local path or a network address for `origin`. Each lane fetches and pushes
-through that address. The `worktrees` and `logs` directories can be relative to the runner's
-working directory. A `claude-print` lane requires a `profile` that names an existing
+Each model lane has a rolling hourly ceiling of six wasted starts by default. Set
+`ceiling` to a positive integer in the lane's table to override the default on the
+next pass. A malformed ceiling line holds just that lane. The optional `[run] ceiling`
+sets the shared default. Zero there pauses all model starts.
+
+The loop charges a start when its claim is released or lapses without a submission,
+verdict, bug result or ask. Unresolved starts reserve slots. The loop skips the front
+of each claimable list in demand order for pending starts. The one-off count still
+charges every start in the last hour.
+
+Use an absolute local path or a network address for each origin. The lane's `origin` is
+required. The optional `[repositories]` table uses case-insensitive repository names, with
+one entry per repository. With the table present, use Git's credential helpers or SSH keys
+for authentication. Mapped origins and lane fallbacks must omit inline credentials. The
+`worktrees` and `logs` directories can be relative to the runner's working directory.
+A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.
-
-Set `ceiling` in a lane's settings table to a positive integer. It defaults to six per
-rolling hour and takes effect on the next pass. A malformed ceiling line holds its lane
-until repaired. The allowance counts starts whose claims were released or lapsed without a
-report. Submissions, verdicts, bug results, and asks leave the allowance available. Unresolved starts reserve slots while they can still claim
-or report. Three consecutive starts that miss the ten-minute claim window pause the lane.
 
 Before the pass sends any starts, it reads each account needed for those starts with
 `codexbar`. A pass holds an account's starts if its weekly gauge is unavailable or has
 reached the ceiling. The ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
 Workers already running continue.
 
-To authorize starts past a ceiling, add a top-level `push_through` entry to the settings file.
-Use the account's weekly `resetsAt` from `codexbar` as `until`.
+The loop logs the start of each pass to stderr. For each lane with work left, it logs
+a hold once for a fault, a weekly account gauge or an hourly ceiling. A different
+account or a new time when a slot frees changes the reason. Changes in gauge readings,
+resets and error wording do not. A worker launch, a pass with no claimable cards on
+the lane or a restart lets the loop announce that hold again. An observed weekly
+hold also covers full lanes on that account. Capacity alone produces no hold line.
+
+If demand, events or the board cannot be read, the loop skips starts and logs the
+failed read once until it succeeds. It remembers the previous lane holds across
+these failures.
+
+Both modes file stalls after a day without an epoch write other than starts. They
+skip pending starts and cards whose starts the pass confirmed. A newer card write or
+lease end delays that card's stall. A weekly hold alone does not prevent a stall.
+
+To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
+settings file. Use the account's weekly `resetsAt` from `codexbar` as `until`.
 
 ```toml
 push_through = [{ account = "codex", until = "2026-12-14T00:00:00Z" }]
@@ -64,17 +92,38 @@ The reported reset must be within one hour of `until`. The earlier time ends the
 even during a pass. Delete the entry to withdraw authorization for the next pass. If the gauge
 supplies no reset, the loop holds starts at the ceiling.
 
-The loop logs holds when they begin or change reason. Hourly holds show when wasted
-starts expire and how long unresolved starts may reserve slots. The loop logs a
-new line if that timing changes. An observed weekly hold covers the account's
-lanes with claimable work, including lanes already at capacity. When an explained
-hold persists for more than a day of observed
-passes, the runner logs one owner notice for that cause with the affected cards. A card
-waiting for a start to claim does not file a stall. An unexplained wait observed for more
-than a day files the usual owner bug. Restarting the loop starts a new observation period.
+With `[repositories]`, the worker claims without a base commit, then clones the origin
+mapped to the claim's target repository. It uses the lane's origin if the repository is
+unmapped or the claim has no target. If a preflight is claimed before cloning and has no
+target base, its verdict names the selected origin's main tip. If the API refuses the claim
+with `no_base`, the worker clones the lane's origin and retries under the same launch with
+its main tip. A clone, fetch or checkout failure after claiming releases the claim before
+the harness starts, without spending an attempt (API 0.2.2). A claimed target that maps
+to a different origin after the base retry also gets a setup release. If Git leaves a
+new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
+`cm work --resend --worktree <clone>`, even if Git failed to check out files.
 
-Each confirmed start gets an independent clone at `<worktrees>/<launch>` and appends output to
-`<logs>/<launch>.log`. A new attempt picks up the card's published branch in its own clone.
-Earlier attempts keep their clones and unpublished changes.
-Ctrl-C lets an in-flight start finish through its API retries and launches its worker if
-confirmed. Workers already launched finish independently.
+Omit `[repositories]` to clone the lane's origin before claiming with its main tip. Workers
+fetch and push through the origin they cloned. Each worker uses an independent clone at
+`<worktrees>/<launch>` and appends output to `<logs>/<launch>.log`.
+A new attempt picks up the card's published branch in its own clone. Earlier attempts keep
+their clones and unpublished changes. Ctrl-C lets an in-flight start finish through its
+API retries and launches its worker if confirmed. Workers already launched finish independently.
+
+After three consecutive setup failures, the loop prints a hold with the latest error on each
+pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
+pass to two, then four, up to ten minutes.
+A successful setup clears the streak. The loop checks for completed setups between starts
+and during API read outages. On restart it uses API start history and local setup records
+to recover the streak. It keeps the saved retry deadline or calculates it from the last
+failure if no deadline was saved.
+
+The loop makes its final setup hold check for each card before drawing a launch ID.
+Once the card passes that check, its start is in flight. A third failure recorded later
+holds the next card on that lane.
+
+The runner registers its log directories under `$XDG_STATE_HOME/cm` (default
+`~/.local/state/cm`). Both run modes check the setup records alongside those logs before
+counting unclaimed starts for the watchdog. At ten consecutive failures, the loop saves an
+alert that `cm board` shows on the runner host, including failures before a claim. When the
+API has the history, the board also shows each lane's total setup releases.
