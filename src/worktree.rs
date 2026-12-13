@@ -627,7 +627,10 @@ pub fn gh(dir: &Path, class: Class, args: &[&str]) -> Result<String, Error> {
         true => Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
         false => Err(Error::Tool {
             command,
-            why: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            why: match String::from_utf8_lossy(&out.stderr).trim() {
+                "" => out.status.to_string(),
+                why => why.to_owned(),
+            },
         }),
     }
 }
@@ -789,10 +792,19 @@ pub fn adopted(dir: &Path, repo: &str, number: u64, name: &str) -> Result<String
     }
 }
 
-/// After the push: the pull request the list proposed, or one opened now, accepted from one
+#[derive(Deserialize, Serialize)]
+struct Described {
+    #[serde(flatten)]
+    pull: Pull,
+    title: String,
+    body: String,
+}
+
+/// After the push: the existing pull request or one opened now, accepted from one
 /// read of it alone, which must say it is open, from `repo` and at `head`, the commit cm
 /// pushed. The forge may take a moment to move a pull request's head after a push, so that
-/// read is made again for a few seconds before cm says the head is another.
+/// read is made again for a few seconds before cm says the head is another. Refresh an
+/// existing pull request only on that accepted read. An edit failure leaves it usable.
 pub fn opened(
     dir: &Path,
     repo: &str,
@@ -802,6 +814,7 @@ pub fn opened(
     title: &str,
     body: &str,
 ) -> Result<String, Error> {
+    let existing = proposed.is_some();
     let url = match proposed {
         Some(url) => url,
         None => {
@@ -815,19 +828,30 @@ pub fn opened(
             made.lines().last().unwrap_or_default().to_owned()
         }
     };
+    let read = |fields: &str| gh(dir, Class::Local, &["pr", "view", &url, "--json", fields]);
     let mut seen = String::new();
     for _ in 0..10 {
-        let view: Pull = pulls(
-            &gh(
-                dir,
-                Class::Local,
-                &["pr", "view", &url, "--json", PULL_FIELDS],
-            )?,
-            "pr view",
-        )?;
+        let (view, changed) = if existing {
+            let current: Described =
+                pulls(&read(&format!("{PULL_FIELDS},title,body"))?, "pr view")?;
+            (current.pull, current.title != title || current.body != body)
+        } else {
+            (pulls(&read(PULL_FIELDS)?, "pr view")?, false)
+        };
         let at = view.head_ref_oid == head.as_str();
         match (view.state.as_str(), view.is_cross_repository, at) {
-            ("OPEN", false, true) => return Ok(view.url),
+            ("OPEN", false, true) => {
+                if changed
+                    && let Err(error) = gh(
+                        dir,
+                        Class::Network,
+                        &["pr", "edit", &view.url, "--title", title, "--body", body],
+                    )
+                {
+                    eprintln!("cm: could not update {}: {error}", view.url);
+                }
+                return Ok(view.url);
+            }
             ("OPEN", false, false) => seen = format!("at {}", view.head_ref_oid),
             ("OPEN", true, _) => {
                 return Err(Error::Input(format!(
