@@ -1000,6 +1000,11 @@ async fn take(
         Some(dir) => worktree::ready(dir, &args.reap, worker).inspect_err(before_claim)?,
         None => manual && clone.is_some(),
     };
+    // A printed retry can arrive while the creator is still awaiting a reply.
+    let _retry_lock = existing
+        .filter(|_| manual && pending && fresh.is_none())
+        .map(worktree::lock_pending)
+        .transpose()?;
     let main_tip = || {
         existing
             .map(crate::git::main_tip)

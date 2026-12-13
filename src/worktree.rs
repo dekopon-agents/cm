@@ -253,20 +253,42 @@ impl Checkout {
 
 const PENDING_CHECKOUT: &str = "cm.pendingCheckout";
 
+/// A pending clone may still be discarded by its creator. Lock the directory
+/// itself so a crash releases it without leaving a lock file for the retry.
+pub(crate) fn lock_pending(dir: &Path) -> Result<std::fs::File, Error> {
+    let io = |error| Error::io(dir, error);
+    let file = std::fs::File::open(dir).map_err(io)?;
+    match file.try_lock() {
+        Ok(()) => {
+            // Cleanup may have moved the directory between open and lock.
+            check_locked(dir, &file, dir.metadata().map_err(io)?)?;
+            Ok(file)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Input(format!(
+            "{} is in use by another worker. Retry when it finishes",
+            dir.display()
+        ))),
+        Err(std::fs::TryLockError::Error(error)) => Err(io(error)),
+    }
+}
+
+fn check_locked(dir: &Path, lock: &std::fs::File, current: std::fs::Metadata) -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+    let held = lock.metadata().map_err(|error| Error::io(dir, error))?;
+    if (current.dev(), current.ino()) != (held.dev(), held.ino()) {
+        return Err(Error::Input(format!("{} was replaced", dir.display())));
+    }
+    Ok(())
+}
+
 /// Only the call that created the directory can discard it. An interrupted call
 /// leaves the clone for a retry, even while it still has a pending checkout.
 pub(crate) struct NewClone {
     dir: PathBuf,
-    id: Inode,
+    lock: std::fs::File,
 }
 
 impl NewClone {
-    fn directory_id(dir: &Path) -> Result<Inode, Error> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = dir.symlink_metadata().map_err(|e| Error::io(dir, e))?;
-        Ok((meta.dev(), meta.ino()))
-    }
-
     pub(crate) fn discard(self) {
         if let Err(error) = self.remove() {
             eprintln!("cm: could not remove unused clone: {error}");
@@ -274,18 +296,24 @@ impl NewClone {
     }
 
     fn remove(self) -> Result<(), Error> {
-        // The retry command is visible while the request is in flight. Leave
-        // a replacement directory or a checkout already put to use alone.
-        if Self::directory_id(&self.dir)? != self.id {
-            return Err(Error::Input(format!("{} was replaced", self.dir.display())));
-        }
         let io = |error| Error::io(&self.dir, error);
+        check_locked(
+            &self.dir,
+            &self.lock,
+            self.dir.symlink_metadata().map_err(io)?,
+        )?;
         for entry in std::fs::read_dir(&self.dir).map_err(io)? {
             if entry.map_err(io)?.file_name() != ".git" {
                 return Err(Error::Input(format!("{} is in use", self.dir.display())));
             }
         }
-        std::fs::remove_dir_all(&self.dir).map_err(io)
+        // Never expose a partially deleted .git to a retry after interruption.
+        let id = Id::random().map_err(|error| Error::Input(format!("no randomness: {error}")))?;
+        let unused = self.dir.with_file_name(format!(".cm-unused-{id}"));
+        std::fs::rename(&self.dir, &unused).map_err(io)?;
+        let io = |error| Error::io(&unused, error);
+        check_locked(&unused, &self.lock, unused.symlink_metadata().map_err(io)?)?;
+        std::fs::remove_dir_all(&unused).map_err(io)
     }
 }
 
@@ -298,7 +326,7 @@ pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<NewClone, Error
         .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
     std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
     std::fs::create_dir(&dir).map_err(|error| Error::io(&dir, error))?;
-    let id = NewClone::directory_id(&dir)?;
+    let lock = lock_pending(&dir)?;
     let shown = format!("git clone into {}", dir.display());
     let cloned = crate::git::base_command(parent)
         .args(["clone", "--no-local", "--no-checkout", "--config"])
@@ -321,7 +349,7 @@ pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<NewClone, Error
     {
         eprintln!("cm: {}", Error::io(&dir, error));
     }
-    cloned.map(|()| NewClone { dir, id })
+    cloned.map(|()| NewClone { dir, lock })
 }
 
 fn pending_checkout(dir: &Path) -> Result<bool, Error> {

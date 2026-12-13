@@ -1256,6 +1256,18 @@ fn capped_claims_remove_only_new_clones() {
     check_unclaimed((200, capped.to_string()), "attempt cap, filed bug-1");
 }
 
+fn with_client_base(answer: impl Fn(&Request) -> (u16, String) + Send + 'static) -> StandIn {
+    StandIn::start(move |req, _| {
+        if req.path.ends_with("/starts") {
+            started(req)
+        } else if req.json().get("base").is_none() {
+            (409, problem("no_base", "a work card needs a base"))
+        } else {
+            answer(req)
+        }
+    })
+}
+
 fn check_unclaimed(answer: (u16, String), message: &str) {
     for mapped in [true, false] {
         let op = Operator::new(false, FILES);
@@ -1265,15 +1277,7 @@ fn check_unclaimed(answer: (u16, String), message: &str) {
         let local = op.work.join("src.txt");
         std::fs::write(&local, "local edits").unwrap();
         let answer = answer.clone();
-        let api = StandIn::start(move |req, _| {
-            if req.path.ends_with("/starts") {
-                started(req)
-            } else if req.json().get("base").is_none() {
-                (409, problem("no_base", "a work card needs a base"))
-            } else {
-                answer.clone()
-            }
-        });
+        let api = with_client_base(move |_| answer.clone());
         for existing in [true, false] {
             let mut cmd = op.work(&api);
             if existing {
@@ -1332,6 +1336,108 @@ fn an_idle_claim_leaves_a_replaced_or_populated_checkout_alone() {
                 "local edits"
             );
         }
+    }
+}
+
+#[test]
+fn overlapping_retries_cannot_claim_a_clone_still_subject_to_cleanup() {
+    for mapped in [false, true] {
+        let op = Operator::new(false, FILES);
+        if mapped {
+            op.settings_prefix("[repositories]");
+        }
+        let (finish, wait) = std::sync::mpsc::channel();
+        let api = with_client_base(move |_| {
+            wait.recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap();
+            (409, problem("nothing_claimable", "idle"))
+        });
+        let log = op.path("start.log");
+        let child = op
+            .work(&api)
+            .stderr(std::fs::File::create(&log).unwrap())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(wait_for(10, || api
+            .requests()
+            .iter()
+            .any(|req| req.json().get("base").is_some())));
+        let retry = std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("cm --epoch"))
+            .unwrap()
+            .to_owned();
+        // A second server can answer the retry while the first reply is delayed.
+        let other = StandIn::start(|_, _| (503, problem("store", "lost reply")));
+        let out = op
+            .command(&other, "sh")
+            .args(["-c", &retry])
+            .env("CM_PATIENCE_SECONDS", "0")
+            .output()
+            .unwrap();
+        finish.send(()).unwrap();
+        let idle = child.wait_with_output().unwrap();
+        assert!(idle.status.success(), "{:?}", text(&idle));
+        assert!(
+            other.requests().is_empty(),
+            "retry dispatched before cleanup"
+        );
+        assert!(
+            !out.status.success() && text(&out).1.contains("in use"),
+            "{:?}",
+            text(&out)
+        );
+        assert!(!op.clone_of(&api.requests()[0]).exists());
+        let out = op.retry(&work_api(op.claim()), &retry);
+        assert!(out.status.success(), "{:?}", text(&out));
+    }
+}
+
+#[test]
+fn interrupted_removal_leaves_the_launch_path_ready_for_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for mapped in [false, true] {
+        let op = Operator::new(false, FILES);
+        if mapped {
+            op.settings_prefix("[repositories]");
+        }
+        let root = op.path("clones");
+        let clones = root.clone();
+        let api = with_client_base(move |req| {
+            // Stop recursive removal inside .git, without racing the unlink calls.
+            let git = clones
+                .join(req.json()["launch"].as_str().unwrap())
+                .join(".git");
+            std::fs::set_permissions(git, std::fs::Permissions::from_mode(0o555)).unwrap();
+            (409, problem("nothing_claimable", "idle"))
+        });
+        let out = op.work(&api).output().unwrap();
+        let dir = op.clone_of(&api.requests()[0]);
+        let left = std::fs::read_dir(root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::set_permissions(left.join(".git"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert!(
+            !dir.try_exists().unwrap(),
+            "partial removal at {}",
+            dir.display()
+        );
+        assert!(
+            text(&out).1.contains(&left.display().to_string()),
+            "{:?}",
+            text(&out)
+        );
+        let out = op.retry(&work_api(op.claim()), &retry_line(&out));
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert!(dir.join(".cm/packet-seen").is_file());
     }
 }
 
