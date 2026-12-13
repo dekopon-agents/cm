@@ -324,6 +324,21 @@ fi
         }),
         "{stderr}"
     );
+    let hold = logging::has(
+        &stderr,
+        &[
+            " INFO ",
+            r#"epoch="demo""#,
+            "cm run: hold: build:",
+            r#"lane="build""#,
+            &format!(r#"launch="{launch}""#),
+        ],
+    );
+    assert_eq!(hold.matches("launch=").count(), 1, "{hold}");
+    assert!(
+        !hold.contains("card=") && !hold.contains("account="),
+        "{hold}"
+    );
     assert!(requests(&api, "/faults").is_empty());
 }
 

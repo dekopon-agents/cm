@@ -227,7 +227,7 @@ impl Pass<'_> {
         events: &types::Events,
         demand: DemandTime,
         trace: &Span,
-    ) -> Result<(), Error> {
+    ) -> super::FilingResult {
         if self.interrupted().await {
             return Ok(());
         }
@@ -255,7 +255,7 @@ impl Pass<'_> {
                     lane: row.lane,
                 })
                 .collect();
-            if let Err(error) = super::faults(
+            if let Err((span, error)) = super::faults(
                 ctx,
                 epoch,
                 lanes,
@@ -267,7 +267,7 @@ impl Pass<'_> {
             .await
             {
                 trace.error(super::DUTY_FAILED);
-                tracing::info!("cm run: faults: {error}");
+                span.in_scope(|| tracing::info!("cm run: faults: {error}"));
             }
             let in_flight = self
                 .starts(ctx, epoch, lanes, events, demand, &faulted)
@@ -472,16 +472,17 @@ impl Pass<'_> {
                                 }
                             }
                         };
-                        if !confirm_start(epoch, lane, &launch, &mut plan.budget, authorize).await?
+                        if !confirm_start(epoch, lane, &launch, &mut plan.budget, authorize, &start)
+                            .await?
                         {
                             return Ok(None);
                         }
+                        let _start = start.enter();
                         in_flight.insert(card.as_str());
                         self.history.confirm(lane, &launch, ready.logs);
                         launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
                             .map(Some)
                     })
-                    .instrument(start.clone())
                     .await;
                 let _start = start.enter();
                 if let Some(until) = pushed_through {
@@ -1417,6 +1418,7 @@ async fn confirm_start(
     launch: &Id,
     budget: &mut Budget,
     authorize: impl FnOnce() -> Option<u64>,
+    start: &tracing::Span,
 ) -> Result<bool, Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
@@ -1440,10 +1442,13 @@ async fn confirm_start(
             {
                 return Ok(None);
             }
-            call!(run, record_start, epoch.as_str(), lane, body).map(Some)
+            async { call!(run, record_start, epoch.as_str(), lane, body) }
+                .instrument(start.clone())
+                .await
+                .map(Some)
         })
     };
-    let reply = api::patiently_with(attempt, || retried = true).await;
+    let reply = api::retrying(attempt, || retried = true, start).await;
     // A refusal on a retry cannot rule out an earlier write under this launch.
     if let Some(at) = sent_at
         && (retried

@@ -204,8 +204,22 @@ where
 /// Observe an unanswered attempt before retrying. A refusal on the retry only
 /// describes that attempt, so some callers need to remember the earlier one.
 pub(crate) async fn patiently_with<T, F, Fut>(
+    attempt: F,
+    on_retry: impl FnMut(),
+) -> Result<T, Error>
+where
+    F: FnMut() -> Result<Fut, Error>,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    retrying(attempt, on_retry, &tracing::Span::none()).await
+}
+
+/// A start checks other workers before its first send. Scope the retry notice
+/// independently so that check need not run under the start's span.
+pub(crate) async fn retrying<T, F, Fut>(
     mut attempt: F,
     mut on_retry: impl FnMut(),
+    retry_span: &tracing::Span,
 ) -> Result<T, Error>
 where
     F: FnMut() -> Result<Fut, Error>,
@@ -217,7 +231,12 @@ where
         match attempt()?.await {
             Err(error) if error.retried() && start.elapsed() + wait < patience => {
                 on_retry();
-                crate::run::logging::diagnostic!("{error}; sending again in {}s", wait.as_secs());
+                retry_span.in_scope(|| {
+                    crate::run::logging::diagnostic!(
+                        "{error}; sending again in {}s",
+                        wait.as_secs()
+                    );
+                });
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(60));
             }

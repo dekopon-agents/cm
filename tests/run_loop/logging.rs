@@ -349,3 +349,104 @@ fn multiline_diagnostics_stay_on_one_line_and_off_silences_shared_errors() {
         }
     }
 }
+
+fn overdue(rig: &Rig) -> Api {
+    let mut api = rig.basic(vec![
+        lane("build", &["waiting"], 0, 0),
+        lane("review", &["held"], 1, 0),
+    ]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
+    for seq in 2..=4 {
+        api.events.push(start_event(seq, "review", rig.now - 601));
+    }
+    api
+}
+
+#[test]
+fn filing_errors_keep_the_lane_and_card_once() {
+    for stall in ["/build/stalls", "/cards/waiting"] {
+        let rig = Rig::new();
+        let mut api = overdue(&rig);
+        if stall == "/cards/waiting" {
+            api.events[0] = claim_event(
+                1,
+                "build",
+                rig.now - 2 * 86400,
+                &json!("older"),
+                "waiting",
+                1,
+            );
+        }
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/review/faults") || req.path.ends_with(stall) {
+                return (503, problem("store", "filing unavailable"));
+            }
+            api.answer(req)
+        });
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let log = text(&runner.stop()).1;
+        assert_eq!(requests(&api, stall).len(), 1, "{log}");
+        assert_eq!(log.matches("filing unavailable").count(), 2, "{log}");
+        has(
+            &log,
+            &[
+                " INFO ",
+                r#"epoch="demo""#,
+                "cm run: faults:",
+                "filing unavailable",
+                r#"lane="review""#,
+            ],
+        );
+        has(
+            &log,
+            &[
+                " INFO ",
+                r#"epoch="demo""#,
+                "cm run: stalls:",
+                "filing unavailable",
+                r#"lane="build""#,
+                r#"card="waiting""#,
+            ],
+        );
+    }
+}
+
+#[test]
+fn only_new_filed_receipts_announce_a_filing() {
+    for repeated in [true, false] {
+        let rig = Rig::new();
+        let api = overdue(&rig);
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/faults") || req.path.ends_with("/stalls") {
+                let receipt = if repeated {
+                    json!({"kind": "filed", "bug": "existing"})
+                } else {
+                    json!({"kind": "noted", "card": "waiting"})
+                };
+                return (
+                    200,
+                    json!({"repeated": repeated, "receipt": receipt, "opened": []}).to_string(),
+                );
+            }
+            api.answer(req)
+        });
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let (stdout, log) = text(&runner.stop());
+        assert_eq!(requests(&api, "/faults").len(), 1);
+        // Even a replayed fault still holds the lane and exempts it from stalls.
+        assert!(requests(&api, "/starts").is_empty());
+        assert_eq!(requests(&api, "/stalls").len(), 1);
+        assert_eq!(requests(&api, "/stalls")[0].json()["card"], "waiting");
+        assert_eq!(
+            stdout.matches(&format!("repeated={repeated}")).count(),
+            2,
+            "{stdout}"
+        );
+        assert!(
+            !log.contains("fault filed") && !log.contains("stall filed"),
+            "{log}"
+        );
+    }
+}

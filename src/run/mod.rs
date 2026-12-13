@@ -261,7 +261,7 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
             let events = &events.entries;
             let failure = |launch: &str| setups.as_ref()?.failure(launch);
             starts(ctx, lanes, Some(events), demand_time, failure)?;
-            if let Err(error) = faults(ctx, epoch, lanes, events, now, &mut faulted, |id| {
+            if let Err((_, error)) = faults(ctx, epoch, lanes, events, now, &mut faulted, |id| {
                 failure(id).is_some()
             })
             .await
@@ -269,16 +269,18 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
                 fail("faults", error);
             }
             let in_flight = pending_cards(lanes, events, demand_time, setups.as_ref());
-            if let Err(error) = stalls(ctx, epoch, lanes, events, &faulted, now, &in_flight).await {
+            if let Err((_, error)) =
+                stalls(ctx, epoch, lanes, events, &faulted, now, &in_flight).await
+            {
                 fail("stalls", error);
             }
         }
         (Mode::Loop(pass), _, Ok(events)) => {
-            if let Err(error) = pass
+            if let Err((span, error)) = pass
                 .work(ctx, epoch, lanes, events, demand_time, trace)
                 .await
             {
-                fail("stalls", error);
+                span.in_scope(|| fail("stalls", error));
             }
         }
         (Mode::Loop(_), _, Err(_)) => {}
@@ -435,14 +437,12 @@ fn starts(
     Ok(())
 }
 
+// Keep the request's identifiers until the caller reports a failed duty.
+type FilingResult<T = ()> = Result<T, (tracing::Span, Error)>;
+
 /// One lane's or one card's call: a refusal about that one is printed and the duty goes on to
 /// the next; one about the whole epoch fails the duty. Its answer, if it had one.
-fn alone<T>(
-    lane: &str,
-    card: Option<&str>,
-    what: &str,
-    sent: Result<T, Error>,
-) -> Result<Option<T>, Error> {
+fn alone<T>(span: &tracing::Span, what: &str, sent: Result<T, Error>) -> FilingResult<Option<T>> {
     use types::ProblemPlainCode as Code;
     let whole = |problem: &types::Problem| {
         let codes = [
@@ -456,14 +456,10 @@ fn alone<T>(
     match sent {
         Ok(answer) => Ok(Some(answer)),
         Err(Error::Refused(problem)) if !whole(&problem) => {
-            logging::diagnostic!(
-                lane = lane,
-                card = card,
-                "cm run: {what}: refused {problem}"
-            );
+            span.in_scope(|| logging::diagnostic!("cm run: {what}: refused {problem}"));
             Ok(None)
         }
-        Err(error) => Err(error),
+        Err(error) => Err((span.clone(), error)),
     }
 }
 
@@ -495,9 +491,9 @@ fn last_fault<'a>(events: &'a [types::Logged], lane: &str) -> Option<(usize, &'a
         })
 }
 
-fn filed_bug(written: &types::Written) -> Option<&str> {
+fn newly_filed_bug(written: &types::Written) -> Option<&str> {
     match &written.receipt {
-        types::Receipt::Filed(receipt) => Some(&receipt.bug),
+        types::Receipt::Filed(receipt) if !written.repeated => Some(&receipt.bug),
         _ => None,
     }
 }
@@ -514,7 +510,7 @@ async fn faults(
     now: u64,
     faulted: &mut Vec<LaneFault>,
     setup_failed: impl Fn(&str) -> bool,
-) -> Result<(), Error> {
+) -> FilingResult {
     let claimed: Vec<&str> = events
         .iter()
         .filter_map(|e| match &e.event {
@@ -553,6 +549,7 @@ async fn faults(
             continue;
         }
         let lane = &fault.lane;
+        let span = tracing::info_span!("fault", lane);
         let body = types::Reason {
             reason: fault.reason.clone(),
         };
@@ -565,12 +562,14 @@ async fn faults(
                 &body
             )
         }
-        .instrument(tracing::info_span!("fault", lane))
+        .instrument(span.clone())
         .await;
-        if let Some(written) = alone(lane, None, &format!("the fault on {lane}"), sent)? {
+        if let Some(written) = alone(&span, &format!("the fault on {lane}"), sent)? {
             fault.status = FaultStatus::Filed;
-            tracing::info!(lane, bug = filed_bug(&written), "fault filed");
-            ctx.answer(&written)?;
+            if let Some(bug) = newly_filed_bug(&written) {
+                tracing::info!(lane, bug, "fault filed");
+            }
+            ctx.answer(&written).map_err(|error| (span, error))?;
         }
     }
     Ok(())
@@ -591,7 +590,7 @@ async fn stalls(
     faulted: &[LaneFault],
     now: u64,
     in_flight: &BTreeSet<&str>,
-) -> Result<(), Error> {
+) -> FilingResult {
     let written = events.iter().filter(|e| e.verb != types::VerbWord::Start);
     let newest = written.map(|e| e.at).max().unwrap_or(0);
     if now.saturating_sub(newest) <= AGE {
@@ -621,8 +620,7 @@ async fn stalls(
                 let view = async { call!(with(epoch, "read")?, get_card, epoch.as_str(), card) }
                     .instrument(stall.clone())
                     .await;
-                let Some(view) = alone(&lane.lane, Some(card), &format!("the card {card}"), view)?
-                else {
+                let Some(view) = alone(&stall, &format!("the card {card}"), view)? else {
                     continue;
                 };
                 let wrote = view
@@ -654,21 +652,13 @@ async fn stalls(
                     &body
                 )
             }
-            .instrument(stall)
+            .instrument(stall.clone())
             .await;
-            if let Some(written) = alone(
-                &lane.lane,
-                Some(card),
-                &format!("the stall of {card}"),
-                sent,
-            )? {
-                tracing::info!(
-                    lane = lane.lane,
-                    card,
-                    bug = filed_bug(&written),
-                    "stall filed"
-                );
-                ctx.answer(&written)?;
+            if let Some(written) = alone(&stall, &format!("the stall of {card}"), sent)? {
+                if let Some(bug) = newly_filed_bug(&written) {
+                    tracing::info!(lane = lane.lane, card, bug, "stall filed");
+                }
+                ctx.answer(&written).map_err(|error| (stall, error))?;
             }
         }
     }
