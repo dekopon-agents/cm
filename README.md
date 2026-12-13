@@ -82,12 +82,29 @@ origin = "/path/to/repository.git"
 worktrees = "/path/to/worktrees"
 logs = "/path/to/logs"
 ceiling = 2
+
+[lanes.ship]
+checkout = "/path/to/checkout"
+logs = "/path/to/ship-logs"
 ```
 
-Each model lane has a rolling hourly ceiling of six wasted starts by default. Set
+Shipping is optional. Set both `checkout` and `logs` under `[lanes.ship]` to enable it.
+The paths can be relative to the runner's working directory. Without both settings,
+the loop announces waiting ship work once until the reason changes. Each ship runs
+independently of the loop, writes to `<logs>/<launch>.log` and can finish after the
+loop exits. Ships need the ship token and use no model or weekly gauge.
+
+Use a checkout for one repository. If its origin differs from a claim's target,
+the worker gives the claim back without spending an attempt. The loop reports the
+mismatch when it reads the failed setup, even if the gate has since closed.
+It skips shipping on the next pass that sees the gate available again.
+It records that skip beside the launch log so a restart preserves it. A successful
+setup on another ship resets the backoff but leaves the skip in place.
+
+Each model or ship lane has a rolling hourly ceiling of six wasted starts by default. Set
 `ceiling` to a positive integer in the lane's table to override the default on the
 next pass. A malformed ceiling line holds just that lane. The optional `[run] ceiling`
-sets the shared default. Zero there pauses all model starts.
+sets the shared default. Zero there pauses all starts.
 
 The loop charges a start when its claim is released or lapses without a submission,
 verdict, bug result or ask. Unresolved starts reserve slots. A counter reset leaves
@@ -98,8 +115,8 @@ claim arrives, the loop remembers the requested card in memory. For pending
 starts it cannot identify, including after a restart, it skips the first remaining
 cards in demand order. The one-off count still charges every start in the last hour.
 
-Use an absolute local path or a network address for each origin. The lane's `origin` is
-required. The optional `[repositories]` table uses case-insensitive repository names, with
+Use an absolute local path or a network address for each origin. Each model lane requires an
+`origin`. The optional `[repositories]` table uses case-insensitive repository names, with
 one entry per repository. With the table present, use Git's credential helpers or SSH keys
 for authentication. Mapped origins and lane fallbacks must omit inline credentials. The
 `worktrees` and `logs` directories can be relative to the runner's working directory.
@@ -177,7 +194,7 @@ releases each retry as ambiguous until someone moves the stale clone out of `wor
 The release reason names both launches. Ctrl-C lets an in-flight start finish through its
 API retries and launches its worker if confirmed. Workers already launched finish independently.
 
-After three consecutive setup failures, the loop prints a hold with the latest error on each
+After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
 pass to two, then four, up to ten minutes.
 A successful setup clears the streak. The loop checks for completed setups between starts

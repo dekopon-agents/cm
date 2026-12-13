@@ -681,6 +681,7 @@ fn a_checkout_of_another_repository_gives_the_claim_back() {
     );
     let s = ship(&w, &[], &[]);
     s.released("the checkout's origin is o/other");
+    assert!(s.report.1.get("setup").is_none());
     assert!(w.log("log").is_empty(), "a forge call was made");
 }
 
