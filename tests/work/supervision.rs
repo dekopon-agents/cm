@@ -112,6 +112,7 @@ wait
             .args(template.get_args())
             .env("CM_API", &api.url)
             .env("CM_TOKEN_DIR", &tokens)
+            .env("XDG_STATE_HOME", tokens.join("state"))
             .args(["sh", "-c", &script])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -350,6 +351,11 @@ sleep 30 & wait
     assert_eq!(
         body["usage"],
         json!({"input_tokens": 21, "cached_input_tokens": 8, "output_tokens": 4})
+    );
+    let [record]: [Value; 1] = records(&tokens).try_into().unwrap();
+    assert_eq!(
+        record["usage"],
+        json!({"input_tokens":21,"cached_input_tokens":8,"cache_write_input_tokens":0,"output_tokens":4})
     );
     let reason = body["reason"].as_str().unwrap();
     assert!(reason.starts_with("the claim's lease had ten minutes left, so cm killed the worker's command, and the worker left no result"), "{reason}");

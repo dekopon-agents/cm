@@ -11,6 +11,8 @@ mod logging;
 mod merge;
 #[path = "run_loop/recovery.rs"]
 mod recovery;
+#[path = "run_loop/reload.rs"]
+mod reload;
 #[path = "run_loop/repositories.rs"]
 mod repositories;
 #[path = "run_loop/reviews.rs"]
@@ -19,6 +21,8 @@ mod reviews;
 mod setup;
 #[path = "run_loop/ship.rs"]
 mod ship;
+#[path = "run_loop/spend.rs"]
+mod spend;
 #[path = "run_loop/trace.rs"]
 mod trace;
 
@@ -211,11 +215,16 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         command
     }
 
-    fn run_with(&self, mut command: Command, every: &str) -> Runner {
+    fn run_with(&self, command: Command, every: &str) -> Runner {
+        self.run_with_args(command, every, &[])
+    }
+
+    fn run_with_args(&self, mut command: Command, every: &str, extra: &[&str]) -> Runner {
         let child = command
             .args(["run", "--loop", "--every", every, "--key"])
             .arg(&self.key)
             .args(["--lanes", "lanes.toml", "--settings", "settings.toml"])
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2199,6 +2208,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         ([loop_flags.as_slice(), &["--once"]].concat(), "--once"),
         (vec![], "--once"),
         (vec!["--loop"], "--every"),
+        (vec!["--once", "--reload-from", "work"], "--loop"),
     ] {
         let out = rig.cmd(&api).arg("run").args(flags).output().unwrap();
         let stderr = text(&out).1;
@@ -2215,6 +2225,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
     for flag in [
         "--loop",
         "--once",
+        "--reload-from",
         "--every",
         "--key",
         "--lanes",
@@ -3007,7 +3018,7 @@ fn an_unanswered_start_reserves_budget_but_only_confirmation_prevents_a_stall() 
         .iter()
         .map(|req| req.json()["card"].clone())
         .collect();
-    assert_eq!(stalled, ["first", "next"]);
+    assert_eq!(stalled, ["first"]);
 }
 
 #[test]
@@ -3124,4 +3135,42 @@ fn a_new_release_time_or_lane_fault_changes_the_hold_and_a_read_recovers() {
     assert_eq!(holds[3], holds[1]);
     assert_eq!(stderr.matches("board unavailable").count(), 2, "{stderr}");
     assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn spend_keeps_the_loops_kit_and_price_after_settings_change() {
+    let rig = Rig::new();
+    let path = rig.path("settings.toml");
+    let prices = r#"[prices]
+"model-a" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }"#;
+    rig.settings(&format!("{prices}\n{}", fs::read_to_string(&path).unwrap()));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+cat >/dev/null
+echo '{"usage":{"input_tokens":1000000,"cached_input_tokens":1000000,"output_tokens":500000}}'
+echo '{"ask":"test worker finished"}' > .cm/result.json"#,
+    );
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/starts") {
+            fs::write(&path, "").unwrap();
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let record: Value =
+        serde_json::from_slice(&fs::read(rig.path("state/cm/spend.jsonl")).unwrap()).unwrap();
+    assert_eq!(
+        record["launch"],
+        requests(&api, "/starts")[0].json()["launch"]
+    );
+    assert_eq!(record["card"], "one");
+    assert_eq!(record["model"], "model-a");
+    assert_eq!(record["harness"], "codex-exec");
+    assert_eq!(record["effort"], "high");
+    assert_eq!(record["cost_usd"], 4.5);
 }

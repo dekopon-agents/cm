@@ -8,6 +8,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::Error;
@@ -16,6 +17,7 @@ use crate::error::Error;
 pub(crate) enum Class {
     Local,
     Network,
+    Build,
     Probe,
     Gauge,
 }
@@ -25,6 +27,7 @@ impl Class {
         Duration::from_secs(match self {
             Self::Local => 60,
             Self::Network => 600,
+            Self::Build => 1800,
             Self::Probe => 10,
             Self::Gauge => 30,
         })
@@ -120,6 +123,21 @@ impl Spec {
 
     /// `shown` is the caller's command and arguments, with any credentials omitted.
     pub(crate) fn start(&self, shown: &str, mode: Mode<'_>) -> Result<Output, Failure> {
+        self.start_until(shown, mode, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn start_until(
+        &self,
+        shown: &str,
+        mode: Mode<'_>,
+        cancelled: &AtomicBool,
+    ) -> Result<Output, Failure> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(Failure::CouldNotStart {
+                command: shown.to_owned(),
+                cause: io::ErrorKind::Interrupted.into(),
+            });
+        }
         let Mode::Run {
             class,
             shorter,
@@ -143,7 +161,11 @@ impl Spec {
             command: shown.to_owned(),
             cause,
         })?;
-        run(&mut child, shown, limit, stdin, began)
+        run(&mut child, shown, limit, stdin, began, cancelled)
+    }
+
+    pub(crate) fn exec(&self) -> io::Error {
+        self.command().exec()
     }
 
     /// The loop may exit while the worker runs. Tokio reaps the child if the loop is still alive.
@@ -547,6 +569,7 @@ fn run(
     limit: Limit,
     stdin: Option<&[u8]>,
     began: Instant,
+    cancelled: &AtomicBool,
 ) -> Result<Output, Failure> {
     let Limit::Run { effective, .. } = limit;
     let end = if effective.is_zero() {
@@ -555,7 +578,12 @@ fn run(
             stderr: Vec::new(),
         })
     } else {
-        collect(child, stdin.unwrap_or_default(), began + effective)
+        collect(
+            child,
+            stdin.unwrap_or_default(),
+            began + effective,
+            cancelled,
+        )
     };
     match end {
         Ok(Collected::Complete(mut output, broken)) => {
@@ -747,6 +775,7 @@ fn collect(
     child: &mut Child,
     mut input: &[u8],
     deadline: Instant,
+    cancelled: &AtomicBool,
 ) -> Result<Collected, (Step, io::Error)> {
     for (pipe, step) in [
         (child.stdin.as_ref().map(AsFd::as_fd), Step::WritingStdin),
@@ -761,6 +790,9 @@ fn collect(
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err((Step::Waiting, io::ErrorKind::Interrupted.into()));
+        }
         // One nonblocking operation per pipe, so sustained traffic on one pipe cannot
         // starve the others or keep this loop from checking the deadline.
         // Keep this exit observation for both completion and a timeout without reaping.
@@ -892,6 +924,27 @@ pub(crate) fn reset_sigchld() -> io::Result<()> {
     match previous {
         libc::SIG_ERR => Err(io::Error::last_os_error()),
         _ => Ok(()),
+    }
+}
+
+/// After exec, Tokio has forgotten the previous loop's detached children.
+/// Only call between operations, when no tool or harness owns a child status.
+#[allow(unsafe_code, reason = "reap children inherited through exec")]
+pub(crate) fn reap_detached() -> io::Result<()> {
+    loop {
+        // SAFETY: waitpid accepts a null status pointer. WNOHANG leaves live workers alone.
+        match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+            0 => return Ok(()),
+            -1 => {
+                let cause = io::Error::last_os_error();
+                match cause.raw_os_error() {
+                    Some(libc::ECHILD) => return Ok(()),
+                    Some(libc::EINTR) => continue,
+                    _ => return Err(cause),
+                }
+            }
+            _ => {}
+        }
     }
 }
 

@@ -7,6 +7,7 @@ use std::fmt;
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::atomic::AtomicBool;
 
 use sha2::{Digest, Sha256};
 
@@ -503,16 +504,23 @@ pub fn head(dir: &Path) -> Result<Oid, Error> {
     commit(dir, "HEAD")
 }
 
-/// The one fetch cm makes: `what` from `origin`, with no tags and no submodules, a shallow
-/// clone made whole. A clone still shallow after it is refused: its origin's history is
-/// cut too, and every history answer must come from a complete clone.
+/// Fetch `what` from `origin`, without tags or submodules. History queries
+/// require a complete clone, even when origin itself is shallow.
 pub fn fetch(dir: &Path, what: &str) -> Result<(), Error> {
-    fetch_with(dir, what, &|args, class| run_class(dir, args, class))
+    fetch_with(dir, what, History::Complete, &|args, class| {
+        run_class(dir, args, class)
+    })
+}
+
+enum History {
+    Complete,
+    Reload,
 }
 
 fn fetch_with(
     dir: &Path,
     what: &str,
+    history: History,
     run: &impl Fn(&[&str], Class) -> Result<Output, Error>,
 ) -> Result<(), Error> {
     let shallow = || -> Result<bool, Error> {
@@ -524,14 +532,18 @@ fn fetch_with(
         args.push("--unshallow");
     }
     args.extend(["origin", what]);
+    if matches!(history, History::Reload) {
+        // The dedicated checkout should track main even in a single-branch clone.
+        args.push("+refs/heads/main:refs/remotes/origin/main");
+    }
     checked_bytes(dir, &args, run(&args, Class::Network)?)?;
-    match shallow()? {
-        false => Ok(()),
-        true => Err(Error::Input(format!(
+    if matches!(history, History::Complete) && shallow()? {
+        return Err(Error::Input(format!(
             "{} is still shallow after fetching from origin, whose own history is cut: cm reads history only from a complete clone",
             dir.display()
-        ))),
+        )));
     }
+    Ok(())
 }
 
 /// Fetch a branch of origin into a private ref. Read that exact ref and clean it up
@@ -545,9 +557,20 @@ fn remote_tip_with(
     branch: &str,
     run: impl Fn(&[&str], Class) -> Result<Output, Error>,
 ) -> Result<Oid, Error> {
+    fetch_tip(dir, branch, History::Complete, run)
+}
+
+fn fetch_tip(
+    dir: &Path,
+    branch: &str,
+    history: History,
+    run: impl Fn(&[&str], Class) -> Result<Output, Error>,
+) -> Result<Oid, Error> {
     let name = crate::id::Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     let own = format!("refs/cm/tip/{name}");
-    let read = fetch_with(dir, &format!("+refs/heads/{branch}:{own}"), &run).and_then(|()| {
+    let refspec = format!("+refs/heads/{branch}:{own}");
+    let reload = matches!(history, History::Reload);
+    let read = fetch_with(dir, &refspec, history, &run).and_then(|()| {
         let args = ["show-ref", "--verify", "--hash", &own];
         let out = run(&args, Class::Local)?;
         let none = || {
@@ -561,6 +584,10 @@ fn remote_tip_with(
     let args = ["update-ref", "-d", &own];
     let removed = run(&args, Class::Local).and_then(|out| checked_bytes(dir, &args, out));
     match (read, removed) {
+        // The loop reports both failures together once across retries.
+        (Err(first), Err(cleanup)) if reload => Err(Error::Input(format!(
+            "{first}. Could not remove private fetch ref: {cleanup}"
+        ))),
         (Err(first), Err(cleanup)) => {
             eprintln!("cm: could not remove private fetch ref: {cleanup}");
             Err(first)
@@ -570,9 +597,27 @@ fn remote_tip_with(
     }
 }
 
-/// The remote main's tip, by object id, fetched now. The only way cm learns it.
+/// The remote main's tip, by object id, fetched now.
 pub fn main_tip(dir: &Path) -> Result<Oid, Error> {
     remote_tip(dir, "main")
+}
+
+/// Use the private tip ref even in a dedicated checkout. A rejected
+/// shallow update can leave FETCH_HEAD empty and a local namesake visible.
+/// A shallow history suffices only if it proves the build is an ancestor.
+pub(crate) fn fetch_reload(dir: &Path, cancelled: &AtomicBool) -> Result<Oid, Error> {
+    fetch_tip(dir, "main", History::Reload, |args, class| {
+        // Keep local cleanup available after an interrupted fetch.
+        if class == Class::Network {
+            Ok(command(dir)?.args(args).start_until(
+                &shown(dir, args),
+                Mode::run(class),
+                cancelled,
+            )?)
+        } else {
+            run_class(dir, args, class)
+        }
+    })
 }
 
 /// Whether `origin` has the branch: `ls-remote` read for that full name exactly.
@@ -757,6 +802,27 @@ pub mod tests {
         sh(&work, &["commit", "-q", "-am", "two"]);
         let local = git(&work, &["rev-parse", "HEAD"]).unwrap();
         (work, pushed, local)
+    }
+
+    #[test]
+    fn reload_does_not_take_a_local_fetch_head_when_origin_cannot_supply_the_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, _, _) = repository(dir.path());
+        git(&work, &["branch", "FETCH_HEAD"]).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (upstream, _, _) = repository(other.path());
+        git(&upstream, &["commit", "--allow-empty", "-qm", "unseen"]).unwrap();
+        let url = format!("file://{}", upstream.display());
+        git(
+            &work,
+            &["clone", "-q", "--bare", "--depth=1", &url, "../cut.git"],
+        )
+        .unwrap();
+        git(&work, &["remote", "set-url", "origin", "../cut.git"]).unwrap();
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(super::fetch_reload(&work, &cancel).is_err());
+        assert_eq!(git(&work, &["for-each-ref", "refs/cm/tip/"]).unwrap(), "");
     }
 
     #[test]

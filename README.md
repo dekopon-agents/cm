@@ -1,6 +1,6 @@
 # cm
 
-`cm` is the command line of the cm API: every command is one call on a client generated at build
+`cm` is the command line of the cm API. It makes API calls through a client generated at build
 time from the API's OpenAPI document, vendored as [`openapi/cm-api.json`](openapi/cm-api.json), so
 a route the two sides disagree on does not compile, and an answer with a key the document does not
 give is an error naming it. `cm --help` lists the commands. The API's address is `CM_API`; tokens
@@ -67,12 +67,24 @@ origin and directories. Model lanes use either `codex-exec` or `claude-print`. F
 `adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
 on the origin's `main` grants direct commits for the claim's target repository.
 
+Add `--reload-from <checkout>` to give the loop its own clean, trusted checkout of cm.
+The loop and its workers run from copies under `target/cm-loop`. After each pass the loop
+fetches `origin/main`. If the fetched commit is a strict descendant of the running build,
+the loop fast-forwards the checkout, runs `cargo build --release --locked` and checks the
+release's reported commit. It then replaces itself with a copy of that release using the
+same arguments. Running workers finish on their original version.
+
+The loop needs Git, Cargo and a build whose `cm --version` shows a commit. A failed
+reload leaves the current version running. The loop logs the failure once and retries
+after later passes, even if the checkout already advanced. Without `--reload-from`
+the loop does no update checks.
+
 ```toml
 [run]
 ceiling = 6
 
 [harnesses]
-codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
+codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
 
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
@@ -148,10 +160,13 @@ If demand, events or the board cannot be read, the loop skips starts and logs th
 failed read once until it succeeds. It remembers the previous lane holds across
 these failures.
 
-Both modes file stalls after a day without an epoch write other than starts. They
-skip cards covered by pending or newly confirmed starts and lanes where the pass
-successfully filed a fault. An existing pause, a weekly hold or a failed board read
-still allows stalls. A newer card write or lease end delays that card's stall.
+After a day without an epoch write other than starts, both modes file at most one
+stall per lane per pass. They try cards in claimable order until a filing succeeds.
+They skip cards covered by pending or newly confirmed starts and lanes where the
+pass filed a fault. A newer card write or lease end delays that card's stall.
+The loop also skips lanes it holds this pass for a weekly account gauge or failed
+setups. An existing pause, an hourly ceiling or a failed board read still allows stalls
+unless the loop is holding all starts for spend.
 
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
 settings file. Delete the entry to withdraw authorization for the next pass.
@@ -221,6 +236,49 @@ The runner registers its log directories under `$XDG_STATE_HOME/cm` (default
 counting unclaimed starts for the watchdog. At ten consecutive failures, the loop saves an
 alert that `cm board` shows on the runner host, including failures before a claim. When the
 API has the history, the board also shows each lane's total setup releases.
+
+### Local spend
+
+`cm spend` totals known list prices in US dollars across all epochs on this machine
+since the last reset.
+It shows the number of runs and how many had unknown costs, then breaks those totals
+down by model, lane and card (epoch/card) in descending order of cost. Use
+`cm spend --json` for unrounded amounts. Neither command needs the API.
+
+Set `spend_limit_usd = 5000` under `[run]` in the runner settings to have
+`cm run --loop` hold new starts, including ship, at $5,000. The limit is optional
+and accepts any finite non-negative dollar amount. The loop checks before each
+new start. In-flight starts and workers finish, so the recorded total can go over
+the limit. Unknown costs do not count. If the history is unreadable, the loop
+holds starts until it can read it again. The loop skips stall filing during either hold.
+
+Run `cm spend reset` and type `reset` on a terminal to start counting from zero.
+The command saves the current byte position in `spend.reset` beside the history
+without erasing any records. Workers that finish later count toward the new total.
+The loop checks again on the next pass. The limit does not apply to `cm run --once`
+or manual `cm work`.
+
+When a harness ends, `cm work` appends one JSON line to `$XDG_STATE_HOME/cm/spend.jsonl`
+(default `~/.local/state/cm/spend.jsonl`). Each line records the end time in Unix
+seconds, epoch, card, lane, launch, harness, model, effort, last usage and `cost_usd`.
+Missing values are `null`. An explicit command supplies only the program name for
+the harness. A retry that runs the harness again adds another line. Resending a
+report adds none. If `cm work` is killed, the run can be missing.
+
+Claude supplies `total_cost_usd` alongside usage. Codex needs `exec --json` and a
+`[prices]` entry in the runner's `settings.toml` for the exact model name. These
+example rates are US dollars per million tokens.
+
+```toml
+[prices]
+"example-model" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
+```
+
+Codex includes cache hits and writes in its input count. cm subtracts both before
+applying the input rate and prices hits, writes and output at their own rates.
+If hits and writes together exceed input, or usage or a price is missing, the cost
+is unknown. Claude reports uncached input separately. The file keeps each harness's
+original input count. Changing prices affects future launches only.
 
 ### Traces
 

@@ -1,6 +1,8 @@
 //! The loop owns each pass, one at a time. A start owns its API retries and, once
 //! confirmed, its local launch. Interrupts are observed only outside that sequence.
 
+mod reload;
+
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::num::NonZeroUsize;
@@ -28,6 +30,7 @@ use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
 use crate::spawn::Spec;
+use crate::spend::{Kit, Price};
 use crate::telemetry::{self, Span};
 use crate::tokens;
 use crate::work::{CloneOrigins, WorkerClone};
@@ -70,10 +73,12 @@ pub(super) async fn run(
     key: &Path,
     lanes: &Path,
     settings: &Path,
+    reload_from: Option<PathBuf>,
 ) -> Result<(), Error> {
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
+    let mut reload = reload_from.map(reload::Reload::start);
     let every = Duration::from_secs(every);
     let mut setups = SetupLanes::default();
     let mut history = History::open(epoch)?;
@@ -100,6 +105,7 @@ pub(super) async fn run(
         // A temporary settings error, or a new log directory, does not make
         // previously observed clone failures eligible for the watchdog.
         if let Ok(config) = &config {
+            notices.refresh_spend(config.runner.run.spend_limit_usd);
             for (lane, settings) in &config.runner.lanes {
                 if let Some(logs) = &settings.logs
                     && !logs.as_os_str().is_empty()
@@ -121,22 +127,27 @@ pub(super) async fn run(
                 }
             }
         }
-        let mut printed = BTreeSet::new();
+        let mut setup_holds = BTreeSet::new();
         let pass = Pass {
             config: config.as_ref(),
             notices: &mut notices,
+            weekly_holds: BTreeSet::new(),
             targets: &mut targets,
             interrupt: &mut interrupt,
             setups: &mut setups,
             history: &mut history,
-            printed: &mut printed,
+            setup_holds: &mut setup_holds,
             began: pass_time,
             every,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
-        setups.print_holds(&mut printed);
+        setups.print_holds(&mut setup_holds);
         drop(timer);
-        if interrupt.wait(every.saturating_sub(began.elapsed())).await {
+        let stopped = match &mut reload {
+            Some(reload) => reload.between_passes(&mut interrupt, began, every).await,
+            None => interrupt.wait(every.saturating_sub(began.elapsed())).await,
+        };
+        if stopped {
             break;
         }
     }
@@ -146,11 +157,12 @@ pub(super) async fn run(
 pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
+    weekly_holds: BTreeSet<String>,
     targets: &'a mut Targets,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
     history: &'a mut History,
-    printed: &'a mut BTreeSet<String>,
+    setup_holds: &'a mut BTreeSet<String>,
     began: SystemTime,
     every: Duration,
 }
@@ -215,7 +227,14 @@ impl Pass<'_> {
     fn refresh_outcomes(&mut self) {
         self.history.refresh();
         self.setups.refresh(self.history, self.every);
-        self.setups.print_holds(self.printed);
+        self.setups.print_holds(self.setup_holds);
+        // Ship reports failures per launch, outside print_holds.
+        if !matches!(
+            self.setups.starts(self.history, SHIP, self.began),
+            Starts::Open
+        ) {
+            self.setup_holds.insert(SHIP.to_owned());
+        }
     }
 
     fn refresh_starts(&mut self, lane: &str) -> Starts {
@@ -274,6 +293,9 @@ impl Pass<'_> {
                 trace.error(super::DUTY_FAILED);
                 span.in_scope(|| tracing::info!("cm run: faults: {error}"));
             }
+            if self.notices.spend_held() {
+                return Ok(());
+            }
             let in_flight = self
                 .starts(ctx, epoch, lanes, events, demand, &faulted)
                 .await;
@@ -286,6 +308,15 @@ impl Pass<'_> {
         if self.interrupted().await {
             return Ok(());
         }
+        // A worker may have finished during the pass, even if the board failed.
+        if self.spend_held() {
+            return Ok(());
+        }
+        // A retry can succeed after this pass has already held the lane.
+        let lanes = lanes.iter().filter(|row| {
+            !self.weekly_holds.contains(&row.lane)
+                && !self.setup_holds.contains(&row.lane.to_ascii_lowercase())
+        });
         super::stalls(
             ctx,
             epoch,
@@ -296,6 +327,18 @@ impl Pass<'_> {
             &in_flight,
         )
         .await
+    }
+
+    fn spend_held(&mut self) -> bool {
+        // Once a pass skips work, keep the exemption from stalls for that pass.
+        if self.notices.spend_held() {
+            return true;
+        }
+        if let Ok(config) = self.config {
+            self.notices
+                .refresh_spend(config.runner.run.spend_limit_usd);
+        }
+        self.notices.spend_held()
     }
 
     async fn starts<'a>(
@@ -337,6 +380,7 @@ impl Pass<'_> {
                     .history
                     .skip_ships(&history, &row.claimable, self.began)
             {
+                self.setup_holds.insert(SHIP.to_owned());
                 continue;
             }
             if matches!(
@@ -516,6 +560,10 @@ impl Pass<'_> {
                                 trace.outcome("setup_held");
                                 return None;
                             }
+                            if self.spend_held() {
+                                trace.outcome("spend_held");
+                                return None;
+                            }
                             let now = OffsetDateTime::now_utc();
                             let at = now.unix_timestamp().max(0) as u64;
                             match permission(now) {
@@ -586,6 +634,7 @@ impl Pass<'_> {
         // A later lane may be the first to encounter an account's weekly hold.
         for (lane, account) in waiting {
             if let Some(detail) = gauges.get(&account).and_then(Gate::hold) {
+                self.weekly_holds.insert(lane.to_owned());
                 self.notices.weekly(lane, account, detail);
             }
         }
@@ -601,6 +650,8 @@ struct Settings {
     #[serde(default)]
     harnesses: BTreeMap<String, Vec<String>>,
     #[serde(default)]
+    prices: BTreeMap<String, Price>,
+    #[serde(default)]
     lanes: BTreeMap<String, Lane>,
     #[serde(default)]
     push_through: Vec<toml::Value>,
@@ -614,12 +665,14 @@ struct Settings {
 struct RunSettings {
     #[serde(deserialize_with = "read_ceiling")]
     ceiling: usize,
+    spend_limit_usd: Option<f64>,
 }
 
 impl Default for RunSettings {
     fn default() -> Self {
         Self {
             ceiling: DEFAULT_CEILING,
+            spend_limit_usd: None,
         }
     }
 }
@@ -637,6 +690,15 @@ fn read_ceiling<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usi
 }
 
 impl Settings {
+    fn kit(&self, harness: &str, model: &str, effort: &str) -> Kit {
+        Kit {
+            harness: harness.to_owned(),
+            model: model.to_owned(),
+            effort: effort.to_owned(),
+            price: self.prices.get(model).copied(),
+        }
+    }
+
     fn repository_origins(&self) -> Result<Option<BTreeMap<String, String>>, Error> {
         let Some(entries) = &self.repositories else {
             return Ok(None);
@@ -880,7 +942,7 @@ fn ceiling_value(value: &toml::Value) -> Result<NonZeroUsize, Error> {
 
 fn read_settings(path: &Path) -> Result<Settings, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    parse_settings(text).map_err(|(text, error)| {
+    let settings = parse_settings(text).map_err(|(text, error)| {
         // TOML's display includes the entire source line, which may contain an origin URL.
         let message = error.message();
         let detail = if message == "duplicate key"
@@ -906,7 +968,27 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
             "{}: line {line}, column {column}: {detail}",
             path.display()
         ))
-    })
+    })?;
+    let mut problems: Vec<_> = settings
+        .prices
+        .iter()
+        .flat_map(|(name, p)| p.problems(name))
+        .collect();
+    if settings
+        .run
+        .spend_limit_usd
+        .is_some_and(|limit| !limit.is_finite() || limit < 0.)
+    {
+        problems.push("run.spend_limit_usd must be finite and non-negative".to_owned());
+    }
+    if !problems.is_empty() {
+        return Err(Error::Input(format!(
+            "{}: {}",
+            path.display(),
+            problems.join(", ")
+        )));
+    }
+    Ok(settings)
 }
 
 fn parse_settings(mut text: String) -> Result<Settings, (String, toml::de::Error)> {
@@ -1038,6 +1120,7 @@ pub(crate) struct WorkerPlan {
     pub(crate) dir: PathBuf,
     pub(crate) clone: Option<WorkerClone>,
     pub(crate) command: Vec<String>,
+    pub(crate) kit: Option<Kit>,
     pub(crate) adopts: bool,
     start: ManualStart,
 }
@@ -1056,6 +1139,7 @@ impl WorkerPlan {
             dir,
             clone: None,
             command,
+            kit: None,
             adopts: false,
             start: ManualStart::Unmetered,
         }
@@ -1219,6 +1303,9 @@ pub(crate) fn manual(
                 },
                 dir,
                 command,
+                kit: configured
+                    .zip(runner.as_ref())
+                    .map(|((h, m, e), settings)| settings.kit(h, m, e)),
                 adopts: head.adopts,
                 start: if configured.is_some() {
                     ManualStart::Metered {
@@ -1269,6 +1356,7 @@ struct Model<'a> {
     logs: &'a Path,
     profile: Option<Profile<&'a str>>,
     command: Vec<String>,
+    runner_kit: String,
     direct: bool,
 }
 
@@ -1313,6 +1401,12 @@ impl<'a> Model<'a> {
                     .iter()
                     .map(|arg| fill(arg, &kit.model, &kit.effort))
                     .collect(),
+                runner_kit: serde_json::to_string(&settings.kit(
+                    &kit.harness,
+                    &kit.model,
+                    &kit.effort,
+                ))
+                .map_err(|e| Error::Input(format!("passing the kit to cm work: {e}")))?,
                 direct: row.lane.adopts,
             }),
             (command, origin, worktrees, logs, profile) => {
@@ -1396,6 +1490,7 @@ impl<'a> Model<'a> {
             command.args(["--start-note", note]);
         }
         command
+            .args(["--runner-kit", &self.runner_kit])
             .arg("--setup-status")
             .arg(&status)
             .arg("--worktree")
@@ -1549,7 +1644,7 @@ async fn confirm_start(
         let body = &body;
         let authorize = authorize.take();
         Ok(async move {
-            // Recheck setup holds and the gauge after client setup, just before
+            // Recheck setup, spend and the gauge after client setup, just before
             // the first send. A later failure holds the next start while this
             // launch keeps its retries.
             if let Some(authorize) = authorize
@@ -1702,6 +1797,18 @@ mod settings_tests {
             panic!("expected invalid settings");
         };
         assert_eq!(error.to_string(), format!("{}: {expected}", path.display()));
+    }
+
+    #[test]
+    fn invalid_spend_limits_are_reported_with_bad_prices() {
+        for value in ["-1", "inf", "-inf", "nan"] {
+            assert_settings_error(
+                &format!(
+                    "[run]\nspend_limit_usd = {value}\n[prices.example]\ninput = -1\ncached_input = 0\ncache_write = 0\noutput = 0"
+                ),
+                "prices.example.input must be finite and non-negative, run.spend_limit_usd must be finite and non-negative",
+            );
+        }
     }
 
     #[test]

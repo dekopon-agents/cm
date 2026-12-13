@@ -653,11 +653,7 @@ fn crossing_boundary(until_first: bool) {
     rig.assert_worker(build, "build", "build-1", "model-a high", "none");
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
     let first_copy = paths.iter().position(|path| path == "/v1/copies").unwrap();
-    let stalls: Vec<_> = requests(&api, "/stalls")
-        .iter()
-        .map(|req| req.json()["card"].clone())
-        .collect();
-    assert_eq!(stalls, ["build-2", "second-1", "build-2", "second-1"]);
+    assert!(requests(&api, "/stalls").is_empty(), "{stderr}");
     for duty in ["/faulted/faults", "/review/starts"] {
         assert!(
             paths[..first_copy].iter().any(|path| path.ends_with(duty)),
@@ -858,12 +854,13 @@ fn an_observed_weekly_hold_includes_full_lanes_and_respects_lane_faults() {
         ("pending", "codex-exec", "model-a", "high"),
     ]);
     rig.gauge("codex", 98.0, None);
-    let api = rig.basic(vec![
+    let mut api = rig.basic(vec![
         lane("build", &["full"], 0, 0),
         lane("other", &["ready"], 1, 0),
         lane("paused", &["fault"], 0, 0),
         lane("pending", &["in-flight"], 1, 1),
     ]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
     let api = StandIn::start(move |req, _| {
         if req.path == BOARD {
             return (
@@ -886,6 +883,9 @@ fn an_observed_weekly_hold_includes_full_lanes_and_respects_lane_faults() {
         "{stderr}"
     );
     assert!(requests(&api, "/starts").is_empty());
+    let stalls = requests(&api, "/stalls");
+    assert_eq!(stalls.len(), 1, "{stderr}");
+    assert_eq!(stalls[0].json()["card"], "fault");
 }
 
 #[test]
@@ -1330,7 +1330,8 @@ case $(wc -l < "$HOME/gauge-calls" | tr -d ' ') in
 esac
 "#,
     );
-    let api = rig.basic(vec![]);
+    let mut api = rig.basic(vec![]);
+    api.events[0]["at"] = json!(rig.now - 2 * 86400);
     let pass = Cell::new(0);
     let refused = Cell::new(false);
     let api = StandIn::start(move |req, _| {
@@ -1382,6 +1383,14 @@ esac
         .collect();
     // Pass 12 was refused, 14 launched a worker, and 16 had no card.
     assert_eq!(announced, [1, 15, 17], "{stderr}");
+    // A remembered weekly notice alone cannot suppress stalls during a board
+    // outage (8 and 9) or after the gauge clears but the start is refused (12).
+    let stalled: Vec<_> = stderr
+        .split(PASS_LINE)
+        .enumerate()
+        .filter_map(|(pass, output)| output.contains("stall filed").then_some(pass))
+        .collect();
+    assert_eq!(stalled, [8, 9, 12], "{stderr}");
     assert!(holds[0].contains("2030-01-01"), "{stderr}");
     assert!(
         holds[1..].iter().all(|line| line.contains("98% weekly")),

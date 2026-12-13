@@ -20,6 +20,7 @@ mod plan;
 mod run;
 mod setup;
 mod spawn;
+mod spend;
 mod strict;
 mod telemetry;
 mod tokens;
@@ -143,6 +144,18 @@ enum Command {
     /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
+    /// Show local list-price USD totals across all epochs since the last reset.
+    #[command(
+        after_help = r#"Records are in $XDG_STATE_HOME/cm/spend.jsonl (default ~/.local/state/cm/spend.jsonl).
+
+Example settings.toml prices in USD per million tokens
+[prices]
+"example-model" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }"#
+    )]
+    Spend {
+        #[command(subcommand)]
+        command: Option<SpendCommand>,
+    },
     /// Write a child card under a bug or carding card's claim (work token).
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
@@ -216,6 +229,12 @@ enum Command {
     Taint(TaintCommand),
     /// Replace this cm with a release: the given version, or the oldest the API accepts.
     Upgrade { version: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum SpendCommand {
+    /// Start counting from zero without deleting history. Type reset on a terminal to confirm.
+    Reset,
 }
 
 #[derive(Subcommand)]
@@ -552,6 +571,10 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Card(CardCommand::Show { card }) => plan::show_card(&ctx, &card).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
         Command::Answer(args) => work::answer::run(&ctx, args).await,
+        Command::Spend { command: None } => spend::show(&ctx),
+        Command::Spend {
+            command: Some(SpendCommand::Reset),
+        } => spend::reset(&ctx),
         Command::Work(args) => work::work(&ctx, args).await,
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,

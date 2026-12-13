@@ -185,6 +185,7 @@ fn zero_starts_and_reaps_even_a_child_ready_to_exit() {
             },
             None,
             start,
+            &AtomicBool::new(false),
         )
         .unwrap_err();
         check_elapsed(start, Duration::ZERO);
