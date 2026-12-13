@@ -86,8 +86,14 @@ new launch directory, the worker can keep an unanswered release in `.cm/unsent.j
 Omit `[repositories]` to clone the lane's origin before claiming with its main tip. Workers
 fetch and push through the origin they cloned. Each worker uses an independent clone at
 `<worktrees>/<launch>` and appends output to `<logs>/<launch>.log`.
-A new attempt picks up the card's published branch in its own clone. Earlier attempts keep
-their clones and unpublished changes. Ctrl-C lets an in-flight start finish through its
+For a work card on a branch, the next attempt starts in its own clone with the commits
+on that branch from the newest matching earlier clone. If the earlier clone has that
+branch checked out and no merge in progress, `cm` commits its pending changes in the
+new clone before the worker starts. If no matching clone remains, the retry starts from
+origin. All other attempts, including direct work, start clean.
+If a restore leaves two matching clones for the same earlier generation of a card, `cm`
+releases each retry as ambiguous until someone moves the stale clone out of `worktrees`.
+The release reason names both launches. Ctrl-C lets an in-flight start finish through its
 API retries and launches its worker if confirmed. Workers already launched finish independently.
 
 After three consecutive setup failures, the loop prints a hold with the latest error on each
