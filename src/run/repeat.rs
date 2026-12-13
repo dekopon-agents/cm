@@ -1,6 +1,8 @@
 //! The loop owns each pass, one at a time. A start owns its API retries and, once
 //! confirmed, its local launch. Interrupts are observed only outside that sequence.
 
+mod cleanup;
+
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::num::NonZeroUsize;
@@ -203,6 +205,10 @@ impl Pass<'_> {
         demand: DemandTime,
         trace: &Span,
     ) -> Result<(), Error> {
+        if self.interrupted().await {
+            return Ok(());
+        }
+        self.cleanup(ctx, epoch, &events.lineage, trace).await;
         if self.interrupted().await {
             return Ok(());
         }
@@ -1237,9 +1243,8 @@ impl<'a> Ready<'a> {
             .map_err(|e| Error::io(&log_path, e))?;
         // The worker inherits the lock on its log until it exits. A new loop
         // process can tell whether the worker is still setting up after a restart.
-        if let Err(error) = log.try_lock() {
-            eprintln!("cm run: cannot track setup worker {launch}: {error}");
-        }
+        log.try_lock()
+            .map_err(|error| Error::io(&log_path, error.into()))?;
         let stderr = log.try_clone().map_err(|e| Error::io(&log_path, e))?;
         let cm =
             std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;

@@ -480,6 +480,56 @@ pub fn remote_has(dir: &Path, branch: &str) -> Result<bool, Error> {
         .any(|line| line.split_once('\t').is_some_and(|(_, name)| name == full)))
 }
 
+/// Git can skip unreadable directories or broken refs with just a warning.
+/// Such a partial listing cannot authorize deletion.
+pub(crate) fn cleanup_listing(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
+    let output = run(dir, args)?;
+    if !output.stderr.is_empty() {
+        return Err(failed(dir, args, stderr(&output)));
+    }
+    checked_bytes(dir, args, output)
+}
+
+/// A stale tracking branch cannot vouch for a commit. Refresh just cm's
+/// comparison refs, leaving the worker's branches, tags and FETCH_HEAD alone.
+pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "--no-prune-tags",
+        "--prune",
+        "--refmap=",
+        "origin",
+        "+refs/heads/*:refs/cm/cleanup/heads/*",
+        "+refs/tags/*:refs/cm/cleanup/tags/*",
+    ];
+    checked_bytes(dir, &args, run_class(dir, &args, Class::Network)?)?;
+    // Include detached HEAD and local refs such as side branches and stashes.
+    let first = cleanup_listing(
+        dir,
+        &[
+            "rev-list",
+            "--max-count=1",
+            "HEAD",
+            "--exclude=refs/remotes/*",
+            "--all",
+            "--not",
+            "--glob=refs/cm/cleanup/heads/*",
+            "--glob=refs/cm/cleanup/tags/*",
+        ],
+    )?;
+    if first.is_empty() {
+        Ok(None)
+    } else {
+        let id =
+            std::str::from_utf8(&first).map_err(|e| failed(dir, &["rev-list"], e.to_string()))?;
+        Oid::parse(id.trim_end()).map(Some).map_err(Error::Input)
+    }
+}
+
 /// Whether `older` is `newer` or one of its ancestors.
 pub fn ancestor(dir: &Path, older: &Oid, newer: &Oid) -> Result<bool, Error> {
     holds(

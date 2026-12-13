@@ -155,6 +155,14 @@ releases each retry as ambiguous until someone moves the stale clone out of `wor
 The release reason names both launches. Ctrl-C lets an in-flight start finish through its
 API retries and launches its worker if confirmed. Workers already launched finish independently.
 
+The loop keeps every attempt while the card can still be retried, including after
+a release or submission. Once the card is done, judged, forced or cancelled, a pass
+removes each clean, published clone and prints its lane, launch and card. It keeps
+the logs. Cleanup requires the loop's setup record and an exclusive lock on the
+existing launch log. Manual clones stay in place. The loop reports a retained clone
+once if it has an unsent report, local changes, an unfinished merge or commits
+unreachable from origin's branches and tags. It checks again on later passes.
+
 After three consecutive setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
 pass to two, then four, up to ten minutes.

@@ -407,7 +407,9 @@ fn marked(dir: &Path, mark: &str, is_ref: bool) -> Result<Option<String>, Error>
                 dir,
                 &["rev-parse", "--path-format=absolute", "--git-path", mark],
             )?;
-            let there = Path::new(&path).exists();
+            let there = Path::new(&path)
+                .try_exists()
+                .map_err(|e| Error::io(Path::new(&path), e))?;
             (path, there)
         }
     };
@@ -440,6 +442,72 @@ fn check_operations(dir: &Path, check: OperationCheck) -> Result<MergeState, Err
         }
     }
     Ok(merge)
+}
+
+pub(crate) enum Retain {
+    Unsent,
+    Merge,
+    Changes,
+    UncheckedIndex,
+    Commit(Oid),
+}
+
+impl std::fmt::Display for Retain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsent => write!(f, "unsent report in {UNSENT}"),
+            Self::Merge => write!(f, "unfinished merge"),
+            Self::Changes => write!(f, "uncommitted changes"),
+            Self::UncheckedIndex => write!(f, "unmerged or hidden index entries"),
+            Self::Commit(id) => write!(f, "commit {id} is not on origin"),
+        }
+    }
+}
+
+/// A finished card can still have a late report or edits in any attempt.
+pub(crate) fn retain(dir: &Path) -> Result<Option<Retain>, Error> {
+    crate::git::top(dir)?;
+    if let Some(reason) = local_work(dir)? {
+        return Ok(Some(reason));
+    }
+    if let Some(id) = crate::git::unpublished(dir)? {
+        return Ok(Some(Retain::Commit(id)));
+    }
+    // The origin fetch can be slow. A report or edit may have arrived meanwhile.
+    local_work(dir)
+}
+
+fn local_work(dir: &Path) -> Result<Option<Retain>, Error> {
+    let unsent = dir.join(UNSENT);
+    match unsent.symlink_metadata() {
+        Ok(_) => return Ok(Some(Retain::Unsent)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::io(&unsent, e)),
+    }
+    if let MergeState::InProgress = check_operations(dir, OperationCheck::Retry)? {
+        return Ok(Some(Retain::Merge));
+    }
+    // Even an absent file can be a local deletion hidden by assume-unchanged.
+    // Only ordinary cached entries (H) let status speak for the entire index.
+    let index = crate::git::cleanup_listing(dir, &INDEX_ENTRIES)?;
+    if index
+        .split(|b| *b == 0)
+        .any(|entry| !entry.is_empty() && !entry.starts_with(b"H "))
+    {
+        return Ok(Some(Retain::UncheckedIndex));
+    }
+    let status = crate::git::cleanup_listing(
+        dir,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    Ok((!status.is_empty()).then_some(Retain::Changes))
 }
 
 /// Before a submit commits or pushes anything: no Git operation is in progress in the

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions, TryLockError};
 use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -266,23 +267,37 @@ pub(super) fn log_path(logs: &Path, launch: &Id) -> PathBuf {
     logs.join(format!("{launch}.log"))
 }
 
+/// Only the locked file proves the worker has exited. The setup watchdog
+/// tolerates missing logs, but cleanup needs the lock until removal is over.
+pub(super) fn lock_log(log: &Path) -> Result<Option<fs::File>, Error> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(log)
+        .map_err(|error| Error::io(log, error))?;
+    if !file.metadata().map_err(|e| Error::io(log, e))?.is_file() {
+        return Err(Error::Input(format!(
+            "{} is not a launch log",
+            log.display()
+        )));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(Error::io(log, error)),
+    }
+}
+
 fn worker_running(log: &Path) -> bool {
-    let check = || -> Result<bool, Error> {
-        let file = match OpenOptions::new().read(true).write(true).open(log) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(Error::io(log, error)),
-        };
-        match file.try_lock() {
-            Ok(()) => Ok(false),
-            Err(TryLockError::WouldBlock) => Ok(true),
-            Err(TryLockError::Error(error)) => Err(Error::io(log, error)),
+    match lock_log(log) {
+        Ok(file) => file.is_none(),
+        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => false,
+        Err(error) => {
+            eprintln!("cm run: cannot check setup worker: {error}");
+            false
         }
-    };
-    check().unwrap_or_else(|error| {
-        eprintln!("cm run: cannot check setup worker: {error}");
-        false
-    })
+    }
 }
 
 fn read_outcome(path: &Path) -> Option<(SystemTime, Outcome)> {
