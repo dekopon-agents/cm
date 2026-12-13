@@ -147,7 +147,7 @@ impl Spec {
     }
 
     /// The loop may exit while the worker runs. Tokio reaps the child if the loop is still alive.
-    pub(crate) fn detached(&self, out: File, err: File) -> io::Result<()> {
+    pub(crate) fn detached(&self, out: File, err: File) -> io::Result<Option<u32>> {
         let mut command = self.command();
         command
             .process_group(0)
@@ -155,8 +155,7 @@ impl Spec {
             .stdout(out)
             .stderr(err);
         let mut command = tokio::process::Command::from(command);
-        drop(command.spawn()?);
-        Ok(())
+        Ok(command.spawn()?.id())
     }
 
     pub(crate) fn supervised(&self, shown: &str) -> Result<Supervised, Error> {

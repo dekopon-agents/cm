@@ -134,7 +134,7 @@ pub(crate) fn publish(path: Option<&Path>, outcome: &Outcome) {
         return;
     };
     if let Err(error) = write(path, outcome) {
-        eprintln!("cm: could not record worktree setup: {error}");
+        crate::run::logging::diagnostic!("cm: could not record worktree setup: {error}");
     }
 }
 
@@ -155,7 +155,7 @@ pub(crate) fn write(path: &Path, record: &impl Serialize) -> Result<(), Error> {
     if written.is_err()
         && let Err(error) = fs::remove_file(&part)
     {
-        eprintln!("cm: {}: {error}", part.display());
+        crate::run::logging::diagnostic!("cm: {}: {error}", part.display());
     }
     written
 }

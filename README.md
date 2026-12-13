@@ -109,7 +109,13 @@ Before the pass sends any starts, it reads each account needed for those starts 
 reached the ceiling. The ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
 Workers already running continue.
 
-The loop logs the start of each pass to stderr. For each lane with work left, it logs
+The loop logs one event per line to stderr at `info` by default. It records pass
+starts and durations, worker PIDs and log paths, token renewals, faults and stalls.
+Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand,
+event counts, gauge readings and starts blocked by capacity or pending launches.
+Only the loop uses this filter. Harness output still goes to the worker's launch log.
+
+For each lane with work left, the loop logs
 a hold once for a fault, a weekly account gauge or an hourly ceiling. A different
 account or a new time when a slot frees changes the reason. Changes in gauge readings,
 resets and error wording do not. A worker launch, a pass with no claimable cards on

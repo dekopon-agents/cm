@@ -49,7 +49,7 @@ impl Notices {
                     Read::Events => "events",
                     Read::Board => "board",
                 };
-                eprintln!("cm run: {name}: {}. Skipping starts", one_line(error));
+                tracing::info!("cm run: {name}: {}. Skipping starts", one_line(error));
             }
             Err(_) => {}
         }
@@ -69,7 +69,11 @@ impl Notices {
     fn say(&mut self, lane: &str, reason: Reason, detail: impl Display) {
         let key = lane.to_ascii_lowercase();
         if self.lanes.get(&key) != Some(&reason) {
-            eprintln!("cm run: {lane} held ({})", one_line(detail));
+            let account = match &reason {
+                Reason::Weekly(account) => Some(account.as_str()),
+                _ => None,
+            };
+            tracing::info!(lane, account, "cm run: {lane} held ({})", one_line(detail));
             self.lanes.insert(key, reason);
         }
     }

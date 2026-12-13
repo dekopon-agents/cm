@@ -343,6 +343,14 @@ impl Gate {
         profile_dir: Option<&Path>,
     ) -> Self {
         let reading = read(profile_dir);
+        tracing::debug!(
+            account = %account,
+            ceiling = account.ceiling(),
+            used_percent = reading.as_ref().ok().map(|value| value.used),
+            reset = reading.as_ref().ok().and_then(|value| value.reset.as_ref().ok()).map(tracing::field::display),
+            unread = reading.is_err(),
+            "weekly gauge read"
+        );
         Self {
             command,
             state: if reading
@@ -405,7 +413,10 @@ impl Gate {
             && !std::mem::replace(announced, true)
         {
             let command = self.command;
-            eprintln!("{command}: {account} pushed through (push_through until {until})");
+            super::logging::diagnostic!(
+                account = account.to_string(),
+                "{command}: {account} pushed through (push_through until {until})"
+            );
         }
     }
 }
