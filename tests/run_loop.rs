@@ -1368,7 +1368,9 @@ fn invalid_run_ceiling_is_named_and_redacted_without_stopping_the_pass() {
         let stderr = text(&runner.stop()).1;
         assert!(requests(&api, "/starts").is_empty());
         assert!(
-            stderr.contains("build held (fault: settings: settings.toml: run.ceiling"),
+            stderr.contains(
+                "build held (fault: settings: settings.toml: line 13, column 11: run.ceiling"
+            ),
             "{bad}: {stderr}"
         );
         assert!(!stderr.contains("private value"), "{stderr}");

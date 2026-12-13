@@ -779,20 +779,29 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
     parse_settings(text).map_err(|(text, error)| {
         // TOML's display includes the entire source line, which may contain an origin URL.
         let message = error.message();
-        if message == "duplicate key"
+        let detail = if message == "duplicate key"
             && let Some(key) = error.span().and_then(|span| text.get(span))
         {
-            return Error::Input(format!("{}: {message} {key}", path.display()));
-        }
-        // Serde's type errors can quote the unexpected value even without the source line.
-        if let Some(detail) = message.strip_prefix("invalid type: ") {
-            let message = match detail.rsplit_once(", expected ") {
+            format!("{message} {key}")
+        } else if let Some(detail) = message.strip_prefix("invalid type: ") {
+            // Serde's type errors can quote the unexpected value even without the source line.
+            match detail.rsplit_once(", expected ") {
                 Some((_, expected)) => format!("invalid type, expected {expected}"),
                 None => "invalid type".to_owned(),
-            };
-            return Error::Input(format!("{}: {message}", path.display()));
-        }
-        Error::Input(format!("{}: {message}", path.display()))
+            }
+        } else {
+            message.to_owned()
+        };
+
+        // Count characters up to the byte span, starting at 1:1 for a file-wide error.
+        let start = error.span().map_or(0, |span| span.start);
+        let mut lines = text[..text.floor_char_boundary(start)].split('\n');
+        let column = lines.next_back().map_or(1, |tail| tail.chars().count() + 1);
+        let line = lines.count() + 1;
+        Error::Input(format!(
+            "{}: line {line}, column {column}: {detail}",
+            path.display()
+        ))
     })
 }
 
@@ -1507,5 +1516,60 @@ mod tests {
             assert_eq!(settings.ceiling("two").unwrap().get(), 4);
         }
         assert!(parse_settings("[lanes.one]\nceiling_extra: 2".to_owned()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    fn assert_settings_error(text: &str, expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, text).unwrap();
+        let Err(error) = read_settings(&path) else {
+            panic!("expected invalid settings");
+        };
+        assert_eq!(error.to_string(), format!("{}: {expected}", path.display()));
+    }
+
+    #[test]
+    fn unquoted_origin_on_line_five() {
+        assert_settings_error(
+            "[lanes.first]\norigin = '/first'\n\n[lanes.second]\norigin = /tmp/x",
+            "line 5, column 10: string values must be quoted, expected literal string",
+        );
+    }
+
+    #[test]
+    fn numeric_origin() {
+        assert_settings_error(
+            "[lanes.build]\norigin = 98765",
+            "line 2, column 10: invalid type, expected a string",
+        );
+    }
+
+    #[test]
+    fn string_repositories() {
+        assert_settings_error(
+            "repositories = '/private'",
+            "line 1, column 16: invalid type, expected a map",
+        );
+    }
+
+    #[test]
+    fn duplicate_repository_key() {
+        assert_settings_error(
+            "[repositories]\n\"a/x\" = '/first'\n  \"a/x\" = '/second'",
+            "line 3, column 3: duplicate key \"a/x\"",
+        );
+    }
+
+    #[test]
+    fn settings_column_counts_characters() {
+        assert_settings_error(
+            "# café\r\nrepositories = { \"é/猫\" = /tmp/x }",
+            "line 2, column 26: string values must be quoted, expected literal string",
+        );
     }
 }
