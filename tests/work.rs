@@ -692,7 +692,7 @@ fn an_adopted_branch_is_worked_and_submitted() {
         &format!(
             r#"case "$1 $2 $3" in
 "pr view 7") printf '{{"url":"{url}","headRefOid":"x","isCrossRepository":false,"state":"OPEN","headRefName":"card/demo/card-1"}}\n' ;;
-"pr view {url}") printf '{{"url":"{url}","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}}\n' "$(git rev-parse HEAD)" ;;
+"pr view {url}") printf '{{"url":"{url}","headRefOid":"%s","isCrossRepository":false,"state":"OPEN","title":"More","body":"More"}}\n' "$(git rev-parse HEAD)" ;;
 *) exit 1 ;;
 esac"#
         ),
@@ -715,7 +715,10 @@ esac"#
         "a person's start\nmore"
     );
     let log = std::fs::read_to_string(dir.path().join("gh.log")).unwrap();
-    assert!(!log.contains("pr create"), "{log}");
+    assert!(
+        !log.contains("pr create") && !log.contains("pr edit"),
+        "{log}"
+    );
 }
 
 /// A gate card whose worktree the command moved off the judged commit posts no verdict: the
