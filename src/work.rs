@@ -523,7 +523,7 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 }
 
 pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
-    let taken = take(ctx, &args, None, None, Error::retried).await?;
+    let taken = take(ctx, &args, None, None, &[], Error::retried).await?;
     if let Some(types::ClaimReply::Claimed(claimed)) = &taken.reply {
         telemetry::remember(ctx.epoch()?, &args.lane, &claimed.claim, &taken.launch);
     }
@@ -792,6 +792,7 @@ async fn take(
     args: &ClaimArgs,
     origins: Option<&CloneOrigins>,
     status: Option<&Path>,
+    attempt_roots: &[PathBuf],
     kept: fn(&Error) -> bool,
 ) -> Result<Taken, Error> {
     let epoch = ctx.epoch()?;
@@ -932,7 +933,7 @@ async fn take(
             if laid {
                 return Ok(());
             }
-            worktree::check_out(dir, &file)
+            worktree::check_out(dir, &file, attempt_roots)
                 .and_then(|()| worktree::lay_out(dir, &file, packet))
                 .map_err(Preparation::Setup)
         });
@@ -1695,6 +1696,9 @@ pub struct Worker {
     /// .cm-direct.toml on origin/main.
     #[arg(long)]
     direct: bool,
+    /// Where the loop leaves its independent clones.
+    #[arg(long = "attempts-in", hide = true)]
+    attempt_roots: Vec<PathBuf>,
     #[arg(long, hide = true, value_parser = CloneOrigins::parse)]
     clone_origins: Option<CloneOrigins>,
     /// The runner's per-launch setup outcome file.
@@ -1732,6 +1736,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         &claim,
         worker.clone_origins.as_ref(),
         worker.setup_status.as_deref(),
+        &worker.attempt_roots,
         Error::unfinal,
     )
     .await?;
