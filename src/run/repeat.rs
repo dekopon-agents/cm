@@ -1,6 +1,8 @@
 //! The loop owns each pass, one at a time. A start owns its API retries and, once
 //! confirmed, its local launch. Interrupts are observed only outside that sequence.
 
+mod reload;
+
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::num::NonZeroUsize;
@@ -70,10 +72,12 @@ pub(super) async fn run(
     key: &Path,
     lanes: &Path,
     settings: &Path,
+    reload_from: Option<PathBuf>,
 ) -> Result<(), Error> {
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
+    let mut reload = reload_from.map(reload::Reload::start);
     let every = Duration::from_secs(every);
     let mut setups = SetupLanes::default();
     let mut history = History::open(epoch)?;
@@ -137,7 +141,11 @@ pub(super) async fn run(
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
         setups.print_holds(&mut setup_holds);
         drop(timer);
-        if interrupt.wait(every.saturating_sub(began.elapsed())).await {
+        let stopped = match &mut reload {
+            Some(reload) => reload.between_passes(&mut interrupt, began, every).await,
+            None => interrupt.wait(every.saturating_sub(began.elapsed())).await,
+        };
+        if stopped {
             break;
         }
     }

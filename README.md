@@ -67,6 +67,18 @@ origin and directories. Model lanes use either `codex-exec` or `claude-print`. F
 `adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
 on the origin's `main` grants direct commits for the claim's target repository.
 
+Add `--reload-from <checkout>` to give the loop its own clean, trusted checkout of cm.
+The loop and its workers run from copies under `target/cm-loop`. After each pass the loop
+fetches `origin/main`. If the fetched commit is a strict descendant of the running build,
+the loop fast-forwards the checkout, runs `cargo build --release --locked` and checks the
+release's reported commit. It then replaces itself with a copy of that release using the
+same arguments. Running workers finish on their original version.
+
+The loop needs Git, Cargo and a build whose `cm --version` shows a commit. A failed
+reload leaves the current version running. The loop logs the failure once and retries
+after later passes, even if the checkout already advanced. Without `--reload-from`
+the loop does no update checks.
+
 ```toml
 [run]
 ceiling = 6
