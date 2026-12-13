@@ -18,6 +18,7 @@ values = {key: value for key, value in os.environ.items()
           if key.startswith("OTEL_") or key in (
               "TRACEPARENT", "TRACESTATE", "CM_TRACE_ACCOUNT",
               "CLAUDE_CODE_ENABLE_TELEMETRY", "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+              "ENABLE_BETA_TRACING_DETAILED",
           )}
 Path("trace-env.json").write_text(json.dumps(values))
 assert not any("runner-only-" in value for value in os.environ.values())
@@ -361,7 +362,9 @@ fn codex_never_inherits_exporter_settings_when_tracing_is_disabled() {
         ("OTEL_TRACES_EXPORTER", "none"),
         ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "invalid"),
     ] {
-        check_codex_export(false, Some(disabled));
+        for configured in [false, true] {
+            check_codex_export(configured, Some(disabled));
+        }
     }
 }
 
@@ -422,7 +425,19 @@ fn check_codex_export(configured: bool, disabled: Option<(&str, &str)>) {
     }
     if disabled.is_some() {
         assert!(env["TRACEPARENT"].is_null());
-        assert_eq!(args, json!(["model-a", "high"]));
+        assert_eq!(
+            args,
+            json!([
+                "model-a",
+                "high",
+                "-c",
+                "otel.exporter=\"none\"",
+                "-c",
+                "otel.metrics_exporter=\"none\"",
+                "-c",
+                "otel.log_user_prompt=false"
+            ])
+        );
         assert!(cm.requests().is_empty());
         assert!(codex.requests().is_empty());
         return;
@@ -686,14 +701,260 @@ fn loop_worker_trace_records_a_crash_and_a_fresh_start_on_retry() {
 #[test]
 fn loop_without_otel_leaves_the_harness_environment_and_arguments_alone() {
     let rig = Rig::new();
+    rig.profiles(&[("review", "demo")]);
     fixture(&rig);
-    let api = rig.basic(vec![lane("build", &["work-1"], 1, 0)]).serve();
+    let api = rig
+        .basic(vec![
+            lane("build", &["work-1"], 1, 0),
+            lane("review", &["work-2"], 1, 0),
+        ])
+        .serve();
     let runner = rig.run(&api, "60");
-    calls(&api, "/asks", 1);
+    calls(&api, "/asks", 2);
     runner.stop();
-    let claim = requests(&api, "/claims")[0].json();
-    let tree = worker_tree(&rig, "build", claim["launch"].as_str().unwrap());
-    let env = json_file(&tree, "trace-env.json");
-    assert_eq!(env, json!({}));
-    assert_eq!(json_file(&tree, "args.json"), json!(["model-a", "high"]));
+    for (lane, args) in [
+        ("build", ["model-a", "high"]),
+        ("review", ["model-b", "low"]),
+    ] {
+        let claim = requests(&api, &format!("/{lane}/claims"))[0].json();
+        let tree = worker_tree(&rig, lane, claim["launch"].as_str().unwrap());
+        assert_eq!(json_file(&tree, "trace-env.json"), json!({}));
+        assert_eq!(json_file(&tree, "args.json"), json!(args));
+    }
+}
+
+#[test]
+fn claude_prompt_logging_stays_off_without_a_trace() {
+    for mode in ["disabled", "invalid", "logs-only"] {
+        let rig = Rig::new();
+        rig.profiles(&[("review", "demo")]);
+        fixture(&rig);
+        let api = rig.basic(vec![lane("review", &["work"], 1, 0)]).serve();
+        let otlp = collector();
+        let mut command = rig.cmd(&api);
+        with_collector(&mut command, &otlp);
+        command
+            .env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
+            .env("ENABLE_BETA_TRACING_DETAILED", "1");
+        match mode {
+            "disabled" => command.env("OTEL_TRACES_EXPORTER", "none"),
+            "invalid" => command.env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "invalid"),
+            _ => command
+                .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+                .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+                .env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", &otlp.url),
+        };
+        let runner = rig.run_with(command, "60");
+        let launch = calls(&api, "/claims", 1)[0].json()["launch"].clone();
+        calls(&api, "/asks", 1);
+        runner.stop();
+        let tree = worker_tree(&rig, "review", launch.as_str().unwrap());
+        let env = json_file(&tree, "trace-env.json");
+        assert!(env["TRACEPARENT"].is_null());
+        assert!(otlp.requests().is_empty());
+        assert_eq!(env["OTEL_LOGS_EXPORTER"], "none", "{mode}");
+        for key in [
+            "OTEL_LOG_USER_PROMPTS",
+            "OTEL_LOG_ASSISTANT_RESPONSES",
+            "OTEL_LOG_TOOL_DETAILS",
+            "OTEL_LOG_TOOL_CONTENT",
+            "OTEL_LOG_RAW_API_BODIES",
+            "ENABLE_BETA_TRACING_DETAILED",
+        ] {
+            assert_eq!(env[key], "0", "{mode}: {key}");
+        }
+    }
+}
+
+#[test]
+fn a_hand_release_recovers_the_launch_and_receipt_card() {
+    check_hand_report("release", "cm.release", ["--reason", PACKET]);
+}
+
+#[test]
+fn a_hand_verdict_recovers_the_launch_and_receipt_card() {
+    check_hand_report("verdict", "cm.verdict", ["--verdict", "accept"]);
+}
+
+fn check_hand_report(command: &str, span: &str, args: [&str; 2]) {
+    let rig = Rig::new();
+    let state = rig.basic(Vec::new());
+    let base = state.base.clone();
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let mut reply = claimed(req, &state.base);
+            reply["claim"] = json!("opaque-id");
+            reply["card"] = json!("parent~child");
+            return (200, reply.to_string());
+        }
+        let receipt = if req.path.ends_with("/result") {
+            json!({"kind":"judged", "card":"parent~child", "verdict":"accept"})
+        } else if req.path.ends_with("/release") {
+            json!({"kind":"released", "card":"parent~child"})
+        } else {
+            return state.answer(req);
+        };
+        (
+            200,
+            json!({"repeated":false, "receipt":receipt, "opened":[]}).to_string(),
+        )
+    });
+    let otlp = collector();
+    let run = |args: &[&str]| {
+        let mut cmd = rig.cmd(&api);
+        with_collector(&mut cmd, &otlp);
+        let out = cmd.args(args).output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+    };
+    run(&[
+        "claim", "--lane", "build", "--card", "parent", "--base", &base,
+    ]);
+    let report_args = [
+        command,
+        "--lane",
+        "build",
+        "--claim",
+        "opaque-id",
+        args[0],
+        args[1],
+    ];
+    run(&report_args);
+    let launch = requests(&api, "/starts")[0].json()["launch"].clone();
+    let all = spans(&otlp, TRACE_PATH, PACKET);
+    let report = named(&all, span);
+    assert_eq!(attribute(report, "cm.launch_id")["stringValue"], launch);
+    assert_eq!(attribute(report, "cm.card")["stringValue"], "parent~child");
+    assert!(!all.iter().any(|s| s.to_string().contains("opaque-id")));
+
+    // Only the launch is kept. An unreadable record cannot prevent the
+    // report or hide the card in its receipt.
+    let mut entries = fs::read_dir(rig.path("state/cm/demo/trace-launches")).unwrap();
+    let record = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    assert!(!record.to_str().unwrap().contains("opaque-id"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap(),
+        launch
+    );
+    fs::write(record, "{").unwrap();
+    let retry = collector();
+    let mut cmd = rig.cmd(&api);
+    with_collector(&mut cmd, &retry);
+    let out = cmd.args(report_args).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("could not recover the trace launch"));
+    let all = spans(&retry, TRACE_PATH, PACKET);
+    let report = named(&all, span);
+    assert!(attribute(report, "cm.launch_id").is_null());
+    assert_eq!(attribute(report, "cm.card")["stringValue"], "parent~child");
+}
+
+#[test]
+fn resend_preserves_the_worker_account_on_release() {
+    check_resend("release", "cm.release");
+}
+
+#[test]
+fn resend_preserves_the_worker_account_on_verdict() {
+    check_resend("verdict", "cm.verdict");
+}
+
+#[test]
+fn resend_preserves_the_worker_account_on_setup_failure() {
+    check_resend("setup", "cm.release");
+}
+
+fn check_resend(case: &'static str, span: &str) {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "demo")]);
+    if case == "setup" {
+        let origin = rig.path("mapped/origin.git");
+        repository(&rig.path("mapped"), &[("source", "no main\n")]);
+        sh(&origin, &["branch", "-m", "other"]);
+        rig.settings(&format!(
+            "{}{}\n[repositories]\n\"a/x\" = {origin:?}",
+            default_harnesses(),
+            rig.lane_settings("review", "profile = \"demo\"")
+        ));
+    }
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+cat > packet-seen
+printf '{"verdict":"accept","findings":[]}' > .cm/result.json
+"#,
+    );
+    let state = rig.basic(vec![lane("review", &["work"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let reply = match case {
+                "setup" => repositories::reply(
+                    "work",
+                    "work",
+                    Some(repositories::target("work", "a/x")),
+                    None,
+                ),
+                "verdict" => repositories::reply("work", "review", None, Some(&state.base)),
+                _ => claimed(req, &state.base),
+            };
+            return (200, reply.to_string());
+        }
+        if req.path.ends_with("/release") || req.path.ends_with("/result") {
+            return (503, problem("unavailable", PACKET));
+        }
+        state.answer(req)
+    });
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &otlp);
+    command.env("CM_PATIENCE_SECONDS", "0");
+    let runner = rig.run_with(command, "60");
+    let claim = calls(&api, "/claims", 1)[0].json();
+    let launch = claim["launch"].as_str().unwrap();
+    let tree = worker_tree(&rig, "review", launch);
+    until(|| tree.join(".cm/unsent.json").exists().then_some(()));
+    runner.stop();
+    let failed = until(|| {
+        let all = spans(&otlp, TRACE_PATH, PACKET);
+        all.into_iter().find(|s| s["name"] == span)
+    });
+    assert_eq!(failed["status"]["code"], 2);
+    let up = StandIn::start(|req, _| {
+        let receipt = if req.path.ends_with("/result") {
+            json!({"kind":"judged", "card":"work", "verdict":"accept"})
+        } else {
+            json!({"kind":"released", "card":"work"})
+        };
+        (
+            200,
+            json!({"repeated":false, "receipt":receipt, "opened":[]}).to_string(),
+        )
+    });
+    let retry = collector();
+    let mut command = rig.cmd(&up);
+    with_collector(&mut command, &retry);
+    let out = command
+        .env("CM_TRACE_ACCOUNT", "codex")
+        .args(["work", "--resend", "--worktree"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let resent = up.requests();
+    assert_eq!(resent.len(), 1);
+    let original = requests(&api, &resent[0].path);
+    assert_eq!(resent[0].json(), original[0].json());
+    assert_eq!(resent[0].json()["setup"] == true, case == "setup");
+    let all = spans(&retry, TRACE_PATH, PACKET);
+    for report in [&failed, named(&all, span)] {
+        for (key, value) in [
+            ("cm.account", "claude:demo"),
+            ("cm.launch_id", launch),
+            ("cm.lane", "review"),
+            ("cm.card", "work"),
+        ] {
+            assert_eq!(attribute(report, key)["stringValue"], value, "{case} {key}");
+        }
+    }
 }

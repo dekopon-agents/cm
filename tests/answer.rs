@@ -619,7 +619,8 @@ fn lost_release_stays_uncertain_after_a_token_refusal() {
     assert_eq!(
         stderr.lines().last().unwrap(),
         format!(
-            "cm --epoch demo release --lane owner --claim claim-1 --reason '{}'",
+            "cm --epoch demo release --lane owner --claim claim-1 --launch {} --reason '{}'",
+            sent[1].json()["launch"].as_str().unwrap(),
             release["reason"].as_str().unwrap()
         )
     );
@@ -682,7 +683,7 @@ fn unconfirmed_release_ends_with_the_exact_retry_command() {
     let stderr = text(&out).1;
     let last = stderr.lines().last().unwrap();
     assert!(
-        last.starts_with("cm --epoch demo release --lane owner --claim claim-1 --reason "),
+        last.starts_with("cm --epoch demo release --lane owner --claim claim-1 --launch "),
         "{stderr}"
     );
     // Parse the printed line as shell would, with a function that displays its arguments.
@@ -691,10 +692,34 @@ fn unconfirmed_release_ends_with_the_exact_retry_command() {
         .output()
         .unwrap();
     assert!(parsed.status.success(), "{:?}", text(&parsed));
+    let args = text(&parsed).0;
     assert_eq!(
-        text(&parsed).0.lines().last(),
+        args.lines().last(),
         sent.last().unwrap().json()["reason"].as_str()
     );
+
+    // Retry in another process with only the printed arguments to identify the launch.
+    let up = StandIn::start(|req, _| written(&req.path, CARD));
+    let otlp = common::telemetry::collector();
+    let retry = common::cm_command()
+        .env("CM_API", &up.url)
+        .env("CM_TOKEN_DIR", tokens.path())
+        .env("XDG_STATE_HOME", tokens.path().join("empty-cache"))
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+        .args(args.lines())
+        .output()
+        .unwrap();
+    assert!(retry.status.success(), "{:?}", text(&retry));
+    assert_eq!(up.requests()[0].json(), sent.last().unwrap().json());
+    use common::telemetry::{attribute, named, spans};
+    let all = spans(&otlp, "/v1/traces", "second line");
+    let release = named(&all, "cm.release");
+    assert_eq!(
+        attribute(release, "cm.launch_id")["stringValue"],
+        sent[1].json()["launch"]
+    );
+    assert_eq!(attribute(release, "cm.card")["stringValue"], CARD);
 }
 
 #[test]

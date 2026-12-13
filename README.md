@@ -120,16 +120,25 @@ worker and verdict or release spans. They carry `cm.lane` and, for model workers
 `cm.account`. `cm.card` comes from a successful claim. A model start records
 `cm.requested_card` while the worker is still acquiring the claim.
 When a harness reports token usage, `cm.worker` records its input, cached input and output
-token counts.
+token counts. A saved report keeps the original worker account for `cm work --resend`.
+
+For a traced `cm claim`, cm saves the launch ID under the epoch's local state directory
+in `trace-launches`, keyed by a hash of the API address, lane and claim ID. This lets
+`cm release` and `cm verdict` recover the launch across processes and retries. They get
+the card ID from the receipt. On another machine or without that record, pass
+`--launch <id>` alongside `--lane` and `--claim` to include the launch in the trace.
 
 The runner passes the same trace context and launch attributes to headless Claude Code
 and Codex. Claude receives the runner's OTLP settings and `OTEL_RESOURCE_ATTRIBUTES`.
 On machines with managed Claude settings, those settings take precedence over the
-collector cm passes.
+collector cm passes. A manual `cm work` invocation lacks the loop's harness identity,
+so cm withholds the collector even when the command runs Claude.
 
 Codex joins the trace at the collector only when its own `otel.trace_exporter` points
 there. Configure the headers and TLS settings for that destination in Codex. cm never
 reads Codex configuration or passes the runner's `OTEL_EXPORTER_OTLP_*` settings to Codex.
 
-The runner turns off prompt logging and OTLP log export. Packets go to the worker on
-standard input. Use the final collector URL because cm's HTTP exporter follows no redirects.
+When any `OTEL_*` variable is present, the runner turns off prompt logging and OTLP log
+export even if tracing is disabled or misconfigured. With none set, the harness arguments
+and environment stay unchanged. Packets go to the worker on standard input. Use the final
+collector URL because cm's HTTP exporter follows no redirects.

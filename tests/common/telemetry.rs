@@ -14,6 +14,7 @@ pub fn isolate(command: &mut Command) {
         "TRACEPARENT",
         "TRACESTATE",
         "CM_TRACE_ACCOUNT",
+        "ENABLE_BETA_TRACING_DETAILED",
         "CLAUDE_CODE_ENABLE_TELEMETRY",
         "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
     ] {

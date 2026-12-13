@@ -25,6 +25,8 @@ use percent_encoding::{CONTROLS, utf8_percent_encode};
 
 use crate::api::types::{ClaimReply, Problem, ProblemPlainCode, Usage, VerdictWord};
 use crate::error::Error;
+use crate::id::Id;
+use crate::setup;
 
 const TRACEPARENT: &str = "TRACEPARENT";
 const TRACESTATE: &str = "TRACESTATE";
@@ -321,6 +323,42 @@ pub fn account() -> Option<String> {
     inherited(ACCOUNT)
 }
 
+// A hand report runs in a new process. Its receipt identifies the card but
+// never the launch. Retain only the launch ID, including for repeated reports.
+fn launch_path(epoch: &Id, lane: &Id, claim: &str) -> Result<std::path::PathBuf, Error> {
+    let service = crate::api::base()?;
+    let key = crate::git::sha256(
+        format!("{service}\0{}\0{claim}", lane.as_str().to_ascii_lowercase()).as_bytes(),
+    );
+    Ok(setup::state_dir(epoch)?.join("trace-launches").join(key))
+}
+
+pub fn remember(epoch: &Id, lane: &Id, claim: &str, launch: &Id) {
+    if Context::current().get::<Tracing>().is_none() {
+        return;
+    }
+    let saved = launch_path(epoch, lane, claim).and_then(|path| {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        }
+        setup::write(&path, launch)
+    });
+    if let Err(error) = saved {
+        eprintln!("cm: could not save the trace launch: {error}");
+    }
+}
+
+pub fn recover(epoch: &Id, lane: &Id, claim: &str) -> Option<Id> {
+    Context::current().get::<Tracing>()?;
+    match launch_path(epoch, lane, claim).and_then(|path| setup::read(&path)) {
+        Ok(record) => record.map(|(_, launch)| launch),
+        Err(error) => {
+            eprintln!("cm: could not recover the trace launch: {error}");
+            None
+        }
+    }
+}
+
 pub struct Span(Option<Context>);
 
 impl Span {
@@ -438,12 +476,16 @@ impl Span {
 
     pub fn harness_child(&self, command: &mut Command, args: &[String], launch: Launch<'_>) {
         command.env_remove(ACCOUNT);
-        // Only Claude receives the runner's collector. Codex merges exporter
-        // overrides with its own credentials, and SDK fallbacks can apply even
-        // when cm tracing is disabled or its configuration was rejected.
+        // A logs-only configuration or a disabled/invalid trace exporter must
+        // still suppress prompt logging. Leave unconfigured invocations alone.
+        if !env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"OTEL_")) {
+            command.args(args);
+            return;
+        }
         let claude = launch
             .account
             .is_some_and(|name| name.starts_with("claude:"));
+        // Only identified Claude workers may inherit the runner's collector.
         if !claude {
             command.env_remove("OTEL_TRACES_EXPORTER");
             for (key, _) in env::vars_os() {
@@ -452,52 +494,54 @@ impl Span {
                 }
             }
         }
+        command
+            .env("OTEL_LOGS_EXPORTER", "none")
+            .env("OTEL_METRICS_EXPORTER", "none")
+            .env("OTEL_LOG_USER_PROMPTS", "0")
+            .env("OTEL_LOG_ASSISTANT_RESPONSES", "0")
+            .env("OTEL_LOG_TOOL_DETAILS", "0")
+            .env("OTEL_LOG_TOOL_CONTENT", "0")
+            .env("OTEL_LOG_RAW_API_BODIES", "0")
+            .env("ENABLE_BETA_TRACING_DETAILED", "0");
         if let Some(context) = &self.0
-            && let Some(account) = launch.account
+            && launch.account.is_some()
         {
             inject(context, command);
-            command
-                .env(RESOURCE_ATTRIBUTES, launch.resource_attributes())
-                .env("OTEL_LOGS_EXPORTER", "none")
-                .env("OTEL_METRICS_EXPORTER", "none")
-                .env("OTEL_LOG_USER_PROMPTS", "0")
-                .env("OTEL_LOG_ASSISTANT_RESPONSES", "0")
-                .env("OTEL_LOG_TOOL_DETAILS", "0")
-                .env("OTEL_LOG_TOOL_CONTENT", "0")
-                .env("OTEL_LOG_RAW_API_BODIES", "0");
+            command.env(RESOURCE_ATTRIBUTES, launch.resource_attributes());
             if claude {
                 command
                     .env("OTEL_TRACES_EXPORTER", "otlp")
                     .env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
-                    .env("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1")
-                    .env("ENABLE_BETA_TRACING_DETAILED", "0");
-            } else if account == "codex" {
-                let attributes = toml::Value::Table(toml::Table::from_iter(
-                    launch
-                        .fields()
-                        .map(|(key, value)| (key.into(), value.into())),
-                ));
-                // Keep options ahead of the stdin prompt or an explicit end of options.
-                let offset = args
-                    .iter()
-                    .position(|arg| matches!(arg.as_str(), "-" | "--"));
-                let (before, after) = args.split_at(offset.unwrap_or(args.len()));
-                command.args(before);
-                command.args([
-                    "-c",
-                    &format!("otel.span_attributes={attributes}"),
-                    "-c",
-                    "otel.exporter=\"none\"",
-                    "-c",
-                    "otel.metrics_exporter=\"none\"",
-                    "-c",
-                    "otel.log_user_prompt=false",
-                ]);
-                command.args(after);
-                return;
+                    .env("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1");
             }
         }
-        command.args(args);
+        if launch.account != Some("codex") {
+            command.args(args);
+            return;
+        }
+        // Keep options ahead of the stdin prompt or an explicit end of options.
+        let offset = args
+            .iter()
+            .position(|arg| matches!(arg.as_str(), "-" | "--"));
+        let (before, after) = args.split_at(offset.unwrap_or(args.len()));
+        command.args(before);
+        if self.0.is_some() {
+            let attributes = toml::Value::Table(toml::Table::from_iter(
+                launch
+                    .fields()
+                    .map(|(key, value)| (key.into(), value.into())),
+            ));
+            command.args(["-c", &format!("otel.span_attributes={attributes}")]);
+        }
+        command.args([
+            "-c",
+            "otel.exporter=\"none\"",
+            "-c",
+            "otel.metrics_exporter=\"none\"",
+            "-c",
+            "otel.log_user_prompt=false",
+        ]);
+        command.args(after);
     }
 }
 

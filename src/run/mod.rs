@@ -614,15 +614,12 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
         }
         Err(error) => return Err(error),
     };
-    let launch_attrs = Launch {
-        card: Some(&claimed.card),
-        ..launch_attrs
-    };
     println!("{SHIP}: claimed {} as launch {launch}", claimed.card);
     let held = Held::Bare {
         epoch: epoch.clone(),
         lane,
         claim: claimed.claim.clone(),
+        launch: Some(launch),
     };
     let named = match claimed.card_kind {
         types::CardKind::Ship => ship::Named::read(&claimed),
@@ -681,7 +678,7 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
         }
         _ => Ok(()),
     };
-    ctx.answer(&work::deliver_ship(&held, report, launch_attrs).await?)?;
+    ctx.answer(&work::deliver_ship(&held, report, &claimed.card).await?)?;
     match stop {
         None => Ok(()),
         Some((why, _)) => Err(Error::Input(format!(

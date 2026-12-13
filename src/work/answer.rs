@@ -160,12 +160,11 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         epoch: epoch.clone(),
         lane: claim.lane,
         claim: claimed.claim,
+        launch: Some(taken.launch),
     };
     let launch = Launch {
-        id: Some(taken.launch.as_str()),
         card: Some(&claimed.card),
-        lane: held.lane().as_str(),
-        account: None,
+        ..held.launch(None)
     };
     if !same(&claimed.card, args.card.as_str()) {
         let error = Error::AnswerClaimMismatch {
@@ -279,8 +278,11 @@ async fn release(held: &Held, launch: Launch<'_>, step: Step, failed: FailedWrit
             );
             let retry =
                 (matches!(release.confirmation, Confirmation::NoReceipt) && !closed).then(|| {
+                    let launch = launch
+                        .id
+                        .map_or_else(String::new, |id| format!(" --launch {id}"));
                     format!(
-                        "cm --epoch {} release --lane {} --claim {} --reason {}",
+                        "cm --epoch {} release --lane {} --claim {}{launch} --reason {}",
                         held.epoch(),
                         held.lane(),
                         shell_word(claim),

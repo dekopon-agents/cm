@@ -55,7 +55,9 @@ pub struct ClaimArgs {
 pub struct Holder {
     #[arg(long, requires = "launch", conflicts_with_all = ["lane", "claim"])]
     worktree: Option<PathBuf>,
-    #[arg(long, requires = "worktree")]
+    /// Required with --worktree. With --claim, supply the launch ID for tracing
+    /// when the original claim was made elsewhere.
+    #[arg(long)]
     launch: Option<Id>,
     #[arg(long, requires = "claim")]
     lane: Option<Id>,
@@ -64,8 +66,16 @@ pub struct Holder {
 }
 
 pub enum Held {
-    Worktree { dir: PathBuf, file: Box<ClaimFile> },
-    Bare { epoch: Id, lane: Id, claim: String },
+    Worktree {
+        dir: PathBuf,
+        file: Box<ClaimFile>,
+    },
+    Bare {
+        epoch: Id,
+        lane: Id,
+        claim: String,
+        launch: Option<Id>,
+    },
 }
 
 impl Held {
@@ -91,11 +101,17 @@ impl Held {
                     file: Box::new(file),
                 })
             }
-            (None, None, Some(lane), Some(claim)) => Ok(Self::Bare {
-                epoch: ctx.epoch()?.clone(),
-                lane: lane.clone(),
-                claim: claim.clone(),
-            }),
+            (None, launch, Some(lane), Some(claim)) => {
+                let epoch = ctx.epoch()?;
+                Ok(Self::Bare {
+                    epoch: epoch.clone(),
+                    lane: lane.clone(),
+                    claim: claim.clone(),
+                    launch: launch
+                        .clone()
+                        .or_else(|| telemetry::recover(epoch, lane, claim)),
+                })
+            }
             _ => Err(Error::Input(
                 "name the claim: --worktree with --launch, or --lane with --claim".to_owned(),
             )),
@@ -144,7 +160,7 @@ impl Held {
     fn launch<'a>(&'a self, account: Option<&'a str>) -> Launch<'a> {
         let (id, card) = match self {
             Self::Worktree { file, .. } => (Some(file.launch.as_str()), Some(file.card.as_str())),
-            Self::Bare { .. } => (None, None),
+            Self::Bare { launch, .. } => (launch.as_ref().map(Id::as_str), None),
         };
         Launch {
             id,
@@ -247,6 +263,8 @@ struct Unsent {
     launch: Id,
     card: String,
     report: Report,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
 }
 
 impl Unsent {
@@ -331,7 +349,15 @@ async fn answered(
         Report::Release { .. } => Span::new("cm.release", Some(launch)),
         _ => return send_report(held, signer, report).await,
     };
-    trace.result(send_report(held, signer, report)).await
+    let written = trace.result(send_report(held, signer, report)).await?;
+    if launch.card.is_none() {
+        match &written.receipt {
+            types::Receipt::Released(receipt) => trace.card(&receipt.card),
+            types::Receipt::Judged(receipt) => trace.card(&receipt.card),
+            _ => {}
+        }
+    }
+    Ok(written)
 }
 
 async fn send_report(
@@ -391,8 +417,12 @@ pub(crate) async fn deliver(
 pub(crate) async fn deliver_ship(
     held: &Held,
     report: Report,
-    launch: Launch<'_>,
+    card: &str,
 ) -> Result<types::Written, Error> {
+    let launch = Launch {
+        card: Some(card),
+        ..held.launch(None)
+    };
     answered(held, Signer::Lane, &report, launch).await
 }
 
@@ -458,6 +488,7 @@ async fn delivered_in(
         launch: site.launch.clone(),
         card: site.card.to_owned(),
         report,
+        account,
     };
     eprintln!("cm: {error}");
     let path = unsent.keep(dir)?;
@@ -491,9 +522,11 @@ fn usage(text: &Option<String>) -> Result<Option<types::Usage>, Error> {
 }
 
 pub async fn claim(ctx: &Ctx, args: ClaimArgs) -> Result<(), Error> {
-    take(ctx, &args, None, None, Error::retried)
-        .await?
-        .show(ctx, &args.lane)
+    let taken = take(ctx, &args, None, None, Error::retried).await?;
+    if let Some(types::ClaimReply::Claimed(claimed)) = &taken.reply {
+        telemetry::remember(ctx.epoch()?, &args.lane, &claimed.claim, &taken.launch);
+    }
+    taken.show(ctx, &args.lane)
 }
 
 #[derive(Deserialize)]
@@ -677,6 +710,7 @@ impl ClaimRequest<'_> {
                     epoch: self.epoch.clone(),
                     lane: self.lane.clone(),
                     claim: claimed.claim.clone(),
+                    launch: Some(self.launch.clone()),
                 };
                 let site = ReportSite {
                     dir: cloned,
@@ -1866,18 +1900,16 @@ async fn stopped<T>(held: &Held, stop: Error, phase: Stop<'_>) -> Result<T, Erro
 async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
     let kept = Unsent::read(dir)?;
     let held = Held::Bare {
-        epoch: kept.epoch.clone(),
-        lane: kept.lane.clone(),
-        claim: kept.claim.clone(),
+        epoch: kept.epoch,
+        lane: kept.lane,
+        claim: kept.claim,
+        launch: Some(kept.launch),
     };
     let path = dir.join(worktree::UNSENT);
     let remove = || std::fs::remove_file(&path).map_err(|e| Error::io(&path, e));
-    let account = telemetry::account();
     let launch = Launch {
-        id: Some(kept.launch.as_str()),
         card: Some(&kept.card),
-        lane: kept.lane.as_str(),
-        account: account.as_deref(),
+        ..held.launch(kept.account.as_deref())
     };
     let answer = answered(&held, kept.signer, &kept.report, launch).await;
     if answer.is_err() {
