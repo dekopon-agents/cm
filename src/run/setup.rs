@@ -222,8 +222,9 @@ impl History {
         streaks
     }
 
-    fn retry_at(&self, failure: &Failure<'_>, began: SystemTime, every: Duration) -> SystemTime {
-        let since = began + wait(failure.count, every);
+    fn retry_at(&self, failure: &Failure<'_>, every: Duration) -> SystemTime {
+        // A slow pass can start well before setup fails, and replay can see it much later.
+        let deadline = failure.at + wait(failure.count, every);
         let persist = || -> Result<SystemTime, Error> {
             let launch: Id = failure
                 .launch
@@ -242,17 +243,17 @@ impl History {
                 &path,
                 &Retry {
                     count: failure.count,
-                    at: since,
+                    at: deadline,
                 },
             )?;
-            Ok(since)
+            Ok(deadline)
         };
         persist().unwrap_or_else(|error| {
             eprintln!(
                 "cm run: cannot save setup retry on {}: {error}",
                 failure.lane
             );
-            since
+            deadline
         })
     }
 }
@@ -334,7 +335,7 @@ pub(super) struct Lanes {
 }
 
 impl Lanes {
-    pub(super) fn refresh(&mut self, history: &History, began: SystemTime, every: Duration) {
+    pub(super) fn refresh(&mut self, history: &History, every: Duration) {
         let mut old = std::mem::take(&mut self.held);
         let streaks = history.streaks();
         for (key, failure) in streaks.alerts {
@@ -377,7 +378,7 @@ impl Lanes {
                     launch: failure.launch.to_owned(),
                     count: failure.count,
                     reason: failure.reason.to_owned(),
-                    retry_at: history.retry_at(&failure, began, every),
+                    retry_at: history.retry_at(&failure, every),
                 });
             self.held.insert(key, hold);
         }
@@ -437,15 +438,17 @@ mod tests {
             let event = event(index as u64 + 1);
             let launch = event.launch.as_ref().unwrap().parse().unwrap();
             history.recover(&[event]);
+            // A slow pass can take longer than the entire retry delay before setup fails.
+            let failed_at = began + every * 3;
             history.record(
                 &launch,
-                began,
+                failed_at,
                 Outcome::Failed {
                     stage: Stage::BeforeClaim,
                     reason: "clone failed".into(),
                 },
             );
-            lanes.refresh(&history, began, every);
+            lanes.refresh(&history, every);
             assert!(matches!(
                 lanes.starts(&history, "review", began),
                 Starts::Open
@@ -455,17 +458,17 @@ mod tests {
                     lanes.starts(&history, "build", began),
                     Starts::Open
                 ));
-                began += every;
+                began = failed_at + every;
                 continue;
             }
-            let retry = began + Duration::from_secs(seconds);
+            let retry = failed_at + Duration::from_secs(seconds);
             assert!(matches!(
-                lanes.starts(&history, "build", began),
+                lanes.starts(&history, "build", failed_at),
                 Starts::Hold
             ));
             // A new runner checks at a different cadence and still keeps the original deadline.
             lanes = Lanes::default();
-            lanes.refresh(&history, began + Duration::from_secs(1), every * 2);
+            lanes.refresh(&history, every * 2);
             assert!(matches!(
                 lanes.starts(&history, "build", retry - Duration::from_secs(1)),
                 Starts::Hold
@@ -480,7 +483,7 @@ mod tests {
         let launch = success.launch.as_ref().unwrap().parse().unwrap();
         history.recover(&[success]);
         history.record(&launch, began, Outcome::Ready);
-        lanes.refresh(&history, began, every);
+        lanes.refresh(&history, every);
         assert!(matches!(
             lanes.starts(&history, "build", began),
             Starts::Open

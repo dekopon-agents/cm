@@ -91,10 +91,12 @@ their clones and unpublished changes. Ctrl-C lets an in-flight start finish thro
 API retries and launches its worker if confirmed. Workers already launched finish independently.
 
 After three consecutive setup failures, the loop prints a hold with the latest error on each
-pass. It retries one setup at a time, waiting one pass, then two, then four, with a ten-minute
-cap. All recorded starts count toward the hourly limit. A successful setup clears the
-streak. The loop checks for completed setups between starts and during API read outages.
-It uses API start history to recover the streak and retry deadline on restart.
+pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
+pass to two, then four, up to ten minutes. All recorded starts count toward the hourly limit.
+A successful setup clears the streak. The loop checks for completed setups between starts
+and during API read outages. On restart it uses API start history and local setup records
+to recover the streak. It keeps the saved retry deadline or calculates it from the last
+failure if no deadline was saved.
 
 The loop makes its final setup hold check for each card before drawing a launch ID.
 Once the card passes that check, its start is in flight. A third failure recorded later

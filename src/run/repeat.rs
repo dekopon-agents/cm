@@ -174,7 +174,7 @@ impl Pass<'_> {
 
     fn refresh_outcomes(&mut self) {
         self.history.refresh();
-        self.setups.refresh(self.history, self.began, self.every);
+        self.setups.refresh(self.history, self.every);
         self.setups.print_holds(self.printed);
     }
 

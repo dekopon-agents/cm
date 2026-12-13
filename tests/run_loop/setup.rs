@@ -308,6 +308,26 @@ fn force_retry_at(path: &Path, count: u32, at: SystemTime) {
 }
 
 #[test]
+fn a_restart_without_a_saved_deadline_retries_an_aged_failure_immediately() {
+    let rig = Rig::new();
+    let mut state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+    // The seventh failure was recorded more than ten minutes ago. The loop
+    // exited before it could save the deadline, and the origin is still down.
+    seed_failures(&rig, &mut state.events, 7);
+    fs::rename(rig.path("origin.git"), rig.path("unavailable.git")).unwrap();
+    let api = state.serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let out = runner.stop();
+    assert!(
+        text(&out)
+            .1
+            .contains("setup failing (7 in a row): fixture failure 7")
+    );
+    assert_eq!(requests(&api, "/starts").len(), 1, "{:?}", text(&out));
+}
+
+#[test]
 fn a_restart_keeps_the_deadline_and_observes_a_retry_worker_that_outlives_its_loop() {
     let rig = Rig::new();
     let unavailable = rig.path("unavailable.git");
