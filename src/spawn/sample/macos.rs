@@ -2,50 +2,56 @@ use std::io;
 
 use super::{Counters, Sample, in_group, member_read_failed};
 
-#[allow(unsafe_code, reason = "read process group membership using libproc")]
-pub(super) fn group(group: libc::pid_t) -> io::Result<Sample> {
-    // libproc returns the number of bytes written. Retry a full buffer,
-    // since a truncated membership list can miss the one active member.
-    const PROC_PGRP_ONLY: u32 = 2;
-    const MAX_PIDS: usize = 16_384;
-    let mut pids = vec![0; 32];
+const MAX_ENTRIES: usize = 16_384;
+
+// Both libproc lists return a byte count and can silently truncate. Grow
+// only a full buffer, and count an inconclusive sample as a failed read.
+#[allow(unsafe_code, reason = "disambiguate libproc's zero return using errno")]
+fn list<T: Copy>(
+    name: &str,
+    empty: T,
+    mut read: impl FnMut(*mut libc::c_void, libc::c_int) -> libc::c_int,
+) -> io::Result<Vec<T>> {
+    let mut entries = vec![empty; 32];
     loop {
-        let capacity = std::mem::size_of_val(pids.as_slice());
-        // SAFETY: errno belongs to this thread and pids has capacity bytes
-        // of writable pid_t storage, well below c_int::MAX.
+        let capacity = size_of_val(entries.as_slice()) as libc::c_int;
+        // SAFETY: errno belongs to this thread. libproc returns zero for
+        // both an empty list and a failed read.
         let bytes = unsafe {
             let errno = libc::__error();
             *errno = 0;
-            let bytes = libc::proc_listpids(
-                PROC_PGRP_ONLY,
-                group as u32,
-                pids.as_mut_ptr().cast(),
-                capacity as libc::c_int,
-            );
-            // libproc uses zero for both an empty list and a failed read.
+            let bytes = read(entries.as_mut_ptr().cast(), capacity);
             if bytes < 0 || (bytes == 0 && *errno != 0) {
                 return Err(io::Error::last_os_error());
             }
-            bytes as usize
+            bytes
         };
-        if bytes > capacity || !bytes.is_multiple_of(size_of::<libc::pid_t>()) {
+        if bytes > capacity || !(bytes as usize).is_multiple_of(size_of::<T>()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid libproc PID list size",
+                format!("invalid libproc {name} list size: {bytes}"),
             ));
         }
         if bytes < capacity {
-            pids.truncate(bytes / size_of::<libc::pid_t>());
-            break;
+            entries.truncate(bytes as usize / size_of::<T>());
+            return Ok(entries);
         }
-        if pids.len() == MAX_PIDS {
-            return Err(io::Error::other(
-                "libproc group PID list filled the sample buffer",
-            ));
+        if entries.len() == MAX_ENTRIES {
+            return Err(io::Error::other(format!(
+                "libproc {name} list filled the sample buffer"
+            )));
         }
-        pids.resize(pids.len() * 2, 0);
+        entries.resize(entries.len() * 2, empty);
     }
+}
 
+#[allow(unsafe_code, reason = "read process group membership using libproc")]
+pub(super) fn group(group: libc::pid_t) -> io::Result<Sample> {
+    const PROC_PGRP_ONLY: u32 = 2;
+    let pids = list("group PID", 0 as libc::pid_t, |buffer, size| {
+        // SAFETY: list provides size bytes of writable pid_t storage.
+        unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group as u32, buffer, size) }
+    })?;
     let mut sample = Sample::default();
     if pids.is_empty() {
         return Ok(sample);
@@ -83,9 +89,82 @@ fn member(pid: libc::pid_t, (numer, denom): (u128, u128)) -> io::Result<(u64, Co
             disk_written: usage.ri_diskio_byteswritten,
             // A pack file grows in the page cache before it reaches disk.
             written: usage.ri_logical_writes,
-            ..Counters::default()
+            offsets: read_offsets(pid)?,
         },
     ))
+}
+
+// Darwin reports physical reads and logical writes, but no logical read
+// count. Track offsets of readable regular files across samples. Keep each
+// descriptor separate so closing one cannot hide another reader's progress.
+pub(super) type ReadOffsets = std::collections::BTreeMap<(i32, u32, u64), u64>;
+
+// sys/proc_info.h's vnode_fdinfo: proc_fileinfo followed by vnode_info.
+// libc exposes the latter, but not the enclosing record.
+#[repr(C)]
+struct VnodeFdInfo {
+    openflags: u32,
+    status: u32,
+    offset: libc::off_t,
+    kind: i32,
+    guardflags: u32,
+    vnode: libc::vnode_info,
+}
+
+#[allow(unsafe_code, reason = "sample open file positions with libproc")]
+fn read_offsets(pid: libc::pid_t) -> io::Result<ReadOffsets> {
+    let empty = libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    };
+    let fds = list("descriptor", empty, |buffer, size| {
+        // SAFETY: list provides size bytes of writable proc_fdinfo storage.
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, buffer, size) }
+    })?;
+    let mut offsets = ReadOffsets::new();
+    for fd in fds {
+        if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+            continue;
+        }
+        const PROC_PIDFDVNODEINFO: i32 = 1;
+        const FREAD: u32 = 1;
+        let mut info = std::mem::MaybeUninit::<VnodeFdInfo>::uninit();
+        let size = size_of::<VnodeFdInfo>() as libc::c_int;
+        // SAFETY: the flavor matches the writable buffer's layout and size.
+        let bytes = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd.proc_fd,
+                PROC_PIDFDVNODEINFO,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if bytes <= 0 {
+            let cause = io::Error::last_os_error();
+            // The descriptor may have closed or been reused as a non-vnode.
+            if matches!(cause.raw_os_error(), Some(libc::EBADF | libc::ENOTSUP)) {
+                continue;
+            }
+            return Err(cause);
+        }
+        if bytes != size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid libproc vnode record size",
+            ));
+        }
+        // SAFETY: libproc returned the full record.
+        let info = unsafe { info.assume_init() };
+        let stat = info.vnode.vi_stat;
+        if info.openflags & FREAD != 0
+            && stat.vst_mode & libc::S_IFMT == libc::S_IFREG
+            && info.offset > 0
+        {
+            offsets.insert((fd.proc_fd, stat.vst_dev, stat.vst_ino), info.offset as u64);
+        }
+    }
+    Ok(offsets)
 }
 
 #[allow(
@@ -111,6 +190,21 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn libproc_lists_retry_full_buffers_and_reject_truncation() {
+        let read = |count: usize| {
+            let bytes = (count * size_of::<i32>()) as i32;
+            list("fixture", 0i32, |_, size| bytes.min(size))
+        };
+        for count in [0, 32, MAX_ENTRIES - 1] {
+            assert_eq!(read(count).unwrap().len(), count);
+        }
+        for count in [MAX_ENTRIES, MAX_ENTRIES + 1] {
+            assert!(read(count).unwrap_err().to_string().contains("filled"));
+        }
+        assert!(list("fixture", 0i32, |_, _| 1).is_err());
+    }
 
     #[test]
     #[allow(

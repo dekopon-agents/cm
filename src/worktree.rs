@@ -276,23 +276,14 @@ pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<(), Error> {
         .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
     std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
     std::fs::create_dir(&dir).map_err(|error| Error::io(&dir, error))?;
-    let shown = format!("git clone into {}", dir.display());
-    let cloned = crate::git::clone_command(parent)
-        .args(["--no-checkout", "--config"])
-        .arg(format!("{PENDING_CHECKOUT}=true"))
-        .args(["--", origin])
-        .arg(&dir)
-        .start(&shown, Mode::run(Class::Network))
-        .map_err(Error::from)
-        .and_then(|out| {
-            if out.status.success() {
-                return Ok(());
-            }
-            Err(Error::Tool {
-                command: shown,
-                why: format!("{}: {}", out.status, crate::git::transfer_stderr(&out)),
-            })
-        });
+    let cloned = crate::git::finish_clone(
+        crate::git::clone_command(parent)
+            .args(["--no-checkout", "--config"])
+            .arg(format!("{PENDING_CHECKOUT}=true"))
+            .args(["--", origin])
+            .arg(&dir),
+        &dir,
+    );
     if cloned.is_err()
         && let Err(error) = std::fs::remove_dir(&dir)
     {

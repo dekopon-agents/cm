@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::types::FileBody;
 use crate::error::Error;
-use crate::spawn::{Class, Mode, Spec};
+use crate::spawn::{Class, Failure, Mode, Spec};
 
 /// A full object id, 40 or 64 lowercase hex digits. Only parsing makes one, so no commit
 /// cm hands to Git can be read as an option, a range or a name.
@@ -157,6 +157,26 @@ fn run_class(dir: &Path, args: &[&str], class: Class) -> Result<Output, Error> {
         .start(&shown(dir, args), Mode::run(class))?)
 }
 
+// Only origin fetches and clones request progress. Keep its vocabulary
+// predictable, and apply the same filter even when Git never exits.
+fn transfer(command: &mut Spec, shown: &str, mode: Mode<'_>) -> Result<Output, Error> {
+    command
+        .env("LC_ALL", "C")
+        .start(shown, mode)
+        .map_err(|failure| {
+            if let Failure::TimedOut { stderr, .. } = &failure {
+                let diagnostic = transfer_stderr(stderr);
+                if !diagnostic.is_empty() {
+                    return Error::Tool {
+                        command: shown.to_owned(),
+                        why: format!("{failure}\n{diagnostic}"),
+                    };
+                }
+            }
+            failure.into()
+        })
+}
+
 pub fn run(dir: &Path, args: &[&str]) -> Result<Output, Error> {
     run_class(dir, args, Class::Local)
 }
@@ -171,8 +191,8 @@ pub(crate) fn stderr(out: &Output) -> String {
 /// Git redraws a counter with CR. A diagnostic can start immediately after it,
 /// before the next LF. Only strip complete progress records on transfers where
 /// we requested them; hooks and servers can print arbitrary messages too.
-pub(crate) fn transfer_stderr(out: &Output) -> String {
-    let text = String::from_utf8_lossy(&out.stderr);
+fn transfer_stderr(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
     let kept = text
         .lines()
         .flat_map(|line| line.split('\r'))
@@ -225,6 +245,17 @@ fn git_progress(line: &str) -> bool {
     }
     let count = count.strip_suffix(", done.").unwrap_or(count).trim_start();
     let count = match count.split_once(", ") {
+        Some((count, completion))
+            if stage == "Resolving deltas"
+                && let Some(local) = completion.strip_prefix("completed with ") =>
+        {
+            if local != "1 local object."
+                && !local.strip_suffix(" local objects.").is_some_and(digits)
+            {
+                return false;
+            }
+            count
+        }
         Some((count, rate)) => {
             let Some((size, speed)) = rate.split_once(" | ") else {
                 return false;
@@ -288,17 +319,17 @@ pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
         .parent()
         .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
     std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    finish_clone(clone_command(parent).arg("--").arg(origin).arg(dir), dir)
+}
+
+pub(crate) fn finish_clone(command: &mut Spec, dir: &Path) -> Result<(), Error> {
     let shown = format!("git clone into {}", dir.display());
-    let output = clone_command(parent)
-        .arg("--")
-        .arg(origin)
-        .arg(dir)
-        .start(&shown, Mode::run(Class::Network))?;
+    let output = transfer(command, &shown, Mode::run(Class::Network))?;
     match output.status.success() {
         true => Ok(()),
         false => Err(Error::Tool {
             command: shown,
-            why: format!("{}: {}", output.status, transfer_stderr(&output)),
+            why: format!("{}: {}", output.status, transfer_stderr(&output.stderr)),
         }),
     }
 }
@@ -588,11 +619,23 @@ pub fn head(dir: &Path) -> Result<Oid, Error> {
     commit(dir, "HEAD")
 }
 
+fn run_fetch(dir: &Path, args: &[&str], class: Class) -> Result<Output, Error> {
+    if class == Class::Network {
+        transfer(
+            command(dir)?.args(args),
+            &shown(dir, args),
+            Mode::run(class),
+        )
+    } else {
+        run_class(dir, args, class)
+    }
+}
+
 /// The one fetch cm makes: `what` from `origin`, with no tags and no submodules, a shallow
 /// clone made whole. A clone still shallow after it is refused: its origin's history is
 /// cut too, and every history answer must come from a complete clone.
 pub fn fetch(dir: &Path, what: &str) -> Result<(), Error> {
-    fetch_with(dir, what, &|args, class| run_class(dir, args, class))
+    fetch_with(dir, what, &|args, class| run_fetch(dir, args, class))
 }
 
 fn fetch_with(
@@ -620,7 +663,7 @@ fn fetch_with(
     args.extend(["origin", what]);
     let out = run(&args, Class::Network)?;
     if !out.status.success() {
-        return Err(failed(dir, &args, transfer_stderr(&out)));
+        return Err(failed(dir, &args, transfer_stderr(&out.stderr)));
     }
     match shallow()? {
         false => Ok(()),
@@ -634,7 +677,7 @@ fn fetch_with(
 /// Fetch a branch of origin into a private ref. Read that exact ref and clean it up
 /// even if Git failed after writing it. Keep the earliest failure.
 pub fn remote_tip(dir: &Path, branch: &str) -> Result<Oid, Error> {
-    remote_tip_with(dir, branch, |args, class| run_class(dir, args, class))
+    remote_tip_with(dir, branch, |args, class| run_fetch(dir, args, class))
 }
 
 fn remote_tip_with(

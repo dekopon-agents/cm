@@ -824,20 +824,46 @@ impl SampleFailures {
         match self {
             Self::None => *self = Self::Once(cause),
             Self::Once(first) => {
-                // A closed stderr must not prevent the child reaching its ceiling.
                 let initial = if first.to_string() == cause.to_string() {
                     String::new()
                 } else {
                     format!(" (first failure: {first})")
                 };
-                let _ = writeln!(
-                    io::stderr(),
-                    "cm: process group sampling failed twice: {cause}{initial}"
-                );
+                sampling_warning(format!(
+                    "cm: process group sampling failed twice: {cause}{initial}\n"
+                ));
                 *self = Self::Reported;
             }
             Self::Reported => {}
         }
+    }
+}
+
+// A full stderr can block indefinitely. Never wait for it in the loop
+// that owns both deadlines. One process-wide writer bounds the number of
+// blocked threads, and a bounded queue lets concurrent children warn once.
+fn sampling_warning(message: String) {
+    use std::sync::{OnceLock, mpsc};
+
+    static WRITER: OnceLock<io::Result<mpsc::SyncSender<String>>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (send, receive) = mpsc::sync_channel::<String>(64);
+        std::thread::Builder::new()
+            .name("sampling warnings".into())
+            .spawn(move || {
+                for message in receive {
+                    // A closed diagnostic stream must not terminate cm.
+                    if io::stderr().write_all(message.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(send)
+    });
+    if let Ok(writer) = writer {
+        // As with a closed stderr, a saturated writer cannot take more
+        // diagnostics. The child's deadline still has to be enforced.
+        let _ = writer.try_send(message);
     }
 }
 

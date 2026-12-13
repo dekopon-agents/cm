@@ -15,8 +15,11 @@ struct Counters {
     cpu_ns: u128,
     disk_read: u64,
     disk_written: u64,
+    #[cfg(target_os = "linux")]
     read: u64,
     written: u64,
+    #[cfg(target_os = "macos")]
+    offsets: platform::ReadOffsets,
 }
 
 #[derive(Default)]
@@ -41,8 +44,17 @@ impl Sample {
             };
             activity.immediate |= now.disk_read > before.disk_read
                 || now.disk_written > before.disk_written
-                || now.read > before.read
                 || now.written > before.written;
+            #[cfg(target_os = "linux")]
+            {
+                activity.immediate |= now.read > before.read;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                activity.immediate |= now.offsets.iter().any(|(file, &offset)| {
+                    offset > before.offsets.get(file).copied().unwrap_or_default()
+                });
+            }
             activity.cpu_ns += now.cpu_ns.saturating_sub(before.cpu_ns);
         }
         activity
@@ -52,11 +64,19 @@ impl Sample {
 impl fmt::Display for Sample {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut totals = Counters::default();
+        let mut read = 0u64;
         for member in self.0.values() {
             totals.cpu_ns += member.cpu_ns;
             totals.disk_read = totals.disk_read.saturating_add(member.disk_read);
             totals.disk_written = totals.disk_written.saturating_add(member.disk_written);
-            totals.read = totals.read.saturating_add(member.read);
+            #[cfg(target_os = "linux")]
+            {
+                read = read.saturating_add(member.read);
+            }
+            #[cfg(target_os = "macos")]
+            for &offset in member.offsets.values() {
+                read = read.saturating_add(offset);
+            }
             totals.written = totals.written.saturating_add(member.written);
         }
         write!(
@@ -68,13 +88,13 @@ impl fmt::Display for Sample {
             totals.disk_written,
         )?;
         if cfg!(target_os = "linux") {
+            write!(f, ", I/O read {} B, I/O written {} B", read, totals.written)?;
+        } else {
             write!(
                 f,
-                ", I/O read {} B, I/O written {} B",
-                totals.read, totals.written
+                ", read offsets {} B, logical writes {} B",
+                read, totals.written
             )?;
-        } else {
-            write!(f, ", logical writes {} B", totals.written)?;
         }
         Ok(())
     }

@@ -34,6 +34,7 @@ PATH="${PATH#*:}" git "$@"
 for last do :; done
 PATH="${PATH#*:}" git -C "$WORK" show-ref --verify --quiet "${last#*:}"
 touch "$MARKER"
+printf 'Receiving objects: 100%% (2/2)\rremote: retry later\n' >&2
 exec sleep 30"#,
     );
     let error = remote_tip_with(&work, "main", |args, class| {
@@ -41,28 +42,28 @@ exec sleep 30"#,
             return run_class(&work, args, class);
         }
         assert_eq!(class, Class::Network);
-        Ok(command(&work)?
-            .args(args)
-            .env("WORK", &work)
-            .env("MARKER", &marker)
-            .env("PATH", path_with(dir.path()))
-            .start(
-                &shown(&work, args),
-                Mode::Run {
-                    class,
-                    shorter: Shorter {
-                        ceiling: Some(Duration::from_secs(1)),
-                        ..Shorter::default()
-                    },
-                    stdin: None,
+        crate::git::transfer(
+            command(&work)?
+                .args(args)
+                .env("WORK", &work)
+                .env("MARKER", &marker)
+                .env("PATH", path_with(dir.path())),
+            &shown(&work, args),
+            Mode::Run {
+                class,
+                shorter: Shorter {
+                    ceiling: Some(Duration::from_secs(1)),
+                    ..Shorter::default()
                 },
-            )?)
+                stdin: None,
+            },
+        )
     })
     .unwrap_err();
     assert!(marker.exists(), "{error}");
     assert!(matches!(error, Error::Tool { command, why }
         if command.contains(" fetch ") && why.contains("ceiling of 1s (Network)")
-            && why.contains("last sample saw"),
+            && why.contains("last sample saw") && why.contains("remote: retry later") && !why.contains("Receiving objects"),
     ));
     assert_eq!(git(&work, &["for-each-ref", "refs/cm/tip/"]).unwrap(), "");
 }
@@ -331,31 +332,30 @@ fn a_slow_single_blob_fetch_survives_but_a_silent_origin_stalls() {
             if class != Class::Network {
                 return run_class(&work, args, class);
             }
-            let out = command(&work)?
-                .args(args)
-                .env("GIT_SSH_COMMAND", "\"$RELAY\"")
-                .env("GIT_SSH_VARIANT", "ssh")
-                .env("LC_ALL", "C")
-                .env("RELAY", &relay)
-                .env("SOURCE", &origin)
-                .env("PAUSE", pause)
-                .start(
-                    &shown(&work, args),
-                    Mode::Run {
-                        class,
-                        shorter: Shorter {
-                            stall: Some(WINDOW),
-                            ceiling: Some(Duration::from_secs(35)),
-                            ..Shorter::default()
-                        },
-                        stdin: None,
+            let out = crate::git::transfer(
+                command(&work)?
+                    .args(args)
+                    .env("GIT_SSH_COMMAND", "\"$RELAY\"")
+                    .env("GIT_SSH_VARIANT", "ssh")
+                    .env("RELAY", &relay)
+                    .env("SOURCE", &origin)
+                    .env("PAUSE", pause),
+                &shown(&work, args),
+                Mode::Run {
+                    class,
+                    shorter: Shorter {
+                        stall: Some(WINDOW),
+                        ceiling: Some(Duration::from_secs(35)),
+                        ..Shorter::default()
                     },
-                )?;
+                    stdin: None,
+                },
+            )?;
             assert!(
                 String::from_utf8_lossy(&out.stderr).contains("Receiving objects:"),
                 "{out:?}"
             );
-            let kept = crate::git::transfer_stderr(&out);
+            let kept = crate::git::transfer_stderr(&out.stderr);
             assert!(
                 !kept.contains("objects:") && !kept.contains("remote: Total"),
                 "{kept}"
@@ -390,6 +390,7 @@ fn with_git(test: &str, body: &str, run: impl FnOnce(&Path)) {
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env("CM_TEST_GIT_FIXTURE", dir.path())
+        .env("LC_ALL", "de_DE.UTF-8")
         .env("GIT_SSH_COMMAND", "false")
         .env("PATH", path_with(dir.path()))
         .output()
@@ -449,6 +450,9 @@ fn fetch_and_both_clones_preserve_diagnostics_after_progress() {
     *) exit 8 ;;
 esac
 exec >&2
+[ "$LC_ALL" = C ] || printf 'unexpected locale %s\n' "$LC_ALL"
+printf 'Resolving deltas: 100%% (4/4), completed with 1 local object.\n'
+printf 'Resolving deltas: 100%% (6/6), completed with 2 local objects.\n'
 printf 'remote: Enumerating objects: 3, done.        \nremote: Counting objects:  33%% (1/3)        \r'
 printf 'remote: Total 3 (delta 0), reused 0 (delta 0), pack-reused 0 (from 0)        \n'
 printf 'Receiving objects:  66%% (2/3), 127.96 KiB | 11.00 KiB/s\rfatal: bad https://user@example.invalid/path\n'
@@ -469,6 +473,48 @@ exit 1"#,
                     "fatal: bad https://example.invalid/path\nremote: Total quota exceeded\nremote: Counting objects: 1 blocked by policy\nhook declined"
                 );
             }
+        },
+    );
+}
+
+#[test]
+fn stalled_fetch_and_both_clones_keep_redacted_diagnostics() {
+    with_git(
+        "git::tests::bounded::stalled_fetch_and_both_clones_keep_redacted_diagnostics",
+        r#"case " $* " in
+    *" rev-parse --is-shallow-repository "*) echo false; exit 0 ;;
+esac
+printf 'Receiving objects:  66%% (2/3)\rremote: retry later https://user@example.invalid/path\nhook declined\n' >&2
+exec sleep 90"#,
+        |dir| {
+            std::thread::scope(|scope| {
+                for op in ["fetch", "loop", "manual"] {
+                    scope.spawn(move || {
+                        let error = match op {
+                            "fetch" => crate::git::fetch(dir, "main"),
+                            "loop" => crate::git::clone_into(&dir.join(op), ORIGIN),
+                            _ => crate::worktree::clone_for_work(&dir.join(op), ORIGIN),
+                        }
+                        .unwrap_err();
+                        let why = error.to_string();
+                        assert!(
+                            why.contains("stall window of 60s (Network)")
+                                && why.contains("last sample saw"),
+                            "{why}"
+                        );
+                        assert!(
+                            why.contains(
+                                "remote: retry later https://example.invalid/path\nhook declined"
+                            ),
+                            "{why}"
+                        );
+                        assert!(
+                            !why.contains("Receiving objects") && !why.contains("user@"),
+                            "{why}"
+                        );
+                    });
+                }
+            });
         },
     );
 }

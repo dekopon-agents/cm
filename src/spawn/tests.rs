@@ -312,6 +312,28 @@ fn a_quiet_cpu_bound_child_reaches_the_ceiling() {
 }
 
 #[test]
+fn quiet_cached_file_reads_keep_the_child_alive() {
+    let tree = Tree::new();
+    std::fs::write(tree.path().join("pack"), vec![1; 8192 * 64]).unwrap();
+    let out = Spec::new("perl")
+        .args([
+            "-e",
+            r#"open my $f, "<", "pack" or die $!;
+               for (1..32) {
+                   sysread($f, my $buf, 8192) == 8192 or die $!;
+                   select undef, undef, undef, .05;
+               }"#,
+        ])
+        .current_dir(tree.path())
+        .start("fixture perl", liveness_mode(STALL, Duration::from_secs(5)))
+        .unwrap();
+    assert!(
+        out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn quiet_buffered_file_writes_keep_the_child_alive() {
     let tree = Tree::new();
     let error = Spec::new("perl")
@@ -548,6 +570,78 @@ fn failed_samples_renew_the_window_and_warn_once_on_the_second_failure() {
             });
         }
     });
+}
+
+#[test]
+fn a_full_stderr_cannot_delay_the_ceiling_on_sample_failure() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    if let Some(path) = std::env::var_os("CM_TEST_SAMPLER_PID") {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        std::fs::write(path, child.id().to_string()).unwrap();
+        let error = run(
+            &mut child,
+            "sleep",
+            Class::Probe,
+            Timing {
+                stall: Some(STALL),
+                ceiling: CEILING,
+                sample_every: INTERVAL,
+            },
+            None,
+            Instant::now(),
+            |_| Err(io::Error::other("unreadable")),
+        )
+        .unwrap_err();
+        assert_clock(&error, Clock::Ceiling(CEILING), false);
+        return;
+    }
+    let tree = Tree::new();
+    let pid = tree.path().join("grandchild");
+    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let mut padded = 0;
+    loop {
+        match writer.write(&[0; 4096]) {
+            Ok(n) => padded += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+    let mut owner = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "spawn::tests::a_full_stderr_cannot_delay_the_ceiling_on_sample_failure",
+        ])
+        .env("CM_TEST_SAMPLER_PID", &pid)
+        .stderr(Stdio::from(OwnedFd::from(writer)))
+        .spawn()
+        .unwrap();
+    let began = Instant::now();
+    while !pid.exists() && began.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(TICK);
+    }
+    std::thread::sleep(CEILING + REAP);
+    let late = alive(&tree.grandchild());
+    let mut stderr = Vec::new();
+    reader.read_to_end(&mut stderr).unwrap();
+    assert!(owner.wait().unwrap().success());
+    assert!(
+        !late,
+        "child still alive after its ceiling with stderr full"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&stderr[padded..])
+            .matches("sampling failed twice")
+            .count(),
+        1
+    );
 }
 
 #[test]
