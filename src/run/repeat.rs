@@ -415,7 +415,17 @@ impl Pass<'_> {
                     return in_flight;
                 }
                 let profile_dir = model.profile.as_ref().map(|profile| profile.path.as_path());
-                entry.insert(Gate::read(account, profile_dir));
+                let Some(gate) = Gate::read(
+                    account,
+                    profile_dir,
+                    self.notices,
+                    self.interrupt.wait(Duration::ZERO),
+                )
+                .await
+                else {
+                    return in_flight;
+                };
+                entry.insert(gate);
             }
         }
 
@@ -1050,7 +1060,7 @@ impl WorkerPlan {
             return None;
         };
         let account = account_for(profile.as_ref());
-        let gate = Gate::read_for("cm work", account, self.profile_dir());
+        let gate = Gate::manual(account, self.profile_dir());
         Some(WorkerGate {
             account,
             until: until.as_ref(),

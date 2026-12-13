@@ -234,12 +234,13 @@ fn manual_model_starts_hold_at_the_weekly_ceiling_or_with_an_unreadable_gauge() 
                 assert!(!out.status.success(), "{err}");
                 assert!(err.contains(&format!("{account} held")), "{err}");
                 assert!(err.contains(&why), "{err}");
+                assert!(!err.contains("owner note:"), "{err}");
                 assert!(api.requests().is_empty());
                 assert!(!op.work.join(".cm").exists());
             }
         }
         let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
-        assert_eq!(calls.lines().count(), 4, "{calls}");
+        assert_eq!(calls.lines().count(), 6, "{calls}");
     }
 }
 

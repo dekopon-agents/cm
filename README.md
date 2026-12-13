@@ -122,9 +122,11 @@ A `claude-print` lane requires a `profile` that names an existing
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.
 
 Before the pass sends any starts, it reads each account needed for those starts with
-`codexbar`. A pass holds an account's starts if its weekly gauge is unavailable or has
-reached the ceiling. The ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
-Workers already running continue.
+`codexbar`. The weekly ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
+Both the loop and manual `cm work` retry a failed read once immediately. If both
+attempts fail, the account starts no new work even with `push_through`. Running
+workers and other accounts continue. The loop logs one owner note per affected
+account and logs the first successful read, even if usage is still at the ceiling.
 
 The loop logs one event per line to stderr at `info` by default. It records pass
 starts and durations, worker PIDs and log paths, token renewals, faults and stalls.

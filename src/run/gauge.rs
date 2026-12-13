@@ -8,6 +8,7 @@ use std::process::ExitStatus;
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use super::wait::Notices;
 use crate::spawn::{self, Class, Limit, Mode, Spec};
 
 const CODEX_CEILING: f64 = 95.0;
@@ -312,6 +313,17 @@ fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
     })
 }
 
+struct Unread {
+    first: Failure,
+    retry: Failure,
+}
+
+impl fmt::Display for Unread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}. On retry: {}", self.first, self.retry)
+    }
+}
+
 pub(super) struct Gate {
     state: State,
     command: &'static str,
@@ -326,23 +338,52 @@ pub(super) enum Permission<'a> {
 enum State {
     BelowCeiling,
     AtCeiling {
-        reading: Result<Reading, Failure>,
+        reading: Result<Reading, Box<Unread>>,
         announced: bool,
     },
     Held(String),
 }
 
 impl Gate {
-    pub(super) fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
-        Self::read_for("cm run", account, profile_dir)
-    }
-
-    pub(super) fn read_for(
-        command: &'static str,
+    pub(super) async fn read(
         account: Account<'_>,
         profile_dir: Option<&Path>,
+        notices: &mut Notices,
+        interrupted: impl Future<Output = bool>,
+    ) -> Option<Self> {
+        let first = read(profile_dir);
+        if let Err(error) = &first
+            && interrupted.await
+        {
+            tracing::debug!(%account, %error, "weekly gauge retry interrupted");
+            return None;
+        }
+        let reading = Self::retry(account, profile_dir, first);
+        notices.gauge(account, &reading);
+        Some(Self::new("cm run", account, reading))
+    }
+
+    pub(super) fn manual(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
+        let reading = Self::retry(account, profile_dir, read(profile_dir));
+        Self::new("cm work", account, reading)
+    }
+
+    fn retry(
+        account: Account<'_>,
+        profile_dir: Option<&Path>,
+        first: Result<Reading, Failure>,
+    ) -> Result<Reading, Box<Unread>> {
+        first.or_else(|first| {
+            tracing::debug!(%account, error = %first, "retrying weekly gauge");
+            read(profile_dir).map_err(|retry| Box::new(Unread { first, retry }))
+        })
+    }
+
+    fn new(
+        command: &'static str,
+        account: Account<'_>,
+        reading: Result<Reading, Box<Unread>>,
     ) -> Self {
-        let reading = read(profile_dir);
         tracing::debug!(
             account = %account,
             ceiling = account.ceiling(),
