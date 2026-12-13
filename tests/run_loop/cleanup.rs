@@ -433,3 +433,321 @@ esac
     assert!(err.contains("could not open directory"), "{err}");
     assert!(unreadable.is_dir());
 }
+
+fn finished(rig: &Rig) -> StandIn {
+    let base = rig.basic(vec![]);
+    StandIn::start(move |req, _| {
+        if let Some(card) = req.path.strip_prefix("/v1/epochs/demo/cards/") {
+            return (200, view(card, "done").to_string());
+        }
+        base.answer(req)
+    })
+}
+
+#[test]
+fn squash_merge_keeps_the_submitted_commit_on_the_pull_ref() {
+    let rig = Rig::new();
+    let work = rig.path("work");
+    sh(&work, &["checkout", "-qb", "topic"]);
+    fs::write(work.join("source"), "submitted").unwrap();
+    sh(&work, &["commit", "-qam", "topic"]);
+    sh(
+        &work,
+        &["push", "-q", "origin", "topic", "HEAD:refs/pull/1/head"],
+    );
+    let tree = attempt(&rig, "squashed");
+    sh(&tree, &["checkout", "-q", "topic"]);
+    sh(&work, &["checkout", "-q", "main"]);
+    sh(&work, &["merge", "--squash", "topic"]);
+    sh(&work, &["commit", "-qm", "squashed"]);
+    sh(&work, &["push", "-q", "origin", "main", ":topic"]);
+    let (out, err) = pass(&rig, &finished(&rig));
+    assert!(!tree.exists(), "{out} {err}");
+    assert!(out.contains("removed lane=build launch=squashed card=squashed"));
+}
+
+#[test]
+fn late_head_and_side_commits_survive_an_empty_publication_check() {
+    let rig = Rig::new();
+    let api = finished(&rig);
+    let main = attempt(&rig, "tip");
+    let side = attempt(&rig, "side");
+    let cwd = attempt(&rig, "cwd");
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+case " $* " in
+    *" rev-list "*)
+        "$CM_TEST_REAL_GIT" "$@" || exit 1
+        case "$2" in
+            */tip|*/.cm-removing-cwd) "$CM_TEST_REAL_GIT" -C "$2" commit --allow-empty -qm late ;;
+            */side)
+                oid=$("$CM_TEST_REAL_GIT" -C "$2" commit-tree HEAD^{tree} -p HEAD -m late)
+                "$CM_TEST_REAL_GIT" -C "$2" update-ref refs/heads/late "$oid" ;;
+        esac
+        exit $? ;;
+esac
+"#,
+    );
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/health", 1);
+    let (out, err) = text(&runner.stop());
+    for (dir, reference) in [(main, "HEAD"), (side, "late"), (cwd, "HEAD")] {
+        assert!(dir.exists(), "{out} {err}");
+        assert_eq!(sh(&dir, &["log", "-1", "--format=%s", reference]), "late");
+    }
+    assert_eq!(err.matches("is not on origin").count(), 2, "{err}");
+    assert!(err.contains("refs changed"), "{err}");
+}
+
+#[test]
+fn old_logs_still_guard_attempts_after_settings_change() {
+    let rig = Rig::new();
+    let tree = attempt(&rig, "old");
+    pass(&rig, &rig.basic(vec![]).serve());
+    let old = log(&rig, "old");
+    let lock = fs::File::open(&old).unwrap();
+    lock.try_lock().unwrap();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace("logs/build", "new-logs/build"));
+    let api = finished(&rig);
+    pass(&rig, &api);
+    assert!(tree.exists());
+    drop(lock);
+    let (out, err) = pass(&rig, &api);
+    assert!(!tree.exists(), "{out} {err}");
+    assert_eq!(fs::read_to_string(old).unwrap(), "original log\n");
+}
+
+fn loop_attempt(rig: &Rig) -> (String, PathBuf) {
+    tool(&rig.path("bin"), "harness", "exit 1");
+    let api = rig.basic(vec![lane("build", &["one"], 1, 0)]).serve();
+    let runner = rig.run(&api, "60");
+    let claim = calls(&api, "/claims", 1).remove(0).json();
+    let launch = claim["launch"].as_str().unwrap().to_owned();
+    wait_for_exit(&log(rig, &launch));
+    runner.stop();
+    let tree = rig.path("trees/build").join(&launch);
+    assert!(tree.join(".cm/claim.json").exists());
+    (launch, tree)
+}
+
+#[test]
+fn a_claim_identifies_its_loop_even_without_a_setup_outcome() {
+    let rig = Rig::new();
+    let (launch, tree) = loop_attempt(&rig);
+    fs::remove_file(rig.path(&format!("logs/build/{launch}.setup.json"))).unwrap();
+    // A manual retry can reuse a launch whose old log and setup record remain.
+    let api = rig.basic(vec![]).serve();
+    let worker = rig
+        .cmd(&api)
+        .args([
+            "work",
+            "--lane",
+            "build",
+            "--launch",
+            "manual",
+            "--card",
+            "hand",
+            "--lanes",
+            "lanes.toml",
+            "--settings",
+            "settings.toml",
+            "--",
+            "sh",
+            "-c",
+            "exit 1",
+        ])
+        .output()
+        .unwrap();
+    let manual = rig.path("trees/build/manual");
+    assert!(
+        manual.join(".cm/claim.json").is_file(),
+        "{:?}",
+        text(&worker)
+    );
+    fs::write(log(&rig, "manual"), "old log").unwrap();
+    fs::write(
+        rig.path("logs/build/manual.setup.json"),
+        r#"{"setup":"ready"}"#,
+    )
+    .unwrap();
+    let (out, err) = pass(&rig, &finished(&rig));
+    assert!(!tree.exists(), "{out} {err}");
+    assert!(manual.exists(), "{out} {err}");
+    assert!(log(&rig, &launch).exists());
+}
+
+#[test]
+fn a_resumed_worker_protects_its_clone_through_cancellation() {
+    let rig = Rig::new();
+    let (launch, tree) = loop_attempt(&rig);
+    let base = rig.basic(vec![]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let mut claim = claimed(req, &base.base);
+            claim["repeated"] = json!(true);
+            return (200, claim.to_string());
+        }
+        if req.path.ends_with("/cards/one") {
+            return (200, view("one", "cancelled").to_string());
+        }
+        base.answer(req)
+    });
+    let worker = rig
+        .cmd(&api)
+        .args([
+            "work",
+            "--lane",
+            "build",
+            "--launch",
+            &launch,
+            "--card",
+            "one",
+            "--worktree",
+        ])
+        .arg(&tree)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            r#"
+touch "$HOME/resumed"
+i=0
+while [ ! -e "$HOME/finish" ] && [ "$i" -lt 600 ]; do
+    sleep .05
+    i=$((i + 1))
+done
+exit 1"#,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut worker = Runner(Some(worker));
+    until(|| {
+        assert!(
+            worker.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "resume failed"
+        );
+        rig.path("home/resumed").exists().then_some(())
+    });
+    let (out, err) = pass(&rig, &api);
+    let kept = tree.exists();
+    fs::write(rig.path("home/finish"), "").unwrap();
+    worker.output();
+    assert!(kept, "{out} {err}");
+    let (out, err) = pass(&rig, &api);
+    assert!(!tree.exists(), "{out} {err}");
+}
+
+// Stop at the durable boundaries of a pass, including after the last unlink
+// but before the removal line. A replacement at the launch path is unrelated.
+#[test]
+fn interrupted_cleanup_recovers_the_clone_and_pending_notices() {
+    let rig = Rig::new();
+    let root = rig.path("trees/build");
+    for (id, phase) in [
+        ("checking", json!("checking")),
+        ("partial", json!("removing")),
+        ("deleted", json!("removing")),
+        ("retained", json!({"kept":"uncommitted changes"})),
+    ] {
+        let tree = attempt(&rig, id);
+        let meta = tree.metadata().unwrap();
+        let staged = root.join(format!(".cm-removing-{id}"));
+        let record = json!({"epoch":"demo","lane":"build","launch":id,"card":id,
+            "dev":meta.dev(),"ino":meta.ino(),"phase":phase});
+        fs::write(
+            root.join(format!(".cm-cleanup-{id}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+        if id == "retained" {
+            // The edit was recovered before the next pass could print the notice.
+            continue;
+        }
+        fs::rename(&tree, &staged).unwrap();
+        match id {
+            "partial" => {
+                fs::remove_file(staged.join(".cm/claim.json")).unwrap();
+                fs::remove_file(staged.join("source")).unwrap();
+            }
+            "deleted" => {
+                fs::remove_dir_all(&staged).unwrap();
+                create(&tree);
+                fs::write(tree.join("manual"), "leave alone").unwrap();
+            }
+            _ => {}
+        }
+    }
+    let api = finished(&rig);
+    let (out, err) = pass(&rig, &api);
+    for id in ["checking", "partial", "deleted", "retained"] {
+        assert!(
+            !root.join(format!(".cm-removing-{id}")).exists(),
+            "{id} {out} {err}"
+        );
+        assert!(!root.join(format!(".cm-cleanup-{id}.json")).exists());
+        assert!(log(&rig, id).is_file());
+        assert_eq!(
+            out.matches(&format!("removed lane=build launch={id} card={id}"))
+                .count(),
+            1,
+            "{out} {err}"
+        );
+    }
+    assert!(root.join("deleted/manual").exists());
+    assert_eq!(
+        err.matches("kept lane=build launch=retained card=retained")
+            .count(),
+        1,
+        "{err}"
+    );
+    let (out, err) = pass(&rig, &api);
+    assert!(
+        !out.contains("removed") && !err.contains("kept lane="),
+        "{out} {err}"
+    );
+}
+
+#[test]
+fn failed_removal_output_is_retried_even_after_the_clone_is_gone() {
+    let rig = Rig::new();
+    let tree = attempt(&rig, "lost");
+    let api = finished(&rig);
+    let mut runner = rig.run(&api, "60");
+    drop(runner.0.as_mut().unwrap().stdout.take());
+    let stopped = until(|| {
+        let exited = runner.0.as_mut().unwrap().try_wait().unwrap().is_some();
+        (exited || !requests(&api, "/health").is_empty()).then_some(exited)
+    });
+    let (_, err) = text(&if stopped {
+        runner.output()
+    } else {
+        runner.stop()
+    });
+    assert!(!tree.exists(), "{err}");
+    let (out, err) = pass(&rig, &api);
+    assert_eq!(
+        out.trim(),
+        "removed lane=build launch=lost card=lost",
+        "{err}"
+    );
+    assert!(pass(&rig, &api).0.is_empty());
+}
+
+#[test]
+fn an_empty_notice_does_not_suppress_a_warning_after_restart() {
+    let rig = Rig::new();
+    let tree = attempt(&rig, "pending");
+    fs::write(tree.join(".cm/unsent.json"), "pending").unwrap();
+    fs::write(tree.join(".cm/cleanup-notified"), "").unwrap();
+    let api = finished(&rig);
+    let (_, err) = pass(&rig, &api);
+    assert!(
+        err.contains("kept lane=build launch=pending card=pending: unsent report"),
+        "{err}"
+    );
+    assert!(!pass(&rig, &api).1.contains("kept lane="));
+}

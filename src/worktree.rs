@@ -55,6 +55,16 @@ pub struct ClaimFile {
     /// A preflight claimed before cloning reads main's tip if the claim had no base.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) preflight_at_tip: bool,
+    /// Older claims predate ownership tracking and need the loop's setup outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner: Option<Owner>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Owner {
+    Loop,
+    Manual,
 }
 
 /// Where a claim puts the worktree.
@@ -449,6 +459,7 @@ pub(crate) enum Retain {
     Merge,
     Changes,
     UncheckedIndex,
+    RefsChanged,
     Commit(Oid),
 }
 
@@ -459,6 +470,7 @@ impl std::fmt::Display for Retain {
             Self::Merge => write!(f, "unfinished merge"),
             Self::Changes => write!(f, "uncommitted changes"),
             Self::UncheckedIndex => write!(f, "unmerged or hidden index entries"),
+            Self::RefsChanged => write!(f, "Git refs changed during cleanup"),
             Self::Commit(id) => write!(f, "commit {id} is not on origin"),
         }
     }
@@ -470,11 +482,24 @@ pub(crate) fn retain(dir: &Path) -> Result<Option<Retain>, Error> {
     if let Some(reason) = local_work(dir)? {
         return Ok(Some(reason));
     }
+    crate::git::fetch_cleanup_refs(dir)?;
+    Ok(crate::git::unpublished(dir)?.map(Retain::Commit))
+}
+
+/// Once the clone has left the launch path, check for edits and ref updates
+/// that raced the fetch or reachability walk. Use the same origin snapshot.
+pub(crate) fn recheck(dir: &Path) -> Result<Option<Retain>, Error> {
+    // A writer already inside the renamed directory can still advance HEAD
+    // or a side ref without leaving a dirty index or working tree.
+    let refs = || crate::git::cleanup_listing(dir, &["show-ref", "--head"]);
+    let before = refs()?;
     if let Some(id) = crate::git::unpublished(dir)? {
         return Ok(Some(Retain::Commit(id)));
     }
-    // The origin fetch can be slow. A report or edit may have arrived meanwhile.
-    local_work(dir)
+    if let Some(reason) = local_work(dir)? {
+        return Ok(Some(reason));
+    }
+    Ok((before != refs()?).then_some(Retain::RefsChanged))
 }
 
 fn local_work(dir: &Path) -> Result<Option<Retain>, Error> {
@@ -1512,6 +1537,7 @@ mod tests {
             epoch: "demo".parse().unwrap(),
             lane: "review".parse().unwrap(),
             launch: "launch-1".parse().unwrap(),
+            owner: None,
             reap: reap.iter().map(|p| (*p).to_owned()).collect(),
             tip: id(work, "HEAD"),
             direct: false,

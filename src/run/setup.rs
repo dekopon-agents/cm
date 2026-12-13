@@ -74,7 +74,7 @@ impl History {
         Ok(self.root.join("setup-logs").join(lane.as_str()))
     }
 
-    fn directories(&self, lane: &str) -> Result<Vec<PathBuf>, Error> {
+    pub(super) fn directories(&self, lane: &str) -> Result<Vec<PathBuf>, Error> {
         let dirs = self.lane_dirs(lane)?;
         let entries = match fs::read_dir(&dirs) {
             Ok(entries) => entries,

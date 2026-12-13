@@ -1071,6 +1071,12 @@ async fn take(
             epoch: epoch.clone(),
             lane: args.lane.clone(),
             launch: launch.clone(),
+            // Publish ownership with the claim. The later setup outcome is best effort.
+            owner: Some(if matches!(mode, Take::LoopWorker) && status.is_some() {
+                worktree::Owner::Loop
+            } else {
+                worktree::Owner::Manual
+            }),
             reap: args.reap.clone(),
             tip: main.clone(),
             direct: args.direct,
@@ -2103,6 +2109,17 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         check_head(ctx, &worker.lane, card).await?;
     }
     let dir = &plan.dir;
+    // A resumed worker has no inherited launch log. Share the clone lock from
+    // before the claim through reporting, even with an explicit command or path.
+    let _occupant = match plan.clone {
+        None | Some(WorkerClone::Pending(_)) if worker.clone_origins.is_none() => {
+            let file = std::fs::File::open(dir).map_err(|e| Error::io(dir, e))?;
+            file.try_lock_shared()
+                .map_err(|e| Error::io(dir, e.into()))?;
+            Some(file)
+        }
+        _ => None,
+    };
     let retry = if let (Launch::New(id), Some(config)) = (&launch, &config) {
         config.retry(ctx, &worker, id, dir)?
     } else {

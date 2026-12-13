@@ -492,7 +492,7 @@ pub(crate) fn cleanup_listing(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Erro
 
 /// A stale tracking branch cannot vouch for a commit. Refresh just cm's
 /// comparison refs, leaving the worker's branches, tags and FETCH_HEAD alone.
-pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
+pub(crate) fn fetch_cleanup_refs(dir: &Path) -> Result<(), Error> {
     let args = [
         "fetch",
         "--quiet",
@@ -505,8 +505,13 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
         "origin",
         "+refs/heads/*:refs/cm/cleanup/heads/*",
         "+refs/tags/*:refs/cm/cleanup/tags/*",
+        // Squash merges can leave the pull head as the only published copy.
+        "+refs/pull/*/head:refs/cm/cleanup/pull/*",
     ];
-    checked_bytes(dir, &args, run_class(dir, &args, Class::Network)?)?;
+    checked_bytes(dir, &args, run_class(dir, &args, Class::Network)?).map(drop)
+}
+
+pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
     // Include detached HEAD and local refs such as side branches and stashes.
     let first = cleanup_listing(
         dir,
@@ -519,6 +524,7 @@ pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
             "--not",
             "--glob=refs/cm/cleanup/heads/*",
             "--glob=refs/cm/cleanup/tags/*",
+            "--glob=refs/cm/cleanup/pull/*",
         ],
     )?;
     if first.is_empty() {

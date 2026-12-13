@@ -158,10 +158,17 @@ API retries and launches its worker if confirmed. Workers already launched finis
 The loop keeps every attempt while the card can still be retried, including after
 a release or submission. Once the card is done, judged, forced or cancelled, a pass
 removes each clean, published clone and prints its lane, launch and card. It keeps
-the logs. Cleanup requires the loop's setup record and an exclusive lock on the
-existing launch log. Manual clones stay in place. The loop reports a retained clone
-once if it has an unsent report, local changes, an unfinished merge or commits
-unreachable from origin's branches and tags. It checks again on later passes.
+the logs and leaves manual clones in place. The claim records who made the clone.
+For older claims the loop looks for its setup outcome beside the log. It searches
+current and previously registered log directories and requires exclusive locks
+on the existing launch log and the clone. Resumed workers share the clone lock.
+
+The loop reports a retained clone once if it has an unsent report, local changes,
+an unfinished merge or commits unreachable from origin's branches, tags and pull
+request heads. It checks again on later passes. Before deletion it moves the clone
+out of the launch path and rechecks for work. If interrupted, the next pass restores
+an unchecked clone or finishes an authorized deletion and prints any pending line.
+A crash between printing a line and recording delivery can repeat that line.
 
 After three consecutive setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one

@@ -3,9 +3,11 @@
 
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use super::Pass;
 use crate::Ctx;
@@ -18,7 +20,7 @@ use crate::run::{
 };
 use crate::setup::{self, Outcome, Stage};
 use crate::telemetry::Span;
-use crate::worktree::{self, ClaimFile};
+use crate::worktree::{self, ClaimFile, Owner};
 
 impl Pass<'_> {
     pub(super) async fn cleanup(&mut self, ctx: &Ctx, epoch: &Id, lineage: &str, trace: &Span) {
@@ -29,11 +31,35 @@ impl Pass<'_> {
             eprintln!("cm run: cleanup: {error}");
         };
         for (lane, settings) in &config.runner.lanes {
-            let (Some(root), Some(logs)) = (settings.worktrees(), settings.logs.as_deref()) else {
+            let Some(root) = settings.worktrees() else {
                 continue;
             };
-            if logs.as_os_str().is_empty() {
+            // Serialize recovery with the pass that may still be recording or
+            // removing a clone, including when two loops share this root.
+            let _guard = match exclusive(root) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => continue,
+                Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => continue,
+                Err(error) => {
+                    failed(error);
+                    continue;
+                }
+            };
+            if let Err(error) = recover(ctx, root, epoch, lane, &failed) {
+                failed(error);
                 continue;
+            }
+            let mut logs = match self.history.directories(lane) {
+                Ok(dirs) => dirs,
+                Err(error) => {
+                    failed(error);
+                    continue;
+                }
+            };
+            if let Some(current) = &settings.logs
+                && !current.as_os_str().is_empty()
+            {
+                logs.push(current.clone());
             }
             let entries = match fs::read_dir(root) {
                 Ok(entries) => entries,
@@ -46,7 +72,7 @@ impl Pass<'_> {
             for entry in entries {
                 let attempt = match entry
                     .map_err(|e| Error::io(root, e))
-                    .and_then(|entry| Attempt::open(entry, epoch, lane, logs))
+                    .and_then(|entry| Attempt::open(entry, epoch, lane, &logs))
                 {
                     Ok(Some(attempt)) => attempt,
                     Ok(None) => continue,
@@ -75,7 +101,7 @@ impl Pass<'_> {
                 };
                 if done
                     && !self.interrupted().await
-                    && let Err(error) = attempt.clean(ctx)
+                    && let Err(error) = attempt.clean(ctx, root)
                 {
                     failed(error);
                 }
@@ -121,7 +147,7 @@ impl Attempt {
         entry: fs::DirEntry,
         epoch: &Id,
         lane: &str,
-        logs: &Path,
+        logs: &[PathBuf],
     ) -> Result<Option<Self>, Error> {
         let dir = entry.path();
         if !entry.file_type().map_err(|e| Error::io(&dir, e))?.is_dir()
@@ -138,36 +164,16 @@ impl Attempt {
         {
             return Ok(None);
         }
-        // Manual work uses the same directory layout and can record a start,
-        // but only the loop supplies a setup outcome beside the launch log.
-        let status = setup::path(logs, &file.launch);
-        if !real(&status, fs::Metadata::is_file)?
-            || !matches!(
-                setup::read::<Outcome>(&status)?,
-                Some((
-                    _,
-                    Outcome::Ready
-                        | Outcome::Failed {
-                            stage: Stage::AfterClaim,
-                            ..
-                        }
-                ))
-            )
-        {
+        if file.owner == Some(Owner::Manual) {
             return Ok(None);
         }
-        let path = log_path(logs, &file.launch);
-        let log = match lock_log(&path) {
-            Ok(Some(log)) => log,
-            Ok(None) => return Ok(None),
-            Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(path) = launch_log(logs, &file)? else {
+            return Ok(None);
         };
-        if path
-            .canonicalize()
-            .map_err(|e| Error::io(&path, e))?
-            .starts_with(dir.canonicalize().map_err(|e| Error::io(&dir, e))?)
-        {
+        let Some(log) = lock_log(&path)? else {
+            return Ok(None);
+        };
+        if path.starts_with(dir.canonicalize().map_err(|e| Error::io(&dir, e))?) {
             return Err(Error::Input(format!(
                 "{} holds its launch log",
                 dir.display()
@@ -181,24 +187,78 @@ impl Attempt {
         }))
     }
 
-    fn clean(&self, ctx: &Ctx) -> Result<(), Error> {
-        let dir = &self.dir;
-        let ClaimFile {
-            lane, launch, card, ..
-        } = &self.file;
-        if let Some(reason) = worktree::retain(dir)? {
-            // Persist the notice across restarts, but recheck on every pass.
-            let notice = dir.join(".cm/cleanup-notified");
-            match fs::File::create_new(&notice) {
-                Ok(_) => {
-                    eprintln!("cm run: kept lane={lane} launch={launch} card={card}: {reason}")
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(Error::io(&notice, e)),
+    fn clean(&self, ctx: &Ctx, root: &Path) -> Result<(), Error> {
+        // A manual resume can enter an existing attempt without inheriting
+        // the original log. It holds a shared lock on the directory instead.
+        let Some(guard) = exclusive(&self.dir)? else {
+            return Ok(());
+        };
+        let meta = guard.metadata().map_err(|e| Error::io(&self.dir, e))?;
+        let pending = Pending {
+            epoch: self.file.epoch.clone(),
+            lane: self.file.lane.clone(),
+            launch: self.file.launch.clone(),
+            card: self.file.card.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            phase: Phase::Checking,
+        };
+        let record = pending.record(root);
+        if real(&record, |_| true)? {
+            // Recovery reported a failure. Never overwrite its evidence.
+            return Ok(());
+        }
+        self.verify(&self.dir)?;
+        if let Some(reason) = worktree::retain(&self.dir)? {
+            if !pending.notified(root)? {
+                pending.commit(ctx, root, Phase::Kept(reason.to_string()))?;
             }
             return Ok(());
         }
-        self.file.head(dir)?;
+
+        // Take the clone out of reach of writers at the launch path, then
+        // validate the actual directory we took. Until Removing is durable,
+        // a restart puts it back and starts the checks from scratch.
+        let staged = pending.staged(root);
+        if real(&staged, |_| true)? {
+            return Err(Error::Stale(format!("{} already exists", staged.display())));
+        }
+        setup::write(&record, &pending)?;
+        fs::rename(&self.dir, &staged).map_err(|e| Error::io(&self.dir, e))?;
+        let check = (|| {
+            pending.verify(&staged)?;
+            let reason = worktree::recheck(&staged)?;
+            self.verify(&staged)?;
+            Ok(reason)
+        })();
+        match check {
+            Ok(None) => pending.commit(ctx, root, Phase::Removing),
+            Ok(Some(reason)) => {
+                pending.restore(root)?;
+                pending.commit(ctx, root, Phase::Kept(reason.to_string()))
+            }
+            Err(error) => {
+                if let Err(restore) = pending.finish(ctx, root) {
+                    eprintln!("cm run: cleanup: cannot restore clone: {restore}");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn verify(&self, dir: &Path) -> Result<(), Error> {
+        let now = ClaimFile::read(dir)?;
+        let file = &self.file;
+        if now.launch != file.launch
+            || now.claim != file.claim
+            || now.generation != file.generation
+            || now.epoch != file.epoch
+            || now.lane != file.lane
+            || now.card != file.card
+            || now.owner != file.owner
+        {
+            return Err(Error::Stale(format!("claim changed in {}", dir.display())));
+        }
         // The descriptor can remain locked even if its name was removed or replaced.
         let path = &self.path;
         let held = self.log.metadata().map_err(|e| Error::io(path, e))?;
@@ -209,10 +269,199 @@ impl Attempt {
                 path.display()
             )));
         }
-        fs::remove_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-        ctx.show(
-            &serde_json::json!({"removed":true,"lane":lane,"launch":launch,"card":card}),
-            || format!("removed lane={lane} launch={launch} card={card}"),
-        )
+        Ok(())
     }
+}
+
+fn exclusive(dir: &Path) -> Result<Option<fs::File>, Error> {
+    let file = fs::File::open(dir).map_err(|e| Error::io(dir, e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(Error::io(dir, e)),
+    }
+}
+
+fn launch_log(logs: &[PathBuf], file: &ClaimFile) -> Result<Option<PathBuf>, Error> {
+    let mut found = None;
+    for dir in logs {
+        let path = log_path(dir, &file.launch);
+        if !real(&path, fs::Metadata::is_file)? {
+            continue;
+        }
+        if file.owner.is_none() {
+            // For older clones only a setup outcome beside the log distinguishes
+            // loop work from a manual launch using the same folder layout.
+            let status = setup::path(dir, &file.launch);
+            if !real(&status, fs::Metadata::is_file)?
+                || !matches!(
+                    setup::read::<Outcome>(&status)?,
+                    Some((
+                        _,
+                        Outcome::Ready
+                            | Outcome::Failed {
+                                stage: Stage::AfterClaim,
+                                ..
+                            }
+                    ))
+                )
+            {
+                continue;
+            }
+        }
+        let path = path.canonicalize().map_err(|e| Error::io(&path, e))?;
+        if found.as_ref().is_some_and(|old| old != &path) {
+            return Err(Error::Input(format!(
+                "multiple launch logs for {}",
+                file.launch
+            )));
+        }
+        found = Some(path);
+    }
+    Ok(found)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Checking,
+    Removing,
+    Kept(String),
+}
+
+/// The record lives beside the clone. Neither a partial recursive unlink nor
+/// the last unlink can erase the identity or the still-pending output line.
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    epoch: Id,
+    lane: Id,
+    launch: Id,
+    card: String,
+    dev: u64,
+    ino: u64,
+    phase: Phase,
+}
+
+impl Pending {
+    fn record(&self, root: &Path) -> PathBuf {
+        root.join(format!(".cm-cleanup-{}.json", self.launch))
+    }
+
+    fn staged(&self, root: &Path) -> PathBuf {
+        root.join(format!(".cm-removing-{}", self.launch))
+    }
+
+    fn verify(&self, dir: &Path) -> Result<(), Error> {
+        let meta = dir.symlink_metadata().map_err(|e| Error::io(dir, e))?;
+        if !meta.is_dir() || (meta.dev(), meta.ino()) != (self.dev, self.ino) {
+            return Err(Error::Stale(format!(
+                "{} changed during cleanup",
+                dir.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn restore(&self, root: &Path) -> Result<(), Error> {
+        let staged = self.staged(root);
+        if real(&staged, |_| true)? {
+            self.verify(&staged)?;
+            let original = root.join(self.launch.as_str());
+            if real(&original, |_| true)? {
+                return Err(Error::Stale(format!(
+                    "{} already exists",
+                    original.display()
+                )));
+            }
+            fs::rename(&staged, &original).map_err(|e| Error::io(&staged, e))?;
+        }
+        Ok(())
+    }
+
+    fn notice(&self, root: &Path) -> PathBuf {
+        root.join(self.launch.as_str()).join(".cm/cleanup-notified")
+    }
+
+    fn notified(&self, root: &Path) -> Result<bool, Error> {
+        // An empty file from an older pass may predate the actual warning.
+        real(&self.notice(root), |meta| meta.is_file() && meta.len() > 0)
+    }
+
+    fn commit(mut self, ctx: &Ctx, root: &Path, phase: Phase) -> Result<(), Error> {
+        self.phase = phase;
+        setup::write(&self.record(root), &self)?;
+        self.finish(ctx, root)
+    }
+
+    fn finish(&self, ctx: &Ctx, root: &Path) -> Result<(), Error> {
+        let Self {
+            lane, launch, card, ..
+        } = self;
+        match &self.phase {
+            Phase::Checking => self.restore(root)?,
+            Phase::Removing => {
+                let staged = self.staged(root);
+                if real(&staged, |_| true)? {
+                    self.verify(&staged)?;
+                    fs::remove_dir_all(&staged).map_err(|e| Error::io(&staged, e))?;
+                }
+                let line = if ctx.json {
+                    serde_json::json!({"removed":true,"lane":lane,"launch":launch,"card":card})
+                        .to_string()
+                } else {
+                    format!("removed lane={lane} launch={launch} card={card}")
+                };
+                writeln!(std::io::stdout(), "{line}")
+                    .map_err(|e| Error::io(Path::new("stdout"), e))?;
+            }
+            Phase::Kept(reason) => {
+                let original = root.join(launch.as_str());
+                self.verify(&original)?;
+                if !self.notified(root)? {
+                    writeln!(
+                        std::io::stderr(),
+                        "cm run: kept lane={lane} launch={launch} card={card}: {reason}"
+                    )
+                    .map_err(|e| Error::io(Path::new("stderr"), e))?;
+                    setup::write(&self.notice(root), &true)?;
+                }
+            }
+        }
+        let record = self.record(root);
+        fs::remove_file(&record).map_err(|e| Error::io(&record, e))
+    }
+}
+
+fn recover(
+    ctx: &Ctx,
+    root: &Path,
+    epoch: &Id,
+    lane: &str,
+    failed: &impl Fn(Error),
+) -> Result<(), Error> {
+    for entry in fs::read_dir(root).map_err(|e| Error::io(root, e))? {
+        let entry = entry.map_err(|e| Error::io(root, e))?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if !name.starts_with(b".cm-cleanup-") || !name.ends_with(b".json") {
+            continue;
+        }
+        let path = entry.path();
+        if real(&path, fs::Metadata::is_file)? {
+            match setup::read::<Pending>(&path) {
+                Ok(Some((_, pending)))
+                    if pending.epoch == *epoch
+                        && same(pending.lane.as_str(), lane)
+                        && pending.record(root) == path =>
+                {
+                    if let Err(error) = pending.finish(ctx, root) {
+                        failed(error);
+                    }
+                }
+                Err(error) => failed(error),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
