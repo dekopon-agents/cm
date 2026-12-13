@@ -697,12 +697,12 @@ impl Take<'_> {
         matches!(self, Self::ExplicitWorker | Self::ConfiguredWorker { .. })
     }
 
-    fn clone_into(self, dir: &Path, origin: &str) -> Result<(), Error> {
+    fn clone_into(self, dir: &Path, origin: &str) -> Result<Option<worktree::NewClone>, Error> {
         if self.manual() {
             // Leave the checkout empty until direct work has verified its grant.
-            worktree::clone_for_work(dir, origin)
+            worktree::clone_for_work(dir, origin).map(Some)
         } else {
-            crate::git::clone_into(dir, origin)
+            crate::git::clone_into(dir, origin).map(|()| None)
         }
     }
 }
@@ -761,7 +761,11 @@ enum CheckoutTip {
 }
 
 impl ClaimRequest<'_> {
-    async fn send(&mut self, base: Option<String>) -> Result<Option<types::ClaimReply>, Error> {
+    async fn send(
+        &mut self,
+        base: Option<String>,
+        fresh: Option<worktree::NewClone>,
+    ) -> Result<Option<types::ClaimReply>, Error> {
         let body = types::ClaimBody {
             base,
             card: self.card.map(Id::to_string),
@@ -801,14 +805,25 @@ impl ClaimRequest<'_> {
         })
         .await;
         trace.claim_reply(&reply);
-        match reply {
+        let reply = match reply {
             Err(Error::Refused(types::Problem::Plain(problem)))
                 if problem.code == types::ProblemPlainCode::NothingClaimable =>
             {
                 Ok(None)
             }
             reply => reply.map(Some),
+        };
+        // Decide before a named refusal can turn into a head diagnostic.
+        // An unanswered request may have acquired a claim.
+        if let Some(clone) = fresh
+            && matches!(
+                reply,
+                Ok(None | Some(types::ClaimReply::Capped(_))) | Err(Error::WorkerStartHeld { .. })
+            )
+        {
+            clone.discard();
         }
+        reply
     }
 
     async fn claim_then_clone(
@@ -819,7 +834,7 @@ impl ClaimRequest<'_> {
         mode: Take<'_>,
         status: Option<&Path>,
     ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
-        let (reply, fallback_tip) = match self.send(None).await {
+        let (reply, fallback_tip) = match self.send(None, None).await {
             Err(Error::Refused(types::Problem::Plain(problem)))
                 if problem.code == types::ProblemPlainCode::NoBase =>
             {
@@ -829,13 +844,13 @@ impl ClaimRequest<'_> {
                     self.launch,
                     types::Problem::Plain(problem)
                 );
-                let main = mode
+                let (main, fresh) = mode
                     .clone_into(dir, &origins.fallback)
-                    .and_then(|()| ready_tip(dir, reap, mode))
+                    .and_then(|fresh| ready_tip(dir, reap, mode).map(|main| (main, fresh)))
                     .inspect_err(|error| {
                         setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
                     })?;
-                (self.send(Some(main.to_string())).await?, Some(main))
+                (self.send(Some(main.to_string()), fresh).await?, Some(main))
             }
             reply => (reply?, None),
         };
@@ -903,7 +918,7 @@ fn clone_after_claim<'a>(
         .inspect_err(|error| eprintln!("cm: could not inspect the launch directory: {error}"))
     };
     let fresh = matches!(metadata(), Ok(None));
-    mode.clone_into(dir, origin).map_err(|error| {
+    mode.clone_into(dir, origin).map(drop).map_err(|error| {
         let safe = fresh && matches!(metadata(), Ok(Some(meta)) if meta.is_dir());
         (error, safe.then_some(dir))
     })
@@ -965,6 +980,17 @@ async fn take(
     let epoch = ctx.epoch()?;
     let worker = !matches!(mode, Take::Claim);
     let manual = mode.manual();
+    let (origins, fresh) = match mode {
+        Take::ConfiguredWorker { plan, .. } => match &plan.clone {
+            Some(WorkerClone::BeforeClaim(origin)) => {
+                (None, Some(worktree::clone_for_work(&plan.dir, origin)?))
+            }
+            Some(WorkerClone::AfterClaim(origins)) => (Some(origins), None),
+            Some(WorkerClone::Pending(_)) => (None, None),
+            None => (origins, None),
+        },
+        _ => (origins, None),
+    };
     let clone = args.worktree.as_deref().zip(origins);
     let existing = args.worktree.as_deref().filter(|_| clone.is_none());
     let before_claim = |error: &Error| {
@@ -995,7 +1021,14 @@ async fn take(
         if let Some(card) = &args.card {
             start.requested_card(card.as_str());
         }
-        start.result(launch.record(epoch, &args.lane, mode)).await?;
+        if let Err(error) = start.result(launch.record(epoch, &args.lane, mode)).await {
+            if let Error::WorkerStartHeld { .. } = error
+                && let Some(clone) = fresh
+            {
+                clone.discard();
+            }
+            return Err(error);
+        }
         Some((start, std::time::SystemTime::now()))
     } else {
         None
@@ -1028,7 +1061,7 @@ async fn take(
                 .map(Oid::to_string)
                 .or_else(|| args.base.clone());
             request
-                .send(base)
+                .send(base, fresh)
                 .await
                 .map(|reply| (reply, tip.map(CheckoutTip::BeforeClaim)))
         }
@@ -2116,15 +2149,6 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         (None, true) => Take::LoopWorker,
         (None, false) => Take::ExplicitWorker,
     };
-    let origins = match &plan.clone {
-        Some(WorkerClone::BeforeClaim(origin)) => {
-            worktree::clone_for_work(dir, origin)?;
-            None
-        }
-        Some(WorkerClone::AfterClaim(origins)) => Some(origins),
-        Some(WorkerClone::Pending(_)) => None,
-        None => worker.clone_origins.as_ref(),
-    };
     let claim = ClaimArgs {
         lane: worker.lane,
         launch: None,
@@ -2139,7 +2163,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         &claim,
         &launch,
         mode,
-        origins,
+        worker.clone_origins.as_ref(),
         worker.setup_status.as_deref(),
         &worker.attempt_roots,
     )

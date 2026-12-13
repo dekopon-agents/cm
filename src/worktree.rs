@@ -253,15 +253,52 @@ impl Checkout {
 
 const PENDING_CHECKOUT: &str = "cm.pendingCheckout";
 
+/// Only the call that created the directory can discard it. An interrupted call
+/// leaves the clone for a retry, even while it still has a pending checkout.
+pub(crate) struct NewClone {
+    dir: PathBuf,
+    id: Inode,
+}
+
+impl NewClone {
+    fn directory_id(dir: &Path) -> Result<Inode, Error> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = dir.symlink_metadata().map_err(|e| Error::io(dir, e))?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    pub(crate) fn discard(self) {
+        if let Err(error) = self.remove() {
+            eprintln!("cm: could not remove unused clone: {error}");
+        }
+    }
+
+    fn remove(self) -> Result<(), Error> {
+        // The retry command is visible while the request is in flight. Leave
+        // a replacement directory or a checkout already put to use alone.
+        if Self::directory_id(&self.dir)? != self.id {
+            return Err(Error::Input(format!("{} was replaced", self.dir.display())));
+        }
+        let io = |error| Error::io(&self.dir, error);
+        for entry in std::fs::read_dir(&self.dir).map_err(io)? {
+            if entry.map_err(io)?.file_name() != ".git" {
+                return Err(Error::Input(format!("{} is in use", self.dir.display())));
+            }
+        }
+        std::fs::remove_dir_all(&self.dir).map_err(io)
+    }
+}
+
 /// Clone only into a new folder. Git records that it has yet to populate the checkout so
 /// a resumed launch can finish setup without mistaking the empty index for local edits.
-pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<(), Error> {
+pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<NewClone, Error> {
     let dir = std::path::absolute(dir).map_err(|error| Error::io(dir, error))?;
     let parent = dir
         .parent()
         .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
     std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
     std::fs::create_dir(&dir).map_err(|error| Error::io(&dir, error))?;
+    let id = NewClone::directory_id(&dir)?;
     let shown = format!("git clone into {}", dir.display());
     let cloned = crate::git::base_command(parent)
         .args(["clone", "--no-local", "--no-checkout", "--config"])
@@ -284,7 +321,7 @@ pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<(), Error> {
     {
         eprintln!("cm: {}", Error::io(&dir, error));
     }
-    cloned
+    cloned.map(|()| NewClone { dir, id })
 }
 
 fn pending_checkout(dir: &Path) -> Result<bool, Error> {

@@ -244,6 +244,30 @@ fn manual_model_starts_hold_at_the_weekly_ceiling_or_with_an_unreadable_gauge() 
 }
 
 #[test]
+fn a_weekly_hold_removes_only_the_clone_made_for_this_start_or_resume() {
+    let op = Operator::new(false, FILES);
+    op.gauge("codex", None, &weekly(99, None));
+    let api = work_api(op.claim());
+    let fresh = op.path("new checkout");
+    let local = op.work.join("src.txt");
+    std::fs::write(&local, "local edits").unwrap();
+    for recorded in [false, true] {
+        for dir in [&op.work, &fresh] {
+            let mut cmd = op.work(&api);
+            if recorded {
+                cmd.args(["--launch", "recorded"]);
+            }
+            let out = cmd.arg("--worktree").arg(dir).output().unwrap();
+            assert!(!out.status.success(), "{:?}", text(&out));
+            assert!(text(&out).1.contains("held by the weekly gauge"));
+            assert!(api.requests().is_empty());
+            assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edits");
+            assert!(!fresh.try_exists().unwrap());
+        }
+    }
+}
+
+#[test]
 fn new_work_refuses_commands_and_kitless_lanes_before_demand_or_setup() {
     for lane in ["model", "person", "script"] {
         let op = Operator::new(false, FILES);
@@ -519,6 +543,7 @@ fn a_named_manual_claim_refusal_checks_the_current_head() {
         assert_eq!(seen.len(), if recorded { 2 } else { 4 });
         assert!(seen[seen.len() - 2].path.ends_with("/claims"));
         assert!(seen.last().unwrap().path.ends_with("/demand"));
+        assert!(!op.clone_of(&seen[seen.len() - 2]).try_exists().unwrap());
     }
 }
 
@@ -1214,7 +1239,150 @@ fn a_lost_start_reply_reuses_the_launch_and_an_idle_lane_runs_no_harness() {
     assert_eq!(seen[0].json(), seen[1].json());
     assert!(seen[2].path.ends_with("/claims"));
     assert_eq!(seen[2].json()["launch"], seen[0].json()["launch"]);
-    assert!(!op.clone_of(&seen[0]).join(".cm").exists());
+    assert!(!op.clone_of(&seen[0]).try_exists().unwrap());
+}
+
+#[test]
+fn idle_claims_remove_only_new_clones() {
+    check_unclaimed(
+        (409, problem("nothing_claimable", "idle")),
+        "nothing claimable",
+    );
+}
+
+#[test]
+fn capped_claims_remove_only_new_clones() {
+    let capped = json!({"kind": "capped", "repeated": false, "bugs": ["bug-1"]});
+    check_unclaimed((200, capped.to_string()), "attempt cap, filed bug-1");
+}
+
+fn check_unclaimed(answer: (u16, String), message: &str) {
+    for mapped in [true, false] {
+        let op = Operator::new(false, FILES);
+        if mapped {
+            op.settings_prefix("[repositories]");
+        }
+        let local = op.work.join("src.txt");
+        std::fs::write(&local, "local edits").unwrap();
+        let answer = answer.clone();
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/starts") {
+                started(req)
+            } else if req.json().get("base").is_none() {
+                (409, problem("no_base", "a work card needs a base"))
+            } else {
+                answer.clone()
+            }
+        });
+        for existing in [true, false] {
+            let mut cmd = op.work(&api);
+            if existing {
+                cmd.arg("--worktree").arg(&op.work);
+            }
+            let out = cmd.output().unwrap();
+            let (stdout, stderr) = text(&out);
+            assert!(out.status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.contains(message), "{stdout}");
+            assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edits");
+            assert_eq!(sh(&op.work, &["rev-parse", "HEAD"]), op.base);
+            let seen = api.requests();
+            let claim = seen.last().unwrap();
+            assert!(claim.path.ends_with("/claims"));
+            assert_eq!(claim.json()["base"], op.base);
+            if !existing {
+                let first = &seen[seen.len() - 2];
+                assert_eq!(first.path.ends_with("/claims"), mapped);
+                assert_eq!(first.json()["launch"], claim.json()["launch"]);
+                assert!(first.json().get("base").is_none());
+                assert!(!op.clone_of(claim).try_exists().unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_idle_claim_leaves_a_replaced_or_populated_checkout_alone() {
+    for replace in [true, false] {
+        let op = Operator::new(false, FILES);
+        let work = op.path("clones/recorded");
+        let dir = work.clone();
+        let api = StandIn::start(move |_, _| {
+            if replace {
+                std::fs::rename(&dir, dir.with_file_name("moved")).unwrap();
+                std::fs::create_dir_all(dir.join(".git")).unwrap();
+            } else {
+                std::fs::write(dir.join("local"), "local edits").unwrap();
+            }
+            (409, problem("nothing_claimable", "idle"))
+        });
+        let out = op
+            .work(&api)
+            .args(["--launch", "recorded"])
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("nothing claimable"));
+        assert!(stderr.contains("could not remove unused clone"), "{stderr}");
+        assert!(stderr.contains("clones/recorded"), "{stderr}");
+        assert!(work.join(".git").is_dir());
+        if !replace {
+            assert_eq!(
+                std::fs::read_to_string(work.join("local")).unwrap(),
+                "local edits"
+            );
+        }
+    }
+}
+
+#[test]
+fn unanswered_starts_and_claims_keep_the_clone_for_the_printed_retry() {
+    // Lose the start, the ordinary claim, or the second claim after no_base.
+    for lost in 0..=2 {
+        let op = Operator::new(false, FILES);
+        if lost == 2 {
+            op.settings_prefix("[repositories]");
+        }
+        let api = StandIn::start(move |req, n| {
+            if n == lost {
+                (503, problem("store", "lost reply"))
+            } else if req.path.ends_with("/starts") {
+                started(req)
+            } else if req.json().get("base").is_none() {
+                (409, problem("no_base", "a work card needs a base"))
+            } else {
+                (409, problem("nothing_claimable", "idle"))
+            }
+        });
+        let out = op
+            .work(&api)
+            .env("CM_PATIENCE_SECONDS", "0")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{lost}: {:?}", text(&out));
+        let seen = api.requests();
+        assert_eq!(seen.len(), lost + 1);
+        let start = &seen[0];
+        let dir = op.clone_of(start);
+        assert!(dir.join(".git").is_dir());
+        let retry = retry_line(&out);
+        let body = start.json();
+        let launch = body["launch"].as_str().unwrap();
+        assert!(
+            retry.contains(&format!("--worktree clones/{launch} ")),
+            "{retry}"
+        );
+        let marker = dir.join(".git/kept");
+        std::fs::write(&marker, "original").unwrap();
+        let out = op.retry(&api, &retry);
+        assert!(out.status.success(), "{lost}: {:?}", text(&out));
+        assert!(text(&out).0.contains("nothing claimable"));
+        let seen = api.requests();
+        let claim = seen.last().unwrap();
+        assert_eq!(claim.json()["launch"], launch);
+        assert_eq!(claim.json()["base"], op.base);
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "original");
+    }
 }
 
 #[test]
