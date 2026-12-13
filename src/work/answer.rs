@@ -139,7 +139,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         reap: Vec::new(),
         direct: false,
     };
-    let taken = take(ctx, &claim, None, Error::retried).await?;
+    let taken = take(ctx, &claim, None, None, Error::retried).await?;
     let claimed = match taken.reply {
         Some(ClaimReply::Claimed(claimed)) => claimed,
         Some(ClaimReply::Capped(capped)) => {
@@ -255,7 +255,7 @@ async fn release(held: &Held, step: Step, failed: FailedWrite) -> Error {
         reason: reason.clone(),
         usage: None,
     };
-    match send_report(held, Report::Release { body }).await {
+    match send_report(held, Report::release(body)).await {
         Ok(_) => {
             eprintln!("cm: released claim {claim}");
             stopped
