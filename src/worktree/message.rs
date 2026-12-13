@@ -1,38 +1,54 @@
 //! A named Codex output inside the checkout is transient, even if cm dies before
 //! collecting it. Keep the pre-launch state until restoration has finished.
 
-use std::fs;
-use std::io::{ErrorKind, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
-use crate::setup;
+use crate::{git, setup};
 
-const RECORD: &str = ".cm/codex-output.json";
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Backup {
-    pub(super) path: PathBuf,
-    original: Original,
+/// The claim stays in place even when Codex replaces the output or its
+/// directory. Lock it before looking for a record and through collection.
+/// The separate output-directory lock also covers writers in other checkouts.
+pub(crate) struct Record {
+    _claim: File,
+    path: PathBuf,
 }
 
-#[derive(Serialize, Deserialize)]
-enum Original {
-    Missing,
-    File { bytes: Vec<u8>, mode: u32 },
-}
+impl Record {
+    pub(crate) fn lock(dir: &Path) -> Result<Self, Error> {
+        let path = dir.join(super::CLAIM);
+        let mut claim = File::open(&path).map_err(|e| Error::io(&path, e))?;
+        match claim.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(Error::WorkerRunning(path)),
+            Err(TryLockError::Error(e)) => return Err(Error::io(&path, e)),
+        }
+        // Keep private recovery data out of the worker's output namespace.
+        // Linked worktrees have separate Git directories.
+        let mut bytes = Vec::new();
+        claim
+            .read_to_end(&mut bytes)
+            .map_err(|e| Error::io(&path, e))?;
+        let git_dir = git::git(dir, &["rev-parse", "--absolute-git-dir"])?;
+        Ok(Self {
+            _claim: claim,
+            path: Path::new(&git_dir).join(format!("cm-output-{}.json", git::sha256(&bytes))),
+        })
+    }
 
-impl Backup {
     /// The caller has resolved the output's parent directory. Only files that
     /// git add can pick up need to be restored.
     pub(crate) fn save(
+        &self,
         dir: &Path,
         path: &Path,
         before: Option<&fs::Metadata>,
-    ) -> Result<Option<Self>, Error> {
+    ) -> Result<Option<Backup>, Error> {
         let root = dir.canonicalize().map_err(|e| Error::io(dir, e))?;
         let Ok(relative) = path.strip_prefix(root) else {
             return Ok(None);
@@ -47,16 +63,16 @@ impl Backup {
             },
             None => Original::Missing,
         };
-        let backup = Self {
+        let backup = Backup {
             path: relative.to_owned(),
             original,
         };
-        setup::write(&dir.join(RECORD), &backup)?;
+        setup::write(&self.path, &backup)?;
         Ok(Some(backup))
     }
 
-    pub(super) fn read(dir: &Path) -> Result<Option<Self>, Error> {
-        let Some((_, backup)) = setup::read::<Self>(&dir.join(RECORD))? else {
+    pub(super) fn read(&self) -> Result<Option<Backup>, Error> {
+        let Some((_, backup)) = setup::read::<Backup>(&self.path)? else {
             return Ok(None);
         };
         let path = &backup.path;
@@ -75,6 +91,27 @@ impl Backup {
         Ok(Some(backup))
     }
 
+    pub(crate) fn finish(&self, dir: &Path, backup: Backup, changed: bool) -> Result<(), Error> {
+        if changed {
+            backup.restore(dir)?;
+        }
+        fs::remove_file(&self.path).map_err(|e| Error::io(&self.path, e))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Backup {
+    pub(super) path: PathBuf,
+    original: Original,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Original {
+    Missing,
+    File { bytes: Vec<u8>, mode: u32 },
+}
+
+impl Backup {
     /// A retry in another clone restores there, leaving the source untouched.
     pub(super) fn restore(&self, dir: &Path) -> Result<(), Error> {
         let mut path = dir.to_owned();
@@ -116,19 +153,16 @@ impl Backup {
         }
         Ok(())
     }
-
-    pub(crate) fn finish(self, dir: &Path, changed: bool) -> Result<(), Error> {
-        if changed {
-            self.restore(dir)?;
-        }
-        let record = dir.join(RECORD);
-        fs::remove_file(&record).map_err(|e| Error::io(&record, e))
-    }
 }
 
 pub(crate) fn recover(dir: &Path) -> Result<(), Error> {
-    if let Some(backup) = Backup::read(dir)? {
-        backup.finish(dir, true)?;
+    let claim = dir.join(super::CLAIM);
+    if !claim.try_exists().map_err(|e| Error::io(&claim, e))? {
+        return Ok(());
+    }
+    let record = Record::lock(dir)?;
+    if let Some(backup) = record.read()? {
+        record.finish(dir, backup, true)?;
     }
     Ok(())
 }

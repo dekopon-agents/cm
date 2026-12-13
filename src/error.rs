@@ -83,6 +83,7 @@ pub enum Error {
     },
     DirectSetup(Vec<Error>),
     WorktreeNeedsDirect,
+    WorkerRunning(PathBuf),
     /// The destination's main does not grant direct commits for the work card.
     DirectGrant {
         repository: String,
@@ -150,6 +151,7 @@ impl Error {
             | Self::WorkerStartHeld { .. }
             | Self::DirectPull { .. }
             | Self::DirectSetup(_)
+            | Self::WorkerRunning(_)
             | Self::WorktreeNeedsDirect
             | Self::DirectGrant { .. }
             | Self::CloneSetup { .. }
@@ -240,6 +242,7 @@ impl fmt::Display for Error {
                     .collect::<Vec<_>>()
                     .join(". "),
             ),
+            Self::WorkerRunning(path) => write!(f, "a worker is still using {}", path.display()),
             Self::WorktreeNeedsDirect => f.write_str(
                 "this launch has a branch checkout, but this request requires direct commits",
             ),

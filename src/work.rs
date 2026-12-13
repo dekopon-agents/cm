@@ -1184,6 +1184,10 @@ async fn take(
                     });
                     (error, report)
                 }
+                // A replay must leave reporting to the live worker.
+                Preparation::Setup(error @ Error::WorkerRunning(_)) if already_laid => {
+                    return Err(error);
+                }
                 Preparation::Setup(error) => {
                     setup::publish(status, &Setup::failed(Stage::AfterClaim, &error));
                     let report = Report::setup_release(reason(&error));
@@ -2259,6 +2263,8 @@ async fn report_worker(
 ) -> Result<(), Error> {
     let (ran, usage, outcome) = match ran {
         Ok(ran) => ran,
+        // Two starts can both finish setup before either locks the claim.
+        Err(error @ Error::WorkerRunning(_)) => return Err(error),
         Err(error) => {
             trace.outcome("harness_error");
             let stop = Error::Input(format!("the worker's command did not run: {error}"));

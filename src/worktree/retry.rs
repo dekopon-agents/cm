@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use super::message::Backup;
+use super::message::{Backup, Record};
 use super::{ClaimFile, INDEX_ENTRIES, MergeState, OperationCheck, check_index, check_operations};
 use crate::api::types::{CardKind, Target};
 use crate::error::Error;
@@ -185,12 +185,21 @@ fn capture(dir: &Path, old: &Path, branch: &str, scratch: &Path) -> Result<Snaps
         return Ok(Snapshot::Commits(tip));
     }
 
+    let record = Record::lock(old)?;
     let index = copy_index(&git_dir, scratch)?;
     snapshot.env("GIT_INDEX_FILE", &index);
     let entries = run_bytes(snapshot.clone().args(INDEX_ENTRIES), "ls-files", dir, None)?;
     check_index(old, &entries)?;
     fetch_missing(dir, old, &snapshot, fetch)?;
-    let backup = Backup::read(old)?;
+    // An untracked original ignored only by the old clone must stay there.
+    // Use the same decision for staging, resetting and restoring the path.
+    let mut backup = record.read()?;
+    if let Some(file) = &backup {
+        let path = format!("./{}", file.path.display());
+        if git::holds(old, &["check-ignore", "-q", "--", &path])? {
+            backup = None;
+        }
+    }
     stage(dir, old, &index, backup.as_ref())?;
     // Neither claim files nor an interrupted last message belong in the
     // snapshot, even if the worker had already added them to the old index.
@@ -271,10 +280,7 @@ fn stage(dir: &Path, old: &Path, index: &Path, backup: Option<&Backup>) -> Resul
             ".",
             ":(top,exclude,glob)[.]cm/**",
         ]);
-    if let Some(file) = backup
-        // An explicit exclusion of an ignored file also makes Git refuse add.
-        && !git::holds(old, &["check-ignore", "-q", "--", &format!("./{}", file.path.display())])?
-    {
+    if let Some(file) = backup {
         add.arg(format!(":(top,exclude,literal){}", file.path.display()));
     }
     run(&add, "add", old, None).map(drop)

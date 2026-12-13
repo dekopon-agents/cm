@@ -8,7 +8,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::error::Error;
-use crate::worktree::{RESULT, SCHEMA, message::Backup};
+use crate::worktree::{
+    RESULT, SCHEMA,
+    message::{Backup, Record},
+};
 
 /// Only the first positional argument can be the subcommand. In particular, `exec`
 /// can itself be an option value or a prompt following `--`.
@@ -103,6 +106,7 @@ pub(super) fn prepare<'a>(
 pub(super) struct LastMessage {
     path: PathBuf,
     before: Option<fs::Metadata>,
+    record: Record,
     backup: Option<Backup>,
     _lock: File,
 }
@@ -120,6 +124,7 @@ impl LastMessage {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Ok(None);
         };
+        let record = Record::lock(dir)?;
         // Lock the directory, since the file can be absent or replaced by rename.
         // Hold through collection so another claim cannot supply this one's result.
         fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
@@ -145,10 +150,11 @@ impl LastMessage {
         if before.as_ref().is_some_and(|meta| !meta.is_file()) {
             return Ok(None);
         }
-        let backup = Backup::save(dir, &path, before.as_ref())?;
+        let backup = record.save(dir, &path, before.as_ref())?;
         Ok(Some(Self {
             path,
             before,
+            record,
             backup,
             _lock: lock,
         }))
@@ -162,7 +168,7 @@ impl LastMessage {
             .then(|| fs::read(&self.path).map_err(|e| Error::io(&self.path, e)))
             .transpose();
         if let Some(backup) = self.backup {
-            backup.finish(dir, changed)?;
+            self.record.finish(dir, backup, changed)?;
         }
         message
     }

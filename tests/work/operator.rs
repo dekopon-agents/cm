@@ -874,6 +874,188 @@ exit 1"#,
 }
 
 #[test]
+fn codex_recovery_leaves_a_live_writer_and_its_claim_alone() {
+    live_codex("work");
+}
+
+#[test]
+fn codex_recovery_leaves_a_live_writer_alone_at_checkout() {
+    live_codex("next");
+}
+
+fn live_codex(launch: &str) {
+    let op = Operator::new(false, FILES);
+    tool(
+        &op.path("bin"),
+        "codex",
+        r#"set -eu
+if test -f .cm/written; then touch .cm/ran-again; exit 1; fi
+printf '{"ask":"Live"}' > "$3"
+touch .cm/written
+for i in $(seq 1 300); do test ! -f .cm/finish || exit 0; sleep 0.1; done"#,
+    );
+    let first = work_api(op.claim());
+    let child = op
+        .work(&first)
+        .args(["--launch", "work", "--worktree"])
+        .arg(&op.work)
+        .args(["--", "codex", "exec", "-o", "last.json", "-"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(30, || op.work.join(".cm/written").exists()));
+    let mut claim = op.claim();
+    if launch == "work" {
+        claim["repeated"] = json!(true);
+    } else {
+        claim["claim"] = json!("claim-next");
+        claim["generation"] = json!(2);
+    }
+    let replay = work_api(claim);
+    let out = op
+        .work(&replay)
+        .args(["--launch", launch, "--worktree"])
+        .arg(&op.work)
+        .args(["--", "codex", "exec", "-o", "last.json", "-"])
+        .output()
+        .unwrap();
+    std::fs::write(op.work.join(".cm/finish"), "").unwrap();
+    let live = child.wait_with_output().unwrap();
+    assert!(live.status.success(), "{:?}", text(&live));
+    let sent = first.requests().pop().unwrap();
+    assert!(sent.path.ends_with("/asks"), "{:?}", sent.json());
+    assert_eq!(sent.json()["reason"], "Live");
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("a worker is still using"),
+        "{:?}",
+        text(&out)
+    );
+    if launch == "work" {
+        assert_eq!(replay.requests().len(), 1);
+        assert!(replay.requests()[0].path.ends_with("/claims"));
+    } else {
+        assert!(
+            replay
+                .requests()
+                .last()
+                .unwrap()
+                .path
+                .ends_with("/claim-next/release")
+        );
+    }
+    assert!(!op.work.join(".cm/ran-again").exists());
+    assert!(!op.work.join("last.json").exists());
+}
+
+#[test]
+fn codex_recovery_omits_a_locally_ignored_original_from_a_fresh_clone() {
+    let op = Operator::new(false, FILES);
+    std::fs::write(op.work.join(".git/info/exclude"), "/last.json\n").unwrap();
+    std::fs::write(op.work.join("last.json"), "local only").unwrap();
+    retry_named_output(&op, "last.json", Retry::FreshAfterKill);
+    assert!(!op.path("next/last.json").exists());
+    assert_eq!(
+        sh(&op.path("next"), &["diff", "--name-only", &op.base, "HEAD"]),
+        "src.txt"
+    );
+}
+
+#[test]
+fn codex_recovery_distinguishes_a_named_message_from_a_backup_on_replay() {
+    retry_named_output(
+        &Operator::new(false, FILES),
+        ".cm/codex-output.json",
+        Retry::ReplayAfterKill,
+    );
+}
+
+#[test]
+fn codex_recovery_distinguishes_a_named_message_from_a_backup_in_a_fresh_clone() {
+    retry_named_output(
+        &Operator::new(false, FILES),
+        ".cm/codex-output.json",
+        Retry::FreshAfterAsk,
+    );
+}
+
+enum Retry {
+    ReplayAfterKill,
+    FreshAfterKill,
+    FreshAfterAsk,
+}
+
+fn retry_named_output(op: &Operator, name: &str, retry: Retry) {
+    let fresh = !matches!(retry, Retry::ReplayAfterKill);
+    let ask = matches!(retry, Retry::FreshAfterAsk);
+    forge(op.dir.path(), OPENS_ONE);
+    tool(
+        &op.path("bin"),
+        "codex",
+        r#"set -eu
+if grep -q interrupted src.txt; then
+    printf '{"summary":"Finish"}' > "$3"
+else
+    echo interrupted > src.txt
+    printf '{"ask":"First"}' > "$3"
+    touch .cm/written
+    if test -n "$PAUSE"; then exec sleep 30; fi
+fi"#,
+    );
+    let first = work_api(op.claim());
+    let args = ["--", "codex", "exec", "-o", name, "-"];
+    let mut child = op
+        .work(&first)
+        .args(["--launch", "work", "--worktree"])
+        .arg(&op.work)
+        .args(args)
+        .env("PAUSE", if ask { "" } else { "yes" })
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    if ask {
+        assert!(child.wait().unwrap().success());
+        assert!(first.requests().last().unwrap().path.ends_with("/asks"));
+    } else {
+        assert!(wait_for(30, || op.work.join(".cm/written").exists()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    let mut claim = op.claim();
+    let work = if fresh {
+        claim["claim"] = json!("claim-next");
+        claim["generation"] = json!(2);
+        op.path("next")
+    } else {
+        op.work.clone()
+    };
+    let api = work_api(claim);
+    let mut cmd = op.work(&api);
+    if fresh {
+        cmd.arg("--attempts-in").arg(op.dir.path());
+    }
+    let out = cmd
+        .arg("--launch")
+        .arg(if fresh { "next" } else { "work" })
+        .arg("--worktree")
+        .arg(&work)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = api.requests().pop().unwrap();
+    assert!(sent.path.ends_with("/result"), "{:?}", sent.json());
+    if fresh {
+        assert_eq!(
+            std::fs::read_to_string(op.work.join(name)).unwrap(),
+            r#"{"ask":"First"}"#
+        );
+    }
+}
+
+#[test]
 fn codex_killed_before_collection_restarts_the_same_launch() {
     interrupted_codex("work", false);
 }
