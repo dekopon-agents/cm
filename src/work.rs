@@ -1987,6 +1987,8 @@ pub struct Worker {
     /// Runner settings for manual work. Defaults to the user's cm config or settings.toml beside it.
     #[arg(long)]
     settings: Option<PathBuf>,
+    #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<crate::spend::Kit>>(s))]
+    runner_kit: Option<Box<crate::spend::Kit>>,
     /// The runner's best-effort note for the named work card.
     #[arg(long, hide = true)]
     start_note: Option<String>,
@@ -2098,10 +2100,9 @@ fn plan(
         && loop_worker
         && !worker.command.is_empty()
     {
-        return Ok((
-            WorkerPlan::explicit(dir.clone(), worker.command.clone()),
-            None,
-        ));
+        let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
+        plan.kit = worker.runner_kit.as_deref().cloned();
+        return Ok((plan, None));
     }
     let needs_settings = worker.command.is_empty() || checkout.needs_origin()?;
     let table = worker
@@ -2223,6 +2224,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     }
     let Taken { merge_tip, .. } = taken;
     let file = ClaimFile::held(dir, launch.id())?;
+    let spend = crate::spend::Run::new(&file, plan.kit.clone());
     let lease_until = file.lease_until;
     let kind = file.card_kind;
     let note = worker.start_note.zip(claim.card).filter(|(_, card)| {
@@ -2246,6 +2248,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         &plan.command,
         plan.profile_dir(),
         lease_until,
+        spend,
         &trace,
         launch,
     );

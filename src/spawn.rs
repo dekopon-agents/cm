@@ -3,11 +3,12 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::io::{self, BufRead, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::error::Error;
@@ -159,17 +160,37 @@ impl Spec {
         Ok(())
     }
 
-    pub(crate) fn supervised(&self, shown: &str) -> Result<Supervised, Error> {
+    pub(crate) fn supervised(
+        &self,
+        shown: &str,
+        run: Option<crate::spend::Run>,
+    ) -> Result<Supervised, Error> {
         let (watch, group) =
             Watcher::start().map_err(|cause| tool_error("the process group's watcher", cause))?;
         let mut command = self.command();
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let child = watch
+        let mut recorder = run
+            .as_ref()
+            .map(|run| Recorder::start(run, &mut command))
+            .transpose()?;
+        let result = watch
             .arm(&mut command, group)
-            .and_then(|()| command.spawn())
-            .map_err(|cause| tool_error(shown, cause))?;
+            .and_then(|()| command.spawn());
+        drop(command);
+        let mut child = result.map_err(|cause| {
+            if let Some(recorder) = &mut recorder
+                && let Err(e) = recorder.control.write_all(b"X")
+            {
+                eprintln!("cm work: cancelling spend recorder: {e}");
+            }
+            tool_error(shown, cause)
+        })?;
+        if let Some(recorder) = &mut recorder {
+            child.stdout = recorder.child.stdout.take();
+        }
         Ok(Supervised {
             child,
+            recorder,
             watch,
             group,
         })
@@ -360,7 +381,170 @@ fn reap_before(child: &mut Child, until: Instant) -> io::Result<ExitStatus> {
     }
 }
 
+/// The recorder takes the read end of the harness pipe *before* the harness starts.
+/// It has its own process group. Its stdout feeds the usual cm work output path.
+/// A private socket on fd 2 carries the run description and lifetime in one
+/// direction, cutoff acknowledgements and diagnostics in the other.
+struct Recorder {
+    child: Child,
+    control: UnixStream,
+}
+
+impl Recorder {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "start the independent stdout reader"
+    )]
+    fn start(run: &crate::spend::Run, command: &mut Command) -> Result<Self, Error> {
+        crate::spend::Run::prepare()?;
+        let mut start = || -> io::Result<Self> {
+            let (control, peer) = UnixStream::pair()?;
+            let (read, write) = io::pipe()?;
+            command.stdout(write);
+            let child = Spec::new(std::env::current_exe()?)
+                .arg("record-spend")
+                .command()
+                .arg0("spend-recorder")
+                .process_group(0)
+                .stdin(read)
+                .stdout(Stdio::piped())
+                .stderr(OwnedFd::from(peer))
+                .spawn()?;
+            let mut recorder = Self { child, control };
+            let mut header = serde_json::to_vec(run)?;
+            header.push(b'\n');
+            recorder.control.write_all(&header)?;
+            Ok(recorder)
+        };
+        start().map_err(|cause| tool_error("starting spend recorder", cause))
+    }
+
+    // Make the existing pre-TERM snapshot include bytes still in the first pipe.
+    fn flush(
+        &mut self,
+        stdout: &mut HarnessPipe,
+        output: &mut impl FnMut(HarnessOutput<'_>),
+    ) -> io::Result<()> {
+        self.control.write_all(b"F")?;
+        self.control.set_nonblocking(true)?;
+        let until = Instant::now() + REAP;
+        loop {
+            let mut ack = [0];
+            match self.control.read(&mut ack) {
+                Ok(1) if ack == *b"F" => return Ok(()),
+                Ok(_) => return Err(io::ErrorKind::BrokenPipe.into()),
+                Err(e) if pending(&e) => {}
+                Err(e) => return Err(e),
+            }
+            if Instant::now() >= until {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if stdout.forward(usize::MAX, output) == 0 {
+                std::thread::sleep(TICK);
+            }
+        }
+    }
+
+    fn end(&self) {
+        if let Err(e) = self.control.shutdown(std::net::Shutdown::Write) {
+            eprintln!("cm work: closing spend recorder: {e}");
+        }
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        match reap_before(&mut self.child, Instant::now() + REAP) {
+            Ok(status) => {
+                let mut why = String::new();
+                if let Err(e) = self.control.read_to_string(&mut why) {
+                    eprintln!("cm work: reading spend recorder error: {e}");
+                }
+                if !status.success() || !why.is_empty() {
+                    eprintln!(
+                        "cm work: spend recorder ended with {status}: {}",
+                        why.trim()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("cm work: reaping spend recorder: {e}");
+                if let Err(e) = self.child.kill().and_then(|()| self.child.wait()) {
+                    eprintln!("cm work: stopping spend recorder: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// EOF on the socket means either normal completion or the kernel closing
+/// cm work's files. In both cases drain the pipe even if nobody reads the echo.
+pub(crate) fn relay(
+    drain: Duration,
+    mut observe: impl FnMut(&[u8]),
+) -> Result<Option<(crate::spend::Run, u64)>, Error> {
+    let mut relay = || -> io::Result<_> {
+        let control = UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
+        let mut reader = io::BufReader::new(&control);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let run = serde_json::from_str(&line)?;
+        let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        nonblocking(input.as_fd())?;
+        control.set_nonblocking(true)?;
+        let mut input = HarnessPipe(Some(input));
+        let mut echo = Some(File::from(io::stdout().as_fd().try_clone_to_owned()?));
+        let mut forward = |event: HarnessOutput<'_>| {
+            if let HarnessOutput::Bytes(bytes) = event {
+                observe(bytes);
+                if let Some(out) = &mut echo
+                    && let Err(e) = out.write_all(bytes)
+                {
+                    if e.kind() != io::ErrorKind::BrokenPipe {
+                        eprintln!("cm work: echoing harness output: {e}");
+                    }
+                    echo = None;
+                }
+            }
+        };
+        loop {
+            let mut action = [0];
+            match reader.read(&mut action) {
+                Ok(0) => break,
+                Ok(_) if action == *b"X" => return Ok(None),
+                Ok(_) => {
+                    match input.queued() {
+                        Ok(queued) => input.forward_queued(queued, &mut forward),
+                        Err(e) => eprintln!("cm work: checking recorder input at cutoff: {e}"),
+                    }
+                    if let Err(e) = (&control).write_all(b"F") {
+                        // A dead owner cannot receive diagnostics on this same socket.
+                        if e.kind() != io::ErrorKind::BrokenPipe {
+                            eprintln!("cm work: acknowledging cutoff: {e}");
+                        }
+                        break;
+                    }
+                }
+                Err(e) if pending(&e) => {}
+                Err(e) => {
+                    eprintln!("cm work: reading spend recorder control: {e}");
+                    break;
+                }
+            }
+            if input.forward(usize::MAX, &mut forward) == 0 {
+                std::thread::sleep(HARNESS_TICK);
+            }
+        }
+        // A descendant outside the group can hold stdout past the end of the run.
+        let ended_at = crate::tokens::now();
+        input.drain(Instant::now() + drain, false, &mut forward);
+        Ok(Some((run, ended_at)))
+    };
+    relay().map_err(|cause| tool_error("recording spend", cause))
+}
+
 pub(crate) struct Supervised {
+    recorder: Option<Recorder>,
     child: Child,
     watch: Watcher,
     group: ProcessGroup,
@@ -395,9 +579,15 @@ impl Supervised {
         let Self {
             mut child,
             mut watch,
+            mut recorder,
             group,
         } = self;
-        let mut stdout = HarnessPipe(child.stdout.take());
+        let mut stdout = HarnessPipe(
+            child
+                .stdout
+                .take()
+                .map(|pipe| File::from(OwnedFd::from(pipe))),
+        );
         // The two lease tests can advance to the cutoff once their workers are ready.
         #[cfg(debug_assertions)]
         let trigger = std::env::var_os("CM_TEST_LEASE_CUTOFF").map(PathBuf::from);
@@ -430,6 +620,11 @@ impl Supervised {
             }
         })();
         if matches!(observed, Ok(Ran::Cut { .. })) {
+            if let Some(recorder) = &mut recorder
+                && let Err(e) = recorder.flush(&mut stdout, &mut output)
+            {
+                eprintln!("cm work: flushing worker output at cutoff: {e}");
+            }
             // Include data already written but still buffered in the pipe. TERM
             // can add output immediately, so sample before signalling and freeze
             // the usage after forwarding exactly that many bytes.
@@ -447,14 +642,7 @@ impl Supervised {
                 eprintln!("cm work: {}", CleanupError::SentSignal { signal, cause });
             }
             let grace_end = Instant::now() + GRACE;
-            let mut left = queued;
-            while left > 0 {
-                let count = stdout.forward(left, &mut output);
-                if count == 0 {
-                    break;
-                }
-                left -= count;
-            }
+            stdout.forward_queued(queued, &mut output);
             output(HarnessOutput::Cutoff);
             stdout.drain(grace_end, true, &mut output);
         }
@@ -466,12 +654,15 @@ impl Supervised {
             }
         }
         let reaped = reap_before(&mut child, Instant::now() + REAP);
+        if let Some(recorder) = &recorder {
+            recorder.end();
+        }
         let drain_end = Instant::now() + drain;
+        stdout.drain(drain_end, false, &mut output);
         match observed {
             Ok(ran) => {
                 reaped.map_err(|cause| tool_error(shown, cause))?;
                 cleanup.map_err(|cause| tool_error(shown, cause))?;
-                stdout.drain(drain_end, false, &mut output);
                 Ok((ran, drain_end))
             }
             Err(cause) => {
@@ -484,7 +675,7 @@ impl Supervised {
     }
 }
 
-struct HarnessPipe(Option<ChildStdout>);
+struct HarnessPipe(Option<File>);
 
 impl HarnessPipe {
     #[allow(unsafe_code, reason = "snapshot the stdout pipe at the lease cutoff")]
@@ -498,6 +689,16 @@ impl HarnessPipe {
             return Err(io::Error::last_os_error());
         }
         usize::try_from(bytes).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))
+    }
+
+    fn forward_queued(&mut self, mut left: usize, output: &mut impl FnMut(HarnessOutput<'_>)) {
+        while left > 0 {
+            let count = self.forward(left, output);
+            if count == 0 {
+                break;
+            }
+            left -= count;
+        }
     }
 
     fn forward(&mut self, limit: usize, output: &mut impl FnMut(HarnessOutput<'_>)) -> usize {

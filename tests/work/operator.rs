@@ -141,6 +141,7 @@ test "${{CLAUDE_CONFIG_DIR:-}}" = '{profile}'
         let mut cmd = Command::new(program);
         cmd.current_dir(self.dir.path())
             .env("HOME", self.dir.path())
+            .env("XDG_STATE_HOME", self.tokens.join("state"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("CM_API", &api.url)
             .env("CM_TOKEN_DIR", &self.tokens)
@@ -1848,5 +1849,168 @@ fn manual_retry_cannot_use_a_pending_clone_for_a_different_repository() {
         assert_eq!(seen[4].json()["setup"], true);
         assert!(text(&out).1.contains("o/r maps to"));
         assert!(!op.clone_of(&seen[0]).join(".cm/packet-seen").exists());
+    }
+}
+
+const PRICES: &str = r#"[prices]
+"test-model" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }"#;
+const CODEX: &str = r#"{"type":"turn.completed","usage":{"input_tokens":1000000,"cached_input_tokens":600000,"cache_write_input_tokens":10000,"output_tokens":20000}}"#;
+const CLAUDE: &str = r#"{"type":"result","total_cost_usd":0.8921,"usage":{"input_tokens":1,"cache_creation_input_tokens":5,"cache_read_input_tokens":3,"output_tokens":4}}"#;
+
+fn check_spend(op: &Operator, api: &StandIn, cost: &Value) {
+    let out = op.cmd(api).args(["spend", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for total in [
+        &report["total"],
+        &report["by_model"][0],
+        &report["by_lane"][0],
+        &report["by_card"][0],
+    ] {
+        assert_eq!(total["runs"], 1);
+        assert_eq!(total["unknown"], u64::from(cost.is_null()));
+        assert_eq!(total["cost_usd"], cost.as_f64().unwrap_or(0.));
+    }
+}
+
+#[test]
+fn spend_uses_the_resolved_kit_and_the_last_usage_even_on_failure() {
+    for (claude, priced, line, cost) in [
+        (true, true, CLAUDE, json!(0.8921)),
+        (false, true, CODEX, json!(1.29)),
+        (false, false, CODEX, Value::Null),
+        (false, true, "no usage", Value::Null),
+    ] {
+        let op = Operator::new(false, FILES);
+        if claude {
+            let profile = op.claude();
+            op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+        }
+        if priced {
+            op.settings_prefix(PRICES);
+        }
+        let end = if claude { "kill -KILL $$" } else { "exit 7" };
+        tool(
+            &op.path("bin"),
+            "harness",
+            &format!("echo 'earlier output'; printf '%s' '{line}'; {end}"),
+        );
+        let api = work_api(op.claim());
+        let before = now();
+        let out = op
+            .work(&api)
+            .args(["--launch", "retry", "--worktree"])
+            .arg(&op.work)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let [record]: [Value; 1] = records(&op.tokens).try_into().unwrap();
+        assert_eq!(record["epoch"], "demo");
+        assert_eq!(record["lane"], "lane-a");
+        assert_eq!(record["card"], "card-1");
+        assert_eq!(record["launch"], "retry");
+        assert_eq!(record["model"], "test-model");
+        assert_eq!(record["effort"], "low");
+        assert_eq!(
+            record["harness"],
+            if claude { "claude-print" } else { "codex-exec" }
+        );
+        assert!((before..=now()).contains(&record["ended_at"].as_u64().unwrap()));
+        assert_eq!(record["cost_usd"], cost, "{record}");
+        check_spend(&op, &api, &cost);
+        let body = results(&api)[0].json();
+        if claude {
+            assert_eq!(
+                record["usage"],
+                json!({"input_tokens":1,"cached_input_tokens":3,"cache_write_input_tokens":5,"output_tokens":4})
+            );
+            assert_eq!(
+                body["usage"],
+                json!({"input_tokens":9,"cached_input_tokens":3,"output_tokens":4})
+            );
+        } else if line == CODEX {
+            assert_eq!(
+                record["usage"],
+                serde_json::from_str::<Value>(line).unwrap()["usage"]
+            );
+            assert_eq!(
+                body["usage"],
+                json!({"input_tokens":1000000,"cached_input_tokens":600000,"output_tokens":20000})
+            );
+        } else {
+            assert!(record["usage"].is_null());
+        }
+    }
+}
+
+#[test]
+fn spend_survives_sigkill_of_work_before_or_immediately_after_usage() {
+    use std::os::unix::process::ExitStatusExt;
+    for (line, cost) in [("", Value::Null), (CODEX, json!(1.29))] {
+        let op = Operator::new(false, FILES);
+        op.settings_prefix(PRICES);
+        let api = work_api(op.claim());
+        tool(
+            &op.path("bin"),
+            "harness",
+            &format!(
+                r#"printf '%s' '{line}'
+kill -KILL "$PPID"
+sleep 30"#
+            ),
+        );
+        let out = op
+            .work(&api)
+            .arg("--worktree")
+            .arg(&op.work)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGKILL), "{:?}", text(&out));
+        assert_eq!(api.requests().len(), 2, "only start and claim");
+        assert!(wait_for(5, || !records(&op.tokens).is_empty()));
+        let [record]: [Value; 1] = records(&op.tokens).try_into().unwrap();
+        assert_eq!(record["model"], "test-model");
+        assert_eq!(record["cost_usd"], cost, "{record}");
+        check_spend(&op, &api, &cost);
+        assert_eq!(record["usage"].is_null(), line.is_empty());
+        assert_eq!(record["launch"], api.requests()[0].json()["launch"]);
+    }
+}
+
+#[test]
+fn spend_rejects_all_negative_and_nonfinite_rates_before_starting() {
+    let op = Operator::new(false, FILES);
+    op.settings_prefix(
+        &PRICES
+            .replace("input = 2", "input = -2")
+            .replace("output = 8", "output = nan"),
+    );
+    let api = work_api(op.claim());
+    let out = op.work(&api).output().unwrap();
+    let why = text(&out).1;
+    assert!(!out.status.success());
+    for key in ["input", "output"] {
+        assert!(why.contains(&format!("prices.test-model.{key}")), "{why}");
+    }
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn spend_never_borrows_the_kit_for_a_handwritten_command() {
+    let op = Operator::new(false, FILES);
+    op.settings_prefix(PRICES);
+    let api = work_api(op.claim());
+    let out = op
+        .work(&api)
+        .args(["--launch", "retry", "--worktree"])
+        .arg(&op.work)
+        .args(["--", "sh", "-c", &format!("echo '{CODEX}'")])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let [record]: [Value; 1] = records(&op.tokens).try_into().unwrap();
+    assert_eq!(record["usage"]["input_tokens"], 1_000_000);
+    for field in ["harness", "model", "effort", "cost_usd"] {
+        assert_eq!(record.get(field), Some(&Value::Null), "{field}: {record}");
     }
 }

@@ -112,6 +112,7 @@ wait
             .args(template.get_args())
             .env("CM_API", &api.url)
             .env("CM_TOKEN_DIR", &tokens)
+            .env("XDG_STATE_HOME", tokens.join("state"))
             .args(["sh", "-c", &script])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -144,7 +145,7 @@ fn running_group(pid: &Path) -> String {
 
 fn watcher_of(owner: u32, group: &str) -> String {
     let out = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,pgid="])
+        .args(["-axo", "pid=,ppid=,pgid=,comm="])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -153,7 +154,11 @@ fn watcher_of(owner: u32, group: &str) -> String {
     let mut watchers = stdout.lines().filter_map(|line| {
         let mut fields = line.split_whitespace();
         let (pid, parent, pgid) = (fields.next()?, fields.next()?, fields.next()?);
-        (parent == owner && pid == pgid && pgid != group).then_some(pid)
+        (parent == owner
+            && pid == pgid
+            && pgid != group
+            && Path::new(fields.next()?).file_name()? == "sh")
+            .then_some(pid)
     });
     let watcher = watchers
         .next()

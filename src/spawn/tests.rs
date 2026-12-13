@@ -417,7 +417,7 @@ fn a_signal_exit_is_still_an_exit() {
 
 #[test]
 fn a_visible_harness_exit_wins_at_an_expired_cutoff() {
-    let supervised = shell("exit 37").supervised("fixture shell").unwrap();
+    let supervised = shell("exit 37").supervised("fixture shell", None).unwrap();
     let began = Instant::now();
     while peek(&supervised.child).unwrap().is_none() {
         assert!(began.elapsed() < Duration::from_secs(5));
@@ -435,7 +435,7 @@ fn a_cutoff_marks_the_bytes_already_queued_before_term() {
     let supervised =
         shell("trap 'printf after; exit 0' TERM; printf before; touch ready; sleep 30 & wait")
             .current_dir(tree.path())
-            .supervised("fixture shell")
+            .supervised("fixture shell", None)
             .unwrap();
     let began = Instant::now();
     while !tree.path().join("ready").exists() {
@@ -474,7 +474,7 @@ fn a_stopped_watcher_cannot_block_shutdown() {
     let tree = Tree::new();
     let supervised = shell("trap '' TERM; sleep 30 & echo $! > grandchild; touch ready; wait")
         .current_dir(tree.path())
-        .supervised("fixture shell")
+        .supervised("fixture shell", None)
         .unwrap();
     let watcher = supervised.watch.child.id().to_string();
     let began = Instant::now();

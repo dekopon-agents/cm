@@ -78,6 +78,15 @@ fn scene(dir: &Path, lane: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, S
     (work, tokens, base)
 }
 
+fn records(tokens: &Path) -> Vec<Value> {
+    std::fs::read_dir(tokens.join("state/cm/spend"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .map(|path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
+        .collect()
+}
+
 const FILES: &[(&str, &str)] = &[(".gitignore", "/target/\n"), ("src.txt", "a\n")];
 
 #[test]
@@ -212,6 +221,7 @@ fn cm_work(
     command
         .env("CM_API", url)
         .env("CM_TOKEN_DIR", tokens)
+        .env("XDG_STATE_HOME", tokens.join("state"))
         .env("XDG_CONFIG_HOME", tokens.join("operator-config"))
         .args(["--epoch", "demo", "work", "--lane", lane])
         .args(["--launch", "launch-1", "--card", "card-1", "--worktree"])
@@ -247,6 +257,7 @@ fn resend(url: &str, tokens: &Path, work: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cm"))
         .env("CM_API", url)
         .env("CM_TOKEN_DIR", tokens)
+        .env("XDG_STATE_HOME", tokens.join("state"))
         .env("CM_PATIENCE_SECONDS", "2")
         .args(["work", "--resend", "--worktree"])
         .arg(work)
@@ -1226,6 +1237,7 @@ fn a_report_that_never_gets_an_answer_is_kept_and_resent() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].path, "/v1/epochs/demo/claims/claim-1/result");
     assert_eq!(seen[0].json(), lost);
+    assert_eq!(records(&tokens).len(), 1, "resend starts no harness");
     assert!(!work.join(".cm/unsent.json").exists());
 }
 
@@ -2185,6 +2197,15 @@ fn usage_is_the_last_usage_line_this_run_printed() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].json()["usage"]["output_tokens"], 7);
     assert!(sent[1].json().get("usage").is_none(), "{}", sent[1].json());
+    let records = records(&tokens);
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|r| r["launch"] == "launch-1" && r["model"].is_null() && r["cost_usd"].is_null())
+    );
+    assert!(records.iter().any(|r| r["usage"].is_null()));
+    assert!(records.iter().any(|r| r["usage"]["output_tokens"] == 7));
     // DISK-c-1: a usage line, more output than the limit lets a file hold, then another.
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
@@ -2750,6 +2771,7 @@ printf '{{"verdict":"fix","findings":[{{"row":"r1","text":"later"}}],"blocked":n
         .env("CM_API", &second.url)
         .env("CM_TOKEN_DIR", &tokens)
         .env("XDG_CONFIG_HOME", dir.path())
+        .env("XDG_STATE_HOME", tokens.join("state"))
         .args(["--epoch", "demo", "work", "--lane", "review"])
         .args(["--launch", "launch-2", "--card", "card-1", "--worktree"])
         .arg(&work)
@@ -3063,4 +3085,137 @@ fn an_answer_with_a_word_written_as_an_object_is_no_answer() {
         );
         assert!(work.join(".cm/unsent.json").exists(), "{row}");
     }
+}
+
+#[test]
+fn spend_reads_all_epochs_offline_and_ranks_each_breakdown() {
+    let home = tempfile::tempdir().unwrap();
+    let spend = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cm"))
+            .env("HOME", home.path())
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("CM_API")
+            .arg("spend")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let report = || {
+        let out = spend(&["--json"]);
+        assert!(out.status.success(), "{:?}", text(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(
+        report()["total"],
+        json!({"runs":0,"unknown":0,"cost_usd":0.0})
+    );
+    let dir = home.path().join(".local/state/cm/spend");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (at, epoch, lane, model, cost) in [
+        (10, "demo", "a", Some("one"), Some(0.25)),
+        (11, "other", "b", Some("two"), Some(2.5)),
+        (12, "other", "a", Some("two"), Some(0.5)),
+        (13, "demo", "A", None, None),
+        (14, "other", "b", Some("one"), None),
+    ] {
+        let record = json!({"epoch":epoch,"card":"item","lane":lane,"launch":"repeated",
+            "harness":null,"model":model,"effort":null,"ended_at":at,"cost_usd":cost,
+            "usage":cost.map(|_| json!({"input_tokens":1,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":1}))});
+        std::fs::write(dir.join(format!("{at}.json")), record.to_string()).unwrap();
+    }
+    std::fs::write(dir.join("unfinished.part-123"), "{").unwrap();
+    let data = report();
+    assert_eq!(data["since"], 10);
+    assert_eq!(data["total"], json!({"cost_usd":3.25,"runs":5,"unknown":2}));
+    let row = |name: Option<&str>, cost: f64, runs: u64, unknown: u64| {
+        json!({
+            "name":name, "runs":runs, "cost_usd":cost, "unknown":unknown
+        })
+    };
+    assert_eq!(
+        data["by_model"],
+        json!([
+            row(Some("two"), 3., 2, 0),
+            row(Some("one"), 0.25, 2, 1),
+            row(None, 0., 1, 1)
+        ])
+    );
+    assert_eq!(
+        data["by_lane"],
+        json!([row(Some("b"), 2.5, 2, 1), row(Some("a"), 0.75, 3, 1)])
+    );
+    assert_eq!(
+        data["by_card"],
+        json!([
+            row(Some("other/item"), 3., 3, 1),
+            row(Some("demo/item"), 0.25, 2, 1)
+        ])
+    );
+    let plain = text(&spend(&[])).0;
+    let mut rest = plain.as_str();
+    for part in [
+        "Total  $3.25  5 runs  2 unknown",
+        "Since 10",
+        "By model",
+        "two  $3.00",
+        "one  $0.25",
+        "(unknown)  $0.00",
+        "By lane",
+        "b  $2.50",
+        "a  $0.75",
+        "By card",
+        "other/item  $3.00",
+        "demo/item  $0.25",
+    ] {
+        rest = rest
+            .split_once(part)
+            .unwrap_or_else(|| panic!("{part} missing in {plain}"))
+            .1;
+    }
+    std::fs::write(dir.join("broken.json"), "{").unwrap();
+    let out = spend(&["--json"]);
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("broken.json"));
+    let help = text(&spend(&["--help"])).0;
+    for part in [
+        "$XDG_STATE_HOME/cm/spend",
+        "~/.local/state/cm/spend",
+        "[prices]",
+        "cached_input",
+        "cache_write",
+        "output",
+    ] {
+        assert!(help.contains(part), "{help}");
+    }
+}
+
+#[test]
+fn spend_does_not_count_a_command_that_never_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let out = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+        .arg(work.join("missing-harness"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("did not run"));
+    assert!(results(&api)[0].path.ends_with("/release"));
+    assert!(records(&tokens).is_empty());
+}
+
+#[test]
+fn spend_recreates_the_directory_if_rotated_during_a_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let script = r#"
+mv "$XDG_STATE_HOME/cm/spend" "$XDG_STATE_HOME/cm/old" || exit 2
+echo '{"total_cost_usd":1.5,"usage":{"input_tokens":1,"cache_read_input_tokens":2,"cache_creation_input_tokens":3,"output_tokens":4}}'
+echo '{"total_cost_usd":10}'"#;
+    let out = run((&api.url, &tokens), &work, "lane-a", &[], script, &[], None);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let [record]: [Value; 1] = records(&tokens).try_into().unwrap();
+    assert_eq!(record["cost_usd"], 1.5);
+    assert!(record["model"].is_null());
 }

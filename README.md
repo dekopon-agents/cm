@@ -1,6 +1,6 @@
 # cm
 
-`cm` is the command line of the cm API: every command is one call on a client generated at build
+`cm` is the command line of the cm API. It makes API calls through a client generated at build
 time from the API's OpenAPI document, vendored as [`openapi/cm-api.json`](openapi/cm-api.json), so
 a route the two sides disagree on does not compile, and an answer with a key the document does not
 give is an error naming it. `cm --help` lists the commands. The API's address is `CM_API`; tokens
@@ -72,7 +72,7 @@ on the origin's `main` grants direct commits for the claim's target repository.
 ceiling = 6
 
 [harnesses]
-codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
+codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
 
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
@@ -186,6 +186,34 @@ The runner registers its log directories under `$XDG_STATE_HOME/cm` (default
 counting unclaimed starts for the watchdog. At ten consecutive failures, the loop saves an
 alert that `cm board` shows on the runner host, including failures before a claim. When the
 API has the history, the board also shows each lane's total setup releases.
+
+### Local spend
+
+`cm spend` totals known list prices in US dollars since the first local record across
+all epochs. It lists models, lanes and cards (epoch/card) in descending order of cost.
+Each total includes the run count and the number with unknown cost. `cm spend --json`
+returns the same breakdowns with unrounded dollar amounts. Neither form needs the API.
+
+Each harness execution writes one JSON file under `$XDG_STATE_HOME/cm/spend`
+(default `~/.local/state/cm/spend`). A retry that runs the harness again has its own
+file. Resending a report adds none. Each record names the epoch, card, lane, launch,
+harness, model and effort, with the end time in Unix seconds, usage and `cost_usd`.
+An explicit command has no known kit. Missing values are `null`. A separate process
+reads the last complete usage line even if `cm work` is killed.
+
+Claude supplies `total_cost_usd` alongside usage. Codex needs `exec --json` and a
+`[prices]` entry in the runner's `settings.toml` for the exact model name. For example,
+these illustrative rates are dollars per million tokens.
+
+```toml
+[prices]
+"example-model" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
+```
+
+The record keeps each harness's input count as printed. Codex includes cache hits in
+input, so cm subtracts those before applying the input rate. Cache hits, cache writes
+and output each use their own rate. Claude reports uncached input separately. Without
+usage or a price the cost stays unknown. Changing prices affects future launches only.
 
 ### Traces
 

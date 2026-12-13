@@ -12,6 +12,7 @@ use crate::api::types::{CardKind, FindingBody, RemedyWord, Usage, VerdictWord};
 use crate::error::Error;
 pub(crate) use crate::spawn::Ran;
 use crate::spawn::{HarnessOutput, Spec};
+use crate::spend::{Counts, Meter, Run};
 use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT, SCHEMA};
 
@@ -38,6 +39,7 @@ pub fn ran(
     command: &[String],
     profile: Option<&Path>,
     lease_until: Option<u64>,
+    spend: Run,
     trace: &Span,
     launch: Launch<'_>,
 ) -> Result<(Ran, Option<Usage>), Error> {
@@ -74,7 +76,7 @@ pub fn ran(
             trace.harness_child(&mut command, args, launch);
         }
     }
-    let mut child = command.current_dir(dir).supervised(program)?;
+    let mut child = command.current_dir(dir).supervised(program, Some(spend))?;
     if let Some(mut stdin) = child.take_stdin() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&packet);
@@ -95,51 +97,71 @@ pub fn ran(
             }
         }
     });
-    let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
+    let mut lines = Lines::default();
+    let mut cut = false;
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let (ran, drain_end) = child.wait(program, cutoff, DRAIN, |event| match event {
-        HarnessOutput::Cutoff => {
-            last = usage(&line).or(last.take());
-            cut = true;
-        }
+        HarnessOutput::Cutoff => cut = true,
         HarnessOutput::Bytes(bytes) => {
             if let Err(cause) = pass.send(bytes.to_vec()) {
                 eprintln!("cm work: passing on the worker's stdout: {cause}");
             }
-            if cut {
-                return;
-            }
-            for part in bytes.split_inclusive(|b| *b == b'\n') {
-                let needed = line.len() + part.len();
-                long |= needed > LINE;
-                if long {
-                    line.clear();
-                } else {
-                    if needed > line.capacity() {
-                        let capacity = needed.max(2 * line.capacity()).min(LINE);
-                        line.reserve_exact(capacity - line.len());
-                    }
-                    line.extend_from_slice(part);
-                }
-                if part.ends_with(b"\n") {
-                    last = usage(&line).or(last.take());
-                    line.clear();
-                    long = false;
-                }
+            if !cut {
+                lines.push(bytes);
             }
         }
     })?;
-    if !cut {
-        last = usage(&line).or(last);
-    }
     drop(pass);
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
     let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
-    Ok((ran, last))
+    Ok((ran, lines.last().and_then(|meter| meter.api())))
 }
 
-/// A line's usage, with Claude's uncached input and both cache counts added together.
-fn usage(line: &[u8]) -> Option<Usage> {
+pub(crate) fn record() -> Result<(), Error> {
+    let mut lines = Lines::default();
+    let run = crate::spawn::relay(DRAIN, |bytes| lines.push(bytes))?;
+    if let Some((run, ended_at)) = run {
+        run.finish(ended_at, lines.last())?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Lines {
+    line: Vec<u8>,
+    long: bool,
+    last: Option<Meter>,
+}
+
+impl Lines {
+    fn push(&mut self, bytes: &[u8]) {
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            let needed = self.line.len() + part.len();
+            self.long |= needed > LINE;
+            if self.long {
+                self.line.clear();
+            } else {
+                if needed > self.line.capacity() {
+                    let capacity = needed.max(2 * self.line.capacity()).min(LINE);
+                    self.line.reserve_exact(capacity - self.line.len());
+                }
+                self.line.extend_from_slice(part);
+            }
+            if part.ends_with(b"\n") {
+                self.last = usage(&self.line).or(self.last.take());
+                self.line.clear();
+                self.long = false;
+            }
+        }
+    }
+
+    fn last(self) -> Option<Meter> {
+        usage(&self.line).or(self.last)
+    }
+}
+
+/// Keep each harness's input convention and the cost on the same line as the counts.
+fn usage(line: &[u8]) -> Option<Meter> {
     #[derive(Deserialize)]
     struct Line<T> {
         #[serde(
@@ -147,13 +169,7 @@ fn usage(line: &[u8]) -> Option<Usage> {
             bound(deserialize = "T: Deserialize<'de>")
         )]
         usage: T,
-    }
-
-    #[derive(Deserialize)]
-    struct CodexCounts {
-        input_tokens: u64,
-        cached_input_tokens: u64,
-        output_tokens: u64,
+        total_cost_usd: Option<serde_json::Value>,
     }
 
     #[derive(Deserialize)]
@@ -164,30 +180,33 @@ fn usage(line: &[u8]) -> Option<Usage> {
         output_tokens: u64,
     }
 
-    fn counts<'de, T: Deserialize<'de>>(line: &'de str) -> serde_json::Result<T> {
+    fn counts<'de, T: Deserialize<'de>>(line: &'de str) -> serde_json::Result<Line<T>> {
         let mut json = serde_json::Deserializer::from_str(line);
-        let Line { usage } = object(&mut json)?;
+        let result = object(&mut json)?;
         json.end()?;
-        Ok(usage)
+        Ok(result)
     }
 
     let line = std::str::from_utf8(line).ok()?;
-    if let Ok(usage) = counts::<CodexCounts>(line) {
-        return Some(Usage {
-            input_tokens: usage.input_tokens,
-            cached_input_tokens: usage.cached_input_tokens,
-            output_tokens: usage.output_tokens,
-        });
+    if let Ok(line) = counts::<Counts>(line) {
+        return Some(Meter::Codex(line.usage));
     }
-    let usage = counts::<ClaudeCounts>(line).ok()?;
-    Some(Usage {
-        input_tokens: usage
-            .input_tokens
-            .checked_add(usage.cache_creation_input_tokens)?
-            .checked_add(usage.cache_read_input_tokens)?,
-        cached_input_tokens: usage.cache_read_input_tokens,
-        output_tokens: usage.output_tokens,
-    })
+    let Line {
+        usage,
+        total_cost_usd,
+    } = counts::<ClaudeCounts>(line).ok()?;
+    let cost = total_cost_usd.and_then(|v| v.as_f64()).filter(|v| *v >= 0.);
+    let meter = Meter::Claude(
+        Counts {
+            input_tokens: usage.input_tokens,
+            cached_input_tokens: usage.cache_read_input_tokens,
+            cache_write_input_tokens: usage.cache_creation_input_tokens,
+            output_tokens: usage.output_tokens,
+        },
+        cost,
+    );
+    meter.api()?;
+    Some(meter)
 }
 
 /// Require an object before decoding a struct. Serde also accepts positional arrays by
@@ -221,7 +240,9 @@ mod tests {
         let codex = br#"{"type":"turn.completed","usage":{"input_tokens":21,"cached_input_tokens":8,"output_tokens":4,"reasoning_output_tokens":1}}"#;
         let claude = br#"{"type":"result","usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":8,"output_tokens":4,"service_tier":"standard"},"result":"Done"}"#;
         for (harness, line) in [("codex", &codex[..]), ("claude", &claude[..])] {
-            let counts = usage(line).unwrap_or_else(|| panic!("no usage for {harness}"));
+            let counts = usage(line)
+                .and_then(|m| m.api())
+                .unwrap_or_else(|| panic!("no usage for {harness}"));
             assert_eq!(counts.input_tokens, 21, "{harness}");
             assert_eq!(counts.cached_input_tokens, 8, "{harness}");
             assert_eq!(counts.output_tokens, 4, "{harness}");
@@ -263,7 +284,9 @@ mod tests {
                 "cache_creation_input_tokens": created, "cache_read_input_tokens": read,
                 "output_tokens": 0}});
             assert_eq!(
-                usage(line.to_string().as_bytes()).map(|u| u.input_tokens),
+                usage(line.to_string().as_bytes())
+                    .and_then(|m| m.api())
+                    .map(|u| u.input_tokens),
                 expected
             );
         }
