@@ -67,6 +67,7 @@ pub enum Error {
     },
     UnknownWorkerLane(Id),
     WorkerCommandNeedsLaunch,
+    MergeNeedsLoop,
     WorkerWithoutKit(Id),
     WorkerSettings {
         lane: Id,
@@ -143,6 +144,7 @@ impl Error {
             | Self::LaneHead { .. }
             | Self::UnknownWorkerLane(_)
             | Self::WorkerCommandNeedsLaunch
+            | Self::MergeNeedsLoop
             | Self::WorkerWithoutKit(_)
             | Self::WorkerSettings { .. }
             | Self::WorkerStartHeld { .. }
@@ -208,6 +210,9 @@ impl fmt::Display for Error {
             Self::UnknownWorkerLane(lane) => write!(f, "no row for lane {lane} in the lane table"),
             Self::WorkerCommandNeedsLaunch => {
                 f.write_str("a given command needs --launch <id> for a recorded launch")
+            }
+            Self::MergeNeedsLoop => {
+                f.write_str("only `cm run --loop` starts merge work and submits its result")
             }
             Self::WorkerWithoutKit(lane) => write!(
                 f,

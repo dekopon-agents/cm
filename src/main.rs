@@ -111,7 +111,9 @@ enum Command {
     /// cm wraps Git for the card, so run this rather than committing, rebasing and pushing by
     /// hand. In a worktree it commits what you left. On a direct card it rebases onto origin's
     /// main and pushes, and pushes again only when Git refuses because main moved. On a
-    /// pull-request card it pushes the branch and opens the pull request. After a direct push:
+    /// pull-request card it pushes the branch and opens the pull request. Only `cm run --loop`
+    /// starts merge work and keeps the starting branch tip through submission.
+    /// After a direct push:
     /// when cm cannot tell whether it landed, or after it the API gives no answer, refuses the
     /// token or asks for a newer cm, it stops, leaves HEAD where it is and prints, as its last
     /// line, the one `cm submit ... --commit <sha>` that finishes; a report that gets no answer
@@ -136,7 +138,9 @@ enum Command {
     /// what it left in .cm/result.json as `submit`, `verdict`, `bug-result`, `ask` or `release`
     /// would. A command that fails, leaves no result, or still runs with ten minutes of the lease
     /// left gives the claim back; so do a command that cannot start and any stop of cm's own Git
-    /// before the report, with what stopped it. A report that gets no answer, or is refused for
+    /// before the report, with what stopped it. Only `cm run --loop` starts merge work
+    /// in a fresh clone and submits its resolution to the existing pull request.
+    /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
     /// Write a child card under a bug or carding card's claim (work token).

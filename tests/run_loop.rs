@@ -5,6 +5,8 @@
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
+#[path = "run_loop/merge.rs"]
+mod merge;
 #[path = "run_loop/recovery.rs"]
 mod recovery;
 #[path = "run_loop/repositories.rs"]

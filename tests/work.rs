@@ -78,6 +78,112 @@ fn scene(dir: &Path, lane: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, S
 
 const FILES: &[(&str, &str)] = &[(".gitignore", "/target/\n"), ("src.txt", "a\n")];
 
+#[test]
+fn manual_merge_work_claim_and_submit_are_refused_before_contacting_the_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "merge", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let tree = work.to_str().unwrap();
+    for args in [
+        vec!["work", "--lane", "merge"],
+        vec![
+            "work",
+            "--lane",
+            "MERGE",
+            "--card",
+            "card-1",
+            "--worktree",
+            tree,
+        ],
+        vec![
+            "work",
+            "--lane",
+            "merge",
+            "--launch",
+            "launch-1",
+            "--worktree",
+            tree,
+            "--",
+            "true",
+        ],
+        vec!["claim", "--lane", "merge"],
+        vec![
+            "claim",
+            "--lane",
+            "merge",
+            "--card",
+            "card-1",
+            "--launch",
+            "launch-1",
+            "--worktree",
+            tree,
+        ],
+        vec![
+            "submit", "--lane", "merge", "--claim", "claim-1", "--commit", &base,
+        ],
+    ] {
+        let out = cm(
+            &api.url,
+            &tokens,
+            &[&["--epoch", "demo"][..], &args].concat(),
+        );
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            text(&out)
+                .1
+                .contains("only `cm run --loop` starts merge work"),
+            "{args:?} {:?}",
+            text(&out)
+        );
+        assert!(api.requests().is_empty());
+        assert!(!work.join(".cm/claim.json").exists());
+    }
+}
+
+#[test]
+fn only_ship_gates_offer_and_report_conflict() {
+    for kind in ["ship", "review", "preflight"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "ship", FILES);
+        let api = api(reply(kind, "claim-1", &base, FAR), |req, _| {
+            req.path
+                .ends_with("/result")
+                .then(|| (200, receipt("judged")))
+        });
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "ship",
+            &[],
+            r#"printf '{"verdict":"conflict","findings":[]}' > .cm/result.json"#,
+            &[],
+            None,
+        );
+        let schema: Value =
+            serde_json::from_slice(&std::fs::read(work.join(".cm/result.schema.json")).unwrap())
+                .unwrap();
+        let words = &schema["properties"]["verdict"]["enum"];
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1);
+        if kind == "ship" {
+            assert!(out.status.success(), "{:?}", text(&out));
+            assert_eq!(words, &json!(["accept", "fix", "conflict"]));
+            assert!(sent[0].path.ends_with("/result"));
+            assert_eq!(sent[0].json()["verdict"], "conflict");
+        } else {
+            assert!(!out.status.success(), "{:?}", text(&out));
+            assert_eq!(words, &json!(["accept", "fix"]));
+            assert!(sent[0].path.ends_with("/release"));
+            assert!(
+                sent[0].json()["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only a ship claim")
+            );
+        }
+    }
+}
+
 fn direct_scene(dir: &Path, lane: &str) -> (PathBuf, PathBuf, String) {
     scene(dir, lane, &[FILES, &[DIRECT_GRANT]].concat())
 }
