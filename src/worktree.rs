@@ -220,11 +220,12 @@ pub fn ready(dir: &Path, reap: &[String]) -> Result<(), Error> {
     reap.iter().try_for_each(|path| reapable(dir, path))
 }
 
+const INDEX_ENTRIES: [&str; 3] = ["ls-files", "-v", "-z"];
+
 /// Refuse unresolved conflicts and tracked files on disk whose index entries tell Git
 /// to skip them (assume-unchanged or skip-worktree), since `status` and `add` would miss
 /// an edit. A skipped file absent from disk belongs to a sparse checkout.
-fn check_index(dir: &Path) -> Result<(), Error> {
-    let entries = crate::git::bytes(dir, &["ls-files", "-v", "-z"])?;
+fn check_index(dir: &Path, entries: &[u8]) -> Result<(), Error> {
     let tagged: Vec<(&[u8], &OsStr)> = entries
         .split(|b| *b == 0)
         .filter_map(|e| {
@@ -260,7 +261,7 @@ fn check_index(dir: &Path) -> Result<(), Error> {
 }
 
 fn dirty(dir: &Path) -> Result<bool, Error> {
-    check_index(dir)?;
+    check_index(dir, &crate::git::bytes(dir, &INDEX_ENTRIES)?)?;
     let status = ["status", "--porcelain", "-z", "--untracked-files=all"];
     Ok(!crate::git::bytes(dir, &status)?.is_empty())
 }

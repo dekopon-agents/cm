@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use super::{ClaimFile, check_index, no_operation};
+use super::{ClaimFile, INDEX_ENTRIES, check_index, no_operation};
 use crate::api::types::{CardKind, Target};
 use crate::error::Error;
 use crate::git::{self, Oid};
@@ -167,9 +167,13 @@ fn capture(dir: &Path, old: &Path, branch: &str, scratch: &Path) -> Result<Snaps
         return Ok(Snapshot::Commits(tip));
     }
     no_operation(old)?;
-    check_index(old)?;
 
-    snapshot.env("GIT_INDEX_FILE", stage(dir, old, scratch)?);
+    let index = copy_index(&git_dir, scratch)?;
+    snapshot.env("GIT_INDEX_FILE", &index);
+    let entries = run_bytes(snapshot.clone().args(INDEX_ENTRIES), "ls-files", dir, None)?;
+    check_index(old, &entries)?;
+    fetch_missing(dir, old, &snapshot, fetch)?;
+    stage(dir, old, &index)?;
     // The copied index can already contain force-added claim files.
     run(
         snapshot
@@ -179,7 +183,6 @@ fn capture(dir: &Path, old: &Path, branch: &str, scratch: &Path) -> Result<Snaps
         dir,
         None,
     )?;
-    fetch_missing(dir, old, &snapshot, fetch)?;
     let tree = run(snapshot.arg("write-tree"), "write-tree", dir, None)?;
     let tree = Oid::parse(tree.trim_end()).map_err(Error::Input)?;
     Ok(Snapshot::Tree { tip, tree })
@@ -189,11 +192,26 @@ fn checkout(dir: &Path, branch: &str, tip: &Oid) -> Result<(), Error> {
     git::git(dir, &["checkout", "--quiet", "-B", branch, tip.as_str()]).map(drop)
 }
 
-/// Only `add` reads working files. It uses the old clone's ignore rules, but
-/// writes both the index and the objects into the new clone.
-fn stage(dir: &Path, old: &Path, scratch: &Path) -> Result<PathBuf, Error> {
+fn copy_index(git_dir: &Path, scratch: &Path) -> Result<PathBuf, Error> {
+    // Even reading a split index refreshes its shared file. Let Git find
+    // the base beside the private index, including for the ls-files check.
+    for entry in fs::read_dir(git_dir).map_err(|e| Error::io(git_dir, e))? {
+        let entry = entry.map_err(|e| Error::io(git_dir, e))?;
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().starts_with(b"sharedindex.") {
+            continue;
+        }
+        let path = entry.path();
+        if entry
+            .file_type()
+            .map_err(|e| Error::io(&path, e))?
+            .is_file()
+        {
+            fs::copy(&path, scratch.join(name)).map_err(|e| Error::io(&path, e))?;
+        }
+    }
     let index = scratch.join("index");
-    let source_index = old.join(".git/index");
+    let source_index = git_dir.join("index");
     let mut source = File::open(&source_index).map_err(|e| Error::io(&source_index, e))?;
     // Git uses the index mtime to decide when cached file stats are too close
     // to trust. Copy the timestamp from the same open index, which Git may replace.
@@ -205,15 +223,22 @@ fn stage(dir: &Path, old: &Path, scratch: &Path) -> Result<PathBuf, Error> {
     io::copy(&mut source, &mut copy).map_err(|e| Error::io(&index, e))?;
     copy.set_modified(modified)
         .map_err(|e| Error::io(&index, e))?;
+    Ok(index)
+}
+
+/// Only `add` reads working files. The old common directory supplies config
+/// and ignore rules. The new Git directory keeps split-index lookups away
+/// from the original, and the explicit object directory takes all writes.
+fn stage(dir: &Path, old: &Path, index: &Path) -> Result<(), Error> {
     // A literal .cm pathspec makes add reject the ignored directory even
     // when the pathspec is an exclusion. Match it as a glob instead.
     run(
         git::command(old)?
-            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_DIR", dir.join(".git"))
+            .env("GIT_COMMON_DIR", old.join(".git"))
+            .env("GIT_WORK_TREE", old)
+            .env("GIT_INDEX_FILE", index)
             .env("GIT_OBJECT_DIRECTORY", dir.join(".git/objects"))
-            // text=auto consults the staged blob before normalizing CRLF.
-            // Only add can borrow objects, relative to its -C directory.
-            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", ".git/objects")
             .args([
                 "-c",
                 "core.splitIndex=false",
@@ -226,13 +251,13 @@ fn stage(dir: &Path, old: &Path, scratch: &Path) -> Result<PathBuf, Error> {
         "add",
         old,
         None,
-    )?;
-
-    Ok(index)
+    )
+    .map(drop)
 }
 
-/// A clean stat match lets add reuse an already staged blob. Such blobs
-/// need not be reachable from the branch we fetched.
+/// Before `add`, bring over staged blobs the branch fetch missed. Git can
+/// reuse them on a stat match or consult them for text=auto. Using the old
+/// store as an alternate would let Git update timestamps on matching blobs.
 fn fetch_missing(dir: &Path, old: &Path, snapshot: &Spec, mut fetch: Spec) -> Result<(), Error> {
     let objects = run(
         snapshot.clone().args([
@@ -265,6 +290,19 @@ fn fetch_missing(dir: &Path, old: &Path, snapshot: &Spec, mut fetch: Spec) -> Re
 }
 
 fn run(command: &Spec, operation: &str, dir: &Path, stdin: Option<&[u8]>) -> Result<String, Error> {
+    let bytes = run_bytes(command, operation, dir, stdin)?;
+    String::from_utf8(bytes).map_err(|error| Error::Tool {
+        command: format!("git {operation} in {}", dir.display()),
+        why: error.to_string(),
+    })
+}
+
+fn run_bytes(
+    command: &Spec,
+    operation: &str,
+    dir: &Path,
+    stdin: Option<&[u8]>,
+) -> Result<Vec<u8>, Error> {
     let shown = format!("git {operation} in {}", dir.display());
     let output = command.start(
         &shown,
@@ -280,8 +318,5 @@ fn run(command: &Spec, operation: &str, dir: &Path, stdin: Option<&[u8]>) -> Res
             why: format!("{}: {}", output.status, git::stderr(&output)),
         });
     }
-    String::from_utf8(output.stdout).map_err(|error| Error::Tool {
-        command: shown,
-        why: error.to_string(),
-    })
+    Ok(output.stdout)
 }

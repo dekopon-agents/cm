@@ -164,6 +164,10 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
             .env(
                 "PATH",
                 format!(
@@ -906,12 +910,7 @@ printf '{{"summary":"Finish the work"}}' > .cm/result.json
     });
     let run = || {
         let mut command = rig.cmd(&api);
-        command
-            .env("CM_PATIENCE_SECONDS", "45")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
+        command.env("CM_PATIENCE_SECONDS", "45");
         rig.run_with(command, "1")
     };
     let runner = run();

@@ -13,6 +13,11 @@ fn retry_preserves_crlf_when_text_auto_needs_the_staged_blob() {
 }
 
 #[test]
+fn retry_keeps_a_split_index_without_refreshing_the_shared_file() {
+    recover("split");
+}
+
+#[test]
 fn retry_keeps_an_untracked_file_moved_as_soon_as_add_finishes() {
     recover("after-add");
 }
@@ -67,9 +72,8 @@ fn retry_refuses_ambiguous_source_launches_after_a_partial_restore() {
 fn recover(scenario: &str) {
     let rig = Rig::new();
     let generations: &[u64] = match scenario {
-        "tree" | "crlf" | "after-add" | "clean" | "off-branch" | "conflict" | "hidden" | "racy" => {
-            &[1, 2]
-        }
+        "tree" | "crlf" | "split" | "after-add" | "clean" | "off-branch" | "conflict"
+        | "hidden" | "racy" => &[1, 2],
         "latest" => &[1, 2, 3, 4],
         "restore" => &[1, 2, 1, 2, 3],
         "restore-partial" => &[1, 2, 3, 2, 3, 4],
@@ -111,6 +115,14 @@ if [ "$launch" = "$(cat "$HOME/launch-1")" ]; then
     fi
     git commit -qm 'Private commit'
     case "$RECOVERY_SCENARIO" in
+    split)
+        echo staged > pending
+        git add pending
+        git update-index --split-index
+        git rev-parse --shared-index-path > "$HOME/shared"
+        touch -t 202001010000 "$HOME/shared" "$(cat "$HOME/shared")"
+        exit 1
+        ;;
     crlf)
         printf 'staged\r\n' > edit
         git add edit
@@ -119,7 +131,6 @@ if [ "$launch" = "$(cat "$HOME/launch-1")" ]; then
         ;;
     tree)
         echo edited > edit
-        echo untracked > pending
         rm source
         git rm -q --cached cached
         echo /cached >> .git/info/exclude
@@ -130,7 +141,12 @@ if [ "$launch" = "$(cat "$HOME/launch-1")" ]; then
         # A stat match lets Git reuse this blob without hashing it again.
         touch -t 202001010000 staged
         git add staged
+        # Adding these files must not freshen matching loose objects in
+        # the old clone, whether staged or unreachable.
+        cp staged pending
+        git hash-object -w binary
         git add -f .cm/packet.md
+        touch -r staged .git/objects/??/*
         git --no-optional-locks status --porcelain > "$HOME/status"
         cp .git/index "$HOME/index"
         git count-objects -v > "$HOME/objects"
@@ -262,12 +278,7 @@ if [ "$#" -ge 2 ] && [ -f "$HOME/launch-$intervening" ] &&
 fi
 "#,
     );
-    command
-        .env("RECOVERY_SCENARIO", scenario)
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
+    command.env("RECOVERY_SCENARIO", scenario);
     let runner = rig.run_with(command, "1");
     let report = format!("/claim-attempt-{attempts}");
     let release = format!("{report}/release");
@@ -339,6 +350,17 @@ fi
         assert_eq!(old.join("pending").exists(), scenario == "off-branch");
         return;
     }
+    if scenario == "split" {
+        assert!(result.path.ends_with(&ask), "{}", response);
+        assert_eq!(sh(&new, &["show", "HEAD:pending"]), "staged");
+        let marker = rig.path("home/shared");
+        let shared = old.join(fs::read_to_string(&marker).unwrap().trim());
+        assert_eq!(
+            fs::metadata(shared).unwrap().modified().unwrap(),
+            fs::metadata(marker).unwrap().modified().unwrap()
+        );
+        return;
+    }
     if scenario == "crlf" {
         assert!(result.path.ends_with(&ask), "{}", response);
         assert_eq!(
@@ -374,6 +396,19 @@ fi
         assert_eq!(sh(&new, &["show", "HEAD:link"]), "edit");
         assert_eq!(fs::read_link(new.join("link")).unwrap(), Path::new("edit"));
         assert!(old.join("cached").is_file());
+        let timestamp = fs::metadata(old.join("staged"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        for path in ["pending", "binary"] {
+            let oid = sh(&old, &["hash-object", path]);
+            let blob = old.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+            assert_eq!(
+                fs::metadata(blob).unwrap().modified().unwrap(),
+                timestamp,
+                "{path}"
+            );
+        }
         assert_eq!(
             fs::read(old.join(".git/index")).unwrap(),
             fs::read(rig.path("home/index")).unwrap()
