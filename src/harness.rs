@@ -272,8 +272,7 @@ mod tests {
 
 /// The JSON Schema of the result a kind of card reports, in the form a strict structured
 /// output takes (Codex's `--output-schema`): one object, every key required, a key that may
-/// go unused typed with `null`. [`said`] reads exactly this, and the same object without its
-/// null keys.
+/// go unused typed with `null`. [`said`] also accepts omitted null keys for work and bug cards.
 pub fn schema(kind: CardKind) -> serde_json::Value {
     let text = |what: &str| serde_json::json!({"type": ["string", "null"], "description": what});
     let (properties, required): (_, &[&str]) = match kind {
@@ -304,8 +303,9 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
                     "verdict": {"type": "string", "enum": verdicts},
                     "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                         "required": ["row", "text"], "properties": {"row": {"type": "string"}, "text": {"type": "string"}}}},
+                    "blocked": text("If you could check nothing, explain why in place of a verdict (for example, your tools could not run or the subject's code would not open). Leave this null if you checked anything."),
                 }),
-                &["verdict", "findings"],
+                &["verdict", "findings", "blocked"],
             )
         }
     };
@@ -325,9 +325,12 @@ struct Worked {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Judged {
-    pub verdict: VerdictWord,
-    pub findings: Vec<FindingBody>,
+struct Judged {
+    verdict: VerdictWord,
+    findings: Vec<FindingBody>,
+    // Require the key even when null. Serde otherwise defaults a missing Option to None.
+    #[serde(deserialize_with = "Option::deserialize")]
+    blocked: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -355,7 +358,11 @@ pub enum Outcome {
         summary: String,
         adopt: Vec<String>,
     },
-    Verdict(Judged),
+    Blocked(String),
+    Verdict {
+        verdict: VerdictWord,
+        findings: Vec<FindingBody>,
+    },
     Result(Option<RemedyWord>),
 }
 
@@ -404,7 +411,17 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
             Err(e) => unmatched(e),
         },
         CardKind::Preflight | CardKind::Review | CardKind::Ship => {
-            crate::strict::from_slice(&text).map_or_else(unmatched, Outcome::Verdict)
+            match crate::strict::from_slice(&text) {
+                Ok(Judged {
+                    blocked: Some(why), ..
+                }) => Outcome::Blocked(why),
+                Ok(Judged {
+                    verdict,
+                    findings,
+                    blocked: None,
+                }) => Outcome::Verdict { verdict, findings },
+                Err(e) => unmatched(e),
+            }
         }
     }
 }

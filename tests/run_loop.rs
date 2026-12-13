@@ -1079,7 +1079,10 @@ fn review_bug_and_direct_work_retries_start_clean() {
         }
         let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
         let (answer, route) = if kind == "review" {
-            (json!({"verdict": "accept", "findings": []}), "result")
+            (
+                json!({"verdict": "accept", "findings": [], "blocked": null}),
+                "result",
+            )
         } else {
             (json!({"ask": "Clean retry"}), "asks")
         };

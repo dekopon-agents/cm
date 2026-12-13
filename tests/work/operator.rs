@@ -489,7 +489,7 @@ fn manual_card_claims_the_named_head_or_a_card_under_it() {
             tool(
                 &op.path("bin"),
                 "harness",
-                r#"printf '{"verdict":"accept","findings":[]}' > .cm/result.json"#,
+                r#"printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#,
             );
         }
         let api = api(claim, move |req, _| match req.path.rsplit('/').next()? {
@@ -1632,7 +1632,7 @@ fn interrupted_manual_preflight_retries_at_the_mapped_tip() {
             "harness",
             r#"
 cat > .cm/packet-seen
-printf '{"verdict":"accept","findings":[]}' > .cm/result.json
+printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
 "#,
         );
         tool(

@@ -157,7 +157,7 @@ fn only_ship_gates_offer_and_report_conflict() {
             &work,
             "ship",
             &[],
-            r#"printf '{"verdict":"conflict","findings":[]}' > .cm/result.json"#,
+            r#"printf '{"verdict":"conflict","findings":[],"blocked":null}' > .cm/result.json"#,
             &[],
             None,
         );
@@ -547,7 +547,7 @@ fn no_usable_result_gives_the_claim_back_with_the_exit_and_result_problem() {
         ),
         (
             "another kind's result after failure",
-            r#"printf '{"verdict":"accept","findings":[]}' > .cm/result.json; exit 1"#,
+            r#"printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json; exit 1"#,
             "exit status: 1",
             "does not match a work card's result",
         ),
@@ -701,6 +701,134 @@ exec sleep 60"#;
     assert_eq!(sent[0].json()["kind"], "submission");
 }
 
+#[test]
+fn a_blocked_reader_spends_an_attempt_but_no_round() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    for kind in ["review", "preflight", "ship"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), kind, FILES);
+        let claim = reply(kind, "claim-1", &base, FAR);
+        // One attempt left. The service charges it on claim and a round on verdict.
+        let attempts = Arc::new(AtomicUsize::new(2));
+        let rounds = Arc::new(AtomicUsize::new(1));
+        let api = {
+            let attempts = attempts.clone();
+            let rounds = rounds.clone();
+            StandIn::start(move |req, _| match req.path.rsplit('/').next() {
+                Some("claims") if attempts.load(Relaxed) >= 3 => (
+                    200,
+                    json!({"kind":"capped","repeated":false,"bugs":[]}).to_string(),
+                ),
+                Some("claims") => {
+                    attempts.fetch_add(1, Relaxed);
+                    (200, claim.to_string())
+                }
+                Some("result") => {
+                    rounds.fetch_add(1, Relaxed);
+                    (200, receipt("judged"))
+                }
+                Some("release") => (200, receipt("released")),
+                _ => panic!("unexpected request: {}", req.path),
+            })
+        };
+        let script = r#"printf '{"verdict":"fix","findings":[{"row":"checks","text":"unavailable"}],"blocked":"the tool host timed out"}' > .cm/result.json"#;
+        let out = run((&api.url, &tokens), &work, kind, &[], script, &[], None);
+        assert!(out.status.success(), "{kind}: {:?}", text(&out));
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1, "{kind}");
+        assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/release");
+        assert_eq!(
+            sent[0].json(),
+            json!({"reason": "the reader could not check the subject: the tool host timed out"}),
+            "{kind}"
+        );
+        assert_eq!(attempts.load(Relaxed), 3, "{kind}");
+        assert_eq!(rounds.load(Relaxed), 1, "{kind}");
+
+        let retry = cm(
+            &api.url,
+            &tokens,
+            &[
+                "--epoch", "demo", "claim", "--lane", kind, "--launch", "launch-2", "--card",
+                "card-1",
+            ],
+        );
+        assert!(retry.status.success(), "{kind}: {:?}", text(&retry));
+        assert!(text(&retry).0.contains("attempt cap"), "{:?}", text(&retry));
+    }
+}
+
+#[test]
+fn a_blocked_accept_survives_a_failed_command_and_resend() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "review", FILES);
+    let down = api(reply("review", "claim-1", &base, FAR), |_, _| {
+        Some((503, problem("store", "down")))
+    });
+    let script = r#"echo '{"usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":2}}'
+printf '{"verdict":"accept","findings":[],"blocked":"code would not open"}' > .cm/result.json
+exit 1"#;
+    let out = run(
+        (&down.url, &tokens),
+        &work,
+        "review",
+        &[],
+        script,
+        &[("CM_PATIENCE_SECONDS", "0")],
+        None,
+    );
+    assert!(last_line(&out).starts_with("unsent: "), "{:?}", text(&out));
+    let up = StandIn::start(|_, _| (200, receipt("released")));
+    let out = resend(&up.url, &tokens, &work);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = up.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/release");
+    assert_eq!(
+        sent[0].json()["reason"],
+        "the reader could not check the subject: code would not open"
+    );
+    assert_eq!(sent[0].json()["usage"]["output_tokens"], 2);
+    for attempt in results(&down) {
+        assert_eq!(attempt.path, sent[0].path);
+        assert_eq!(attempt.json(), sent[0].json());
+    }
+}
+
+#[test]
+fn a_gate_result_requires_blocked_as_text_or_null() {
+    for result in [
+        r#"{"verdict":"accept","findings":[]}"#,
+        r#"{"verdict":"accept","findings":[],"blocked":false}"#,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "review", FILES);
+        let api = api(reply("review", "claim-1", &base, FAR), |_, _| None);
+        let script = format!("printf '%s' '{result}' > .cm/result.json");
+        let out = run(
+            (&api.url, &tokens),
+            &work,
+            "review",
+            &[],
+            &script,
+            &[],
+            None,
+        );
+        assert!(out.status.success(), "{result}: {:?}", text(&out));
+        let sent = results(&api);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].path.ends_with("/release"), "{result}");
+        let body = sent[0].json();
+        let reason = body["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("does not match a review card's result"),
+            "{reason}"
+        );
+    }
+}
+
 /// A gate card's `fix` verdict and findings are posted after exit 1.
 #[test]
 fn a_fix_verdict_is_posted_after_exit_one() {
@@ -711,7 +839,7 @@ fn a_fix_verdict_is_posted_after_exit_one() {
             .ends_with("/result")
             .then(|| (200, receipt("judged")))
     });
-    let script = r#"printf '{"verdict":"fix","findings":[{"row":"r1","text":"the test = missing"}]}' > .cm/result.json
+    let script = r#"printf '{"verdict":"fix","findings":[{"row":"r1","text":"the test = missing"}],"blocked":null}' > .cm/result.json
 exit 1"#;
     let bin = dir.path().join("bin");
     log_grant_reads(dir.path(), &bin);
@@ -730,6 +858,7 @@ exit 1"#;
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/result");
     let body = sent[0].json();
+    assert!(body.get("blocked").is_none());
     assert_eq!(
         (body["kind"].as_str(), body["verdict"].as_str()),
         (Some("verdict"), Some("fix"))
@@ -840,7 +969,7 @@ fn a_gate_whose_worktree_moved_gives_the_claim_back() {
     let (work, tokens, _) = scene(dir.path(), "review", FILES);
     let judged = commit(&work, &[("src.txt", "b\n")], "the change under review");
     let api = api(reply("review", "claim-1", &judged, FAR), |_, _| None);
-    let script = r#"git checkout -q --detach HEAD~1; printf '{"verdict":"accept","findings":[]}' > .cm/result.json"#;
+    let script = r#"git checkout -q --detach HEAD~1; printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#;
     let out = run((&api.url, &tokens), &work, "review", &[], script, &[], None);
     assert!(!out.status.success(), "{:?}", text(&out));
     let sent = results(&api);
@@ -951,7 +1080,7 @@ fn a_linked_worktree_keeps_its_cm_through_the_reset() {
             .then(|| (200, receipt("judged")))
     });
     let script = r#"test -f .cm/claim.json && test -f .cm/packet.md || exit 9
-printf '{"verdict":"accept","findings":[]}' > .cm/result.json"#;
+printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#;
     let out = run(
         (&api.url, &tokens),
         &linked,
@@ -963,7 +1092,11 @@ printf '{"verdict":"accept","findings":[]}' > .cm/result.json"#;
     );
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(!linked.join("left.txt").exists());
-    assert_eq!(results(&api)[0].json()["verdict"], "accept");
+    let sent = results(&api);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/result");
+    assert_eq!(sent[0].json()["verdict"], "accept");
+    assert!(sent[0].json().get("blocked").is_none());
     assert!(linked.join(".cm/claim.json").exists());
 }
 
@@ -1012,7 +1145,7 @@ fn a_report_that_never_gets_an_answer_is_kept_and_resent() {
         &work,
         "review",
         &[],
-        r#"printf '{"verdict":"accept","findings":[]}' > .cm/result.json"#,
+        r#"printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#,
         &[("CM_PATIENCE_SECONDS", "2")],
         None,
     );
@@ -2042,7 +2175,7 @@ fn a_kept_report_is_whole_or_absent() {
     // 170 findings: the result, compact, fits under a limit of 8 blocks, whether a block is 512
     // bytes (dash) or 1024 (bash); the kept report, indented, fits under neither.
     let findings = vec![json!({"row": "r", "text": ""}); 170];
-    let result = json!({"verdict": "fix", "findings": findings}).to_string();
+    let result = json!({"verdict": "fix", "findings": findings, "blocked": null}).to_string();
     for (row, limit) in [
         ("killed inside the write", r#"ulimit -f 8; exec "$0" "$@""#),
         (
@@ -2329,7 +2462,7 @@ fn strict(schema: &Value, root: bool) -> Result<(), String> {
 /// Codex's `--output-schema` can send in strict mode.
 #[test]
 fn every_result_schema_is_a_strict_structured_output() {
-    for kind in ["work", "bug", "review"] {
+    for kind in ["work", "bug", "review", "preflight", "ship"] {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
         let api = api(reply(kind, "claim-1", &base, FAR), |_, _| None);
@@ -2354,6 +2487,25 @@ fn every_result_schema_is_a_strict_structured_output() {
         let text = std::fs::read_to_string(work.join(".cm/result.schema.json")).unwrap();
         let schema: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(strict(&schema, true), Ok(()), "{kind}: {schema}");
+        if matches!(kind, "work" | "bug") {
+            assert!(schema["properties"].get("blocked").is_none(), "{kind}");
+        } else {
+            assert_eq!(
+                schema["required"],
+                json!(["verdict", "findings", "blocked"])
+            );
+            let blocked = &schema["properties"]["blocked"];
+            assert_eq!(blocked["type"], json!(["string", "null"]));
+            let description = blocked["description"].as_str().unwrap();
+            assert!(
+                description.contains("in place of a verdict"),
+                "{description}"
+            );
+            assert!(
+                description.contains("null if you checked anything"),
+                "{description}"
+            );
+        }
         if kind == "work" {
             assert!(
                 schema["required"]
@@ -2494,7 +2646,7 @@ fn a_successor_started_after_its_predecessor_exits_posts_its_own_verdict() {
     let (work, tokens, judged) = scene(dir.path(), "review", FILES);
     let first = api(reply("review", "claim-1", &judged, FAR), |_, _| None);
     let defaults = r#"$SIG{$_} = "DEFAULT" for qw(INT TERM HUP); exec @ARGV or die"#;
-    let earlier = r#"printf '{"verdict":"accept","findings":[]}' > .cm/result.json
+    let earlier = r#"printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
 echo earlier > src.txt; echo earlier > stray.txt
 sleep 60 & echo $! > .cm/left.part; mv .cm/left.part .cm/left; sleep 60"#;
     let mut cm = cm_work(
@@ -2529,7 +2681,7 @@ sleep 60 & echo $! > .cm/left.part; mv .cm/left.part .cm/left; sleep 60"#;
         r#"test ! -e .cm/result.json || exit 7
 test -z "$(git status --porcelain)" || exit 8
 test "$(git rev-parse HEAD)" = {judged} || exit 9
-printf '{{"verdict":"fix","findings":[{{"row":"r1","text":"later"}}]}}' > .cm/result.json"#
+printf '{{"verdict":"fix","findings":[{{"row":"r1","text":"later"}}],"blocked":null}}' > .cm/result.json"#
     );
     let out = Command::new(env!("CARGO_BIN_EXE_cm"))
         .env("CM_API", &second.url)
@@ -2651,11 +2803,11 @@ fn usage_written_as_an_array_is_no_usage() {
 #[test]
 fn a_result_written_as_an_array_is_no_result() {
     for (lane, kind, result) in [
-        ("review", "review", r#"["accept",[]]"#),
+        ("review", "review", r#"["accept",[],null]"#),
         (
             "review",
             "review",
-            r#"{"verdict":"fix","findings":[["r1","t"]]}"#,
+            r#"{"verdict":"fix","findings":[["r1","t"]],"blocked":null}"#,
         ),
         ("lane-a", "work", r#"["s",null]"#),
         ("triage", "bug", r#"["none",null]"#),
@@ -2690,7 +2842,7 @@ fn a_word_written_as_an_object_is_no_result() {
         (
             "review",
             "review",
-            r#"{"verdict":{"accept":null},"findings":[]}"#,
+            r#"{"verdict":{"accept":null},"findings":[],"blocked":null}"#,
         ),
         ("triage", "bug", r#"{"result":{"resume":null},"ask":null}"#),
     ] {
@@ -2728,7 +2880,7 @@ fn kept_verdict(dir: &Path) -> (PathBuf, PathBuf, String) {
         &work,
         "review",
         &[],
-        r#"printf '{"verdict":"accept","findings":[]}' > .cm/result.json"#,
+        r#"printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json"#,
         &[("CM_PATIENCE_SECONDS", "0")],
         None,
     );

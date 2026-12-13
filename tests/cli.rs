@@ -3549,7 +3549,10 @@ fn a_preflight_is_reset_at_its_base_and_its_verdict_sends_that_commit() {
         &std::fs::read_to_string(work.join(".cm/result.schema.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(schema["required"], json!(["verdict", "findings"]));
+    assert_eq!(
+        schema["required"],
+        json!(["verdict", "findings", "blocked"])
+    );
     let out = cm(
         &api.url,
         &tokens,

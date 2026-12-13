@@ -2313,15 +2313,12 @@ async fn report_worker(
         Outcome::Submit { summary, adopt } => {
             return submitted(ctx, held, summary, adopt, usage, merge_tip).await;
         }
-        Outcome::Verdict(verdict) => judged(
-            held,
-            verdict.verdict,
-            verdict.findings,
-            None,
-            None,
-            usage.clone(),
-        )
-        .map(Report::result),
+        Outcome::Blocked(why) => Ok(Report::release(closing(format!(
+            "the reader could not check the subject: {why}"
+        )))),
+        Outcome::Verdict { verdict, findings } => {
+            judged(held, verdict, findings, None, None, usage.clone()).map(Report::result)
+        }
         Outcome::Result(result) => remedied(held, result, None, usage.clone()).map(Report::result),
     };
     match report {
