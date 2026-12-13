@@ -312,7 +312,10 @@ fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
     })
 }
 
-pub(super) struct Gate(State);
+pub(super) struct Gate {
+    state: State,
+    command: &'static str,
+}
 
 pub(super) enum Permission<'a> {
     Start,
@@ -326,14 +329,23 @@ enum State {
         reading: Result<Reading, Failure>,
         announced: bool,
     },
-    Held,
+    Held(String),
 }
 
 impl Gate {
     pub(super) fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
+        Self::read_for("cm run", account, profile_dir)
+    }
+
+    pub(super) fn read_for(
+        command: &'static str,
+        account: Account<'_>,
+        profile_dir: Option<&Path>,
+    ) -> Self {
         let reading = read(profile_dir);
-        Self(
-            if reading
+        Self {
+            command,
+            state: if reading
                 .as_ref()
                 .is_ok_and(|reading| reading.used < account.ceiling())
             {
@@ -344,11 +356,14 @@ impl Gate {
                     announced: false,
                 }
             },
-        )
+        }
     }
 
-    pub(super) fn held(&self) -> bool {
-        matches!(self.0, State::Held)
+    pub(super) fn hold(&self) -> Option<&str> {
+        match &self.state {
+            State::Held(detail) => Some(detail),
+            _ => None,
+        }
     }
 
     pub(super) fn permission<'a>(
@@ -356,12 +371,11 @@ impl Gate {
         account: Account<'_>,
         until: Option<&'a ResetTime>,
         now: u64,
-        lanes: impl Iterator<Item = &'a str>,
     ) -> Permission<'a> {
-        let reading = match &self.0 {
+        let reading = match &self.state {
             State::BelowCeiling => return Permission::Start,
             State::AtCeiling { reading, .. } => reading,
-            State::Held => return Permission::Hold,
+            State::Held(_) => return Permission::Hold,
         };
         let reset = match reading {
             Ok(value) => value.reset.as_ref(),
@@ -377,22 +391,21 @@ impl Gate {
         let usage = match reading {
             Ok(value) => match &value.reset {
                 Ok(reset) => format!("{}% weekly, reset {reset}", value.used),
-                Err(_) => format!("{}% weekly", value.used),
+                Err(why) => format!("{}% weekly, {why}", value.used),
             },
             Err(error) => format!("weekly gauge unread: {error}"),
         };
-        let lanes = lanes.collect::<Vec<_>>().join(", ");
         let ceiling = account.ceiling();
-        eprintln!("cm run: {account} held ({usage}, ceiling {ceiling}%), lanes {lanes}{refusal}");
-        self.0 = State::Held;
+        self.state = State::Held(format!("{usage}, ceiling {ceiling}%{refusal}"));
         Permission::Hold
     }
 
     pub(super) fn announce(&mut self, account: Account<'_>, until: &ResetTime) {
-        if let State::AtCeiling { announced, .. } = &mut self.0
+        if let State::AtCeiling { announced, .. } = &mut self.state
             && !std::mem::replace(announced, true)
         {
-            eprintln!("cm run: {account} pushed through (push_through until {until})");
+            let command = self.command;
+            eprintln!("{command}: {account} pushed through (push_through until {until})");
         }
     }
 }

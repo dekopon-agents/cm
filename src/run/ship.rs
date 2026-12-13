@@ -21,6 +21,7 @@ use crate::work::Held;
 pub enum End {
     Accept(Oid),
     Fix(String),
+    Conflict(String),
     Ask(String),
     Release(String),
     /// The base branch has no merge queue: given back, and a fault filed on the lane.
@@ -50,9 +51,9 @@ impl From<Failed> for Halt {
     }
 }
 
-const CONFLICTS: &str = "conflicts with the base";
 const MOVED: &str = "the branch changed after review";
 const CLOSED: &str = "the pull request was closed without a merge";
+const CONFLICT: &str = "conflicts with the base";
 
 /// What the claim names: the repository, the pull request's number and `R`.
 pub struct Named {
@@ -478,7 +479,7 @@ impl<'a> Pass<'a> {
             }
         }
         if pull.mergeable == Mergeable::Conflicting {
-            return Next::End(End::Fix(CONFLICTS.to_owned()));
+            return Next::End(End::Conflict(CONFLICT.to_owned()));
         }
         Next::Checks
     }
@@ -511,8 +512,14 @@ impl<'a> Pass<'a> {
         if reason == "merged" {
             return Next::Wait;
         }
+        if !removal.failures.is_empty() {
+            return Next::End(End::Conflict(format!(
+                "the merge with the base fails checks: {}",
+                removal.failures.join(", ")
+            )));
+        }
         if pull.mergeable == Mergeable::Conflicting || reason == "merge_conflict" {
-            return Next::End(End::Fix(CONFLICTS.to_owned()));
+            return Next::End(End::Conflict(CONFLICT.to_owned()));
         }
         Next::End(End::Ask(format!(
             "the merge queue dropped the pull request ({reason}, by {actor}), and this script never enqueues a head twice"
@@ -520,7 +527,7 @@ impl<'a> Pass<'a> {
     }
 
     /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so
-    /// they are `R`'s; then the arm, the one re-run, or an ask. That read decides on all it
+    /// they are `R`'s; then the arm, the one re-run, a fix or an ask. That read decides on all it
     /// holds, as any read does, and the checks count only when it still calls for them. Its
     /// ask is step 8's, since that read shows no entry: an open arming note's enqueue may
     /// still show one, and only step 8 decides what the ask closes.
@@ -577,10 +584,15 @@ impl<'a> Pass<'a> {
                 "the required check {name} on {} timed out or was cancelled, and the retry for this head is used or cannot be made",
                 self.reviewed
             )),
-            Checks::Failed(name) => ask(format!(
-                "the required check {name} on {} failed",
-                self.reviewed
-            )),
+            Checks::Failed(name) => {
+                let why = format!("the required check {name} on {} failed", self.reviewed);
+                if self.arming().is_some() {
+                    // An interrupted enqueue may still show an entry on the final read.
+                    ask(why)
+                } else {
+                    Ok(Flow::End(End::Fix(why)))
+                }
+            }
             Checks::Pending => Ok(Flow::Wait),
         }
     }

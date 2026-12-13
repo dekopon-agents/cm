@@ -74,7 +74,7 @@ fn claims_on_one_lane_select_their_origins_and_checkout_commits() {
 set -e
 cat > packet-seen
 case "$(cat packet-seen)" in
-    review|preflight) printf '{"verdict":"accept","findings":[]}' ;;
+    review|preflight) printf '{"verdict":"accept","findings":[],"blocked":null}' ;;
     bug) printf '{"result":"none"}' ;;
     work) printf '{"ask":"test worker finished"}' ;;
     *) exit 1 ;;
@@ -278,6 +278,7 @@ fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
         ("lane-bug", "does not exist"),
         ("no-main", "couldn't find remote ref refs/heads/main"),
         ("not-ready", "holds a report that never reached the API"),
+        ("checkout", "checkout failed in the selected worktree"),
     ] {
         let rig = Rig::new();
         let origin = rig.path("mapped/origin.git");
@@ -288,6 +289,9 @@ fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
             }
             "not-ready" => {
                 repository(&rig.path("mapped"), &[(".cm/unsent.json", "{}")]);
+            }
+            "checkout" => {
+                repository(&rig.path("mapped"), &[("source", "checkout fixture\n")]);
             }
             _ => {}
         }
@@ -302,19 +306,45 @@ fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
             settings(&rig, &format!("\"a/x\" = {origin:?}"));
         }
         let state = rig.basic(vec![lane("build", &["bug"], 1, 0)]);
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        let api_attempts = attempts.clone();
         let api = StandIn::start(move |req, _| {
             if req.path.ends_with("/claims") {
                 assert!(req.json().get("base").is_none());
                 let target = (!lane_bug).then(|| target("bug", "a/x"));
                 return (200, reply("bug", "bug", target, None).to_string());
             }
+            if req.path.ends_with("/release") && req.json()["setup"] != true {
+                api_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             state.answer(req)
         });
-        let runner = rig.run(&api, "60");
+        let runner = if case == "checkout" {
+            let command = rig.git_wrapper(
+                &api,
+                r#"
+for arg; do
+    if [ "$arg" = checkout ]; then
+        echo 'checkout failed in the selected worktree' >&2
+        exit 1
+    fi
+done
+"#,
+            );
+            rig.run_with(command, "60")
+        } else {
+            rig.run(&api, "60")
+        };
         calls(&api, "/release", 1);
         runner.stop();
         let releases = requests(&api, "/release");
         assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].json()["setup"], true, "{case}");
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "{case}"
+        );
         assert_eq!(requests(&api, "/starts").len(), 1);
         assert!(requests(&api, "/result").is_empty());
         assert!(requests(&api, "/asks").is_empty());
@@ -329,7 +359,13 @@ fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
         } else {
             "repository a/x"
         };
-        for required in [destination, origin.to_str().unwrap(), expected] {
+        assert!(reason.contains(expected), "{case}: {reason}");
+        if case == "checkout" {
+            // At this point the destination is already cloned and named by its launch path.
+            assert!(reason.contains(clone.to_str().unwrap()), "{reason}");
+            continue;
+        }
+        for required in [destination, origin.to_str().unwrap()] {
             assert!(reason.contains(required), "{case}: {reason}");
         }
     }
@@ -432,6 +468,7 @@ fn unanswered_setup_releases_can_be_resent_without_replacing_a_prior_report() {
         }
         let runner = rig.run_with(command, "60");
         let release = &calls(&api, "/release", 1)[0];
+        assert_eq!(release.json()["setup"], true, "{case}");
         runner.stop();
         let claims = requests(&api, "/claims");
         let claim = claims.last().unwrap().json();
@@ -577,6 +614,7 @@ done
             .env_remove("SSH_ASKPASS");
         let runner = rig.run_with(command, "60");
         let release = &calls(&api, "/release", 1)[0];
+        assert_eq!(release.json()["setup"], true);
         let saved = requests(&api, "/claims");
         let claim = saved[0].json();
         let clone = clone_path(&rig.path("trees/build"), &claim);
@@ -699,7 +737,7 @@ fn invalid_repository_origins_and_duplicate_names_prevent_starts() {
         settings(&rig, entries);
         let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
         let runner = rig.run(&api, "60");
-        calls(&api, EVENTS, 1);
+        calls(&api, "/health", 1);
         let (_, stderr) = text(&runner.stop());
         assert!(stderr.contains("settings.toml"), "{stderr}");
         for diagnostic in diagnostics {
@@ -757,7 +795,7 @@ fn repository_routing_refuses_inline_credentials_without_printing_them() {
         }
         let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
         let runner = rig.run(&api, "60");
-        calls(&api, EVENTS, 1);
+        calls(&api, "/health", 1);
         let (stdout, stderr) = text(&runner.stop());
         assert!(!stdout.contains(marker), "{case}: {stdout}");
         assert!(!stderr.contains(marker), "{case}: printed URL userinfo");

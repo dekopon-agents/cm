@@ -156,7 +156,8 @@ pub async fn call<T: Serialize>(
             Err(Error::Unavailable(why.without_url().to_string()))
         }
         Err(Sent::CommunicationError(why) | Sent::ResponseBodyError(why)) => {
-            Err(Error::Unreachable(why.to_string()))
+            // A request URL can contain a claim ID. Write failures can become release reasons.
+            Err(Error::Unreachable(why.without_url().to_string()))
         }
         Err(Sent::UnexpectedResponse(answer)) => Err(Error::BadReply {
             operation,
@@ -173,7 +174,20 @@ pub async fn call<T: Serialize>(
 /// Sends the same call again while the API gives no answer or a 5xx, for up to the
 /// [`patience`]. `attempt` builds the call afresh each time, so a token renewed meanwhile
 /// is the one sent.
-pub async fn patiently<T, F, Fut>(mut attempt: F) -> Result<T, Error>
+pub async fn patiently<T, F, Fut>(attempt: F) -> Result<T, Error>
+where
+    F: FnMut() -> Result<Fut, Error>,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    patiently_with(attempt, || {}).await
+}
+
+/// Observe an unanswered attempt before retrying. A refusal on the retry only
+/// describes that attempt, so some callers need to remember the earlier one.
+pub(crate) async fn patiently_with<T, F, Fut>(
+    mut attempt: F,
+    mut on_retry: impl FnMut(),
+) -> Result<T, Error>
 where
     F: FnMut() -> Result<Fut, Error>,
     Fut: Future<Output = Result<T, Error>>,
@@ -183,6 +197,7 @@ where
     loop {
         match attempt()?.await {
             Err(error) if error.retried() && start.elapsed() + wait < patience => {
+                on_retry();
                 eprintln!("{error}; sending again in {}s", wait.as_secs());
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(60));
