@@ -171,11 +171,14 @@ enum Command {
     /// Write the daily copy of the store (run token).
     Copy,
     /// Run the starts, faults, stalls and daily copy duties (run and read tokens).
-    /// With --loop, renew tokens and check weekly usage before launching workers. With --once, print the
-    /// start counts and exit non-zero if a duty failed. Only --once with --worktree can work
-    /// the ship lane (ship token). The ship script can wait two hours, so run that pass in the
-    /// background or with no timeout shorter than that.
+    /// With --loop, renew tokens, check weekly usage for model workers and start ships
+    /// configured in [lanes.ship]. With --once, print the start counts and exit non-zero
+    /// if a duty failed. Adding --worktree to --once runs the ship script inline, which
+    /// can wait two hours. Run that pass in the background or allow enough time for it
+    /// to finish. Both shipping modes need the ship token.
     Run(run::RunArgs),
+    #[command(hide = true)]
+    ShipWorker(run::ShipWorker),
     /// Every live card, the lanes, the costs (read token).
     Board,
     /// A claim's packet, as its worker was handed it (read token; or work with --lane and --claim).
@@ -564,6 +567,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Stall { lane, card, reason } => plan::stall(&ctx, &lane, &card, reason).await,
         Command::Copy => plan::copy(&ctx).await,
         Command::Run(args) => run::run(&ctx, args).await,
+        Command::ShipWorker(worker) => worker.run(&ctx).await,
         Command::Board => plan::board(&ctx).await,
         Command::Packet {
             card,
@@ -626,6 +630,7 @@ async fn execute(cli: Cli) -> ExitCode {
     let result = if matches!(
         cli.command,
         Command::Run(_)
+            | Command::ShipWorker(_)
             | Command::Work(_)
             | Command::Claim(_)
             | Command::Answer(_)

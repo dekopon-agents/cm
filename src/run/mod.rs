@@ -42,7 +42,7 @@ const DEAD: usize = 3;
 /// service counts it.
 const CLAIM: u64 = 10 * 60;
 
-/// The default hourly limit per model lane.
+/// The default hourly limit per lane.
 const DEFAULT_CEILING: usize = 6;
 const HOUR: u64 = 60 * 60;
 
@@ -79,6 +79,8 @@ pub struct RunArgs {
     /// TOML runner settings file with harness commands and lane directories.
     ///
     /// Set `ceiling` under `[lanes.<name>]` to limit wasted starts per hour (default: 6).
+    ///
+    /// Set checkout and logs under [lanes.ship] to launch the ship script independently.
     ///
     /// To allow starts past a weekly ceiling until the reset, set
     /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
@@ -217,8 +219,7 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
     if mode.interrupted(trace).await {
         return Ok(());
     }
-    // The events once, after the demand: a write that lands between the two can only lower a
-    // count or hold a stall back.
+    // Read events after demand so card selection can see intervening claims.
     let events = match &demand {
         Some(_) => {
             let read = async {
@@ -378,14 +379,6 @@ fn pending_cards<'a>(
     in_flight
 }
 
-fn candidates(lane: &types::LaneDemand, pending: usize) -> &[String] {
-    let wanted = lane
-        .claimable
-        .len()
-        .min(lane.capacity_left.unwrap_or(0) as usize);
-    &lane.claimable[pending.min(wanted)..wanted]
-}
-
 /// The one-off count charges every recent start, without reading gauges or leases.
 fn wanted<'a>(
     lane: &'a types::LaneDemand,
@@ -393,16 +386,31 @@ fn wanted<'a>(
     demand: DemandTime,
     ceiling: usize,
     setup_failure: impl Fn(&str) -> Option<(SystemTime, Stage)>,
-) -> Option<&'a [String]> {
+) -> Option<Vec<&'a str>> {
     lane.capacity_left.filter(|_| !same(&lane.lane, SHIP))?;
     let Some(events) = events else {
-        return Some(&[]);
+        return Some(Vec::new());
     };
     let hour = started_on(events, &lane.lane)
         .filter(|start| demand.received.saturating_sub(start.at) < HOUR)
         .count();
-    let cards = candidates(lane, demand_pending(lane, events, demand, setup_failure));
-    Some(&cards[..cards.len().min(ceiling.saturating_sub(hour))])
+    // Only the events from the first recent start onward can contain its
+    // claim or a later end to that claim.
+    let recent = events.iter().position(|row| {
+        row.verb == types::VerbWord::Start && demand.received.saturating_sub(row.at) < CLAIM
+    });
+    let events = &events[recent.unwrap_or(events.len())..];
+    let pending = demand_pending(lane, events, demand, &setup_failure);
+    let mut cards = history::History::read(events).candidates(
+        lane,
+        events,
+        demand,
+        pending,
+        &history::Targets::default(),
+        |id| demand.failed_before_claim(setup_failure(id)),
+    );
+    cards.truncate(ceiling.saturating_sub(hour));
+    Some(cards)
 }
 
 fn starts(
@@ -418,12 +426,11 @@ fn starts(
         };
         let row = serde_json::json!({"lane": lane.lane, "start": cards.len(), "cards": cards});
         ctx.show(&row, || {
-            let names: Vec<&str> = cards.iter().map(|c| c.as_str()).collect();
             format!(
                 "{}: start {} for {}",
                 lane.lane,
                 cards.len(),
-                names.join(" ")
+                cards.join(" ")
             )
         })?;
         if let Some(events) = events {
@@ -674,34 +681,96 @@ async fn copy(ctx: &Ctx, epoch: &Id) -> Result<(), Error> {
     ctx.answer(&call!(with(epoch, "run")?, write_copy)?)
 }
 
-/// Duty 4, the script lane: a start, a claim on the `ship` lane, the ship script, its report.
-async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
-    let lane: Id = SHIP.parse().map_err(Error::Input)?;
-    let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
-    let launch_attrs = Launch {
+fn ship_launch(launch: &Id) -> Launch<'_> {
+    Launch {
         id: Some(launch.as_str()),
         card: None,
         lane: SHIP,
         account: None,
-    };
+    }
+}
+
+/// Duty 4, the script lane: a start, a claim on the `ship` lane, the ship script, its report.
+async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
+    let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     // The start is sent with the claim's patience, under the one launch the claim carries.
     let body = types::StartBody {
         launch: launch.to_string(),
     };
-    let start = Span::new("cm.start", Some(launch_attrs));
+    let start = Span::new("cm.start", Some(ship_launch(&launch)));
     start
         .result(api::patiently(|| {
             let (run, epoch, body) = (with(epoch, "run")?, epoch.clone(), body.clone());
             Ok(async move { call!(run, record_start, epoch.as_str(), SHIP, &body) })
         }))
         .await?;
-    let started_at = std::time::SystemTime::now();
+    let started_at = SystemTime::now();
+    claim_ship(
+        ctx,
+        epoch,
+        dir,
+        launch,
+        ShipStart::Once { start, started_at },
+    )
+    .await
+}
+
+/// The loop has already recorded the start and reserved this card.
+#[derive(clap::Args)]
+pub(crate) struct ShipWorker {
+    #[arg(long)]
+    launch: Id,
+    #[arg(long)]
+    card: Id,
+    #[arg(long)]
+    checkout: PathBuf,
+    #[arg(long)]
+    setup_status: PathBuf,
+}
+
+impl ShipWorker {
+    pub(crate) async fn run(self, ctx: &Ctx) -> Result<(), Error> {
+        if !std::env::var_os(RUN_WORKER_LAUNCH).is_some_and(|id| id == self.launch.as_str()) {
+            return Err(Error::Input(
+                "ship-worker requires a matching loop launch".into(),
+            ));
+        }
+        claim_ship(
+            ctx,
+            ctx.epoch()?,
+            &self.checkout,
+            self.launch,
+            ShipStart::Loop {
+                card: self.card,
+                status: self.setup_status,
+            },
+        )
+        .await
+    }
+}
+
+enum ShipStart {
+    Once { start: Span, started_at: SystemTime },
+    Loop { card: Id, status: PathBuf },
+}
+
+async fn claim_ship(
+    ctx: &Ctx,
+    epoch: &Id,
+    dir: &Path,
+    launch: Id,
+    start: ShipStart,
+) -> Result<(), Error> {
+    let lane: Id = SHIP.parse().map_err(Error::Input)?;
     let body = types::ClaimBody {
         base: None,
-        card: None,
+        card: match &start {
+            ShipStart::Once { .. } => None,
+            ShipStart::Loop { card, .. } => Some(card.to_string()),
+        },
         launch: launch.to_string(),
     };
-    let trace = Span::new("cm.claim", Some(launch_attrs));
+    let trace = Span::new("cm.claim", Some(ship_launch(&launch)));
     let reply = api::patiently(|| {
         let (ship, epoch, body) = (with(epoch, SHIP)?, epoch.clone(), body.clone());
         Ok(async move { call!(ship, claim, epoch.as_str(), SHIP, &body) })
@@ -709,10 +778,16 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
     .await;
     trace.claim_reply(&reply);
     drop(trace);
-    if let Ok(types::ClaimReply::Claimed(claimed)) = &reply {
-        start.card(&claimed.card);
-    }
-    start.end_at(started_at);
+    let status = match start {
+        ShipStart::Once { start, started_at } => {
+            if let Ok(types::ClaimReply::Claimed(claimed)) = &reply {
+                start.card(&claimed.card);
+            }
+            start.end_at(started_at);
+            None
+        }
+        ShipStart::Loop { status, .. } => Some(status),
+    };
     let claimed = match reply {
         Ok(types::ClaimReply::Claimed(claimed)) => claimed,
         Ok(types::ClaimReply::Capped(capped)) => {
@@ -737,21 +812,9 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
         claim: claimed.claim.clone(),
         launch: Some(launch),
     };
-    let named = match claimed.card_kind {
-        types::CardKind::Ship => ship::Named::read(&claimed),
-        kind => Err(format!("the claim is a {kind} card's, not a ship gate's")),
-    };
-    let end = match named {
-        Ok(named) => {
-            let pass = ship::Pass::start(epoch, &held, &claimed.card, named, dir).await;
-            match pass {
-                Ok(pass) => pass.run().await,
-                Err(error) => Err(error),
-            }
-        }
-        Err(why) => Ok(End::Release(why)),
-    };
-    let end = end.unwrap_or_else(|error| End::Release(format!("the ship script failed: {error}")));
+    let end = ship::run(epoch, &held, &claimed, dir, status.as_deref())
+        .await
+        .unwrap_or_else(|error| End::Release(format!("the ship script failed: {error}")));
     let verdict = |verdict, findings, merge: Option<String>| {
         work::judged(&held, verdict, findings, merge, None, None).map(Report::result)
     };
@@ -774,6 +837,7 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
         End::Fix(why) => (finding(types::VerdictWord::Fix, why)?, None),
         End::Conflict(why) => (finding(types::VerdictWord::Conflict, why)?, None),
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
+        End::SetupFailed(why) => (Report::setup_release(why.clone()), Some((why, false))),
         End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
         End::NoQueue(why) => (Report::release(closing(why.clone())), Some((why, true))),
     };

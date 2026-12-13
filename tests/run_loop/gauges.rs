@@ -773,6 +773,15 @@ fn an_edit_to_push_through_is_seen_only_on_the_next_pass() {
 
 #[test]
 fn a_held_account_leaves_its_running_worker_to_finish() {
+    check_running_worker(
+        r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#,
+        "95% weekly",
+        2,
+    );
+    check_running_worker("[]", "weekly gauge unread", 3);
+}
+
+fn check_running_worker(reading: &str, reason: &str, calls_expected: usize) {
     let rig = Rig::new();
     fs::write(rig.path("home/hold-worker"), b"").unwrap();
     let worker = rig.path("home/let-worker-finish");
@@ -804,7 +813,7 @@ fi
     let launch = claim["launch"].as_str().unwrap();
     let ready = rig.path(&format!("trees/build/{launch}/worker-ready"));
     until(|| (next_read.exists() && ready.exists()).then_some(()));
-    rig.gauge("codex", 95.0, None);
+    fs::write(rig.path("home/gauge-codex.json"), reading).unwrap();
     fs::write(updated, b"").unwrap();
     calls(&api, "/v1/copies", 2);
     let stderr = text(&runner.stop()).1;
@@ -816,8 +825,8 @@ fi
     assert_eq!(requests(&api, "/claims").len(), 1);
     let held = hold_lines(&stderr, "codex");
     assert_eq!(held.len(), 1, "{stderr}");
-    assert!(held[0].contains("95% weekly"), "{stderr}");
-    assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
+    assert!(held[0].contains(reason), "{stderr}");
+    assert_eq!(rig.gauge_calls(), vec![CODEX_ARGS; calls_expected]);
     assert!(requests(&api, "/release").is_empty());
 }
 
@@ -866,6 +875,135 @@ fn an_observed_weekly_hold_includes_full_lanes_and_respects_lane_faults() {
 }
 
 #[test]
+fn a_good_retry_starts_in_the_same_pass_without_a_note() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "codexbar",
+        &format!(
+            r#"if [ ! -f "$HOME/gauge-calls" ]; then
+    printf '%s | %s\n' "$*" "${{CLAUDE_CONFIG_DIR:-none}}" >> "$HOME/gauge-calls"
+    echo 'invalid JSON'
+    exit 0
+fi
+{CODEXBAR}"#
+        ),
+    );
+    let api = rig.basic(vec![lane_demand("build", 1)]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    assert_eq!(rig.gauge_calls(), [CODEX_ARGS; 2]);
+    assert_eq!(start_lanes(&api), ["build"]);
+    calls(&api, "/asks", 1);
+    let log = text(&runner.stop()).1;
+    assert!(
+        !log.contains("owner note:") && !log.contains("reads again"),
+        "{log}"
+    );
+    assert!(hold_lines(&log, "codex").is_empty(), "{log}");
+}
+
+#[test]
+fn one_owner_note_per_account_while_other_accounts_keep_starting() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "shared"), ("test", "shared")]);
+    let reset = stamp(wall_seconds() + 7200);
+    rig.settings(&(entry("claude:shared", &reset) + &settings(&rig)));
+    let gauge = rig.path("home/gauge-claude:shared.json");
+    fs::write(&gauge, "[]").unwrap();
+    let api = rig.basic(vec![
+        lane_demand("review", 1),
+        lane_demand("test", 1),
+        lane("build", &["one", "two", "three", "four"], 1, 0),
+    ]);
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == "/health" {
+            pass.set(pass.get() + 1);
+            if pass.get() == 3 {
+                fs::write(&gauge, r#"[{"usage":{"secondary":{"usedPercent":10}}}]"#).unwrap();
+            }
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 4);
+    let shared = rig.claude_args("shared");
+    let mut expected = [&shared[..], &shared, CODEX_ARGS].repeat(3);
+    expected.extend([&shared[..], CODEX_ARGS]);
+    assert_eq!(rig.gauge_calls(), expected);
+    assert_eq!(
+        start_lanes(&api),
+        ["build", "build", "build", "review", "test", "build"]
+    );
+    calls(&api, "/asks", 6);
+    let log = text(&runner.stop()).1;
+    let notes: Vec<_> = run_lines(&log)
+        .filter(|line| line.starts_with("cm run: owner note:"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{log}");
+    for detail in [
+        "claude:shared",
+        "weekly gauge",
+        "codexbar",
+        "no number at usage.secondary.usedPercent",
+        "retry",
+        "No new starts",
+        "until the gauge reads again",
+        "even with push_through",
+    ] {
+        assert!(notes[0].contains(detail), "{detail}: {log}");
+    }
+    let recovered = "cm run: claude:shared weekly gauge reads again";
+    assert_eq!(log.matches(recovered).count(), 1, "{log}");
+    let passes: Vec<_> = log.split(PASS_LINE).collect();
+    assert!(passes[1].contains(notes[0]), "{log}");
+    for pass in &passes[1..=3] {
+        assert_eq!(pass.matches("worker launched").count(), 1, "{log}");
+    }
+    let (before_launch, _) = passes[4].split_once("worker launched").unwrap();
+    assert!(before_launch.contains(recovered), "{log}");
+}
+
+#[test]
+fn unread_survives_idle_passes_and_recovers_even_at_the_ceiling() {
+    let rig = Rig::new();
+    let gauge = rig.path("home/gauge-codex.json");
+    let api = rig.basic(vec![lane_demand("build", 1)]);
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            pass.set(pass.get() + 1);
+            match pass.get() {
+                2 | 7.. => return (200, json!({"lanes": []}).to_string()),
+                4 | 5 => {
+                    fs::write(&gauge, r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#).unwrap()
+                }
+                _ => fs::write(&gauge, "bad JSON").unwrap(),
+            }
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 6);
+    let log = text(&runner.stop()).1;
+    assert!(start_lanes(&api).is_empty());
+    assert_eq!(rig.gauge_calls(), [CODEX_ARGS; 8]);
+    let announced = |message: &str| {
+        log.split(PASS_LINE)
+            .enumerate()
+            .flat_map(|(pass, output)| output.matches(message).map(move |_| pass))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(announced("cm run: owner note:"), [1, 6], "{log}");
+    assert_eq!(
+        announced("cm run: codex weekly gauge reads again"),
+        [4],
+        "{log}"
+    );
+}
+
+#[test]
 fn changing_stderr_keeps_the_same_unread_gauge_hold() {
     let rig = Rig::new();
     tool(
@@ -876,6 +1014,7 @@ fn changing_stderr_keeps_the_same_unread_gauge_hold() {
 else
     touch "$HOME/gauge-failed-once"
     echo 'first: weekly service unavailable' >&2
+    kill -TERM "$$"
 fi
 exit 1"#,
     );
@@ -891,6 +1030,23 @@ exit 1"#,
         holds[0].contains("first: weekly service unavailable"),
         "{stderr}"
     );
+    let notes: Vec<_> = run_lines(&stderr)
+        .filter(|line| line.starts_with("cm run: owner note:"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{stderr}");
+    for detail in [
+        "first: weekly service unavailable",
+        "signal",
+        "later: weekly service unavailable",
+    ] {
+        assert!(notes[0].contains(detail), "{detail}: {stderr}");
+    }
+
+    let previous = requests(&api, "/health").len();
+    let restarted = rig.run(&api, "60");
+    calls(&api, "/health", previous + 1);
+    let log = text(&restarted.stop()).1;
+    assert_eq!(log.matches("cm run: owner note:").count(), 1, "{log}");
     assert!(requests(&api, "/starts").is_empty());
 }
 
@@ -941,7 +1097,7 @@ fi
         ] {
             assert!(held[0].contains(detail), "{detail}: {stderr}");
         }
-        assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
+        assert_eq!(rig.gauge_calls(), [CODEX_ARGS; 3]);
         assert_eq!(start_lanes(&api), ["build"]);
         let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
         assert_eq!(
@@ -988,6 +1144,10 @@ fn deadline_kills_the_gauge_group_preserves_stderr_and_reads_again() {
         &format!(
             r#"if [ ! -f "$HOME/gauge-recovered" ]; then
     printf '%s | %s\n' "$*" "${{CLAUDE_CONFIG_DIR:-none}}" >> "$HOME/gauge-calls"
+    if [ ! -f "$HOME/first-failure" ]; then
+        touch "$HOME/first-failure"
+        exit 7
+    fi
     echo 'waiting on provider' >&2
     sleep 38 &
     child=$!
@@ -1047,15 +1207,22 @@ fi
     ] {
         assert!(held[0].contains(detail), "{detail}: {stderr}");
     }
-    assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
+    assert_eq!(rig.gauge_calls(), [CODEX_ARGS; 3]);
     assert_eq!(start_lanes(&api), ["build"]);
 }
 
 #[test]
 fn an_interrupt_is_observed_between_gauges_and_before_the_first_start() {
-    for (provider, expected_calls) in [("codex", 1), ("claude", 2)] {
+    for (provider, expected_calls, failed) in [
+        ("codex", 1, false),
+        ("claude", 2, false),
+        ("codex", 1, true),
+    ] {
         let rig = Rig::new();
         rig.profiles(&[("review", "example")]);
+        if failed {
+            fs::write(rig.path("home/gauge-codex.json"), "[]").unwrap();
+        }
         tool(
             &rig.path("bin"),
             "codexbar",
@@ -1078,7 +1245,8 @@ fi
         until(|| rig.path("home/gauge-ready").exists().then_some(()));
         runner.interrupt();
         fs::write(rig.path("home/gauge-release"), b"").unwrap();
-        runner.finish();
+        let log = text(&runner.finish()).1;
+        assert!(!log.contains("owner note:"), "{log}");
         assert_eq!(rig.gauge_calls().len(), expected_calls);
         assert!(start_lanes(&api).is_empty());
         assert!(requests(&api, "/health").is_empty());
@@ -1141,9 +1309,9 @@ case $(wc -l < "$HOME/gauge-calls" | tr -d ' ') in
 1) echo '[{"usage":{"secondary":{"usedPercent":95,"resetsAt":"2030-01-01T00:00:00Z"}}}]' ;;
 2) echo '[{"usage":{"secondary":{"usedPercent":96}}}]' ;;
 3) echo '[{"usage":{"secondary":{"usedPercent":97,"resetsAt":"2030-01-08T00:00:00Z"}}}]' ;;
-4) echo 'unreadable' ;;
-5) echo 'offline' >&2; exit 7 ;;
-6|8) echo '[{"usage":{"secondary":{"usedPercent":10}}}]' ;;
+4|5) echo 'unreadable' ;;
+6|7) echo 'offline' >&2; exit 7 ;;
+8|10) echo '[{"usage":{"secondary":{"usedPercent":10}}}]' ;;
 *) echo '[{"usage":{"secondary":{"usedPercent":98}}}]' ;;
 esac
 "#,

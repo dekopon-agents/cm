@@ -12,7 +12,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::Instrument;
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
-use super::history::{self, Budget};
+use super::history::{self, Budget, Targets};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
 use super::wait::{Notices, Read};
 use super::{
@@ -77,6 +77,7 @@ pub(super) async fn run(
     let mut setups = SetupLanes::default();
     let mut history = History::open(epoch)?;
     let mut notices = Notices::default();
+    let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
@@ -124,6 +125,7 @@ pub(super) async fn run(
             config: config.as_ref(),
             notices: &mut notices,
             weekly_holds: BTreeSet::new(),
+            targets: &mut targets,
             interrupt: &mut interrupt,
             setups: &mut setups,
             history: &mut history,
@@ -145,6 +147,7 @@ pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
     weekly_holds: BTreeSet<String>,
+    targets: &'a mut Targets,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
     history: &'a mut History,
@@ -184,7 +187,7 @@ impl Config {
 
 struct PlannedLane<'a, 'c> {
     row: &'a types::LaneDemand,
-    cards: &'a [String],
+    cards: Vec<&'a str>,
     ready: Ready<'c>,
     budget: Budget,
 }
@@ -233,6 +236,7 @@ impl Pass<'_> {
         if self.interrupted().await {
             return Ok(());
         }
+        self.targets.refresh(events, demand.received);
         if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
             self.notices.demand(lanes);
             return Ok(());
@@ -325,7 +329,11 @@ impl Pass<'_> {
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
             in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
-            if pending >= row.claimable.len() {
+            let cards =
+                history.candidates(row, &events.entries, demand, pending, self.targets, |id| {
+                    demand.failed_before_claim(self.history.failure(id))
+                });
+            if pending >= row.claimable.len() && cards.is_empty() {
                 tracing::debug!(lane, pending, "starts already pending");
                 continue;
             }
@@ -334,11 +342,16 @@ impl Pass<'_> {
                 continue;
             }
             if same(lane, SHIP)
-                || matches!(
-                    self.setups.starts(self.history, lane, self.began),
-                    Starts::Hold
-                )
+                && self
+                    .history
+                    .skip_ships(&history, &row.claimable, self.began)
             {
+                continue;
+            }
+            if matches!(
+                self.setups.starts(self.history, lane, self.began),
+                Starts::Hold
+            ) {
                 continue;
             }
             let config = match self.config {
@@ -348,6 +361,15 @@ impl Pass<'_> {
                     continue;
                 }
             };
+            let ship = if same(lane, SHIP) {
+                let Some((checkout, logs)) = config.runner.lane(lane).and_then(Lane::ship) else {
+                    self.notices.missing_ship(lane);
+                    continue;
+                };
+                Some(Ready::Ship { checkout, logs })
+            } else {
+                None
+            };
             let limit = match config.runner.ceiling(lane) {
                 Ok(limit) => limit,
                 Err(error) => {
@@ -355,7 +377,6 @@ impl Pass<'_> {
                     continue;
                 }
             };
-            let cards = super::candidates(row, pending);
             if !cards.is_empty() {
                 history
                     .resolve_leases(epoch, lane, events, demand.received)
@@ -368,19 +389,26 @@ impl Pass<'_> {
                 }
                 continue;
             }
-            let ready = match Ready::lane(config, lane) {
-                Ok(ready) => ready,
-                Err(error) => {
-                    self.notices.fault(lane, error);
-                    continue;
+            let ready = if let Some(ship) = ship {
+                ship
+            } else {
+                match Model::lane(config, lane) {
+                    Ok(model) => Ready::Model(model),
+                    Err(error) => {
+                        self.notices.fault(lane, error);
+                        continue;
+                    }
                 }
             };
             if cards.is_empty() {
-                let account = ready.account();
+                let account = match &ready {
+                    Ready::Model(model) => Some(model.account().to_string()),
+                    Ready::Ship { .. } => None,
+                };
                 if row.capacity_left == Some(0) {
-                    tracing::debug!(lane, %account, "no room");
+                    tracing::debug!(lane, account, "no room");
                 } else {
-                    tracing::debug!(lane, %account, pending, "starts already pending");
+                    tracing::debug!(lane, account, pending, "starts already pending");
                 }
             }
             planned.push(PlannedLane {
@@ -395,17 +423,26 @@ impl Pass<'_> {
         };
         let mut gauges = BTreeMap::new();
         for plan in planned.iter().filter(|plan| !plan.cards.is_empty()) {
-            let account = plan.ready.account();
+            let Ready::Model(model) = &plan.ready else {
+                continue;
+            };
+            let account = model.account();
             if let Entry::Vacant(entry) = gauges.entry(account) {
                 if self.interrupt.wait(Duration::ZERO).await {
                     return in_flight;
                 }
-                let profile_dir = plan
-                    .ready
-                    .profile
-                    .as_ref()
-                    .map(|profile| profile.path.as_path());
-                entry.insert(Gate::read(account, profile_dir));
+                let profile_dir = model.profile.as_ref().map(|profile| profile.path.as_path());
+                let Some(gate) = Gate::read(
+                    account,
+                    profile_dir,
+                    self.notices,
+                    self.interrupt.wait(Duration::ZERO),
+                )
+                .await
+                else {
+                    return in_flight;
+                };
+                entry.insert(gate);
             }
         }
 
@@ -413,12 +450,22 @@ impl Pass<'_> {
         'lanes: for mut plan in planned {
             let lane = plan.row.lane.as_str();
             let ready = &plan.ready;
-            let account = ready.account();
-            let Some(gauge) = gauges.get_mut(&account) else {
-                // A full lane alone does not trigger a gauge read.
-                continue;
+            let mut meter = match ready {
+                Ready::Ship { .. } => None,
+                Ready::Model(model) => {
+                    let account = model.account();
+                    let Some(gauge) = gauges.get_mut(&account) else {
+                        // A full lane alone does not trigger a gauge read.
+                        continue;
+                    };
+                    Some((
+                        account,
+                        gauge,
+                        config.push_through.get(&account.to_string()),
+                    ))
+                }
             };
-            let until = config.push_through.get(&account.to_string());
+            let account_name = meter.as_ref().map(|(account, _, _)| account.to_string());
             for card in plan.cards {
                 if plan.budget.slots() == 0 {
                     if let Some((limit, release)) = plan.budget.hold() {
@@ -426,7 +473,10 @@ impl Pass<'_> {
                     }
                     continue 'lanes;
                 }
-                if gauge.hold().is_some() {
+                if meter
+                    .as_ref()
+                    .is_some_and(|(_, gauge, _)| gauge.hold().is_some())
+                {
                     break;
                 }
                 if self.interrupt.wait(Duration::ZERO).await {
@@ -439,14 +489,20 @@ impl Pass<'_> {
                 let launch = match Id::random() {
                     Ok(launch) => launch,
                     Err(error) => {
-                        tracing::info!(lane, card, account = %account, "cm run: starts: {lane}: no launch randomness: {error}");
+                        tracing::info!(
+                            lane,
+                            card,
+                            account = account_name.as_deref(),
+                            "cm run: starts: {lane}: no launch randomness: {error}"
+                        );
                         break;
                     }
                 };
-                if matches!(
-                    gauge.permission(account, until, tokens::now()),
-                    Permission::Hold
-                ) {
+                let mut permission = |now| match &mut meter {
+                    Some((account, gauge, until)) => gauge.permission(*account, *until, now),
+                    None => Permission::Start,
+                };
+                if matches!(permission(tokens::now()), Permission::Hold) {
                     break;
                 }
                 let mut pushed_through = None;
@@ -456,11 +512,11 @@ impl Pass<'_> {
                         id: Some(launch.as_str()),
                         card: None,
                         lane,
-                        account: Some(&account.to_string()),
+                        account: account_name.as_deref(),
                     }),
                 );
                 trace.requested_card(card);
-                let start = tracing::info_span!("start", lane, card, %launch, account = account.to_string());
+                let start = tracing::info_span!("start", lane, card, %launch, account = account_name.as_deref());
                 let started = trace
                     .result(async {
                         let authorize = || {
@@ -470,7 +526,7 @@ impl Pass<'_> {
                                 return None;
                             }
                             let now = tokens::now();
-                            match gauge.permission(account, until, now) {
+                            match permission(now) {
                                 Permission::Start => Some(now),
                                 Permission::PushThrough(until) => {
                                     pushed_through = Some(until);
@@ -482,21 +538,28 @@ impl Pass<'_> {
                                 }
                             }
                         };
-                        if !confirm_start(epoch, lane, &launch, &mut plan.budget, authorize, &start)
-                            .await?
-                        {
+                        let mut reserved_at = None;
+                        let reserve = |at| reserved_at = Some(at);
+                        let confirmed =
+                            confirm_start(epoch, lane, &launch, reserve, authorize, &start).await;
+                        if let Some(at) = reserved_at {
+                            plan.budget.reserve(at);
+                            self.targets.remember(&launch, lane, card, at);
+                        }
+                        if !confirmed? {
                             return Ok(None);
                         }
                         let _start = start.enter();
-                        in_flight.insert(card.as_str());
-                        self.history.confirm(lane, &launch, ready.logs);
+                        self.targets.confirm(&launch);
+                        in_flight.insert(card);
+                        self.history.confirm(lane, &launch, ready.logs(), card);
                         launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
                             .map(Some)
                     })
                     .await;
                 let _start = start.enter();
-                if let Some(until) = pushed_through {
-                    gauge.announce(account, until);
+                if let (Some((account, gauge, _)), Some(until)) = (&mut meter, pushed_through) {
+                    gauge.announce(*account, until);
                 }
                 match started {
                     Ok(None) => break,
@@ -518,11 +581,12 @@ impl Pass<'_> {
                     }
                 }
             }
-            if plan
-                .row
-                .claimable
-                .iter()
-                .any(|card| !in_flight.contains(card.as_str()))
+            if let Some((account, _, _)) = meter
+                && plan
+                    .row
+                    .claimable
+                    .iter()
+                    .any(|card| !in_flight.contains(card.as_str()))
             {
                 waiting.push((lane, account));
             }
@@ -770,6 +834,7 @@ impl Settings {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lane {
+    checkout: Option<PathBuf>,
     origin: Option<String>,
     worktrees: Option<PathBuf>,
     logs: Option<PathBuf>,
@@ -778,6 +843,13 @@ struct Lane {
 }
 
 impl Lane {
+    fn ship(&self) -> Option<(&Path, &Path)> {
+        let checkout = self.checkout.as_deref()?;
+        let logs = self.logs.as_deref()?;
+        (!checkout.as_os_str().is_empty() && !logs.as_os_str().is_empty())
+            .then_some((checkout, logs))
+    }
+
     fn worktrees(&self) -> Option<&Path> {
         self.worktrees
             .as_deref()
@@ -1013,7 +1085,7 @@ impl WorkerPlan {
             return None;
         };
         let account = account_for(profile.as_ref());
-        let gate = Gate::read_for("cm work", account, self.profile_dir());
+        let gate = Gate::manual(account, self.profile_dir());
         Some(WorkerGate {
             account,
             until: until.as_ref(),
@@ -1181,7 +1253,21 @@ pub(crate) fn manual(
     }
 }
 
-struct Ready<'a> {
+enum Ready<'a> {
+    Model(Model<'a>),
+    Ship { checkout: &'a Path, logs: &'a Path },
+}
+
+impl Ready<'_> {
+    fn logs(&self) -> &Path {
+        match self {
+            Self::Model(model) => model.logs,
+            Self::Ship { logs, .. } => logs,
+        }
+    }
+}
+
+struct Model<'a> {
     origin: &'a str,
     repositories: Option<&'a BTreeMap<String, String>>,
     worktrees: &'a Path,
@@ -1192,7 +1278,7 @@ struct Ready<'a> {
     direct: bool,
 }
 
-impl<'a> Ready<'a> {
+impl<'a> Model<'a> {
     fn lane(config: &'a Config, lane: &str) -> Result<Self, Error> {
         let row = config.table.body.lanes.iter().find_map(|row| match row {
             types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
@@ -1287,24 +1373,8 @@ impl<'a> Ready<'a> {
                 outcome,
             });
         }
-        let log_path = log_path(self.logs, launch);
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .map_err(|e| Error::io(&log_path, e))?;
-        // The worker inherits the lock on its log until it exits. A new loop
-        // process can tell whether the worker is still setting up after a restart.
-        if let Err(error) = log.try_lock() {
-            tracing::info!("cm run: cannot track setup worker {launch}: {error}");
-        }
-        let stderr = log.try_clone().map_err(|e| Error::io(&log_path, e))?;
-        let cm =
-            std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
-        let tokens = tokens::root()?;
-        let tokens = std::path::absolute(&tokens).map_err(|e| Error::io(&tokens, e))?;
-        let mut command = Spec::new(cm);
-        command.args(["--epoch", epoch.as_str(), "work"]);
+        let mut command = worker_command(epoch)?;
+        command.arg("work");
         if self.direct {
             command.arg("--direct");
         } else if !same(lane, MERGE) {
@@ -1345,33 +1415,73 @@ impl<'a> Ready<'a> {
                 card,
                 "--",
             ])
-            .args(&self.command)
-            .env(RUN_WORKER_LAUNCH, launch.as_str())
-            .env("CM_TOKEN_DIR", tokens)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
+            .args(&self.command);
         if let Some(profile) = &self.profile {
             command.env("CLAUDE_CONFIG_DIR", &profile.path);
         } else {
             command.env_remove("CLAUDE_CONFIG_DIR");
         }
-        telemetry::runner_child(
-            &mut command,
-            telemetry::Launch {
-                id: Some(launch.as_str()),
-                card: None,
-                lane,
-                account: Some(&self.account().to_string()),
-            },
-        );
-        let pid = command.detached(log, stderr).map_err(|e| Error::Tool {
-            command: "cm work".to_owned(),
-            why: e.to_string(),
-        })?;
-        tracing::info!(pid, log_path = ?log_path, "worker launched");
-        Ok(Launch::Worker)
+        detach(
+            command,
+            "cm work",
+            self.logs,
+            lane,
+            launch,
+            Some(&self.account().to_string()),
+        )
     }
+}
+
+fn worker_command(epoch: &Id) -> Result<Spec, Error> {
+    let cm = std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
+    let tokens = tokens::root()?;
+    let tokens = std::path::absolute(&tokens).map_err(|e| Error::io(&tokens, e))?;
+    let mut command = Spec::new(cm);
+    command
+        .args(["--epoch", epoch.as_str()])
+        .env("CM_TOKEN_DIR", tokens)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    Ok(command)
+}
+
+fn detach(
+    mut command: Spec,
+    name: &str,
+    logs: &Path,
+    lane: &str,
+    launch: &Id,
+    account: Option<&str>,
+) -> Result<Launch, Error> {
+    let log_path = log_path(logs, launch);
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| Error::io(&log_path, e))?;
+    // The worker inherits the lock on its log until it exits. A new loop
+    // process can tell whether the worker is still setting up after a restart.
+    if let Err(error) = log.try_lock() {
+        tracing::info!("cm run: cannot track setup worker {launch}: {error}");
+    }
+    let stderr = log.try_clone().map_err(|e| Error::io(&log_path, e))?;
+    command.env(RUN_WORKER_LAUNCH, launch.as_str());
+    telemetry::runner_child(
+        &mut command,
+        telemetry::Launch {
+            id: Some(launch.as_str()),
+            card: None,
+            lane,
+            account,
+        },
+    );
+    let pid = command.detached(log, stderr).map_err(|e| Error::Tool {
+        command: name.to_owned(),
+        why: e.to_string(),
+    })?;
+    tracing::info!(pid, log_path = ?log_path, "worker launched");
+    Ok(Launch::Worker)
 }
 
 /// Git accepts both URLs and SSH addresses of the form `[user@]host:path`.
@@ -1427,7 +1537,7 @@ async fn confirm_start(
     epoch: &Id,
     lane: &str,
     launch: &Id,
-    budget: &mut Budget,
+    reserve: impl FnOnce(u64),
     authorize: impl FnOnce() -> Option<u64>,
     start: &tracing::Span,
 ) -> Result<bool, Error> {
@@ -1468,7 +1578,7 @@ async fn confirm_start(
                 Err(Error::Refused(_) | Error::Token(_) | Error::Upgrade { .. })
             ))
     {
-        budget.reserve(at);
+        reserve(at);
     }
     let Some(started) = reply? else {
         return Ok(false);
@@ -1494,6 +1604,27 @@ fn launch_worker(
     launch: &Id,
     events: &[types::Logged],
 ) -> Result<Launch, Error> {
+    let ready = match ready {
+        Ready::Ship { checkout, logs } => {
+            fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
+            let mut command = worker_command(epoch)?;
+            command
+                .args(["ship-worker", "--launch", launch.as_str(), "--card", card])
+                .arg("--checkout")
+                .arg(checkout)
+                .arg("--setup-status")
+                .arg(setup::path(logs, launch));
+            let worker = detach(command, "cm ship-worker", logs, lane, launch, None)?;
+            if let Err(error) = ctx.show(
+                &serde_json::json!({"lane": lane, "launch": launch, "card": card, "checkout": checkout}),
+                || format!("lane={lane} launch={launch} card={card} checkout={}", checkout.display()),
+            ) {
+                tracing::info!("cm run: starts: {lane} launch={launch} card={card}: {error}");
+            }
+            return Ok(worker);
+        }
+        Ready::Model(model) => model,
+    };
     let clone = ready.worktrees.join(launch.as_str());
     let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
     let warning = reviews::warning(card, events);

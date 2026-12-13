@@ -1,10 +1,10 @@
-//! Only the last reason printed for each lane survives a successful pass.
+//! Remember lane holds and read failures independently across loop passes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 
-use super::stamp;
+use super::{gauge::Account, stamp};
 use crate::api::types;
 use crate::id::same;
 
@@ -13,6 +13,7 @@ enum Reason {
     Ceiling(NonZeroUsize, u64),
     Weekly(String),
     Fault,
+    MissingShip,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -26,6 +27,7 @@ pub(super) enum Read {
 pub(super) struct Notices {
     lanes: BTreeMap<String, Reason>,
     failed: BTreeSet<Read>,
+    unread: BTreeSet<String>,
 }
 
 fn one_line(detail: impl Display) -> String {
@@ -55,6 +57,24 @@ impl Notices {
         }
     }
 
+    pub(super) fn gauge<T, E: Display>(&mut self, account: Account<'_>, reading: &Result<T, E>) {
+        let account = account.to_string();
+        match reading {
+            Err(error) if self.unread.insert(account.clone()) => {
+                tracing::info!(
+                    account,
+                    "cm run: owner note: codexbar failed to read the {account} weekly gauge twice ({}). \
+                     No new starts on {account} until the gauge reads again, even with push_through.",
+                    one_line(error)
+                );
+            }
+            Ok(_) if self.unread.remove(&account) => {
+                tracing::info!(account, "cm run: {account} weekly gauge reads again");
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn demand(&mut self, rows: &[types::LaneDemand]) {
         self.lanes.retain(|lane, _| {
             rows.iter()
@@ -76,6 +96,14 @@ impl Notices {
             tracing::info!(lane, account, "cm run: {lane} held ({})", one_line(detail));
             self.lanes.insert(key, reason);
         }
+    }
+
+    pub(super) fn missing_ship(&mut self, lane: &str) {
+        self.say(
+            lane,
+            Reason::MissingShip,
+            "set checkout and logs in [lanes.ship] to enable shipping",
+        );
     }
 
     pub(super) fn fault(&mut self, lane: &str, error: impl Display) {
