@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, IsTerminal, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,41 @@ struct Record {
 
 fn path() -> Result<PathBuf, Error> {
     Ok(setup::state_root()?.join("spend.jsonl"))
+}
+
+pub(crate) fn reset(ctx: &Ctx) -> Result<(), Error> {
+    let input = io::stdin();
+    if !input.is_terminal() {
+        return Err(Error::SpendResetNeedsTerminal);
+    }
+    writeln!(
+        io::stderr(),
+        "Type reset and press Enter to clear the local spend counter across all epochs."
+    )
+    .map_err(|e| Error::io(Path::new("stderr"), e))?;
+    let mut answer = String::new();
+    input
+        .read_line(&mut answer)
+        .map_err(|e| Error::io(Path::new("stdin"), e))?;
+    if answer != "reset\n" {
+        return Err(Error::SpendResetCancelled);
+    }
+
+    // The append position orders simultaneous finishes even in the same second.
+    // Publish it atomically without moving the file under a running worker.
+    let path = path()?;
+    let offset = match fs::metadata(&path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) => return Err(Error::io(&path, e)),
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+    }
+    setup::write(&path.with_extension("reset"), &offset)?;
+    ctx.show(&serde_json::json!({"reset": true}), || {
+        "Local spend reset.".into()
+    })
 }
 
 pub(crate) fn record(
@@ -214,7 +249,7 @@ fn ranked(groups: Groups) -> Vec<Row> {
     rows
 }
 
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 struct Report {
     since: Option<u64>,
     total: Total,
@@ -223,21 +258,51 @@ struct Report {
     by_card: Vec<Row>,
 }
 
+fn records(path: &Path, mut visit: impl FnMut(Record)) -> Result<u64, Error> {
+    let offset = setup::read::<u64>(&path.with_extension("reset"))?.map_or(0, |(_, n)| n);
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound && offset == 0 => return Ok(0),
+        Err(e) => return Err(Error::io(path, e)),
+    };
+    if offset != 0 {
+        let length = file.metadata().map_err(|e| Error::io(path, e))?.len();
+        if offset > length {
+            return Err(Error::SpendResetPastEnd {
+                path: path.to_owned(),
+                offset,
+                length,
+            });
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| Error::io(path, e))?;
+    }
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|e| Error::io(path, e))?;
+        visit(serde_json::from_str(&line).map_err(|e| {
+            let since = if offset == 0 { "" } else { " since reset" };
+            Error::Input(format!(
+                "{}: line {}{since}: {e}",
+                path.display(),
+                index + 1
+            ))
+        })?);
+    }
+    Ok(offset)
+}
+
+pub(crate) fn current() -> Result<(u64, f64), Error> {
+    let mut total = Total::default();
+    let offset = records(&path()?, |record| total.add(record.cost_usd))?;
+    Ok((offset, total.cost_usd))
+}
+
 impl Report {
     fn read(path: &Path) -> Result<Self, Error> {
         let mut since = None;
         let mut total = Total::default();
         let (mut models, mut lanes, mut cards) = (Groups::new(), Groups::new(), Groups::new());
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(Error::io(path, e)),
-        };
-        for (index, line) in BufReader::new(file).lines().enumerate() {
-            let line = line.map_err(|e| Error::io(path, e))?;
-            let r: Record = serde_json::from_str(&line).map_err(|e| {
-                Error::Input(format!("{}: line {}: {e}", path.display(), index + 1))
-            })?;
+        records(path, |r| {
             since = Some(r.ended_at.min(since.unwrap_or(r.ended_at)));
             let card = format!("{}/{}", r.epoch, r.card).to_ascii_lowercase();
             total.add(r.cost_usd);
@@ -247,7 +312,7 @@ impl Report {
                 .or_default()
                 .add(r.cost_usd);
             cards.entry(Some(card)).or_default().add(r.cost_usd);
-        }
+        })?;
         Ok(Self {
             since,
             total,
@@ -366,6 +431,31 @@ mod tests {
         assert_eq!(report.by_card[0].name.as_deref(), Some("demo/item"));
         assert_eq!(report.by_card[0].total.cost_usd, 2.);
         assert_eq!(report.by_card[0].total.unknown, 1);
+    }
+
+    #[test]
+    fn interrupted_reset_leaves_the_previous_boundary_in_force() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("spend.jsonl");
+        let marker = path.with_extension("reset");
+        let record = r#"{"epoch":"demo","card":"one","lane":"a","launch":"first","ended_at":42,"cost_usd":1.25}"#;
+        let line = format!("{record}\n");
+        fs::write(&path, line.repeat(2)).unwrap();
+        setup::write(&marker, &line.len()).unwrap();
+        // An interrupted write before the atomic rename cannot advance the counter.
+        fs::write(
+            path.with_extension("part-unfinished"),
+            (2 * line.len()).to_string(),
+        )
+        .unwrap();
+        let report = Report::read(&path).unwrap();
+        assert_eq!(report.total.cost_usd, 1.25);
+        assert_eq!(report.by_card[0].total.runs, 1);
+        fs::write(&path, "").unwrap();
+        assert!(matches!(
+            Report::read(&path),
+            Err(Error::SpendResetPastEnd { .. })
+        ));
     }
 
     #[test]

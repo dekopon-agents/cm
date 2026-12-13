@@ -19,6 +19,8 @@ mod reviews;
 mod setup;
 #[path = "run_loop/ship.rs"]
 mod ship;
+#[path = "run_loop/spend.rs"]
+mod spend;
 #[path = "run_loop/trace.rs"]
 mod trace;
 

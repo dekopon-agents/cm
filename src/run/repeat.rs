@@ -100,6 +100,7 @@ pub(super) async fn run(
         // A temporary settings error, or a new log directory, does not make
         // previously observed clone failures eligible for the watchdog.
         if let Ok(config) = &config {
+            notices.refresh_spend(config.runner.run.spend_limit_usd);
             for (lane, settings) in &config.runner.lanes {
                 if let Some(logs) = &settings.logs
                     && !logs.as_os_str().is_empty()
@@ -283,6 +284,9 @@ impl Pass<'_> {
                 trace.error(super::DUTY_FAILED);
                 span.in_scope(|| tracing::info!("cm run: faults: {error}"));
             }
+            if self.notices.spend_held() {
+                return Ok(());
+            }
             let in_flight = self
                 .starts(ctx, epoch, lanes, events, demand, &faulted)
                 .await;
@@ -293,6 +297,10 @@ impl Pass<'_> {
             super::pending_cards(lanes, &events.entries, demand, Some(self.history))
         };
         if self.interrupted().await {
+            return Ok(());
+        }
+        // A worker may have finished during the pass, even if the board failed.
+        if self.spend_held() {
             return Ok(());
         }
         // A retry can succeed after this pass has already held the lane.
@@ -310,6 +318,18 @@ impl Pass<'_> {
             &in_flight,
         )
         .await
+    }
+
+    fn spend_held(&mut self) -> bool {
+        // Once a pass skips work, keep the exemption from stalls for that pass.
+        if self.notices.spend_held() {
+            return true;
+        }
+        if let Ok(config) = self.config {
+            self.notices
+                .refresh_spend(config.runner.run.spend_limit_usd);
+        }
+        self.notices.spend_held()
     }
 
     async fn starts<'a>(
@@ -531,6 +551,10 @@ impl Pass<'_> {
                                 trace.outcome("setup_held");
                                 return None;
                             }
+                            if self.spend_held() {
+                                trace.outcome("spend_held");
+                                return None;
+                            }
                             let now = tokens::now();
                             match permission(now) {
                                 Permission::Start => Some(now),
@@ -631,12 +655,14 @@ struct Settings {
 struct RunSettings {
     #[serde(deserialize_with = "read_ceiling")]
     ceiling: usize,
+    spend_limit_usd: Option<f64>,
 }
 
 impl Default for RunSettings {
     fn default() -> Self {
         Self {
             ceiling: DEFAULT_CEILING,
+            spend_limit_usd: None,
         }
     }
 }
@@ -933,11 +959,18 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
             path.display()
         ))
     })?;
-    let problems: Vec<_> = settings
+    let mut problems: Vec<_> = settings
         .prices
         .iter()
         .flat_map(|(name, p)| p.problems(name))
         .collect();
+    if settings
+        .run
+        .spend_limit_usd
+        .is_some_and(|limit| !limit.is_finite() || limit < 0.)
+    {
+        problems.push("run.spend_limit_usd must be finite and non-negative".to_owned());
+    }
     if !problems.is_empty() {
         return Err(Error::Input(format!(
             "{}: {}",
@@ -1598,7 +1631,7 @@ async fn confirm_start(
         let body = &body;
         let authorize = authorize.take();
         Ok(async move {
-            // Recheck setup holds and the gauge after client setup, just before
+            // Recheck setup, spend and the gauge after client setup, just before
             // the first send. A later failure holds the next start while this
             // launch keeps its retries.
             if let Some(authorize) = authorize
@@ -1751,6 +1784,18 @@ mod settings_tests {
             panic!("expected invalid settings");
         };
         assert_eq!(error.to_string(), format!("{}: {expected}", path.display()));
+    }
+
+    #[test]
+    fn invalid_spend_limits_are_reported_with_bad_prices() {
+        for value in ["-1", "inf", "-inf", "nan"] {
+            assert_settings_error(
+                &format!(
+                    "[run]\nspend_limit_usd = {value}\n[prices.example]\ninput = -1\ncached_input = 0\ncache_write = 0\noutput = 0"
+                ),
+                "prices.example.input must be finite and non-negative, run.spend_limit_usd must be finite and non-negative",
+            );
+        }
     }
 
     #[test]

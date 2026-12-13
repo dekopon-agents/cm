@@ -153,7 +153,8 @@ stall per lane per pass. They try cards in claimable order until a filing succee
 They skip cards covered by pending or newly confirmed starts and lanes where the
 pass filed a fault. A newer card write or lease end delays that card's stall.
 The loop also skips lanes it holds this pass for a weekly account gauge or failed
-setups. An existing pause, an hourly ceiling or a failed board read still allows stalls.
+setups. An existing pause, an hourly ceiling or a failed board read still allows stalls
+unless the loop is holding all starts for spend.
 
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
 settings file. Use the account's weekly `resetsAt` from `codexbar` as `until`.
@@ -219,10 +220,24 @@ API has the history, the board also shows each lane's total setup releases.
 
 ### Local spend
 
-`cm spend` totals known list prices in US dollars across all epochs on this machine.
+`cm spend` totals known list prices in US dollars across all epochs on this machine
+since the last reset.
 It shows the number of runs and how many had unknown costs, then breaks those totals
 down by model, lane and card (epoch/card) in descending order of cost. Use
 `cm spend --json` for unrounded amounts. Neither command needs the API.
+
+Set `spend_limit_usd = 5000` under `[run]` in the runner settings to have
+`cm run --loop` hold new starts, including ship, at $5,000. The limit is optional
+and accepts any finite non-negative dollar amount. The loop checks before each
+new start. In-flight starts and workers finish, so the recorded total can go over
+the limit. Unknown costs do not count. If the history is unreadable, the loop
+holds starts until it can read it again. The loop skips stall filing during either hold.
+
+Run `cm spend reset` and type `reset` on a terminal to start counting from zero.
+The command saves the current byte position in `spend.reset` beside the history
+without erasing any records. Workers that finish later count toward the new total.
+The loop checks again on the next pass. The limit does not apply to `cm run --once`
+or manual `cm work`.
 
 When a harness ends, `cm work` appends one JSON line to `$XDG_STATE_HOME/cm/spend.jsonl`
 (default `~/.local/state/cm/spend.jsonl`). Each line records the end time in Unix

@@ -69,6 +69,13 @@ pub enum Error {
     WorkerCommandNeedsLaunch,
     MergeNeedsLoop,
     WorkerWithoutKit(Id),
+    SpendResetNeedsTerminal,
+    SpendResetCancelled,
+    SpendResetPastEnd {
+        path: PathBuf,
+        offset: u64,
+        length: u64,
+    },
     WorkerSettings {
         lane: Id,
         problems: Vec<String>,
@@ -146,6 +153,9 @@ impl Error {
             | Self::WorkerCommandNeedsLaunch
             | Self::MergeNeedsLoop
             | Self::WorkerWithoutKit(_)
+            | Self::SpendResetNeedsTerminal
+            | Self::SpendResetCancelled
+            | Self::SpendResetPastEnd { .. }
             | Self::WorkerSettings { .. }
             | Self::WorkerStartHeld { .. }
             | Self::DirectPull { .. }
@@ -217,6 +227,19 @@ impl fmt::Display for Error {
             Self::WorkerWithoutKit(lane) => write!(
                 f,
                 "lane {lane} has no kit. Use a recorded launch with --launch <id> -- <command>"
+            ),
+            Self::SpendResetNeedsTerminal => {
+                f.write_str("cm spend reset requires confirmation on a terminal")
+            }
+            Self::SpendResetCancelled => f.write_str("spend reset cancelled"),
+            Self::SpendResetPastEnd {
+                path,
+                offset,
+                length,
+            } => write!(
+                f,
+                "{}: spend reset at byte {offset} is past the end of the {length}-byte history",
+                path.display()
             ),
             Self::WorkerSettings { lane, problems } => {
                 write!(f, "settings for lane {lane}: {}", problems.join(", "))
