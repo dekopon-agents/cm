@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 
+use super::gauge::{Refusal, WeeklyHold};
 use super::stamp;
 use crate::api::types;
 use crate::id::same;
@@ -11,7 +12,7 @@ use crate::id::same;
 #[derive(PartialEq, Eq)]
 enum Reason {
     Ceiling(NonZeroUsize, u64),
-    Weekly(String),
+    Weekly(String, Option<Refusal>),
     Fault,
 }
 
@@ -78,11 +79,18 @@ impl Notices {
         self.say(lane, Reason::Fault, format_args!("fault: {error}"));
     }
 
-    pub(super) fn weekly(&mut self, lane: &str, account: impl Display, detail: &str) {
+    pub(super) fn clear_weekly(&mut self, lane: &str) {
+        let key = lane.to_ascii_lowercase();
+        if matches!(self.lanes.get(&key), Some(Reason::Weekly(..))) {
+            self.lanes.remove(&key);
+        }
+    }
+
+    pub(super) fn weekly(&mut self, lane: &str, account: impl Display, hold: &WeeklyHold) {
         self.say(
             lane,
-            Reason::Weekly(account.to_string()),
-            format_args!("{account} weekly gauge: {detail}"),
+            Reason::Weekly(account.to_string(), hold.refusal.clone()),
+            format_args!("{account} weekly gauge: {}", hold.detail),
         );
     }
 

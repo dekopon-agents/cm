@@ -97,11 +97,23 @@ impl Spec {
     }
 
     /// `shown` is the caller's command and arguments, with any credentials omitted.
+    pub(crate) fn start(&self, shown: &str, mode: Mode<'_>) -> Result<Output, Failure> {
+        self.start_preserving_stdout(shown, mode, &mut Vec::new())
+    }
+
+    /// Leave bytes already read in `stdout` on failure. A stalled gauge can
+    /// still have reported a weekly reset. Never put these bytes in diagnostics.
     #[allow(
         clippy::disallowed_methods,
         reason = "construct commands at the process owner"
     )]
-    pub(crate) fn start(&self, shown: &str, mode: Mode<'_>) -> Result<Output, Failure> {
+    pub(crate) fn start_preserving_stdout(
+        &self,
+        shown: &str,
+        mode: Mode<'_>,
+        stdout: &mut Vec<u8>,
+    ) -> Result<Output, Failure> {
+        stdout.clear();
         let Mode::Run {
             class,
             shorter,
@@ -135,7 +147,7 @@ impl Spec {
             command: shown.to_owned(),
             cause,
         })?;
-        run(&mut child, shown, limit, stdin, began)
+        run(&mut child, shown, limit, stdin, began, stdout)
     }
 }
 
@@ -145,6 +157,7 @@ fn run(
     limit: Limit,
     stdin: Option<&[u8]>,
     began: Instant,
+    stdout: &mut Vec<u8>,
 ) -> Result<Output, Failure> {
     let Limit::Run { effective, .. } = limit;
     let end = if effective.is_zero() {
@@ -153,15 +166,15 @@ fn run(
             stderr: Vec::new(),
         })
     } else {
-        collect(child, stdin.unwrap_or_default(), began + effective)
+        collect(child, stdin.unwrap_or_default(), began + effective, stdout)
     };
     match end {
-        Ok(Collected::Complete(mut output, broken)) => {
+        Ok(Collected::Complete { stderr, broken }) => {
             // waitid already saw the exit. Reap now that there will be no signal.
-            output.status = child
+            let status = child
                 .wait()
                 .map_err(|cause| failed(child, shown, Step::Waiting, cause))?;
-            if let Some(cause) = broken.filter(|_| output.status.success()) {
+            if let Some(cause) = broken.filter(|_| status.success()) {
                 return Err(Failure::Broke {
                     command: shown.to_owned(),
                     step: Step::WritingStdin,
@@ -169,7 +182,11 @@ fn run(
                     cleanup: Vec::new(),
                 });
             }
-            Ok(output)
+            Ok(Output {
+                status,
+                stdout: std::mem::take(stdout),
+                stderr,
+            })
         }
         Ok(Collected::TimedOut { status, stderr }) => Err(Failure::TimedOut {
             command: shown.to_owned(),
@@ -334,7 +351,10 @@ const GRACE: Duration = Duration::from_secs(5);
 const REAP: Duration = Duration::from_secs(1);
 
 enum Collected {
-    Complete(Output, Option<io::Error>),
+    Complete {
+        stderr: Vec<u8>,
+        broken: Option<io::Error>,
+    },
     TimedOut {
         status: Option<ExitStatus>,
         stderr: Vec<u8>,
@@ -345,6 +365,7 @@ fn collect(
     child: &mut Child,
     mut input: &[u8],
     deadline: Instant,
+    stdout: &mut Vec<u8>,
 ) -> Result<Collected, (Step, io::Error)> {
     for (pipe, step) in [
         (child.stdin.as_ref().map(AsFd::as_fd), Step::WritingStdin),
@@ -356,7 +377,6 @@ fn collect(
         }
     }
     let mut broken = None;
-    let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     loop {
         // One nonblocking operation per pipe, so sustained traffic on one pipe cannot
@@ -379,21 +399,14 @@ fn collect(
                 child.stdin = None;
             }
         }
-        progress |= read(&mut child.stdout, &mut stdout).map_err(|e| (Step::ReadingStdout, e))?;
+        progress |= read(&mut child.stdout, stdout).map_err(|e| (Step::ReadingStdout, e))?;
         progress |= read(&mut child.stderr, &mut stderr).map_err(|e| (Step::ReadingStderr, e))?;
-        if let Some(status) = status
+        if status.is_some()
             && child.stdin.is_none()
             && child.stdout.is_none()
             && child.stderr.is_none()
         {
-            return Ok(Collected::Complete(
-                Output {
-                    status,
-                    stdout,
-                    stderr,
-                },
-                broken,
-            ));
+            return Ok(Collected::Complete { stderr, broken });
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {

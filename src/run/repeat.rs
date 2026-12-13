@@ -10,6 +10,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
+use time::OffsetDateTime;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use toml::Spanned;
 use toml::de::{DeTable, DeValue, Deserializer};
@@ -357,7 +358,10 @@ impl Pass<'_> {
                 }
             };
             let entry = match config.runner.entries.get(&ready.account().to_string()) {
-                Some(AccountEntry::Invalid) => continue,
+                Some(AccountEntry::Invalid) => {
+                    self.notices.clear_weekly(lane);
+                    continue;
+                }
                 Some(AccountEntry::Valid(entry)) => Some(entry),
                 None => None,
             };
@@ -423,7 +427,7 @@ impl Pass<'_> {
                         break;
                     }
                 };
-                match gauge.permission(account, plan.entry, tokens::now()) {
+                match gauge.permission(account, plan.entry, OffsetDateTime::now_utc()) {
                     Permission::Hold(detail) => {
                         holds.insert(account, detail);
                         break;
@@ -473,6 +477,9 @@ impl Pass<'_> {
                         })
                         .await;
                 if let Some(end) = pushed_through {
+                    // Even a refused start used the entry. If it expires,
+                    // the next hold needs an explanation.
+                    self.notices.clear_weekly(lane);
                     gauge.announce(account, end);
                 }
                 match started {
@@ -1180,11 +1187,14 @@ pub(crate) struct WorkerGate<'a> {
 impl<'a> WorkerGate<'a> {
     pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<impl FnOnce() + 'a>, Error> {
         let account = self.account;
-        match self.gate.permission(account, self.entry, tokens::now()) {
+        match self
+            .gate
+            .permission(account, self.entry, OffsetDateTime::now_utc())
+        {
             Permission::Start => Ok(None),
             Permission::PushThrough(end) => Ok(Some(move || self.gate.announce(account, end))),
-            Permission::Hold(detail) => {
-                eprintln!("cm work: {account} held ({detail}), lane {lane}");
+            Permission::Hold(hold) => {
+                eprintln!("cm work: {account} held ({}), lane {lane}", hold.detail);
                 Err(Error::WorkerStartHeld {
                     lane: lane.clone(),
                     account: account.to_string(),
@@ -1595,7 +1605,7 @@ async fn confirm_start(
     lane: &str,
     launch: &Id,
     budget: &mut Budget,
-    authorize: impl FnOnce(u64) -> bool,
+    authorize: impl FnOnce(OffsetDateTime) -> bool,
 ) -> Result<bool, Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
@@ -1606,7 +1616,7 @@ async fn confirm_start(
         if !authorize(now) {
             return false;
         }
-        sent_at = Some(now);
+        sent_at = Some(now.unix_timestamp().max(0) as u64);
         true
     });
     let attempt = || {
@@ -1617,7 +1627,7 @@ async fn confirm_start(
             // Client setup reads the token and can cross the boundary. Authorize
             // the first send here, then retry that same start even past expiry.
             if let Some(authorize) = authorize
-                && !authorize(tokens::now())
+                && !authorize(OffsetDateTime::now_utc())
             {
                 return Ok(None);
             }

@@ -1164,9 +1164,12 @@ fn unchanged_codex_line_holds_after_reset_in_the_same_runner_and_after_restart()
     calls(&api, "/asks", 2);
     let stderr = text(&runner.stop()).1;
     let held = hold_lines(&stderr, "codex");
-    // Changes to the gauge alone do not repeat an account's weekly hold.
-    assert_eq!(held.len(), 1, "{stderr}");
-    assert!(held[0].contains(&cases[0].1), "{stderr}");
+    // The reset passed, the week turned over, then the entry could not be tied
+    // to a week. Further errors change the wording of that last refusal only.
+    assert_eq!(held.len(), 3, "{stderr}");
+    for (line, (_, reason)) in held.iter().zip(&cases) {
+        assert!(line.contains(reason), "{stderr}");
+    }
     assert_eq!(start_lanes(&api), ["build", "build"]);
     assert_eq!(
         stderr.matches("codex pushed through").count(),
@@ -1427,6 +1430,98 @@ fn deleting_the_entry_between_passes_withdraws_the_override() {
     assert_eq!(start_lanes(&api), ["build"]);
     assert_eq!(hold_lines(&stderr, "codex").len(), 1, "{stderr}");
     assert!(!stderr.contains("push_through ended"), "{stderr}");
+}
+
+#[test]
+fn a_refused_entry_changes_an_existing_weekly_hold_once() {
+    let rig = Rig::new();
+    let now = wall_seconds();
+    let base = settings(&rig);
+    let path = rig.path("settings.toml");
+    let future = dated_entry("codex", &stamp(now + DAY), None);
+    let edited = dated_entry("codex", &stamp(now + DAY), Some(&stamp(now + 2 * DAY)));
+    let expired = dated_entry("codex", &stamp(now - 8 * DAY), None);
+    let active = dated_entry("codex", &stamp(now - DAY), None);
+    rig.gauge("codex", 99.0, None);
+    let api = rig.basic(vec![lane_demand("build", 1)]);
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == "/health" {
+            pass.set(pass.get() + 1);
+            // Change the file between passes without restarting the loop.
+            let line = match pass.get() {
+                1 | 2 => &future,
+                3 => &edited,
+                4 | 6 => &expired,
+                5 => "push_through = [{ account = 'codex' }]\n",
+                7 | 8 => &active,
+                _ => "",
+            };
+            fs::write(&path, format!("{line}{base}")).unwrap();
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 10);
+    let stderr = text(&runner.stop()).1;
+    assert!(start_lanes(&api).is_empty(), "{stderr}");
+    let holds = hold_lines(&stderr, "codex");
+    assert_eq!(holds.len(), 7, "{stderr}");
+    assert!(!holds[0].contains("push_through"), "{stderr}");
+    assert!(
+        holds[1..3]
+            .iter()
+            .all(|line| line.contains("has not begun")),
+        "{stderr}"
+    );
+    assert!(
+        holds[3..5]
+            .iter()
+            .all(|line| line.contains("seven days after from")),
+        "{stderr}"
+    );
+    assert!(holds[5].contains("could not be tied to a week"), "{stderr}");
+    assert!(!holds[6].contains("push_through"), "{stderr}");
+}
+
+#[test]
+fn a_push_through_with_a_refused_start_clears_the_previous_weekly_hold() {
+    let rig = Rig::new();
+    let now = wall_seconds();
+    let active = dated_entry("codex", &stamp(now - DAY), None);
+    rig.settings(&(active + &settings(&rig)));
+    rig.gauge("codex", 99.0, None);
+    let gauge = rig.path("home/gauge-codex.json");
+    let api = rig.basic(vec![lane_demand("build", 1)]);
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == "/health" {
+            pass.set(pass.get() + 1);
+            // Only the second pass has a usable reset.
+            let reset = (pass.get() == 1).then(|| stamp(now + DAY));
+            let weekly = json!({"usedPercent": 99, "resetsAt": reset});
+            fs::write(&gauge, json!([{"usage":{"secondary":weekly}}]).to_string()).unwrap();
+        }
+        if req.path.ends_with("/starts") {
+            return (409, problem("nothing_claimable", "start refused"));
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 4);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(start_lanes(&api), ["build"], "{stderr}");
+    assert!(requests(&api, "/claims").is_empty());
+    assert_eq!(
+        stderr.matches("codex pushed through").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("could not be tied to a week").count(),
+        2,
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1696,6 +1791,40 @@ fn unreadable_gauge_holds_codex_with_or_without_a_line() {
 }
 
 #[test]
+fn a_timed_out_gauge_can_end_a_claude_entry() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example")]);
+    let now = wall_seconds();
+    let reset = stamp(now - 1);
+    rig.settings(&(dated_entry("claude:example", &stamp(now - DAY), None) + &settings(&rig)));
+    rig.gauge("claude:example", 1.0, Some(&reset));
+    tool(
+        &rig.path("bin"),
+        "codexbar",
+        &format!("{CODEXBAR}\nexec 1>&-\nexec sleep 60"),
+    );
+    let api = rig.basic(vec![lane_demand("review", 1)]);
+    let (done, waited) = mpsc::channel();
+    let api = StandIn::start(move |req, _| {
+        if req.path == "/health" {
+            done.send(()).unwrap();
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    waited.recv_timeout(Duration::from_secs(45)).unwrap();
+    let stderr = text(&runner.stop()).1;
+    assert!(start_lanes(&api).is_empty(), "{stderr}");
+    let held = hold_lines(&stderr, "claude:example");
+    assert_eq!(held.len(), 1, "{stderr}");
+    assert!(held[0].contains("30-second deadline"), "{stderr}");
+    assert!(
+        held[0].contains(&format!("ended at the weekly reset {reset}")),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn deadline_kills_the_gauge_group_preserves_stderr_and_reads_again() {
     let rig = Rig::new();
     let reset = wall_seconds() - 1;
@@ -1763,8 +1892,8 @@ fi
     for detail in [
         "30-second deadline",
         "waiting on provider",
-        "push_through could not be tied to a week",
-        "the gauge was not read",
+        "push_through ended at the weekly reset",
+        &reset_text,
     ] {
         assert!(held[0].contains(detail), "{detail}: {stderr}");
     }

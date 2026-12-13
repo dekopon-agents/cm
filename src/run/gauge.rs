@@ -114,6 +114,12 @@ impl Timestamp {
         self.instant.unix_timestamp()
     }
 
+    fn begun(&self, now: OffsetDateTime) -> bool {
+        // Parsing truncates after nanoseconds. At an apparent tie, any
+        // remaining nonzero digits put the opening beyond this clock tick.
+        now > self.instant || (now == self.instant && self.fraction().len() <= 9)
+    }
+
     fn shifted(&self, by: time::Duration) -> ShiftedTime<'_> {
         ShiftedTime {
             second: self.second() + by.whole_seconds(),
@@ -183,6 +189,7 @@ enum NoReset {
     Invalid(TimeError),
     NotString,
     GaugeUnread,
+    InvalidOutput(serde_json::Error),
 }
 
 impl fmt::Display for NoReset {
@@ -192,13 +199,9 @@ impl fmt::Display for NoReset {
             Self::Invalid(error) => write!(f, "invalid resetsAt: {error}"),
             Self::NotString => f.write_str("resetsAt is not a time string"),
             Self::GaugeUnread => f.write_str("the gauge was not read"),
+            Self::InvalidOutput(error) => write!(f, "invalid codexbar JSON: {error}"),
         }
     }
-}
-
-fn reached(second: i64, now: u64) -> bool {
-    // unix_timestamp floors to a whole second, including before the Unix epoch.
-    i128::from(now) >= i128::from(second)
 }
 
 #[derive(Debug)]
@@ -287,16 +290,17 @@ fn check<'a>(
     account: Account<'_>,
     entry: &'a PushThrough,
     reset: Result<&'a Timestamp, &'a NoReset>,
-    now: u64,
+    now: OffsetDateTime,
 ) -> Result<End<'a>, Hold<'a>> {
-    if !reached(entry.from.second(), now) {
+    if !entry.from.begun(now) {
         return Err(Hold::NotBegun(&entry.from));
     }
     let own_end = entry.until.as_ref().map_or(
         End::WeekAfterFrom(entry.from.shifted(WEEK)),
         End::Configured,
     );
-    let own_end_reached = reached(own_end.second(), now);
+    // Keep the conservative whole-second cutoff for closing boundaries.
+    let own_end_reached = now.unix_timestamp() >= own_end.second();
     let end = match reset {
         Ok(reset) if reset.more_than_a_week_after(&entry.from) => {
             if !own_end_reached {
@@ -310,7 +314,7 @@ fn check<'a>(
         }
         _ => own_end,
     };
-    if reached(end.second(), now) {
+    if now.unix_timestamp() >= end.second() {
         Err(Hold::Ended(end))
     } else {
         Ok(end)
@@ -323,6 +327,28 @@ struct Reading {
 }
 
 impl Reading {
+    fn reset(weekly: &Value) -> Result<Timestamp, NoReset> {
+        match &weekly["resetsAt"] {
+            Value::Null => Err(NoReset::Missing),
+            Value::String(text) => Timestamp::parse_rfc3339(text).map_err(NoReset::Invalid),
+            _ => Err(NoReset::NotString),
+        }
+    }
+
+    fn failed(error: spawn::Failure, stdout: &[u8]) -> Self {
+        let reset = if stdout.is_empty() {
+            Err(NoReset::GaugeUnread)
+        } else {
+            serde_json::from_slice::<Value>(stdout)
+                .map_err(NoReset::InvalidOutput)
+                .and_then(|value| Self::reset(&value[0]["usage"]["secondary"]))
+        };
+        Self {
+            used: Err(Failure::Run(error)),
+            reset,
+        }
+    }
+
     fn from_output(out: std::process::Output) -> Self {
         // Even a failed command or a missing percentage can supply a reset
         // that ends an entry. Only a successful reading can authorize Codex.
@@ -330,11 +356,7 @@ impl Reading {
         let (used, reset) = match parsed {
             Ok(value) => {
                 let weekly = &value[0]["usage"]["secondary"];
-                let reset = match &weekly["resetsAt"] {
-                    Value::Null => Err(NoReset::Missing),
-                    Value::String(text) => Timestamp::parse_rfc3339(text).map_err(NoReset::Invalid),
-                    _ => Err(NoReset::NotString),
-                };
+                let reset = Self::reset(weekly);
                 let used = if out.status.success() {
                     weekly["usedPercent"]
                         .as_f64()
@@ -434,15 +456,14 @@ fn read(profile_dir: Option<&Path>) -> Reading {
             &["usage", "--provider", "claude", "--source", "cli", "--json"]
         }
     };
-    match command.args(args.iter().copied()).start(
+    let mut stdout = Vec::new();
+    match command.args(args.iter().copied()).start_preserving_stdout(
         &format!("codexbar {}", args.join(" ")),
         Mode::run(Class::Gauge),
+        &mut stdout,
     ) {
         Ok(out) => Reading::from_output(out),
-        Err(error) => Reading {
-            used: Err(Failure::Run(error)),
-            reset: Err(NoReset::GaugeUnread),
-        },
+        Err(error) => Reading::failed(error, &stdout),
     }
 }
 
@@ -455,7 +476,29 @@ pub(super) struct Gate {
 pub(super) enum Permission {
     Start,
     PushThrough(String),
-    Hold(String),
+    Hold(WeeklyHold),
+}
+
+#[derive(Clone)]
+pub(super) struct WeeklyHold {
+    pub(super) detail: String,
+    pub(super) refusal: Option<Refusal>,
+}
+
+/// The stable part of a refused entry. Gauge values and errors vary by pass.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Refusal {
+    from: String,
+    until: Option<String>,
+    kind: RefusalKind,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum RefusalKind {
+    NotBegun,
+    Ended,
+    DifferentWeek,
+    NoReset,
 }
 
 impl Gate {
@@ -469,7 +512,10 @@ impl Gate {
         profile_dir: Option<&Path>,
     ) -> Self {
         let reading = read(profile_dir);
-        if let Err(reason @ (NoReset::Invalid(_) | NoReset::NotString)) = &reading.reset {
+        if let Err(
+            reason @ (NoReset::Invalid(_) | NoReset::NotString | NoReset::InvalidOutput(_)),
+        ) = &reading.reset
+        {
             eprintln!("{command}: {account}: {reason}");
         }
         Self {
@@ -483,27 +529,42 @@ impl Gate {
         &self,
         account: Account<'_>,
         entry: Option<&PushThrough>,
-        now: u64,
+        now: OffsetDateTime,
     ) -> Permission {
         let ceiling = account.ceiling();
         let Reading { used, reset } = &self.reading;
         if matches!(used, Ok(used) if *used < ceiling) {
             return Permission::Start;
         }
-        let refusal = match entry {
-            Some(entry) => match check(account, entry, reset.as_ref(), now) {
-                Ok(_) if used.is_err() && matches!(account, Account::Codex) => {
+        let (refusal, explanation) = if let Some(entry) = entry {
+            let (kind, explanation) = match check(account, entry, reset.as_ref(), now) {
+                Ok(_) if used.is_err() && matches!(account, Account::Codex) => (
+                    RefusalKind::NoReset,
                     ". push_through could not be tied to a week (Codex requires a readable gauge)"
-                        .to_owned()
-                }
+                        .to_owned(),
+                ),
                 Ok(end) => return Permission::PushThrough(end.to_string()),
-                Err(reason @ Hold::NoReset(_)) => match &entry.until {
-                    Some(until) => format!(". {reason}, configured end {until}"),
-                    None => format!(". {reason}, from {}", entry.from),
-                },
-                Err(reason) => format!(". {reason}"),
-            },
-            None => String::new(),
+                Err(reason @ Hold::NoReset(_)) => (
+                    RefusalKind::NoReset,
+                    match &entry.until {
+                        Some(until) => format!(". {reason}, configured end {until}"),
+                        None => format!(". {reason}, from {}", entry.from),
+                    },
+                ),
+                Err(reason @ Hold::NotBegun(_)) => (RefusalKind::NotBegun, format!(". {reason}")),
+                Err(reason @ Hold::Ended(_)) => (RefusalKind::Ended, format!(". {reason}")),
+                Err(reason @ Hold::DifferentWeek(_)) => {
+                    (RefusalKind::DifferentWeek, format!(". {reason}"))
+                }
+            };
+            let refusal = Refusal {
+                from: entry.from.text.clone(),
+                until: entry.until.as_ref().map(|until| until.text.clone()),
+                kind,
+            };
+            (Some(refusal), explanation)
+        } else {
+            (None, String::new())
         };
         let usage = match used {
             Ok(used) => match reset {
@@ -512,7 +573,10 @@ impl Gate {
             },
             Err(error) => format!("weekly gauge unread: {error}"),
         };
-        Permission::Hold(format!("{usage}, ceiling {ceiling}%{refusal}"))
+        Permission::Hold(WeeklyHold {
+            detail: format!("{usage}, ceiling {ceiling}%{explanation}"),
+            refusal,
+        })
     }
 
     pub(super) fn announce(&mut self, account: Account<'_>, end: String) {
@@ -531,6 +595,13 @@ impl Gate {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+    use time::Duration;
+
+    const SECOND: Duration = Duration::SECOND;
+
+    fn whole_second(time: &Timestamp) -> OffsetDateTime {
+        time.instant.replace_nanosecond(0).unwrap()
+    }
 
     #[test]
     fn the_earlier_boundary_holds_at_the_whole_second() {
@@ -572,9 +643,9 @@ mod tests {
             } else {
                 &reset
             };
-            let boundary = earlier.instant.unix_timestamp() as u64;
-            assert!(check(Account::Codex, &entry, Ok(&reset), boundary - 1).is_ok());
-            for now in [boundary, boundary + 1] {
+            let boundary = whole_second(earlier);
+            assert!(check(Account::Codex, &entry, Ok(&reset), boundary - SECOND).is_ok());
+            for now in [boundary, boundary + SECOND] {
                 let line = match check(Account::Codex, &entry, Ok(&reset), now) {
                     Ok(_) => panic!("authorized a start after the earlier boundary {earlier}"),
                     Err(hold) => hold.to_string(),
@@ -593,7 +664,7 @@ mod tests {
             from: Timestamp::parse("2026-11-29").unwrap(),
             until: None,
         };
-        let now = Timestamp::parse("2026-11-30").unwrap().second() as u64;
+        let now = Timestamp::parse("2026-11-30").unwrap().instant;
         for text in ["2026-11-30T23:59:60Z", "2026-11-30T18:59:60-05:00"] {
             let stdout = format!(
                 r#"[{{"usage":{{"secondary":{{"usedPercent":99,"resetsAt":"{text}"}}}}}}]"#
@@ -624,6 +695,35 @@ mod tests {
     }
 
     #[test]
+    fn a_fractional_from_never_opens_early() {
+        let reset = Timestamp::parse("2026-12-14").unwrap();
+        let second = Timestamp::parse("2026-12-13T02:00:00Z").unwrap().instant;
+        for account in [Account::Codex, Account::Claude("review")] {
+            for (from, first_tick) in [
+                ("2026-12-13T02:00:00.900Z", 900_000_000),
+                ("2026-12-12T21:00:00.9000000000-05:00", 900_000_000),
+                ("2026-12-13T02:00:00.9000000001Z", 900_000_001),
+            ] {
+                let entry = PushThrough {
+                    from: Timestamp::parse(from).unwrap(),
+                    until: None,
+                };
+                let opens = second + Duration::nanoseconds(first_tick);
+                for now in [second, opens - Duration::NANOSECOND] {
+                    assert!(
+                        matches!(
+                            check(account, &entry, Ok(&reset), now),
+                            Err(Hold::NotBegun(_))
+                        ),
+                        "{from} at {now}"
+                    );
+                }
+                assert!(check(account, &entry, Ok(&reset), opens).is_ok(), "{from}");
+            }
+        }
+    }
+
+    #[test]
     fn from_until_and_reset_boundaries_apply_at_the_whole_second() {
         let entry = PushThrough {
             from: Timestamp::parse("2026-12-12").unwrap(),
@@ -631,21 +731,21 @@ mod tests {
         };
         let reset = Timestamp::parse_rfc3339("2026-12-13T18:00:00.500Z").unwrap();
         let codex = Account::Codex;
-        let from = entry.from.second() as u64;
+        let from = entry.from.instant;
         assert!(matches!(
-            check(codex, &entry, Ok(&reset), from - 1),
+            check(codex, &entry, Ok(&reset), from - SECOND),
             Err(Hold::NotBegun(_))
         ));
-        for now in [from, from + 1] {
+        for now in [from, from + SECOND] {
             assert!(matches!(
                 check(codex, &entry, Ok(&reset), now),
                 Ok(End::Reset(_))
             ));
         }
 
-        let boundary = reset.second() as u64;
-        assert!(check(codex, &entry, Ok(&reset), boundary - 1).is_ok());
-        for now in [boundary, boundary + 1] {
+        let boundary = whole_second(&reset);
+        assert!(check(codex, &entry, Ok(&reset), boundary - SECOND).is_ok());
+        for now in [boundary, boundary + SECOND] {
             assert!(matches!(
                 check(codex, &entry, Ok(&reset), now),
                 Err(Hold::Ended(End::Reset(_)))
@@ -653,12 +753,12 @@ mod tests {
         }
 
         let claude = Account::Claude("review");
-        let until = entry.until.as_ref().unwrap().second() as u64;
+        let until = whole_second(entry.until.as_ref().unwrap());
         assert!(matches!(
-            check(claude, &entry, Err(&NoReset::Missing), until - 1),
+            check(claude, &entry, Err(&NoReset::Missing), until - SECOND),
             Ok(End::Configured(_))
         ));
-        for now in [until, until + 1] {
+        for now in [until, until + SECOND] {
             assert!(matches!(
                 check(claude, &entry, Err(&NoReset::Missing), now),
                 Err(Hold::Ended(End::Configured(_)))
@@ -673,9 +773,9 @@ mod tests {
             until: Some(Timestamp::parse("2026-12-21").unwrap()),
         };
         let reset = Timestamp::parse_rfc3339("2026-12-19T01:00:00.123456789100+01:00").unwrap();
-        let boundary = reset.second() as u64;
+        let boundary = whole_second(&reset);
         assert!(matches!(
-            check(Account::Codex, &entry, Ok(&reset), boundary - 1),
+            check(Account::Codex, &entry, Ok(&reset), boundary - SECOND),
             Ok(End::Reset(_))
         ));
         assert!(matches!(
@@ -693,7 +793,7 @@ mod tests {
             ),
         ] {
             let reset = Timestamp::parse_rfc3339(text).unwrap();
-            let hold = check(Account::Codex, &entry, Ok(&reset), boundary - 1).unwrap_err();
+            let hold = check(Account::Codex, &entry, Ok(&reset), boundary - SECOND).unwrap_err();
             assert!(matches!(hold, Hold::DifferentWeek(_)));
             assert!(hold.to_string().contains(week_began), "{hold}");
         }

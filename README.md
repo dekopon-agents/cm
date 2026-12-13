@@ -106,8 +106,10 @@ Workers already running continue.
 
 The loop logs the start of each pass to stderr. For each lane with work left, it logs
 a hold once for a fault, a weekly account gauge or an hourly ceiling. A different
-account or a new time when a slot frees changes the reason. Changes in gauge readings,
-resets and error wording do not. A worker launch, a pass with no claimable cards on
+account or a new time when a slot frees changes the reason. A weekly hold also
+changes when you add, edit or remove a `push_through` entry, or when the reason
+for refusing it changes. Gauge percentages, reset timestamps and error wording
+alone do not repeat the notice. A worker launch, a pass with no claimable cards on
 the lane or a restart lets the loop announce that hold again. An observed weekly
 hold also covers full lanes on that account. Capacity alone produces no hold line.
 
@@ -135,12 +137,12 @@ and ends at `until`, or seven days after `from` if you omit `until`.
 
 The loop and configured `cm work` starts and resumes use the same rule. Each pass
 or manual invocation uses its own gauge reading. A reset can end an entry early
-even if the percentage is missing or `codexbar` exits unsuccessfully. If the reset
-is more than seven days after `from`, the week has already turned over and the
-entry has ended. Codex needs a readable gauge with a valid reset
-to start above its ceiling. A Claude entry works without a reset even if the gauge
-is unreadable. The runner checks the time at each start. A start already sent
-continues through retries and worker launch.
+even if the percentage is missing or `codexbar` fails or times out after
+reporting it. If the reset is more than seven days after `from`, the week has
+already turned over and the entry has ended. Codex needs a readable gauge with
+a valid reset to start above its ceiling. A Claude entry works without a reset
+even if the gauge is unreadable. The runner checks the time at each start.
+A start already sent continues through retries and worker launch.
 
 Delete an entry to withdraw authorization on the next pass. A bad entry holds
 starts for its account even below the ceiling and reports all its errors each pass.

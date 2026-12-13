@@ -185,6 +185,7 @@ fn zero_starts_and_reaps_even_a_child_ready_to_exit() {
             },
             None,
             start,
+            &mut Vec::new(),
         )
         .unwrap_err();
         check_elapsed(start, Duration::ZERO);
