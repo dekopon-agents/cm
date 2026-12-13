@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::git::Oid;
+use crate::spawn::Class;
 use crate::worktree::gh_output;
 
 /// How a forge call failed: refused for authentication (`gh` exits 4, or the forge answers
@@ -220,8 +221,9 @@ impl Forge<'_> {
     }
 
     /// `gh` with `args`: its standard output when it exits 0.
-    fn gh(&self, args: &[&str]) -> Result<String, Failed> {
-        let (command, out) = gh_output(self.dir, args).map_err(|e| Failed::Other(e.to_string()))?;
+    fn gh(&self, class: Class, args: &[&str]) -> Result<String, Failed> {
+        let (command, out) =
+            gh_output(self.dir, class, args).map_err(|e| Failed::Other(e.to_string()))?;
         let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         match out.status.code() {
             Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
@@ -231,7 +233,7 @@ impl Forge<'_> {
         }
     }
 
-    fn graphql(&self, query: &str, vars: &[(&str, &str)]) -> Result<String, Failed> {
+    fn graphql(&self, class: Class, query: &str, vars: &[(&str, &str)]) -> Result<String, Failed> {
         let query = format!("query={query}");
         let mut args = vec!["api", "graphql", "-f", &query];
         let vars: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -239,13 +241,14 @@ impl Forge<'_> {
             let typed = var.starts_with("number=");
             args.extend([if typed { "-F" } else { "-f" }, var.as_str()]);
         }
-        self.gh(&args)
+        self.gh(class, &args)
     }
 
     pub fn pull(&self) -> Result<Pull, Failed> {
         let (owner, name) = self.owner_name();
         let number = self.number.to_string();
         let text = self.graphql(
+            Class::Local,
             PULL,
             &[("owner", owner), ("name", name), ("number", &number)],
         )?;
@@ -270,7 +273,7 @@ impl Forge<'_> {
             "name,state,bucket,link",
         ];
         let (command, out) =
-            gh_output(self.dir, &args).map_err(|e| Failed::Other(e.to_string()))?;
+            gh_output(self.dir, Class::Local, &args).map_err(|e| Failed::Other(e.to_string()))?;
         let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         match out.status.code() {
             Some(4) => Err(Failed::Auth(format!("{command}: {said}"))),
@@ -284,37 +287,50 @@ impl Forge<'_> {
     /// Whether the Actions run `run` has completed: every job of it, required or not. The
     /// forge refuses a re-run of a run still in progress.
     pub fn finished(&self, run: &str) -> Result<bool, Failed> {
-        let text = self.gh(&["run", "view", run, "-R", &self.repo, "--json", "status"])?;
+        let text = self.gh(
+            Class::Local,
+            &["run", "view", run, "-R", &self.repo, "--json", "status"],
+        )?;
         let run: Run = read(&text, "gh run view")?;
         Ok(run.status == "completed")
     }
 
     pub fn rerun(&self, run: &str) -> Result<(), Failed> {
-        self.gh(&["run", "rerun", run, "-R", &self.repo, "--failed"])
-            .map(drop)
+        self.gh(
+            Class::Network,
+            &["run", "rerun", run, "-R", &self.repo, "--failed"],
+        )
+        .map(drop)
     }
 
     /// `cm/ship` as `success` on the reviewed head.
     pub fn status(&self, head: &Oid) -> Result<(), Failed> {
         let path = format!("repos/{}/statuses/{head}", self.repo);
-        self.gh(&[
-            "api",
-            "-X",
-            "POST",
-            &path,
-            "-f",
-            "state=success",
-            "-f",
-            &format!("context={STATUS}"),
-            "-f",
-            "description=The head both reviews accepted, put in the merge queue",
-        ])
+        self.gh(
+            Class::Network,
+            &[
+                "api",
+                "-X",
+                "POST",
+                &path,
+                "-f",
+                "state=success",
+                "-f",
+                &format!("context={STATUS}"),
+                "-f",
+                "description=The head both reviews accepted, put in the merge queue",
+            ],
+        )
         .map(drop)
     }
 
     /// Enqueues the pull request only while its head is `head`, and returns the entry's id.
     pub fn enqueue(&self, pull: &str, head: &Oid) -> Result<String, Failed> {
-        let text = self.graphql(ENQUEUE, &[("id", pull), ("head", head.as_str())])?;
+        let text = self.graphql(
+            Class::Network,
+            ENQUEUE,
+            &[("id", pull), ("head", head.as_str())],
+        )?;
         let data: Data<Enqueued> = read(&text, "the enqueue")?;
         data.data
             .enqueue_pull_request
@@ -327,6 +343,7 @@ impl Forge<'_> {
 
     /// Takes the pull request out of the queue: the call names the pull request, not an entry.
     pub fn dequeue(&self, pull: &str) -> Result<(), Failed> {
-        self.graphql(DEQUEUE, &[("id", pull)]).map(drop)
+        self.graphql(Class::Network, DEQUEUE, &[("id", pull)])
+            .map(drop)
     }
 }

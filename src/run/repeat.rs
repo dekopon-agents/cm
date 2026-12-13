@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -12,7 +11,7 @@ use serde::Deserialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
-use super::{Mode, wanted};
+use super::{DEFAULT_CEILING, Mode, reviews, stamp, wanted};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
@@ -20,6 +19,7 @@ use crate::git;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::tokens;
+use crate::work::CloneOrigins;
 
 enum Interrupt {
     Listening(Signal),
@@ -56,6 +56,7 @@ pub(super) async fn run(
     let every = Duration::from_secs(every);
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
+        eprintln!("cm run: pass at {}", stamp(tokens::now()));
         if let Err(error) =
             tokens::read_key(key).and_then(|key| tokens::renew(&key, epoch, 6 * 3600))
         {
@@ -67,6 +68,9 @@ pub(super) async fn run(
         let table = read_lanes(lanes).map_err(|error| eprintln!("cm run: lanes: {error}"));
         let config = read_settings(settings)
             .and_then(|runner| {
+                let repositories = runner
+                    .repository_origins()
+                    .map_err(|error| Error::Input(format!("{}: {error}", settings.display())))?;
                 let Some(table) = table.ok() else {
                     return Ok(None);
                 };
@@ -76,6 +80,7 @@ pub(super) async fn run(
                 Ok(Some(Config {
                     table,
                     runner,
+                    repositories,
                     push_through,
                 }))
             })
@@ -87,7 +92,7 @@ pub(super) async fn run(
             break;
         }
         let pass = Pass {
-            config,
+            config: config.as_ref(),
             interrupt: &mut interrupt,
         };
         super::pass(ctx, epoch, Mode::Loop(pass)).await?;
@@ -99,13 +104,14 @@ pub(super) async fn run(
 }
 
 pub(super) struct Pass<'a> {
-    config: Option<Config>,
+    config: Option<&'a Config>,
     interrupt: &'a mut Interrupt,
 }
 
 struct Config {
     table: crate::lanes::Lanes,
     runner: Settings,
+    repositories: Option<BTreeMap<String, String>>,
     push_through: BTreeMap<String, ResetTime>,
 }
 
@@ -127,22 +133,35 @@ impl Pass<'_> {
         ctx: &Ctx,
         epoch: &Id,
         lanes: &[types::LaneDemand],
-        events: Option<&[types::Logged]>,
+        events: &[types::Logged],
         now: u64,
     ) {
-        let Some(config) = &self.config else {
+        let Some(config) = self.config else {
             return;
         };
         let mut planned = Vec::new();
         for row in lanes {
-            let Some(cards) = wanted(row, events, now).filter(|cards| !cards.is_empty()) else {
+            let lane = row.lane.as_str();
+            let (Some(cards), Some(capacity_left)) = (
+                wanted(row, Some(events), now, config.runner.run.ceiling),
+                row.capacity_left,
+            ) else {
                 continue;
             };
+            if cards.is_empty() {
+                if !row.claimable.is_empty() {
+                    eprintln!(
+                        "cm run: hold: {lane} claimable={} capacity_left={capacity_left} starts_pending={} (capacity or hourly ceiling)",
+                        row.claimable.len(),
+                        row.starts_pending,
+                    );
+                }
+                continue;
+            }
             if self.interrupt.wait(Duration::ZERO).await {
                 return;
             }
-            let lane = row.lane.as_str();
-            let ready = match Ready::lane(&config.table, &config.runner, lane) {
+            let ready = match Ready::lane(config, lane) {
                 Ok(ready) => ready,
                 Err(error) => {
                     eprintln!("cm run: starts: {lane}: {error}");
@@ -168,7 +187,7 @@ impl Pass<'_> {
                     .profile
                     .as_ref()
                     .map(|profile| profile.path.as_path());
-                entry.insert(Gate::read(account, profile_dir).await);
+                entry.insert(Gate::read(account, profile_dir));
             }
         }
 
@@ -183,11 +202,11 @@ impl Pass<'_> {
                 eprintln!("cm run: {account} has no weekly gauge for {lane}");
                 continue;
             };
-            if gauge.held() {
-                continue;
-            }
             let until = config.push_through.get(&account.to_string());
             for card in *cards {
+                if gauge.held() {
+                    break;
+                }
                 if self.interrupt.wait(Duration::ZERO).await {
                     return;
                 }
@@ -213,10 +232,10 @@ impl Pass<'_> {
                 let started = start(
                     ctx,
                     epoch,
-                    lane,
+                    plan,
                     card,
                     &launch,
-                    ready,
+                    events,
                     || match permission() {
                         Permission::Start => true,
                         Permission::PushThrough(until) => {
@@ -233,9 +252,9 @@ impl Pass<'_> {
                 if let Err(error) = started {
                     eprintln!("cm run: starts: {lane} launch={launch} card={card}: {error}");
                 }
-                if gauge.held() {
-                    break;
-                }
+            }
+            if gauge.held() {
+                eprintln!("cm run: hold: {lane}: {account} gauge held");
             }
         }
     }
@@ -245,14 +264,89 @@ impl Pass<'_> {
 #[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(default)]
+    run: RunSettings,
+    #[serde(default)]
     harnesses: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     lanes: BTreeMap<String, Lane>,
     #[serde(default)]
     push_through: Vec<toml::Value>,
+    repositories: Option<BTreeMap<String, toml::Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RunSettings {
+    #[serde(deserialize_with = "read_ceiling")]
+    ceiling: usize,
+}
+
+impl Default for RunSettings {
+    fn default() -> Self {
+        Self {
+            ceiling: DEFAULT_CEILING,
+        }
+    }
+}
+
+fn read_ceiling<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let value = toml::Value::deserialize(deserializer)?;
+    let integer = value
+        .as_integer()
+        .ok_or_else(|| serde::de::Error::custom("run.ceiling must be a non-negative integer"))?;
+    usize::try_from(integer).map_err(|error| {
+        serde::de::Error::custom(format_args!(
+            "run.ceiling must be a non-negative integer: {error}"
+        ))
+    })
 }
 
 impl Settings {
+    fn repository_origins(&self) -> Result<Option<BTreeMap<String, String>>, Error> {
+        let Some(entries) = &self.repositories else {
+            return Ok(None);
+        };
+        let mut origins = BTreeMap::new();
+        let mut seen = BTreeMap::new();
+        let mut problems = Vec::new();
+        for (repository, origin) in entries {
+            let key = repository.to_ascii_lowercase();
+            if let Some(first) = seen.insert(key.clone(), repository) {
+                problems.push(format!(
+                    "repositories entry {repository:?} names the same repository as {first:?}"
+                ));
+            }
+            match origin.as_str() {
+                Some(origin) if has_inline_credentials(origin) => problems.push(format!(
+                    "repositories entry {repository:?}: origin must not contain inline credentials"
+                )),
+                Some(origin) if absolute_or_remote(origin) => {
+                    origins.insert(key, origin.to_owned());
+                }
+                _ => problems.push(format!(
+                    "repositories entry {repository:?}: origin must be an absolute path or a network address"
+                )),
+            }
+        }
+        // The worker receives the entire map and its fallback in its process arguments.
+        for (lane, settings) in &self.lanes {
+            if settings
+                .origin
+                .as_deref()
+                .is_some_and(has_inline_credentials)
+            {
+                problems.push(format!(
+                    "lane {lane:?}: origin must not contain inline credentials"
+                ));
+            }
+        }
+        if problems.is_empty() {
+            Ok(Some(origins))
+        } else {
+            Err(Error::Input(problems.join(". ")))
+        }
+    }
+
     fn lane(&self, lane: &str) -> Option<&Lane> {
         self.lanes
             .iter()
@@ -370,7 +464,24 @@ fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
 
 fn read_settings(path: &Path) -> Result<Settings, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    toml::from_str(&text).map_err(|e| Error::Input(format!("{}: {e}", path.display())))
+    toml::from_str(&text).map_err(|error: toml::de::Error| {
+        // TOML's display includes the entire source line, which may contain an origin URL.
+        let message = error.message();
+        if message == "duplicate key"
+            && let Some(key) = error.span().and_then(|span| text.get(span))
+        {
+            return Error::Input(format!("{}: {message} {key}", path.display()));
+        }
+        // Serde's type errors can quote the unexpected value even without the source line.
+        if let Some(detail) = message.strip_prefix("invalid type: ") {
+            let message = match detail.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("invalid type, expected {expected}"),
+                None => "invalid type".to_owned(),
+            };
+            return Error::Input(format!("{}: {message}", path.display()));
+        }
+        Error::Input(format!("{}: {message}", path.display()))
+    })
 }
 
 struct Profile<'a> {
@@ -397,6 +508,7 @@ impl<'a> Profile<'a> {
 
 struct Ready<'a> {
     origin: &'a str,
+    repositories: Option<&'a BTreeMap<String, String>>,
     worktrees: &'a Path,
     attempt_roots: BTreeSet<&'a Path>,
     logs: &'a Path,
@@ -406,17 +518,15 @@ struct Ready<'a> {
 }
 
 impl<'a> Ready<'a> {
-    fn lane(
-        table: &crate::lanes::Lanes,
-        settings: &'a Settings,
-        lane: &str,
-    ) -> Result<Self, Error> {
-        let row = table.body.lanes.iter().find_map(|row| match row {
+    fn lane(config: &'a Config, lane: &str) -> Result<Self, Error> {
+        let row = config.table.body.lanes.iter().find_map(|row| match row {
             types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
             _ => None,
         });
         let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
         let kit = &row.kit;
+        let repositories = config.repositories.as_ref();
+        let settings = &config.runner;
         let config = settings.lane(lane);
         let command = settings
             .harnesses
@@ -446,6 +556,7 @@ impl<'a> Ready<'a> {
         match (command, origin, worktrees, logs, profile) {
             (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile)) => Ok(Self {
                 origin,
+                repositories,
                 worktrees,
                 attempt_roots: settings
                     .lanes
@@ -488,6 +599,10 @@ impl<'a> Ready<'a> {
         }
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "spawn-supervised will move the detached cm work launch"
+    )]
     fn spawn(
         &self,
         epoch: &Id,
@@ -495,25 +610,10 @@ impl<'a> Ready<'a> {
         card: &str,
         launch: &Id,
         clone: &Path,
+        note: Option<&str>,
     ) -> Result<(), Error> {
-        fs::create_dir_all(self.worktrees).map_err(|e| Error::io(self.worktrees, e))?;
-        let mut git = git::command(self.worktrees);
-        let failed = |why| Error::Tool {
-            command: format!("git clone into {}", clone.display()),
-            why,
-        };
-        let output = git
-            // Ctrl-C on the loop must let a confirmed start finish cloning.
-            .process_group(0)
-            // Use Git's transport for local paths too, so attempts share no objects on disk.
-            .args(["clone", "--no-local", "--"])
-            .arg(self.origin)
-            .arg(clone)
-            .output()
-            .map_err(|e| failed(e.to_string()))?;
-        if !output.status.success() {
-            let why = String::from_utf8_lossy(&output.stderr);
-            return Err(failed(format!("{}: {}", output.status, why.trim())));
+        if self.repositories.is_none() {
+            git::clone_into(clone, self.origin)?;
         }
         fs::create_dir_all(self.logs).map_err(|e| Error::io(self.logs, e))?;
         let log_path = self.logs.join(format!("{launch}.log"));
@@ -537,6 +637,24 @@ impl<'a> Ready<'a> {
                 command.arg("--attempts-in").arg(path);
             }
         }
+        match self.repositories {
+            Some(repositories) => {
+                let origins = CloneOrigins {
+                    fallback: self.origin.to_owned(),
+                    repositories: repositories.clone(),
+                };
+                let arg = serde_json::to_string(&origins).map_err(|e| {
+                    Error::Input(format!("could not pass clone origins to cm work: {e}"))
+                })?;
+                command.arg("--clone-origins").arg(arg);
+            }
+            None => {
+                command.current_dir(clone);
+            }
+        }
+        if let Some(note) = note {
+            command.args(["--start-note", note]);
+        }
         command
             .arg("--worktree")
             .arg(clone)
@@ -550,7 +668,6 @@ impl<'a> Ready<'a> {
                 "--",
             ])
             .args(&self.command)
-            .current_dir(clone)
             .env("CM_TOKEN_DIR", tokens)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -583,6 +700,30 @@ fn absolute_or_remote(origin: &str) -> bool {
             .is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && !path.is_empty())
 }
 
+fn has_inline_credentials(origin: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if scheme.contains('/') {
+        return false;
+    }
+    let scheme = scheme
+        .rsplit("::")
+        .next()
+        .unwrap_or(scheme)
+        .to_ascii_lowercase();
+    let rest = match scheme.as_str() {
+        "http" | "https" => rest.trim_start_matches('/'),
+        _ => rest,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Some((user, _)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    // HTTP can use a token as the username alone. Git's SSH transports use a login name.
+    !matches!(scheme.as_str(), "ssh" | "git+ssh" | "ssh+git") || user.contains(':')
+}
+
 fn fill(arg: &str, kit: &types::KitRow) -> String {
     let mut filled = String::with_capacity(arg.len());
     for part in arg.split_inclusive('}') {
@@ -602,12 +743,14 @@ fn fill(arg: &str, kit: &types::KitRow) -> String {
 async fn start(
     ctx: &Ctx,
     epoch: &Id,
-    lane: &str,
+    plan: &PlannedLane<'_>,
     card: &str,
     launch: &Id,
-    ready: &Ready<'_>,
+    events: &[types::Logged],
     authorize: impl FnOnce() -> bool,
 ) -> Result<(), Error> {
+    let lane = plan.name;
+    let ready = &plan.ready;
     let body = types::StartBody {
         launch: launch.to_string(),
     };
@@ -642,7 +785,15 @@ async fn start(
     }
     let clone = ready.worktrees.join(launch.as_str());
     let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
-    ready.spawn(epoch, lane, card, launch, &clone)?;
+    let warning = reviews::warning(card, events);
+    let note = warning
+        .as_ref()
+        .filter(|warning| !warning.noted)
+        .map(|warning| warning.line.as_str());
+    ready.spawn(epoch, lane, card, launch, &clone, note)?;
+    if let Some(warning) = warning {
+        eprintln!("{}", warning.line);
+    }
     let profile = ready.profile.as_ref().map(|profile| profile.name);
     let clone = clone.display().to_string();
     ctx.show(

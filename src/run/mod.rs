@@ -4,6 +4,7 @@
 mod forge;
 mod gauge;
 mod repeat;
+mod reviews;
 mod ship;
 
 use std::path::{Path, PathBuf};
@@ -26,9 +27,8 @@ const DEAD: usize = 3;
 /// service counts it.
 const CLAIM: u64 = 10 * 60;
 
-/// The most starts a model lane gets in an hour, counted from the starts the API recorded: the
-/// build plan's 6.
-const CEILING: usize = 6;
+/// The default hourly limit on recorded starts per model lane.
+const DEFAULT_CEILING: usize = 6;
 const HOUR: u64 = 60 * 60;
 
 /// How long a claimable card sits taken by nobody before it is a stall: a day, so a card that
@@ -57,6 +57,8 @@ pub struct RunArgs {
     #[arg(long, requires = "loop")]
     lanes: Option<PathBuf>,
     /// TOML runner settings file with harness commands and lane directories.
+    ///
+    /// Set `[run]` `ceiling` to limit starts per model lane per hour (default: 6).
     ///
     /// To allow starts past a weekly ceiling until the reset, set
     /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
@@ -116,11 +118,11 @@ impl Mode<'_> {
         ctx: &Ctx,
         epoch: &Id,
         lanes: &[types::LaneDemand],
-        events: Option<&[types::Logged]>,
+        events: &[types::Logged],
         now: u64,
     ) -> Result<(), Error> {
         match self {
-            Self::Once { .. } => starts(ctx, lanes, events, now),
+            Self::Once { .. } => starts(ctx, lanes, Some(events), now),
             Self::Loop(pass) => {
                 pass.starts(ctx, epoch, lanes, events, now).await;
                 Ok(())
@@ -187,7 +189,7 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             if mode.interrupted().await {
                 return Ok(());
             }
-            mode.starts(ctx, epoch, lanes, Some(events), now).await?;
+            mode.starts(ctx, epoch, lanes, events, now).await?;
             if mode.interrupted().await {
                 return Ok(());
             }
@@ -258,9 +260,10 @@ fn wanted<'a>(
     lane: &'a types::LaneDemand,
     events: Option<&[types::Logged]>,
     now: u64,
+    ceiling: usize,
 ) -> Option<&'a [String]> {
     let left = lane.capacity_left.filter(|_| !same(&lane.lane, SHIP))?;
-    let hour = events.map_or(CEILING, |events| {
+    let hour = events.map_or(ceiling, |events| {
         started_on(events, &lane.lane)
             .filter(|e| now.saturating_sub(e.at) < HOUR)
             .count()
@@ -272,7 +275,7 @@ fn wanted<'a>(
     let pending = usize::try_from(lane.starts_pending)
         .unwrap_or(usize::MAX)
         .min(wanted);
-    let count = (wanted - pending).min(CEILING.saturating_sub(hour));
+    let count = (wanted - pending).min(ceiling.saturating_sub(hour));
     Some(&lane.claimable[pending..pending + count])
 }
 
@@ -283,7 +286,7 @@ fn starts(
     now: u64,
 ) -> Result<(), Error> {
     for lane in lanes {
-        let Some(cards) = wanted(lane, events, now) else {
+        let Some(cards) = wanted(lane, events, now, DEFAULT_CEILING) else {
             continue;
         };
         let row = serde_json::json!({"lane": lane.lane, "start": cards.len(), "cards": cards});
@@ -296,6 +299,13 @@ fn starts(
                 names.join(" ")
             )
         })?;
+        if let Some(events) = events {
+            for card in cards {
+                if let Some(warning) = reviews::warning(card, events) {
+                    eprintln!("{}", warning.line);
+                }
+            }
+        }
     }
     Ok(())
 }

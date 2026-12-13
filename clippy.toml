@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "start processes through src/spawn.rs" },
+    # The build script has no Tokio dependency.
+    { path = "tokio::process::Command::new", reason = "start processes through src/spawn.rs", allow-invalid = true },
+]
