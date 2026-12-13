@@ -1226,7 +1226,7 @@ impl<'a> Ready<'a> {
         let status = setup::path(self.logs, launch);
         let status = std::path::absolute(&status).map_err(|e| Error::io(&status, e))?;
         if self.repositories.is_none()
-            && let Err(error) = git::clone_into(clone, self.origin)
+            && let Err(error) = git::clone_into(clone, self.origin, launch)
         {
             let outcome = Outcome::failed(Stage::BeforeClaim, &error);
             setup::publish(Some(&status), &outcome);

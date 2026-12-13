@@ -158,7 +158,9 @@ API retries and launches its worker if confirmed. Workers already launched finis
 The loop keeps every attempt while the card can still be retried, including after
 a release or submission. Once the card is done, judged, forced or cancelled, a pass
 removes each clean, published clone and prints its lane, launch and card. It keeps
-the logs and leaves manual clones in place. The claim records who made the clone.
+the logs and leaves manual clones in place. The loop records its launch in the
+clone's local Git configuration when it clones. A hand resume can then record
+the correct owner in the claim even if the original worker lost its claim reply.
 For older claims the loop looks for its setup outcome beside the log. It searches
 current and previously registered log directories and requires exclusive locks
 on the existing launch log and the clone. Resumed workers share the clone lock.
@@ -166,8 +168,10 @@ on the existing launch log and the clone. Resumed workers share the clone lock.
 The loop reports a retained clone once if it has an unsent report, local changes,
 an unfinished merge or commits unreachable from origin's branches, tags and pull
 request heads. It checks again on later passes. Before deletion it moves the clone
-out of the launch path and rechecks for work. If interrupted, the next pass restores
-an unchecked clone or finishes an authorized deletion and prints any pending line.
+out of the launch path. It uses `lsof +D` to check for processes still inside or
+holding files open, then rechecks for work. If `lsof` is missing, reports a warning
+or cannot confirm exclusive use, the clone stays. After an interruption the next
+pass rechecks intact clones, finishes partial deletions and prints any pending line.
 A crash between printing a line and recording delivery can repeat that line.
 
 After three consecutive setup failures, the loop prints a hold with the latest error on each

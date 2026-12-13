@@ -649,6 +649,7 @@ fn interrupted_cleanup_recovers_the_clone_and_pending_notices() {
     let root = rig.path("trees/build");
     for (id, phase) in [
         ("checking", json!("checking")),
+        ("authorized", json!("removing")),
         ("partial", json!("removing")),
         ("deleted", json!("removing")),
         ("retained", json!({"kept":"uncommitted changes"})),
@@ -669,6 +670,10 @@ fn interrupted_cleanup_recovers_the_clone_and_pending_notices() {
         }
         fs::rename(&tree, &staged).unwrap();
         match id {
+            "authorized" => {
+                // A process inside the clone outlived the interrupted pass.
+                fs::write(staged.join("source"), "late edit").unwrap();
+            }
             "partial" => {
                 fs::remove_file(staged.join(".cm/claim.json")).unwrap();
                 fs::remove_file(staged.join("source")).unwrap();
@@ -698,6 +703,15 @@ fn interrupted_cleanup_recovers_the_clone_and_pending_notices() {
         );
     }
     assert!(root.join("deleted/manual").exists());
+    assert!(!out.contains("launch=authorized"), "{out}");
+    assert_eq!(
+        fs::read_to_string(root.join("authorized/source")).unwrap(),
+        "late edit"
+    );
+    assert!(
+        err.contains("launch=authorized card=authorized: uncommitted changes"),
+        "{err}"
+    );
     assert_eq!(
         err.matches("kept lane=build launch=retained card=retained")
             .count(),
@@ -750,4 +764,223 @@ fn an_empty_notice_does_not_suppress_a_warning_after_restart() {
         "{err}"
     );
     assert!(!pass(&rig, &api).1.contains("kept lane="));
+}
+
+// A rename doesn't invalidate a process's cwd. On the old path through cleanup,
+// let the process write only after the last show-ref has produced its answer.
+// If cleanup defers to the occupant, let it write once the pass has moved on.
+fn writer_inside(change: &str) {
+    let rig = Rig::new();
+    let tree = attempt(&rig, change);
+    let home = rig.path("home");
+    let write = r#"
+touch "$HOME/inside"
+while [ ! -f "$HOME/write" ]; do sleep .02; done
+case "$1" in
+    head) git -c user.name=t -c user.email=t@example.invalid commit -qm late --allow-empty ;;
+    side) git -c user.name=t -c user.email=t@example.invalid commit-tree 'HEAD^{tree}' -p HEAD -m late > .git/refs/heads/late ;;
+    edit) echo late > source ;;
+    report) echo late > .cm/unsent.json ;;
+esac
+touch "$HOME/written"
+"#;
+    let writer = Command::new("sh")
+        .current_dir(&tree)
+        .env("HOME", &home)
+        .args(["-ec", write, "writer", change])
+        .spawn()
+        .unwrap();
+    let writer = Runner(Some(writer));
+    until(|| home.join("inside").exists().then_some(()));
+    let api = finished(&rig);
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+case " $* " in
+    *" show-ref --head "*)
+        "$CM_TEST_REAL_GIT" "$@" || exit 1
+        if [ -e "$HOME/seen" ]; then
+            touch "$HOME/write"
+            i=0
+            while [ ! -e "$HOME/written" ] && [ "$i" -lt 500 ]; do
+                sleep .02
+                i=$((i+1))
+            done
+        fi
+        touch "$HOME/seen"
+        exit 0 ;;
+esac
+"#,
+    );
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/health", 1);
+    fs::write(home.join("write"), "").unwrap();
+    writer.finish();
+    let (out, err) = text(&runner.stop());
+    assert!(
+        tree.is_dir() && !out.contains("removed"),
+        "{change}: {out} {err}"
+    );
+    match change {
+        "head" | "side" => {
+            let tip = if change == "head" { "HEAD" } else { "late" };
+            assert_eq!(sh(&tree, &["log", "-1", "--format=%s", tip]), "late");
+        }
+        _ => {
+            let path = if change == "edit" {
+                "source"
+            } else {
+                ".cm/unsent.json"
+            };
+            assert_eq!(fs::read_to_string(tree.join(path)).unwrap(), "late\n");
+        }
+    }
+}
+
+#[test]
+fn a_writer_inside_can_keep_a_late_head_commit() {
+    writer_inside("head");
+}
+
+#[test]
+fn a_writer_inside_can_keep_a_late_side_commit() {
+    writer_inside("side");
+}
+
+#[test]
+fn a_writer_inside_can_keep_a_late_edit() {
+    writer_inside("edit");
+}
+
+#[test]
+fn a_writer_inside_can_keep_a_late_report() {
+    writer_inside("report");
+}
+
+#[test]
+fn open_files_and_failed_occupancy_checks_defer_cleanup() {
+    let rig = Rig::new();
+    let tree = attempt(&rig, "open");
+    let api = finished(&rig);
+    let file = fs::File::options()
+        .write(true)
+        .open(tree.join("source"))
+        .unwrap();
+    pass(&rig, &api);
+    assert!(tree.exists());
+    drop(file);
+    tool(
+        &rig.path("bin"),
+        "lsof",
+        "echo 'incomplete probe' >&2; exit 1",
+    );
+    let (_, err) = pass(&rig, &api);
+    assert!(tree.exists() && err.contains("incomplete probe"), "{err}");
+    tool(&rig.path("bin"), "lsof", "exit 0");
+    pass(&rig, &api);
+    assert!(tree.exists());
+    fs::remove_file(rig.path("bin/lsof")).unwrap();
+    let (out, err) = pass(&rig, &api);
+    assert!(!tree.exists(), "{out} {err}");
+}
+
+fn replay_first_claim(path: &'static str) {
+    let rig = Rig::new();
+    if path != "ordinary" {
+        repositories::settings(&rig, &format!("\"o/r\" = {:?}", rig.path("origin.git")));
+    }
+    let base = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let api = StandIn::start_with(move |req, _| {
+        if req.path.ends_with("/claims") {
+            if path == "mapped" {
+                let mut target = repositories::target("one", "o/r");
+                target["base"] = json!({"from":"preflight", "commit":base.base});
+                return Reply::Answer(
+                    200,
+                    repositories::reply("one", "work", Some(target), None).to_string(),
+                );
+            }
+            if req.json().get("base").is_none() {
+                return Reply::Answer(409, problem("no_base", "needs a base"));
+            }
+            return Reply::Disconnect;
+        }
+        base.answer(req).into()
+    });
+    let mut cmd = if path == "mapped" {
+        // Stop this test's worker just after Git created the mapped clone.
+        rig.git_wrapper(
+            &api,
+            r#"
+case " $* " in
+    *" clone "*) "$CM_TEST_REAL_GIT" "$@" || exit 1; kill -KILL "$PPID"; exit 0 ;;
+esac
+"#,
+        )
+    } else {
+        rig.cmd(&api)
+    };
+    cmd.env("CM_PATIENCE_SECONDS", "0");
+    let runner = rig.run_with(cmd, "60");
+    let request = calls(&api, "/claims", if path == "fallback" { 2 } else { 1 })
+        .remove(0)
+        .json();
+    let launch = request["launch"].as_str().unwrap();
+    wait_for_exit(&log(&rig, launch));
+    runner.stop();
+    if path == "mapped" {
+        fs::remove_file(rig.path("bin/git")).unwrap();
+    }
+    let tree = rig.path("trees/build").join(launch);
+    let inode = tree.metadata().unwrap().ino();
+    assert!(!tree.join(".cm/claim.json").exists());
+    let base = rig.basic(vec![]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let mut claim = claimed(req, &base.base);
+            if path == "mapped" {
+                claim["target"]["base"]["from"] = json!("preflight");
+            }
+            claim["repeated"] = json!(true);
+            return (200, claim.to_string());
+        }
+        base.answer(req)
+    });
+    let worker = rig
+        .cmd(&api)
+        .args([
+            "work",
+            "--lane",
+            "build",
+            "--launch",
+            launch,
+            "--card",
+            "one",
+            "--worktree",
+        ])
+        .arg(&tree)
+        .args(["--", "sh", "-c", "exit 1"])
+        .output()
+        .unwrap();
+    assert_eq!(requests(&api, "/release").len(), 1, "{:?}", text(&worker));
+    assert!(tree.join(".cm/claim.json").exists(), "{:?}", text(&worker));
+    assert_eq!(tree.metadata().unwrap().ino(), inode);
+    let (out, err) = pass(&rig, &finished(&rig));
+    assert!(!tree.exists(), "{path}: {out} {err}");
+    assert!(log(&rig, launch).is_file());
+}
+
+#[test]
+fn replay_after_a_lost_claim_reply_keeps_loop_ownership() {
+    replay_first_claim("ordinary");
+}
+
+#[test]
+fn replay_after_no_base_keeps_loop_ownership() {
+    replay_first_claim("fallback");
+}
+
+#[test]
+fn replay_after_a_mapped_clone_keeps_loop_ownership() {
+    replay_first_claim("mapped");
 }

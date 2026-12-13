@@ -697,12 +697,12 @@ impl Take<'_> {
         matches!(self, Self::ExplicitWorker | Self::ConfiguredWorker { .. })
     }
 
-    fn clone_into(self, dir: &Path, origin: &str) -> Result<(), Error> {
+    fn clone_into(self, dir: &Path, origin: &str, launch: &Id) -> Result<(), Error> {
         if self.manual() {
             // Leave the checkout empty until direct work has verified its grant.
             worktree::clone_for_work(dir, origin)
         } else {
-            crate::git::clone_into(dir, origin)
+            crate::git::clone_into(dir, origin, launch)
         }
     }
 }
@@ -830,7 +830,7 @@ impl ClaimRequest<'_> {
                     types::Problem::Plain(problem)
                 );
                 let main = mode
-                    .clone_into(dir, &origins.fallback)
+                    .clone_into(dir, &origins.fallback, self.launch)
                     .and_then(|()| ready_tip(dir, reap, mode))
                     .inspect_err(|error| {
                         setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
@@ -858,7 +858,7 @@ impl ClaimRequest<'_> {
                 .check_base(target)
                 .map(|()| CheckoutTip::BeforeClaim(main))
                 .map_err(|why| (why, Some(dir))),
-            None => match clone_after_claim(dir, origin, mode) {
+            None => match clone_after_claim(dir, origin, mode, self.launch) {
                 Ok(()) => ready_tip(dir, reap, mode)
                     .map(CheckoutTip::AfterClaim)
                     .map_err(|why| (clone_setup(why), Some(dir))),
@@ -893,6 +893,7 @@ fn clone_after_claim<'a>(
     dir: &'a Path,
     origin: &str,
     mode: Take<'_>,
+    launch: &Id,
 ) -> Result<(), (Error, Option<&'a Path>)> {
     let metadata = || {
         match dir.symlink_metadata() {
@@ -903,7 +904,7 @@ fn clone_after_claim<'a>(
         .inspect_err(|error| eprintln!("cm: could not inspect the launch directory: {error}"))
     };
     let fresh = matches!(metadata(), Ok(None));
-    mode.clone_into(dir, origin).map_err(|error| {
+    mode.clone_into(dir, origin, launch).map_err(|error| {
         let safe = fresh && matches!(metadata(), Ok(Some(meta)) if meta.is_dir());
         (error, safe.then_some(dir))
     })
@@ -1071,12 +1072,7 @@ async fn take(
             epoch: epoch.clone(),
             lane: args.lane.clone(),
             launch: launch.clone(),
-            // Publish ownership with the claim. The later setup outcome is best effort.
-            owner: Some(if matches!(mode, Take::LoopWorker) && status.is_some() {
-                worktree::Owner::Loop
-            } else {
-                worktree::Owner::Manual
-            }),
+            owner: None,
             reap: args.reap.clone(),
             tip: main.clone(),
             direct: args.direct,
@@ -1153,8 +1149,14 @@ async fn take(
             };
             Ok(direct_base)
         })();
-        let prepare = |direct_base| -> Result<(), Error> {
+        let mut prepare = |direct_base| -> Result<(), Error> {
             if !already_laid {
+                // A hand resume can be the first process to lay out the claim.
+                file.owner = Some(if crate::git::loop_clone(dir, launch)? {
+                    worktree::Owner::Loop
+                } else {
+                    worktree::Owner::Manual
+                });
                 worktree::check_out(dir, &file, pending, manual, direct_base, attempt_roots)?;
                 if pending {
                     args.reap

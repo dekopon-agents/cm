@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::types::FileBody;
 use crate::error::Error;
+use crate::id::Id;
 use crate::spawn::{Class, Mode, Spec};
 
 /// A full object id, 40 or 64 lowercase hex digits. Only parsing makes one, so no commit
@@ -129,13 +130,34 @@ pub fn command(dir: &Path) -> Result<Spec, Error> {
     Ok(command)
 }
 
+const LOOP_LAUNCH: &str = "cm.loopLaunch";
+
 /// Git reads the new destination's template configuration before opening the transport.
 /// Leave its SSH choice to Git, since a lookup in the parent cannot see that config.
-pub fn clone_command(parent: &Path) -> Spec {
+fn clone_command(parent: &Path, launch: &Id) -> Spec {
     let mut command = base_command(parent);
-    // Use Git's transport for local paths too, so attempts share no objects on disk.
-    command.args(["clone", "--no-local", "--"]);
+    // Record the creator before Git fetches or checks out anything. A worker
+    // may die before writing a claim, even before clone returns to cm.
     command
+        .args(["clone", "--no-local", "--config"])
+        .arg(format!("{LOOP_LAUNCH}={launch}"))
+        .arg("--");
+    command
+}
+
+pub(crate) fn loop_clone(dir: &Path, launch: &Id) -> Result<bool, Error> {
+    holds(
+        dir,
+        &[
+            "config",
+            "--local",
+            "--no-includes",
+            "--fixed-value",
+            "--get",
+            LOOP_LAUNCH,
+            launch.as_str(),
+        ],
+    )
 }
 
 fn shown(dir: &Path, args: &[&str]) -> String {
@@ -194,13 +216,13 @@ pub(crate) fn stderr(out: &Output) -> String {
 
 /// A clone for one launch. Use Git's transport for local paths too, so attempts
 /// share no objects on disk. The loop's Ctrl-C must let a confirmed start finish.
-pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
+pub(crate) fn clone_into(dir: &Path, origin: &str, launch: &Id) -> Result<(), Error> {
     let parent = dir
         .parent()
         .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
     std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     let shown = format!("git clone into {}", dir.display());
-    let output = clone_command(parent)
+    let output = clone_command(parent, launch)
         .arg(origin)
         .arg(dir)
         .start(&shown, Mode::run(Class::Network))?;

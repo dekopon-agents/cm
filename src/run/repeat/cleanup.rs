@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fs;
 use std::io::{ErrorKind, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,7 @@ use crate::run::{
     setup::{lock_log, log_path},
 };
 use crate::setup::{self, Outcome, Stage};
+use crate::spawn::{Class, Mode, Spec};
 use crate::telemetry::Span;
 use crate::worktree::{self, ClaimFile, Owner};
 
@@ -227,16 +229,26 @@ impl Attempt {
         fs::rename(&self.dir, &staged).map_err(|e| Error::io(&self.dir, e))?;
         let check = (|| {
             pending.verify(&staged)?;
+            // The old name is gone, but a cwd or open file still reaches
+            // this clone. Wait for those writers *before* the last Git reads
+            // so even a writer that exits during the probe is accounted for.
+            if !alone(&staged, &guard)? {
+                return Ok(Phase::Checking);
+            }
             let reason = worktree::recheck(&staged)?;
             self.verify(&staged)?;
-            Ok(reason)
+            Ok(match reason {
+                None => Phase::Removing,
+                Some(reason) => Phase::Kept(reason.to_string()),
+            })
         })();
         match check {
-            Ok(None) => pending.commit(ctx, root, Phase::Removing),
-            Ok(Some(reason)) => {
+            Ok(Phase::Checking) => pending.finish(ctx, root),
+            Ok(phase @ Phase::Kept(_)) => {
                 pending.restore(root)?;
-                pending.commit(ctx, root, Phase::Kept(reason.to_string()))
+                pending.commit(ctx, root, phase)
             }
+            Ok(Phase::Removing) => pending.commit(ctx, root, Phase::Removing),
             Err(error) => {
                 if let Err(restore) = pending.finish(ctx, root) {
                     eprintln!("cm run: cleanup: cannot restore clone: {restore}");
@@ -271,6 +283,31 @@ impl Attempt {
         }
         Ok(())
     }
+}
+
+/// A complete listing must include our own open directory lock. An empty
+/// answer, warning or failed walk is never permission to remove the clone.
+fn alone(dir: &Path, guard: &fs::File) -> Result<bool, Error> {
+    let command = format!("lsof +D {}", dir.display());
+    let out = Spec::new("lsof")
+        .args(["-nP", "-Fpf", "+D"])
+        .arg(dir)
+        .start(&command, Mode::run(Class::Probe))?;
+    // macOS lsof also exits 1 when any entry under +D has no users, even
+    // when it found the guard. Require the exact positive answer below.
+    if !matches!(out.status.code(), Some(0 | 1)) || !out.stderr.is_empty() || out.stdout.is_empty()
+    {
+        return Err(Error::Tool {
+            command,
+            why: format!(
+                "cannot verify open files ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            ),
+        });
+    }
+    let ours = format!("p{}\nf{}\n", std::process::id(), guard.as_raw_fd());
+    Ok(out.stdout == ours.as_bytes())
 }
 
 fn exclusive(dir: &Path) -> Result<Option<fs::File>, Error> {
@@ -390,6 +427,30 @@ impl Pending {
     fn commit(mut self, ctx: &Ctx, root: &Path, phase: Phase) -> Result<(), Error> {
         self.phase = phase;
         setup::write(&self.record(root), &self)?;
+        if matches!(self.phase, Phase::Removing) {
+            // Unlink the claim first, while we still hold both locks. Until
+            // that point a restart can put the whole clone back and check it
+            // for writes made after the interrupted pass lost its locks.
+            let staged = self.staged(root);
+            self.verify(&staged)?;
+            if !real(&staged.join(".cm"), fs::Metadata::is_dir)? {
+                return Err(Error::Stale(format!(
+                    "{} lost its .cm directory",
+                    staged.display()
+                )));
+            }
+            let claim = staged.join(worktree::CLAIM);
+            fs::remove_file(&claim).map_err(|e| Error::io(&claim, e))?;
+        }
+        self.finish(ctx, root)
+    }
+
+    fn resume(self, ctx: &Ctx, root: &Path) -> Result<(), Error> {
+        if matches!(self.phase, Phase::Removing)
+            && real(&self.staged(root).join(worktree::CLAIM), |_| true)?
+        {
+            return self.commit(ctx, root, Phase::Checking);
+        }
         self.finish(ctx, root)
     }
 
@@ -454,7 +515,7 @@ fn recover(
                         && same(pending.lane.as_str(), lane)
                         && pending.record(root) == path =>
                 {
-                    if let Err(error) = pending.finish(ctx, root) {
+                    if let Err(error) = pending.resume(ctx, root) {
                         failed(error);
                     }
                 }
