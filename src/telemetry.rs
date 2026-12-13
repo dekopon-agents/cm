@@ -401,6 +401,12 @@ impl Span {
         }
     }
 
+    pub fn closed_claim(&self, error: &Error) {
+        if let Error::Refused(Problem::ClaimClosed(closed)) = error {
+            self.card(&closed.card);
+        }
+    }
+
     pub fn requested_card(&self, card: &str) {
         if let Some(context) = &self.0 {
             context
@@ -430,7 +436,8 @@ impl Span {
             {
                 "nothing_claimable"
             }
-            Err(_) => {
+            Err(error) => {
+                self.closed_claim(error);
                 self.error("claim failed");
                 "failed"
             }

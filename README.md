@@ -117,16 +117,18 @@ Set `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` to sel
 
 The `cm.pass` span covers the pass. Use `cm.launch_id` to find a launch's start, claim,
 worker and verdict or release spans. They carry `cm.lane` and, for model workers,
-`cm.account`. `cm.card` comes from a successful claim. A model start records
-`cm.requested_card` while the worker is still acquiring the claim.
+`cm.account`. Claim spans record `cm.card` when the API grants the claim or returns
+`claim_closed` on a retry. A model start records `cm.requested_card` while the worker
+is still acquiring the claim.
 When a harness reports token usage, `cm.worker` records its input, cached input and output
 token counts. A saved report keeps the original worker account for `cm work --resend`.
 
 For a traced `cm claim`, cm saves the launch ID under the epoch's local state directory
 in `trace-launches`, keyed by a hash of the API address, lane and claim ID. This lets
 `cm release` and `cm verdict` recover the launch across processes and retries. They get
-the card ID from the receipt. On another machine or without that record, pass
-`--launch <id>` alongside `--lane` and `--claim` to include the launch in the trace.
+the card ID from the receipt or a `claim_closed` refusal. On another machine or without
+that record, pass `--launch <id>` alongside `--lane` and `--claim` to include the launch
+in the trace.
 
 The runner passes the same trace context and launch attributes to headless Claude Code
 and Codex. Claude receives the runner's OTLP settings and `OTEL_RESOURCE_ATTRIBUTES`.

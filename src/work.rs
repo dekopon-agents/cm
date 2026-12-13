@@ -349,15 +349,16 @@ async fn answered(
         Report::Release { .. } => Span::new("cm.release", Some(launch)),
         _ => return send_report(held, signer, report).await,
     };
-    let written = trace.result(send_report(held, signer, report)).await?;
+    let result = trace.result(send_report(held, signer, report)).await;
     if launch.card.is_none() {
-        match &written.receipt {
-            types::Receipt::Released(receipt) => trace.card(&receipt.card),
-            types::Receipt::Judged(receipt) => trace.card(&receipt.card),
-            _ => {}
+        match result.as_ref().map(|written| &written.receipt) {
+            Ok(types::Receipt::Released(receipt)) => trace.card(&receipt.card),
+            Ok(types::Receipt::Judged(receipt)) => trace.card(&receipt.card),
+            Ok(_) => {}
+            Err(error) => trace.closed_claim(error),
         }
     }
-    Ok(written)
+    result
 }
 
 async fn send_report(

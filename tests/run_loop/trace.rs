@@ -767,6 +767,56 @@ fn claude_prompt_logging_stays_off_without_a_trace() {
 }
 
 #[test]
+fn closed_claim_release_keeps_the_returned_card() {
+    check_closed_claim("release", &["--claim", "opaque-id", "--reason", PACKET]);
+}
+
+#[test]
+fn closed_claim_verdict_keeps_the_returned_card() {
+    check_closed_claim("verdict", &["--claim", "opaque-id", "--verdict", "accept"]);
+}
+
+#[test]
+fn closed_claim_retry_keeps_the_returned_card() {
+    let claim = check_closed_claim("claim", &["--card", "parent"]);
+    assert_eq!(
+        attribute(&claim, "cm.requested_card")["stringValue"],
+        "parent"
+    );
+    assert_eq!(attribute(&claim, "cm.outcome")["stringValue"], "failed");
+}
+
+fn check_closed_claim(command: &str, args: &[&str]) -> Value {
+    let rig = Rig::new();
+    let api = StandIn::start(|_, _| {
+        let closed = json!({"code":"claim_closed", "card":"parent~child", "sentence":PACKET});
+        (409, closed.to_string())
+    });
+    let otlp = collector();
+    let mut cmd = rig.cmd(&api);
+    with_collector(&mut cmd, &otlp);
+    let out = cmd
+        .args([command, "--lane", "build", "--launch", "launch-1"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("refused claim_closed"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(api.requests().len(), 1);
+    let all = spans(&otlp, TRACE_PATH, PACKET);
+    let span = named(&all, &format!("cm.{command}"));
+    assert_eq!(span["status"]["code"], 2);
+    assert_eq!(attribute(span, "cm.launch_id")["stringValue"], "launch-1");
+    assert_eq!(attribute(span, "cm.lane")["stringValue"], "build");
+    assert_eq!(attribute(span, "cm.card")["stringValue"], "parent~child");
+    span.clone()
+}
+
+#[test]
 fn a_hand_release_recovers_the_launch_and_receipt_card() {
     check_hand_report("release", "cm.release", ["--reason", PACKET]);
 }
