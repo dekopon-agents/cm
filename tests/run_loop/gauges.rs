@@ -6,7 +6,7 @@ const WEEK: u64 = 7 * DAY;
 const CODEX_ARGS: &str = "usage --provider codex --json | none";
 
 impl Rig {
-    fn profiles(&self, profiles: &[(&str, &str)]) {
+    pub(super) fn profiles(&self, profiles: &[(&str, &str)]) {
         let mut lanes = vec![("build", "codex-exec", "model-a", "high")];
         lanes.extend(
             profiles
@@ -67,7 +67,7 @@ fn wall_seconds() -> u64 {
         .as_secs()
 }
 
-fn stamp(seconds: u64) -> String {
+pub(super) fn stamp(seconds: u64) -> String {
     let date = OffsetDateTime::from_unix_timestamp(seconds.try_into().unwrap()).unwrap();
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
@@ -101,10 +101,10 @@ fn start_lanes(api: &StandIn) -> Vec<String> {
 }
 
 fn hold_lines(stderr: &str, account: &str) -> Vec<String> {
-    let prefix = format!("cm run: {account} held ");
+    let marker = format!(" held ({account} weekly gauge:");
     stderr
         .lines()
-        .filter(|line| line.starts_with(&prefix))
+        .filter(|line| line.contains(&marker))
         .map(str::to_owned)
         .collect()
 }
@@ -188,14 +188,17 @@ fn weekly_ceilings_are_per_account_and_gauges_read_before_any_start() {
         assert_eq!(start_lanes(&api), expected);
         assert_eq!(rig.gauge_calls(), expected_args);
         let lines = hold_lines(&stderr, held);
-        assert_eq!(lines.len(), 1, "{stderr}");
-        for detail in [
-            format!("{ceiling}% weekly"),
-            format!("ceiling {ceiling}%"),
-            reset,
-            format!("lanes {held_lanes}"),
-        ] {
-            assert!(lines[0].contains(&detail), "{detail}: {stderr}");
+        let lanes: Vec<_> = held_lanes.split(", ").collect();
+        assert_eq!(lines.len(), lanes.len(), "{stderr}");
+        for (line, lane) in lines.iter().zip(lanes) {
+            for detail in [
+                format!("{lane} held"),
+                format!("{ceiling}% weekly"),
+                format!("ceiling {ceiling}%"),
+                reset.clone(),
+            ] {
+                assert!(line.contains(&detail), "{detail}: {stderr}");
+            }
         }
     }
 }
@@ -384,6 +387,120 @@ fn claude_uses_its_own_end_when_the_next_reading_has_no_reset() {
         stderr.contains(&format!("push_through ends at the configured end {end}")),
         "{stderr}"
     );
+}
+
+#[test]
+fn a_reset_in_an_unusable_reading_can_end_but_cannot_authorize_codex() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example")]);
+    let now = wall_seconds();
+    let from = stamp(now - DAY);
+    rig.settings(&format!(
+        "push_through = [{{ account = 'codex', from = '{from}' }}, {{ account = 'claude:example', from = '{from}' }}]\n{}",
+        settings(&rig)
+    ));
+    for failed in [false, true] {
+        let (exit, cause) = if failed {
+            ("exit 7", "exit status: 7")
+        } else {
+            ("exit 0", "no number at usage.secondary.usedPercent")
+        };
+        tool(&rig.path("bin"), "codexbar", &format!("{CODEXBAR}\n{exit}"));
+        for (reset, reason) in [
+            (now - 1, "ended at the weekly reset"),
+            (now + WEEK, "week turned over"),
+            (now + DAY, "could not be tied to a week"),
+        ] {
+            let mut weekly = json!({"resetsAt": stamp(reset)});
+            if failed {
+                weekly["usedPercent"] = json!(1);
+            }
+            for account in ["codex", "claude:example"] {
+                rig.weekly_gauge(account, weekly.clone());
+            }
+            let api = rig
+                .basic(vec![lane_demand("build", 1), lane_demand("review", 1)])
+                .serve();
+            let runner = rig.run(&api, "60");
+            calls(&api, "/health", 1);
+            let active = reset == now + DAY;
+            if active {
+                calls(&api, "/asks", 1);
+            }
+            let stderr = text(&runner.stop()).1;
+            let held = hold_lines(&stderr, "codex");
+            assert_eq!(held.len(), 1, "{stderr}");
+            assert!(
+                held[0].contains(cause) && held[0].contains(reason),
+                "{stderr}"
+            );
+            if active {
+                assert_eq!(start_lanes(&api), ["review"], "{stderr}");
+                assert!(
+                    stderr.contains(&format!(
+                        "push_through ends at the weekly reset {}",
+                        stamp(reset)
+                    )),
+                    "{stderr}"
+                );
+            } else {
+                assert!(start_lanes(&api).is_empty(), "{stderr}");
+                let held = hold_lines(&stderr, "claude:example");
+                assert_eq!(held.len(), 1, "{stderr}");
+                assert!(
+                    held[0].contains(cause) && held[0].contains(reason),
+                    "{stderr}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn push_through_diagnostics_never_echo_origin_credentials() {
+    let rig = Rig::new();
+    let marker = "SYNTHETIC_USERINFO";
+    let url = format!("https://user:{marker}@example.invalid/repo");
+    for entry in [
+        "{ account = 'codex', from = 'bad' }".to_owned(),
+        format!("{{ account = 'codex', origin = '{url}' }}"),
+    ] {
+        rig.settings(&format!(
+            "push_through = [{entry}]\n{}\n[repositories]\n'a/x' = '{url}'",
+            default_harnesses() + &rig.lane_settings("build", "")
+        ));
+        let api = rig.basic(vec![lane_demand("build", 1)]).serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let (stdout, stderr) = text(&runner.stop());
+        assert!(!stdout.contains(marker) && !stderr.contains(marker));
+        assert!(
+            stderr.contains("push_through entry 1") && stderr.contains("inline credentials"),
+            "{stderr}"
+        );
+        assert!(start_lanes(&api).is_empty());
+    }
+}
+
+#[test]
+fn a_lane_table_error_does_not_silence_entry_faults() {
+    let rig = Rig::new();
+    fs::write(rig.path("lanes.toml"), "[lanes").unwrap();
+    rig.settings("push_through = { account = 'codex', until = 'bad' }");
+    let api = rig.basic(vec![lane_demand("build", 1)]).serve();
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(
+        stderr.matches("build held (fault: lanes:").count(),
+        1,
+        "{stderr}"
+    );
+    for reason in ["must be an array", "from is required", "until \"bad\""] {
+        assert!(stderr.matches(reason).count() >= 2, "{stderr}");
+    }
+    assert!(!stderr.contains("no lane in the lane table"), "{stderr}");
+    assert!(start_lanes(&api).is_empty());
 }
 
 #[test]
@@ -763,10 +880,12 @@ fn crossing_boundary(until_first: bool) {
         lane_demand("build", 2),
         lane_demand("second", 1),
         lane_demand("review", 1),
+        lane("faulted", &[], 1, 0),
     ]);
     api.events[0]["at"] = json!(rig.now - 90_000);
     for seq in 2..5 {
-        api.events.push(start_event(seq, "build", rig.now - 90_000));
+        api.events
+            .push(start_event(seq, "faulted", rig.now - 90_000));
     }
     api.copy_age = None;
     let (release, held) = mpsc::channel();
@@ -820,8 +939,8 @@ fn crossing_boundary(until_first: bool) {
     } else {
         ("push_through ended at the weekly reset", &reset)
     };
-    for line in held {
-        for detail in [reason, time, "lanes build, second"] {
+    for (line, lane) in held.iter().zip(["build held", "second held"]) {
+        for detail in [reason, time, lane] {
             assert!(line.contains(detail), "{detail}: {line}");
         }
     }
@@ -858,7 +977,12 @@ fn crossing_boundary(until_first: bool) {
     rig.assert_worker(build, "build", "build-1", "model-a high", "none");
     let paths: Vec<_> = api.requests().into_iter().map(|req| req.path).collect();
     let first_copy = paths.iter().position(|path| path == "/v1/copies").unwrap();
-    for duty in ["/build/faults", "/second/stalls", "/review/starts"] {
+    let stalls: Vec<_> = requests(&api, "/stalls")
+        .iter()
+        .map(|req| req.json()["card"].clone())
+        .collect();
+    assert_eq!(stalls, ["build-2", "second-1", "build-2", "second-1"]);
+    for duty in ["/faulted/faults", "/review/starts"] {
         assert!(
             paths[..first_copy].iter().any(|path| path.ends_with(duty)),
             "{duty}: {paths:?}"
@@ -868,6 +992,77 @@ fn crossing_boundary(until_first: bool) {
 
 fn until_passes(boundary: u64) {
     until(|| (wall_seconds() >= boundary).then_some(()));
+}
+
+#[test]
+fn unchanged_entries_cannot_authorize_the_next_week_even_after_restart() {
+    for (offset, next_reason) in [
+        (0, "ended at the configured end"),
+        (2 * DAY, "the week turned over"),
+    ] {
+        let rig = Rig::new();
+        let api = rig.basic(vec![lane("build", &["build-1", "build-2"], 1, 0)]);
+        let (release, held) = mpsc::channel();
+        let demands = Cell::new(0);
+        let api = StandIn::start(move |req, _| {
+            if req.path == DEMAND {
+                demands.set(demands.get() + 1);
+                match demands.get() {
+                    2 => held.recv_timeout(WAIT).unwrap(),
+                    3.. => return (200, json!({"lanes": []}).to_string()),
+                    _ => {}
+                }
+            }
+            api.answer(req)
+        });
+        let reset = wall_seconds() + 5;
+        let until = stamp(reset + offset);
+        let next_reset = stamp(reset + 7 * 86_400);
+        let config = entry("codex", &until) + &settings(&rig);
+        rig.settings(&config);
+        rig.gauge("codex", 99.0, Some(&stamp(reset)));
+        let runner = rig.run(&api, "1");
+        calls(&api, "/starts", 1);
+        assert!(
+            wall_seconds() < reset,
+            "the first-week start must be sent before the reset"
+        );
+        calls(&api, DEMAND, 2);
+        // The stand-in has already generated the first pass from the old gauge.
+        assert_eq!(start_lanes(&api).len(), 1);
+        until_passes(reset);
+        rig.gauge("codex", 99.0, Some(&next_reset));
+        release.send(()).unwrap();
+        calls(&api, "/health", 2);
+        calls(&api, "/asks", 1);
+        let stderr = text(&runner.stop()).1;
+        assert_eq!(start_lanes(&api).len(), 1);
+        assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
+        assert_eq!(settings(&rig), config);
+
+        let restarted = rig.basic(vec![lane_demand("build", 1)]).serve();
+        let runner = rig.run(&restarted, "60");
+        calls(&restarted, "/health", 1);
+        let after_restart = text(&runner.stop()).1;
+        assert!(start_lanes(&restarted).is_empty());
+        let restarted_held = hold_lines(&after_restart, "codex");
+        assert_eq!(restarted_held.len(), 1, "{after_restart}");
+        assert!(
+            restarted_held[0].contains(next_reason) && restarted_held[0].contains(&next_reset),
+            "{after_restart}"
+        );
+        let lines = hold_lines(&stderr, "codex");
+        assert_eq!(lines.len(), 1, "{stderr}");
+        assert!(
+            lines[0].contains(next_reason) && lines[0].contains(&next_reset),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("codex pushed through").count(),
+            1,
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -969,13 +1164,9 @@ fn unchanged_codex_line_holds_after_reset_in_the_same_runner_and_after_restart()
     calls(&api, "/asks", 2);
     let stderr = text(&runner.stop()).1;
     let held = hold_lines(&stderr, "codex");
-    assert_eq!(held.len(), cases.len(), "{stderr}");
-    for (index, (line, (_, reason))) in held.iter().zip(&cases).enumerate() {
-        assert!(line.contains(reason), "{reason}: {line}");
-        if index >= 2 {
-            assert!(line.contains("could not be tied to a week"), "{line}");
-        }
-    }
+    // Changes to the gauge alone do not repeat an account's weekly hold.
+    assert_eq!(held.len(), 1, "{stderr}");
+    assert!(held[0].contains(&cases[0].1), "{stderr}");
     assert_eq!(start_lanes(&api), ["build", "build"]);
     assert_eq!(
         stderr.matches("codex pushed through").count(),
@@ -1047,7 +1238,9 @@ fn an_account_held_before_from_can_start_later_in_the_same_pass() {
     let api = rig.basic(vec![
         lane_demand("build", 1),
         lane_demand("review", 1),
-        lane_demand("second", 1),
+        // Capacity leaves a card waiting after the entry opens. Only
+        // the first lane was held before from.
+        lane("second", &["second-1", "second-2"], 1, 0),
     ]);
     let api = StandIn::start(move |req, _| {
         if req.path.ends_with("/review/starts") {
@@ -1067,7 +1260,9 @@ fn an_account_held_before_from_can_start_later_in_the_same_pass() {
     calls(&api, "/asks", 2);
     let stderr = text(&runner.stop()).1;
     assert_eq!(start_lanes(&api), ["review", "second"]);
-    assert_eq!(hold_lines(&stderr, "codex").len(), 1, "{stderr}");
+    let holds = hold_lines(&stderr, "codex");
+    assert_eq!(holds.len(), 1, "{stderr}");
+    assert!(holds[0].contains("build held"), "{stderr}");
     assert!(stderr.contains("push_through has not begun"), "{stderr}");
     assert_eq!(
         stderr.matches("codex pushed through").count(),
@@ -1131,7 +1326,7 @@ fn comment_saves_and_file_times_do_not_change_dated_decisions() {
         "{stderr}"
     );
     let holds = hold_lines(&stderr, "claude:expired");
-    assert_eq!(holds.len(), 3, "{stderr}");
+    assert_eq!(holds.len(), 1, "{stderr}");
     let end = stamp(now - DAY);
     assert!(holds.iter().all(|line| line.contains(&end)), "{stderr}");
 }
@@ -1143,7 +1338,7 @@ fn two_runners_share_settings_without_writing_beside_them() {
     rig.gauge("codex", 99.0, Some(&reset));
     let config = entry("codex", &reset) + &settings(&rig);
     rig.settings(&config);
-    for path in ["trees", "logs"] {
+    for path in ["trees", "logs", "state"] {
         create(&rig.path(path));
     }
     let files = || {
@@ -1321,6 +1516,75 @@ fi
 }
 
 #[test]
+fn an_observed_weekly_hold_includes_full_lanes_and_respects_lane_faults() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("other", "codex-exec", "model-a", "high"),
+        ("paused", "codex-exec", "model-a", "high"),
+        ("pending", "codex-exec", "model-a", "high"),
+    ]);
+    rig.gauge("codex", 98.0, None);
+    let api = rig.basic(vec![
+        lane("build", &["full"], 0, 0),
+        lane("other", &["ready"], 1, 0),
+        lane("paused", &["fault"], 0, 0),
+        lane("pending", &["in-flight"], 1, 1),
+    ]);
+    let api = StandIn::start(move |req, _| {
+        if req.path == BOARD {
+            return (
+                200,
+                board(json!([{"lane": "paused", "paused": true}])).to_string(),
+            );
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    let holds = hold_lines(&stderr, "codex");
+    assert_eq!(holds.len(), 2, "{stderr}");
+    assert!(holds[0].contains("build held"), "{stderr}");
+    assert!(holds[1].contains("other held"), "{stderr}");
+    assert!(!stderr.contains("pending held"), "{stderr}");
+    assert!(
+        stderr.contains("paused held (fault: lane is paused)"),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn changing_stderr_keeps_the_same_unread_gauge_hold() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "codexbar",
+        r#"if [ -f "$HOME/gauge-failed-once" ]; then
+    echo 'later: weekly service unavailable' >&2
+else
+    touch "$HOME/gauge-failed-once"
+    echo 'first: weekly service unavailable' >&2
+fi
+exit 1"#,
+    );
+    let api = rig
+        .basic(vec![lane("build", &["one", "two", "three"], 3, 0)])
+        .serve();
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let stderr = text(&runner.stop()).1;
+    let holds = hold_lines(&stderr, "codex");
+    assert_eq!(holds.len(), 1, "{stderr}");
+    assert!(
+        holds[0].contains("first: weekly service unavailable"),
+        "{stderr}"
+    );
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
 fn nonzero_exit_and_missing_weekly_number_are_held_and_read_again() {
     for (script, reason) in [
         ("exit 7", "exit status: 7"),
@@ -1331,6 +1595,7 @@ fn nonzero_exit_and_missing_weekly_number_are_held_and_read_again() {
     ] {
         let rig = Rig::new();
         let reset = stamp(wall_seconds() + 7200);
+        rig.settings(&(entry("codex", &reset) + &settings(&rig)));
         rig.gauge("codex", 0.0, Some(&reset));
         tool(
             &rig.path("bin"),
@@ -1357,7 +1622,14 @@ fi
         let stderr = text(&runner.stop()).1;
         let held = hold_lines(&stderr, "codex");
         assert_eq!(held.len(), 1, "{stderr}");
-        for detail in [reason, "stand-in stderr", "more stderr"] {
+        for detail in [
+            reason,
+            "stand-in stderr",
+            "more stderr",
+            "weekly gauge unread",
+            "could not be tied to a week",
+            &reset,
+        ] {
             assert!(held[0].contains(detail), "{detail}: {stderr}");
         }
         assert_eq!(rig.gauge_calls(), [CODEX_ARGS, CODEX_ARGS]);
@@ -1372,6 +1644,28 @@ fi
             2
         );
     }
+}
+
+#[test]
+fn missing_codexbar_holds_instead_of_using_the_entry() {
+    let rig = Rig::new();
+    fs::remove_file(rig.path("bin/codexbar")).unwrap();
+    let until = stamp(wall_seconds() + 7200);
+    rig.settings(&(entry("codex", &until) + &settings(&rig)));
+    let api = rig.basic(vec![lane_demand("build", 1)]).serve();
+    let mut command = rig.cmd(&api);
+    // Even a Mac with a real codexbar installed cannot find it here.
+    command.env("PATH", rig.path("bin"));
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    let held = hold_lines(&stderr, "codex");
+    assert_eq!(held.len(), 1, "{stderr}");
+    assert!(
+        held[0].contains("could not run codexbar") && held[0].contains("the gauge was not read"),
+        "{stderr}"
+    );
+    assert!(start_lanes(&api).is_empty());
 }
 
 #[test]
@@ -1470,6 +1764,7 @@ fi
         "30-second deadline",
         "waiting on provider",
         "push_through could not be tied to a week",
+        "the gauge was not read",
     ] {
         assert!(held[0].contains(detail), "{detail}: {stderr}");
     }
@@ -1512,6 +1807,34 @@ fi
 }
 
 #[test]
+fn a_loop_worker_keeps_its_explicit_lane_when_operator_defaults_differ() {
+    let rig = Rig::new();
+    let config = rig.path("operator-config");
+    create(&config.join("cm"));
+    let table = fs::read_to_string(rig.path("lanes.toml")).unwrap();
+    assert!(table.contains("adopts = false"));
+    fs::write(
+        config.join("cm/lanes.toml"),
+        table.replace("adopts = false", "adopts = true"),
+    )
+    .unwrap();
+    let api = rig.basic(vec![lane("build", &["card-1"], 1, 0)]).serve();
+    let mut command = rig.cmd(&api);
+    command.env("XDG_CONFIG_HOME", config);
+    let runner = rig.run_with(command, "60");
+    let report = until(|| {
+        api.requests()
+            .into_iter()
+            .find(|req| req.path.ends_with("/asks") || req.path.ends_with("/release"))
+    });
+    runner.stop();
+    assert!(report.path.ends_with("/asks"), "{:?}", report.json());
+    let claims = requests(&api, "/claims");
+    rig.assert_worker(&claims[0], "build", "card-1", "model-a high", "none");
+    assert_eq!(rig.gauge_calls(), [CODEX_ARGS]);
+}
+
+#[test]
 fn once_prints_counts_without_reading_a_weekly_gauge() {
     let rig = Rig::new();
     rig.gauge("codex", 99.0, None);
@@ -1525,4 +1848,96 @@ fn once_prints_counts_without_reading_a_weekly_gauge() {
     assert!(text(&out).0.contains("build: start 1 for build-1"));
     assert!(rig.gauge_calls().is_empty());
     assert!(start_lanes(&api).is_empty());
+}
+
+#[test]
+fn one_weekly_hold_survives_gauge_changes_and_read_outages_until_a_worker_starts() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "codexbar",
+        r#"
+echo read >> "$HOME/gauge-calls"
+case $(wc -l < "$HOME/gauge-calls" | tr -d ' ') in
+1) echo '[{"usage":{"secondary":{"usedPercent":95,"resetsAt":"2030-01-01T00:00:00Z"}}}]' ;;
+2) echo '[{"usage":{"secondary":{"usedPercent":96}}}]' ;;
+3) echo '[{"usage":{"secondary":{"usedPercent":97,"resetsAt":"2030-01-08T00:00:00Z"}}}]' ;;
+4) echo 'unreadable' ;;
+5) echo 'offline' >&2; exit 7 ;;
+6|8) echo '[{"usage":{"secondary":{"usedPercent":10}}}]' ;;
+*) echo '[{"usage":{"secondary":{"usedPercent":98}}}]' ;;
+esac
+"#,
+    );
+    let api = rig.basic(vec![]);
+    let pass = Cell::new(0);
+    let refused = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            pass.set(pass.get() + 1);
+        }
+        let outage = match pass.get() {
+            2 | 3 => Some(DEMAND),
+            5 | 6 => Some(EVENTS),
+            8 | 9 => Some(BOARD),
+            _ => None,
+        };
+        if outage == Some(&req.path) {
+            return (
+                503,
+                problem("store", &format!("outage {}\ntry again", pass.get())),
+            );
+        }
+        if req.path == DEMAND {
+            let cards = if pass.get() == 16 {
+                vec![]
+            } else {
+                vec!["work"]
+            };
+            return (
+                200,
+                json!({"lanes": [lane("build", &cards, 1, 0)]}).to_string(),
+            );
+        }
+        if req.path.ends_with("/starts") && !refused.replace(true) {
+            return (409, problem("nothing_claimable", "first start refused"));
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 11);
+    assert!(requests(&api, "/starts").is_empty());
+    calls(&api, "/asks", 1);
+    calls(&api, "/health", 17);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(start_lanes(&api), ["build", "build"], "{stderr}");
+    assert_eq!(requests(&api, "/claims").len(), 1);
+    let holds = hold_lines(&stderr, "codex");
+    assert_eq!(holds.len(), 3, "{stderr}");
+    let announced: Vec<_> = stderr
+        .split(PASS_LINE)
+        .enumerate()
+        .filter_map(|(pass, output)| output.contains("build held").then_some(pass))
+        .collect();
+    // Pass 12 was refused, 14 launched a worker, and 16 had no card.
+    assert_eq!(announced, [1, 15, 17], "{stderr}");
+    assert!(holds[0].contains("2030-01-01"), "{stderr}");
+    assert!(
+        holds[1..].iter().all(|line| line.contains("98% weekly")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("first start refused"), "{stderr}");
+    let failures: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("Skipping starts"))
+        .collect();
+    assert_eq!(failures.len(), 3, "{stderr}");
+    for (line, name) in failures.iter().zip(["demand", "events", "board"]) {
+        assert!(
+            line.starts_with(&format!("cm run: {name}:")) && line.contains("try again"),
+            "{stderr}"
+        );
+    }
+    assert_eq!(stderr.matches("outage").count(), 3, "{stderr}");
+    assert_eq!(stderr.matches(" held (").count(), 3, "{stderr}");
 }

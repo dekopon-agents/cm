@@ -1,0 +1,585 @@
+//! Opt-in traces. Span attributes come from lifecycle identifiers and outcomes, never
+//! from packets, command lines, report bodies or error messages.
+
+use std::env;
+use std::future::Future;
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+use http::Uri;
+use opentelemetry::propagation::TextMapPropagator;
+use opentelemetry::trace::{FutureExt, Status, TraceContextExt, Tracer, TracerProvider};
+use opentelemetry::{Context, KeyValue};
+use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
+use opentelemetry_otlp::{
+    ExporterBuildError, OTEL_EXPORTER_OTLP_TIMEOUT, OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT,
+    OTEL_EXPORTER_OTLP_TRACES_TIMEOUT, Protocol, SpanExporter, WithExportConfig, WithHttpConfig,
+    WithTonicConfig,
+};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::runtime::Tokio;
+use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
+use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
+use percent_encoding::{CONTROLS, utf8_percent_encode};
+
+use crate::api::types::{ClaimReply, Problem, ProblemPlainCode, Usage, VerdictWord};
+use crate::error::Error;
+use crate::id::Id;
+use crate::setup;
+
+const TRACEPARENT: &str = "TRACEPARENT";
+const TRACESTATE: &str = "TRACESTATE";
+const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
+const ACCOUNT: &str = "CM_TRACE_ACCOUNT";
+const LAUNCH_ID: &str = "cm.launch_id";
+const CARD: &str = "cm.card";
+const REQUESTED_CARD: &str = "cm.requested_card";
+const LANE: &str = "cm.lane";
+const ACCOUNT_KEY: &str = "cm.account";
+
+struct Target {
+    endpoint: Uri,
+    transport: Transport,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Grpc,
+    HttpProtobuf,
+    HttpJson,
+}
+
+#[derive(Debug)]
+enum ConfigError {
+    NonUnicode(&'static str),
+    Endpoint(http::uri::InvalidUri),
+    EndpointParts(http::uri::InvalidUriParts),
+    EndpointScheme,
+    EndpointCredentials,
+    Protocol,
+    Runtime(std::io::Error),
+    HttpClient(reqwest::Error),
+    Exporter(ExporterBuildError),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonUnicode(name) => write!(f, "{name} must be Unicode"),
+            Self::Endpoint(error) => write!(f, "invalid OTLP trace endpoint: {error}"),
+            Self::EndpointParts(error) => write!(f, "invalid OTLP trace endpoint: {error}"),
+            Self::EndpointScheme => f.write_str("the OTLP endpoint needs an http or https URL"),
+            Self::EndpointCredentials => {
+                f.write_str("use OTLP headers for credentials instead of URL user info")
+            }
+            Self::Protocol => f.write_str("OTLP traces support grpc, http/protobuf and http/json"),
+            Self::Runtime(error) => write!(f, "could not start the OTLP runtime: {error}"),
+            Self::HttpClient(error) => write!(f, "could not build the OTLP HTTP client: {error}"),
+            // The SDK may include the configured URL in a configuration error.
+            Self::Exporter(ExporterBuildError::InvalidConfiguration(_)) => {
+                f.write_str("invalid OTLP exporter configuration")
+            }
+            Self::Exporter(ExporterBuildError::InternalFailure(reason)) => f.write_str(reason),
+        }
+    }
+}
+
+fn setting(name: &'static str) -> Result<Option<String>, ConfigError> {
+    env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| ConfigError::NonUnicode(name))
+        })
+        .transpose()
+}
+
+fn signal(traces: &'static str, common: &'static str) -> Result<Option<String>, ConfigError> {
+    match setting(traces)? {
+        Some(value) => Ok(Some(value)),
+        None => setting(common),
+    }
+}
+
+fn inherited(name: &str) -> Option<String> {
+    env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+}
+
+impl Target {
+    fn read() -> Result<Option<Self>, ConfigError> {
+        let specific = setting("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")?;
+        let (endpoint, common) = match specific {
+            Some(endpoint) => (endpoint, false),
+            None => match setting("OTEL_EXPORTER_OTLP_ENDPOINT")? {
+                Some(endpoint) => (endpoint, true),
+                None => return Ok(None),
+            },
+        };
+        if setting("OTEL_SDK_DISABLED")?.is_some_and(|value| value.eq_ignore_ascii_case("true"))
+            || setting("OTEL_TRACES_EXPORTER")?
+                .is_some_and(|value| !value.split(',').any(|item| item.trim() == "otlp"))
+        {
+            return Ok(None);
+        }
+        let transport = match signal(
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_PROTOCOL",
+        )?
+        .as_deref()
+        {
+            None | Some("http/protobuf") => Transport::HttpProtobuf,
+            Some("http/json") => Transport::HttpJson,
+            Some("grpc") => Transport::Grpc,
+            Some(_) => return Err(ConfigError::Protocol),
+        };
+        let mut endpoint: Uri = endpoint.parse().map_err(ConfigError::Endpoint)?;
+        if !matches!(endpoint.scheme_str(), Some("http" | "https")) || endpoint.host().is_none() {
+            return Err(ConfigError::EndpointScheme);
+        }
+        if endpoint
+            .authority()
+            .is_some_and(|part| part.as_str().contains('@'))
+        {
+            return Err(ConfigError::EndpointCredentials);
+        }
+        if common && transport != Transport::Grpc {
+            let mut path = format!("{}/v1/traces", endpoint.path().trim_end_matches('/'));
+            if let Some(query) = endpoint.query() {
+                path.push('?');
+                path.push_str(query);
+            }
+            let mut parts = endpoint.into_parts();
+            parts.path_and_query = Some(path.parse().map_err(ConfigError::Endpoint)?);
+            endpoint = Uri::from_parts(parts).map_err(ConfigError::EndpointParts)?;
+        }
+        Ok(Some(Self {
+            endpoint,
+            transport,
+        }))
+    }
+
+    fn exporter(&self) -> Result<SpanExporter, ConfigError> {
+        let builder = SpanExporter::builder();
+        match self.transport {
+            Transport::Grpc => {
+                let builder = builder
+                    .with_tonic()
+                    .with_endpoint(self.endpoint.to_string());
+                if self.endpoint.scheme_str() == Some("https") {
+                    builder
+                        .with_tls_config(ClientTlsConfig::new().with_enabled_roots())
+                        .build()
+                } else {
+                    builder.build()
+                }
+            }
+            transport => {
+                // Keep the SDK's request timeout and bind both the trace and any
+                // configured headers to the collector the operator configured.
+                let timeout = [
+                    OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+                    OTEL_EXPORTER_OTLP_TIMEOUT,
+                ]
+                .into_iter()
+                .find_map(|key| env::var(key).ok()?.parse().ok().map(Duration::from_millis))
+                .unwrap_or(OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT);
+                let client = reqwest::Client::builder()
+                    .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(ConfigError::HttpClient)?;
+                builder
+                    .with_http()
+                    .with_http_client(client)
+                    .with_protocol(if transport == Transport::HttpJson {
+                        Protocol::HttpJson
+                    } else {
+                        Protocol::HttpBinary
+                    })
+                    .with_endpoint(self.endpoint.to_string())
+                    .build()
+            }
+        }
+        .map_err(ConfigError::Exporter)
+    }
+}
+
+struct Tracing {
+    tracer: SdkTracer,
+}
+
+struct Export {
+    runtime: tokio::runtime::Runtime,
+    provider: SdkTracerProvider,
+}
+
+fn tracing() -> Result<Option<(Tracing, Export)>, ConfigError> {
+    let Some(target) = Target::read()? else {
+        return Ok(None);
+    };
+    // Git and the harness wait synchronously. Keep the exporter and its timers
+    // running independently so completed spans can arrive while a worker is busy.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(ConfigError::Runtime)?;
+    let provider = {
+        let _runtime = runtime.enter();
+        target.exporter().map(|exporter| {
+            SdkTracerProvider::builder()
+                .with_resource(Resource::builder_empty().with_service_name("cm").build())
+                .with_span_processor(BatchSpanProcessor::builder(exporter, Tokio).build())
+                .build()
+        })
+    };
+    let provider = match provider {
+        Ok(provider) => provider,
+        Err(error) => {
+            runtime.shutdown_background();
+            return Err(error);
+        }
+    };
+    let tracer = provider.tracer("cm");
+    Ok(Some((Tracing { tracer }, Export { runtime, provider })))
+}
+
+pub async fn run<T>(future: impl Future<Output = T>) -> T {
+    let (tracing, export) = match tracing() {
+        Ok(Some(tracing)) => tracing,
+        Ok(None) => return future.await,
+        Err(error) => {
+            eprintln!("cm: OTLP traces disabled: {error}");
+            return future.await;
+        }
+    };
+    let carrier = [
+        ("traceparent".to_owned(), inherited(TRACEPARENT)),
+        ("tracestate".to_owned(), inherited(TRACESTATE)),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key, value)))
+    .collect::<std::collections::HashMap<_, _>>();
+    let parent = TraceContextPropagator::new().extract(&carrier);
+    let result = future.with_context(parent.with_value(tracing)).await;
+    // Keep the Tokio reactor running while the SDK drains its batch, including on --once.
+    match tokio::task::spawn_blocking(move || {
+        let result = export.provider.shutdown();
+        export.runtime.shutdown_background();
+        result
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("cm: OTLP shutdown: {error}"),
+        Err(error) => eprintln!("cm: OTLP shutdown task: {error}"),
+    }
+    result
+}
+
+#[derive(Clone, Copy)]
+pub struct Launch<'a> {
+    pub id: Option<&'a str>,
+    pub card: Option<&'a str>,
+    pub lane: &'a str,
+    pub account: Option<&'a str>,
+}
+
+impl<'a> Launch<'a> {
+    fn fields(self) -> impl Iterator<Item = (&'static str, &'a str)> {
+        [
+            (LAUNCH_ID, self.id),
+            (CARD, self.card),
+            (LANE, Some(self.lane)),
+            (ACCOUNT_KEY, self.account),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
+    }
+
+    fn resource_attributes(self) -> String {
+        const ESCAPE: &percent_encoding::AsciiSet =
+            &CONTROLS.add(b' ').add(b',').add(b'=').add(b'%');
+        let inherited = inherited(RESOURCE_ATTRIBUTES).unwrap_or_default();
+        let provided = inherited.split(',').filter(|field| {
+            field.split_once('=').is_some_and(|(key, _)| {
+                ![LAUNCH_ID, CARD, REQUESTED_CARD, LANE, ACCOUNT_KEY].contains(&key.trim())
+            })
+        });
+        provided
+            .map(str::to_owned)
+            .chain(
+                self.fields()
+                    .map(|(key, value)| format!("{key}={}", utf8_percent_encode(value, ESCAPE))),
+            )
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+pub fn account() -> Option<String> {
+    inherited(ACCOUNT)
+}
+
+// A hand report runs in a new process. Its receipt identifies the card but
+// never the launch. Retain only the launch ID, including for repeated reports.
+fn launch_path(epoch: &Id, lane: &Id, claim: &str) -> Result<std::path::PathBuf, Error> {
+    let service = crate::api::base()?;
+    let key = crate::git::sha256(
+        format!("{service}\0{}\0{claim}", lane.as_str().to_ascii_lowercase()).as_bytes(),
+    );
+    Ok(setup::state_dir(epoch)?.join("trace-launches").join(key))
+}
+
+pub fn remember(epoch: &Id, lane: &Id, claim: &str, launch: &Id) {
+    if Context::current().get::<Tracing>().is_none() {
+        return;
+    }
+    let saved = launch_path(epoch, lane, claim).and_then(|path| {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        }
+        setup::write(&path, launch)
+    });
+    if let Err(error) = saved {
+        eprintln!("cm: could not save the trace launch: {error}");
+    }
+}
+
+pub fn recover(epoch: &Id, lane: &Id, claim: &str) -> Option<Id> {
+    Context::current().get::<Tracing>()?;
+    match launch_path(epoch, lane, claim).and_then(|path| setup::read(&path)) {
+        Ok(record) => record.map(|(_, launch)| launch),
+        Err(error) => {
+            eprintln!("cm: could not recover the trace launch: {error}");
+            None
+        }
+    }
+}
+
+pub struct Span(Option<Context>);
+
+impl Span {
+    pub fn new(name: &'static str, launch: Option<Launch<'_>>) -> Self {
+        let parent = Context::current();
+        let span = parent.get::<Tracing>().map(|tracing| {
+            let mut builder = tracing.tracer.span_builder(name);
+            if let Some(launch) = launch {
+                builder = builder.with_attributes(
+                    launch
+                        .fields()
+                        .map(|(key, value)| KeyValue::new(key, value.to_owned())),
+                );
+            }
+            let span = builder.start_with_context(&tracing.tracer, &parent);
+            parent.with_span(span)
+        });
+        Self(span)
+    }
+
+    pub fn outcome(&self, outcome: &'static str) {
+        if let Some(context) = &self.0 {
+            context
+                .span()
+                .set_attribute(KeyValue::new("cm.outcome", outcome));
+        }
+    }
+
+    pub fn error(&self, category: &'static str) {
+        if let Some(context) = &self.0 {
+            context.span().set_status(Status::error(category));
+        }
+    }
+
+    pub fn card(&self, card: &str) {
+        if let Some(context) = &self.0 {
+            context
+                .span()
+                .set_attribute(KeyValue::new(CARD, card.to_owned()));
+        }
+    }
+
+    pub fn closed_claim(&self, error: &Error) {
+        if let Error::Refused(Problem::ClaimClosed(closed)) = error {
+            self.card(&closed.card);
+        }
+    }
+
+    pub fn requested_card(&self, card: &str) {
+        if let Some(context) = &self.0 {
+            context
+                .span()
+                .set_attribute(KeyValue::new(REQUESTED_CARD, card.to_owned()));
+        }
+    }
+
+    pub fn end_at(mut self, time: SystemTime) {
+        if let Some(context) = self.0.take() {
+            context.span().end_with_timestamp(time);
+        }
+    }
+
+    pub fn claim_reply(&self, reply: &Result<ClaimReply, Error>) {
+        if self.0.is_none() {
+            return;
+        }
+        let outcome = match reply {
+            Ok(ClaimReply::Claimed(claim)) => {
+                self.card(&claim.card);
+                "claimed"
+            }
+            Ok(ClaimReply::Capped(_)) => "capped",
+            Err(Error::Refused(Problem::Plain(problem)))
+                if problem.code == ProblemPlainCode::NothingClaimable =>
+            {
+                "nothing_claimable"
+            }
+            Err(error) => {
+                self.closed_claim(error);
+                self.error("claim failed");
+                "failed"
+            }
+        };
+        self.outcome(outcome);
+    }
+
+    pub fn verdict(&self, verdict: VerdictWord) {
+        if let Some(context) = &self.0 {
+            context
+                .span()
+                .set_attribute(KeyValue::new("cm.verdict", verdict.to_string()));
+        }
+    }
+
+    pub fn usage(&self, usage: &Usage) {
+        if let Some(context) = &self.0 {
+            for (key, count) in [
+                ("gen_ai.usage.input_tokens", usage.input_tokens),
+                (
+                    "gen_ai.usage.cache_read.input_tokens",
+                    usage.cached_input_tokens,
+                ),
+                ("gen_ai.usage.output_tokens", usage.output_tokens),
+            ] {
+                if let Ok(count) = i64::try_from(count) {
+                    context.span().set_attribute(KeyValue::new(key, count));
+                }
+            }
+        }
+    }
+
+    pub async fn result<T, E>(&self, future: impl Future<Output = Result<T, E>>) -> Result<T, E> {
+        let result = match &self.0 {
+            Some(context) => future.with_context(context.clone()).await,
+            None => future.await,
+        };
+        if result.is_err() {
+            self.error("operation failed");
+        }
+        result
+    }
+
+    pub fn harness_child(&self, command: &mut Command, args: &[String], launch: Launch<'_>) {
+        command.env_remove(ACCOUNT);
+        // A logs-only configuration or a disabled/invalid trace exporter must
+        // still suppress prompt logging. Leave unconfigured invocations alone.
+        if !env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"OTEL_")) {
+            command.args(args);
+            return;
+        }
+        let claude = launch
+            .account
+            .is_some_and(|name| name.starts_with("claude:"));
+        // Only identified Claude workers may inherit the runner's collector.
+        if !claude {
+            command.env_remove("OTEL_TRACES_EXPORTER");
+            for (key, _) in env::vars_os() {
+                if key.as_encoded_bytes().starts_with(b"OTEL_EXPORTER_OTLP_") {
+                    command.env_remove(key);
+                }
+            }
+        }
+        command
+            .env("OTEL_LOGS_EXPORTER", "none")
+            .env("OTEL_METRICS_EXPORTER", "none")
+            .env("OTEL_LOG_USER_PROMPTS", "0")
+            .env("OTEL_LOG_ASSISTANT_RESPONSES", "0")
+            .env("OTEL_LOG_TOOL_DETAILS", "0")
+            .env("OTEL_LOG_TOOL_CONTENT", "0")
+            .env("OTEL_LOG_RAW_API_BODIES", "0")
+            .env("ENABLE_BETA_TRACING_DETAILED", "0");
+        if let Some(context) = &self.0
+            && launch.account.is_some()
+        {
+            inject(context, command);
+            command.env(RESOURCE_ATTRIBUTES, launch.resource_attributes());
+            if claude {
+                command
+                    .env("OTEL_TRACES_EXPORTER", "otlp")
+                    .env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
+                    .env("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1");
+            }
+        }
+        if launch.account != Some("codex") {
+            command.args(args);
+            return;
+        }
+        // Keep options ahead of the stdin prompt or an explicit end of options.
+        let offset = args
+            .iter()
+            .position(|arg| matches!(arg.as_str(), "-" | "--"));
+        let (before, after) = args.split_at(offset.unwrap_or(args.len()));
+        command.args(before);
+        if self.0.is_some() {
+            let attributes = toml::Value::Table(toml::Table::from_iter(
+                launch
+                    .fields()
+                    .map(|(key, value)| (key.into(), value.into())),
+            ));
+            command.args(["-c", &format!("otel.span_attributes={attributes}")]);
+        }
+        command.args([
+            "-c",
+            "otel.exporter=\"none\"",
+            "-c",
+            "otel.metrics_exporter=\"none\"",
+            "-c",
+            "otel.log_user_prompt=false",
+        ]);
+        command.args(after);
+    }
+}
+
+pub fn runner_child(command: &mut Command, launch: Launch<'_>) {
+    let context = Context::current();
+    if context.get::<Tracing>().is_some() {
+        inject(&context, command);
+        command.env(RESOURCE_ATTRIBUTES, launch.resource_attributes());
+    }
+    // cm work also needs the account to isolate the harness without a span.
+    if let Some(account) = launch.account {
+        command.env(ACCOUNT, account);
+    }
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        if let Some(context) = &self.0 {
+            context.span().end();
+        }
+    }
+}
+
+fn inject(context: &Context, command: &mut Command) {
+    let mut carrier = std::collections::HashMap::new();
+    TraceContextPropagator::new().inject_context(context, &mut carrier);
+    for (header, variable) in [("traceparent", TRACEPARENT), ("tracestate", TRACESTATE)] {
+        if let Some(value) = carrier.get(header).filter(|value| !value.is_empty()) {
+            command.env(variable, value);
+        } else {
+            command.env_remove(variable);
+        }
+    }
+}

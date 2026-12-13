@@ -21,6 +21,7 @@ use crate::work::Held;
 pub enum End {
     Accept(Oid),
     Fix(String),
+    Conflict,
     Ask(String),
     Release(String),
     /// The base branch has no merge queue: given back, and a fault filed on the lane.
@@ -50,7 +51,6 @@ impl From<Failed> for Halt {
     }
 }
 
-const CONFLICTS: &str = "conflicts with the base";
 const MOVED: &str = "the branch changed after review";
 const CLOSED: &str = "the pull request was closed without a merge";
 
@@ -478,7 +478,7 @@ impl<'a> Pass<'a> {
             }
         }
         if pull.mergeable == Mergeable::Conflicting {
-            return Next::End(End::Fix(CONFLICTS.to_owned()));
+            return Next::End(End::Conflict);
         }
         Next::Checks
     }
@@ -512,7 +512,7 @@ impl<'a> Pass<'a> {
             return Next::Wait;
         }
         if pull.mergeable == Mergeable::Conflicting || reason == "merge_conflict" {
-            return Next::End(End::Fix(CONFLICTS.to_owned()));
+            return Next::End(End::Conflict);
         }
         Next::End(End::Ask(format!(
             "the merge queue dropped the pull request ({reason}, by {actor}), and this script never enqueues a head twice"
@@ -646,8 +646,7 @@ impl<'a> Pass<'a> {
         }
         let tree = git::git(dir, &["rev-parse", &format!("{merge}^{{tree}}")]).map_err(read)?;
         let put = ["merge-tree", "--write-tree", parent.as_str(), self.head()];
-        let put = git::command(dir).args(put).output();
-        let put = put.map_err(|e| format!("git merge-tree: {e}"))?;
+        let put = git::run(dir, &put).map_err(|e| e.to_string())?;
         let first = String::from_utf8_lossy(&put.stdout)
             .lines()
             .next()
@@ -658,10 +657,7 @@ impl<'a> Pass<'a> {
             Some(0 | 1) => Ok(ask(
                 "its tree is not the reviewed head put on its first parent",
             )),
-            _ => Err(format!(
-                "git merge-tree: {}",
-                String::from_utf8_lossy(&put.stderr).trim()
-            )),
+            _ => Err(format!("git merge-tree: {}", git::stderr(&put))),
         }
     }
 

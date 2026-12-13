@@ -1,20 +1,16 @@
 //! Weekly allowances from this pass's reading and the clock.
 
 use std::fmt;
-use std::io;
 use std::path::Path;
-use std::process::{ExitStatus, Stdio};
-use std::time::Duration;
+use std::process::ExitStatus;
 
-use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
 use time::{Month, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
+
+use crate::spawn::{self, Class, Limit, Mode, Spec};
 
 const CODEX_CEILING: f64 = 95.0;
 const CLAUDE_CEILING: f64 = 90.0;
-const DEADLINE: Duration = Duration::from_secs(30);
 const WEEK: time::Duration = time::Duration::weeks(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -322,263 +318,274 @@ fn check<'a>(
 }
 
 struct Reading {
-    used: f64,
+    used: Result<f64, Failure>,
     reset: Result<Timestamp, NoReset>,
 }
 
 impl Reading {
-    fn from_json(stdout: &[u8]) -> Result<Self, ReadError> {
-        let value: Value = serde_json::from_slice(stdout).map_err(ReadError::Json)?;
-        let weekly = value
-            .as_array()
-            .and_then(|providers| providers.first())
-            .map(|provider| &provider["usage"]["secondary"])
-            .ok_or(ReadError::MissingPercentage)?;
-        let used = weekly["usedPercent"]
-            .as_f64()
-            .ok_or(ReadError::MissingPercentage)?;
-        let reset = match &weekly["resetsAt"] {
-            Value::Null => Err(NoReset::Missing),
-            Value::String(text) => Timestamp::parse_rfc3339(text).map_err(NoReset::Invalid),
-            _ => Err(NoReset::NotString),
+    fn from_output(out: std::process::Output) -> Self {
+        // Even a failed command or a missing percentage can supply a reset
+        // that ends an entry. Only a successful reading can authorize Codex.
+        let parsed = serde_json::from_slice::<Value>(&out.stdout);
+        let (used, reset) = match parsed {
+            Ok(value) => {
+                let weekly = &value[0]["usage"]["secondary"];
+                let reset = match &weekly["resetsAt"] {
+                    Value::Null => Err(NoReset::Missing),
+                    Value::String(text) => Timestamp::parse_rfc3339(text).map_err(NoReset::Invalid),
+                    _ => Err(NoReset::NotString),
+                };
+                let used = if out.status.success() {
+                    weekly["usedPercent"]
+                        .as_f64()
+                        .ok_or(ReadError::MissingPercentage)
+                } else {
+                    Err(ReadError::Exit(out.status))
+                };
+                (used, reset)
+            }
+            Err(error) => (
+                Err(ReadError::Json(out.status, error)),
+                Err(NoReset::GaugeUnread),
+            ),
         };
-        Ok(Self { used, reset })
+        Self {
+            used: used.map_err(|why| Failure::Answer {
+                why,
+                stderr: out.stderr,
+            }),
+            reset,
+        }
     }
 }
 
 enum ReadError {
-    Spawn(io::Error),
-    Io(io::Error),
     Exit(ExitStatus),
-    Json(serde_json::Error),
+    Json(ExitStatus, serde_json::Error),
     MissingPercentage,
-    Deadline,
 }
 
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Spawn(error) => write!(f, "could not run codexbar: {error}"),
-            Self::Io(error) => write!(f, "could not read codexbar: {error}"),
             Self::Exit(status) => write!(f, "codexbar exited with {status}"),
-            Self::Json(error) => write!(f, "invalid codexbar JSON: {error}"),
+            Self::Json(status, error) => {
+                if !status.success() {
+                    write!(f, "codexbar exited with {status}. ")?;
+                }
+                write!(f, "invalid codexbar JSON: {error}")
+            }
             Self::MissingPercentage => f.write_str("no number at usage.secondary.usedPercent"),
-            Self::Deadline => write!(
-                f,
-                "codexbar passed its {}-second deadline",
-                DEADLINE.as_secs()
-            ),
         }
     }
 }
 
-struct Failure {
-    why: ReadError,
-    stderr: Vec<u8>,
-    cleanup: Vec<io::Error>,
+enum Failure {
+    Run(spawn::Failure),
+    Answer { why: ReadError, stderr: Vec<u8> },
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} (stderr {:?})",
-            self.why,
-            String::from_utf8_lossy(&self.stderr).trim()
-        )?;
-        for error in &self.cleanup {
-            write!(f, ". Could not clean up codexbar ({error})")?;
+        match self {
+            Self::Run(spawn::Failure::CouldNotStart { cause, .. }) => {
+                write!(f, "could not run codexbar: {cause}")
+            }
+            Self::Run(spawn::Failure::TimedOut {
+                limit: Limit::Run { effective, .. },
+                stderr,
+                cleanup,
+                ..
+            }) => {
+                write!(
+                    f,
+                    "codexbar passed its {}-second deadline (stderr {:?})",
+                    effective.as_secs(),
+                    String::from_utf8_lossy(stderr).trim()
+                )?;
+                for error in cleanup {
+                    write!(f, ". Could not clean up codexbar ({error})")?;
+                }
+                Ok(())
+            }
+            Self::Run(error @ spawn::Failure::Broke { .. }) => {
+                write!(f, "could not read codexbar: {error}")
+            }
+            Self::Answer { why, stderr } => {
+                write!(
+                    f,
+                    "{why} (stderr {:?})",
+                    String::from_utf8_lossy(stderr).trim()
+                )
+            }
         }
-        Ok(())
     }
 }
 
-async fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
-    let mut command = Command::new("codexbar");
-    command
-        .arg("usage")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .env_remove("CLAUDE_CONFIG_DIR")
-        .kill_on_drop(true);
-    match profile_dir {
+fn read(profile_dir: Option<&Path>) -> Reading {
+    let mut command = Spec::new("codexbar");
+    let args: &[_] = match profile_dir {
         None => {
-            command.args(["--provider", "codex", "--json"]);
+            command.env_remove("CLAUDE_CONFIG_DIR");
+            &["usage", "--provider", "codex", "--json"]
         }
         Some(dir) => {
-            command
-                .args(["--provider", "claude", "--source", "cli", "--json"])
-                .env("CLAUDE_CONFIG_DIR", dir);
+            command.env("CLAUDE_CONFIG_DIR", dir);
+            &["usage", "--provider", "claude", "--source", "cli", "--json"]
         }
-    }
-    let end = tokio::time::Instant::now() + DEADLINE;
-    let mut child = command.spawn().map_err(|error| Failure {
-        why: ReadError::Spawn(error),
-        stderr: Vec::new(),
-        cleanup: Vec::new(),
-    })?;
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let output = async {
-        if let (Some(mut out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) {
-            tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))?;
-        }
-        // Keep the leader's PID reserved until both pipes close. At the deadline the
-        // leader may have exited while another member of the group still holds a pipe.
-        child.wait().await
     };
-    let result = tokio::select! {
-        biased;
-        () = tokio::time::sleep_until(end) => Err(ReadError::Deadline),
-        status = output => status.map_err(ReadError::Io),
-    };
-    let (reading, cleanup) = match result {
-        Ok(status) if status.success() => (Reading::from_json(&stdout), Vec::new()),
-        Ok(status) => (Err(ReadError::Exit(status)), Vec::new()),
-        Err(error) => (Err(error), stop_group(&mut child).await),
-    };
-    reading.map_err(|why| Failure {
-        why,
-        stderr,
-        cleanup,
-    })
-}
-
-async fn stop_group(child: &mut Child) -> Vec<io::Error> {
-    let group = child.id().and_then(|id| Pid::from_raw(id as i32));
-    let killed = group.map_or_else(
-        || Err(io::Error::other("codexbar has no process group ID")),
-        |group| match kill_process_group(group, Signal::KILL) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
-            Err(error) => Err(error.into()),
+    match command.args(args.iter().copied()).start(
+        &format!("codexbar {}", args.join(" ")),
+        Mode::run(Class::Gauge),
+    ) {
+        Ok(out) => Reading::from_output(out),
+        Err(error) => Reading {
+            used: Err(Failure::Run(error)),
+            reset: Err(NoReset::GaugeUnread),
         },
-    );
-    let mut errors = Vec::new();
-    if let Err(error) = killed {
-        errors.push(error);
-        if let Err(error) = child.start_kill() {
-            errors.push(error);
-        }
     }
-    if let Err(error) = child.wait().await {
-        errors.push(error);
-    }
-    errors
 }
 
-pub(super) struct Gate(State);
-
-pub(super) enum StartPhase<'a> {
-    BeforeSetup,
-    BeforeSend(&'a mut Option<String>),
+pub(super) struct Gate {
+    reading: Reading,
+    command: &'static str,
+    announced: bool,
 }
 
-enum State {
-    BelowCeiling,
-    Limited {
-        reading: Result<Reading, Failure>,
-        announced: bool,
-        waiting_reported: bool,
-        hold_reported: bool,
-    },
+pub(super) enum Permission {
+    Start,
+    PushThrough(String),
+    Hold(String),
 }
 
 impl Gate {
-    pub(super) async fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
-        let reading = read(profile_dir).await;
-        if let Ok(reading) = &reading
-            && let Err(reason @ (NoReset::Invalid(_) | NoReset::NotString)) = &reading.reset
-        {
-            eprintln!("cm run: {account}: {reason}");
-        }
-        Self(
-            if reading
-                .as_ref()
-                .is_ok_and(|reading| reading.used < account.ceiling())
-            {
-                State::BelowCeiling
-            } else {
-                State::Limited {
-                    reading,
-                    announced: false,
-                    waiting_reported: false,
-                    hold_reported: false,
-                }
-            },
-        )
+    pub(super) fn read(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
+        Self::read_for("cm run", account, profile_dir)
     }
 
-    pub(super) fn can_start<'a>(
-        &mut self,
+    pub(super) fn read_for(
+        command: &'static str,
+        account: Account<'_>,
+        profile_dir: Option<&Path>,
+    ) -> Self {
+        let reading = read(profile_dir);
+        if let Err(reason @ (NoReset::Invalid(_) | NoReset::NotString)) = &reading.reset {
+            eprintln!("{command}: {account}: {reason}");
+        }
+        Self {
+            command,
+            reading,
+            announced: false,
+        }
+    }
+
+    pub(super) fn permission(
+        &self,
         account: Account<'_>,
         entry: Option<&PushThrough>,
         now: u64,
-        lanes: impl Iterator<Item = &'a str>,
-        phase: StartPhase<'_>,
-    ) -> bool {
-        let State::Limited {
-            reading,
-            announced,
-            waiting_reported,
-            hold_reported,
-        } = &mut self.0
-        else {
-            return true;
-        };
-        let reading = reading.as_ref();
-        let reset = match reading {
-            Ok(value) => value.reset.as_ref(),
-            Err(_) => Err(&NoReset::GaugeUnread),
-        };
-        let hold = match entry.map(|entry| check(account, entry, reset, now)) {
-            Some(Ok(end)) => {
-                if let StartPhase::BeforeSend(message) = phase
-                    && !std::mem::replace(announced, true)
-                {
-                    let unread = match reading {
-                        Ok(_) => String::new(),
-                        Err(error) => format!(" (weekly gauge unread: {error})"),
-                    };
-                    *message = Some(format!(
-                        "cm run: {account} pushed through (push_through ends {end}){unread}"
-                    ));
-                }
-                return true;
-            }
-            Some(Err(hold)) => Some(hold),
-            None => None,
-        };
-
-        // Only the messages are deduplicated. A later opportunity may reach from
-        // after an earlier one was held, or reach an end after a start was sent.
-        let reported = if matches!(hold, Some(Hold::NotBegun(_))) {
-            waiting_reported
-        } else {
-            hold_reported
-        };
-        if !std::mem::replace(reported, true) {
-            let usage = match reading {
-                Ok(value) => match &value.reset {
-                    Ok(reset) => format!("{}% weekly, reset {reset}", value.used),
-                    Err(_) => format!("{}% weekly", value.used),
-                },
-                Err(error) => format!("weekly gauge unread: {error}"),
-            };
-            let lanes = lanes.collect::<Vec<_>>().join(", ");
-            let ceiling = account.ceiling();
-            let reason = hold.map_or_else(String::new, |hold| format!(". {hold}"));
-            eprintln!(
-                "cm run: {account} held ({usage}, ceiling {ceiling}%), lanes {lanes}{reason}"
-            );
+    ) -> Permission {
+        let ceiling = account.ceiling();
+        let Reading { used, reset } = &self.reading;
+        if matches!(used, Ok(used) if *used < ceiling) {
+            return Permission::Start;
         }
-        false
+        let refusal = match entry {
+            Some(entry) => match check(account, entry, reset.as_ref(), now) {
+                Ok(_) if used.is_err() && matches!(account, Account::Codex) => {
+                    ". push_through could not be tied to a week (Codex requires a readable gauge)"
+                        .to_owned()
+                }
+                Ok(end) => return Permission::PushThrough(end.to_string()),
+                Err(reason @ Hold::NoReset(_)) => match &entry.until {
+                    Some(until) => format!(". {reason}, configured end {until}"),
+                    None => format!(". {reason}, from {}", entry.from),
+                },
+                Err(reason) => format!(". {reason}"),
+            },
+            None => String::new(),
+        };
+        let usage = match used {
+            Ok(used) => match reset {
+                Ok(reset) => format!("{used}% weekly, reset {reset}"),
+                Err(why) => format!("{used}% weekly, {why}"),
+            },
+            Err(error) => format!("weekly gauge unread: {error}"),
+        };
+        Permission::Hold(format!("{usage}, ceiling {ceiling}%{refusal}"))
+    }
+
+    pub(super) fn announce(&mut self, account: Account<'_>, end: String) {
+        if !std::mem::replace(&mut self.announced, true) {
+            let command = self.command;
+            let unread = match &self.reading.used {
+                Ok(_) => String::new(),
+                Err(error) => format!(" (weekly gauge unread: {error})"),
+            };
+            eprintln!("{command}: {account} pushed through (push_through ends {end}){unread}");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn the_earlier_boundary_holds_at_the_whole_second() {
+        for (until, reset, reason) in [
+            (
+                "2026-12-14T12:00:00Z",
+                "2026-12-14T12:30:00Z",
+                "ended at the configured end",
+            ),
+            (
+                "2026-12-14T12:30:00Z",
+                "2026-12-14T12:00:00Z",
+                "ended at the weekly reset",
+            ),
+            (
+                "2026-12-14T12:00:00.500Z",
+                "2026-12-14T12:30:00Z",
+                "ended at the configured end",
+            ),
+            (
+                "2026-12-14T12:30:00Z",
+                "2026-12-14T12:00:00.500Z",
+                "ended at the weekly reset",
+            ),
+            (
+                "2026-12-14T07:00:00.500-05:00",
+                "2026-12-14T12:30:00Z",
+                "ended at the configured end",
+            ),
+        ] {
+            let entry = PushThrough {
+                from: Timestamp::parse("2026-12-12").unwrap(),
+                until: Some(Timestamp::parse(until).unwrap()),
+            };
+            let until = entry.until.as_ref().unwrap();
+            let reset = Timestamp::parse(reset).unwrap();
+            let earlier = if until.instant < reset.instant {
+                until
+            } else {
+                &reset
+            };
+            let boundary = earlier.instant.unix_timestamp() as u64;
+            assert!(check(Account::Codex, &entry, Ok(&reset), boundary - 1).is_ok());
+            for now in [boundary, boundary + 1] {
+                let line = match check(Account::Codex, &entry, Ok(&reset), now) {
+                    Ok(_) => panic!("authorized a start after the earlier boundary {earlier}"),
+                    Err(hold) => hold.to_string(),
+                };
+                assert!(
+                    line.contains(reason) && line.contains(&earlier.text),
+                    "{line}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_nonexistent_leap_second_in_resets_at_cannot_authorize_codex() {
@@ -591,8 +598,11 @@ mod tests {
             let stdout = format!(
                 r#"[{{"usage":{{"secondary":{{"usedPercent":99,"resetsAt":"{text}"}}}}}}]"#
             );
-            let reading =
-                Reading::from_json(stdout.as_bytes()).unwrap_or_else(|error| panic!("{error}"));
+            let reading = Reading::from_output(std::process::Output {
+                stdout: stdout.into_bytes(),
+                stderr: Vec::new(),
+                status: ExitStatus::from_raw(0),
+            });
             let decision = check(Account::Codex, &entry, reading.reset.as_ref(), now);
             assert!(
                 matches!(decision, Err(Hold::NoReset(NoReset::Invalid(_)))),
