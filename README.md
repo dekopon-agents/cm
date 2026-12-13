@@ -62,8 +62,9 @@ Start the runner with
 `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
 Each pass rereads both configuration files and renews tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship
-script in the table. New and renewed tokens last 24 hours. The loop never creates tokens
-for people or for `admin`.
+script in the table. New and renewed tokens last 24 hours. The loop skips `owner`, `mac`,
+`admin` and any ID listed as a person, even if another row uses that ID for a model or
+script. IDs are compared without regard to ASCII case.
 
 The lane table uses the same format as `cm epoch apply` and supplies each lane's harness,
 model and effort. The runner settings map each harness to its command and each lane to its fallback

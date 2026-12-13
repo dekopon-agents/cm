@@ -1740,7 +1740,10 @@ fn the_first_pass_mints_work_for_models_and_ship_before_the_worker_claims() {
         &[
             ("new", "codex-exec", "model-a", "high"),
             ("idle", "codex-exec", "model-b", "low"),
-            ("admin", "codex-exec", "model-b", "low"),
+            ("OwNeR", "codex-exec", "model-b", "low"),
+            ("MaC", "codex-exec", "model-b", "low"),
+            ("AdMiN", "codex-exec", "model-b", "low"),
+            ("shared", "codex-exec", "model-b", "low"),
         ],
         &[],
     );
@@ -1749,8 +1752,8 @@ fn the_first_pass_mints_work_for_models_and_ship_before_the_worker_claims() {
     for (name, worker) in [
         ("ship", "script"),
         ("other", "script"),
-        ("owner", "person"),
-        ("mac", "person"),
+        ("human", "person"),
+        ("Shared", "person"),
     ] {
         table.push_str(&format!(
             r#"
@@ -1764,7 +1767,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
             table.push_str("limits = { capacity = 1, lease = 3600, attempts = 3 }\n");
         }
     }
-    fs::write(rig.path("lanes.toml"), table).unwrap();
+    fs::write(rig.path("lanes.toml"), &table).unwrap();
     let api = rig.basic(vec![lane("new", &["card-1"], 1, 0)]).serve();
     let runner = rig.run(&api, "60");
     calls(&api, DEMAND, 1);
@@ -1788,7 +1791,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
         assert_eq!(claims["sub"], name);
         assert!((rig.now + 86_400..=now + 86_400).contains(&claims["exp"].as_u64().unwrap()));
     }
-    for name in ["owner", "mac", "admin", "other"] {
+    for name in ["OwNeR", "MaC", "AdMiN", "human", "shared", "other"] {
         assert!(!dir.join(format!("{name}.jwt")).exists(), "{name}");
     }
     calls(&api, "/asks", 1);
@@ -1800,14 +1803,17 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
     assert!(claims[0].header("authorization") == Some(&format!("Bearer {token}")));
     rig.assert_worker(&claims[0], "new", "card-1", "model-a high", "none");
 
-    // On restart renewal verifies the new files and fills only the gap.
+    // On restart the ship script now shares its ID with a person.
     let existing = fs::metadata(dir.join("new.jwt")).unwrap().ino();
     fs::remove_file(dir.join("idle.jwt")).unwrap();
+    fs::remove_file(dir.join("ship.jwt")).unwrap();
+    fs::write(rig.path("lanes.toml"), table.replace("human", "SHIP")).unwrap();
     let api = rig.basic(vec![]).serve();
     let runner = rig.run(&api, "60");
     calls(&api, DEMAND, 1);
     runner.stop();
     assert!(dir.join("idle.jwt").is_file());
+    assert!(!dir.join("ship.jwt").exists());
     assert_eq!(fs::metadata(dir.join("new.jwt")).unwrap().ino(), existing);
 }
 

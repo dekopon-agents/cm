@@ -159,14 +159,22 @@ fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
     let key = tokens::read_key(key)?;
     tokens::renew(&key, epoch, 6 * 3600)?;
     let dir = tokens::folder(epoch)?;
+    // A person row takes precedence even if it follows a model or script with the same ID.
+    let mut excluded = BTreeSet::from(["owner", "mac", "admin"].map(String::from));
+    for row in rows {
+        if let types::LaneRow::PersonLane(row) = row {
+            excluded.insert(row.lane.name.to_ascii_lowercase());
+        }
+    }
     for row in rows {
         let name = match row {
-            types::LaneRow::ModelLane(row) if !same(&row.lane.name, "admin") => {
-                row.lane.name.as_str()
-            }
+            types::LaneRow::ModelLane(row) => row.lane.name.as_str(),
             types::LaneRow::ScriptLane(row) if same(&row.lane.name, SHIP) => SHIP,
             _ => continue,
         };
+        if excluded.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
         let grant = tokens::Grant::Work {
             epoch: epoch.clone(),
             lane: name.parse().map_err(Error::Input)?,
