@@ -123,6 +123,7 @@ pub(super) async fn run(
         let pass = Pass {
             config: config.as_ref(),
             notices: &mut notices,
+            weekly_holds: BTreeSet::new(),
             interrupt: &mut interrupt,
             setups: &mut setups,
             history: &mut history,
@@ -143,6 +144,7 @@ pub(super) async fn run(
 pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
+    weekly_holds: BTreeSet<String>,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
     history: &'a mut History,
@@ -281,6 +283,14 @@ impl Pass<'_> {
         if self.interrupted().await {
             return Ok(());
         }
+        // A setup hold still limits the lane to one retry until setup succeeds.
+        let lanes = lanes.iter().filter(|row| {
+            !self.weekly_holds.contains(&row.lane)
+                && matches!(
+                    self.setups.starts(self.history, &row.lane, self.began),
+                    Starts::Open
+                )
+        });
         super::stalls(
             ctx,
             epoch,
@@ -520,6 +530,7 @@ impl Pass<'_> {
         // A later lane may be the first to encounter an account's weekly hold.
         for (lane, account) in waiting {
             if let Some(detail) = gauges.get(&account).and_then(Gate::hold) {
+                self.weekly_holds.insert(lane.to_owned());
                 self.notices.weekly(lane, account, detail);
             }
         }

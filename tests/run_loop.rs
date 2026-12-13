@@ -2736,7 +2736,7 @@ fn an_unanswered_start_reserves_budget_but_only_confirmation_prevents_a_stall() 
         .iter()
         .map(|req| req.json()["card"].clone())
         .collect();
-    assert_eq!(stalled, ["first", "next"]);
+    assert_eq!(stalled, ["first"]);
 }
 
 #[test]

@@ -386,6 +386,7 @@ fn a_restart_keeps_the_deadline_and_observes_a_retry_worker_that_outlives_its_lo
     repositories::settings(&rig, &format!("\"a/x\" = {unavailable:?}"));
     let state = rig.basic(Vec::new());
     let mut events = state.events.clone();
+    events[0]["at"] = json!(rig.now - 2 * 86400);
     seed_failures(&rig, &mut events, 3);
     let retry = retry_file(&rig, "old-4");
     force_retry_at(&retry, 3, SystemTime::now() + Duration::from_secs(300));
@@ -399,7 +400,7 @@ fn a_restart_keeps_the_deadline_and_observes_a_retry_worker_that_outlives_its_lo
             // Another claimable card and capacity are available even while the retry clones.
             return (
                 200,
-                json!({"lanes":[lane("build", &["bug"], 1, 0)]}).to_string(),
+                json!({"lanes":[lane("build", &["bug", "waiting"], 2, 0)]}).to_string(),
             );
         }
         if req.path == EVENTS {
@@ -422,6 +423,7 @@ fn a_restart_keeps_the_deadline_and_observes_a_retry_worker_that_outlives_its_lo
     calls(&api, "/health", 1);
     let out = held.stop();
     assert!(requests(&api, "/starts").is_empty());
+    assert!(requests(&api, "/stalls").is_empty());
     assert!(
         text(&out)
             .1
@@ -459,6 +461,7 @@ esac
     calls(&api, "/health", 4);
     let out = second.stop();
     assert_eq!(requests(&api, "/starts").len(), 1);
+    assert!(requests(&api, "/stalls").is_empty());
     assert!(
         text(&out)
             .1

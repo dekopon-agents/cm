@@ -575,17 +575,16 @@ async fn faults(
     Ok(())
 }
 
-/// Duty 5: a claimable card that has sat on a lane, taken by nobody, past the age limit files
-/// one bug card on `owner`. It has been claimable since the epoch's newest write, or since its
-/// lapsed lease ended if that is later: with no write since, the epoch is the one the demand
-/// read. A card that was held is read, and a write in its history newer than the events counts
+/// Duty 5: file at most one stall on `owner` per lane, in claimable order. A card's day
+/// starts at the epoch's newest write or the end of its lapsed lease, whichever is later.
+/// A card that was held is read, and a write in its history newer than the events counts
 /// too. A claim and release after the last read cannot be seen: the stall's write carries no
 /// age the service checks. It cannot see one stuck lane in an otherwise busy epoch. A person's
 /// lane, a lane this pass faulted and cards covered by pending or confirmed starts are skipped.
-async fn stalls(
+async fn stalls<'a>(
     ctx: &Ctx,
     epoch: &Id,
-    lanes: &[types::LaneDemand],
+    lanes: impl IntoIterator<Item = &'a types::LaneDemand>,
     events: &[types::Logged],
     faulted: &[LaneFault],
     now: u64,
@@ -603,7 +602,7 @@ async fn stalls(
             _ => None,
         })
         .collect();
-    let worked = lanes.iter().filter(|l| {
+    let worked = lanes.into_iter().filter(|l| {
         l.capacity_left.is_some()
             && !faulted
                 .iter()
@@ -659,6 +658,7 @@ async fn stalls(
                     tracing::info!(lane = lane.lane, card, bug, "stall filed");
                 }
                 ctx.answer(&written).map_err(|error| (stall, error))?;
+                break;
             }
         }
     }

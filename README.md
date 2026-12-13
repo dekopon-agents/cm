@@ -126,10 +126,12 @@ If demand, events or the board cannot be read, the loop skips starts and logs th
 failed read once until it succeeds. It remembers the previous lane holds across
 these failures.
 
-Both modes file stalls after a day without an epoch write other than starts. They
-skip cards covered by pending or newly confirmed starts and lanes where the pass
-successfully filed a fault. An existing pause, a weekly hold or a failed board read
-still allows stalls. A newer card write or lease end delays that card's stall.
+After a day without an epoch write other than starts, both modes file at most one
+stall per lane per pass. They try cards in claimable order until a filing succeeds.
+They skip cards covered by pending or newly confirmed starts and lanes where the
+pass filed a fault. A newer card write or lease end delays that card's stall.
+The loop also skips lanes it holds this pass for a weekly account gauge or failed
+setups. An existing pause, an hourly ceiling or a failed board read still allows stalls.
 
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
 settings file. Use the account's weekly `resetsAt` from `codexbar` as `until`.

@@ -2248,6 +2248,23 @@ fn demand_stays_under_the_hourly_ceiling() {
 const OLD: u64 = 2 * 24 * 60 * 60;
 
 #[test]
+fn a_quiet_pass_files_only_the_first_stall_on_each_lane() {
+    let w = world();
+    let mut api = Api::plain(json!({"lanes": [
+        lane("build", &["a", "b", "c"], Some(3), 0, 0),
+        lane("review", &["d", "e", "f"], Some(3), 0, 0),
+    ]}));
+    api.events = vec![write(1, OLD, "create")];
+    let (standin, _) = serve(api, &w.path("tokens"));
+    let out = run(&w, &standin.url, &["--no-ship"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let stalls = posted(&standin, "/stalls");
+    assert_eq!(stalls.len(), 2, "{stalls:?}");
+    assert_eq!(stalls[0]["card"], "a");
+    assert_eq!(stalls[1]["card"], "d");
+}
+
+#[test]
 fn a_stall_is_a_card_claimable_in_an_epoch_with_no_write_for_a_day() {
     let w = world();
     let mut api = Api::plain(json!({"lanes": [lane("build", &["pending", "old"], Some(3), 0, 0)]}));
@@ -2304,7 +2321,7 @@ fn a_lapsed_lease_starts_the_stall_clock_at_its_end() {
 #[test]
 fn a_refused_stall_does_not_stop_the_next() {
     let w = world();
-    let mut api = Api::plain(json!({"lanes": [lane("build", &["a", "b"], Some(2), 0, 0)]}));
+    let mut api = Api::plain(json!({"lanes": [lane("build", &["a", "b", "c"], Some(3), 0, 0)]}));
     api.events = vec![write(1, OLD, "create")];
     api.unstallable = Some("a".to_owned());
     let (standin, _) = serve(api, &w.path("tokens"));
@@ -2410,9 +2427,9 @@ fn a_write_in_the_cards_own_history_holds_its_stall_back() {
 #[test]
 fn a_read_token_renewed_between_two_card_reads_is_the_one_sent() {
     let w = world();
-    let mut api = Api::plain(json!({"lanes": [lane("build", &["a", "b"], Some(2), 0, 0)]}));
+    let mut api = Api::plain(json!({"lanes": [lane("build", &["a", "b", "c"], Some(3), 0, 0)]}));
     api.histories = vec![
-        ("a".to_owned(), lapsed("a", OLD)),
+        ("a".to_owned(), lapsed("a", 60)),
         ("b".to_owned(), lapsed("b", OLD)),
     ];
     api.events = vec![claim(1, OLD + 60, "l1", "a"), claim(2, OLD + 60, "l2", "b")];
@@ -2435,7 +2452,9 @@ fn a_read_token_renewed_between_two_card_reads_is_the_one_sent() {
     state.lock().unwrap().renewal = Some((file, format!("Bearer {}", old.trim()), new));
     let out = run(&w, &standin.url, &["--no-ship"]);
     assert!(out.status.success(), "{:?}", text(&out));
-    assert_eq!(posted(&standin, "/stalls").len(), 2);
+    let stalls = posted(&standin, "/stalls");
+    assert_eq!(stalls.len(), 1, "{stalls:?}");
+    assert_eq!(stalls[0]["card"], "b");
 }
 
 /// D2: a refusal about the whole epoch fails the duty and the pass, the other duties still
