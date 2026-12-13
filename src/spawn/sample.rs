@@ -19,7 +19,7 @@ struct Counters {
     read: u64,
     written: u64,
     #[cfg(target_os = "macos")]
-    offsets: platform::ReadOffsets,
+    reads: platform::Reads,
 }
 
 #[derive(Default)]
@@ -51,9 +51,7 @@ impl Sample {
             }
             #[cfg(target_os = "macos")]
             {
-                activity.immediate |= now.offsets.iter().any(|(file, &offset)| {
-                    offset > before.offsets.get(file).copied().unwrap_or_default()
-                });
+                activity.immediate |= now.reads.changed_since(&before.reads);
             }
             activity.cpu_ns += now.cpu_ns.saturating_sub(before.cpu_ns);
         }
@@ -74,7 +72,7 @@ impl fmt::Display for Sample {
                 read = read.saturating_add(member.read);
             }
             #[cfg(target_os = "macos")]
-            for &offset in member.offsets.values() {
+            for &offset in member.reads.offsets.values() {
                 read = read.saturating_add(offset);
             }
             totals.written = totals.written.saturating_add(member.written);

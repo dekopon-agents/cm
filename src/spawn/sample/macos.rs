@@ -80,6 +80,21 @@ fn member(pid: libc::pid_t, (numer, denom): (u128, u128)) -> io::Result<(u64, Co
     if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut usage).cast()) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: PROC_PIDTASKINFO fills this plain C record. Check the
+    // returned length before using the counters.
+    let mut task: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let bytes =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut task).cast(), size) };
+    if bytes <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if bytes != size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid libproc task info size",
+        ));
+    }
     let cpu_ticks = u128::from(usage.ri_user_time) + u128::from(usage.ri_system_time);
     Ok((
         usage.ri_proc_start_abstime,
@@ -89,15 +104,53 @@ fn member(pid: libc::pid_t, (numer, denom): (u128, u128)) -> io::Result<(u64, Co
             disk_written: usage.ri_diskio_byteswritten,
             // A pack file grows in the page cache before it reaches disk.
             written: usage.ri_logical_writes,
-            offsets: read_offsets(pid)?,
+            reads: Reads {
+                offsets: read_offsets(pid)?,
+                calls: task.pti_syscalls_unix as u32,
+                switches: task.pti_csw as u32,
+                system_ns: u128::from(task.pti_total_system) * numer / denom,
+            },
         },
     ))
 }
 
-// Darwin reports physical reads and logical writes, but no logical read
-// count. Track offsets of readable regular files across samples. Keep each
-// descriptor separate so closing one cannot hide another reader's progress.
-pub(super) type ReadOffsets = std::collections::BTreeMap<(i32, u32, u64), u64>;
+type ReadOffsets = std::collections::BTreeMap<(i32, u32, u64), u64>;
+
+#[derive(Debug, Default)]
+pub(super) struct Reads {
+    pub(super) offsets: ReadOffsets,
+    calls: u32,
+    switches: u32,
+    system_ns: u128,
+}
+
+impl Reads {
+    pub(super) fn changed_since(&self, before: &Self) -> bool {
+        // Readers can seek backwards. Compare each descriptor separately so
+        // closing or rewinding one cannot cancel another reader's progress.
+        if self
+            .offsets
+            .iter()
+            .any(|(file, &offset)| offset != before.offsets.get(file).copied().unwrap_or_default())
+        {
+            return true;
+        }
+
+        // Darwin has no logical read counter. An entire cached open/read/close
+        // can fall between samples. Estimate such bursts only after allowing
+        // one wait per context switch. Cheap calls (e.g. polling the CPU
+        // clock) can otherwise renew the window forever below 5% CPU.
+        // The cost threshold is a heuristic: expensive non-file calls can
+        // look like reads and very cheap reads can go unnoticed.
+        const OPEN_READ_CLOSE: u32 = 3;
+        const MIN_KERNEL_NS_PER_CALL: u128 = 3_000;
+        let calls = self.calls.wrapping_sub(before.calls);
+        let switches = self.switches.wrapping_sub(before.switches);
+        calls.saturating_sub(switches) >= OPEN_READ_CLOSE
+            && self.system_ns.saturating_sub(before.system_ns)
+                >= u128::from(calls) * MIN_KERNEL_NS_PER_CALL
+    }
+}
 
 // sys/proc_info.h's vnode_fdinfo: proc_fileinfo followed by vnode_info.
 // libc exposes the latter, but not the enclosing record.
@@ -159,7 +212,7 @@ fn read_offsets(pid: libc::pid_t) -> io::Result<ReadOffsets> {
         let stat = info.vnode.vi_stat;
         if info.openflags & FREAD != 0
             && stat.vst_mode & libc::S_IFMT == libc::S_IFREG
-            && info.offset > 0
+            && info.offset >= 0
         {
             offsets.insert((fd.proc_fd, stat.vst_dev, stat.vst_ino), info.offset as u64);
         }
@@ -190,6 +243,44 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn a_read_position_can_move_back_to_zero() {
+        let mut reads = Reads::default();
+        let file = (3, 1, 10);
+        reads.offsets.insert(file, 0);
+        assert!(!reads.changed_since(&Reads::default()));
+        let mut previous = Reads::default();
+        previous.offsets.insert(file, 8192);
+        assert!(reads.changed_since(&previous));
+        assert!(!previous.changed_since(&previous));
+        assert!(!Reads::default().changed_since(&previous));
+    }
+
+    #[test]
+    fn a_cached_read_estimate_excludes_waits_and_cheap_calls() {
+        let before = Reads {
+            calls: u32::MAX - 1,
+            switches: u32::MAX,
+            system_ns: 100,
+            ..Reads::default()
+        };
+        let burst = |calls, switches, ns| {
+            Reads {
+                calls: before.calls.wrapping_add(calls),
+                switches: before.switches.wrapping_add(switches),
+                system_ns: before.system_ns + ns,
+                ..Reads::default()
+            }
+            .changed_since(&before)
+        };
+        assert!(!burst(0, 0, 0));
+        assert!(!burst(4, 4, 100_000));
+        assert!(!burst(3, 1, 100_000));
+        assert!(!burst(4, 1, 11_999));
+        assert!(burst(4, 1, 12_000));
+        assert!(burst(4, 1, 12_001));
+    }
 
     #[test]
     fn libproc_lists_retry_full_buffers_and_reject_truncation() {

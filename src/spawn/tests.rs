@@ -311,25 +311,61 @@ fn a_quiet_cpu_bound_child_reaches_the_ceiling() {
     assert!(matches!(error, Failure::TimedOut { stderr, .. } if stderr.is_empty()));
 }
 
-#[test]
-fn quiet_cached_file_reads_keep_the_child_alive() {
-    let tree = Tree::new();
-    std::fs::write(tree.path().join("pack"), vec![1; 8192 * 64]).unwrap();
+fn assert_quiet_reader(tree: &Tree, script: &str) {
     let out = Spec::new("perl")
-        .args([
-            "-e",
-            r#"open my $f, "<", "pack" or die $!;
-               for (1..32) {
-                   sysread($f, my $buf, 8192) == 8192 or die $!;
-                   select undef, undef, undef, .05;
-               }"#,
-        ])
+        .args(["-e", script])
         .current_dir(tree.path())
         .start("fixture perl", liveness_mode(STALL, Duration::from_secs(5)))
         .unwrap();
     assert!(
         out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
         "{out:?}"
+    );
+}
+
+#[test]
+fn quiet_cached_file_reads_keep_the_child_alive() {
+    let tree = Tree::new();
+    std::fs::write(tree.path().join("pack"), vec![1; 8192 * 64]).unwrap();
+    assert_quiet_reader(
+        &tree,
+        r#"open my $f, "<", "pack" or die $!;
+           for (1..32) {
+               sysread($f, my $buf, 8192) == 8192 or die $!;
+               select undef, undef, undef, .05;
+           }"#,
+    );
+}
+
+#[test]
+fn cached_reads_closed_between_samples_keep_the_child_alive() {
+    let tree = Tree::new();
+    for i in 1..=20 {
+        std::fs::write(tree.path().join(i.to_string()), [1; 8192]).unwrap();
+    }
+    assert_quiet_reader(
+        &tree,
+        r#"for (1..20) {
+               open my $f, "<", "$_" or die $!;
+               sysread($f, my $buf, 8192) == 8192 or die $!;
+               close $f or die $!;
+               select undef, undef, undef, .1;
+           }"#,
+    );
+}
+
+#[test]
+fn cached_reads_in_reverse_order_keep_the_child_alive() {
+    let tree = Tree::new();
+    std::fs::write(tree.path().join("pack"), vec![1; 8192 * 32]).unwrap();
+    assert_quiet_reader(
+        &tree,
+        r#"open my $f, "<", "pack" or die $!;
+           for (reverse 0..31) {
+               defined sysseek($f, $_ * 8192, 0) or die $!;
+               sysread($f, my $buf, 8192) == 8192 or die $!;
+               select undef, undef, undef, .05;
+           }"#,
     );
 }
 
