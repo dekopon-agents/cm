@@ -40,12 +40,16 @@ pub(crate) fn path(logs: &Path, launch: &Id) -> PathBuf {
 }
 
 pub(crate) fn state_dir(epoch: &Id) -> Result<PathBuf, Error> {
+    Ok(state_root()?.join(epoch.as_str().to_ascii_lowercase()))
+}
+
+pub(crate) fn state_root() -> Result<PathBuf, Error> {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .map(|base| base.join("cm").join(epoch.as_str().to_ascii_lowercase()))
-        .ok_or_else(|| Error::Input("HOME or XDG_STATE_HOME is needed for setup history".into()))
+        .map(|base| base.join("cm"))
+        .ok_or_else(|| Error::Input("HOME or XDG_STATE_HOME is needed for local history".into()))
 }
 
 #[derive(Deserialize, Serialize)]

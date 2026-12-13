@@ -2027,6 +2027,8 @@ pub struct Worker {
     /// Runner settings for manual work. Defaults to the user's cm config or settings.toml beside it.
     #[arg(long)]
     settings: Option<PathBuf>,
+    #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<crate::spend::Kit>>(s))]
+    runner_kit: Option<Box<crate::spend::Kit>>,
     /// The runner's best-effort note for the named work card.
     #[arg(long, hide = true)]
     start_note: Option<String>,
@@ -2138,10 +2140,9 @@ fn plan(
         && loop_worker
         && !worker.command.is_empty()
     {
-        return Ok((
-            WorkerPlan::explicit(dir.clone(), worker.command.clone()),
-            None,
-        ));
+        let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
+        plan.kit = worker.runner_kit.as_deref().cloned();
+        return Ok((plan, None));
     }
     let needs_settings = worker.command.is_empty() || checkout.needs_origin()?;
     let table = worker
@@ -2279,7 +2280,16 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         lease_until,
         &trace,
         launch,
-    );
+    )
+    .map(|(ran, meter)| {
+        let usage = meter.as_ref().and_then(crate::spend::Meter::api);
+        if let Held::Worktree { file, .. } = &held
+            && let Err(error) = crate::spend::record(file, plan.kit, &plan.command, meter)
+        {
+            eprintln!("cm work: could not record spend: {error}");
+        }
+        (ran, usage)
+    });
     trace
         .result(report_worker(
             ctx,

@@ -27,6 +27,7 @@ use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
 use crate::spawn::Spec;
+use crate::spend::{Kit, Price};
 use crate::telemetry::{self, Span};
 use crate::tokens;
 use crate::work::{CloneOrigins, WorkerClone};
@@ -599,6 +600,8 @@ struct Settings {
     #[serde(default)]
     harnesses: BTreeMap<String, Vec<String>>,
     #[serde(default)]
+    prices: BTreeMap<String, Price>,
+    #[serde(default)]
     lanes: BTreeMap<String, Lane>,
     #[serde(default)]
     push_through: Vec<toml::Value>,
@@ -635,6 +638,15 @@ fn read_ceiling<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usi
 }
 
 impl Settings {
+    fn kit(&self, harness: &str, model: &str, effort: &str) -> Kit {
+        Kit {
+            harness: harness.to_owned(),
+            model: model.to_owned(),
+            effort: effort.to_owned(),
+            price: self.prices.get(model).copied(),
+        }
+    }
+
     fn repository_origins(&self) -> Result<Option<BTreeMap<String, String>>, Error> {
         let Some(entries) = &self.repositories else {
             return Ok(None);
@@ -878,7 +890,7 @@ fn ceiling_value(value: &toml::Value) -> Result<NonZeroUsize, Error> {
 
 fn read_settings(path: &Path) -> Result<Settings, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    parse_settings(text).map_err(|(text, error)| {
+    let settings = parse_settings(text).map_err(|(text, error)| {
         // TOML's display includes the entire source line, which may contain an origin URL.
         let message = error.message();
         let detail = if message == "duplicate key"
@@ -904,7 +916,20 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
             "{}: line {line}, column {column}: {detail}",
             path.display()
         ))
-    })
+    })?;
+    let problems: Vec<_> = settings
+        .prices
+        .iter()
+        .flat_map(|(name, p)| p.problems(name))
+        .collect();
+    if !problems.is_empty() {
+        return Err(Error::Input(format!(
+            "{}: {}",
+            path.display(),
+            problems.join(", ")
+        )));
+    }
+    Ok(settings)
 }
 
 fn parse_settings(mut text: String) -> Result<Settings, (String, toml::de::Error)> {
@@ -1036,6 +1061,7 @@ pub(crate) struct WorkerPlan {
     pub(crate) dir: PathBuf,
     pub(crate) clone: Option<WorkerClone>,
     pub(crate) command: Vec<String>,
+    pub(crate) kit: Option<Kit>,
     pub(crate) adopts: bool,
     start: ManualStart,
 }
@@ -1054,6 +1080,7 @@ impl WorkerPlan {
             dir,
             clone: None,
             command,
+            kit: None,
             adopts: false,
             start: ManualStart::Unmetered,
         }
@@ -1214,6 +1241,9 @@ pub(crate) fn manual(
                 },
                 dir,
                 command,
+                kit: configured
+                    .zip(runner.as_ref())
+                    .map(|((h, m, e), settings)| settings.kit(h, m, e)),
                 adopts: head.adopts,
                 start: if configured.is_some() {
                     ManualStart::Metered {
@@ -1264,6 +1294,7 @@ struct Model<'a> {
     logs: &'a Path,
     profile: Option<Profile<&'a str>>,
     command: Vec<String>,
+    runner_kit: String,
     direct: bool,
 }
 
@@ -1308,6 +1339,12 @@ impl<'a> Model<'a> {
                     .iter()
                     .map(|arg| fill(arg, &kit.model, &kit.effort))
                     .collect(),
+                runner_kit: serde_json::to_string(&settings.kit(
+                    &kit.harness,
+                    &kit.model,
+                    &kit.effort,
+                ))
+                .map_err(|e| Error::Input(format!("passing the kit to cm work: {e}")))?,
                 direct: row.lane.adopts,
             }),
             (command, origin, worktrees, logs, profile) => {
@@ -1391,6 +1428,7 @@ impl<'a> Model<'a> {
             command.args(["--start-note", note]);
         }
         command
+            .args(["--runner-kit", &self.runner_kit])
             .arg("--setup-status")
             .arg(&status)
             .arg("--worktree")
