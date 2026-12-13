@@ -624,8 +624,8 @@ fn finish_previous(dir: &Path, file: &ClaimFile, branch: Option<&str>) -> Result
     Ok(here)
 }
 
-/// The first step beyond the accepted head must merge main into it. Follow only first
-/// parents on the card's side, and allow a main commit older than the current tip.
+/// The first step beyond the accepted head must merge main into it. Follow first
+/// parents on both branches so a sibling merged into main cannot stand in for main.
 pub(crate) fn merge_history(
     dir: &Path,
     accepted: &Oid,
@@ -648,13 +648,12 @@ pub(crate) fn merge_history(
     let mut parents = first_commit.split_whitespace().skip(1);
     match (parents.next(), parents.next(), parents.next()) {
         (Some(first), Some(second), None) if first == accepted.as_str() => {
-            let second = Oid::parse(second).map_err(|why| Error::Tool {
-                command: "git rev-list".to_owned(),
-                why,
-            })?;
-            // A common ancestor adds nothing from main, even in a two-parent commit.
-            Ok(crate::git::ancestor(dir, &second, main)?
-                && !crate::git::ancestor(dir, &second, accepted)?)
+            // Allow older main tips, excluding everything already in the accepted head.
+            let mainline = git(
+                dir,
+                &["rev-list", "--first-parent", &format!("{accepted}..{main}")],
+            )?;
+            Ok(mainline.lines().any(|commit| commit == second))
         }
         _ => Ok(false),
     }

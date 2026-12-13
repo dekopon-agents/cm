@@ -95,6 +95,15 @@ impl Scene {
         sh(&self.rig.path("origin.git"), &["rev-parse", BRANCH])
     }
 
+    fn merge_sibling_into_main(&self) {
+        let work = self.rig.path("work");
+        sh(&work, &["checkout", "-qb", "sibling", "main^"]);
+        sh(&work, &["commit", "-q", "--allow-empty", "-m", "sibling"]);
+        sh(&work, &["checkout", "-q", "main"]);
+        sh(&work, &["merge", "-q", "--no-edit", "sibling"]);
+        sh(&work, &["push", "-q", "origin", "main"]);
+    }
+
     fn attempt(
         &self,
         lane_name: &str,
@@ -439,6 +448,45 @@ fn a_merge_worker_does_not_start_when_the_accepted_branch_moved() {
         reason.contains(&moved) && reason.contains(&scene.accepted),
         "{reason}"
     );
+}
+
+#[test]
+fn a_sibling_merged_into_main_cannot_start_a_merge_retry() {
+    let scene = Scene::new();
+    scene.merge_sibling_into_main();
+    let work = scene.rig.path("work");
+    sh(&work, &["checkout", "-q", BRANCH]);
+    sh(&work, &["merge", "-q", "--no-edit", "main^2"]);
+    sh(&work, &["push", "-q", "origin", BRANCH]);
+    let moved = scene.tip();
+    let attempt = scene.merge(2, REPORT_PUSHED, &[("PREVIOUS", &moved)]);
+    assert!(!scene.rig.path("home/ran").exists(), "{}", attempt.log);
+    assert_eq!(attempt.report("/release")["setup"], true);
+    assert_eq!(scene.tip(), moved);
+}
+
+#[test]
+fn a_sibling_merged_into_main_cannot_be_submitted_as_main() {
+    let scene = Scene::new();
+    scene.merge_sibling_into_main();
+    let attempt = scene.merge(
+        1,
+        r#"
+set -eu
+git merge -q --no-edit origin/main^2
+printf '{"summary":"Resolve the conflict"}' > .cm/result.json
+"#,
+        &[],
+    );
+    let report = attempt.report("/release");
+    assert!(
+        report["reason"]
+            .as_str()
+            .unwrap()
+            .contains("must merge main")
+    );
+    assert_eq!(scene.tip(), scene.accepted);
+    assert!(!scene.rig.path("home/gh.log").exists());
 }
 
 #[test]

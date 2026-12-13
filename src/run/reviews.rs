@@ -19,9 +19,10 @@ enum Review {
 pub(super) fn warning(card: &str, events: &[Logged]) -> Option<Warning> {
     let mut round = 0;
     let mut reviews = BTreeMap::new();
+    let mut start = 0;
     // The event log is oldest first. The newest verdict decides whether to look back
     // for an earlier fix. Accepts in between contribute no findings.
-    for logged in events.iter().rev() {
+    for (index, logged) in events.iter().enumerate().rev() {
         match &logged.event {
             Some(EventView::SubmitView(submit))
                 if same(&submit.card, card) && submit.result.is_none() =>
@@ -39,7 +40,15 @@ pub(super) fn warning(card: &str, events: &[Logged]) -> Option<Warning> {
                 else {
                     continue;
                 };
-                if !same(subject, card) || same(gate, "pre") || same(gate, super::SHIP) {
+                if !same(subject, card) || same(gate, "pre") {
+                    continue;
+                }
+                if same(gate, super::SHIP) {
+                    if verdict.verdict == VerdictWord::Conflict {
+                        // The merge starts its own rounds, including their warning notes.
+                        start = index + 1;
+                        break;
+                    }
                     continue;
                 }
                 match reviews.entry(gate.to_ascii_lowercase()) {
@@ -85,7 +94,7 @@ pub(super) fn warning(card: &str, events: &[Logged]) -> Option<Warning> {
     let prefix = format!("round {round} reviews are not narrowing: ");
     // Several reviewers can report within a round. Keep one note even if the
     // current warning has more reviewers than the note already in the log.
-    let noted = events.iter().any(|logged| {
+    let noted = events[start..].iter().any(|logged| {
         matches!(
             &logged.event,
             Some(EventView::NoteEvent(note)) if same(&note.card, card)
