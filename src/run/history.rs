@@ -152,6 +152,10 @@ impl History {
             .get(&start.launch.as_deref()?.to_ascii_lowercase())
     }
 
+    pub(super) fn claimed_card(&self, launch: &str) -> Option<&str> {
+        self.launches.get(launch).map(|(card, _)| card.as_str())
+    }
+
     pub(super) fn pending(
         &self,
         events: &[types::Logged],
