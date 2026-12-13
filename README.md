@@ -26,6 +26,9 @@ origin and directories. Model lanes use either `codex-exec` or `claude-print`. F
 on the origin's `main` grants direct commits for the claim's target repository.
 
 ```toml
+[run]
+ceiling = 6
+
 [harnesses]
 codex-exec = ["codex", "exec", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
 
@@ -37,6 +40,9 @@ origin = "/path/to/repository.git"
 worktrees = "/path/to/worktrees"
 logs = "/path/to/logs"
 ```
+
+`[run] ceiling` limits the number of starts per model lane in a rolling hour. It defaults to
+6 and accepts non-negative integers. Set it to 0 to pause new model starts.
 
 Use an absolute local path or a network address for each origin. The lane's `origin` is
 required. The optional `[repositories]` table uses case-insensitive repository names, with
@@ -52,8 +58,11 @@ Before the pass sends any starts, it reads each account needed for those starts 
 reached the ceiling. The ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
 Workers already running continue.
 
-To authorize starts past a ceiling, add a top-level `push_through` entry to the settings file.
-Use the account's weekly `resetsAt` from `codexbar` as `until`.
+The loop logs the start of each pass to stderr, along with each lane held by its account
+gauge or unable to start claimable cards because of capacity or the hourly limit.
+
+To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
+settings file. Use the account's weekly `resetsAt` from `codexbar` as `until`.
 
 ```toml
 push_through = [{ account = "codex", until = "2026-12-14T00:00:00Z" }]

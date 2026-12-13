@@ -150,7 +150,7 @@ pub async fn create_card(
     )?)
 }
 
-async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error> {
+pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error> {
     call!(
         with(epoch, "read")?,
         get_card,
