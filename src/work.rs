@@ -688,7 +688,7 @@ impl Launch {
 enum Take<'a> {
     Claim,
     LoopWorker,
-    ExplicitWorker,
+    ExplicitWorker(&'a WorkerPlan),
     ConfiguredWorker {
         plan: &'a WorkerPlan,
         retry: &'a str,
@@ -697,7 +697,10 @@ enum Take<'a> {
 
 impl Take<'_> {
     fn manual(self) -> bool {
-        matches!(self, Self::ExplicitWorker | Self::ConfiguredWorker { .. })
+        matches!(
+            self,
+            Self::ExplicitWorker(_) | Self::ConfiguredWorker { .. }
+        )
     }
 
     fn clone_into(self, dir: &Path, origin: &str) -> Result<Option<worktree::NewClone>, Error> {
@@ -786,7 +789,7 @@ impl ClaimRequest<'_> {
         if let Some(card) = &body.card {
             trace.requested_card(card);
         }
-        // A configured resume has no start request. Authorize only its first claim
+        // A recorded launch has no start request. Authorize only its first claim
         // send, after client setup, even if the reply is lost.
         let mut gate = self.resume.take().and_then(WorkerPlan::start_gate);
         let (epoch, lane) = (self.epoch, self.lane);
@@ -1049,7 +1052,9 @@ async fn take(
         tip = main_tip()?;
     }
     let resume = match (launch, mode) {
-        (Launch::Recorded(_), Take::ConfiguredWorker { plan, .. }) => Some(plan),
+        (Launch::Recorded(_), Take::ConfiguredWorker { plan, .. } | Take::ExplicitWorker(plan)) => {
+            Some(plan)
+        }
         _ => None,
     };
     let launch = launch.id();
@@ -2153,14 +2158,15 @@ fn plan(
     if let Checkout::Existing(dir) = &checkout
         && !needs_settings
         && worker.lanes.is_none()
-        && worker.settings.is_none()
         && (matches!(table, Err(Error::MissingConfigDirectory))
             || matches!(&table, Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound))
     {
-        return Ok((
-            WorkerPlan::explicit(dir.clone(), worker.command.clone()),
-            None,
-        ));
+        let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
+        plan.meter_supplied_command(worker.settings.as_deref())?;
+        // Only a model command can use --settings for push_through without a table.
+        if worker.settings.is_none() || plan.configured_account().is_some() {
+            return Ok((plan, None));
+        }
     }
     let (lanes, table) = table?;
     let settings = if needs_settings {
@@ -2173,7 +2179,7 @@ fn plan(
     } else {
         None
     };
-    let plan = run::manual(
+    let mut plan = run::manual(
         &worker.lane,
         launch,
         &table,
@@ -2181,6 +2187,9 @@ fn plan(
         checkout,
         worker.command.clone(),
     )?;
+    if !worker.command.is_empty() {
+        plan.meter_supplied_command(worker.settings.as_deref())?;
+    }
     Ok((plan, Some(WorkerConfig { lanes, settings })))
 }
 
@@ -2194,9 +2203,15 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let mut worker = args.worker.ok_or_else(|| {
         Error::Input("give --lane to work a card, or --resend with --worktree".to_owned())
     })?;
-    let loop_worker = worker.launch.as_ref().is_some_and(|launch| {
-        std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.as_str())
-    });
+    // A manual retry can inherit the launch variable. Only the loop passes its
+    // resolved kit and setup record alongside the named card and checkout.
+    let loop_worker = worker.runner_kit.is_some()
+        && worker.setup_status.is_some()
+        && worker.card.is_some()
+        && args.worktree.is_some()
+        && worker.launch.as_ref().is_some_and(|launch| {
+            std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.as_str())
+        });
     let merge = same(worker.lane.as_str(), worktree::MERGE);
     if merge && (!loop_worker || worker.clone_origins.is_none() || worker.direct) {
         return Err(Error::MergeNeedsLoop);
@@ -2228,7 +2243,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             retry: &retry,
         },
         (None, true) => Take::LoopWorker,
-        (None, false) => Take::ExplicitWorker,
+        (None, false) => Take::ExplicitWorker(&plan),
     };
     let claim = ClaimArgs {
         lane: worker.lane,

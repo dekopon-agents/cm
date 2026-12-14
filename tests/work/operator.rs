@@ -246,6 +246,266 @@ fn manual_model_starts_hold_at_the_weekly_ceiling_or_with_an_unreadable_gauge() 
 }
 
 #[test]
+fn direct_commands_check_the_program_before_claiming_with_or_without_lanes() {
+    for (program, account, ceiling) in [("codex", "codex", 95), ("claude", "claude:testing", 90)] {
+        for lanes in [true, false] {
+            let op = Operator::new(false, FILES);
+            if !lanes {
+                std::fs::remove_file(op.path("config/cm/lanes.toml")).unwrap();
+            }
+            let profile = op.path(".claude-testing");
+            std::fs::create_dir(&profile).unwrap();
+            let expected = (program == "claude").then_some(profile.as_path());
+            let script = format!("printf '%s' \"$CLAUDE_CONFIG_DIR\" > \"$HOME/ran\"\n{ASK}");
+            tool(&op.path("bin"), program, &script);
+            let api = work_api(op.claim());
+            let mut cmd = op.work(&api);
+            cmd.env("CLAUDE_CONFIG_DIR", &profile)
+                .args(["--launch", "recorded", "--worktree"])
+                .arg(&op.work)
+                .args(["--", program, "-"]);
+            for (script, why) in [
+                (weekly(ceiling, None), format!("{ceiling}% weekly")),
+                ("exit 17".to_owned(), "weekly gauge unread".to_owned()),
+            ] {
+                op.gauge(account, expected, &script);
+                let out = cmd.output().unwrap();
+                let err = text(&out).1;
+                assert!(!out.status.success(), "{account}, lanes={lanes}: {err}");
+                assert!(
+                    err.contains(&format!("{account} held")) && err.contains(&why),
+                    "{err}"
+                );
+                assert!(api.requests().is_empty());
+                assert!(!op.path("ran").exists());
+            }
+            op.gauge(account, expected, &weekly(ceiling - 1, None));
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{:?}", text(&out));
+            assert!(api.requests()[0].path.ends_with("/claims"));
+            assert_eq!(
+                std::fs::read_to_string(op.path("ran")).unwrap(),
+                profile.to_str().unwrap()
+            );
+            let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
+            assert_eq!(calls.lines().count(), 4, "{calls}");
+        }
+    }
+}
+
+#[test]
+fn direct_commands_check_case_variants_by_name_and_path() {
+    for (program, variant) in [("codex", "Codex"), ("claude", "Claude")] {
+        let op = Operator::new(false, FILES);
+        tool(&op.path("bin"), program, ASK);
+        let original = op.path(&format!("bin/{program}"));
+        for name in [variant.to_owned(), program.to_ascii_uppercase()] {
+            // Give case-sensitive test filesystems the same alias as a Mac volume.
+            let alias = op.path(&format!("bin/{name}"));
+            if !alias.exists() {
+                std::fs::hard_link(&original, alias).unwrap();
+            }
+        }
+        let api = work_api(op.claim());
+        for arg in [
+            PathBuf::from(variant),
+            op.path(&format!("bin/{}", program.to_ascii_uppercase())),
+        ] {
+            let mut cmd = op.work(&api);
+            cmd.args(["--launch", "recorded", "--worktree"])
+                .arg(&op.work)
+                .arg("--")
+                .arg(arg);
+            check_direct_hold(&op, &api, &mut cmd, program);
+        }
+    }
+}
+
+#[test]
+fn direct_commands_still_check_with_an_inherited_loop_launch() {
+    for program in ["codex", "claude"] {
+        let op = Operator::new(false, FILES);
+        tool(&op.path("bin"), program, ASK);
+        let api = work_api(op.claim());
+        let mut cmd = op.work(&api);
+        cmd.env("CM_RUN_WORKER_LAUNCH", "recorded")
+            .args(["--launch", "recorded", "--card", "card-1", "--worktree"])
+            .arg(&op.work)
+            .args(["--", program]);
+        check_direct_hold(&op, &api, &mut cmd, program);
+    }
+}
+
+fn check_direct_hold(op: &Operator, api: &StandIn, cmd: &mut Command, program: &str) {
+    let profile = op.path(".claude-testing");
+    let account = if program == "claude" {
+        let out = cmd.env_remove("CLAUDE_CONFIG_DIR").output().unwrap();
+        assert!(
+            !out.status.success() && text(&out).1.contains("CLAUDE_CONFIG_DIR"),
+            "{:?}",
+            text(&out)
+        );
+        assert!(api.requests().is_empty());
+        std::fs::create_dir_all(&profile).unwrap();
+        cmd.env("CLAUDE_CONFIG_DIR", &profile);
+        "claude:testing"
+    } else {
+        "codex"
+    };
+    op.gauge(
+        account,
+        (program == "claude").then_some(&profile),
+        &weekly(100, None),
+    );
+    let out = cmd.output().unwrap();
+    assert!(
+        !out.status.success()
+            && text(&out)
+                .1
+                .contains(&format!("{account} held (100% weekly")),
+        "{:?}",
+        text(&out)
+    );
+    assert!(api.requests().is_empty());
+    assert!(!op.work.join(".cm/packet-seen").exists());
+}
+
+#[test]
+fn direct_scripts_keep_the_lane_table_requirement_with_explicit_settings() {
+    let op = Operator::new(false, FILES);
+    std::fs::remove_file(op.path("config/cm/lanes.toml")).unwrap();
+    let api = work_api(op.claim());
+    let mut cmd = op.work(&api);
+    cmd.args(["--launch", "recorded", "--worktree"])
+        .arg(&op.work);
+    let out = cmd
+        .args(["--settings", "missing.toml", "--", "harness"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success() && text(&out).1.contains("lanes.toml"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(api.requests().is_empty());
+    let out = op
+        .work(&api)
+        .args(["--launch", "recorded", "--worktree"])
+        .arg(&op.work)
+        .args(["--", "harness"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(op.work.join(".cm/packet-seen").is_file());
+    assert!(!op.path("gauge-calls").exists());
+}
+
+#[test]
+fn direct_claude_requires_a_home_profile_even_on_a_configured_claude_lane() {
+    let op = Operator::new(false, FILES);
+    op.claude();
+    std::fs::create_dir(op.path(".claude-memory")).unwrap();
+    let api = work_api(op.claim());
+    tool(&op.path("bin"), "claude", r#"touch "$HOME/ran""#);
+    for dir in [
+        None,
+        Some(PathBuf::from(".claude-testing")),
+        Some(op.path("other/.claude-testing")),
+        Some(op.path(".claude-memory")),
+        Some(op.path(".claude-missing")),
+    ] {
+        let mut cmd = op.work(&api);
+        cmd.env_remove("CLAUDE_CONFIG_DIR");
+        if let Some(path) = &dir {
+            cmd.env("CLAUDE_CONFIG_DIR", path);
+        }
+        let out = cmd
+            .args(["--launch", "recorded", "--worktree"])
+            .arg(&op.work)
+            .args(["--", "claude", "-p"])
+            .output()
+            .unwrap();
+        let err = text(&out).1;
+        assert!(
+            !out.status.success() && err.contains("CLAUDE_CONFIG_DIR"),
+            "{dir:?}: {err}"
+        );
+        assert!(api.requests().is_empty());
+        assert!(!op.path("gauge-calls").exists());
+        assert!(!op.path("ran").exists());
+    }
+}
+
+#[test]
+fn direct_claude_reports_profile_and_settings_errors_together() {
+    let op = Operator::new(false, FILES);
+    tool(&op.path("bin"), "claude", ASK);
+    let api = work_api(op.claim());
+    let out = op
+        .work(&api)
+        .env_remove("HOME")
+        .env("CLAUDE_CONFIG_DIR", op.path(".claude-testing"))
+        .args(["--launch", "recorded", "--worktree"])
+        .arg(&op.work)
+        .args(["--settings", "missing.toml", "--", "claude"])
+        .output()
+        .unwrap();
+    let err = text(&out).1;
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("HOME") && err.contains("missing.toml"),
+        "{err}"
+    );
+    assert!(api.requests().is_empty());
+    assert!(!op.path("gauge-calls").exists());
+}
+
+#[test]
+fn direct_commands_honor_explicit_push_through_without_a_kit_or_lane_table() {
+    for (program, account) in [("codex", "codex"), ("claude", "claude:testing")] {
+        let op = Operator::new(false, FILES);
+        if program == "codex" {
+            op.kitless("script", false);
+        } else {
+            std::fs::remove_file(op.path("config/cm/lanes.toml")).unwrap();
+        }
+        let profile = op.path(".claude-testing");
+        std::fs::create_dir(&profile).unwrap();
+        let expected = (program == "claude").then_some(profile.as_path());
+        tool(&op.path("bin"), program, ASK);
+        let api = work_api(op.claim());
+        let until = stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
+        let settings = op.path("override.toml");
+        std::fs::write(
+            &settings,
+            format!("push_through = [{{ account = '{account}', until = '{until}' }}]"),
+        )
+        .unwrap();
+        let mut cmd = op.work(&api);
+        cmd.env("CLAUDE_CONFIG_DIR", &profile)
+            .args(["--launch", "recorded", "--worktree"])
+            .arg(&op.work)
+            .arg("--settings")
+            .arg(settings)
+            .arg("--")
+            .arg(op.path(&format!("bin/{program}")));
+        op.gauge(account, expected, "exit 17");
+        let held = cmd.output().unwrap();
+        assert!(
+            !held.status.success() && text(&held).1.contains("weekly gauge unread"),
+            "{:?}",
+            text(&held)
+        );
+        assert!(api.requests().is_empty());
+        op.gauge(account, expected, &weekly(99, Some(&until)));
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert!(text(&out).1.contains(&format!("{account} pushed through")));
+        assert!(op.work.join(".cm/packet-seen").is_file());
+    }
+}
+
+#[test]
 fn a_weekly_hold_removes_only_the_clone_made_for_this_start_or_resume() {
     let op = Operator::new(false, FILES);
     op.gauge("codex", None, &weekly(99, None));
@@ -1225,7 +1485,10 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
             std::fs::read_to_string(work.join(".cm/profile")).unwrap(),
             "caller\n"
         );
-        assert!(!op.path("gauge-calls").exists());
+        assert_eq!(
+            std::fs::read_to_string(op.path("gauge-calls")).unwrap(),
+            "usage --provider codex --json\n"
+        );
         let seen = api.requests();
         assert!(seen[0].path.ends_with("/claims"));
         assert_eq!(seen[0].json()["launch"], "recorded");
@@ -1260,18 +1523,33 @@ fn a_recorded_manual_command_checks_adoption_before_running_in_an_existing_check
 #[test]
 fn a_loop_worker_can_still_land_direct_when_the_claim_names_a_pull() {
     let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
+    tool(
+        &op.path("bin"),
+        "codex",
+        r#"printf 'change\n' > src.txt; printf '{"summary":"Change the file"}\n' > .cm/result.json"#,
+    );
     let mut claim = op.claim();
     claim["target"]["pull"] = json!(7);
     let api = work_api(claim);
     let out = op
         .work(&api)
         .env("CM_RUN_WORKER_LAUNCH", "recorded")
-        .args(["--launch", "recorded", "--card", "card-1", "--direct", "--worktree"])
-        .arg(&op.work)
         .args([
-            "--", "sh", "-c",
-            r#"printf 'change\n' > src.txt; printf '{"summary":"Change the file"}\n' > .cm/result.json"#,
+            "--runner-kit",
+            r#"{"harness":"codex-exec","model":"test-model","effort":"low"}"#,
         ])
+        .arg("--setup-status")
+        .arg(op.path("recorded.setup.json"))
+        .args([
+            "--launch",
+            "recorded",
+            "--card",
+            "card-1",
+            "--direct",
+            "--worktree",
+        ])
+        .arg(&op.work)
+        .args(["--", "codex"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));

@@ -32,7 +32,7 @@ impl<'a> Account<'a> {
         }
     }
 
-    fn claude(name: &'a str) -> Result<Self, AccountError> {
+    pub(super) fn claude(name: &'a str) -> Result<Self, AccountError> {
         if name.is_empty() || name.eq_ignore_ascii_case("memory") || name.contains('/') {
             return Err(AccountError::InvalidProfile(name.to_owned()));
         }
