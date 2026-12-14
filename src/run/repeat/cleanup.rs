@@ -2,14 +2,17 @@
 
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
-use super::{Interrupt, Lane, Pass, SHIP, history, log_path};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+use super::{History, Interrupt, Lane, Pass, SHIP, history};
 use crate::api::types::StateView;
 use crate::error::Error;
 use crate::id::{Id, same};
-use crate::run::setup::lock_log;
+use crate::setup;
 use crate::worktree::ClaimFile;
 
 impl Pass<'_> {
@@ -20,15 +23,15 @@ impl Pass<'_> {
         claims: &history::History,
     ) {
         let Ok(config) = self.config else { return };
-        for (lane, launch, card) in self.history.claimed_starts(claims) {
-            let Some(settings) = config.runner.lane(lane) else {
+        for start @ (lane, launch, card) in self.history.claimed_starts(claims) {
+            let Some(root) = config.runner.lane(lane).and_then(Lane::worktrees) else {
                 continue;
             };
             if same(lane, SHIP) {
                 continue;
             }
             if let Err(error) =
-                clear_clone(settings, epoch, lineage, lane, launch, card, self.interrupt).await
+                clear_clone(self.history, root, epoch, lineage, start, self.interrupt).await
             {
                 tracing::info!(lane, %launch, card, "cm run: cannot clear debug: {error}");
             }
@@ -40,31 +43,23 @@ impl Pass<'_> {
 }
 
 async fn clear_clone(
-    settings: &Lane,
+    history: &History,
+    root: &Path,
     epoch: &Id,
     lineage: &str,
-    lane: &str,
-    launch: &Id,
-    card: &str,
+    (lane, launch, card): (&str, &Id, &str),
     interrupt: &mut Interrupt,
 ) -> Result<(), Error> {
-    let (Some(root), Some(logs)) = (settings.worktrees(), settings.logs()) else {
-        return Ok(());
-    };
     let dir = root.join(launch.as_str());
     let target = dir.join("target");
     let cm = dir.join(".cm");
     let debug = target.join("debug");
     let old = cm.join("old-debug");
-    let pending = kind(&old)?;
-    let build = kind(&debug)?;
-    if pending.is_none() && build.is_none() {
+    if metadata(&old)?.is_none() && metadata(&debug)?.is_none() {
         return Ok(());
     }
-    let Some(_lock) = lock_log(&log_path(logs, launch))? else {
-        return Ok(());
-    };
-    if interrupt.wait(Duration::ZERO).await {
+    let locks = history.lock_logs(lane, launch)?;
+    if locks.is_empty() || interrupt.wait(Duration::ZERO).await {
         return Ok(());
     }
     // A submission or ask ends the claim but can leave the card live.
@@ -84,7 +79,7 @@ async fn clear_clone(
 
     // Check the clone after the network read, immediately before changing it.
     for parent in [&dir, &target, &cm] {
-        if !kind(parent)?.is_some_and(|entry| entry.is_dir()) {
+        if !metadata(parent)?.is_some_and(|entry| entry.is_dir()) {
             return Ok(());
         }
     }
@@ -93,20 +88,35 @@ async fn clear_clone(
         return Ok(());
     }
 
-    // Finish an interrupted removal before reusing its destination.
-    if let Some(entry) = pending {
-        remove(&old, entry)?;
+    // Record the source outside the clone before moving it. A rename preserves
+    // its device and inode even if the loop stops partway through removal.
+    let record = setup::state_dir(epoch)?.join(format!("{launch}.old-debug"));
+    if let Some(entry) = metadata(&old)? {
+        let recorded = setup::read::<(u64, u64)>(&record)?.map(|(_, identity)| identity);
+        if recorded != Some((entry.dev(), entry.ino())) {
+            return Err(Error::Input(format!(
+                "leaving unrecognized {}",
+                old.display()
+            )));
+        }
+        remove(&old, &entry, &record)?;
     }
-    if let Some(entry) = build {
-        fs::rename(&debug, &old).map_err(|e| Error::io(&debug, e))?;
-        remove(&old, entry)?;
+    if let Some(entry) = metadata(&debug)? {
+        setup::write(&record, &(entry.dev(), entry.ino()))?;
+        if let Err(error) = renameat_with(CWD, &debug, CWD, &old, RenameFlags::NOREPLACE) {
+            if let Err(e) = fs::remove_file(&record) {
+                tracing::info!("cm run: cannot remove {}: {e}", record.display());
+            }
+            return Err(Error::io(&debug, error.into()));
+        }
+        remove(&old, &entry, &record)?;
     }
     Ok(())
 }
 
-fn kind(path: &Path) -> Result<Option<fs::FileType>, Error> {
+fn metadata(path: &Path) -> Result<Option<fs::Metadata>, Error> {
     match path.symlink_metadata() {
-        Ok(meta) => Ok(Some(meta.file_type())),
+        Ok(meta) => Ok(Some(meta)),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(None)
         }
@@ -114,11 +124,12 @@ fn kind(path: &Path) -> Result<Option<fs::FileType>, Error> {
     }
 }
 
-fn remove(old: &Path, entry: fs::FileType) -> Result<(), Error> {
+fn remove(old: &Path, entry: &fs::Metadata, record: &Path) -> Result<(), Error> {
     if entry.is_dir() {
         fs::remove_dir_all(old)
     } else {
         fs::remove_file(old)
     }
-    .map_err(|e| Error::io(old, e))
+    .map_err(|e| Error::io(old, e))?;
+    fs::remove_file(record).map_err(|e| Error::io(record, e))
 }

@@ -208,6 +208,21 @@ impl History {
         })
     }
 
+    // After a restart there may be copies in several registered log directories.
+    // Require at least one log, and hold every copy through cleanup.
+    pub(super) fn lock_logs(&self, lane: &str, launch: &Id) -> Result<Vec<fs::File>, Error> {
+        let mut locks = Vec::new();
+        for dir in self.directories(lane)? {
+            match lock_log(&log_path(&dir, launch)) {
+                Ok(Some(file)) => locks.push(file),
+                Ok(None) => return Ok(Vec::new()),
+                Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(locks)
+    }
+
     pub(super) fn stop_cancelled(&self, claims: &super::history::History) {
         let mut dirs = BTreeMap::new();
         for key in claims.cancelled() {
@@ -404,7 +419,7 @@ pub(super) fn log_path(logs: &Path, launch: &Id) -> PathBuf {
     logs.join(format!("{launch}.log"))
 }
 
-pub(super) fn lock_log(log: &Path) -> Result<Option<fs::File>, Error> {
+fn lock_log(log: &Path) -> Result<Option<fs::File>, Error> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
