@@ -44,7 +44,7 @@ pub(super) struct History {
     alerts: PathBuf,
     starts: BTreeMap<String, Start>,
     outcomes: BTreeMap<String, (SystemTime, Outcome)>,
-    pending: BTreeSet<String>,
+    pending: BTreeMap<String, Vec<PathBuf>>,
     ship_holds: BTreeMap<String, ShipHold>,
 }
 
@@ -84,7 +84,7 @@ impl History {
             root,
             starts: BTreeMap::new(),
             outcomes: BTreeMap::new(),
-            pending: BTreeSet::new(),
+            pending: BTreeMap::new(),
             ship_holds: BTreeMap::new(),
         })
     }
@@ -260,11 +260,17 @@ impl History {
             }
             let Start { lane, launch, .. } = start;
             let paths = self.logs(start, &mut dirs);
-            let mut running = false;
+            let mut running = Vec::new();
+            let mut exited = None;
             let record = paths.iter().find_map(|dir| {
                 // Check liveness first. A worker that exits during this check either
                 // published an outcome we can now read or still holds its retry this pass.
-                running |= worker_running(&log_path(dir, launch), lane, launch.as_str());
+                let log = log_path(dir, launch);
+                match worker_state(&log, lane, launch.as_str()) {
+                    Worker::Running => running.push(log),
+                    Worker::Exited(at) => exited = exited.max(Some(at)),
+                    Worker::Unknown => {}
+                }
                 read_outcome(&setup::path(dir, launch), lane, launch).map(|record| (dir, record))
             });
             if let Some((dir, record)) = record {
@@ -282,10 +288,25 @@ impl History {
                     self.ship_holds.insert(key.clone(), hold);
                 }
                 self.outcomes.insert(key.clone(), record);
-            } else if running {
-                self.pending.insert(lane.to_ascii_lowercase());
+            } else if !running.is_empty() {
+                self.pending
+                    .entry(lane.to_ascii_lowercase())
+                    .or_default()
+                    .extend(running);
+            } else if let Some(at) = exited
+                && !same(lane, super::SHIP)
+            {
+                // A killed worker or exhausted request can leave only its log.
+                // An API claim always takes precedence over this local exit.
+                self.outcomes.insert(key.clone(), (at, Outcome::Unclaimed));
             }
         }
+    }
+
+    pub(super) fn pending(&self, lane: &str) -> &[PathBuf] {
+        self.pending
+            .get(&lane.to_ascii_lowercase())
+            .map_or(&[], Vec::as_slice)
     }
 
     /// A mismatch is published before release. Only a later demand that offers
@@ -329,9 +350,17 @@ impl History {
         self.outcomes.contains_key(&launch.to_ascii_lowercase())
     }
 
-    pub(super) fn failure(&self, launch: &str) -> Option<(SystemTime, Stage)> {
+    pub(super) fn failed(&self, launch: &str) -> bool {
+        matches!(
+            self.outcomes.get(&launch.to_ascii_lowercase()),
+            Some((_, Outcome::Failed { .. }))
+        )
+    }
+
+    pub(super) fn stopped(&self, launch: &str) -> Option<(SystemTime, Stage)> {
         match self.outcomes.get(&launch.to_ascii_lowercase())? {
             (at, Outcome::Failed { stage, .. }) => Some((*at, *stage)),
+            (at, Outcome::Unclaimed) => Some((*at, Stage::BeforeClaim)),
             (_, Outcome::Ready) => None,
         }
     }
@@ -352,6 +381,7 @@ impl History {
         for (at, Start { lane, launch, .. }, outcome) in observed {
             let key = lane.to_ascii_lowercase();
             match outcome {
+                Outcome::Unclaimed => continue,
                 Outcome::Ready => {
                     streaks.failing.remove(&key);
                 }
@@ -432,17 +462,52 @@ fn lock_log(log: &Path) -> Result<Option<fs::File>, Error> {
     }
 }
 
+/// An earlier worker either publishes its claim or setup failure,
+/// or drops its log lock on exit. Neither requires the loop to stay alive.
+pub(crate) async fn wait_for_claims(logs: &[PathBuf]) -> Result<(), Error> {
+    for log in logs {
+        let status = log.with_extension("setup.json");
+        let marker = setup::claimed(&status);
+        // The terminal record replaces the marker. Check in publication order.
+        while !marker.try_exists().map_err(|e| Error::io(&marker, e))?
+            && !status.try_exists().map_err(|e| Error::io(&status, e))?
+            && lock_log(log)?.is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    Ok(())
+}
+
 fn worker_running(log: &Path, lane: &str, launch: &str) -> bool {
-    match lock_log(log) {
-        Ok(lock) => lock.is_none(),
-        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => false,
+    matches!(worker_state(log, lane, launch), Worker::Running)
+}
+
+enum Worker {
+    Running,
+    Exited(SystemTime),
+    Unknown,
+}
+
+fn worker_state(log: &Path, lane: &str, launch: &str) -> Worker {
+    let state = lock_log(log).and_then(|lock| match lock {
+        None => Ok(Worker::Running),
+        Some(file) => file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map(Worker::Exited)
+            .map_err(|error| Error::io(log, error)),
+    });
+    match state {
+        Ok(state) => state,
+        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => Worker::Unknown,
         Err(error) => {
             super::logging::diagnostic!(
                 lane = lane,
                 launch = launch,
                 "cm run: cannot check setup worker: {error}"
             );
-            false
+            Worker::Unknown
         }
     }
 }
@@ -594,7 +659,9 @@ impl Lanes {
             return Starts::Hold;
         }
         match self.held.get(&lane) {
-            Some(hold) if began < hold.retry_at || history.pending.contains(&lane) => Starts::Hold,
+            Some(hold) if began < hold.retry_at || history.pending.contains_key(&lane) => {
+                Starts::Hold
+            }
             Some(_) => Starts::Retry,
             None => Starts::Open,
         }
@@ -605,6 +672,17 @@ impl Lanes {
 mod tests {
     use super::*;
     use std::time::{Instant, UNIX_EPOCH};
+
+    fn history(root: &Path) -> History {
+        History {
+            root: root.to_owned(),
+            alerts: root.join("alerts"),
+            starts: BTreeMap::new(),
+            outcomes: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            ship_holds: BTreeMap::new(),
+        }
+    }
 
     fn event(seq: u64) -> Logged {
         serde_json::from_value(serde_json::json!({
@@ -617,14 +695,7 @@ mod tests {
     #[test]
     fn retry_deadlines_double_to_ten_minutes_and_survive_replay() {
         let dir = tempfile::tempdir().unwrap();
-        let mut history = History {
-            root: dir.path().to_owned(),
-            alerts: dir.path().join("alerts"),
-            starts: BTreeMap::new(),
-            outcomes: BTreeMap::new(),
-            pending: BTreeSet::new(),
-            ship_holds: BTreeMap::new(),
-        };
+        let mut history = history(dir.path());
         let mut lanes = Lanes::default();
         let every = Duration::from_secs(60);
         let mut began = UNIX_EPOCH + Duration::from_secs(1000);
@@ -690,14 +761,7 @@ mod tests {
     #[test]
     fn first_ship_failure_skips_the_next_pass_even_after_a_slow_pass() {
         let dir = tempfile::tempdir().unwrap();
-        let mut history = History {
-            root: dir.path().to_owned(),
-            alerts: dir.path().join("alerts"),
-            starts: BTreeMap::new(),
-            outcomes: BTreeMap::new(),
-            pending: BTreeSet::new(),
-            ship_holds: BTreeMap::new(),
-        };
+        let mut history = history(dir.path());
         let mut lanes = Lanes::default();
         let every = Duration::from_secs(60);
         let failed = UNIX_EPOCH + every;
@@ -744,13 +808,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let launch = "launch-1".parse().unwrap();
         let log = log_path(dir.path(), &launch);
+        let mut history = history(dir.path());
+        history.confirm("build", &launch, dir.path(), "first");
+        history.refresh();
+        assert!(!history.completed(launch.as_str()), "no log is not an exit");
         let file = fs::File::create(&log).unwrap();
         file.try_lock().unwrap();
         let mut command = std::process::Command::new("sleep");
         command.arg("30").stdout(file);
         let mut worker = command.spawn().unwrap();
         drop(command);
-        assert!(worker_running(&log, "build", launch.as_str()));
+        history.refresh();
+        assert_eq!(history.pending("BUILD"), std::slice::from_ref(&log));
+        assert!(!history.completed(launch.as_str()));
         worker.kill().unwrap();
         worker.wait().unwrap();
         // Another test's process can briefly inherit the descriptor between
@@ -764,5 +834,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(read_outcome(&setup::path(dir.path(), &launch), "build", &launch).is_none());
+        history.refresh();
+        assert!(history.pending("build").is_empty());
+        assert!(matches!(
+            history.stopped(launch.as_str()),
+            Some((_, Stage::BeforeClaim))
+        ));
+        assert!(!history.failed(launch.as_str()));
     }
 }

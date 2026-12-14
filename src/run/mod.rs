@@ -12,6 +12,7 @@ mod ship;
 mod wait;
 
 pub(crate) use repeat::{WorkerPlan, manual, read_lanes, usage};
+pub(crate) use setup::wait_for_claims;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -173,8 +174,8 @@ struct DemandTime {
 }
 
 impl DemandTime {
-    fn failed_before_claim(self, failure: Option<(SystemTime, Stage)>) -> bool {
-        matches!(failure, Some((at, Stage::BeforeClaim)) if at <= self.requested)
+    fn stopped_before_claim(self, stopped: Option<(SystemTime, Stage)>) -> bool {
+        matches!(stopped, Some((at, Stage::BeforeClaim)) if at <= self.requested)
     }
 }
 
@@ -267,10 +268,11 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
         }
         (Mode::Once { setups, .. }, Some(_), Ok(events)) => {
             let events = &events.entries;
-            let failure = |launch: &str| setups.as_ref()?.failure(launch);
-            starts(ctx, lanes, Some(events), demand_time, failure)?;
+            starts(ctx, lanes, Some(events), demand_time, |id| {
+                setups.as_ref()?.stopped(id)
+            })?;
             if let Err((_, error)) = faults(ctx, epoch, lanes, events, now, &mut faulted, |id| {
-                failure(id).is_some()
+                setups.as_ref().is_some_and(|s| s.failed(id))
             })
             .await
             {
@@ -346,29 +348,29 @@ fn started_on<'a>(
     })
 }
 
-/// Only pre-claim failures known before demand can free a pending slot.
+/// Only pre-claim exits known before demand can free a pending slot.
 fn demand_pending(
     lane: &types::LaneDemand,
     events: &[types::Logged],
     demand: DemandTime,
-    setup_failure: impl Fn(&str) -> Option<(SystemTime, Stage)>,
+    stopped: impl Fn(&str) -> Option<(SystemTime, Stage)>,
 ) -> usize {
     if lane.starts_pending == 0 {
         return 0;
     }
-    let mut failed = 0;
+    let mut exited = 0;
     for start in started_on(events, &lane.lane) {
         if demand.received.saturating_sub(start.at) < CLAIM
             && let Some(launch) = start.launch.as_deref()
-            && demand.failed_before_claim(setup_failure(launch))
+            && demand.stopped_before_claim(stopped(launch))
             && !events.iter().any(|event| matches!(
                 &event.event, Some(types::EventView::ClaimEvent(claim)) if same(&claim.launch, launch)
             ))
         {
-            failed += 1;
+            exited += 1;
         }
     }
-    (lane.starts_pending as usize).saturating_sub(failed)
+    (lane.starts_pending as usize).saturating_sub(exited)
 }
 
 fn pending_cards<'a>(
@@ -392,7 +394,7 @@ fn wanted<'a>(
     events: Option<&[types::Logged]>,
     demand: DemandTime,
     ceiling: usize,
-    setup_failure: impl Fn(&str) -> Option<(SystemTime, Stage)>,
+    stopped: impl Fn(&str) -> Option<(SystemTime, Stage)>,
 ) -> Option<Vec<&'a str>> {
     lane.capacity_left.filter(|_| !same(&lane.lane, SHIP))?;
     let Some(events) = events else {
@@ -407,14 +409,14 @@ fn wanted<'a>(
         row.verb == types::VerbWord::Start && demand.received.saturating_sub(row.at) < CLAIM
     });
     let events = &events[recent.unwrap_or(events.len())..];
-    let pending = demand_pending(lane, events, demand, &setup_failure);
+    let pending = demand_pending(lane, events, demand, &stopped);
     let mut cards = history::History::read(events).candidates(
         lane,
         events,
         demand,
         pending,
         &history::Targets::default(),
-        |id| demand.failed_before_claim(setup_failure(id)),
+        |id| demand.stopped_before_claim(stopped(id)),
     );
     cards.truncate(ceiling.saturating_sub(hour));
     Some(cards)
@@ -425,10 +427,10 @@ fn starts(
     lanes: &[types::LaneDemand],
     events: Option<&[types::Logged]>,
     demand: DemandTime,
-    setup_failure: impl Fn(&str) -> Option<(SystemTime, Stage)>,
+    stopped: impl Fn(&str) -> Option<(SystemTime, Stage)>,
 ) -> Result<(), Error> {
     for lane in lanes {
-        let Some(cards) = wanted(lane, events, demand, DEFAULT_CEILING, &setup_failure) else {
+        let Some(cards) = wanted(lane, events, demand, DEFAULT_CEILING, &stopped) else {
             continue;
         };
         let row = serde_json::json!({"lane": lane.lane, "start": cards.len(), "cards": cards});
