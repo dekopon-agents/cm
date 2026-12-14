@@ -311,7 +311,7 @@ impl Pass<'_> {
         }
         let history = history::History::read(&events.entries);
         self.history.stop_cancelled(&history);
-        self.clear_debug(epoch, &events.lineage, &history).await;
+        self.clear_builds(epoch, &events.lineage, &history).await;
         self.targets.refresh(events, demand.received);
         if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
             self.notices.demand(lanes);

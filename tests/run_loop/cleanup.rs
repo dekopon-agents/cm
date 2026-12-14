@@ -1,28 +1,34 @@
 use super::*;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
+fn claim_clone(rig: &Rig, service: &mut Api, lane: &str, name: &str) -> PathBuf {
+    let tree = rig.path(&format!("trees/{lane}/{name}"));
+    let logs = rig.path(&format!("logs/{lane}"));
+    create(&logs);
+    let seq = service.events.len() as u64 + 1;
+    let mut start = start_event(seq, lane, rig.now);
+    start["launch"] = json!(name);
+    service.events.extend([
+        start,
+        claim_event(seq + 1, lane, rig.now, &json!(name), name, 1),
+    ]);
+    create(&tree.join(".cm"));
+    let claim = json!({
+        "epoch": "demo", "lane": lane, "launch": if name == "stale" { "other" } else { name },
+        "reap": [], "tip": service.base, "direct": false, "card": name,
+        "claim": format!("claim-{name}"), "card_kind": "work", "generation": 1, "pins": []
+    });
+    fs::write(tree.join(".cm/claim.json"), claim.to_string()).unwrap();
+    fs::write(logs.join(format!("{name}.log")), "log").unwrap();
+    tree
+}
+
 fn clones(rig: &Rig, service: &mut Api, names: impl IntoIterator<Item = &'static str>) {
-    let tree = |name: &str| rig.path(&format!("trees/build/{name}"));
-    let log = |name: &str| rig.path(&format!("logs/build/{name}.log"));
-    create(&rig.path("logs/build"));
     for name in names {
-        let seq = service.events.len() as u64 + 1;
-        let mut start = start_event(seq, "build", rig.now);
-        start["launch"] = json!(name);
-        service.events.extend([
-            start,
-            claim_event(seq + 1, "build", rig.now, &json!(name), name, 1),
-        ]);
-        create(&tree(name).join(".cm"));
-        let claim = json!({
-            "epoch": "demo", "lane": "build", "launch": if name == "stale" { "other" } else { name },
-            "reap": [], "tip": service.base, "direct": false, "card": name,
-            "claim": format!("claim-{name}"), "card_kind": "work", "generation": 1, "pins": []
-        });
-        fs::write(tree(name).join(".cm/claim.json"), claim.to_string()).unwrap();
-        fs::write(log(name), "log").unwrap();
-        create(&tree(name).join("target/debug/deps"));
-        fs::write(tree(name).join("target/debug/deps/object"), "build").unwrap();
+        let build = claim_clone(rig, service, "build", name).join("target/debug");
+        create(&build.join(".fingerprint"));
+        create(&build.join("deps"));
+        fs::write(build.join("deps/object"), "build").unwrap();
     }
 }
 
@@ -79,12 +85,13 @@ fn only_finished_clones_lose_debug_after_the_worker_exits() {
     create(&tree("done/target/release"));
     fs::write(tree("done/target/release/binary"), "keep").unwrap();
 
-    let finished = ["done", "judged", "forced", "cancelled", "link"];
+    let finished = ["done", "judged", "forced", "cancelled"];
     let kept = [
         "submitted",
         "locked",
         "stale",
         "linked",
+        "link",
         "unreadable",
         "restored",
         "no-log",
@@ -133,21 +140,168 @@ fn only_finished_clones_lose_debug_after_the_worker_exits() {
 }
 
 #[test]
+fn finished_clones_reclaim_builds_and_keep_the_work() {
+    for lane in ["build", "merge"] {
+        let rig = Rig::new();
+        rig.configure(&[(lane, "codex-exec", "model-a", "high")]);
+        let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+        rig.settings(&format!("{settings}\n[repositories]\n"));
+        let mut service = rig.basic(vec![]);
+        let work = rig.path("work");
+        let head = commit(
+            &work,
+            &[(".gitignore", "/examples/providers/*/target/\n")],
+            "local",
+        );
+        fs::write(work.join("Cargo.toml"), "outside").unwrap();
+        create(&work.join("target/release/.fingerprint"));
+        let builds = [
+            "target/release",
+            "target/doc",
+            "target/optimized/target/debug",
+            "target/merge-checks/base/target/custom",
+            "examples/providers/one/target/release",
+            "examples/providers/one/target/copy/target/debug",
+        ];
+        let triple = "target/wasm32-unknown-unknown";
+        let kept = [
+            "source",
+            "untracked",
+            "target/tests.log",
+            "target/optimized/Cargo.toml",
+            "target/optimized/.git/config",
+            "target/merge-checks/base/Cargo.toml",
+            "examples/providers/one/Cargo.toml",
+            "examples/providers/one/target/copy/Cargo.toml",
+            "examples/providers/two/target/debug/.fingerprint/keep",
+            "other/Cargo.toml",
+            "other/target/debug/.fingerprint/keep",
+            "target/no-manifest/target/debug/.fingerprint/keep",
+            "target/one/two/three/Cargo.toml",
+            "target/one/two/three/target/debug/.fingerprint/keep",
+            "target/unmarked/binary",
+            "target/plain/.fingerprint",
+        ];
+        for name in ["done", "submitted", "locked"] {
+            let tree = rig.path(&format!("trees/{lane}/{name}"));
+            create(tree.parent().unwrap());
+            sh(&work, &["clone", "-q", ".", tree.to_str().unwrap()]);
+            claim_clone(&rig, &mut service, lane, name);
+            for path in kept {
+                let file = tree.join(path);
+                create(file.parent().unwrap());
+                fs::write(file, "keep").unwrap();
+            }
+            for build in builds {
+                let folder = tree.join(build);
+                if build == "target/doc" {
+                    create(&folder);
+                } else {
+                    create(&folder.join(".fingerprint"));
+                }
+                fs::write(folder.join("output"), "build").unwrap();
+            }
+            create(&tree.join(triple).join("release/.fingerprint"));
+            symlink(rig.path("work"), tree.join("target/optimized/link")).unwrap();
+            symlink(
+                tree.join("target/release/.fingerprint"),
+                tree.join("target/unmarked/.fingerprint"),
+            )
+            .unwrap();
+        }
+        let lock = fs::File::open(rig.path(&format!("logs/{lane}/locked.log"))).unwrap();
+        lock.try_lock().unwrap();
+        let api = serve(service);
+        let stderr = pass(&rig, &api, 1);
+        for name in ["done", "submitted", "locked"] {
+            let tree = rig.path(&format!("trees/{lane}/{name}"));
+            for path in builds.into_iter().chain([triple]) {
+                assert_eq!(
+                    tree.join(path).exists(),
+                    name != "done",
+                    "{lane} {name} {path}: {stderr}"
+                );
+            }
+            for path in kept {
+                assert_eq!(fs::read_to_string(tree.join(path)).unwrap(), "keep");
+            }
+            assert_eq!(sh(&tree, &["rev-parse", "HEAD"]), head);
+            assert!(tree.join("target/optimized/link").is_symlink());
+        }
+        assert!(work.join("target/release/.fingerprint").is_dir());
+        drop(lock);
+        pass(&rig, &api, 2);
+        assert_eq!(requests(&api, "/cards/done").len(), 1);
+        assert_eq!(requests(&api, "/cards/submitted").len(), 2);
+        assert_eq!(requests(&api, "/cards/locked").len(), 1);
+        assert!(
+            !rig.path(&format!("trees/{lane}/locked/target/doc"))
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn ignored_provider_build_does_not_need_a_root_target() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let tree = rig.path("trees/build/done");
+    create(tree.parent().unwrap());
+    fs::rename(rig.path("work"), &tree).unwrap();
+    claim_clone(&rig, &mut service, "build", "done");
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&(settings + &rig.lane_settings("ship", "")));
+    let ship = claim_clone(&rig, &mut service, "ship", "shipping").join("target/doc");
+    create(&ship);
+    let provider = tree.join("examples/providers/one");
+    let release = provider.join("target/release");
+    create(&release.join(".fingerprint"));
+    fs::write(provider.join("Cargo.toml"), "").unwrap();
+    fs::write(provider.join(".gitignore"), "/target/\n").unwrap();
+    let api = serve(service);
+    pass(&rig, &api, 1);
+    assert!(!release.exists());
+    assert!(ship.is_dir());
+    assert!(requests(&api, "/cards/shipping").is_empty());
+    pass(&rig, &api, 2);
+    assert_eq!(requests(&api, "/cards/done").len(), 1);
+}
+
+#[test]
 fn interrupted_removal_retries_in_place_on_the_next_pass() {
     let rig = Rig::new();
     let mut service = rig.basic(vec![]);
-    clones(&rig, &mut service, ["retry"]);
-    let debug = rig.path("trees/build/retry/target/debug");
-    let deps = debug.join("deps");
+    let build = claim_clone(&rig, &mut service, "build", "retry").join("target/custom");
+    create(&build.join(".fingerprint"));
+    create(&build.join("deps"));
+    fs::write(build.join("deps/object"), "build").unwrap();
+    let deps = build.join("deps");
     let api = serve(service);
 
     fs::set_permissions(&deps, fs::Permissions::from_mode(0o555)).unwrap();
-    pass(&rig, &api, 1);
-    assert!(debug.join("deps/object").exists());
+    let stderr = pass(&rig, &api, 1);
+    assert!(stderr.contains("cannot clear builds"), "{stderr}");
+    assert!(build.join("deps/object").exists());
 
+    // Simulate the removal order where the Cargo marker went first.
+    if build.join(".fingerprint").exists() {
+        fs::remove_dir(build.join(".fingerprint")).unwrap();
+    }
     fs::set_permissions(&deps, fs::Permissions::from_mode(0o755)).unwrap();
+    let saved = rig.path("saved");
+    fs::rename(&build, &saved).unwrap();
+    create(&build);
+    fs::write(build.join("notes"), "keep").unwrap();
     pass(&rig, &api, 2);
-    assert!(!debug.exists());
+    assert_eq!(fs::read_to_string(build.join("notes")).unwrap(), "keep");
+    assert_eq!(requests(&api, "/cards/retry").len(), 1);
+
+    fs::rename(&build, rig.path("replacement")).unwrap();
+    fs::rename(saved, &build).unwrap();
+    pass(&rig, &api, 3);
+    assert!(!build.exists());
+    pass(&rig, &api, 4);
+    assert_eq!(requests(&api, "/cards/retry").len(), 2);
 }
 
 #[test]
