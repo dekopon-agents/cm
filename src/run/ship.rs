@@ -505,6 +505,13 @@ impl<'a> Pass<'a> {
         })
     }
 
+    fn reran(&self, job: &str) -> bool {
+        self.retry()
+            .and_then(|what| what.strip_prefix(RERAN))
+            .and_then(|runs| runs.split_once(", jobs "))
+            .is_some_and(|(_, jobs)| jobs.split(' ').any(|j| j == job))
+    }
+
     // A blocking forge command can outlast the worker's timer. Do not
     // start another operation, especially an enqueue, after cancellation.
     fn check_cancelled(&self) -> Result<(), Halt> {
@@ -713,25 +720,67 @@ impl<'a> Pass<'a> {
         )))
     }
 
+    /// A failure takes precedence over a pending check, and a re-run waits for both
+    /// the required checks and the runs they belong to.
+    async fn classify(&self, pull: &Pull) -> Result<Checks, Halt> {
+        let checks = self.patient(Forge::checks).await?;
+        let mut missing = pull.required_checks();
+        let mut pending = false;
+        let mut lates = Vec::new();
+        for check in &checks {
+            missing.remove(check.name.as_str());
+            if check.bucket == "cancel" || check.state == "TIMED_OUT" {
+                lates.push(check);
+            } else if check.bucket == "fail" {
+                // Only this check is known to sum up other jobs. A failed test job can
+                // itself cause its siblings to be cancelled.
+                let Some((run, job)) = check
+                    .ids()
+                    .filter(|_| check.name == "quality (stable)" && check.state == "FAILURE")
+                else {
+                    return Ok(Checks::Failed(check.name.clone()));
+                };
+                // The jobs API may already show the new attempt while the required
+                // check still names the failure recorded in our retry note.
+                if self.reran(job) {
+                    lates.push(check);
+                    continue;
+                }
+                match self.patient(|f| f.summary(run, job)).await? {
+                    forge::Summary::Failed => return Ok(Checks::Failed(check.name.clone())),
+                    forge::Summary::Pending => pending = true,
+                    forge::Summary::Late => lates.push(check),
+                }
+            } else if check.bucket == "pending" {
+                pending = true;
+            }
+        }
+        if !missing.is_empty() || pending {
+            return Ok(Checks::Pending(
+                missing.into_iter().map(str::to_owned).collect(),
+            ));
+        }
+        if let Some(first) = lates.first() {
+            let ids = lates
+                .iter()
+                .map(|c| c.ids().map(|(r, j)| (r.to_owned(), j.to_owned())))
+                .collect();
+            return Ok(Checks::Late(first.name.clone(), ids));
+        }
+        Ok(Checks::Passed)
+    }
+
     /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so
     /// they are `R`'s; then the arm, the one re-run, a fix or an ask. That read decides on all it
     /// holds, as any read does, and the checks count only when it still calls for them. Its
     /// ask is step 8's, since that read shows no entry: an open arming note's enqueue may
     /// still show one, and only step 8 decides what the ask closes.
     async fn checks(&mut self, before: &Pull) -> Result<Flow, Halt> {
-        let checks = classify(before, &self.patient(Forge::checks).await?);
-        let ran = self.retry().and_then(|what| what.strip_prefix(RERAN));
-        let ran = ran
-            .and_then(|r| r.split_once(", jobs "))
-            .map(|(_, jobs)| jobs);
+        let checks = self.classify(before).await?;
         match checks {
             Checks::Pending(missing) => return Ok(Flow::PendingChecks { missing }),
             // The forge still shows the attempt the retry re-ran: the same jobs, the same failure.
-            Checks::Late(_, Some(ref ids))
-                if ran.is_some_and(|jobs| {
-                    ids.iter().all(|(_, job)| jobs.split(' ').any(|j| j == job))
-                }) =>
-            {
+            Checks::Late(_, Some(ref ids)) if ids.iter().all(|(_, job)| self.reran(job)) => {
                 return Ok(Flow::Wait);
             }
             _ => {}
@@ -933,32 +982,6 @@ impl<'a> Pass<'a> {
             _ => None,
         }
     }
-}
-
-/// Step 4's reading of the required checks: a failure first, then one still running, then one
-/// that timed out or was cancelled. A re-run waits for every required job to finish, and then
-/// for each run it re-runs to complete, since the forge refuses one for a run still in progress.
-fn classify(pull: &Pull, checks: &[forge::Check]) -> Checks {
-    let late = |c: &&forge::Check| c.bucket == "cancel" || c.state == "TIMED_OUT";
-    if let Some(failed) = checks.iter().find(|c| c.bucket == "fail" && !late(c)) {
-        return Checks::Failed(failed.name.clone());
-    }
-    let mut missing = pull.required_checks();
-    for check in checks {
-        missing.remove(check.name.as_str());
-    }
-    if !missing.is_empty() || checks.iter().any(|c| c.bucket == "pending") {
-        return Checks::Pending(missing.into_iter().map(str::to_owned).collect());
-    }
-    let lates: Vec<&forge::Check> = checks.iter().filter(late).collect();
-    if let Some(first) = lates.first() {
-        let ids = lates
-            .iter()
-            .map(|c| c.ids().map(|(r, j)| (r.to_owned(), j.to_owned())))
-            .collect();
-        return Checks::Late(first.name.clone(), ids);
-    }
-    Checks::Passed
 }
 
 #[cfg(test)]
