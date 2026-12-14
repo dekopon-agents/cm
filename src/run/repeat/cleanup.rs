@@ -2,17 +2,13 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
-
-use rustix::fs::{CWD, RenameFlags, renameat_with};
 
 use super::{History, Interrupt, Lane, Pass, SHIP, history};
 use crate::api::types::StateView;
 use crate::error::Error;
 use crate::id::{Id, same};
-use crate::setup;
 use crate::worktree::ClaimFile;
 
 impl Pass<'_> {
@@ -54,10 +50,9 @@ async fn clear_clone(
     let target = dir.join("target");
     let cm = dir.join(".cm");
     let debug = target.join("debug");
-    let old = cm.join("old-debug");
-    if metadata(&old)?.is_none() && metadata(&debug)?.is_none() {
+    let Some(entry) = metadata(&debug)? else {
         return Ok(());
-    }
+    };
     let locks = history.lock_logs(lane, launch)?;
     if locks.is_empty() || interrupt.wait(Duration::ZERO).await {
         return Ok(());
@@ -88,30 +83,12 @@ async fn clear_clone(
         return Ok(());
     }
 
-    // Record the source outside the clone before moving it. A rename preserves
-    // its device and inode even if the loop stops partway through removal.
-    let record = setup::state_dir(epoch)?.join(format!("{launch}.old-debug"));
-    if let Some(entry) = metadata(&old)? {
-        let recorded = setup::read::<(u64, u64)>(&record)?.map(|(_, identity)| identity);
-        if recorded != Some((entry.dev(), entry.ino())) {
-            return Err(Error::Input(format!(
-                "leaving unrecognized {}",
-                old.display()
-            )));
-        }
-        remove(&old, &entry, &record)?;
+    if entry.is_dir() {
+        fs::remove_dir_all(&debug)
+    } else {
+        fs::remove_file(&debug)
     }
-    if let Some(entry) = metadata(&debug)? {
-        setup::write(&record, &(entry.dev(), entry.ino()))?;
-        if let Err(error) = renameat_with(CWD, &debug, CWD, &old, RenameFlags::NOREPLACE) {
-            if let Err(e) = fs::remove_file(&record) {
-                tracing::info!("cm run: cannot remove {}: {e}", record.display());
-            }
-            return Err(Error::io(&debug, error.into()));
-        }
-        remove(&old, &entry, &record)?;
-    }
-    Ok(())
+    .map_err(|error| Error::io(&debug, error))
 }
 
 fn metadata(path: &Path) -> Result<Option<fs::Metadata>, Error> {
@@ -122,14 +99,4 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>, Error> {
         }
         Err(error) => Err(Error::io(path, error)),
     }
-}
-
-fn remove(old: &Path, entry: &fs::Metadata, record: &Path) -> Result<(), Error> {
-    if entry.is_dir() {
-        fs::remove_dir_all(old)
-    } else {
-        fs::remove_file(old)
-    }
-    .map_err(|e| Error::io(old, e))?;
-    fs::remove_file(record).map_err(|e| Error::io(record, e))
 }

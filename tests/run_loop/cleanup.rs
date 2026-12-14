@@ -112,10 +112,6 @@ fn only_finished_clones_lose_debug_after_the_worker_exits() {
             !tree(name).join("target/debug").exists(),
             "{name}: {stderr}"
         );
-        assert!(
-            !tree(name).join(".cm/old-debug").exists(),
-            "{name}: {stderr}"
-        );
         assert!(tree(name).join(".cm/claim.json").exists());
         assert_eq!(fs::read_to_string(log(name)).unwrap(), "log");
     }
@@ -133,69 +129,25 @@ fn only_finished_clones_lose_debug_after_the_worker_exits() {
     drop(lock);
     pass(&rig, &api, 2);
     assert!(!tree("locked/target/debug").exists());
-    assert!(!tree("locked/.cm/old-debug").exists());
     assert_eq!(requests(&api, "/cards/done").len(), 1);
 }
 
 #[test]
-fn only_the_renamed_build_is_removed_on_retry() {
+fn interrupted_removal_retries_in_place_on_the_next_pass() {
     let rig = Rig::new();
     let mut service = rig.basic(vec![]);
-    let tree = |name: &str| rig.path(&format!("trees/build/{name}"));
-    clones(
-        &rig,
-        &mut service,
-        ["both", "alone", "file", "retry", "replaced", "other"],
-    );
-    for name in ["both", "alone"] {
-        let old = tree(name).join(".cm/old-debug");
-        create(&old);
-        fs::write(old.join("work"), "keep").unwrap();
-    }
-    fs::rename(tree("alone/target/debug"), rig.path("unused")).unwrap();
-    fs::write(tree("file/.cm/old-debug"), "keep").unwrap();
-
-    // Stop real recursive deletes after the rename, then restart the loop.
-    for name in ["retry", "replaced"] {
-        fs::set_permissions(
-            tree(name).join("target/debug/deps"),
-            fs::Permissions::from_mode(0o555),
-        )
-        .unwrap();
-    }
+    clones(&rig, &mut service, ["retry"]);
+    let debug = rig.path("trees/build/retry/target/debug");
+    let deps = debug.join("deps");
     let api = serve(service);
+
+    fs::set_permissions(&deps, fs::Permissions::from_mode(0o555)).unwrap();
     pass(&rig, &api, 1);
-    for name in ["retry", "replaced"] {
-        let old = tree(name).join(".cm/old-debug");
-        assert!(!tree(name).join("target/debug").exists());
-        assert!(old.join("deps/object").exists());
-        fs::set_permissions(old.join("deps"), fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    // A new build can appear while the previous one awaits removal. Neither
-    // moving the old build to another launch nor replacing it transfers ownership.
-    create(&tree("retry/target/debug"));
-    let replaced = tree("replaced/.cm/old-debug");
-    fs::rename(&replaced, tree("other/.cm/old-debug")).unwrap();
-    create(&replaced);
-    fs::write(replaced.join("work"), "keep").unwrap();
+    assert!(debug.join("deps/object").exists());
+
+    fs::set_permissions(&deps, fs::Permissions::from_mode(0o755)).unwrap();
     pass(&rig, &api, 2);
-    assert!(!tree("retry/.cm/old-debug").exists());
-    assert!(!tree("retry/target/debug").exists());
-    assert!(tree("other/.cm/old-debug/deps/object").exists());
-    for name in ["both", "alone", "replaced"] {
-        assert_eq!(
-            fs::read_to_string(tree(name).join(".cm/old-debug/work")).unwrap(),
-            "keep",
-            "{name}"
-        );
-    }
-    assert_eq!(
-        fs::read_to_string(tree("file/.cm/old-debug")).unwrap(),
-        "keep"
-    );
-    for name in ["both", "file"] {
-        assert!(tree(name).join("target/debug/deps/object").exists());
-    }
+    assert!(!debug.exists());
 }
 
 #[test]
