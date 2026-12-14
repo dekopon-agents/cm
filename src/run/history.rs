@@ -29,6 +29,7 @@ pub(super) struct History {
     launches: BTreeMap<String, Claim>,
     outcomes: BTreeMap<Claim, Outcome>,
     latest: BTreeMap<String, u64>,
+    pub(super) unlisted_ships: BTreeSet<String>,
 }
 
 impl History {
@@ -239,7 +240,14 @@ impl History {
         }
 
         let working = reserved.len();
-        let capacity = (lane.capacity_left.unwrap_or(0) as usize).saturating_sub(working);
+        let mut capacity = lane.capacity_left.unwrap_or(0) as usize;
+        if same(&lane.lane, super::SHIP) {
+            // Skip unlisted gates before taking the single slot. They aren't
+            // working claims and do not consume capacity.
+            reserved.extend(self.unlisted_ships.iter().map(String::as_str));
+            capacity = capacity.min(1);
+        }
+        let capacity = capacity.saturating_sub(working);
         let mut unknown = pending;
         let mut missing = pending.saturating_sub(unclaimed.len());
         for (id, target) in &targets.by_launch {

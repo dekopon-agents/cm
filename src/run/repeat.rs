@@ -18,6 +18,7 @@ use tracing::Instrument;
 use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::history::{self, Budget, Targets};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
+use super::ship::Source;
 use super::wait::{Notices, Read};
 use super::{
     DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault, reviews,
@@ -208,6 +209,17 @@ struct Config {
 }
 
 impl Config {
+    fn ship(&self) -> Option<Ready<'_>> {
+        let settings = self.runner.lane(SHIP)?;
+        let logs = settings.logs()?;
+        let checkout = settings
+            .checkout
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty());
+        let source = Source::new(self.repositories.as_ref(), checkout)?;
+        Some(Ready::Ship { source, logs })
+    }
+
     fn read(table: crate::lanes::Lanes, settings: &Path) -> Result<Self, Error> {
         let runner =
             read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")))?;
@@ -395,6 +407,15 @@ impl Pass<'_> {
             if self.interrupt.wait(Duration::ZERO).await {
                 return in_flight;
             }
+            if same(lane, SHIP)
+                && let Ok(config) = self.config
+                && let Some(Ready::Ship {
+                    source: Source::Repositories { origins, checkout },
+                    ..
+                }) = config.ship()
+            {
+                history.unlisted_ships = self.history.unlisted_ships(&history, origins, checkout);
+            }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
             in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
             let cards =
@@ -431,11 +452,11 @@ impl Pass<'_> {
                 }
             };
             let ship = if same(lane, SHIP) {
-                let Some((checkout, logs)) = config.runner.lane(lane).and_then(Lane::ship) else {
+                let Some(ship) = config.ship() else {
                     self.notices.missing_ship(lane);
                     continue;
                 };
-                Some(Ready::Ship { checkout, logs })
+                Some(ship)
             } else {
                 None
             };
@@ -954,13 +975,6 @@ struct Lane {
 }
 
 impl Lane {
-    fn ship(&self) -> Option<(&Path, &Path)> {
-        let checkout = self.checkout.as_deref()?;
-        let logs = self.logs.as_deref()?;
-        (!checkout.as_os_str().is_empty() && !logs.as_os_str().is_empty())
-            .then_some((checkout, logs))
-    }
-
     fn logs(&self) -> Option<&Path> {
         self.logs.as_deref().filter(|p| !p.as_os_str().is_empty())
     }
@@ -1483,7 +1497,7 @@ pub(crate) fn manual(
 
 enum Ready<'a> {
     Model(Model<'a>),
-    Ship { checkout: &'a Path, logs: &'a Path },
+    Ship { source: Source<'a>, logs: &'a Path },
 }
 
 impl Ready<'_> {
@@ -1843,20 +1857,34 @@ fn launch_worker(
     pending: &[PathBuf],
 ) -> Result<Launch, Error> {
     let ready = match ready {
-        Ready::Ship { checkout, logs } => {
+        Ready::Ship { source, logs } => {
             fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
             let mut command = worker_command(epoch)?;
             command
                 .args(["ship-worker", "--launch", launch.as_str(), "--card", card])
-                .arg("--checkout")
-                .arg(checkout)
                 .arg("--setup-status")
                 .arg(setup::path(logs, launch));
+            let mut started = serde_json::json!({"lane": lane, "launch": launch, "card": card});
+            let description = match source {
+                Source::Checkout(dir) => {
+                    command.arg("--checkout").arg(dir);
+                    started["checkout"] = serde_json::json!(dir);
+                    format!("checkout={}", dir.display())
+                }
+                Source::Repositories { origins, checkout } => {
+                    let arg = serde_json::to_string(origins)
+                        .map_err(|e| Error::Input(format!("could not pass ship origins: {e}")))?;
+                    command.arg("--repositories").arg(arg);
+                    if let Some(dir) = checkout {
+                        command.arg("--checkout").arg(dir);
+                    }
+                    "checkout=after-claim".to_owned()
+                }
+            };
             let worker = detach(command, "cm ship-worker", logs, lane, launch, None)?;
-            if let Err(error) = ctx.show(
-                &serde_json::json!({"lane": lane, "launch": launch, "card": card, "checkout": checkout}),
-                || format!("lane={lane} launch={launch} card={card} checkout={}", checkout.display()),
-            ) {
+            if let Err(error) = ctx.show(&started, || {
+                format!("lane={lane} launch={launch} card={card} {description}")
+            }) {
                 tracing::info!("cm run: starts: {lane} launch={launch} card={card}: {error}");
             }
             return Ok(worker);

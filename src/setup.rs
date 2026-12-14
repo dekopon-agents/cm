@@ -24,6 +24,7 @@ pub(crate) enum Stage {
 pub(crate) enum Outcome {
     Unclaimed,
     Ready,
+    Unlisted { repository: String },
     Failed { stage: Stage, reason: String },
 }
 

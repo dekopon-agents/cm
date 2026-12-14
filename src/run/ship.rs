@@ -6,6 +6,7 @@
 //! that is not harmless to repeat, a note names the forge's own ids, and a step goes forward
 //! only on evidence under those ids. Ownership comes from those ids, never from a clock.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -67,16 +68,11 @@ struct Named {
 }
 
 impl Named {
-    fn read(claimed: &types::ClaimReplyClaimed) -> Result<Self, String> {
-        let target = claimed
-            .target
-            .as_ref()
-            .ok_or("the claim names no repository")?;
+    fn read(claimed: &types::ClaimReplyClaimed, repo: &str) -> Result<Self, String> {
         let Some(types::RevisionBody::PullBody(pull)) = &claimed.judges else {
             return Err("the claim judges no pull request".to_owned());
         };
         let reviewed = Oid::parse(&pull.head).map_err(|why| format!("the judged head: {why}"))?;
-        let repo = target.repository.clone();
         let number = pull
             .pull
             .rsplit_once("/pull/")
@@ -90,7 +86,7 @@ impl Named {
                 pull.pull
             ))?;
         Ok(Self {
-            repo,
+            repo: repo.to_owned(),
             number,
             reviewed,
         })
@@ -220,9 +216,13 @@ enum Flow {
     Decide(Box<Pull>),
 }
 
-fn wrong_repository(dir: &Path, repo: &str) -> Result<Option<String>, Error> {
+fn checkout_repository(dir: &Path) -> Result<String, Error> {
     let origin = git::git(dir, &["remote", "get-url", "origin"])?;
-    let origin = repository_of(&origin);
+    Ok(repository_of(&origin))
+}
+
+fn wrong_repository(dir: &Path, repo: &str) -> Result<Option<String>, Error> {
+    let origin = checkout_repository(dir)?;
     Ok((!origin.eq_ignore_ascii_case(repo)).then(|| format!(
         "the checkout's origin is {origin}, not the claim's repository {repo}: the caller named the wrong folder"
     )))
@@ -242,11 +242,68 @@ pub(super) fn cancelled(status: Option<&Path>) -> Result<bool, Error> {
     Ok(cancelled)
 }
 
+pub(super) enum Source<'a> {
+    Checkout(&'a Path),
+    Repositories {
+        origins: &'a BTreeMap<String, String>,
+        checkout: Option<&'a Path>,
+    },
+}
+
+impl<'a> Source<'a> {
+    pub(super) fn new(
+        origins: Option<&'a BTreeMap<String, String>>,
+        checkout: Option<&'a Path>,
+    ) -> Option<Self> {
+        match origins {
+            Some(origins) => Some(Self::Repositories { origins, checkout }),
+            None => checkout.map(Self::Checkout),
+        }
+    }
+}
+
+/// Read the fallback at most once per pass, only for targets missing from the table.
+pub(super) fn fallback<'a>(checkout: Option<&'a Path>) -> impl Fn(&str) -> Option<&'a Path> {
+    let origin = std::cell::LazyCell::new(move || {
+        checkout.and_then(|dir| match checkout_repository(dir) {
+            Ok(repo) => Some(repo),
+            Err(error) => {
+                tracing::info!("cm run: ship: cannot read fallback checkout: {error}");
+                None
+            }
+        })
+    });
+    move |repo| {
+        checkout.filter(|_| {
+            origin
+                .as_ref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+        })
+    }
+}
+
+fn ship_clone(origin: &str) -> Result<tempfile::TempDir, Error> {
+    let dir = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
+    git::clone_into(dir.path(), origin)?;
+    Ok(dir)
+}
+
+fn setup_failed(status: Option<&Path>, reason: String) -> End {
+    setup::publish(
+        status,
+        &Outcome::Failed {
+            stage: Stage::AfterClaim,
+            reason: reason.clone(),
+        },
+    );
+    End::SetupFailed(reason)
+}
+
 pub(super) async fn run(
     epoch: &Id,
     held: &Held,
     claimed: &types::ClaimReplyClaimed,
-    dir: &Path,
+    source: Source<'_>,
     status: Option<&Path>,
 ) -> Result<End, Error> {
     if claimed.card_kind != types::CardKind::Ship {
@@ -255,22 +312,47 @@ pub(super) async fn run(
             claimed.card_kind
         )));
     }
-    // The loop can give a mismatched claim back without spending an attempt
-    // even when reading the gate's notes would fail.
-    if let (Some(path), Some(target)) = (status, &claimed.target) {
-        if let Some(reason) = wrong_repository(dir, &target.repository)? {
-            setup::publish(
-                Some(path),
-                &Outcome::Failed {
-                    stage: Stage::AfterClaim,
-                    reason: reason.clone(),
-                },
-            );
-            return Ok(End::SetupFailed(reason));
+    // Resolve the claim before reading notes or contacting the forge. A mapped
+    // origin can be a local mirror whose path does not end in owner/repository.
+    let Some(target) = &claimed.target else {
+        return Ok(End::Release("the claim names no repository".into()));
+    };
+    let repository = &target.repository;
+    let clone;
+    let dir = match source {
+        Source::Checkout(dir) => {
+            if status.is_some()
+                && let Some(reason) = wrong_repository(dir, repository)?
+            {
+                return Ok(setup_failed(status, reason));
+            }
+            dir
         }
-        setup::publish(Some(path), &Outcome::Ready);
-    }
-    let named = match Named::read(claimed) {
+        Source::Repositories { origins, checkout } => {
+            let fallback = fallback(checkout);
+            if let Some(origin) = origins.get(&repository.to_ascii_lowercase()) {
+                clone = match ship_clone(origin) {
+                    Ok(clone) => clone,
+                    Err(error) => return Ok(setup_failed(status, error.to_string())),
+                };
+                clone.path()
+            } else if let Some(dir) = fallback(repository) {
+                dir
+            } else {
+                setup::publish(
+                    status,
+                    &Outcome::Unlisted {
+                        repository: repository.clone(),
+                    },
+                );
+                return Ok(End::SetupFailed(format!(
+                    "the claim's repository {repository} is not listed in [repositories] and has no matching ship checkout"
+                )));
+            }
+        }
+    };
+    setup::publish(status, &Outcome::Ready);
+    let named = match Named::read(claimed, repository) {
         Ok(named) => named,
         Err(why) => return Ok(End::Release(why)),
     };

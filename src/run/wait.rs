@@ -134,7 +134,7 @@ impl Notices {
         self.say(
             lane,
             Reason::MissingShip,
-            "set checkout and logs in [lanes.ship] to enable shipping",
+            "set checkout and logs in [lanes.ship], or use [repositories] and ship logs",
         );
     }
 

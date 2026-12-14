@@ -22,25 +22,199 @@ ceiling = {ceiling}
 }
 
 fn claim(head: &str) -> (u16, String) {
-    let reply = json!({"kind":"claimed", "repeated":false, "claim":"claim-gate", "card":GATE,
+    ship_claim(GATE, "gate", "o/r", head)
+}
+
+fn ship_claim(card: &str, id: &str, repo: &str, head: &str) -> (u16, String) {
+    let reply = json!({"kind":"claimed", "repeated":false, "claim":format!("claim-{id}"), "card":card,
         "card_kind":"ship", "generation":1, "lease_until":4_000_000_000u64, "pins":[],
-        "target":{"repository":"o/r", "branch":"card/demo/change"},
+        "target":{"repository":repo, "branch":"card/demo/change"},
         "judges":{"kind":"pull", "head":head, "patch":"0".repeat(40),
-            "pull":"https://forge.example.invalid/o/r/pull/7"}});
+            "pull":format!("https://forge.example.invalid/{repo}/pull/7")}});
     (200, reply.to_string())
 }
 
-fn gate() -> (u16, String) {
+fn gate(card: &str) -> (u16, String) {
     let view = json!({
         "detail":{"counters":{"asks":0,"attempts":0,"replaced":0,"rounds":0},
             "edits":0,"generation":1,"notes":[],"submissions":0,
             "role":{"kind":"after","gate":"ship","stage":2,"submission":1,"pin":1,"moves":0,
                 "read":{"kind":"patch","patch":"0".repeat(40)}},
             "seat":{"band":"gate","position":1},"standing":{"kind":"planned"}},
-        "line":{"card":GATE,"lane":"ship","stale":[],"state":"planned","waits_on":[]},
+        "line":{"card":card,"lane":"ship","stale":[],"state":"planned","waits_on":[]},
         "history":[],"lineage":"l-1"
     });
     (200, view.to_string())
+}
+
+#[test]
+fn ships_both_repositories_past_an_unlisted_gate() {
+    ship_repositories(&["missing", "one", "two"], 1);
+}
+
+#[test]
+fn ships_checkout_alongside_mapped_repositories() {
+    ship_repositories(&["missing", "one", "fixed", "two"], 1);
+}
+
+#[test]
+fn ships_two_repositories_one_at_a_time_without_a_fixed_checkout() {
+    ship_repositories(&["one", "two"], 2);
+}
+
+fn ship_repositories(cards: &'static [&str], capacity: u32) {
+    let rig = Rig::new();
+    configure(&rig, 6);
+    let mut settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    if !cards.contains(&"missing") {
+        settings = settings.replace("checkout = \"work\"\n", "");
+        fs::write(rig.path("home/wait"), "").unwrap();
+    }
+    settings.push_str("\n[repositories]\n");
+    let mut commits = BTreeMap::new();
+    for &name in cards.iter().filter(|&&name| name != "missing") {
+        let work = if name == "fixed" {
+            checkout_origin(&rig, "O/FIXED.git");
+            rig.path("work")
+        } else {
+            let origin = rig.path(&format!("{name}/origin.git"));
+            settings.push_str(&format!("\"O/{name}\" = {origin:?}\n"));
+            repository(&rig.path(name), &[("source", name)])
+        };
+        sh(&work, &["checkout", "-qb", "change"]);
+        fs::write(work.join("reviewed"), name).unwrap();
+        sh(&work, &["add", "reviewed"]);
+        sh(&work, &["commit", "-qm", "reviewed"]);
+        let head = sh(&work, &["rev-parse", "HEAD"]);
+        sh(&work, &["push", "origin", "HEAD:refs/pull/7/head"]);
+        sh(&work, &["checkout", "-q", "main"]);
+        let merge = commit(&work, &[("reviewed", name)], "squashed");
+        let mut pull = json!({"id":name, "state":"OPEN", "mergeable":"MERGEABLE",
+            "baseRefName":"main", "headRefOid":head, "isMergeQueueEnabled":true,
+            "mergeCommit":null, "mergeQueueEntry":null, "timelineItems":{"nodes":[]}});
+        for state in ["open", "queued", "merged"] {
+            if state == "queued" {
+                pull["mergeQueueEntry"] = json!({"id":"E","state":"QUEUED",
+                    "headCommit":{"oid":head},"enqueuer":{"login":"bot"}});
+            } else if state == "merged" {
+                pull["state"] = json!("MERGED");
+                pull["mergeCommit"] = json!({"oid":merge});
+                pull["mergeQueueEntry"] = Value::Null;
+            }
+            let reply =
+                json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":pull}}});
+            fs::write(rig.path(&format!("home/{name}-{state}")), reply.to_string()).unwrap();
+        }
+        commits.insert(name, (head, merge));
+    }
+    rig.settings(&settings);
+    tool(
+        &rig.path("bin"),
+        "gh",
+        r#"
+case "$*" in
+  *"query Pull"*)
+    for arg do case "$arg" in name=*) name=${arg#name=} ;; esac; done
+    if test -e "$HOME/$name-enqueued"; then
+      if test -e "$HOME/wait" && ! test -e "$HOME/go"; then cat "$HOME/$name-queued"
+      else cat "$HOME/$name-merged"; fi
+    else cat "$HOME/$name-open"; fi ;;
+  "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
+  *"statuses/"*) echo '{}' ;;
+  *"mutation Enqueue"*)
+    for arg do case "$arg" in id=*) name=${arg#id=} ;; head=*) head=${arg#head=} ;; esac; done
+    echo "$head" > "$HOME/$name-enqueued"
+    echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"E"}}}}' ;;
+  *) exit 4 ;;
+esac
+"#,
+    );
+    let state = rig.basic(Vec::new());
+    let expected = commits.clone();
+    let done = RefCell::new(BTreeSet::new());
+    let api = StandIn::start(move |req, _| {
+        let path = req.path.as_str();
+        if path == DEMAND {
+            // A setup release leaves the first card at the front of every pass.
+            let offered: Vec<_> = cards
+                .iter()
+                .copied()
+                .filter(|card| !done.borrow().contains(*card))
+                .collect();
+            return (
+                200,
+                json!({"lanes":[lane("ship", &offered, capacity, 0)]}).to_string(),
+            );
+        }
+        if path.ends_with(CLAIM) {
+            let body = req.json();
+            let card = body["card"].as_str().unwrap();
+            let head = commits.get(card).map_or(&state.base, |(head, _)| head);
+            return ship_claim(card, card, &format!("o/{card}"), head);
+        }
+        if path.contains("/cards/") {
+            return gate(path.rsplit('/').next().unwrap());
+        }
+        if path.ends_with("/notes") || path.ends_with("/result") {
+            let card = path
+                .split('/')
+                .nth(5)
+                .unwrap()
+                .strip_prefix("claim-")
+                .unwrap();
+            let receipt = if path.ends_with("/notes") {
+                json!({"kind":"noted","card":card})
+            } else {
+                done.borrow_mut().insert(card.to_owned());
+                json!({"kind":"judged","card":card,"verdict":"accept"})
+            };
+            return (
+                200,
+                json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    let mut command = rig.cmd(&api);
+    command.env("CM_SHIP_MINUTE_MS", "200");
+    let runner = rig.run_with(command, "1");
+    let releases = usize::from(cards.contains(&"missing"));
+    if releases == 1 {
+        let release = calls(&api, "/release", 1)[0].json();
+        assert_eq!(release["setup"], true);
+        assert!(
+            release["reason"].as_str().unwrap().contains("o/missing"),
+            "{release}"
+        );
+    } else {
+        until(|| rig.path("home/one-enqueued").exists().then_some(()));
+        calls(&api, "/health", requests(&api, "/health").len() + 1);
+        assert_eq!(requests(&api, START).len(), 1);
+        fs::write(rig.path("home/go"), "").unwrap();
+    }
+    until(|| {
+        (requests(&api, "/result").len() == expected.len()
+            || requests(&api, "/release").len() > releases)
+            .then_some(())
+    });
+    let stderr = text(&runner.stop()).1;
+    let claims: Vec<_> = requests(&api, CLAIM)
+        .iter()
+        .map(|r| r.json()["card"].clone())
+        .collect();
+    assert_eq!(claims, cards, "{stderr}");
+    assert_eq!(requests(&api, "/release").len(), releases);
+    for (name, (head, merge)) in expected {
+        let result = requests(&api, &format!("claim-{name}/result"))[0].json();
+        assert_eq!(result["verdict"], "accept");
+        assert_eq!(result["merge_commit"], merge);
+        assert_eq!(
+            fs::read_to_string(rig.path(&format!("home/{name}-enqueued")))
+                .unwrap()
+                .trim(),
+            head
+        );
+    }
 }
 
 #[test]
@@ -70,21 +244,21 @@ enum Finish {
     CancelDuringStatus,
 }
 
+fn checkout_origin(rig: &Rig, path: &str) {
+    let origin = rig.path(path);
+    create(origin.parent().unwrap());
+    std::os::unix::fs::symlink(rig.path("origin.git"), &origin).unwrap();
+    sh(
+        &rig.path("work"),
+        &["remote", "set-url", "origin", origin.to_str().unwrap()],
+    );
+}
+
 fn queued_ship(finish: Finish) {
     let rig = Rig::new();
     configure(&rig, 2);
     let work = rig.path("work");
-    create(&rig.path("o"));
-    std::os::unix::fs::symlink(rig.path("origin.git"), rig.path("o/r.git")).unwrap();
-    sh(
-        &work,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            rig.path("o/r.git").to_str().unwrap(),
-        ],
-    );
+    checkout_origin(&rig, "o/r.git");
     let head = commit(&work, &[("reviewed", "change")], "reviewed");
     sh(&work, &["push", "origin", "HEAD:refs/pull/7/head"]);
     let merge = commit(&work, &[], "merged");
@@ -142,7 +316,7 @@ esac
                 return (200, json!({"lanes":[row]}).to_string());
             }
             path if path.ends_with(CLAIM) => return claim(&head),
-            path if path.contains("/cards/") => return gate(),
+            path if path.contains("/cards/") => return gate(GATE),
             path if path.ends_with("/notes") => {
                 return (
                     200,
@@ -370,6 +544,63 @@ fn wrong_repository_releases_setup_and_holds_before_retry() {
     assert!(api.requests().iter().all(|r| !r.path.contains("/cards/")));
     assert!(!rig.path("home/unexpected").exists());
     assert!(!rig.path("home/gauge-calls").exists());
+}
+
+fn replay_unlisted(rig: &Rig) -> Api {
+    configure(rig, 6);
+    let mut settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    settings.push_str("\n[repositories]\n\"o/other\" = '/other.git'\n");
+    rig.settings(&settings);
+    let mut state = rig.basic(vec![lane("ship", &[GATE], 1, 0)]);
+    prior_start(&mut state.events, "ship", rig.now - 120, GATE, 1);
+    state.events.push(release_event(4, rig.now - 90, GATE, 1));
+    create(&rig.path("logs/ship"));
+    fs::write(
+        rig.path("logs/ship/old-2.setup.json"),
+        r#"{"setup":"unlisted","repository":"O/R"}"#,
+    )
+    .unwrap();
+    state
+}
+
+#[test]
+fn restart_reconsiders_unlisted_gate_when_checkout_matches() {
+    let rig = Rig::new();
+    let state = replay_unlisted(&rig);
+    assert_eq!(replay_pass(&rig, &state).1, 0);
+    checkout_origin(&rig, "o/r.git");
+    let (stderr, starts) = replay_pass(&rig, &state);
+    assert_eq!(starts, 1, "{stderr}");
+}
+
+#[test]
+fn restart_skips_unlisted_gate_until_its_repository_is_added() {
+    let rig = Rig::new();
+    let state = replay_unlisted(&rig);
+    let (stderr, starts) = replay_pass(&rig, &state);
+    assert!(stderr.contains("O/R was not listed"), "{stderr}");
+    assert_eq!(starts, 0, "{stderr}");
+
+    // Even a matching checkout cannot override an explicit mapping.
+    checkout_origin(&rig, "o/r.git");
+    let mut settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    settings.push_str(&format!("\"o/r\" = {:?}\n", rig.path("gone.git")));
+    rig.settings(&settings);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with(CLAIM) {
+            return claim(&state.base);
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    let release = calls(&api, "/release", 1)[0].json();
+    runner.stop();
+    assert_eq!(release["setup"], true);
+    assert!(
+        release["reason"].as_str().unwrap().contains("git clone"),
+        "{release}"
+    );
+    assert!(!api.requests().iter().any(|r| r.path.contains("/cards/")));
 }
 
 fn replay_mismatch(rig: &Rig) -> Api {
