@@ -39,6 +39,19 @@ enum Source {
     },
 }
 
+fn ship_card<'a>(
+    claims: &'a super::history::History,
+    starts: &'a BTreeMap<String, Start>,
+    launch: &str,
+) -> Option<&'a str> {
+    claims
+        .claimed_card(launch)
+        .or_else(|| match &starts.get(launch)?.source {
+            Source::Confirmed { card, .. } => Some(card),
+            Source::Event(_) => None,
+        })
+}
+
 pub(super) struct History {
     root: PathBuf,
     alerts: PathBuf,
@@ -46,6 +59,7 @@ pub(super) struct History {
     outcomes: BTreeMap<String, (SystemTime, Outcome)>,
     pending: BTreeSet<String>,
     ship_holds: BTreeMap<String, ShipHold>,
+    running_ships: BTreeMap<String, PathBuf>,
 }
 
 struct ShipHold {
@@ -86,6 +100,7 @@ impl History {
             outcomes: BTreeMap::new(),
             pending: BTreeSet::new(),
             ship_holds: BTreeMap::new(),
+            running_ships: BTreeMap::new(),
         })
     }
 
@@ -253,6 +268,10 @@ impl History {
 
     pub(super) fn refresh(&mut self) {
         self.pending.clear();
+        // A ship can wait in the queue long after publishing Ready. Its log
+        // stays locked until exit, including across a loop restart.
+        self.running_ships
+            .retain(|launch, log| worker_running(log, super::SHIP, launch));
         let mut dirs = BTreeMap::new();
         for (key, start) in &self.starts {
             if self.outcomes.contains_key(key) {
@@ -264,7 +283,13 @@ impl History {
             let record = paths.iter().find_map(|dir| {
                 // Check liveness first. A worker that exits during this check either
                 // published an outcome we can now read or still holds its retry this pass.
-                running |= worker_running(&log_path(dir, launch), lane, launch.as_str());
+                let log = log_path(dir, launch);
+                if worker_running(&log, lane, launch.as_str()) {
+                    running = true;
+                    if same(lane, super::SHIP) {
+                        self.running_ships.insert(key.clone(), log);
+                    }
+                }
                 read_outcome(&setup::path(dir, launch), lane, launch).map(|record| (dir, record))
             });
             if let Some((dir, record)) = record {
@@ -281,11 +306,40 @@ impl History {
                     );
                     self.ship_holds.insert(key.clone(), hold);
                 }
+                if let (_, Outcome::Unlisted { repository }) = &record {
+                    tracing::info!(
+                        lane,
+                        launch = key,
+                        "cm run: ship setup failed: {repository} was not listed in [repositories]"
+                    );
+                }
                 self.outcomes.insert(key.clone(), record);
             } else if running {
                 self.pending.insert(lane.to_ascii_lowercase());
             }
         }
+    }
+
+    /// Reconsider a released gate as soon as a settings reload lists its
+    /// repository. The same setup record and claim identify it on restart.
+    pub(super) fn unlisted_ships(
+        &self,
+        claims: &super::history::History,
+        repositories: &BTreeMap<String, String>,
+    ) -> BTreeSet<String> {
+        self.outcomes
+            .iter()
+            .filter_map(|(launch, (_, outcome))| {
+                let Outcome::Unlisted { repository } = outcome else {
+                    return None;
+                };
+                if repositories.contains_key(&repository.to_ascii_lowercase()) {
+                    return None;
+                }
+                let card = ship_card(claims, &self.starts, launch)?;
+                Some(card.to_ascii_lowercase())
+            })
+            .collect()
     }
 
     /// A mismatch is published before release. Only a later demand that offers
@@ -303,13 +357,7 @@ impl History {
                 skip = true;
                 return true;
             }
-            let card =
-                claims
-                    .claimed_card(launch)
-                    .or_else(|| match &self.starts.get(launch)?.source {
-                        Source::Confirmed { card, .. } => Some(card.as_str()),
-                        Source::Event(_) => None,
-                    });
+            let card = ship_card(claims, &self.starts, launch);
             if card.is_some_and(|card| !cards.iter().any(|c| same(c, card))) {
                 return true;
             }
@@ -332,6 +380,7 @@ impl History {
     pub(super) fn failure(&self, launch: &str) -> Option<(SystemTime, Stage)> {
         match self.outcomes.get(&launch.to_ascii_lowercase())? {
             (at, Outcome::Failed { stage, .. }) => Some((*at, *stage)),
+            (at, Outcome::Unlisted { .. }) => Some((*at, Stage::AfterClaim)),
             (_, Outcome::Ready) => None,
         }
     }
@@ -352,6 +401,8 @@ impl History {
         for (at, Start { lane, launch, .. }, outcome) in observed {
             let key = lane.to_ascii_lowercase();
             match outcome {
+                // Only this gate is waiting for a mapping.
+                Outcome::Unlisted { .. } => continue,
                 Outcome::Ready => {
                     streaks.failing.remove(&key);
                 }
@@ -489,7 +540,7 @@ struct Hold {
 
 impl Failure<'_> {
     fn threshold(&self) -> u32 {
-        // A different target will never match the loop's single ship checkout.
+        // Back off immediately on checkout failures. Unlisted gates are handled separately.
         if same(self.lane, super::SHIP) {
             1
         } else {
@@ -589,8 +640,11 @@ impl Lanes {
 
     pub(super) fn starts(&self, history: &History, lane: &str, began: SystemTime) -> Starts {
         let lane = lane.to_ascii_lowercase();
-        // A mismatch discovered between starts holds the rest of this batch.
-        if lane == super::SHIP && history.ship_holds.values().any(|hold| hold.at >= began) {
+        // A detached ship owns the only slot until it exits.
+        if lane == super::SHIP
+            && (!history.running_ships.is_empty()
+                || history.ship_holds.values().any(|hold| hold.at >= began))
+        {
             return Starts::Hold;
         }
         match self.held.get(&lane) {
@@ -624,6 +678,7 @@ mod tests {
             outcomes: BTreeMap::new(),
             pending: BTreeSet::new(),
             ship_holds: BTreeMap::new(),
+            running_ships: BTreeMap::new(),
         };
         let mut lanes = Lanes::default();
         let every = Duration::from_secs(60);
@@ -697,6 +752,7 @@ mod tests {
             outcomes: BTreeMap::new(),
             pending: BTreeSet::new(),
             ship_holds: BTreeMap::new(),
+            running_ships: BTreeMap::new(),
         };
         let mut lanes = Lanes::default();
         let every = Duration::from_secs(60);

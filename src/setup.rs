@@ -23,6 +23,7 @@ pub(crate) enum Stage {
 #[serde(tag = "setup", rename_all = "snake_case")]
 pub(crate) enum Outcome {
     Ready,
+    Unlisted { repository: String },
     Failed { stage: Stage, reason: String },
 }
 

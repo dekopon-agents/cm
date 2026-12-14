@@ -98,6 +98,7 @@ ceiling = 6
 codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
 
 [repositories]
+"owner/repository" = "/path/to/repository.git"
 "owner/another-repository" = "/path/to/another-repository.git"
 
 [lanes.example-worker]
@@ -107,22 +108,27 @@ logs = "/path/to/logs"
 ceiling = 2
 
 [lanes.ship]
-checkout = "/path/to/checkout"
 logs = "/path/to/ship-logs"
 ```
 
-Shipping is optional. Set both `checkout` and `logs` under `[lanes.ship]` to enable it.
-The paths can be relative to the runner's working directory. Without both settings,
-the loop announces waiting ship work once until the reason changes. Each ship runs
-independently of the loop, writes to `<logs>/<launch>.log` and can finish after the
-loop exits. Ships need the ship token and use no model or weekly gauge.
+Shipping is optional. Set `logs` under `[lanes.ship]` and provide one of the following.
 
-Use a checkout for one repository. If its origin differs from a claim's target,
-the worker gives the claim back without spending an attempt. The loop reports the
-mismatch when it reads the failed setup, even if the gate has since closed.
-It skips shipping on the next pass that sees the gate available again.
-It records that skip beside the launch log so a restart preserves it. A successful
-setup on another ship resets the backoff but leaves the skip in place.
+- With `[repositories]`, the worker claims first and makes a temporary clone of the
+  origin listed for the target repository. This table takes precedence over `checkout`.
+  The worker gives back an unlisted target with a reason, without spending an attempt.
+  The loop remembers the repository beside the launch log, even across restarts, and
+  skips just that gate until the repository is listed.
+- Without `[repositories]`, set `checkout = "/path/to/checkout"` under `[lanes.ship]`.
+  If the checkout's origin differs from the target, the worker gives the claim back
+  without spending an attempt. The loop reports the mismatch and skips shipping on
+  the next pass that sees the gate available again. It saves that skip beside the
+  launch log. Another successful setup resets the backoff but leaves the skip in place.
+
+The loop runs one ship at a time. Each uses the ship token and the target repository's
+merge queue, writes to `<logs>/<launch>.log` and can finish after the loop exits.
+Ships use no model or weekly gauge. The `logs` and `checkout` paths can be relative to
+the runner's working directory. With incomplete settings the loop announces waiting
+ship work once until the reason changes.
 
 Each model or ship lane has a rolling hourly ceiling of six wasted starts by default. Set
 `ceiling` to a positive integer in the lane's table to override the default on the
@@ -203,7 +209,7 @@ For `codex`, use the weekly `resetsAt` from `codexbar` as `until`. The reported 
 within one hour of `until`. The earlier time ends the authorization, even during a pass.
 If the gauge supplies no reset, Codex stays held at the ceiling.
 
-With `[repositories]`, the worker claims without a base commit, then clones the origin
+With `[repositories]`, a model worker claims without a base commit, then clones the origin
 mapped to the claim's target repository. It uses the lane's origin if the repository is
 unmapped or the claim has no target. If a preflight is claimed before cloning and has no
 target base, its verdict names the selected origin's main tip. If the API refuses the claim

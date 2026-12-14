@@ -13,7 +13,7 @@ mod wait;
 
 pub(crate) use repeat::{WorkerPlan, manual, read_lanes, usage};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -86,7 +86,7 @@ pub struct RunArgs {
     ///
     /// Set `spend_limit_usd` under `[run]` to hold all starts at that amount until `cm spend reset`.
     ///
-    /// Set checkout and logs under [lanes.ship] to launch the ship script independently.
+    /// Set logs under [lanes.ship] and supply [repositories] or a single ship checkout.
     ///
     /// To allow starts past the Codex weekly ceiling until reset, set
     /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
@@ -715,7 +715,7 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
     claim_ship(
         ctx,
         epoch,
-        dir,
+        ship::Source::Checkout(dir),
         launch,
         ShipStart::Once { start, started_at },
     )
@@ -729,8 +729,14 @@ pub(crate) struct ShipWorker {
     launch: Id,
     #[arg(long)]
     card: Id,
-    #[arg(long)]
-    checkout: PathBuf,
+    #[arg(
+        long,
+        required_unless_present = "repositories",
+        conflicts_with = "repositories"
+    )]
+    checkout: Option<PathBuf>,
+    #[arg(long, value_parser = |arg: &str| serde_json::from_str::<BTreeMap<String, String>>(arg))]
+    repositories: Option<BTreeMap<String, String>>,
     #[arg(long)]
     setup_status: PathBuf,
 }
@@ -742,10 +748,17 @@ impl ShipWorker {
                 "ship-worker requires a matching loop launch".into(),
             ));
         }
+        let source = match (&self.repositories, &self.checkout) {
+            (Some(origins), _) => ship::Source::Repositories(origins),
+            (None, Some(dir)) => ship::Source::Checkout(dir),
+            (None, None) => {
+                return Err(Error::Input("missing ship checkout or repositories".into()));
+            }
+        };
         let worker = claim_ship(
             ctx,
             ctx.epoch()?,
-            &self.checkout,
+            source,
             self.launch,
             ShipStart::Loop {
                 card: self.card,
@@ -776,7 +789,7 @@ enum ShipStart<'a> {
 async fn claim_ship(
     ctx: &Ctx,
     epoch: &Id,
-    dir: &Path,
+    source: ship::Source<'_>,
     launch: Id,
     start: ShipStart<'_>,
 ) -> Result<(), Error> {
@@ -831,7 +844,7 @@ async fn claim_ship(
         claim: claimed.claim.clone(),
         launch: Some(launch),
     };
-    let end = ship::run(epoch, &held, &claimed, dir, status)
+    let end = ship::run(epoch, &held, &claimed, source, status)
         .await
         .unwrap_or_else(|error| End::Release(format!("the ship script failed: {error}")));
     let verdict = |verdict, findings, merge: Option<String>| {
