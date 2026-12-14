@@ -389,6 +389,33 @@ endpoint so managed settings can select a different collector. Neither harness
 inherits the runner's exporter settings, even when tracing is disabled or invalid.
 cm does not edit either harness's configuration.
 
+Company settings can send Claude Code's own telemetry elsewhere, and cm leaves that alone.
+To see a Claude worker's replies and tool calls in its card's trace anyway, set its
+harness in the runner's `settings.toml` to print its messages as they happen:
+
+```toml
+[harnesses]
+claude-print = ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose"]
+```
+
+Keep any other options you already pass. With tracing on, cm reads the stream as it
+arrives and sends these spans under `cm.worker`, with the same labels. With
+`--output-format json` it sends neither. The result, usage and cost are the same either way.
+
+- `cm.tool_call` runs from the call to its result, with `gen_ai.tool.name` and
+  `gen_ai.tool.call.id`. Its `cm.outcome` is `succeeded`, `tool_failed` (with error status)
+  or `no_result`. A call with no result ends when the command does.
+- `cm.model_reply` has `gen_ai.response.model` and the input, cache read and cache write
+  tokens. Its end is Claude's timestamp on the reply's last part. Its start is an estimate:
+  the end of what came before it, so retries and hooks in between count as the reply.
+  Output tokens are left out because Claude prints only the count from when the reply
+  began. The run's total is on `cm.worker`.
+
+A subagent's spans carry the ID of the `Agent` call that started it in `cm.agent_call`. They
+overlap the worker's own spans, so leave them out when adding up its time. The spans never
+include prompts, tool input or tool output. The worker's log does hold them, because cm
+passes on everything the harness prints.
+
 When any `OTEL_*` variable is present, the runner turns off prompt logging and OTLP log
 export even if tracing is disabled or misconfigured. With none set, the harness arguments
 and environment stay unchanged. Packets go to the worker on standard input. Use the final

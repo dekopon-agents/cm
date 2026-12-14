@@ -233,6 +233,28 @@ struct Tracing {
     target: Target,
 }
 
+impl Tracing {
+    fn started(
+        &self,
+        name: &'static str,
+        launch: Launch<'_>,
+        began: SystemTime,
+        parent: &Context,
+    ) -> Context {
+        let span = self
+            .tracer
+            .span_builder(name)
+            .with_start_time(began)
+            .with_attributes(
+                launch
+                    .fields()
+                    .map(|(key, value)| KeyValue::new(key, value.to_owned())),
+            )
+            .start_with_context(&self.tracer, parent);
+        parent.with_span(span)
+    }
+}
+
 struct Export {
     runtime: tokio::runtime::Runtime,
     provider: SdkTracerProvider,
@@ -365,6 +387,14 @@ impl<'a> Launch<'a> {
         ]
         .into_iter()
         .filter_map(|(key, value)| value.map(|value| (key, value)))
+    }
+
+    /// Configured harnesses can be wrappers. For an explicit command without an account,
+    /// recognize only the harness executable itself.
+    pub fn claude(self, executable: Option<&str>) -> bool {
+        self.account
+            .or(executable)
+            .is_some_and(|name| name == "claude" || name.starts_with("claude:"))
     }
 
     fn resource_attributes(self) -> String {
@@ -551,6 +581,7 @@ pub enum Failure {
     Blocked,
     Preparation,
     Report,
+    Tool,
 }
 
 pub struct Span(Option<Context>);
@@ -573,19 +604,22 @@ impl Span {
                 }
                 _ => current.clone(),
             };
-            let span = tracing
-                .tracer
-                .span_builder(name)
-                .with_start_time(began)
-                .with_attributes(
-                    launch
-                        .fields()
-                        .map(|(key, value)| KeyValue::new(key, value.to_owned())),
-                )
-                .start_with_context(&tracing.tracer, &parent);
-            Some(parent.with_span(span))
+            Some(tracing.started(name, launch, began, &parent))
         });
         Self(span)
+    }
+
+    /// Whether this span goes anywhere.
+    pub fn on(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// A span under this one, for a caller outside its scope.
+    pub fn child(&self, name: &'static str, launch: Launch<'_>, began: SystemTime) -> Self {
+        Self(self.0.as_ref().and_then(|parent| {
+            let tracing = parent.get::<Tracing>()?;
+            Some(tracing.started(name, launch, began, parent))
+        }))
     }
 
     pub fn text(&self, key: &'static str, value: &str) {
@@ -609,6 +643,7 @@ impl Span {
             Failure::Blocked => "blocked",
             Failure::Preparation => "preparation_failed",
             Failure::Report => "report_failed",
+            Failure::Tool => "tool_failed",
         };
         if let Some(context) = &self.0 {
             self.outcome(category);
@@ -623,7 +658,7 @@ impl Span {
         self.text("cm.outcome", outcome);
     }
 
-    fn end_at(mut self, time: SystemTime) {
+    pub fn end_at(mut self, time: SystemTime) {
         if let Some(context) = self.0.take() {
             context.span().end_with_timestamp(time);
         }
@@ -652,20 +687,29 @@ impl Span {
     }
 
     pub fn usage(&self, usage: &Usage, cache_write: u64) {
-        if let Some(context) = &self.0 {
-            for (key, count) in [
-                ("gen_ai.usage.input_tokens", usage.input_tokens),
-                (
-                    "gen_ai.usage.cache_read.input_tokens",
-                    usage.cached_input_tokens,
-                ),
-                ("gen_ai.usage.cache_creation.input_tokens", cache_write),
-                ("gen_ai.usage.output_tokens", usage.output_tokens),
-            ] {
-                if let Ok(count) = i64::try_from(count) {
-                    context.span().set_attribute(KeyValue::new(key, count));
-                }
-            }
+        self.input(usage, cache_write);
+        self.count("gen_ai.usage.output_tokens", usage.output_tokens);
+    }
+
+    /// What went in, for a reply whose output is not known.
+    pub fn input(&self, usage: &Usage, cache_write: u64) {
+        for (key, count) in [
+            ("gen_ai.usage.input_tokens", usage.input_tokens),
+            (
+                "gen_ai.usage.cache_read.input_tokens",
+                usage.cached_input_tokens,
+            ),
+            ("gen_ai.usage.cache_creation.input_tokens", cache_write),
+        ] {
+            self.count(key, count);
+        }
+    }
+
+    fn count(&self, key: &'static str, count: u64) {
+        if let Some(context) = &self.0
+            && let Ok(count) = i64::try_from(count)
+        {
+            context.span().set_attribute(KeyValue::new(key, count));
         }
     }
 
@@ -708,11 +752,8 @@ impl Span {
             .env("OTEL_LOG_TOOL_CONTENT", "0")
             .env("OTEL_LOG_RAW_API_BODIES", "0")
             .env("ENABLE_BETA_TRACING_DETAILED", "0");
-        // Configured harnesses can be wrappers. For an explicit command
-        // without an account, recognize only the harness executable itself.
-        let harness = launch.account.or(executable);
-        let codex = harness == Some("codex");
-        let claude = harness.is_some_and(|name| name == "claude" || name.starts_with("claude:"));
+        let codex = launch.account.or(executable) == Some("codex");
+        let claude = launch.claude(executable);
         // Codex accepts options even after the stdin prompt (`-`). Read and
         // override the same options, leaving everything after `--` untouched.
         let (options, prompt) = args.split_at(

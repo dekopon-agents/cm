@@ -1,0 +1,282 @@
+//! Claude's `stream-json` output, recorded from `claude` 2.1.346 and scrubbed, read into spans.
+
+use super::*;
+use common::telemetry::{attribute, child_of, collector, named, spans};
+
+const TWO_CALLS: &str = include_str!("claude/two-calls.jsonl");
+const SUBAGENT: &str = include_str!("claude/subagent.jsonl");
+const TRACES: &str = "/v1/traces";
+/// Every recorded command, description and answer has one of these.
+const PRIVATE: [&str; 4] = ["echo", "no-such-file", "\"done\"", "scrubbed"];
+
+struct Ran {
+    spans: Vec<Value>,
+    /// The path and body of the one report, with the ids that differ by run left out.
+    report: (String, Value),
+    spend: Value,
+    stdout: String,
+    stderr: String,
+}
+
+/// `cm work` with a Claude harness that prints `output`, then runs `end`.
+fn work(output: &str, end: &str, traced: bool) -> Ran {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "demo")]);
+    fs::write(rig.path("output"), output).unwrap();
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            "cat > /dev/null\ncat '{}'\n{end}",
+            rig.path("output").display()
+        ),
+    );
+    let api = rig.basic(Vec::new()).serve();
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    if traced {
+        command
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json");
+    }
+    let out = command
+        .args(["work", "--lane", "review", "--launch", "manual"])
+        .args(["--card", "work", "--lanes", "lanes.toml"])
+        .args(["--settings", "settings.toml"])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    let sent = api.requests();
+    let report = sent
+        .iter()
+        .filter(|request| request.path.ends_with("/asks") || request.path.ends_with("/release"))
+        .collect::<Vec<_>>();
+    assert_eq!(report.len(), 1, "{stderr}");
+    let line = fs::read_to_string(rig.path("state/cm/spend.jsonl")).unwrap();
+    let mut spend: Value = serde_json::from_str(&line).unwrap();
+    assert!(spend.as_object_mut().unwrap().remove("ended_at").is_some());
+    for request in otlp.requests() {
+        let body = String::from_utf8(request.body).unwrap();
+        for words in PRIVATE {
+            assert!(!body.contains(words), "{words} in {body}");
+        }
+    }
+    Ran {
+        spans: spans(&otlp, TRACES, "command"),
+        report: (report[0].path.clone(), report[0].json()),
+        spend,
+        stdout,
+        stderr,
+    }
+}
+
+const ASKS: &str = r#"printf '{"ask":"a question"}' > .cm/result.json"#;
+
+/// Milliseconds after the recordings' shared minute, 2026-12-14T21:36Z.
+fn at(span: &Value, key: &str) -> u64 {
+    let nanos: u64 = span[key].as_str().unwrap().parse().unwrap();
+    assert_eq!(nanos % 1_000_000, 0);
+    nanos / 1_000_000 - 1_797_284_160_000
+}
+
+/// The spans of one name by start: start, end and the named attribute.
+fn timeline<'a>(all: &'a [Value], name: &str, key: &str) -> Vec<(u64, u64, &'a str)> {
+    let worker = named(all, "cm.worker");
+    let mut found = Vec::new();
+    for span in all.iter().filter(|span| span["name"] == name) {
+        child_of(span, worker);
+        for label in [
+            "cm.epoch",
+            "cm.card",
+            "cm.work_card",
+            "cm.launch_id",
+            "cm.lane",
+            "cm.account",
+        ] {
+            assert!(!attribute(worker, label).is_null(), "{label}");
+            assert_eq!(attribute(span, label), attribute(worker, label), "{label}");
+        }
+        found.push((
+            at(span, "startTimeUnixNano"),
+            at(span, "endTimeUnixNano"),
+            attribute(span, key)["stringValue"].as_str().unwrap_or(""),
+        ));
+    }
+    found.sort_unstable();
+    found
+}
+
+#[test]
+fn a_recorded_stream_gives_its_spans_and_the_json_forms_report_and_spend() {
+    let stream = work(TWO_CALLS, ASKS, true);
+    let json = work(TWO_CALLS.lines().last().unwrap(), ASKS, true);
+    assert_eq!(stream.report, json.report);
+    assert_eq!(stream.spend, json.spend);
+    assert_eq!(stream.spend["cost_usd"], 0.0060512000000000005);
+    assert_eq!(stream.spend["usage"]["output_tokens"], 158);
+    assert!(stream.stdout.contains(TWO_CALLS));
+
+    let all = &stream.spans;
+    assert_eq!(
+        timeline(all, "cm.tool_call", "cm.outcome"),
+        [(6353, 7420, "succeeded"), (8263, 8616, "tool_failed")]
+    );
+    assert_eq!(
+        timeline(all, "cm.tool_call", "gen_ai.tool.name"),
+        [(6353, 7420, "Bash"), (8263, 8616, "Bash")]
+    );
+    for span in all.iter().filter(|span| span["name"] == "cm.tool_call") {
+        let failed = attribute(span, "cm.outcome")["stringValue"] == "tool_failed";
+        assert_eq!(span["status"]["code"] == 2, failed, "{span:#?}");
+        assert_eq!(!attribute(span, "error.type").is_null(), failed);
+    }
+    let model = "claude-haiku-5-5";
+    let replies = timeline(all, "cm.model_reply", "gen_ai.response.model");
+    assert_eq!(
+        replies,
+        [
+            (5549, 6353, model),
+            (7420, 8263, model),
+            (8616, 9234, model)
+        ]
+    );
+    let first = all
+        .iter()
+        .find(|span| span["name"] == "cm.model_reply" && at(span, "endTimeUnixNano") == 6353)
+        .unwrap();
+    for (key, count) in [
+        ("gen_ai.usage.input_tokens", "37326"),
+        ("gen_ai.usage.cache_read.input_tokens", "12048"),
+        ("gen_ai.usage.cache_creation.input_tokens", "25276"),
+    ] {
+        assert_eq!(attribute(first, key)["intValue"], count, "{key}");
+    }
+    assert!(attribute(first, "gen_ai.usage.output_tokens").is_null());
+
+    for name in ["cm.tool_call", "cm.model_reply"] {
+        assert!(json.spans.iter().all(|span| span["name"] != name));
+    }
+}
+
+#[test]
+fn parallel_calls_and_a_subagent_keep_their_own_times() {
+    let ran = work(SUBAGENT, ASKS, true);
+    // The first reply came as three lines with one id.
+    assert_eq!(
+        timeline(&ran.spans, "cm.model_reply", "cm.agent_call"),
+        [
+            (11978, 13756, ""),
+            (16768, 17887, ""),
+            (18168, 19452, "toolu_3"),
+            (19632, 20430, "toolu_3"),
+            (20796, 23402, ""),
+        ]
+    );
+    assert_eq!(
+        timeline(&ran.spans, "cm.tool_call", "gen_ai.tool.call.id"),
+        [
+            (13562, 15763, "toolu_1"),
+            (13756, 16768, "toolu_2"),
+            (17887, 20796, "toolu_3"),
+            (19452, 19632, "toolu_4"),
+            (20430, 20787, "toolu_5"),
+        ]
+    );
+}
+
+#[test]
+fn a_result_before_the_replys_last_line_does_not_split_the_reply() {
+    let mut lines: Vec<_> = SUBAGENT.lines().collect();
+    let result = lines.remove(7);
+    assert!(result.contains("toolu_1") && result.contains("15.763"));
+    let early = result.replace("15.763", "13.600");
+    lines.insert(5, &early);
+    let ran = work(&lines.join("\n"), ASKS, true);
+    assert_eq!(
+        timeline(&ran.spans, "cm.model_reply", "cm.agent_call")[..2],
+        [(11978, 13756, ""), (16768, 17887, "")]
+    );
+}
+
+#[test]
+fn a_cut_off_stream_reports_like_a_worker_that_left_no_result() {
+    // It ends inside the line with the second call's result.
+    let end = TWO_CALLS.find("Exit code 1").unwrap();
+    let stream = work(&TWO_CALLS[..end], "exit 1", true);
+    let silent = work("", "exit 1", true);
+    assert!(stream.report.0.ends_with("/release"));
+    assert_eq!(stream.report, silent.report);
+    assert_eq!(stream.spend, silent.spend);
+    assert!(stream.spend["usage"].is_null());
+    let worker = named(&stream.spans, "cm.worker");
+    assert_eq!(
+        attribute(worker, "cm.outcome")["stringValue"],
+        "worker_failed"
+    );
+    let calls: Vec<_> = (stream.spans.iter())
+        .filter(|span| span["name"] == "cm.tool_call")
+        .collect();
+    assert_eq!(calls.len(), 2);
+    let open = calls
+        .iter()
+        .find(|span| attribute(span, "cm.outcome")["stringValue"] == "no_result")
+        .unwrap();
+    assert_eq!(at(open, "startTimeUnixNano"), 8263);
+    let time = |span: &Value, key: &str| -> u64 { span[key].as_str().unwrap().parse().unwrap() };
+    let ended = time(open, "endTimeUnixNano");
+    assert!(time(worker, "startTimeUnixNano") <= ended);
+    assert!(ended <= time(worker, "endTimeUnixNano"));
+    assert_eq!(
+        timeline(
+            &stream
+                .spans
+                .iter()
+                .filter(|span| span["name"] != "cm.tool_call")
+                .cloned()
+                .collect::<Vec<_>>(),
+            "cm.model_reply",
+            "cm.agent_call"
+        ),
+        [(5549, 6353, ""), (7420, 8263, "")]
+    );
+}
+
+#[test]
+fn unreadable_lines_cost_only_their_own_spans() {
+    let mut lines: Vec<_> = TWO_CALLS.lines().collect();
+    let odd = [
+        "not json",
+        "",
+        "[]",
+        r#"{"type":"assistant","message":"text"}"#,
+        r#"{"type":"user","timestamp":"soon","message":{"content":[]}}"#,
+        r#"{"type":"user","timestamp":"2026-12-14T21:36:07.420Z","message":{"content":"text"}}"#,
+        r#"{"type":"user","timestamp":"2026-12-14T21:36:07.420Z","message":{"content":[{"type":"tool_result","tool_use_id":"unknown"}]}}"#,
+        r#"{"type":"new_kind","message":7}"#,
+    ];
+    lines.splice(4..4, odd);
+    let odd = work(&lines.join("\n"), ASKS, true);
+    let plain = work(TWO_CALLS, ASKS, true);
+    assert_eq!(odd.report, plain.report);
+    assert_eq!(odd.spend, plain.spend);
+    for name in ["cm.tool_call", "cm.model_reply"] {
+        assert_eq!(
+            timeline(&odd.spans, name, "cm.outcome"),
+            timeline(&plain.spans, name, "cm.outcome")
+        );
+    }
+    let warning = "is left out of the trace";
+    assert_eq!(odd.stderr.matches(warning).count(), 1, "{}", odd.stderr);
+    assert!(!plain.stderr.contains(warning), "{}", plain.stderr);
+}
+
+#[test]
+fn a_stream_without_tracing_reports_the_same() {
+    let on = work(TWO_CALLS, ASKS, true);
+    let off = work(TWO_CALLS, ASKS, false);
+    assert!(off.spans.is_empty());
+    assert_eq!(on.report, off.report);
+    assert_eq!(on.spend, off.spend);
+    assert_eq!(on.stdout, off.stdout);
+}
