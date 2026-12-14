@@ -141,7 +141,7 @@ pub(super) async fn run(
             began: pass_time,
             every,
         };
-        super::pass(ctx, epoch, Mode::Loop(pass)).await?;
+        telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
         setups.print_holds(&mut setup_holds);
         drop(timer);
         let stopped = match &mut reload {
@@ -606,7 +606,7 @@ impl Pass<'_> {
                     break;
                 }
                 let mut pushed_through = None;
-                let began = SystemTime::now();
+                let trace = telemetry::Reserved::new();
                 let start = tracing::info_span!("start", lane, card, %launch, account = account_name.as_deref());
                 let started = async {
                     let authorize = || {
@@ -630,8 +630,11 @@ impl Pass<'_> {
                     };
                     let mut reserved_at = None;
                     let reserve = |at| reserved_at = Some(at);
-                    let confirmed =
-                        confirm_start(epoch, lane, &launch, reserve, authorize, &start).await;
+                    let confirmed = trace
+                        .scope(confirm_start(
+                            epoch, lane, &launch, reserve, authorize, &start,
+                        ))
+                        .await;
                     if let Some(at) = reserved_at {
                         plan.budget.reserve(at);
                         self.targets.remember(&launch, lane, card, at);
@@ -643,7 +646,7 @@ impl Pass<'_> {
                     self.targets.confirm(&launch);
                     in_flight.insert(card);
                     self.history.confirm(lane, &launch, ready.logs(), card);
-                    let _timing = telemetry::Start::finished(began).attach();
+                    let _timing = telemetry::Start::finished(&trace).attach();
                     launch_worker(
                         ctx,
                         epoch,

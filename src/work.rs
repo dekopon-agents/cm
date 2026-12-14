@@ -19,7 +19,7 @@ use crate::id::{Id, same};
 use crate::plan::{Remedy, call, with};
 use crate::run::{self, WorkerPlan};
 use crate::setup::{self, Outcome as Setup, Stage};
-use crate::telemetry::{self, Failure, Span};
+use crate::telemetry::{self, Failure, Reserved, Span};
 use crate::worktree::{self, Checkout, ClaimFile, Place};
 use types::{CardKind, RecipeKind};
 
@@ -274,6 +274,9 @@ struct Unsent {
     launch: Id,
     card: String,
     report: Report,
+    /// The trace the report was first sent in, which every later send continues.
+    #[serde(default, skip_serializing_if = "telemetry::Carrier::is_empty")]
+    trace: telemetry::Carrier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,9 +352,9 @@ async fn answered(
     signer: Signer,
     report: &Report,
     launch: telemetry::Launch<'_>,
+    trace: &Reserved,
 ) -> Result<types::Written, Error> {
-    let began = std::time::SystemTime::now();
-    let result = send_report(held, signer, report).await;
+    let result = trace.scope(send_report(held, signer, report)).await;
     let card = launch.card.or(match &result {
         Ok(written) => match &written.receipt {
             types::Receipt::Released(receipt) => Some(receipt.card.as_str()),
@@ -363,13 +366,13 @@ async fn answered(
         Err(Error::Refused(types::Problem::ClaimClosed(closed))) => Some(closed.card.as_str()),
         Err(_) => None,
     });
-    report.trace(telemetry::Launch { card, ..launch }, began, result.is_ok());
+    report.trace(trace, telemetry::Launch { card, ..launch }, result.is_ok());
     result
 }
 
 impl Report {
-    fn trace(&self, launch: telemetry::Launch<'_>, began: std::time::SystemTime, success: bool) {
-        let span = |name| Span::at(name, launch, began);
+    fn trace(&self, reserved: &Reserved, launch: telemetry::Launch<'_>, success: bool) {
+        let span = |name| reserved.span(name, launch);
         let trace = match self {
             Self::SubmitResult { body, .. } => match body {
                 types::ResultBody::VerdictBody(body) => {
@@ -380,13 +383,12 @@ impl Report {
                 types::ResultBody::Submission(body) => {
                     // Even a hand submission with no saved launch record
                     // identifies its piece as work.
-                    let trace = Span::at(
+                    let trace = reserved.span(
                         "cm.submit",
                         telemetry::Launch {
                             card_kind: launch.card_kind.or(Some(CardKind::Work)),
                             ..launch
                         },
-                        began,
                     );
                     trace.revision(&body.revision);
                     trace
@@ -474,7 +476,7 @@ pub(crate) async fn deliver_ship(
         card: Some(card),
         ..held.launch(None)
     };
-    answered(held, Signer::Lane, &report, launch).await
+    answered(held, Signer::Lane, &report, launch, &Reserved::new()).await
 }
 
 /// [`deliver`], keeping the report on each failure `kept` names. In a worktree, a report that
@@ -487,7 +489,8 @@ async fn delivered(
 ) -> Result<types::Written, Error> {
     let Held::Worktree { dir, file } = held else {
         let account = telemetry::account();
-        return answered(held, signer, &report, held.launch(account.as_deref())).await;
+        let launch = held.launch(account.as_deref());
+        return answered(held, signer, &report, launch, &Reserved::new()).await;
     };
     worktree::reap(dir, file, crate::tokens::now);
     let site = ReportSite {
@@ -517,7 +520,8 @@ async fn delivered_in(
         card: Some(site.card),
         ..held.launch(account.as_deref())
     };
-    let error = match answered(held, signer, &report, launch).await {
+    let trace = Reserved::new();
+    let error = match answered(held, signer, &report, launch, &trace).await {
         Err(error) => error,
         answer => return answer,
     };
@@ -537,6 +541,7 @@ async fn delivered_in(
         launch: site.launch.clone(),
         card: site.card.to_owned(),
         report,
+        trace: trace.carrier(),
         card_kind: launch.card_kind,
         account,
     };
@@ -819,7 +824,7 @@ struct ClaimRequest<'a> {
     launch: &'a Id,
     card: Option<&'a Id>,
     account: Option<&'a str>,
-    start: Option<telemetry::Start>,
+    trace: telemetry::Claim,
     resume: Option<&'a WorkerPlan>,
     status: Option<&'a Path>,
     marker: Option<PathBuf>,
@@ -851,29 +856,30 @@ impl ClaimRequest<'_> {
             card: self.card.map(Id::to_string),
             launch: self.launch.to_string(),
         };
-        let began = std::time::SystemTime::now();
         // A recorded launch has no start request. Authorize only its first claim
         // send, after client setup, even if the reply is lost.
         let mut gate = self.resume.take().and_then(WorkerPlan::start_gate);
         let (epoch, lane) = (self.epoch, self.lane);
-        let reply = api::patiently(|| {
-            let work = with(epoch, lane.as_str())?;
-            let body = &body;
-            let gate = gate.take();
-            Ok(async move {
-                let announce = match gate {
-                    Some(gate) => gate.authorize(lane)?,
-                    None => None,
-                };
-                let reply = call!(work, claim, epoch.as_str(), lane.as_str(), body);
-                if let Some(announce) = announce {
-                    announce();
-                }
-                reply
-            })
-        })
-        .await;
-        telemetry::claim(
+        let reply = self
+            .trace
+            .scope(api::patiently(|| {
+                let work = with(epoch, lane.as_str())?;
+                let body = &body;
+                let gate = gate.take();
+                Ok(async move {
+                    let announce = match gate {
+                        Some(gate) => gate.authorize(lane)?,
+                        None => None,
+                    };
+                    let reply = call!(work, claim, epoch.as_str(), lane.as_str(), body);
+                    if let Some(announce) = announce {
+                        announce();
+                    }
+                    reply
+                })
+            }))
+            .await;
+        self.trace.answered(
             telemetry::Launch {
                 epoch: epoch.as_str(),
                 id: Some(self.launch.as_str()),
@@ -883,8 +889,6 @@ impl ClaimRequest<'_> {
                 account: self.account,
             },
             body.card.as_deref(),
-            self.start,
-            began,
             &reply,
         );
         let reply = match reply {
@@ -1128,8 +1132,8 @@ async fn take(
     let mut tip = if manual { None } else { main_tip()? };
     let account = telemetry::account();
     let start = if let Launch::New(_) = launch {
-        let began = std::time::SystemTime::now();
-        if let Err(error) = launch.record(epoch, &args.lane, mode).await {
+        let trace = Reserved::new();
+        if let Err(error) = trace.scope(launch.record(epoch, &args.lane, mode)).await {
             if let Error::WorkerStartHeld { .. } = error
                 && let Some(clone) = fresh
             {
@@ -1137,7 +1141,7 @@ async fn take(
             }
             return Err(error);
         }
-        Some(telemetry::Start::finished(began))
+        Some(telemetry::Start::finished(&trace))
     } else if matches!(mode, Take::LoopWorker) {
         telemetry::Start::inherited()
     } else {
@@ -1154,7 +1158,7 @@ async fn take(
     };
     let launch = launch.id();
     let mut request = ClaimRequest {
-        start,
+        trace: telemetry::Claim::new(start),
         resume,
         status,
         marker: None,
@@ -2667,7 +2671,10 @@ async fn resend(ctx: &Ctx, dir: &Path) -> Result<(), Error> {
         card: Some(&kept.card),
         ..held.launch(kept.account.as_deref())
     };
-    let answer = answered(&held, kept.signer, &kept.report, launch).await;
+    let answer = kept
+        .trace
+        .scope(async { answered(&held, kept.signer, &kept.report, launch, &Reserved::new()).await })
+        .await;
     if answer.is_err() {
         left(&kept.card, &kept.report);
     }

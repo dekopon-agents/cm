@@ -364,6 +364,13 @@ input, cache reads, cache writes and output, and `cm.cost_usd` uses the same cos
 or `cm.release`. Submissions include `cm.commit` and, for pull requests, `cm.pull`.
 A saved report keeps the original worker account for `cm work --resend`.
 
+Every request to the cm API from a traced command carries the `traceparent` of the span it
+was made in, and its `tracestate` if it has one. Retries repeat the same header, and
+`cm work --resend` continues the trace its report was first sent in. Requests outside any
+span, such as an idle pass's reads, carry the inherited trace or else an ID that cm does not
+export, new for each pass. No other service gets these headers. While tracing is on, cm does
+not follow a redirect from the API to another origin and reports its status as the error.
+
 For a traced `cm claim`, cm saves the launch ID and card kind under the epoch's local
 state directory in `trace-launches`, keyed by a hash of the API address, lane and claim ID.
 Hand reports recover them across processes and retries and get the card from the receipt or a

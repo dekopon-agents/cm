@@ -682,18 +682,19 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
     };
-    let began = SystemTime::now();
-    api::patiently(|| {
-        let (run, epoch, body) = (with(epoch, "run")?, epoch.clone(), body.clone());
-        Ok(async move { call!(run, record_start, epoch.as_str(), SHIP, &body) })
-    })
-    .await?;
+    let start = telemetry::Reserved::new();
+    start
+        .scope(api::patiently(|| {
+            let (run, epoch, body) = (with(epoch, "run")?, epoch.clone(), body.clone());
+            Ok(async move { call!(run, record_start, epoch.as_str(), SHIP, &body) })
+        }))
+        .await?;
     claim_ship(
         ctx,
         epoch,
         ship::Source::Checkout(dir),
         launch,
-        ShipStart::Once(Start::finished(began)),
+        ShipStart::Once(Start::finished(&start)),
     )
     .await
 }
@@ -769,17 +770,18 @@ async fn claim_ship(
         },
         launch: launch.to_string(),
     };
-    let began = SystemTime::now();
-    let reply = api::patiently(|| {
-        let (ship, epoch, body) = (with(epoch, SHIP)?, epoch.clone(), body.clone());
-        Ok(async move { call!(ship, claim, epoch.as_str(), SHIP, &body) })
-    })
-    .await;
     let (start, status) = match start {
         ShipStart::Once(start) => (Some(start), None),
         ShipStart::Loop { status, .. } => (Start::inherited(), Some(status)),
     };
-    telemetry::claim(
+    let trace = telemetry::Claim::new(start);
+    let reply = trace
+        .scope(api::patiently(|| {
+            let (ship, epoch, body) = (with(epoch, SHIP)?, epoch.clone(), body.clone());
+            Ok(async move { call!(ship, claim, epoch.as_str(), SHIP, &body) })
+        }))
+        .await;
+    trace.answered(
         Launch {
             epoch: epoch.as_str(),
             id: Some(launch.as_str()),
@@ -789,8 +791,6 @@ async fn claim_ship(
             account: None,
         },
         body.card.as_deref(),
-        start,
-        began,
         &reply,
     );
     let claimed = match reply {

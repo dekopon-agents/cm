@@ -739,7 +739,7 @@ fn a_claim_that_is_not_a_ship_gates_is_given_back() {
 
 #[test]
 fn a_once_pass_exports_its_start_claim_and_terminal_report() {
-    use common::telemetry::{attribute, child_of, collector, named, spans};
+    use common::telemetry::{attribute, child_of, collector, named, sent_in, spans};
 
     const SENTINEL: &str = "private ship claim text";
     for release in [true, false] {
@@ -773,6 +773,15 @@ fn a_once_pass_exports_its_start_claim_and_terminal_report() {
         assert_eq!(all.len(), 3, "{all:#?}");
         let start = named(&all, "cm.start");
         let terminal = if release { "cm.release" } else { "cm.verdict" };
+        for (route, name) in [
+            ("/lanes/ship/starts".to_owned(), "cm.start"),
+            ("/lanes/ship/claims".to_owned(), "cm.claim"),
+            (format!("/claims/claim-1/{report}"), terminal),
+        ] {
+            let sent = api.requests();
+            let request = sent.iter().find(|r| r.path.ends_with(&route)).unwrap();
+            sent_in(request, named(&all, name));
+        }
         for name in ["cm.start", "cm.claim", terminal] {
             let span = named(&all, name);
             if name != "cm.start" {
