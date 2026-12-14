@@ -280,3 +280,49 @@ fn a_stream_without_tracing_reports_the_same() {
     assert_eq!(on.spend, off.spend);
     assert_eq!(on.stdout, off.stdout);
 }
+
+const SESSION: &str = "00000000-0000-4000-8000-000000000001";
+
+/// The recordings are scrubbed of the session that Claude puts on every message.
+fn in_session(output: &str) -> String {
+    let start = format!(r#"{{"session_id":"{SESSION}","#);
+    let lines = output.lines().map(|line| line.replacen('{', &start, 1));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fn assert_session(ran: &Ran, id: Option<&str>) {
+    assert_eq!(ran.spend.get("session_id"), Some(&json!(id)));
+    let span = attribute(named(&ran.spans, "cm.worker"), "cm.session_id");
+    assert_eq!(span["stringValue"].as_str(), id);
+}
+
+#[test]
+fn both_output_forms_name_the_session_on_the_spend_line_and_span() {
+    let result = TWO_CALLS.lines().last().unwrap();
+    for output in [TWO_CALLS, SUBAGENT, result] {
+        let ran = work(&in_session(output), ASKS, true);
+        assert_session(&ran, Some(SESSION));
+        assert!(ran.spend["cost_usd"].is_number());
+    }
+}
+
+#[test]
+fn a_run_stopped_before_its_result_keeps_the_session_it_had_named() {
+    let init = in_session(TWO_CALLS.lines().next().unwrap());
+    let ran = work(&format!("{init}\n{{\"type\":\"assis"), "kill -9 $$", true);
+    assert_session(&ran, Some(SESSION));
+    assert!(ran.spend["usage"].is_null());
+    // The `json` form prints nothing until its result.
+    assert_session(&work("", "kill -9 $$", true), None);
+}
+
+#[test]
+fn an_unusable_session_leaves_the_usage_and_cost() {
+    let result = TWO_CALLS.lines().last().unwrap();
+    for id in ["null", "7", "[]"] {
+        let line = result.replacen('{', &format!(r#"{{"session_id":{id},"#), 1);
+        let ran = work(&line, ASKS, true);
+        assert_session(&ran, None);
+        assert_eq!(ran.spend["cost_usd"], 0.0060512000000000005);
+    }
+}

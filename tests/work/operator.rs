@@ -2697,6 +2697,48 @@ fn spend_totals_claude_cached_codex_and_unpriced_runs() {
 }
 
 #[test]
+fn a_claude_session_joins_lines_written_before_it_was_kept() {
+    const SESSION: &str = "00000000-0000-4000-8000-000000000001";
+    let op = Operator::new(false, FILES);
+    let profile = op.claude();
+    op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+    let history = op.tokens.join("state/cm/spend.jsonl");
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    let old = r#"{"epoch":"demo","card":"card-1","lane":"lane-a","launch":"old","harness":"claude-print","model":"test-model","effort":"low","ended_at":42,"usage":{"input_tokens":1,"cached_input_tokens":3,"cache_write_input_tokens":5,"output_tokens":4},"cost_usd":0.5}"#;
+    std::fs::write(&history, format!("{old}\n")).unwrap();
+    let mut result: Value = serde_json::from_str(CLAUDE).unwrap();
+    result["session_id"] = json!(SESSION);
+    result["total_cost_usd"] = json!(0.25);
+    tool(
+        &op.path("bin"),
+        "harness",
+        &format!("echo '{result}'\n{ASK}"),
+    );
+    let api = work_api(op.claim());
+    let out = op
+        .work(&api)
+        .args(["--launch", "new", "--worktree"])
+        .arg(&op.work)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let [_, new]: [Value; 2] = records(&op.tokens).try_into().unwrap();
+    assert_eq!(new["session_id"], SESSION);
+    assert_eq!(new["cost_usd"], 0.25);
+    let out = Command::new(env!("CARGO_BIN_EXE_cm"))
+        .env("XDG_STATE_HOME", op.tokens.join("state"))
+        .args(["spend", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["total"],
+        json!({"cost_usd": 0.75, "runs": 2, "unknown": 0})
+    );
+}
+
+#[test]
 fn spend_rejects_all_negative_and_nonfinite_rates_before_starting() {
     let op = Operator::new(false, FILES);
     op.settings_prefix(
@@ -2730,7 +2772,7 @@ fn spend_never_borrows_the_kit_for_a_handwritten_command() {
     let [record]: [Value; 1] = records(&op.tokens).try_into().unwrap();
     assert_eq!(record["usage"]["input_tokens"], 1_000_000);
     assert_eq!(record["harness"], "sh");
-    for field in ["model", "effort", "cost_usd"] {
+    for field in ["model", "effort", "session_id", "cost_usd"] {
         assert_eq!(record.get(field), Some(&Value::Null), "{field}: {record}");
     }
 }

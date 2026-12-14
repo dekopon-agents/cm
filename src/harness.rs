@@ -35,6 +35,8 @@ const LINE: usize = 16 * 1024 * 1024;
 pub struct Run {
     pub status: Ran,
     pub meter: Option<Meter>,
+    /// The last `session_id` it printed, which Claude puts on every message.
+    pub session_id: Option<String>,
     last_line: Vec<u8>,
 }
 
@@ -74,7 +76,8 @@ impl Run {
 /// a person's lane) or on cancellation the group gets TERM and a grace period before KILL.
 /// On normal exit, remaining group members are killed. Returns how it ended and step 6's
 /// usage: the last line it printed with counts from Codex or Claude's JSON output
-/// before the cutoff, or before normal completion on an uncut run.
+/// before the cutoff, or before normal completion on an uncut run. Claude's session is read
+/// from the same lines.
 pub fn ran(
     dir: &Path,
     command: &[String],
@@ -141,9 +144,13 @@ pub fn ran(
     });
     let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
+    let mut session_id = None;
     let mut read = |line: &[u8]| {
         if let Some(stream) = &mut stream {
             stream.read(line);
+        }
+        if let Some(id) = session(line) {
+            session_id = Some(id);
         }
         usage(line)
     };
@@ -188,6 +195,7 @@ pub fn ran(
     Ok(Run {
         status: ran,
         meter: last,
+        session_id,
         last_line: line,
     })
 }
@@ -223,25 +231,38 @@ fn usage(line: &[u8]) -> Option<Meter> {
         total_cost_usd: Option<serde_json::Value>,
     }
 
-    fn counts<'de, T: Deserialize<'de>>(line: &'de str) -> serde_json::Result<Line<T>> {
-        let mut json = serde_json::Deserializer::from_str(line);
-        let result = object(&mut json)?;
-        json.end()?;
-        Ok(result)
-    }
-
     let line = std::str::from_utf8(line).ok()?;
-    if let Ok(line) = counts::<Counts>(line) {
+    if let Ok(line) = whole::<Line<Counts>>(line) {
         return Some(Meter::Codex(line.usage));
     }
     let Line {
         usage,
         total_cost_usd,
-    } = counts::<ClaudeCounts>(line).ok()?;
+    } = whole::<Line<ClaudeCounts>>(line).ok()?;
     let cost = total_cost_usd.and_then(|v| v.as_f64()).filter(|v| *v >= 0.);
     let meter = Meter::Claude(usage.into(), cost);
     meter.api()?;
     Some(meter)
+}
+
+/// Read apart from [`usage`], since Claude names the session from its first streamed message
+/// and a stopped run may never print its counts.
+fn session(line: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Line {
+        session_id: String,
+    }
+
+    let line = std::str::from_utf8(line).ok()?;
+    Some(whole::<Line>(line).ok()?.session_id)
+}
+
+/// A line that is one JSON object and nothing else.
+fn whole<'de, T: Deserialize<'de>>(line: &'de str) -> serde_json::Result<T> {
+    let mut json = serde_json::Deserializer::from_str(line);
+    let result = object(&mut json)?;
+    json.end()?;
+    Ok(result)
 }
 
 /// Require an object before decoding a struct. Serde also accepts positional arrays by
@@ -280,6 +301,7 @@ mod tests {
         let mut run = Run {
             status: Ran::Exited(ExitStatus::from_raw(0)),
             meter: None,
+            session_id: None,
             last_line: format!("{raw}\r\n").into_bytes(),
         };
         assert_eq!(run.codex_refusal(), Some(raw.as_str()));
