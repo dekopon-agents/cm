@@ -116,11 +116,12 @@ impl Relay {
         tracing: &Tracing,
         attributes: &str,
         input: Input,
+        service: &'static str,
     ) -> Result<Self, ConfigError> {
         // The harness blocks the command runtime in wait(). Serve on the
         // export runtime, whose reactor is alive throughout the launch.
         let _guard = tracing.runtime.enter();
-        let collector = Arc::new(Collector::new(&tracing.target, attributes)?);
+        let collector = Arc::new(Collector::new(&tracing.target, attributes, service)?);
         let socket =
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(ConfigError::Listener)?;
         socket
@@ -294,7 +295,7 @@ struct Collector {
 }
 
 impl Collector {
-    fn new(target: &Target, attributes: &str) -> Result<Self, ConfigError> {
+    fn new(target: &Target, attributes: &str, service: &'static str) -> Result<Self, ConfigError> {
         let destination = match target.transport {
             Transport::Grpc => {
                 let mut endpoint = Channel::builder(target.endpoint.clone()).timeout(timeout());
@@ -316,7 +317,7 @@ impl Collector {
             },
         };
         let headers = runner_headers()?;
-        let resource = runner_resource(attributes);
+        let resource = runner_resource(attributes, service);
         Ok(Self {
             destination,
             headers,
@@ -325,7 +326,7 @@ impl Collector {
     }
 
     fn sanitize(&self, batch: Batch) -> Option<Batch> {
-        let scope_spans: Vec<_> = batch
+        let mut scope_spans: Vec<_> = batch
             .resource_spans
             .into_iter()
             .flat_map(|r| r.scope_spans)
@@ -342,6 +343,18 @@ impl Collector {
             })
         {
             return None;
+        }
+        // Harnesses can omit or override labels, even within one batch.
+        // Replace only reserved keys and leave all other span data intact.
+        for span in scope_spans.iter_mut().flat_map(|scope| &mut scope.spans) {
+            span.attributes.retain(|field| !super::reserved(&field.key));
+            span.attributes.extend(
+                self.resource
+                    .attributes
+                    .iter()
+                    .filter(|field| super::reserved(&field.key) && field.key.starts_with("cm."))
+                    .cloned(),
+            );
         }
         Some(Batch {
             resource_spans: vec![ResourceSpans {
@@ -420,7 +433,7 @@ fn runner_headers() -> Result<HeaderMap, ConfigError> {
     Ok(headers)
 }
 
-fn runner_resource(attributes: &str) -> Resource {
+fn runner_resource(attributes: &str, service: &'static str) -> Resource {
     // Reconstruct from the runner's copy, never by filtering on keys
     // supplied by the worker (even a launch label can be overwritten).
     let fields = attributes.split(',').filter_map(|pair| {
@@ -433,7 +446,11 @@ fn runner_resource(attributes: &str) -> Resource {
         ))
     });
     Resource {
-        attributes: Attributes::from(fields).0,
+        attributes: Attributes::from(fields.chain([
+            KeyValue::new("service.name", service),
+            KeyValue::new("service.version", crate::CLI_VERSION),
+        ]))
+        .0,
         ..Resource::default()
     }
 }

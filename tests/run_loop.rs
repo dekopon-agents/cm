@@ -3098,7 +3098,13 @@ printf '{"ask":"normal exit"}' > .cm/result.json
         }
         service.answer(req)
     });
-    let runner = rig.run(&api, if restart { "60" } else { "1" });
+    use common::telemetry::{attribute, collector, spans};
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    command
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json");
+    let runner = rig.run_with(command, if restart { "60" } else { "1" });
     let mut events = Vec::new();
     let mut workers = BTreeMap::new();
     for claim in calls(&api, "/claims", 3) {
@@ -3163,7 +3169,15 @@ printf '{"ask":"normal exit"}' > .cm/result.json
         .collect();
     assert_eq!(reports.len(), 1);
     assert!(reports[0].path.ends_with("/claim-other/asks"));
+    let all = spans(&otlp, "/v1/traces", "Finished during grace");
     for name in ["build", "review"] {
+        let worker = all
+            .iter()
+            .find(|span| {
+                span["name"] == "cm.worker" && attribute(span, "cm.card")["stringValue"] == name
+            })
+            .unwrap();
+        assert_eq!(attribute(worker, "cm.outcome")["stringValue"], "cancelled");
         let tree = &workers[name].0;
         assert_eq!(fs::read_to_string(tree.join("source")).unwrap(), "saved\n");
         assert!(tree.join(".cm/result.json").exists());

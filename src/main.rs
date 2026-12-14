@@ -673,7 +673,9 @@ async fn execute(cli: Cli) -> ExitCode {
             | Command::Work(_)
             | Command::Claim(_)
             | Command::Answer(_)
-            | Command::Start { .. }
+            | Command::Submit(_)
+            | Command::BugResult(_)
+            | Command::Ask(_)
             | Command::Release(_)
             | Command::Verdict(_)
     ) {

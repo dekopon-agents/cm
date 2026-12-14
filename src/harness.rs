@@ -441,8 +441,10 @@ struct Remedied {
 
 /// What step 7 reports.
 pub enum Outcome {
-    /// Nothing the card's kind takes: the claim is given back with this note.
-    Release(String),
+    /// The result file could not be read.
+    Missing(String),
+    /// The file was read but did not match the required result.
+    Invalid(String),
     Ask(String),
     Submit {
         summary: String,
@@ -462,15 +464,15 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
     let path = dir.join(RESULT);
     let text = match std::fs::read(&path) {
         Ok(text) => text,
-        Err(e) => return Outcome::Release(format!("the worker left no result in {RESULT}: {e}")),
+        Err(e) => return Outcome::Missing(format!("the worker left no result in {RESULT}: {e}")),
     };
     let unmatched = |e: serde_json::Error| {
-        Outcome::Release(format!(
+        Outcome::Invalid(format!(
             "{RESULT} does not match a {kind} card's result: {e}"
         ))
     };
     let neither =
-        |pair: &str| Outcome::Release(format!("{RESULT} sets both of {pair}, or neither"));
+        |pair: &str| Outcome::Invalid(format!("{RESULT} sets both of {pair}, or neither"));
     match kind {
         CardKind::Work => match crate::strict::from_slice(&text) {
             Ok(Worked {
@@ -485,7 +487,7 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
                 (None, Some(ask)) if adopt.is_none_or(|entries| entries.is_empty()) => {
                     Outcome::Ask(ask)
                 }
-                (None, Some(_)) => Outcome::Release(format!("{RESULT} sets adopt with an ask")),
+                (None, Some(_)) => Outcome::Invalid(format!("{RESULT} sets adopt with an ask")),
                 _ => neither("summary and ask"),
             },
             Err(e) => unmatched(e),

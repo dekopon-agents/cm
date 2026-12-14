@@ -168,7 +168,19 @@ fn answers_a_bug_with_either_word() {
     let tokens = tokens();
     for word in ["resume", "replace"] {
         let api = StandIn::start(|req, _| standard(req, &view(BUG, "bug")));
-        let out = answer(&api, tokens.path(), BUG, word, &[]);
+        use common::telemetry::{attribute, collector, named, spans};
+        let otlp = collector();
+        let out = command(&api, tokens.path())
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+            .args(["--card", BUG, word, "--commit", COMMIT])
+            .output()
+            .unwrap();
+        let all = spans(&otlp, "/v1/traces", "claim-1");
+        let report = named(&all, "cm.bug_result");
+        assert_eq!(attribute(report, "cm.work_card")["stringValue"], "subject");
+        assert_eq!(attribute(report, "cm.result")["stringValue"], word);
+        assert_eq!(attribute(report, "cm.commit")["stringValue"], COMMIT);
         assert!(out.status.success(), "{:?}", text(&out));
         let sent = conversation(&api, tokens.path(), BUG, &[START, CLAIM, RESULT]);
         new_claim(&sent, BUG, &out);
