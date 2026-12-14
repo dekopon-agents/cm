@@ -370,6 +370,22 @@ impl History {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// A setup release can be the first time we learn a card's repository.
+    /// Use the newest mapping across starts, even if the next start is elsewhere.
+    pub(super) fn base_repository(&self, card: &str) -> Option<&str> {
+        self.outcomes
+            .values()
+            .filter_map(|(at, outcome)| match outcome {
+                Outcome::RetryBase {
+                    card: claimed,
+                    repository,
+                } if same(card, claimed) => Some((at, repository.as_str())),
+                _ => None,
+            })
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, repository)| repository)
+    }
+
     /// A mismatch is published before release. Only a later demand that offers
     /// that gate again can spend its skip. Keep this per launch: another ship
     /// can clear the failure streak before either outcome is observed.
@@ -415,7 +431,9 @@ impl History {
     pub(super) fn stopped(&self, launch: &str) -> Option<(SystemTime, Stage)> {
         match self.outcomes.get(&launch.to_ascii_lowercase())? {
             (at, Outcome::Failed { stage, .. }) => Some((*at, *stage)),
-            (at, Outcome::Unlisted { .. }) => Some((*at, Stage::AfterClaim)),
+            (at, Outcome::Unlisted { .. } | Outcome::RetryBase { .. }) => {
+                Some((*at, Stage::AfterClaim))
+            }
             (at, Outcome::Unclaimed) => Some((*at, Stage::BeforeClaim)),
             (_, Outcome::Ready) => None,
         }
@@ -437,8 +455,10 @@ impl History {
         for (at, Start { lane, launch, .. }, outcome) in observed {
             let key = lane.to_ascii_lowercase();
             match outcome {
-                // Neither an unclaimed start nor an unlisted gate affects lane backoff.
-                Outcome::Unclaimed | Outcome::Unlisted { .. } => continue,
+                // Learning a repository is an expected retry and leaves backoff alone.
+                Outcome::Unclaimed | Outcome::Unlisted { .. } | Outcome::RetryBase { .. } => {
+                    continue;
+                }
                 Outcome::Ready => {
                     streaks.failing.remove(&key);
                 }

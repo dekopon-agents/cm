@@ -220,10 +220,12 @@ With `[repositories]`, a model worker claims without a base commit, then clones 
 mapped to the claim's target repository. It uses the lane's origin if the repository is
 unmapped or the claim has no target. If a preflight is claimed before cloning and has no
 target base, its verdict names the selected origin's main tip. If the API refuses the claim
-with `no_base`, the worker clones the lane's origin and retries under the same launch with
-its main tip. A clone, fetch or checkout failure after claiming releases the claim before
-the harness starts, without spending an attempt (API 0.2.2). A claimed target that maps
-to a different origin after the base retry also gets a setup release. If Git leaves a
+with `no_base`, the worker retries under the same launch with the main tip of the lane's
+origin. If the reply maps the card to a different origin, the worker records the repository
+name and releases the claim before starting the harness. The next loop start for that card
+uses the current mapping and a fresh main tip if the API needs a base again. The setup
+record survives a loop restart. This release and releases for clone, fetch or checkout
+failures after claiming spend no attempt (API 0.2.2). If Git leaves a
 new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
 `cm work --resend --worktree <clone>`, even if Git failed to check out files.
 

@@ -724,6 +724,7 @@ pub(crate) enum WorkerClone {
 pub(crate) struct CloneOrigins {
     pub(crate) fallback: String,
     pub(crate) repositories: BTreeMap<String, String>,
+    pub(crate) base_repository: Option<String>,
 }
 
 impl CloneOrigins {
@@ -731,20 +732,26 @@ impl CloneOrigins {
         serde_json::from_str(arg)
     }
 
-    fn mapped(&self, target: &types::Target) -> Option<&str> {
-        self.repositories
-            .get(&target.repository.to_ascii_lowercase())
-            .map(String::as_str)
+    fn origin(&self, repository: Option<&str>) -> &str {
+        repository
+            .and_then(|name| self.repositories.get(&name.to_ascii_lowercase()))
+            .unwrap_or(&self.fallback)
+    }
+
+    fn base_origin(&self) -> &str {
+        self.origin(self.base_repository.as_deref())
     }
 
     fn check_base(&self, target: Option<&types::Target>) -> Result<(), Error> {
-        if let Some(target) = target
-            && let Some(origin) = self.mapped(target)
-            && origin != self.fallback
-        {
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let base_origin = self.base_origin();
+        let origin = self.origin(Some(&target.repository));
+        if origin != base_origin {
             return Err(Error::BaseOriginMismatch {
                 repository: target.repository.clone(),
-                base_origin: worktree::uncredentialed(&self.fallback),
+                base_origin: worktree::uncredentialed(base_origin),
                 target_origin: worktree::uncredentialed(origin),
             });
         }
@@ -871,19 +878,19 @@ impl ClaimRequest<'_> {
         mode: Take<'_>,
         status: Option<&Path>,
     ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
-        let (reply, fallback_tip) = match self.send(None, None).await {
+        let (reply, client_tip) = match self.send(None, None).await {
             Err(Error::Refused(types::Problem::Plain(problem)))
                 if problem.code == types::ProblemPlainCode::NoBase
                     && !same(self.lane.as_str(), worktree::MERGE) =>
             {
                 // The refusal wrote nothing. Keep the launch and retry with a client base.
                 eprintln!(
-                    "cm: launch {}: {}; retrying the claim with the lane's main tip",
+                    "cm: launch {}: {}; retrying the claim with the selected origin's main tip",
                     self.launch,
                     types::Problem::Plain(problem)
                 );
                 let (main, fresh) = mode
-                    .clone_into(dir, &origins.fallback)
+                    .clone_into(dir, origins.base_origin())
                     .and_then(|fresh| ready_tip(dir, reap, mode).map(|main| (main, fresh)))
                     .inspect_err(|error| {
                         setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
@@ -896,8 +903,7 @@ impl ClaimRequest<'_> {
             return Ok((reply, None));
         };
         let target = claimed.target.as_ref();
-        let mapped = target.and_then(|target| origins.mapped(target));
-        let origin = mapped.unwrap_or(&origins.fallback);
+        let origin = origins.origin(target.map(|target| target.repository.as_str()));
         let clone_setup = |why| Error::CloneSetup {
             destination: match target {
                 Some(target) => format!("repository {}", target.repository),
@@ -906,7 +912,7 @@ impl ClaimRequest<'_> {
             origin: worktree::uncredentialed(origin),
             why: Box::new(why),
         };
-        let prepared = match fallback_tip {
+        let prepared = match client_tip {
             Some(main) => origins
                 .check_base(target)
                 .map(|()| CheckoutTip::BeforeClaim(main))
@@ -922,7 +928,16 @@ impl ClaimRequest<'_> {
             Ok(main) => Ok((reply, Some(main))),
             Err((error, cloned)) => {
                 eprintln!("cm: claim {}: {error}", claimed.claim);
-                setup::publish(status, &Setup::failed(Stage::AfterClaim, &error));
+                // Publish before releasing so the next pass can select a fresh
+                // main tip from the current table for this card.
+                let outcome = match &error {
+                    Error::BaseOriginMismatch { repository, .. } => Setup::RetryBase {
+                        card: claimed.card.clone(),
+                        repository: repository.clone(),
+                    },
+                    _ => Setup::failed(Stage::AfterClaim, &error),
+                };
+                setup::publish(status, &outcome);
                 let held = Held::Bare {
                     epoch: self.epoch.clone(),
                     lane: self.lane.clone(),
