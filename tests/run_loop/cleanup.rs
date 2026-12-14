@@ -183,7 +183,9 @@ fn finished_clones_reclaim_builds_and_keep_the_work() {
             "target/unpacked/.fingerprint/keep",
             "target/unpacked/copy/.git",
             "target/optimized/target/doc/.git/config",
+            "target/optimized/target/doc/static.files/keep",
             "examples/providers/one/target/doc/.git/config",
+            "examples/providers/one/target/doc/static.files/keep",
             "examples/providers/one/target/custom/.git/config",
             "examples/providers/one/Cargo.toml",
             "examples/providers/one/target/copy/Cargo.toml",
@@ -209,7 +211,7 @@ fn finished_clones_reclaim_builds_and_keep_the_work() {
             for build in builds {
                 let folder = tree.join(build);
                 if build.ends_with("doc") {
-                    create(&folder);
+                    create(&folder.join("static.files"));
                 } else {
                     create(&folder.join(".fingerprint"));
                 }
@@ -265,7 +267,7 @@ fn ignored_provider_build_does_not_need_a_root_target() {
     let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     rig.settings(&(settings + &rig.lane_settings("ship", "")));
     let ship = claim_clone(&rig, &mut service, "ship", "shipping").join("target/doc");
-    create(&ship);
+    create(&ship.join("static.files"));
     let provider = tree.join("examples/providers/one");
     let release = provider.join("target/release");
     create(&release.join(".fingerprint"));
@@ -361,6 +363,7 @@ fn source_in_place_of_a_build_is_kept() {
         let head = sh(&checkout, &["rev-parse", "HEAD"]);
         fs::write(checkout.join("only-here"), "uncommitted").unwrap();
         create(&checkout.join("release/.fingerprint"));
+        create(&checkout.join("static.files"));
         heads.push((checkout, head));
     }
     let api = serve(service);
@@ -393,4 +396,176 @@ fn a_clean_clone_is_not_walked_again_until_the_loop_restarts() {
     calls(&api, "/cards/done", 1);
     runner.stop();
     assert!(!release.exists());
+}
+
+/// A root target, a provider's, and one in a source copy inside a target.
+const TARGETS: [&str; 3] = [
+    "target",
+    "examples/providers/one/target",
+    "target/merge-checks/base/target",
+];
+
+/// A finished card's clone, with a manifest beside each of `TARGETS`.
+fn finished(rig: &Rig, service: &mut Api) -> PathBuf {
+    let tree = rig.path("trees/build/done");
+    create(tree.parent().unwrap());
+    fs::rename(rig.path("work"), &tree).unwrap();
+    claim_clone(rig, service, "build", "done");
+    fs::write(tree.join(".gitignore"), "target/\n").unwrap();
+    for target in TARGETS {
+        let package = tree.join(target).parent().unwrap().to_owned();
+        create(&package);
+        fs::write(package.join("Cargo.toml"), "").unwrap();
+    }
+    tree
+}
+
+#[test]
+fn a_checkout_buried_in_a_build_keeps_the_build() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let source = rig.path("source");
+    sh(
+        &rig.path("work"),
+        &["clone", "-q", ".", source.to_str().unwrap()],
+    );
+    let tree = finished(&rig, &mut service);
+    let mut checkouts = Vec::new();
+    let mut worktrees = Vec::new();
+    let mut linked = Vec::new();
+    for target in TARGETS {
+        let target = tree.join(target);
+        for folder in ["doc", "debug", "wasm32-unknown-unknown/doc"] {
+            create(&target.join(folder).join("static.files"));
+        }
+        for profile in ["debug", "release", "wasm32-unknown-unknown/debug"] {
+            create(&target.join(profile).join(".fingerprint"));
+        }
+        for path in [
+            "doc/merge-checks/base",
+            "debug/one/two/three/four",
+            "wasm32-unknown-unknown/doc/merge-checks/base",
+        ] {
+            let checkout = target.join(path);
+            create(checkout.parent().unwrap());
+            sh(&source, &["clone", "-q", ".", checkout.to_str().unwrap()]);
+            sh(&checkout, &["config", "user.email", "t@example.invalid"]);
+            sh(&checkout, &["config", "user.name", "t"]);
+            sh(
+                &checkout,
+                &["commit", "-q", "--allow-empty", "-m", "only here"],
+            );
+            let head = sh(&checkout, &["rev-parse", "HEAD"]);
+            checkouts.push((checkout, head));
+        }
+        // A linked worktree has a .git file instead of a folder.
+        let worktree = target.join("wasm32-unknown-unknown/debug/merge-checks/base");
+        create(&worktree);
+        fs::write(worktree.join(".git"), "gitdir: elsewhere").unwrap();
+        worktrees.push(worktree);
+        // A checkout behind a link is not in the build, and stays either way.
+        create(&target.join("release/deps"));
+        symlink(&source, target.join("release/deps/link")).unwrap();
+        linked.push(target.join("release"));
+    }
+    let api = serve(service);
+    // Two passes of one loop: what is kept is neither walked nor asked about again.
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 3);
+    let stderr = text(&runner.stop()).1;
+    let lost = checkouts.iter().map(|(checkout, _)| checkout);
+    let lost = lost.chain(&worktrees).filter(|c| !c.join(".git").exists());
+    let lost: Vec<_> = lost.collect();
+    assert!(lost.is_empty(), "{lost:#?} {stderr}");
+    for (checkout, head) in &checkouts {
+        assert_eq!(&sh(checkout, &["rev-parse", "HEAD"]), head, "{stderr}");
+    }
+    for build in &linked {
+        assert!(!build.exists(), "{}: {stderr}", build.display());
+    }
+    assert!(source.join(".git").is_dir());
+    assert_eq!(requests(&api, "/cards/done").len(), 1);
+}
+
+#[test]
+fn a_build_that_cannot_be_read_through_is_kept() {
+    for target in TARGETS {
+        let rig = Rig::new();
+        let mut service = rig.basic(vec![]);
+        let tree = finished(&rig, &mut service);
+        let build = tree.join(target).join("debug");
+        let sealed = build.join("one/two/sealed");
+        create(&build.join(".fingerprint"));
+        create(&sealed.join("base/.git"));
+        for n in 0..20 {
+            fs::write(build.join(format!("output-{n}")), "build").unwrap();
+        }
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).unwrap();
+        let api = serve(service);
+        let stderr = pass(&rig, &api, 1);
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(stderr.contains("cannot clear builds"), "{stderr}");
+        assert!(sealed.join("base/.git").is_dir());
+        assert!(build.join(".fingerprint").is_dir());
+        for n in 0..20 {
+            assert!(build.join(format!("output-{n}")).exists(), "{target}");
+        }
+    }
+}
+
+#[test]
+fn only_docs_that_rustdoc_made_are_removed() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let tree = finished(&rig, &mut service);
+    let package = rig.path("package");
+    create(&package.join("src"));
+    fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname = \"documented\"\nedition = \"2024\"\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(package.join("src/lib.rs"), "//! Documented.\n").unwrap();
+    let mut made = Vec::new();
+    let mut written = Vec::new();
+    for target in TARGETS {
+        let target = tree.join(target);
+        // The toolchain in use says what a real doc folder holds.
+        let out = std::process::Command::new(env!("CARGO"))
+            .args(["doc", "--offline", "--target-dir"])
+            .arg(&target)
+            .current_dir(&package)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert!(target.join("doc/documented/index.html").is_file());
+        made.extend([target.join("doc"), target.join("debug")]);
+
+        let cross = target.join("wasm32-unknown-unknown");
+        create(&cross.join("debug/.fingerprint"));
+        made.push(cross.join("debug"));
+        written.push(cross.join("doc/guide.md"));
+    }
+    // The same layouts again, in a clone where the plain doc is handwritten.
+    let other = claim_clone(&rig, &mut service, "build", "judged");
+    sh(&other, &["init", "-q"]);
+    fs::write(other.join(".gitignore"), "target/\n").unwrap();
+    for target in TARGETS {
+        let target = other.join(target);
+        create(&target.join("debug/.fingerprint"));
+        fs::write(target.parent().unwrap().join("Cargo.toml"), "").unwrap();
+        made.push(target.join("debug"));
+        written.push(target.join("doc/guide.md"));
+    }
+    for guide in &written {
+        create(guide.parent().unwrap());
+        fs::write(guide, "keep").unwrap();
+    }
+    let api = serve(service);
+    let stderr = pass(&rig, &api, 1);
+    for build in &made {
+        assert!(!build.exists(), "{}: {stderr}", build.display());
+    }
+    let lost: Vec<_> = written.iter().filter(|guide| !guide.exists()).collect();
+    assert!(lost.is_empty(), "{lost:#?} {stderr}");
 }

@@ -98,14 +98,16 @@ async fn clear_clone(
             || !is_dir(&dir.join(".cm"))?
             || !metadata(&dir.join(crate::worktree::CLAIM))?.is_some_and(|m| m.is_file())
         {
-            break;
+            return Ok(());
         }
         let claim = ClaimFile::held(&dir, launch)?;
         if claim.epoch != *epoch || !same(claim.lane.as_str(), lane) || !same(&claim.card, card) {
-            break;
+            return Ok(());
         }
         build.clear(&dir, &state)?;
     }
+    // What is left holds a checkout. Do not walk it again on every pass.
+    clean.insert(dir);
     Ok(())
 }
 
@@ -164,8 +166,8 @@ fn scan_target(
             profiles.extend(candidate(child, state, false)?);
         }
         if !profiles.is_empty() && !source(&path)? {
-            // The profiles show that this doc is rustdoc's, so it must go first:
-            // an interrupted pass then leaves that evidence for the next one.
+            // This doc is only looked for beside profiles, so it must go first:
+            // an interrupted pass then leaves them for the next one to find.
             found.extend(candidate(&path.join("doc"), state, true)?);
         }
         found.extend(profiles);
@@ -186,7 +188,12 @@ fn candidate(path: &Path, state: &Path, doc: bool) -> Result<Option<Build>, Erro
         return Ok(None);
     };
     let retry = marker(state, path, &entry);
-    if !doc && !is_dir(&path.join(".fingerprint"))? && metadata(&retry)?.is_none() {
+    // Anyone can name a folder doc. Only rustdoc puts static.files in it; its
+    // fingerprint is Cargo's, and sits beside the folder.
+    let built = is_dir(&path.join(".fingerprint"))?
+        || (doc && is_dir(&path.join("static.files"))?)
+        || metadata(&retry)?.is_some();
+    if !built {
         return Ok(None);
     }
     // Source unpacked over a build, or directly into one, outweighs the space.
@@ -207,6 +214,25 @@ fn candidate(path: &Path, state: &Path, doc: bool) -> Result<Option<Build>, Erro
 fn source(dir: &Path) -> Result<bool, Error> {
     // A linked worktree has a .git file instead of a folder.
     Ok(metadata(&dir.join(".git"))?.is_some() || metadata(&dir.join("Cargo.toml"))?.is_some())
+}
+
+// Cargo and rustdoc never write .git, so one at any depth is somebody's work.
+// Links are not followed, and a folder that cannot be read is an error.
+fn holds_checkout(dir: &Path) -> Result<bool, Error> {
+    let mut todo = vec![dir.to_owned()];
+    while let Some(parent) = todo.pop() {
+        let io = |error| Error::io(&parent, error);
+        for entry in fs::read_dir(&parent).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            if entry.file_name() == ".git" {
+                return Ok(true);
+            }
+            if entry.file_type().map_err(io)?.is_dir() {
+                todo.push(entry.path());
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn manifest(dir: &Path) -> Result<bool, Error> {
@@ -263,6 +289,11 @@ impl Build {
             return Ok(());
         };
         if marker(state, &path, &entry) != self.retry {
+            return Ok(());
+        }
+        // Look here, not in the search: this walks the whole build, and the
+        // search also runs on every pass for cards that are still live.
+        if holds_checkout(&path)? {
             return Ok(());
         }
         match fs::File::create_new(&self.retry) {
