@@ -144,6 +144,15 @@ enum Command {
     /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
+    /// Check whether an account may start work under its weekly limit (no token or API).
+    /// Exit non-zero if held or if both attempts to read codexbar fail.
+    Usage {
+        /// codex or claude:<profile>.
+        account: String,
+        /// Honor push_through entries from this runner settings file.
+        #[arg(long, value_name = "FILE")]
+        settings: Option<PathBuf>,
+    },
     /// Show local list-price USD totals across all epochs since the last reset.
     #[command(
         after_help = r#"Records are in $XDG_STATE_HOME/cm/spend.jsonl (default ~/.local/state/cm/spend.jsonl).
@@ -576,6 +585,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             command: Some(SpendCommand::Reset),
         } => spend::reset(&ctx),
         Command::Work(args) => work::work(&ctx, args).await,
+        Command::Usage { account, settings } => run::usage(&ctx, &account, settings.as_deref()),
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
         Command::Verdict(args) => work::verdict(&ctx, args).await,

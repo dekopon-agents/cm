@@ -11,7 +11,7 @@ mod setup;
 mod ship;
 mod wait;
 
-pub(crate) use repeat::{WorkerPlan, manual, read_lanes};
+pub(crate) use repeat::{WorkerPlan, manual, read_lanes, usage};
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
