@@ -168,7 +168,7 @@ fn answers_a_bug_with_either_word() {
     let tokens = tokens();
     for word in ["resume", "replace"] {
         let api = StandIn::start(|req, _| standard(req, &view(BUG, "bug")));
-        use common::telemetry::{attribute, collector, named, spans};
+        use common::telemetry::{attribute, collector, named, sent_in, spans};
         let otlp = collector();
         let out = command(&api, tokens.path())
             .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
@@ -184,6 +184,13 @@ fn answers_a_bug_with_either_word() {
         assert!(out.status.success(), "{:?}", text(&out));
         let sent = conversation(&api, tokens.path(), BUG, &[START, CLAIM, RESULT]);
         new_claim(&sent, BUG, &out);
+        assert!(sent[0].header("traceparent").is_some());
+        for (request, name) in sent[1..]
+            .iter()
+            .zip(["cm.start", "cm.claim", "cm.bug_result"])
+        {
+            sent_in(request, named(&all, name));
+        }
         assert_eq!(
             sent[3].json(),
             json!({

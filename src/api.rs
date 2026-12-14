@@ -1,15 +1,18 @@
 //! The client generated from `openapi/cm-api.json`, and the one way every command calls
 //! it: with `cm-version` on every request, a token read from its file for that call
-//! only, and any answer outside the document turned into an error that names it.
+//! only, and any answer outside the document turned into an error that names it. With
+//! tracing on, each request also carries the trace it belongs to.
 
 use std::future::Future;
 use std::time::{Duration, Instant};
 
 use progenitor_client::{ClientHooks, ClientInfo, Error as Sent, OperationInfo, ResponseValue};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::redirect;
 use serde::Serialize;
 
 use crate::error::Error;
+use crate::telemetry;
 use crate::tokens::Token;
 
 #[allow(
@@ -61,9 +64,10 @@ tokio::task_local! {
 impl ClientHooks for Client {
     async fn exec(
         &self,
-        request: reqwest::Request,
+        mut request: reqwest::Request,
         info: &OperationInfo,
     ) -> reqwest::Result<reqwest::Response> {
+        telemetry::add_headers(request.headers_mut());
         let began = Instant::now();
         let route = route(info.operation_id);
         let method = request.method().clone();
@@ -104,6 +108,18 @@ pub fn base() -> Result<String, Error> {
     Ok(base.trim_end_matches('/').to_owned())
 }
 
+/// reqwest drops the token when a redirect leaves the API but would forward the trace, and
+/// a policy cannot change headers. So with tracing on, such a redirect is not followed and
+/// its status is the error.
+fn within_the_api(attempt: redirect::Attempt<'_>) -> redirect::Action {
+    let api = attempt.previous().first().map(reqwest::Url::origin);
+    if api.is_some_and(|api| api != attempt.url().origin()) {
+        attempt.stop()
+    } else {
+        redirect::Policy::default().redirect(attempt)
+    }
+}
+
 /// A client that sends `cm-version`, and the token's bearer header when given one.
 pub fn client(token: Option<&Token>) -> Result<Client, Error> {
     let mut headers = HeaderMap::new();
@@ -118,6 +134,11 @@ pub fn client(token: Option<&Token>) -> Result<Client, Error> {
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
+        .redirect(if telemetry::enabled() {
+            redirect::Policy::custom(within_the_api)
+        } else {
+            redirect::Policy::default()
+        })
         .build()
         .map_err(|e| Error::Unreachable(e.to_string()))?;
     Ok(Client::new_with_client(&base()?, http))

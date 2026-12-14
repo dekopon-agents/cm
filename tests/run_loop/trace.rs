@@ -1,5 +1,5 @@
 use super::*;
-use common::telemetry::{attribute, child_of, collector, named, spans};
+use common::telemetry::{attribute, child_of, collector, named, sent_in, spans, untraced};
 
 const PACKET: &str = "private packet sentinel used only on stdin";
 const TRACE_PATH: &str = "/worker-traces";
@@ -1055,6 +1055,189 @@ fn a_hand_claim_attributes_the_start_to_the_card_the_api_returns() {
     }
 }
 
+const GH: &str = r#"
+case "$1 $2" in
+"pr list") echo '[]' ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac
+"#;
+
+/// Builds and submits one card, with the first try of each write refused.
+fn submit_through_retries(prepare: impl FnOnce(&mut Command)) -> StandIn {
+    let rig = Rig::new();
+    fixture(&rig);
+    tool(&rig.path("bin"), "gh", GH);
+    let state = rig.basic(vec![lane("build", &["item"], 1, 0)]);
+    let failed = RefCell::new(BTreeSet::new());
+    let api = StandIn::start(move |req, _| {
+        let route = req.path.rsplit('/').next().unwrap();
+        if ["starts", "claims", "result"].contains(&route)
+            && failed.borrow_mut().insert(route.to_owned())
+        {
+            return (503, problem("unavailable", "send it again"));
+        }
+        if route == "claims" {
+            let mut reply = claimed(req, &state.base);
+            reply["packet"] = json!(format!("{PACKET} stage work"));
+            return (200, reply.to_string());
+        }
+        state.answer(req)
+    });
+    let mut command = rig.cmd(&api);
+    prepare(&mut command);
+    let runner = rig.run_with(command, "1");
+    calls(&api, "/result", 2);
+    // The worker's last span is exported as it exits.
+    until(|| {
+        let launch = requests(&api, "/claims")[0].json()["launch"].clone();
+        let log = rig.path(&format!("logs/build/{}.log", launch.as_str().unwrap()));
+        let log = fs::File::open(log).unwrap();
+        log.try_lock().is_ok().then_some(())
+    });
+    runner.stop();
+    api
+}
+
+#[test]
+fn every_api_request_carries_the_span_it_was_made_in() {
+    for state in [None, Some("fixture=parent")] {
+        let otlp = collector();
+        let api = submit_through_retries(|command| {
+            with_collector(command, &otlp);
+            if let Some(state) = state {
+                command
+                    .env("TRACEPARENT", TRACEPARENT)
+                    .env("TRACESTATE", state);
+            }
+        });
+        let all = spans(&otlp, TRACE_PATH, PACKET);
+        let start = named(&all, "cm.start");
+        for (route, name) in [
+            ("/starts", "cm.start"),
+            ("/claims", "cm.claim"),
+            ("/result", "cm.submit"),
+        ] {
+            let span = named(&all, name);
+            assert_eq!(span["traceId"], start["traceId"]);
+            let sent = requests(&api, route);
+            assert_eq!(sent.len(), 2, "{route}");
+            for request in &sent {
+                sent_in(request, span);
+            }
+        }
+        // Reads for the whole pass belong to no card.
+        let mut passes = BTreeSet::new();
+        for request in api.requests() {
+            let trace = request.header("traceparent").expect(&request.path);
+            assert_eq!(request.header("tracestate"), state, "{}", request.path);
+            if ["demand", "events", "health"]
+                .iter()
+                .any(|route| request.path.split('?').next().unwrap().ends_with(route))
+            {
+                let card = trace.contains(start["traceId"].as_str().unwrap());
+                assert_eq!(card, state.is_some(), "{}", request.path);
+                passes.insert(trace.to_owned());
+            }
+        }
+        if state.is_some() {
+            assert_eq!(passes, BTreeSet::from([TRACEPARENT.to_owned()]));
+        } else {
+            assert_eq!(passes.len(), requests(&api, "/demand").len());
+        }
+        otlp.requests().iter().for_each(untraced);
+    }
+}
+
+#[test]
+fn api_requests_carry_no_trace_with_tracing_off() {
+    let otlp = collector();
+    let api = submit_through_retries(|command| {
+        with_collector(command, &otlp);
+        command
+            .env("OTEL_TRACES_EXPORTER", "none")
+            .env("TRACEPARENT", TRACEPARENT)
+            .env("TRACESTATE", "fixture=parent");
+    });
+    api.requests().iter().for_each(untraced);
+    assert!(otlp.requests().is_empty());
+}
+
+#[test]
+fn a_claim_sent_again_with_a_base_stays_in_its_span() {
+    let rig = Rig::new();
+    let origin = rig.path("origin.git");
+    repositories::settings(&rig, &format!("\"o/r\" = {origin:?}"));
+    let state = rig.basic(vec![lane("build", &["work"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if !req.path.ends_with("/claims") {
+            return state.answer(req);
+        }
+        match req.json().get("base") {
+            None => (409, problem("no_base", "need a client base")),
+            Some(_) => (200, claimed(req, &state.base).to_string()),
+        }
+    });
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &otlp);
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let all = until(|| {
+        let all = spans(&otlp, TRACE_PATH, PACKET);
+        (all.len() >= 4).then_some(all)
+    });
+    let sent = requests(&api, "/claims");
+    assert_eq!(sent.len(), 2);
+    for request in &sent {
+        sent_in(request, named(&all, "cm.claim"));
+    }
+}
+
+#[test]
+fn a_redirect_keeps_the_trace_only_within_the_api() {
+    let rig = Rig::new();
+    let elsewhere = StandIn::start(|_, _| (409, problem("nothing_claimable", "elsewhere")));
+    let claim = |to: String, otlp: Option<&StandIn>| {
+        let api = StandIn::start_with(move |req, _| {
+            if req.path == "/moved" {
+                (409, problem("nothing_claimable", "moved")).into()
+            } else {
+                Reply::Redirect(307, to.clone())
+            }
+        });
+        let mut command = rig.cmd(&api);
+        if let Some(otlp) = otlp {
+            with_collector(&mut command, otlp);
+        }
+        let out = command
+            .args(["claim", "--lane", "build", "--launch", "launch-1"])
+            .output()
+            .unwrap();
+        (api.requests(), out)
+    };
+    let otlp = collector();
+
+    let (sent, out) = claim("/moved".to_owned(), Some(&otlp));
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].header("traceparent").is_some());
+    assert_eq!(sent[0].header("traceparent"), sent[1].header("traceparent"));
+
+    let (sent, out) = claim(elsewhere.url.clone(), Some(&otlp));
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("status 307"), "{:?}", text(&out));
+    assert_eq!(sent.len(), 1);
+    assert!(elsewhere.requests().is_empty());
+
+    let (_, out) = claim(elsewhere.url.clone(), None);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(elsewhere.requests().len(), 1);
+    untraced(&elsewhere.requests()[0]);
+}
+
 #[test]
 fn failed_clone_release_keeps_the_claimed_card_without_a_worktree() {
     let rig = Rig::new();
@@ -1399,6 +1582,7 @@ fn check_closed_claim(command: &str, args: &[&str]) -> Value {
     assert_eq!(api.requests().len(), 1);
     let all = spans(&otlp, TRACE_PATH, PACKET);
     let span = named(&all, &format!("cm.{command}"));
+    sent_in(&api.requests()[0], span);
     assert_eq!(span["status"]["code"], 2);
     assert_eq!(attribute(span, "cm.launch_id")["stringValue"], "launch-1");
     assert_eq!(attribute(span, "cm.lane")["stringValue"], "build");
@@ -1647,6 +1831,10 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
     assert_eq!(resent[0].json(), original[0].json());
     assert_eq!(resent[0].json()["setup"] == true, case == "setup");
     let all = spans(&retry, TRACE_PATH, PACKET);
+    // A resend runs later in another process and continues the kept trace.
+    sent_in(&original[0], failed);
+    sent_in(&resent[0], named(&all, span));
+    child_of(named(&all, span), failed);
     for report in [failed, named(&all, span)] {
         for (key, value) in [
             ("cm.epoch", "demo"),
@@ -1665,18 +1853,7 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
 fn one_work_card_links_preflight_build_and_review_across_loop_restarts() {
     let rig = Rig::new();
     fixture(&rig);
-    tool(
-        &rig.path("bin"),
-        "gh",
-        r#"
-case "$1 $2" in
-"pr list") echo '[]' ;;
-"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
-"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
-*) exit 1 ;;
-esac
-"#,
-    );
+    tool(&rig.path("bin"), "gh", GH);
     let otlp = collector();
     for (lane_name, kind, piece) in [
         ("pre", "preflight", "item~child~pre~1"),

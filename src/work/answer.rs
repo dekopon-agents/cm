@@ -6,7 +6,7 @@ use super::{
 use crate::api::{self, types};
 use crate::error::Error;
 use crate::id::{Id, same};
-use crate::telemetry::Launch;
+use crate::telemetry::{Launch, Reserved};
 use crate::{Ctx, plan};
 use types::{ClaimReply, RoleView, StateView, StateWord};
 
@@ -233,9 +233,14 @@ async fn send_report(
     report: Report,
 ) -> Result<types::Written, FailedWrite> {
     let mut retried = false;
-    let began = std::time::SystemTime::now();
-    let result = api::patiently_with(|| report.send(held, Signer::Lane), || retried = true).await;
-    report.trace(launch, began, result.is_ok());
+    let trace = Reserved::new();
+    let result = trace
+        .scope(api::patiently_with(
+            || report.send(held, Signer::Lane),
+            || retried = true,
+        ))
+        .await;
+    report.trace(&trace, launch, result.is_ok());
     result.map_err(|error| {
         let mut failure = FailedWrite::from(error);
         if retried {

@@ -4,15 +4,18 @@
 
 mod relay;
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::env;
 use std::future::Future;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
-use http::Uri;
+use http::{HeaderMap, HeaderValue, Uri};
 use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::{
-    FutureExt, SpanContext, Status, TraceContextExt, Tracer, TracerProvider,
+    FutureExt, Span as _, SpanBuilder, SpanContext, SpanId, Status, TraceContextExt, TraceId,
+    Tracer, TracerProvider,
 };
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
@@ -25,7 +28,7 @@ use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::runtime::Tokio;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
-use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
+use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator, SdkTracer, SdkTracerProvider};
 use percent_encoding::{CONTROLS, utf8_percent_encode};
 
 use crate::api::types::{CardKind, ClaimReply, Problem, RevisionBody, Usage, VerdictWord};
@@ -34,6 +37,8 @@ use crate::id::Id;
 use crate::setup;
 use crate::spawn::Spec;
 
+const TRACEPARENT_HEADER: &str = "traceparent";
+const TRACESTATE_HEADER: &str = "tracestate";
 const TRACEPARENT: &str = "TRACEPARENT";
 const TRACESTATE: &str = "TRACESTATE";
 const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
@@ -227,6 +232,9 @@ fn http_client() -> Result<reqwest::Client, ConfigError> {
 
 struct Tracing {
     tracer: SdkTracer,
+    // Samples like `tracer` but exports nothing, so a span's context can be
+    // read before it is known whether the span will be sent.
+    reserver: SdkTracer,
     // Each claim command (including a detached worker) handles one launch.
     root: OnceLock<SpanContext>,
     runtime: tokio::runtime::Handle,
@@ -234,6 +242,26 @@ struct Tracing {
 }
 
 impl Tracing {
+    /// What a span or request made in `current` belongs to: cm's own active
+    /// span, else the launch this process claims for, else the inherited trace.
+    fn parent(&self, current: &Context) -> Context {
+        match self.root.get() {
+            Some(root)
+                if !current.has_active_span() || current.span().span_context().is_remote() =>
+            {
+                current.with_remote_span_context(root.clone())
+            }
+            _ => current.clone(),
+        }
+    }
+
+    fn reserve(&self, parent: &Context) -> SpanContext {
+        self.reserver
+            .build_with_context(SpanBuilder::from_name("reserved"), parent)
+            .span_context()
+            .clone()
+    }
+
     fn started(
         &self,
         name: &'static str,
@@ -252,6 +280,27 @@ impl Tracing {
             )
             .start_with_context(&self.tracer, parent);
         parent.with_span(span)
+    }
+}
+
+thread_local! {
+    static NEXT: Cell<Option<(TraceId, SpanId)>> = const { Cell::new(None) };
+}
+
+/// Gives an exported span the IDs its requests were already sent with. The SDK
+/// asks for them while it builds the span, on the thread that set them.
+#[derive(Debug, Default)]
+struct ReservedIds(RandomIdGenerator);
+
+impl IdGenerator for ReservedIds {
+    fn new_trace_id(&self) -> TraceId {
+        NEXT.get()
+            .map_or_else(|| self.0.new_trace_id(), |(trace, _)| trace)
+    }
+
+    fn new_span_id(&self) -> SpanId {
+        NEXT.get()
+            .map_or_else(|| self.0.new_span_id(), |(_, span)| span)
     }
 }
 
@@ -281,6 +330,7 @@ fn tracing() -> Result<Option<(Tracing, Export)>, ConfigError> {
                         .with_attribute(KeyValue::new("service.version", crate::CLI_VERSION))
                         .build(),
                 )
+                .with_id_generator(ReservedIds::default())
                 .with_span_processor(BatchSpanProcessor::builder(exporter, Tokio).build())
                 .build()
         })
@@ -296,6 +346,7 @@ fn tracing() -> Result<Option<(Tracing, Export)>, ConfigError> {
     Ok(Some((
         Tracing {
             tracer,
+            reserver: SdkTracerProvider::builder().build().tracer("cm"),
             root: OnceLock::new(),
             runtime: runtime.handle().clone(),
             target,
@@ -313,15 +364,10 @@ pub async fn run<T>(future: impl Future<Output = T>) -> T {
             return future.await;
         }
     };
-    let carrier = [
-        ("traceparent".to_owned(), inherited(TRACEPARENT)),
-        ("tracestate".to_owned(), inherited(TRACESTATE)),
-    ]
-    .into_iter()
-    .filter_map(|(key, value)| value.map(|value| (key, value)))
-    .collect::<std::collections::HashMap<_, _>>();
-    let parent = TraceContextPropagator::new().extract(&carrier);
-    let result = future.with_context(parent.with_value(tracing)).await;
+    let parent = Carrier::inherited().context(&Context::new());
+    let result = unattributed(future)
+        .with_context(parent.with_value(tracing))
+        .await;
     // Keep the Tokio reactor running while the SDK drains its batch, including on --once.
     match tokio::task::spawn_blocking(move || {
         let result = export.provider.shutdown();
@@ -335,6 +381,91 @@ pub async fn run<T>(future: impl Future<Output = T>) -> T {
         Err(error) => crate::run::logging::diagnostic!("cm: OTLP shutdown task: {error}"),
     }
     result
+}
+
+pub fn enabled() -> bool {
+    Context::current().get::<Tracing>().is_some()
+}
+
+struct Unattributed(SpanContext);
+
+/// Requests that belong to no launch, such as an idle pass's reads, export no
+/// span. Without an inherited trace, give them an identity to share.
+pub async fn unattributed<T>(future: impl Future<Output = T>) -> T {
+    let current = Context::current();
+    let context = match current.get::<Tracing>() {
+        Some(tracing) => current.with_value(Unattributed(tracing.reserve(&current))),
+        None => current,
+    };
+    future.with_context(context).await
+}
+
+/// Adds the headers for the span an API request is made in, if tracing is on.
+/// Only the API client may call this.
+pub fn add_headers(headers: &mut HeaderMap) {
+    let current = Context::current();
+    let Some(tracing) = current.get::<Tracing>() else {
+        return;
+    };
+    let mut context = tracing.parent(&current);
+    if !context.has_active_span()
+        && let Some(Unattributed(identity)) = current.get()
+    {
+        context = context.with_remote_span_context(identity.clone());
+    }
+    let mut carrier = Carrier::new(&context);
+    for header in [TRACEPARENT_HEADER, TRACESTATE_HEADER] {
+        let Some(value) = carrier.0.remove(header) else {
+            continue;
+        };
+        // The propagator accepts an inherited tracestate that HTTP cannot carry.
+        match HeaderValue::try_from(value) {
+            Ok(value) => {
+                headers.insert(header, value);
+            }
+            Err(error) => tracing::debug!(header, %error, "trace header not sent"),
+        }
+    }
+}
+
+/// A span's context as it travels to another process or waits in a file.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Carrier(HashMap<String, String>);
+
+impl Carrier {
+    fn new(context: &Context) -> Self {
+        let mut values = HashMap::new();
+        TraceContextPropagator::new().inject_context(context, &mut values);
+        values.retain(|_, value| !value.is_empty());
+        Self(values)
+    }
+
+    fn inherited() -> Self {
+        Self(
+            [
+                (TRACEPARENT_HEADER, TRACEPARENT),
+                (TRACESTATE_HEADER, TRACESTATE),
+            ]
+            .into_iter()
+            .filter_map(|(header, variable)| Some((header.to_owned(), inherited(variable)?)))
+            .collect(),
+        )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn context(&self, current: &Context) -> Context {
+        TraceContextPropagator::new().extract_with_context(current, &self.0)
+    }
+
+    /// Continues the trace this was taken from.
+    pub async fn scope<T>(&self, future: impl Future<Output = T>) -> T {
+        let context = self.context(&Context::current());
+        future.with_context(context).await
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -439,7 +570,7 @@ fn launch_path(epoch: &Id, lane: &Id, claim: &str) -> Result<std::path::PathBuf,
 }
 
 pub fn remember(epoch: &Id, lane: &Id, claim: &str, launch: &Id, card_kind: CardKind) {
-    if Context::current().get::<Tracing>().is_none() {
+    if !enabled() {
         return;
     }
     let saved = launch_path(epoch, lane, claim).and_then(|path| {
@@ -490,18 +621,33 @@ fn reserved(key: &str) -> bool {
 
 // A launch can request a parent and receive a different piece. Carry the
 // start interval into the claiming process and emit only after attribution.
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Start {
     began: SystemTime,
     ended: SystemTime,
+    #[serde(default, skip_serializing_if = "Carrier::is_empty")]
+    trace: Carrier,
 }
 
 impl Start {
-    pub fn finished(began: SystemTime) -> Self {
+    pub fn finished(start: &Reserved) -> Self {
         Self {
-            began,
+            began: start.began,
             ended: SystemTime::now(),
+            trace: start.carrier(),
         }
+    }
+
+    fn reserved(&self) -> Reserved {
+        let mut reserved = Reserved::new();
+        reserved.began = self.began;
+        if let Some(ids) = &mut reserved.ids {
+            let context = self.trace.context(&Context::new());
+            if context.has_active_span() {
+                ids.own = context.span().span_context().clone();
+            }
+        }
+        reserved
     }
 
     pub fn attach(self) -> opentelemetry::ContextGuard {
@@ -519,51 +665,126 @@ impl Start {
     }
 }
 
-pub fn claim(
-    launch: Launch<'_>,
-    requested: Option<&str>,
-    start: Option<Start>,
+/// A span's identity and start time, chosen before its requests are sent. Often
+/// only the reply names the card, without which the span is never exported.
+pub struct Reserved {
     began: SystemTime,
-    reply: &Result<ClaimReply, Error>,
-) {
-    let current = Context::current();
-    let Some(tracing) = current.get::<Tracing>() else {
-        return;
-    };
-    let (card, card_kind) = match reply {
-        Ok(ClaimReply::Claimed(claim)) => (&claim.card, Some(claim.card_kind)),
-        Err(Error::Refused(Problem::ClaimClosed(closed))) => (&closed.card, None),
-        _ => return,
-    };
-    let launch = Launch {
-        card: Some(card),
-        card_kind,
-        ..launch
-    };
-    let save_root = |span: &Span| {
-        if let Some(context) = &span.0 {
-            tracing
-                .root
-                .get_or_init(|| context.span().span_context().clone());
+    ids: Option<Ids>,
+}
+
+struct Ids {
+    parent: Context,
+    own: SpanContext,
+}
+
+impl Reserved {
+    pub fn new() -> Self {
+        let current = Context::current();
+        Self {
+            began: SystemTime::now(),
+            ids: current.get::<Tracing>().map(|tracing| {
+                let parent = tracing.parent(&current);
+                let own = tracing.reserve(&parent);
+                Ids { parent, own }
+            }),
         }
-    };
-    if let Some(start) = start {
-        let span = Span::at("cm.start", launch, start.began);
-        if let Some(name) = requested {
-            span.text(REQUESTED_CARD, name);
+    }
+
+    fn context(&self) -> Option<Context> {
+        self.ids
+            .as_ref()
+            .map(|ids| ids.parent.with_remote_span_context(ids.own.clone()))
+    }
+
+    pub fn carrier(&self) -> Carrier {
+        self.context()
+            .map_or_else(Carrier::default, |context| Carrier::new(&context))
+    }
+
+    pub async fn scope<T>(&self, future: impl Future<Output = T>) -> T {
+        match self.context() {
+            Some(context) => future.with_context(context).await,
+            None => future.await,
         }
-        save_root(&span);
-        span.end_at(start.ended);
     }
-    let span = Span::at("cm.claim", launch, began);
-    if let Some(name) = requested {
-        span.text(REQUESTED_CARD, name);
+
+    pub fn span(&self, name: &'static str, launch: Launch<'_>) -> Span {
+        let span = self.ids.as_ref().and_then(|Ids { parent, own }| {
+            let tracing = parent.get::<Tracing>()?;
+            launch.id?;
+            launch.card?;
+            NEXT.set(Some((own.trace_id(), own.span_id())));
+            let span = tracing.started(name, launch, self.began, parent);
+            NEXT.set(None);
+            Some(span)
+        });
+        Span(span)
     }
-    save_root(&span);
-    if reply.is_ok() {
-        span.outcome("claimed");
-    } else {
-        span.failed(Failure::ClaimClosed);
+}
+
+/// A launch's claim, and its start if this process reports it. From here on,
+/// whatever this process does outside another span belongs to the launch.
+pub struct Claim {
+    start: Option<(Start, Reserved)>,
+    span: Reserved,
+}
+
+impl Claim {
+    pub fn new(start: Option<Start>) -> Self {
+        let root = |span: &Reserved| {
+            if let Some(Ids { parent, own }) = &span.ids
+                && let Some(tracing) = parent.get::<Tracing>()
+            {
+                tracing.root.get_or_init(|| own.clone());
+            }
+        };
+        let start = start.map(|start| {
+            let span = start.reserved();
+            root(&span);
+            (start, span)
+        });
+        let span = Reserved::new();
+        root(&span);
+        Self { start, span }
+    }
+
+    pub async fn scope<T>(&self, future: impl Future<Output = T>) -> T {
+        self.span.scope(future).await
+    }
+
+    /// Exports the start and claim once a reply names the card.
+    pub fn answered(
+        &self,
+        launch: Launch<'_>,
+        requested: Option<&str>,
+        reply: &Result<ClaimReply, Error>,
+    ) {
+        let (card, card_kind) = match reply {
+            Ok(ClaimReply::Claimed(claim)) => (&claim.card, Some(claim.card_kind)),
+            Err(Error::Refused(Problem::ClaimClosed(closed))) => (&closed.card, None),
+            _ => return,
+        };
+        let launch = Launch {
+            card: Some(card),
+            card_kind,
+            ..launch
+        };
+        let span = |reserved: &Reserved, name| {
+            let span = reserved.span(name, launch);
+            if let Some(card) = requested {
+                span.text(REQUESTED_CARD, card);
+            }
+            span
+        };
+        if let Some((start, reserved)) = &self.start {
+            span(reserved, "cm.start").end_at(start.ended);
+        }
+        let claim = span(&self.span, "cm.claim");
+        if reply.is_ok() {
+            claim.outcome("claimed");
+        } else {
+            claim.failed(Failure::ClaimClosed);
+        }
     }
 }
 
@@ -588,25 +809,7 @@ pub struct Span(Option<Context>);
 
 impl Span {
     pub fn new(name: &'static str, launch: Launch<'_>) -> Self {
-        Self::at(name, launch, SystemTime::now())
-    }
-
-    pub fn at(name: &'static str, launch: Launch<'_>, began: SystemTime) -> Self {
-        let current = Context::current();
-        let span = current.get::<Tracing>().and_then(|tracing| {
-            launch.id?;
-            launch.card?;
-            let parent = match tracing.root.get() {
-                Some(root)
-                    if !current.has_active_span() || current.span().span_context().is_remote() =>
-                {
-                    current.with_remote_span_context(root.clone())
-                }
-                _ => current.clone(),
-            };
-            Some(tracing.started(name, launch, began, &parent))
-        });
-        Self(span)
+        Reserved::new().span(name, launch)
     }
 
     /// Whether this span goes anywhere.
@@ -860,10 +1063,12 @@ impl Drop for Span {
 }
 
 fn inject(context: &Context, command: &mut Spec) {
-    let mut carrier = std::collections::HashMap::new();
-    TraceContextPropagator::new().inject_context(context, &mut carrier);
-    for (header, variable) in [("traceparent", TRACEPARENT), ("tracestate", TRACESTATE)] {
-        if let Some(value) = carrier.get(header).filter(|value| !value.is_empty()) {
+    let carrier = Carrier::new(context);
+    for (header, variable) in [
+        (TRACEPARENT_HEADER, TRACEPARENT),
+        (TRACESTATE_HEADER, TRACESTATE),
+    ] {
+        if let Some(value) = carrier.0.get(header) {
             command.env(variable, value);
         } else {
             command.env_remove(variable);

@@ -2,7 +2,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::StandIn;
+use super::{Request, StandIn};
 
 pub fn isolate(command: &mut Command) {
     for (key, _) in std::env::vars_os() {
@@ -70,6 +70,28 @@ pub fn attribute<'a>(span: &'a Value, key: &str) -> &'a Value {
     let value = found.next().map_or(&Value::Null, |attr| &attr["value"]);
     assert!(found.next().is_none(), "duplicate {key} in {span:#?}");
     value
+}
+
+/// The request carries exactly this exported span, and its tracestate if it has one.
+pub fn sent_in(request: &Request, span: &Value) {
+    let id = |key: &str| span[key].as_str().unwrap();
+    assert_eq!(
+        request.header("traceparent").map(str::to_owned),
+        Some(format!("00-{}-{}-01", id("traceId"), id("spanId"))),
+        "{} {}",
+        request.method,
+        request.path
+    );
+    let state = span["traceState"]
+        .as_str()
+        .filter(|state| !state.is_empty());
+    assert_eq!(request.header("tracestate"), state, "{}", request.path);
+}
+
+pub fn untraced(request: &Request) {
+    for name in ["traceparent", "tracestate"] {
+        assert!(request.header(name).is_none(), "{name} on {}", request.path);
+    }
 }
 
 pub fn child_of(child: &Value, parent: &Value) {
