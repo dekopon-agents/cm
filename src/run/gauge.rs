@@ -22,6 +22,23 @@ pub(super) enum Account<'a> {
 }
 
 impl<'a> Account<'a> {
+    pub(super) fn parse(name: &'a str) -> Result<Self, AccountError> {
+        if name == "codex" {
+            return Ok(Self::Codex);
+        }
+        match name.strip_prefix("claude:") {
+            Some(profile) => Self::claude(profile),
+            None => Err(AccountError::InvalidAccount(name.to_owned())),
+        }
+    }
+
+    fn claude(name: &'a str) -> Result<Self, AccountError> {
+        if name.is_empty() || name.eq_ignore_ascii_case("memory") || name.contains('/') {
+            return Err(AccountError::InvalidProfile(name.to_owned()));
+        }
+        Ok(Self::Claude(name))
+    }
+
     pub(super) fn for_harness(
         harness: &str,
         profile: Option<&'a str>,
@@ -29,12 +46,7 @@ impl<'a> Account<'a> {
         match (harness, profile) {
             ("codex-exec", _) => Ok(Self::Codex),
             ("claude-print", None) => Err(AccountError::NoProfile),
-            ("claude-print", Some(name))
-                if name.is_empty() || name.eq_ignore_ascii_case("memory") || name.contains('/') =>
-            {
-                Err(AccountError::InvalidProfile(name.to_owned()))
-            }
-            ("claude-print", Some(name)) => Ok(Self::Claude(name)),
+            ("claude-print", Some(name)) => Self::claude(name),
             (harness, _) => Err(AccountError::UnsupportedHarness(harness.to_owned())),
         }
     }
@@ -57,6 +69,7 @@ impl fmt::Display for Account<'_> {
 }
 
 pub(super) enum AccountError {
+    InvalidAccount(String),
     NoProfile,
     InvalidProfile(String),
     UnsupportedHarness(String),
@@ -65,6 +78,9 @@ pub(super) enum AccountError {
 impl fmt::Display for AccountError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidAccount(name) => {
+                write!(f, "expected codex or claude:<profile>, got {name:?}")
+            }
             Self::NoProfile => f.write_str("no Claude profile in settings"),
             Self::InvalidProfile(name) => write!(f, "refused Claude profile {name:?}"),
             Self::UnsupportedHarness(harness) => write!(f, "unsupported harness {harness}"),

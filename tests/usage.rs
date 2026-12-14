@@ -1,0 +1,183 @@
+//! Standalone weekly usage checks with only a local gauge and a temporary home.
+
+#![allow(clippy::disallowed_methods)]
+
+mod common;
+
+use std::fs;
+use std::process::Command;
+
+use common::{cm_command, text, tool};
+
+const SETTINGS: &[&str] = &["--settings", "cm/settings.toml"];
+const LIVE: &str = r#"push_through = [
+    { account = "codex", until = "2099-01-01T00:00:00Z" },
+    { account = "claude:example", until = "2099-01-01T00:00:00Z" },
+]"#;
+
+fn gauge(home: &std::path::Path, account: &str) -> Command {
+    fs::create_dir(home.join(".claude-example")).unwrap();
+    fs::create_dir(home.join("cm")).unwrap();
+    fs::write(home.join("cm/settings.toml"), LIVE).unwrap();
+    tool(
+        home,
+        "codexbar",
+        r#"set -eu
+first=no
+if [ ! -s calls ]; then first=yes; fi
+echo read >> calls
+case "$ACCOUNT" in
+    codex)
+        test "$*" = 'usage --provider codex --json'
+        test -z "${CLAUDE_CONFIG_DIR+x}" ;;
+    claude:example)
+        test "$*" = 'usage --provider claude --source cli --json'
+        test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-example" ;;
+    *) exit 2 ;;
+esac
+if [ "$first" = yes ] && [ "${FAIL_FIRST:-}" ]; then
+    printf 'gauge\noffline\n' >&2
+    exit 1
+fi
+printf '[{"usage":{"secondary":{"usedPercent":%s%s}}}]\n' "$USED" "${RESET:-}"
+"#,
+    );
+    let mut cmd = cm_command();
+    cmd.env_clear()
+        .current_dir(home)
+        .env("HOME", home)
+        .env("PATH", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("CM_API", "invalid")
+        .env("CM_USAGE_CEILING", "100")
+        .env("CLAUDE_CONFIG_DIR", "inherited")
+        .env("ACCOUNT", account)
+        .args(["usage", account]);
+    cmd
+}
+
+fn check(cmd: &mut Command, success: bool, reads: usize) -> String {
+    let calls = cmd.get_current_dir().unwrap().join("calls");
+    fs::write(&calls, "").unwrap();
+    let out = cmd.output().unwrap();
+    let (stdout, stderr) = text(&out);
+    let line = format!("{stdout}{stderr}");
+    assert_eq!(
+        out.status.code(),
+        Some(if success { 0 } else { 1 }),
+        "{line}"
+    );
+    assert_eq!(line.lines().count(), 1, "{line}");
+    assert_eq!(
+        fs::read_to_string(calls).unwrap().lines().count(),
+        reads,
+        "{line}"
+    );
+    line
+}
+
+#[test]
+fn weekly_limits_and_explicit_overrides_without_api_or_config() {
+    for (account, below, limit) in [("codex", "94.99", "95"), ("claude:example", "89.99", "90")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = gauge(dir.path(), account);
+        if account == "codex" {
+            cmd.env("RESET", r#","resetsAt":"2099-01-01T00:00:00Z""#);
+        }
+        let allowed = check(cmd.env("USED", below), true, 1);
+        assert!(
+            allowed.contains(account) && allowed.contains("may start"),
+            "{allowed}"
+        );
+        for used in [limit, "99"] {
+            let held = check(cmd.env("USED", used), false, 1);
+            assert!(
+                held.contains(account)
+                    && held.contains(&format!("{used}% weekly"))
+                    && held.contains(&format!("ceiling {limit}%")),
+                "{held}"
+            );
+        }
+        let allowed = check(cmd.env("USED", limit).args(SETTINGS), true, 1);
+        assert!(
+            allowed.contains(account) && allowed.contains("push_through"),
+            "{allowed}"
+        );
+    }
+}
+
+#[test]
+fn one_retry_and_no_override_for_two_failed_reads() {
+    for account in ["codex", "claude:example"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = gauge(dir.path(), account);
+        cmd.env("FAIL_FIRST", "1").env("USED", "0");
+        check(&mut cmd, true, 2);
+        check(cmd.env("USED", "null"), false, 2);
+        let error = check(cmd.args(SETTINGS), false, 2);
+        for reason in [
+            account,
+            "gauge unread",
+            "offline",
+            "On retry",
+            "usedPercent",
+        ] {
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+}
+
+#[test]
+fn overrides_must_match_the_account_and_reset_and_still_be_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "codex");
+    cmd.env("USED", "98").args(SETTINGS);
+    assert!(check(&mut cmd, false, 1).contains("no reset"));
+    cmd.env("RESET", r#","resetsAt":"2099-01-02T00:00:00Z""#);
+    assert!(check(&mut cmd, false, 1).contains("more than one hour"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "claude:example");
+    cmd.env("USED", "98").args(SETTINGS);
+    let file = dir.path().join("cm/settings.toml");
+    fs::write(&file, LIVE.replace("example", "other")).unwrap();
+    assert!(check(&mut cmd, false, 1).contains("ceiling 90%"));
+    fs::write(&file, LIVE.replace("2099", "2000")).unwrap();
+    assert!(check(&mut cmd, false, 1).contains("lapsed"));
+}
+
+#[test]
+fn bad_accounts_and_invalid_settings_fail_before_the_read() {
+    for (name, reason) in [
+        ("claude", "expected codex or claude:<profile>"),
+        ("claude:", "refused Claude profile"),
+        ("claude:Memory", "refused Claude profile"),
+        ("claude:a/b", "refused Claude profile"),
+        ("claude:missing", ".claude-missing"),
+        ("codex:other", "expected codex or claude:<profile>"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let error = check(&mut gauge(dir.path(), name), false, 0);
+        assert!(error.contains(reason), "{error}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "codex");
+    fs::write(
+        dir.path().join("cm/settings.toml"),
+        r#"push_through = [
+        { account = "codex", until = "2099-01-01T00:00:00Z" },
+        { account = "codex", until = "bad", ceiling = 100 },
+        { account = "claude:memory", until = "2099-01-01T00:00:00Z" },
+    ]"#,
+    )
+    .unwrap();
+    let error = check(cmd.args(SETTINGS), false, 0);
+    for problem in [
+        "named twice",
+        "RFC 3339",
+        "unknown key",
+        "refused Claude profile",
+    ] {
+        assert!(error.contains(problem), "{error}");
+    }
+}

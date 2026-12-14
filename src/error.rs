@@ -84,6 +84,10 @@ pub enum Error {
         lane: Id,
         account: String,
     },
+    UsageHeld {
+        account: String,
+        detail: String,
+    },
     DirectPull {
         repository: String,
         pull: u64,
@@ -158,6 +162,7 @@ impl Error {
             | Self::SpendResetPastEnd { .. }
             | Self::WorkerSettings { .. }
             | Self::WorkerStartHeld { .. }
+            | Self::UsageHeld { .. }
             | Self::DirectPull { .. }
             | Self::DirectSetup(_)
             | Self::WorktreeNeedsDirect
@@ -250,6 +255,7 @@ impl fmt::Display for Error {
                     "cannot start lane {lane}: {account} is held by the weekly gauge"
                 )
             }
+            Self::UsageHeld { account, detail } => write!(f, "{account} held ({detail})"),
             Self::DirectPull { repository, pull } => {
                 write!(
                     f,

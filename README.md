@@ -148,6 +148,12 @@ attempts fail, the account starts no new work even with `push_through`. Running
 workers and other accounts continue. The loop logs one owner note per affected
 account and logs the first successful read, even if usage is still at the ceiling.
 
+For a standalone start, use `cm usage codex && codex exec …` or check a Claude profile
+with `cm usage claude:example`. The command prints one line and exits zero only when
+the account may start. It uses the same weekly limits and retries a failed read once.
+It needs no cm token, epoch, API or lane table. By default only the limits apply.
+Pass `--settings <file>` to honor the file's `push_through` entries described below.
+
 The loop logs one event per line to stderr at `info` by default. It records pass
 starts and durations, worker PIDs and log paths, token renewals, faults and stalls.
 Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand,

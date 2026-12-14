@@ -827,9 +827,8 @@ impl Settings {
         &self,
         table: &crate::lanes::Lanes,
     ) -> Result<BTreeMap<String, ResetTime>, Error> {
-        let mut entries = BTreeMap::new();
         if self.push_through.is_empty() {
-            return Ok(entries);
+            return Ok(BTreeMap::new());
         }
         let mut accounts = BTreeSet::new();
         let mut unassigned = Vec::new();
@@ -854,6 +853,29 @@ impl Settings {
                 Err(error) => unassigned.push((lane, error)),
             }
         }
+        self.push_through_entries(|name| {
+            if accounts.contains(name) {
+                Ok(())
+            } else {
+                Err(format!("no lane in the lane table has account {name:?}"))
+            }
+        })
+        .map_err(|mut problems| {
+            // Refusing the settings skips Ready, which normally explains these lane errors.
+            problems.extend(
+                unassigned
+                    .into_iter()
+                    .map(|(lane, error)| format!("{lane}: {error}")),
+            );
+            Error::Input(problems.join(". "))
+        })
+    }
+
+    fn push_through_entries(
+        &self,
+        check_account: impl Fn(&str) -> Result<(), String>,
+    ) -> Result<BTreeMap<String, ResetTime>, Vec<String>> {
+        let mut entries = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut problems = Vec::new();
         for (index, entry) in self.push_through.iter().enumerate() {
@@ -878,8 +900,8 @@ impl Settings {
             }
             match name {
                 Some(name) => {
-                    if !accounts.contains(name) {
-                        problem(format!("no lane in the lane table has account {name:?}"));
+                    if let Err(reason) = check_account(name) {
+                        problem(reason);
                     }
                     if !seen.insert(name) {
                         problem(format!("account {name:?} is named twice"));
@@ -907,13 +929,7 @@ impl Settings {
         if problems.is_empty() {
             Ok(entries)
         } else {
-            // Refusing the settings skips Ready, which normally explains these lane errors.
-            problems.extend(
-                unassigned
-                    .into_iter()
-                    .map(|(lane, error)| format!("{lane}: {error}")),
-            );
-            Err(Error::Input(problems.join(". ")))
+            Err(problems)
         }
     }
 }
@@ -1148,6 +1164,36 @@ fn profile<'a, T: From<&'a str>>(account: Account<'a>) -> Result<Option<Profile<
 
 fn account_for(profile: Option<&Profile<String>>) -> Account<'_> {
     profile.map_or(Account::Codex, |profile| Account::Claude(&profile.name))
+}
+
+/// A standalone check has no lane table. Only the requested profile needs to exist locally.
+pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<(), Error> {
+    let account = Account::parse(name).map_err(|error| Error::Input(error.to_string()))?;
+    let until = match settings {
+        Some(path) => read_settings(path)?
+            .push_through_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
+            .map_err(|problems| {
+                Error::Input(format!("{}: {}", path.display(), problems.join(". ")))
+            })?
+            .remove(name),
+        None => None,
+    };
+    let profile = profile::<&str>(account)?;
+    let mut gate = Gate::manual(account, profile.as_ref().map(|p| p.path.as_path()));
+    let reason = match gate.permission(account, until.as_ref(), OffsetDateTime::now_utc()) {
+        Permission::Start => "below weekly ceiling".to_owned(),
+        Permission::PushThrough(until) => format!("push_through until {until}"),
+        Permission::Hold => {
+            return Err(Error::UsageHeld {
+                account: name.to_owned(),
+                detail: gate.hold().unwrap_or("weekly gauge held").to_owned(),
+            });
+        }
+    };
+    ctx.show(
+        &serde_json::json!({"account": name, "may_start": true, "reason": reason}),
+        || format!("{account} may start ({reason})"),
+    )
 }
 
 pub(crate) struct WorkerPlan {
