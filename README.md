@@ -38,9 +38,14 @@ account from the current files. It checks that account's weekly gauge and `push_
 once, just before the first start or claim request. API retries reuse that decision.
 
 To supply your own command, use `--launch <id> -- <command>` with a recorded launch.
-This also works on a lane without a kit. cm skips the gauge and leaves
-`CLAUDE_CONFIG_DIR` as you set it. If a claim supplies no base and cm needs to create a
-branch, it starts that branch at the fetched tip of `origin/main`.
+This also works on a lane without a kit. Before claiming, cm checks the weekly gauge for
+`codex` or `claude` when you run either program directly, including by path. For `claude`,
+set `CLAUDE_CONFIG_DIR` to an existing `~/.claude-<profile>` directory. Without that
+profile, cm refuses the launch. Pass `--settings <file>` to honor `push_through` for the
+command's account. Other programs run without a gauge check.
+
+If a claim supplies no base and cm needs to create a branch, it starts that branch at
+the fetched tip of `origin/main`.
 
 Harnesses read the packet from stdin.
 For a `codex exec` command without an explicit last-message option, cm sets

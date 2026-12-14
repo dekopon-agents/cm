@@ -1166,18 +1166,21 @@ fn account_for(profile: Option<&Profile<String>>) -> Account<'_> {
     profile.map_or(Account::Codex, |profile| Account::Claude(&profile.name))
 }
 
+// A supplied command and cm usage can both name an account outside the lane table.
+fn account_override(name: &str, settings: Option<&Path>) -> Result<Option<ResetTime>, Error> {
+    let Some(path) = settings else {
+        return Ok(None);
+    };
+    Ok(read_settings(path)?
+        .push_through_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
+        .map_err(|problems| Error::Input(format!("{}: {}", path.display(), problems.join(". "))))?
+        .remove(name))
+}
+
 /// A standalone check has no lane table. Only the requested profile needs to exist locally.
 pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<(), Error> {
     let account = Account::parse(name).map_err(|error| Error::Input(error.to_string()))?;
-    let until = match settings {
-        Some(path) => read_settings(path)?
-            .push_through_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
-            .map_err(|problems| {
-                Error::Input(format!("{}: {}", path.display(), problems.join(". ")))
-            })?
-            .remove(name),
-        None => None,
-    };
+    let until = account_override(name, settings)?;
     let profile = profile::<&str>(account)?;
     let mut gate = Gate::manual(account, profile.as_ref().map(|p| p.path.as_path()));
     let reason = match gate.permission(account, until.as_ref(), OffsetDateTime::now_utc()) {
@@ -1213,6 +1216,27 @@ enum ManualStart {
     },
 }
 
+fn command_profile() -> Result<Profile<String>, Error> {
+    let invalid =
+        || Error::Input("claude requires CLAUDE_CONFIG_DIR to name ~/.claude-<profile>".to_owned());
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .ok_or_else(invalid)?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(invalid)?;
+    if !dir.is_absolute() || dir.parent() != Some(home.as_path()) {
+        return Err(invalid());
+    }
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix(".claude-"))
+        .ok_or_else(invalid)?;
+    Account::claude(name).map_err(|error| Error::Input(format!("CLAUDE_CONFIG_DIR: {error}")))?;
+    Profile::read(name).map_err(|error| Error::Input(format!("CLAUDE_CONFIG_DIR: {error}")))
+}
+
 impl WorkerPlan {
     pub(crate) fn explicit(dir: PathBuf, command: Vec<String>) -> Self {
         Self {
@@ -1223,6 +1247,23 @@ impl WorkerPlan {
             adopts: false,
             start: ManualStart::Unmetered,
         }
+    }
+
+    pub(crate) fn meter_supplied_command(&mut self, settings: Option<&Path>) -> Result<(), Error> {
+        let program = self
+            .command
+            .first()
+            .and_then(|arg| Path::new(arg).file_name());
+        let profile = match program.and_then(|name| name.to_str()) {
+            Some("codex") => None,
+            Some("claude") => Some(command_profile()?),
+            _ => return Ok(()),
+        };
+        self.start = ManualStart::Metered {
+            until: account_override(&account_for(profile.as_ref()).to_string(), settings)?,
+            profile,
+        };
+        Ok(())
     }
 
     pub(crate) fn configured_account(&self) -> Option<String> {

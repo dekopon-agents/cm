@@ -688,7 +688,7 @@ impl Launch {
 enum Take<'a> {
     Claim,
     LoopWorker,
-    ExplicitWorker,
+    ExplicitWorker(&'a WorkerPlan),
     ConfiguredWorker {
         plan: &'a WorkerPlan,
         retry: &'a str,
@@ -697,7 +697,10 @@ enum Take<'a> {
 
 impl Take<'_> {
     fn manual(self) -> bool {
-        matches!(self, Self::ExplicitWorker | Self::ConfiguredWorker { .. })
+        matches!(
+            self,
+            Self::ExplicitWorker(_) | Self::ConfiguredWorker { .. }
+        )
     }
 
     fn clone_into(self, dir: &Path, origin: &str) -> Result<Option<worktree::NewClone>, Error> {
@@ -786,7 +789,7 @@ impl ClaimRequest<'_> {
         if let Some(card) = &body.card {
             trace.requested_card(card);
         }
-        // A configured resume has no start request. Authorize only its first claim
+        // A recorded launch has no start request. Authorize only its first claim
         // send, after client setup, even if the reply is lost.
         let mut gate = self.resume.take().and_then(WorkerPlan::start_gate);
         let (epoch, lane) = (self.epoch, self.lane);
@@ -1049,7 +1052,9 @@ async fn take(
         tip = main_tip()?;
     }
     let resume = match (launch, mode) {
-        (Launch::Recorded(_), Take::ConfiguredWorker { plan, .. }) => Some(plan),
+        (Launch::Recorded(_), Take::ConfiguredWorker { plan, .. } | Take::ExplicitWorker(plan)) => {
+            Some(plan)
+        }
         _ => None,
     };
     let launch = launch.id();
@@ -2153,7 +2158,6 @@ fn plan(
     if let Checkout::Existing(dir) = &checkout
         && !needs_settings
         && worker.lanes.is_none()
-        && worker.settings.is_none()
         && (matches!(table, Err(Error::MissingConfigDirectory))
             || matches!(&table, Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound))
     {
@@ -2210,7 +2214,10 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     if merge && !matches!(checkout, Checkout::Missing(_)) {
         return Err(Error::Input("merge work needs a new clone".to_owned()));
     }
-    let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker)?;
+    let (mut plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker)?;
+    if !loop_worker && !worker.command.is_empty() {
+        plan.meter_supplied_command(worker.settings.as_deref())?;
+    }
     if let Launch::New(_) = launch
         && let Some(card) = &worker.card
     {
@@ -2228,7 +2235,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             retry: &retry,
         },
         (None, true) => Take::LoopWorker,
-        (None, false) => Take::ExplicitWorker,
+        (None, false) => Take::ExplicitWorker(&plan),
     };
     let claim = ClaimArgs {
         lane: worker.lane,
