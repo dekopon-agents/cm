@@ -1,5 +1,8 @@
 //! Machine-local list prices and one immutable observation per harness execution.
 
+mod card_work;
+pub(crate) use card_work::show as card_work;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind, IsTerminal, Seek, SeekFrom, Write};
@@ -258,11 +261,16 @@ struct Report {
     by_card: Vec<Row>,
 }
 
-fn records(path: &Path, mut visit: impl FnMut(Record)) -> Result<u64, Error> {
+fn records(path: &Path, visit: impl FnMut(Record)) -> Result<u64, Error> {
     let offset = setup::read::<u64>(&path.with_extension("reset"))?.map_or(0, |(_, n)| n);
+    records_from(path, offset, visit)?;
+    Ok(offset)
+}
+
+fn records_from(path: &Path, offset: u64, mut visit: impl FnMut(Record)) -> Result<(), Error> {
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound && offset == 0 => return Ok(0),
+        Err(e) if e.kind() == ErrorKind::NotFound && offset == 0 => return Ok(()),
         Err(e) => return Err(Error::io(path, e)),
     };
     if offset != 0 {
@@ -288,7 +296,7 @@ fn records(path: &Path, mut visit: impl FnMut(Record)) -> Result<u64, Error> {
             ))
         })?);
     }
-    Ok(offset)
+    Ok(())
 }
 
 pub(crate) fn current() -> Result<(u64, f64), Error> {

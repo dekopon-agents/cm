@@ -317,6 +317,26 @@ If hits and writes together exceed input, or usage or a price is missing, the co
 is unknown. Claude reports uncached input separately. The file keeps each harness's
 original input count. Changing prices affects future launches only.
 
+### Work per card
+
+`cm card work --card X` shows the card total and a breakdown by preflight,
+build, review, merge and bug triage. Omit `--card` to compare shipped work cards
+in the selected epoch, highest known cost first, with a median for each numeric
+column. Both forms accept `--json`. They use the API's read token, the full local
+spend history (including runs before a reset) and `gh pr view` for pull requests.
+
+Each run contributes its recorded output tokens and list price. The unpriced
+count accompanies the known dollar subtotal. If there are no known prices, the
+cost is unknown (`null` in JSON). Medians skip missing values.
+
+Worked minutes sum claim-to-report intervals for launches with local runs.
+Retries count as separate runs but share the interval. With no closing event,
+the last recorded run end is used. Elapsed minutes span the first claim through
+the pull request's merge, including waiting. Lines changed are additions plus
+deletions. Review returns count review verdicts requesting a fix. If another
+card submitted the same pull request first, its name appears beside the total
+so you can look up its work separately.
+
 ### Traces
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to turn on OTLP
