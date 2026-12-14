@@ -28,7 +28,7 @@ use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProces
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
 use percent_encoding::{CONTROLS, utf8_percent_encode};
 
-use crate::api::types::{ClaimReply, Problem, RevisionBody, Usage, VerdictWord};
+use crate::api::types::{CardKind, ClaimReply, Problem, RevisionBody, Usage, VerdictWord};
 use crate::error::Error;
 use crate::id::Id;
 use crate::setup;
@@ -320,8 +320,34 @@ pub struct Launch<'a> {
     pub epoch: &'a str,
     pub id: Option<&'a str>,
     pub card: Option<&'a str>,
+    pub card_kind: Option<CardKind>,
     pub lane: &'a str,
     pub account: Option<&'a str>,
+}
+
+// A child is a work card in its own right. Peel generated ~gate~round
+// suffixes from the right. A gate can judge a bug, and a bug can be on a
+// gate. Two consecutive gates would instead consume part of the work ID.
+fn work_card(mut card: &str, kind: Option<CardKind>) -> &str {
+    if kind == Some(CardKind::Work) {
+        return card;
+    }
+    let mut gate = false;
+    while let Some((prefix, round)) = card.rsplit_once('~')
+        && !round.is_empty()
+        && round.bytes().all(|b| b.is_ascii_digit())
+        && let Some((subject, name)) = prefix.rsplit_once('~')
+        && !subject.is_empty()
+        && !name.is_empty()
+    {
+        let bug = name.eq_ignore_ascii_case("bug");
+        if gate && !bug {
+            break;
+        }
+        gate = !bug;
+        card = subject;
+    }
+    card
 }
 
 impl<'a> Launch<'a> {
@@ -331,8 +357,7 @@ impl<'a> Launch<'a> {
             (LAUNCH_ID, self.id),
             (
                 WORK_CARD,
-                self.card
-                    .map(|name| name.split_once('~').map_or(name, |(root, _)| root)),
+                self.card.map(|name| work_card(name, self.card_kind)),
             ),
             (CARD, self.card),
             (LANE, Some(self.lane)),
@@ -366,8 +391,15 @@ pub fn account() -> Option<String> {
     inherited(ACCOUNT)
 }
 
-// A hand report runs in a new process. Its receipt identifies the card but
-// never the launch. Retain only the launch ID, including for repeated reports.
+// A hand report runs in a new process. The receipt names the piece but
+// omits its kind, so a work ID can look like a generated gate.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum SavedLaunch {
+    Claim { launch: Id, card_kind: CardKind },
+    Legacy(Id),
+}
+
 fn launch_path(epoch: &Id, lane: &Id, claim: &str) -> Result<std::path::PathBuf, Error> {
     let service = crate::api::base()?;
     let key = crate::git::sha256(
@@ -376,7 +408,7 @@ fn launch_path(epoch: &Id, lane: &Id, claim: &str) -> Result<std::path::PathBuf,
     Ok(setup::state_dir(epoch)?.join("trace-launches").join(key))
 }
 
-pub fn remember(epoch: &Id, lane: &Id, claim: &str, launch: &Id) {
+pub fn remember(epoch: &Id, lane: &Id, claim: &str, launch: &Id, card_kind: CardKind) {
     if Context::current().get::<Tracing>().is_none() {
         return;
     }
@@ -384,17 +416,26 @@ pub fn remember(epoch: &Id, lane: &Id, claim: &str, launch: &Id) {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
         }
-        setup::write(&path, launch)
+        setup::write(
+            &path,
+            &SavedLaunch::Claim {
+                launch: launch.clone(),
+                card_kind,
+            },
+        )
     });
     if let Err(error) = saved {
         eprintln!("cm: could not save the trace launch: {error}");
     }
 }
 
-pub fn recover(epoch: &Id, lane: &Id, claim: &str) -> Option<Id> {
+pub fn recover(epoch: &Id, lane: &Id, claim: &str) -> Option<(Id, Option<CardKind>)> {
     Context::current().get::<Tracing>()?;
     match launch_path(epoch, lane, claim).and_then(|path| setup::read(&path)) {
-        Ok(record) => record.map(|(_, launch)| launch),
+        Ok(record) => record.map(|(_, saved)| match saved {
+            SavedLaunch::Claim { launch, card_kind } => (launch, Some(card_kind)),
+            SavedLaunch::Legacy(launch) => (launch, None),
+        }),
         Err(error) => {
             eprintln!("cm: could not recover the trace launch: {error}");
             None
@@ -459,13 +500,14 @@ pub fn claim(
     let Some(tracing) = current.get::<Tracing>() else {
         return;
     };
-    let card = match reply {
-        Ok(ClaimReply::Claimed(claim)) => &claim.card,
-        Err(Error::Refused(Problem::ClaimClosed(closed))) => &closed.card,
+    let (card, card_kind) = match reply {
+        Ok(ClaimReply::Claimed(claim)) => (&claim.card, Some(claim.card_kind)),
+        Err(Error::Refused(Problem::ClaimClosed(closed))) => (&closed.card, None),
         _ => return,
     };
     let launch = Launch {
         card: Some(card),
+        card_kind,
         ..launch
     };
     let save_root = |span: &Span| {
@@ -507,6 +549,7 @@ pub enum Failure {
     MissingResult,
     InvalidResult,
     Blocked,
+    Preparation,
     Report,
 }
 
@@ -564,6 +607,7 @@ impl Span {
             Failure::MissingResult => "missing_result",
             Failure::InvalidResult => "invalid_result",
             Failure::Blocked => "blocked",
+            Failure::Preparation => "preparation_failed",
             Failure::Report => "report_failed",
         };
         if let Some(context) = &self.0 {

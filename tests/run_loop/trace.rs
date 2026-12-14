@@ -279,7 +279,7 @@ fn loop_workers_trace_their_actual_claims_and_asks() {
         for span in mine.iter().chain([interaction]) {
             for (key, value) in [
                 ("cm.epoch", "demo"),
-                ("cm.work_card", requested),
+                ("cm.work_card", card),
                 ("cm.card", card),
                 ("cm.launch_id", launch),
                 ("cm.lane", lane),
@@ -375,7 +375,7 @@ fn loop_workers_trace_their_actual_claims_and_asks() {
             ("cm.lane", lane),
             ("cm.account", account),
             ("cm.epoch", "demo"),
-            ("cm.work_card", requested),
+            ("cm.work_card", card),
             (
                 "service.name",
                 if account == "codex" {
@@ -415,6 +415,7 @@ fn loop_workers_trace_their_actual_claims_and_asks() {
             for (key, value) in [
                 ("cm.launch_id", launch),
                 ("cm.card", card),
+                ("cm.work_card", card),
                 ("cm.lane", lane),
                 ("cm.account", account),
             ] {
@@ -981,7 +982,12 @@ fn a_hand_claim_attributes_the_start_to_the_card_the_api_returns() {
     let rig = Rig::new();
     let api = rig.basic(Vec::new());
     let base = api.base.clone();
-    for actual in [Some("parent~child"), None] {
+    for (actual, kind) in [
+        (Some("parent~child"), "work"),
+        (Some("parent~child~bug~1~review~2"), "review"),
+        (Some("parent~child~review~2~bug~1"), "bug"),
+        (None, "work"),
+    ] {
         let api = StandIn::start({
             let base = base.clone();
             move |req, _| {
@@ -990,6 +996,7 @@ fn a_hand_claim_attributes_the_start_to_the_card_the_api_returns() {
                     return match actual {
                         Some(card) => {
                             reply["card"] = json!(card);
+                            reply["card_kind"] = json!(kind);
                             (200, reply.to_string())
                         }
                         None => (409, problem("nothing_claimable", PACKET)),
@@ -1028,6 +1035,10 @@ fn a_hand_claim_attributes_the_start_to_the_card_the_api_returns() {
                 "parent"
             );
             assert_eq!(attribute(span, "cm.card")["stringValue"], json!(actual));
+            assert_eq!(
+                attribute(span, "cm.work_card")["stringValue"],
+                "parent~child"
+            );
         }
         assert_eq!(attribute(claim, "cm.outcome")["stringValue"], "claimed");
         let start_end = start["endTimeUnixNano"]
@@ -1392,6 +1403,10 @@ fn check_closed_claim(command: &str, args: &[&str]) -> Value {
     assert_eq!(attribute(span, "cm.launch_id")["stringValue"], "launch-1");
     assert_eq!(attribute(span, "cm.lane")["stringValue"], "build");
     assert_eq!(attribute(span, "cm.card")["stringValue"], "parent~child");
+    assert_eq!(
+        attribute(span, "cm.work_card")["stringValue"],
+        "parent~child"
+    );
     span.clone()
 }
 
@@ -1415,21 +1430,27 @@ fn check_hand_report(command: &str, span: &str, args: [&str; 2]) {
     let rig = Rig::new();
     let state = rig.basic(Vec::new());
     let base = state.base.clone();
+    let (piece, kind, work) = match command {
+        "verdict" => ("parent~child~review~1", "review", "parent~child"),
+        "release" | "submit" => ("parent~child~2", "work", "parent~child~2"),
+        _ => ("parent~child", "work", "parent~child"),
+    };
     let api = StandIn::start(move |req, _| {
         if req.path.ends_with("/claims") {
             let mut reply = claimed(req, &state.base);
             reply["claim"] = json!("opaque-id");
-            reply["card"] = json!("parent~child");
+            reply["card"] = json!(piece);
+            reply["card_kind"] = json!(kind);
             return (200, reply.to_string());
         }
         let receipt = if req.path.ends_with("/asks") {
-            json!({"kind":"asked", "card":"parent~child", "bug":"another"})
+            json!({"kind":"asked", "card":piece, "bug":"another"})
         } else if req.path.ends_with("/result") && req.json()["kind"] == "submission" {
-            json!({"kind":"submitted", "card":"parent~child", "submission":1})
+            json!({"kind":"submitted", "card":piece, "submission":1})
         } else if req.path.ends_with("/result") {
-            json!({"kind":"judged", "card":"parent~child", "verdict":"accept"})
+            json!({"kind":"judged", "card":piece, "verdict":"accept"})
         } else if req.path.ends_with("/release") {
-            json!({"kind":"released", "card":"parent~child"})
+            json!({"kind":"released", "card":piece})
         } else {
             return state.answer(req);
         };
@@ -1439,15 +1460,19 @@ fn check_hand_report(command: &str, span: &str, args: [&str; 2]) {
         )
     });
     let otlp = collector();
-    let run = |args: &[&str]| {
+    let run = |collector: &StandIn, args: &[&str]| {
         let mut cmd = rig.cmd(&api);
-        with_collector(&mut cmd, &otlp);
+        with_collector(&mut cmd, collector);
         let out = cmd.args(args).output().unwrap();
         assert!(out.status.success(), "{:?}", text(&out));
+        out
     };
-    run(&[
-        "claim", "--lane", "build", "--card", "parent", "--base", &base,
-    ]);
+    run(
+        &otlp,
+        &[
+            "claim", "--lane", "build", "--card", "parent", "--base", &base,
+        ],
+    );
     let report_args = [
         command,
         "--lane",
@@ -1457,35 +1482,46 @@ fn check_hand_report(command: &str, span: &str, args: [&str; 2]) {
         args[0],
         args[1],
     ];
-    run(&report_args);
+    run(&otlp, &report_args);
     let launch = requests(&api, "/starts")[0].json()["launch"].clone();
     let all = spans(&otlp, TRACE_PATH, PACKET);
     let report = named(&all, span);
     assert_eq!(attribute(report, "cm.launch_id")["stringValue"], launch);
-    assert_eq!(attribute(report, "cm.card")["stringValue"], "parent~child");
-    assert_eq!(attribute(report, "cm.work_card")["stringValue"], "parent");
+    for span in &all {
+        assert_eq!(attribute(span, "cm.card")["stringValue"], piece);
+        assert_eq!(attribute(span, "cm.work_card")["stringValue"], work);
+    }
     if command == "submit" {
         assert_eq!(attribute(report, "cm.commit")["stringValue"], args[1]);
         assert!(attribute(report, "cm.pull").is_null());
     }
     assert!(!all.iter().any(|s| s.to_string().contains("opaque-id")));
 
-    // Only the launch is kept. An unreadable record cannot prevent the
-    // report. Without a launch there is no attributable trace.
+    // Keep only the launch and kind. An unreadable record cannot prevent
+    // the report. Without a launch there is no attributable trace.
     let mut entries = fs::read_dir(rig.path("state/cm/demo/trace-launches")).unwrap();
     let record = entries.next().unwrap().unwrap().path();
     assert!(entries.next().is_none());
     assert!(!record.to_str().unwrap().contains("opaque-id"));
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap(),
-        launch
+        json!({"launch":launch, "card_kind":kind})
     );
+    if matches!(command, "verdict" | "submit") {
+        // Earlier versions kept just the launch. The receipt and report
+        // still distinguish submissions from gate verdicts.
+        fs::write(&record, launch.to_string()).unwrap();
+        let retry = collector();
+        run(&retry, &report_args);
+        let all = spans(&retry, TRACE_PATH, PACKET);
+        assert_eq!(
+            attribute(named(&all, span), "cm.work_card")["stringValue"],
+            work
+        );
+    }
     fs::write(record, "{").unwrap();
     let retry = collector();
-    let mut cmd = rig.cmd(&api);
-    with_collector(&mut cmd, &retry);
-    let out = cmd.args(report_args).output().unwrap();
-    assert!(out.status.success(), "{:?}", text(&out));
+    let out = run(&retry, &report_args);
     assert!(text(&out).1.contains("could not recover the trace launch"));
     assert!(retry.requests().is_empty());
 }
@@ -1526,18 +1562,28 @@ cat > packet-seen
 printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
 "#,
     );
+    let work = "work~child~2";
+    let piece = if case == "verdict" {
+        "work~child~2~review~1"
+    } else {
+        work
+    };
     let state = rig.basic(vec![lane("review", &["work"], 1, 0)]);
     let api = StandIn::start(move |req, _| {
         if req.path.ends_with("/claims") {
             let reply = match case {
                 "setup" => repositories::reply(
-                    "work",
+                    piece,
                     "work",
                     Some(repositories::target("work", "a/x")),
                     None,
                 ),
-                "verdict" => repositories::reply("work", "review", None, Some(&state.base)),
-                _ => claimed(req, &state.base),
+                "verdict" => repositories::reply(piece, "review", None, Some(&state.base)),
+                _ => {
+                    let mut reply = claimed(req, &state.base);
+                    reply["card"] = json!(piece);
+                    reply
+                }
             };
             return (200, reply.to_string());
         }
@@ -1556,20 +1602,29 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
     let tree = worker_tree(&rig, "review", launch);
     until(|| tree.join(".cm/unsent.json").exists().then_some(()));
     runner.stop();
-    let failed = until(|| {
+    let original_spans = until(|| {
         let all = spans(&otlp, TRACE_PATH, PACKET);
-        all.into_iter().find(|s| s["name"] == span)
+        (all.iter().any(|s| s["name"] == span)
+            && (case == "setup" || all.iter().any(|s| s["name"] == "cm.worker")))
+        .then_some(all)
     });
+    let failed = named(&original_spans, span);
     assert_eq!(failed["status"]["code"], 2);
     assert_eq!(
-        attribute(&failed, "error.type")["stringValue"],
+        attribute(failed, "error.type")["stringValue"],
         "report_failed"
     );
-    let up = StandIn::start(|req, _| {
+    if case == "verdict" {
+        assert_eq!(
+            attribute(named(&original_spans, "cm.worker"), "error.type")["stringValue"],
+            "report_failed"
+        );
+    }
+    let up = StandIn::start(move |req, _| {
         let receipt = if req.path.ends_with("/result") {
-            json!({"kind":"judged", "card":"work", "verdict":"accept"})
+            json!({"kind":"judged", "card":piece, "verdict":"accept"})
         } else {
-            json!({"kind":"released", "card":"work"})
+            json!({"kind":"released", "card":piece})
         };
         (
             200,
@@ -1592,14 +1647,14 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
     assert_eq!(resent[0].json(), original[0].json());
     assert_eq!(resent[0].json()["setup"] == true, case == "setup");
     let all = spans(&retry, TRACE_PATH, PACKET);
-    for report in [&failed, named(&all, span)] {
+    for report in [failed, named(&all, span)] {
         for (key, value) in [
             ("cm.epoch", "demo"),
-            ("cm.work_card", "work"),
+            ("cm.work_card", work),
             ("cm.account", "claude:demo"),
             ("cm.launch_id", launch),
             ("cm.lane", "review"),
-            ("cm.card", "work"),
+            ("cm.card", piece),
         ] {
             assert_eq!(attribute(report, key)["stringValue"], value, "{case} {key}");
         }
@@ -1624,9 +1679,9 @@ esac
     );
     let otlp = collector();
     for (lane_name, kind, piece) in [
-        ("pre", "preflight", "item~pre~1"),
-        ("build", "work", "item"),
-        ("review", "review", "item~review~1"),
+        ("pre", "preflight", "item~child~pre~1"),
+        ("build", "work", "item~child"),
+        ("review", "review", "item~child~review-gpt~1"),
     ] {
         rig.configure(&[(lane_name, "codex-exec", "model-a", "high")]);
         rig.settings(&[
@@ -1653,6 +1708,7 @@ esac
                         judged.as_deref(),
                     )
                 };
+                reply["card"] = json!(piece);
                 if kind == "preflight" {
                     reply["target"]["base"] = json!({"from":"client","commit":state.base});
                 }
@@ -1726,7 +1782,10 @@ esac
     let all = spans(&otlp, TRACE_PATH, PACKET);
     assert_eq!(all.len(), 15);
     for span in all {
-        assert_eq!(attribute(&span, "cm.work_card")["stringValue"], "item");
+        assert_eq!(
+            attribute(&span, "cm.work_card")["stringValue"],
+            "item~child"
+        );
         assert_eq!(attribute(&span, "cm.epoch")["stringValue"], "demo");
     }
     for request in otlp.requests() {
@@ -1744,6 +1803,7 @@ fn unusable_results_fail_the_worker_even_after_a_successful_release() {
 case "$(cat)" in
     invalid_result) echo '{"private":"unusable sentinel"}' > .cm/result.json ;;
     missing_result) exit 0 ;;
+    preparation_failed) echo '{"verdict":"conflict","findings":[],"blocked":null}' > .cm/result.json ;;
     blocked) echo '{"verdict":"fix","findings":[],"blocked":"unusable sentinel"}' > .cm/result.json ;;
     provider_refused) echo '{"type":"turn.failed","error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy"}}' ;;
 esac
@@ -1753,14 +1813,16 @@ esac
         "missing_result",
         "invalid_result",
         "blocked",
+        "preparation_failed",
         "provider_refused",
     ];
-    let state = rig.basic(vec![lane("build", &cases, 4, 0)]);
+    let state = rig.basic(vec![lane("build", &cases, 5, 0)]);
     let api = StandIn::start(move |req, _| {
         if req.path.ends_with("/claims") {
             let mut claim = claimed(req, &state.base);
-            if claim["card"] == "blocked" {
-                claim = repositories::reply("blocked", "review", None, Some(&state.base));
+            let card = claim["card"].as_str().unwrap();
+            if matches!(card, "blocked" | "preparation_failed") {
+                claim = repositories::reply(card, "review", None, Some(&state.base));
             }
             claim["packet"] = claim["card"].clone();
             return (200, claim.to_string());
@@ -1771,12 +1833,12 @@ esac
     let mut command = rig.cmd(&api);
     with_collector(&mut command, &otlp);
     let runner = rig.run_with(command, "60");
-    calls(&api, "/release", 3);
+    calls(&api, "/release", 4);
     calls(&api, "/asks", 1);
     runner.stop();
     let all = until(|| {
         let all = spans(&otlp, TRACE_PATH, "unusable sentinel");
-        (all.iter().filter(|s| s["name"] == "cm.worker").count() >= 5).then_some(all)
+        (all.iter().filter(|s| s["name"] == "cm.worker").count() >= 6).then_some(all)
     });
     for case in cases {
         let mine: Vec<_> = all

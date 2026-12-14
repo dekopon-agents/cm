@@ -441,8 +441,9 @@ struct Remedied {
 
 /// What step 7 reports.
 pub enum Outcome {
-    /// Nothing the card's kind takes: the claim is given back with this note.
+    /// The result file could not be read.
     Missing(String),
+    /// The file was read but did not match the required result.
     Invalid(String),
     Ask(String),
     Submit {

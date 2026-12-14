@@ -162,6 +162,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         lane: claim.lane,
         claim: claimed.claim,
         launch: Some(taken.launch),
+        card_kind: Some(claimed.card_kind),
     };
     let launch = Launch {
         card: Some(&claimed.card),

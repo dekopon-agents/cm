@@ -784,6 +784,7 @@ async fn claim_ship(
             epoch: epoch.as_str(),
             id: Some(launch.as_str()),
             card: None,
+            card_kind: None,
             lane: SHIP,
             account: None,
         },
@@ -815,6 +816,7 @@ async fn claim_ship(
         lane,
         claim: claimed.claim.clone(),
         launch: Some(launch),
+        card_kind: Some(claimed.card_kind),
     };
     let end = ship::run(epoch, &held, &claimed, source, status)
         .await
