@@ -21,6 +21,20 @@ ceiling = {ceiling}
     );
 }
 
+fn ship_capacity(rig: &Rig, capacity: u32) {
+    let table = format!(
+        r#"[files]
+
+[[lanes]]
+worker = "script"
+kit = false
+limits = {{ capacity = {capacity}, lease = 3600, attempts = 3 }}
+lane = {{ name = "Ship", asks = 2, preflight = false, after = [], adopts = false }}
+"#
+    );
+    fs::write(rig.path("lanes.toml"), table).unwrap();
+}
+
 fn claim(head: &str) -> (u16, String) {
     ship_claim(GATE, "gate", "o/r", head)
 }
@@ -58,13 +72,14 @@ fn ships_checkout_alongside_mapped_repositories() {
 }
 
 #[test]
-fn ships_two_repositories_one_at_a_time_without_a_fixed_checkout() {
+fn ships_two_repositories_together_without_a_fixed_checkout() {
     ship_repositories(&["one", "two"], 2);
 }
 
 fn ship_repositories(cards: &'static [&str], capacity: u32) {
     let rig = Rig::new();
     configure(&rig, 6);
+    ship_capacity(&rig, capacity);
     let mut settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     if !cards.contains(&"missing") {
         settings = settings.replace("checkout = \"work\"\n", "");
@@ -123,6 +138,7 @@ case "$*" in
   *"statuses/"*) echo '{}' ;;
   *"mutation Enqueue"*)
     for arg do case "$arg" in id=*) name=${arg#id=} ;; head=*) head=${arg#head=} ;; esac; done
+    git rev-parse --absolute-git-dir > "$HOME/$name-git-dir"
     echo "$head" > "$HOME/$name-enqueued"
     echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"E"}}}}' ;;
   *) exit 4 ;;
@@ -187,9 +203,12 @@ esac
             "{release}"
         );
     } else {
+        calls(&api, "/health", 1);
+        assert_eq!(requests(&api, START).len(), 2);
         until(|| rig.path("home/one-enqueued").exists().then_some(()));
+        until(|| rig.path("home/two-enqueued").exists().then_some(()));
         calls(&api, "/health", requests(&api, "/health").len() + 1);
-        assert_eq!(requests(&api, START).len(), 1);
+        assert_eq!(requests(&api, START).len(), 2);
         fs::write(rig.path("home/go"), "").unwrap();
     }
     until(|| {
@@ -198,13 +217,18 @@ esac
             .then_some(())
     });
     let stderr = text(&runner.stop()).1;
-    let claims: Vec<_> = requests(&api, CLAIM)
+    let mut claims: Vec<_> = requests(&api, CLAIM)
         .iter()
         .map(|r| r.json()["card"].clone())
         .collect();
+    if capacity > 1 {
+        claims.sort_by_key(Value::to_string);
+    }
     assert_eq!(claims, cards, "{stderr}");
     assert_eq!(requests(&api, "/release").len(), releases);
     for (name, (head, merge)) in expected {
+        let git_dir = fs::read_to_string(rig.path(&format!("home/{name}-git-dir"))).unwrap();
+        assert!(!Path::new(git_dir.trim()).exists(), "{git_dir}");
         let result = requests(&api, &format!("claim-{name}/result"))[0].json();
         assert_eq!(result["verdict"], "accept");
         assert_eq!(result["merge_commit"], merge);
@@ -252,6 +276,136 @@ fn checkout_origin(rig: &Rig, path: &str) {
         &rig.path("work"),
         &["remote", "set-url", "origin", origin.to_str().unwrap()],
     );
+}
+
+#[test]
+fn checkout_ships_fill_three_slots_and_refill_the_first_to_finish() {
+    let rig = Rig::new();
+    configure(&rig, 6);
+    ship_capacity(&rig, 3);
+    checkout_origin(&rig, "o/r.git");
+    sh(
+        &rig.path("work"),
+        &["remote", "set-url", "origin", "../o/r.git"],
+    );
+    // Keep offering all three slots even while the workers are alive. The
+    // loop must enforce its local limit independently of demand.
+    let state = rig.basic(vec![lane("ship", &["one", "two", "three", "four"], 3, 0)]);
+    let closed = json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":{
+        "id":"PR","state":"CLOSED","mergeable":"UNKNOWN","baseRefName":"main",
+        "headRefOid":state.base,"isMergeQueueEnabled":true,"mergeCommit":null,
+        "mergeQueueEntry":null,"timelineItems":{"nodes":[]}
+    }}}});
+    fs::write(rig.path("home/closed"), closed.to_string()).unwrap();
+    tool(
+        &rig.path("bin"),
+        "gh",
+        r#"
+git rev-parse --absolute-git-dir > "$HOME/$CM_RUN_WORKER_LAUNCH.git"
+while test -e "$HOME/closed" && ! test -e "$HOME/$CM_RUN_WORKER_LAUNCH.finish"; do
+    sleep .05
+done
+cat "$HOME/closed"
+"#,
+    );
+    let api = StandIn::start(move |req, _| {
+        let path = req.path.as_str();
+        if path.ends_with(CLAIM) {
+            let body = req.json();
+            let card = body["card"].as_str().unwrap();
+            return ship_claim(card, card, "o/r", &state.base);
+        }
+        if path.contains("/cards/") {
+            return gate(path.rsplit('/').next().unwrap());
+        }
+        if path.ends_with("/result") {
+            let card = path
+                .split('/')
+                .nth(5)
+                .unwrap()
+                .strip_prefix("claim-")
+                .unwrap();
+            return (
+                200,
+                json!({"repeated":false,"opened":[],
+                "receipt":{"kind":"judged","card":card,"verdict":"fix"}})
+                .to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 1);
+    let launches = || {
+        requests(&api, START)
+            .iter()
+            .map(|req| req.json()["launch"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let first = launches();
+    assert_eq!(first.len(), 3);
+    let git_dir = |launch: &str| {
+        until(|| {
+            let path = fs::read_to_string(rig.path(&format!("home/{launch}.git"))).ok()?;
+            fs::canonicalize(path.trim()).ok()
+        })
+    };
+    let dirs: BTreeSet<_> = first.iter().map(|launch| git_dir(launch)).collect();
+    assert_eq!(dirs.len(), 3);
+    assert!(!dirs.contains(&rig.path("work/.git").canonicalize().unwrap()));
+    calls(&api, "/health", requests(&api, "/health").len() + 1);
+    assert_eq!(launches().len(), 3);
+    let finish = |launch: &str| fs::write(rig.path(&format!("home/{launch}.finish")), "").unwrap();
+    finish(&first[1]);
+    calls(&api, "/result", 1);
+    calls(&api, START, 4);
+    let all = launches();
+    git_dir(&all[3]);
+    runner.stop();
+    assert_eq!(requests(&api, CLAIM)[3].json()["card"], "four");
+    for launch in &all {
+        finish(launch);
+    }
+    calls(&api, "/result", 4);
+    for launch in &all {
+        let log = fs::File::open(rig.path(&format!("logs/ship/{launch}.log"))).unwrap();
+        until(|| log.try_lock().ok());
+    }
+}
+
+#[test]
+fn restart_counts_two_live_ships_once_even_after_setup() {
+    let rig = Rig::new();
+    configure(&rig, 6);
+    ship_capacity(&rig, 3);
+    let mut state = rig.basic(Vec::new());
+    let logs = rig.path("logs/ship");
+    create(&logs);
+    let mut locks = Vec::new();
+    for card in ["one", "two"] {
+        let launch = format!("old-{}", state.events.len() + 1);
+        prior_start(&mut state.events, "ship", rig.now - 1200, card, 1);
+        let log = fs::File::create(logs.join(format!("{launch}.log"))).unwrap();
+        log.try_lock().unwrap();
+        locks.push(log);
+        fs::write(
+            logs.join(format!("{launch}.setup.json")),
+            r#"{"setup":"ready"}"#,
+        )
+        .unwrap();
+    }
+    // When demand already accounts for both claims, the last slot stays usable.
+    // Even if it offers more room, the locked logs still limit the loop.
+    for room in [1, 3] {
+        state.demand = json!({"lanes":[lane("ship", &["three", "four", "five"], room, 0)]});
+        assert_eq!(replay_pass(&rig, &state).1, 1);
+    }
+    ship_capacity(&rig, 1);
+    assert_eq!(replay_pass(&rig, &state).1, 0);
+    drop(locks);
+    assert_eq!(replay_pass(&rig, &state).1, 1);
+    ship_capacity(&rig, 3);
+    assert_eq!(replay_pass(&rig, &state).1, 3);
 }
 
 fn queued_ship(finish: Finish) {

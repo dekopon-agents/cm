@@ -334,6 +334,10 @@ impl History {
         }
     }
 
+    pub(super) fn running_ships(&self) -> usize {
+        self.running_ships.len()
+    }
+
     /// Reconsider a released gate as soon as the table or checkout covers it.
     /// The same setup record and claim identify it on restart.
     pub(super) fn unlisted_ships(
@@ -707,11 +711,7 @@ impl Lanes {
 
     pub(super) fn starts(&self, history: &History, lane: &str, began: SystemTime) -> Starts {
         let lane = lane.to_ascii_lowercase();
-        // A detached ship owns the only slot until it exits.
-        if lane == super::SHIP
-            && (!history.running_ships.is_empty()
-                || history.ship_holds.values().any(|hold| hold.at >= began))
-        {
+        if lane == super::SHIP && history.ship_holds.values().any(|hold| hold.at >= began) {
             return Starts::Hold;
         }
         match self.held.get(&lane) {
