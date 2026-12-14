@@ -2426,6 +2426,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                     plan.kit.clone(),
                     &plan.command,
                     run.meter.take(),
+                    run.session_id.take(),
                     &trace,
                 )
             {

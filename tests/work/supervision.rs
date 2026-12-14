@@ -276,7 +276,8 @@ fn cutoff_lets_the_harness_handle_term_then_kills_its_group() {
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
     let command = dir.path().join("cutoff-worker");
     let usage = r#"{"usage":{"input_tokens":21,"cached_input_tokens":8,"output_tokens":4}}"#;
-    let grace_usage = r#"{"usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}"#;
+    let grace_usage = r#"{"session_id":"late","usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}"#;
+    let session = r#"{"type":"system","subtype":"init","session_id":"early"}"#;
     executable(
         &command,
         &format!(
@@ -290,7 +291,7 @@ handle_term() {{
 trap handle_term TERM
 sh -c 'trap "" TERM; echo $$ > .cm/ignores-term; exec sleep 30' &
 while [ ! -s .cm/ignores-term ]; do sleep 0.02; done
-printf '%s\n' '{usage}'
+printf '%s\n' '{session}' '{usage}'
 echo 'before cutoff' >&2
 echo $$ > .cm/harness-pid
 wait
@@ -366,6 +367,7 @@ wait
         record["usage"],
         json!({"input_tokens":21,"cached_input_tokens":8,"cache_write_input_tokens":0,"output_tokens":4})
     );
+    assert_eq!(record["session_id"], "early");
     let reason = body["reason"].as_str().unwrap();
     assert!(reason.starts_with("the claim's lease had ten minutes left, so cm killed the worker's command, and the worker left no result"), "{reason}");
     assert!(

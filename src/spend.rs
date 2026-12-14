@@ -103,6 +103,8 @@ struct Record {
     harness: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    /// Claude's. Null when the run printed none, and absent from older lines.
+    session_id: Option<String>,
     ended_at: u64,
     usage: Option<Counts>,
     cost_usd: Option<f64>,
@@ -152,6 +154,7 @@ pub(crate) fn record(
     kit: Option<Kit>,
     command: &[String],
     last: Option<Meter>,
+    session_id: Option<String>,
     trace: &crate::telemetry::Span,
 ) -> Result<(), Error> {
     let inclusive = last.as_ref().and_then(Meter::api);
@@ -173,6 +176,9 @@ pub(crate) fn record(
     if let Some(cost) = cost_usd {
         trace.cost(cost);
     }
+    if let Some(id) = &session_id {
+        trace.text("cm.session_id", id);
+    }
     let (harness, model, effort) = match kit {
         Some(kit) => (Some(kit.harness), Some(kit.model), Some(kit.effort)),
         None => {
@@ -191,6 +197,7 @@ pub(crate) fn record(
         harness,
         model,
         effort,
+        session_id,
         ended_at: tokens::now(),
         usage,
         cost_usd,
@@ -426,6 +433,7 @@ mod tests {
                 harness: Some("tool".into()),
                 model: None,
                 effort: None,
+                session_id: None,
                 ended_at: 10,
                 usage: None,
                 cost_usd,
@@ -492,6 +500,7 @@ mod tests {
                         harness: None,
                         model: None,
                         effort: None,
+                        session_id: None,
                         ended_at: 77,
                         usage: Some(Counts {
                             input_tokens: 1,

@@ -297,10 +297,15 @@ or manual `cm work`.
 
 When a harness ends, `cm work` appends one JSON line to `$XDG_STATE_HOME/cm/spend.jsonl`
 (default `~/.local/state/cm/spend.jsonl`). Each line records the end time in Unix
-seconds, epoch, card, lane, launch, harness, model, effort, last usage and `cost_usd`.
-Missing values are `null`. An explicit command supplies only the program name for
-the harness. A retry that runs the harness again adds another line. Resending a
+seconds, epoch, card, lane, launch, harness, model, effort, `session_id`, last usage and
+`cost_usd`. Missing values are `null`. An explicit command supplies only the program name
+for the harness. A retry that runs the harness again adds another line. Resending a
 report adds none. If `cm work` is killed, the run can be missing.
+
+`session_id` is the one Claude prints. It names the transcript, `<session_id>.jsonl` under
+`projects/` in the worker's Claude profile. With `--output-format json` Claude prints it only
+with its result, so a run stopped before then has `null`. With `stream-json` every message
+carries it. Codex runs have `null`, and lines written by older versions lack the field.
 
 Claude supplies `total_cost_usd` alongside usage. Codex needs `exec --json` and a
 `[prices]` entry in the runner's `settings.toml` for the exact model name. These
@@ -360,7 +365,8 @@ with `preparation_failed` and still release the claim successfully. A failed sen
 sets `report_failed` on the report span. Configured workers
 record `gen_ai.request.model` and `cm.effort`. When known, `gen_ai.usage.*` records
 input, cache reads, cache writes and output, and `cm.cost_usd` uses the same cost as
-`cm spend`. Follow the report in `cm.submit`, `cm.ask`, `cm.verdict`, `cm.bug_result`
+`cm spend`. `cm.session_id` is the session on the spend line, left out when there is none.
+Follow the report in `cm.submit`, `cm.ask`, `cm.verdict`, `cm.bug_result`
 or `cm.release`. Submissions include `cm.commit` and, for pull requests, `cm.pull`.
 A saved report keeps the original worker account for `cm work --resend`.
 
