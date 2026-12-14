@@ -25,6 +25,7 @@ pub(crate) enum Outcome {
     Unclaimed,
     Ready,
     Unlisted { repository: String },
+    RetryBase { card: String, repository: String },
     Failed { stage: Stage, reason: String },
 }
 

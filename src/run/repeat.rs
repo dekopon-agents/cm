@@ -672,7 +672,7 @@ impl Pass<'_> {
                             ready,
                             &launch,
                             &events.entries,
-                            self.history.pending(lane),
+                            self.history,
                         )
                         .map(Some)
                     })
@@ -1467,6 +1467,7 @@ pub(crate) fn manual(
                         Some(WorkerClone::AfterClaim(CloneOrigins {
                             fallback,
                             repositories,
+                            base_repository: None,
                         }))
                     }
                     (Some(origin), None) => Some(WorkerClone::BeforeClaim(origin)),
@@ -1476,6 +1477,7 @@ pub(crate) fn manual(
                             &["config", "--local", "--get", "remote.origin.url"],
                         )?,
                         repositories,
+                        base_repository: None,
                     })),
                     (None, None) => None,
                 },
@@ -1622,7 +1624,7 @@ impl<'a> Model<'a> {
         launch: &Id,
         clone: &Path,
         note: Option<&str>,
-        pending: &[PathBuf],
+        history: &History,
     ) -> Result<Launch, Error> {
         fs::create_dir_all(self.logs).map_err(|e| Error::io(self.logs, e))?;
         let status = setup::path(self.logs, launch);
@@ -1639,7 +1641,7 @@ impl<'a> Model<'a> {
         }
         let mut command = worker_command(epoch)?;
         command.arg("work");
-        for log in pending {
+        for log in history.pending(lane) {
             let path = std::path::absolute(log).map_err(|error| Error::io(log, error))?;
             command.arg("--after-start").arg(path);
         }
@@ -1656,6 +1658,7 @@ impl<'a> Model<'a> {
                 let origins = CloneOrigins {
                     fallback: self.origin.to_owned(),
                     repositories: repositories.clone(),
+                    base_repository: history.base_repository(card).map(str::to_owned),
                 };
                 let arg = serde_json::to_string(&origins).map_err(|e| {
                     Error::Input(format!("could not pass clone origins to cm work: {e}"))
@@ -1871,7 +1874,7 @@ fn launch_worker(
     ready: &Ready<'_>,
     launch: &Id,
     events: &[types::Logged],
-    pending: &[PathBuf],
+    history: &History,
 ) -> Result<Launch, Error> {
     let ready = match ready {
         Ready::Ship { source, logs } => {
@@ -1915,7 +1918,7 @@ fn launch_worker(
         .as_ref()
         .filter(|warning| !warning.noted)
         .map(|warning| warning.line.as_str());
-    let worker = ready.spawn(epoch, (lane, card), launch, &clone, note, pending)?;
+    let worker = ready.spawn(epoch, (lane, card), launch, &clone, note, history)?;
     if let Launch::SetupFailed {
         outcome: Outcome::Failed { reason, .. },
         ..

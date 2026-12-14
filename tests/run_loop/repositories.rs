@@ -272,6 +272,141 @@ fn no_base_retries_the_same_launch_and_releases_a_base_from_the_wrong_origin() {
 }
 
 #[test]
+fn preflight_retries_with_the_mapped_main_and_keeps_the_default_for_other_cards() {
+    for restart in [false, true] {
+        let rig = Rig::new();
+        repository(&rig.path("other"), &[("source", "other\n")]);
+        let other = rig.path("other/origin.git");
+        let fallback = rig.path("origin.git");
+        let configure = |origin: &Path| {
+            rig.settings(&format!(
+                "{}{}\n[repositories]\n'A/X' = {origin:?}\n'a/y' = {fallback:?}",
+                default_harnesses(),
+                rig.lane_settings("preflight", "")
+            ));
+        };
+        rig.configure(&[("preflight", "codex-exec", "model-a", "high")]);
+        configure(&other);
+        tool(
+            &rig.path("bin"),
+            "harness",
+            r#"
+set -e
+cat > packet-seen
+git remote get-url origin > origin-seen
+git rev-parse HEAD > head-seen
+printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
+"#,
+        );
+        let first = rig.basic(vec![lane("preflight", &["x"], 1, 0)]);
+        let next = RefCell::new(rig.basic(vec![lane("preflight", &["x", "y"], 2, 0)]));
+        let now = rig.now;
+        let api = StandIn::start(move |req, _| {
+            let mut next = next.borrow_mut();
+            let released = next.events.len() > 1;
+            if req.path.ends_with("/claims") {
+                let body = req.json();
+                let Some(base) = body.get("base") else {
+                    return (409, problem("no_base", "need a client base"));
+                };
+                let card = body["card"].as_str().unwrap();
+                let mut target = target(card, &format!("a/{card}"));
+                target["base"] = json!({"from":"client", "commit":base});
+                let mut claim = reply(card, "preflight", Some(target), None);
+                if released && card == "x" {
+                    claim["generation"] = json!(2);
+                    claim["claim"] = json!("retry-x");
+                }
+                return (200, claim.to_string());
+            }
+            if req.path.ends_with("/claim-x/release") {
+                // Replay the first launch and offer the released card alongside
+                // a new card that still needs the default origin.
+                let mut start = start_event(2, "preflight", now);
+                start["launch"] = json!(first.starts.borrow()["preflight"].first().unwrap());
+                let claim = claim_event(3, "preflight", now, &start["launch"], "x", 1);
+                next.events
+                    .extend([start, claim, release_event(4, now, "x", 1)]);
+            }
+            if let Some(path) = req.path.strip_suffix("/result") {
+                let card = if path.ends_with("retry-x") { "x" } else { "y" };
+                let receipt = json!({"kind":"judged", "card":card, "verdict":"accept"});
+                return (
+                    200,
+                    json!({"repeated":false, "receipt":receipt, "opened":[]}).to_string(),
+                );
+            }
+            if released {
+                next.answer(req)
+            } else {
+                first.answer(req)
+            }
+        });
+        let mut runner = rig.run(&api, if restart { "60" } else { "1" });
+        let release = calls(&api, "/release", 1);
+        assert!(release[0].path.ends_with("/claim-x/release"));
+        assert_eq!(release[0].json()["setup"], true);
+        let other = if restart {
+            runner.stop();
+            repository(&rig.path("moved"), &[("source", "new main\n")]);
+            let moved = rig.path("moved/origin.git");
+            configure(&moved);
+            runner = rig.run(&api, "60");
+            moved
+        } else {
+            other
+        };
+        until(|| {
+            (requests(&api, "/result").len() + requests(&api, "/release").len() >= 3).then_some(())
+        });
+        runner.stop();
+        assert_eq!(requests(&api, "/release").len(), 1);
+        let starts = requests(&api, "/starts");
+        assert_eq!(starts.len(), 3);
+        let claims = requests(&api, "/claims");
+        assert_eq!(claims.len(), 6);
+        let trees = rig.path("trees/preflight");
+        assert_eq!(
+            claims[1].json()["base"],
+            sh(&fallback, &["rev-parse", "main"])
+        );
+        assert!(
+            !clone_path(&trees, &claims[1].json())
+                .join("packet-seen")
+                .exists()
+        );
+        for (index, card, origin, id) in
+            [(1, "x", &other, "retry-x"), (2, "y", &fallback, "claim-y")]
+        {
+            let claim = claims[index * 2 + 1].json();
+            let main = sh(origin, &["rev-parse", "main"]);
+            assert_eq!(claim["launch"], starts[index].json()["launch"]);
+            assert_eq!(claim["card"], card);
+            assert_eq!(claim["base"], main);
+            let clone = clone_path(&trees, &claim);
+            let seen = |name| fs::read_to_string(clone.join(name)).unwrap();
+            assert_eq!(seen("origin-seen").trim(), origin.to_str().unwrap());
+            assert_eq!(seen("head-seen").trim(), main);
+            let result = requests(&api, "/result")
+                .into_iter()
+                .find(|req| req.path.ends_with(&format!("/{id}/result")))
+                .unwrap()
+                .json();
+            assert_eq!(result["verdict"], "accept");
+            assert_eq!(result["target"], main);
+            let launch = claim["launch"].as_str().unwrap();
+            let log = rig.path(&format!("logs/preflight/{launch}.log"));
+            until(|| {
+                fs::read_to_string(&log)
+                    .unwrap()
+                    .contains("receipt.verdict=accept")
+                    .then_some(())
+            });
+        }
+    }
+}
+
+#[test]
 fn a_claim_is_released_if_its_clone_or_post_clone_checks_fail() {
     for (case, expected) in [
         ("missing-origin", "does not exist"),

@@ -305,7 +305,7 @@ impl fmt::Display for Error {
                 target_origin,
             } => write!(
                 f,
-                "repository {repository} maps to {target_origin:?}, but the claim's base came from the lane origin {base_origin:?}"
+                "repository {repository} maps to {target_origin:?}, but the claim's base came from {base_origin:?}"
             ),
             Self::Stale(why) => write!(f, "stale: {why}"),
             Self::Unsent(why) => write!(f, "unsent: {why}"),
