@@ -184,7 +184,7 @@ impl History {
         demand: DemandTime,
         setups: Option<&setup::History>,
     ) -> usize {
-        let pending = super::demand_pending(lane, events, demand, |id| setups?.failure(id));
+        let pending = super::demand_pending(lane, events, demand, |id| setups?.stopped(id));
         // A start can land between demand and events. A completed setup cannot
         // still be waiting to claim, even if its claim missed the snapshot.
         let unclaimed = started_on(events, &lane.lane)
@@ -209,7 +209,7 @@ impl History {
         demand: DemandTime,
         pending: usize,
         targets: &Targets,
-        failed_before_claim: impl Fn(&str) -> bool,
+        stopped_before_claim: impl Fn(&str) -> bool,
     ) -> Vec<&'a str> {
         let mut newly_closed = 0;
         let mut reserved = BTreeSet::new();
@@ -233,7 +233,7 @@ impl History {
                     // last pass. Older endings cannot explain a pending slot.
                     newly_closed += 1;
                 }
-            } else if !failed_before_claim(&id) {
+            } else if !stopped_before_claim(&id) {
                 unclaimed.insert(id);
             }
         }
@@ -249,7 +249,7 @@ impl History {
             // An unanswered send needs a start event to confirm it.
             if target.state != TargetState::Confirmed
                 || !same(&target.lane, &lane.lane)
-                || failed_before_claim(id)
+                || stopped_before_claim(id)
             {
                 continue;
             }
@@ -293,9 +293,9 @@ impl History {
                 Some(Outcome::Working | Outcome::Wasted) => {}
                 None => {
                     // Missed claims have their own three-in-a-row fault.
-                    let failure = start.launch.as_deref().and_then(|id| setups.failure(id));
+                    let stopped = start.launch.as_deref().and_then(|id| setups.stopped(id));
                     if demand.received.saturating_sub(start.at) >= CLAIM
-                        || demand.failed_before_claim(failure)
+                        || demand.stopped_before_claim(stopped)
                     {
                         continue;
                     }

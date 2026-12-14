@@ -22,6 +22,7 @@ pub(crate) enum Stage {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "setup", rename_all = "snake_case")]
 pub(crate) enum Outcome {
+    Unclaimed,
     Ready,
     Failed { stage: Stage, reason: String },
 }
@@ -37,6 +38,11 @@ impl Outcome {
 
 pub(crate) fn path(logs: &Path, launch: &Id) -> PathBuf {
     logs.join(format!("{launch}.setup.json"))
+}
+
+/// Let the next worker claim during checkout. Setup records stay terminal.
+pub(crate) fn claimed(status: &Path) -> PathBuf {
+    status.with_extension("claimed")
 }
 
 /// A detached worker can outlive its loop. Keep the stop request beside its
