@@ -2389,7 +2389,7 @@ fn refusal_ask(dir: &Path, kit: &crate::spend::Kit, line: &str) -> Outcome {
     });
     Outcome::Ask(format!(
         "The provider refused twice (harness {}, model {}). Work remains in {}.\n\
-         Only Xavier may release, change or drop the card.\n{line}",
+         Only the owner may release, change or drop the card.\n{line}",
         kit.harness,
         kit.model,
         clone.display(),

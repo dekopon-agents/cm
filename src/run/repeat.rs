@@ -1,6 +1,7 @@
 //! The loop owns each pass, one at a time. A start owns its API retries and, once
 //! confirmed, its local launch. Interrupts are observed only outside that sequence.
 
+mod cleanup;
 mod reload;
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -108,10 +109,8 @@ pub(super) async fn run(
         if let Ok(config) = &config {
             notices.refresh_spend(config.runner.run.spend_limit_usd);
             for (lane, settings) in &config.runner.lanes {
-                if let Some(logs) = &settings.logs
-                    && !logs.as_os_str().is_empty()
-                {
-                    let location = (lane.to_ascii_lowercase(), logs.clone());
+                if let Some(logs) = settings.logs() {
+                    let location = (lane.to_ascii_lowercase(), logs.to_owned());
                     if !registered.contains(&location) {
                         match history.register(lane, logs) {
                             Ok(()) => {
@@ -289,6 +288,7 @@ impl Pass<'_> {
         }
         let history = history::History::read(&events.entries);
         self.history.stop_cancelled(&history);
+        self.clear_debug(epoch, &events.lineage, &history).await;
         self.targets.refresh(events, demand.received);
         if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
             self.notices.demand(lanes);
@@ -953,6 +953,10 @@ impl Lane {
             .then_some((checkout, logs))
     }
 
+    fn logs(&self) -> Option<&Path> {
+        self.logs.as_deref().filter(|p| !p.as_os_str().is_empty())
+    }
+
     fn worktrees(&self) -> Option<&Path> {
         self.worktrees
             .as_deref()
@@ -1461,9 +1465,7 @@ impl<'a> Model<'a> {
         let command = settings.harness(&kit.harness);
         let origin = origin(config);
         let worktrees = config.and_then(Lane::worktrees);
-        let logs = config
-            .and_then(|c| c.logs.as_deref())
-            .filter(|p| !p.as_os_str().is_empty());
+        let logs = config.and_then(Lane::logs);
         let profile = Account::for_harness(
             &kit.harness,
             config.and_then(|lane| lane.profile.as_deref()),
