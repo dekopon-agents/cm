@@ -1179,7 +1179,7 @@ fi"#,
         "codex-exec",
         "test-model",
         work.canonicalize().unwrap().to_str().unwrap(),
-        "Only Xavier may release, change or drop the card",
+        "Only the owner may release, change or drop the card",
         REFUSAL,
     ] {
         assert!(reason.contains(fact), "{reason}");

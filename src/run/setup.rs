@@ -195,6 +195,34 @@ impl History {
         }
     }
 
+    pub(super) fn claimed_starts<'a>(
+        &'a self,
+        claims: &'a super::history::History,
+    ) -> impl Iterator<Item = (&'a str, &'a Id, &'a str)> {
+        self.starts.iter().filter_map(|(key, start)| {
+            Some((
+                start.lane.as_str(),
+                &start.launch,
+                claims.claimed_card(key)?,
+            ))
+        })
+    }
+
+    // After a restart there may be copies in several registered log directories.
+    // Require at least one log, and hold every copy through cleanup.
+    pub(super) fn lock_logs(&self, lane: &str, launch: &Id) -> Result<Vec<fs::File>, Error> {
+        let mut locks = Vec::new();
+        for dir in self.directories(lane)? {
+            match lock_log(&log_path(&dir, launch)) {
+                Ok(Some(file)) => locks.push(file),
+                Ok(None) => return Ok(Vec::new()),
+                Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(locks)
+    }
+
     pub(super) fn stop_cancelled(&self, claims: &super::history::History) {
         let mut dirs = BTreeMap::new();
         for key in claims.cancelled() {
@@ -391,27 +419,32 @@ pub(super) fn log_path(logs: &Path, launch: &Id) -> PathBuf {
     logs.join(format!("{launch}.log"))
 }
 
+fn lock_log(log: &Path) -> Result<Option<fs::File>, Error> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(log)
+        .map_err(|error| Error::io(log, error))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(Error::io(log, error)),
+    }
+}
+
 fn worker_running(log: &Path, lane: &str, launch: &str) -> bool {
-    let check = || -> Result<bool, Error> {
-        let file = match OpenOptions::new().read(true).write(true).open(log) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(Error::io(log, error)),
-        };
-        match file.try_lock() {
-            Ok(()) => Ok(false),
-            Err(TryLockError::WouldBlock) => Ok(true),
-            Err(TryLockError::Error(error)) => Err(Error::io(log, error)),
+    match lock_log(log) {
+        Ok(lock) => lock.is_none(),
+        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => false,
+        Err(error) => {
+            super::logging::diagnostic!(
+                lane = lane,
+                launch = launch,
+                "cm run: cannot check setup worker: {error}"
+            );
+            false
         }
-    };
-    check().unwrap_or_else(|error| {
-        super::logging::diagnostic!(
-            lane = lane,
-            launch = launch,
-            "cm run: cannot check setup worker: {error}"
-        );
-        false
-    })
+    }
 }
 
 fn read_outcome(path: &Path, lane: &str, launch: &Id) -> Option<(SystemTime, Outcome)> {

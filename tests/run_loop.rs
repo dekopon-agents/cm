@@ -2,6 +2,8 @@
 
 #![allow(clippy::disallowed_methods)]
 
+#[path = "run_loop/cleanup.rs"]
+mod cleanup;
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
