@@ -315,6 +315,24 @@ struct Run {
     status: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct Jobs {
+    jobs: Vec<Job>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Job {
+    id: u64,
+    conclusion: Option<String>,
+}
+
+/// What the jobs behind a failed summary show.
+pub enum Summary {
+    Failed,
+    Pending,
+    Late,
+}
+
 /// The repository and pull request every call names, and the checkout `gh` runs in.
 pub struct Forge<'a> {
     pub dir: &'a Path,
@@ -433,6 +451,33 @@ impl Forge<'_> {
             Some(0 | 1 | 8) => read(&String::from_utf8_lossy(&out.stdout), "gh pr checks"),
             _ => Err(Failed::Other(format!("{command}: {said}"))),
         }
+    }
+
+    /// Read every page of the latest attempt. Only the summary itself may report failure,
+    /// and a job still running could yet fail independently.
+    pub fn summary(&self, run: &str, summary: &str) -> Result<Summary, Failed> {
+        let path = format!("repos/{}/actions/runs/{run}/jobs", self.repo);
+        let text = self.gh(Class::Local, &["api", &path, "--paginate", "--slurp"])?;
+        let pages: Vec<Jobs> = read(&text, &path)?;
+        let mut found = false;
+        let mut late = false;
+        let mut pending = false;
+        for job in pages.into_iter().flat_map(|page| page.jobs) {
+            match job.conclusion.as_deref() {
+                Some("failure") if job.id.to_string() == summary => found = true,
+                Some("cancelled" | "timed_out") => late = true,
+                Some("success" | "skipped" | "neutral") => {}
+                None => pending = true,
+                _ => return Ok(Summary::Failed),
+            }
+        }
+        Ok(if !found || !late {
+            Summary::Failed
+        } else if pending {
+            Summary::Pending
+        } else {
+            Summary::Late
+        })
     }
 
     /// Whether the Actions run `run` has completed: every job of it, required or not. The

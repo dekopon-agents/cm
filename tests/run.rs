@@ -62,6 +62,7 @@ const DEQUEUE: &str = "api graphql -f query=Dequeue(id) -f id=PR_7";
 const RERUN: &str = "run rerun 123 -R o/r --failed";
 /// The read of run 123's own status, which every job of it decides, required or not.
 const RUN: &str = "run view 123 -R o/r --json status";
+const JOBS: &str = "api repos/o/r/actions/runs/123/jobs --paginate --slurp";
 const CARD: &str = "card-1~ship~1";
 const QUEUE: &str = "github-merge-queue";
 
@@ -151,7 +152,11 @@ fn dropped(head: &str, id: &str) -> Value {
 
 /// One required check, `test`, as job `job` of run 123.
 fn check(state: &str, bucket: &str, job: u32) -> Value {
-    ok(json!([{"name": "test", "state": state, "bucket": bucket,
+    named_check("test", state, bucket, job)
+}
+
+fn named_check(name: &str, state: &str, bucket: &str, job: u32) -> Value {
+    ok(json!([{"name": name, "state": state, "bucket": bucket,
         "link": format!("https://forge.example.invalid/o/r/actions/runs/123/job/{job}")}]))
 }
 
@@ -1079,6 +1084,104 @@ fn a_required_check_that_timed_out_is_run_again_once() {
     let log = w.log("log");
     let noted = s.requests.iter().position(|r| r.path.ends_with("/notes"));
     assert!(noted.is_some() && log.contains(&RERUN.to_owned()));
+}
+
+fn failed_summary(job: u32) -> Value {
+    named_check("quality (stable)", "FAILURE", "fail", job)
+}
+
+fn summary_jobs(job: u32, macos: &str, other: Option<&str>) -> Value {
+    ok(json!([
+        {"jobs": [
+            {"id": 7, "name": "macOS", "conclusion": macos, "steps": []},
+            {"id": job, "name": "quality (stable)", "conclusion": "failure", "steps": [
+                {"conclusion": "success"}, {"conclusion": "failure"}, {"conclusion": "success"}
+            ]}
+        ]},
+        {"jobs": [{"id": 8, "name": "test", "conclusion": other, "steps": [{"conclusion": other}]}]}
+    ]))
+}
+
+#[test]
+fn a_failed_summary_of_a_cancelled_job_is_rerun_and_ships() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 3));
+    // The checks can still show the first attempt while the jobs already show its replacement.
+    c[1].1 = vec![
+        failed_summary(9),
+        failed_summary(9),
+        named_check("quality (stable)", "SUCCESS", "pass", 10),
+    ];
+    c.push((
+        JOBS.to_owned(),
+        vec![summary_jobs(9, "cancelled", Some("success"))],
+    ));
+    c.push((RUN.to_owned(), vec![run_is("completed")]));
+    c.push((RERUN.to_owned(), vec![ok(json!({}))]));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(JOBS), 1);
+    assert_eq!(w.count(RERUN), 1);
+    assert_eq!(
+        s.notes[0],
+        format!("retry used for {}: rerun of runs 123, jobs 9", w.r)
+    );
+}
+
+#[test]
+fn a_failed_summary_with_a_failure_and_a_cancellation_is_a_fix() {
+    let w = world();
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![failed_summary(9)]),
+        (
+            JOBS,
+            vec![
+                summary_jobs(9, "cancelled", None),
+                summary_jobs(9, "cancelled", Some("failure")),
+            ],
+        ),
+    ];
+    let s = ship(&w, &[], &c);
+    s.fixed("the required check quality (stable)");
+    assert_eq!(w.count(JOBS), 2);
+    assert!(s.notes.is_empty());
+    assert_eq!(w.count(RERUN), 0);
+}
+
+#[test]
+fn a_failed_summary_of_another_timeout_after_restart_is_an_ask() {
+    let w = world();
+    let notes = [format!("retry used for {}: rerun of runs 123, jobs 9", w.r)];
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![failed_summary(10)]),
+        (JOBS, vec![summary_jobs(10, "timed_out", Some("success"))]),
+    ];
+    let s = ship(&w, &notes, &c);
+    s.asked("timed out or was cancelled");
+    assert_eq!(w.count(RERUN), 0);
+}
+
+#[test]
+fn a_failed_summary_requires_a_cancellation_or_timeout_to_rerun() {
+    let w = world();
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![failed_summary(9)]),
+        (
+            JOBS,
+            vec![
+                refused(1, "HTTP 502"),
+                summary_jobs(9, "skipped", Some("success")),
+            ],
+        ),
+    ];
+    let s = ship(&w, &[], &c);
+    s.fixed("the required check quality (stable)");
+    assert_eq!(w.count(JOBS), 2);
+    assert!(s.notes.is_empty());
 }
 
 /// S4.7: after the retry, a new job of the run times out.
