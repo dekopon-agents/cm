@@ -26,7 +26,7 @@ use crate::error::Error;
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::setup::Stage;
-use crate::telemetry::{Launch, Span};
+use crate::telemetry::{self, Launch, Start};
 use crate::work::{self, Held, Report};
 use ship::End;
 
@@ -53,8 +53,6 @@ const AGE: u64 = 24 * 60 * 60;
 
 /// How old the newest copy of the store may be before the pass asks for another: a day.
 const COPY: u64 = 24 * 60 * 60;
-
-const DUTY_FAILED: &str = "pass duty failed";
 
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("mode").required(true).args(["once", "loop"])))]
@@ -143,15 +141,11 @@ enum Mode<'a> {
 }
 
 impl Mode<'_> {
-    async fn interrupted(&mut self, trace: &Span) -> bool {
-        let interrupted = match self {
+    async fn interrupted(&mut self) -> bool {
+        match self {
             Self::Once { .. } => false,
             Self::Loop(pass) => pass.interrupted().await,
-        };
-        if interrupted {
-            trace.outcome("interrupted");
         }
-        interrupted
     }
 
     fn refresh_setups(&mut self, events: &[types::Logged]) {
@@ -179,23 +173,17 @@ impl DemandTime {
     }
 }
 
-async fn pass(ctx: &Ctx, epoch: &Id, mode: Mode<'_>) -> Result<(), Error> {
-    let trace = Span::new("cm.pass", None);
-    trace.result(run_pass(ctx, epoch, mode, &trace)).await
-}
-
-async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Result<(), Error> {
+async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     let mut failed: Vec<&str> = Vec::new();
     let mut fail = |duty: &'static str, error: Error| {
         logging::diagnostic!("cm run: {duty}: {error}");
-        trace.error(DUTY_FAILED);
         failed.push(duty);
     };
     let read = async { call!(with(epoch, "run")?, get_demand, epoch.as_str()) };
     let requested = SystemTime::now();
     let result = read.await;
     if let Mode::Loop(pass) = &mut mode {
-        pass.read(trace, wait::Read::Demand, &result);
+        pass.read(wait::Read::Demand, &result);
         if let Ok(demand) = &result {
             tracing::debug!(lanes = demand.lanes.len(), "demand read");
             for row in &demand.lanes {
@@ -224,7 +212,7 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
         requested,
         received: now,
     };
-    if mode.interrupted(trace).await {
+    if mode.interrupted().await {
         return Ok(());
     }
     // Read events after demand so card selection can see intervening claims.
@@ -241,7 +229,7 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
             };
             let result = read.await;
             if let Mode::Loop(pass) = &mut mode {
-                pass.read(trace, wait::Read::Events, &result);
+                pass.read(wait::Read::Events, &result);
                 if let Ok(events) = &result {
                     tracing::debug!(count = events.entries.len(), "events read");
                 }
@@ -286,16 +274,13 @@ async fn run_pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>, trace: &Span) -> Re
             }
         }
         (Mode::Loop(pass), _, Ok(events)) => {
-            if let Err((span, error)) = pass
-                .work(ctx, epoch, lanes, events, demand_time, trace)
-                .await
-            {
+            if let Err((span, error)) = pass.work(ctx, epoch, lanes, events, demand_time).await {
                 span.in_scope(|| fail("stalls", error));
             }
         }
         (Mode::Loop(_), _, Err(_)) => {}
     }
-    if mode.interrupted(trace).await {
+    if mode.interrupted().await {
         return Ok(());
     }
     if let Err(error) = copy(ctx, epoch).await {
@@ -690,15 +675,6 @@ async fn copy(ctx: &Ctx, epoch: &Id) -> Result<(), Error> {
     ctx.answer(&call!(with(epoch, "run")?, write_copy)?)
 }
 
-fn ship_launch(launch: &Id) -> Launch<'_> {
-    Launch {
-        id: Some(launch.as_str()),
-        card: None,
-        lane: SHIP,
-        account: None,
-    }
-}
-
 /// Duty 4, the script lane: a start, a claim on the `ship` lane, the ship script, its report.
 async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
     let launch = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
@@ -706,20 +682,18 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<(), Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
     };
-    let start = Span::new("cm.start", Some(ship_launch(&launch)));
-    start
-        .result(api::patiently(|| {
-            let (run, epoch, body) = (with(epoch, "run")?, epoch.clone(), body.clone());
-            Ok(async move { call!(run, record_start, epoch.as_str(), SHIP, &body) })
-        }))
-        .await?;
-    let started_at = SystemTime::now();
+    let began = SystemTime::now();
+    api::patiently(|| {
+        let (run, epoch, body) = (with(epoch, "run")?, epoch.clone(), body.clone());
+        Ok(async move { call!(run, record_start, epoch.as_str(), SHIP, &body) })
+    })
+    .await?;
     claim_ship(
         ctx,
         epoch,
         ship::Source::Checkout(dir),
         launch,
-        ShipStart::Once { start, started_at },
+        ShipStart::Once(Start::finished(began)),
     )
     .await
 }
@@ -775,7 +749,7 @@ impl ShipWorker {
 }
 
 enum ShipStart<'a> {
-    Once { start: Span, started_at: SystemTime },
+    Once(Start),
     Loop { card: Id, status: &'a Path },
 }
 
@@ -790,29 +764,34 @@ async fn claim_ship(
     let body = types::ClaimBody {
         base: None,
         card: match &start {
-            ShipStart::Once { .. } => None,
+            ShipStart::Once(_) => None,
             ShipStart::Loop { card, .. } => Some(card.to_string()),
         },
         launch: launch.to_string(),
     };
-    let trace = Span::new("cm.claim", Some(ship_launch(&launch)));
+    let began = SystemTime::now();
     let reply = api::patiently(|| {
         let (ship, epoch, body) = (with(epoch, SHIP)?, epoch.clone(), body.clone());
         Ok(async move { call!(ship, claim, epoch.as_str(), SHIP, &body) })
     })
     .await;
-    trace.claim_reply(&reply);
-    drop(trace);
-    let status = match start {
-        ShipStart::Once { start, started_at } => {
-            if let Ok(types::ClaimReply::Claimed(claimed)) = &reply {
-                start.card(&claimed.card);
-            }
-            start.end_at(started_at);
-            None
-        }
-        ShipStart::Loop { status, .. } => Some(status),
+    let (start, status) = match start {
+        ShipStart::Once(start) => (Some(start), None),
+        ShipStart::Loop { status, .. } => (Start::inherited(), Some(status)),
     };
+    telemetry::claim(
+        Launch {
+            epoch: epoch.as_str(),
+            id: Some(launch.as_str()),
+            card: None,
+            lane: SHIP,
+            account: None,
+        },
+        body.card.as_deref(),
+        start,
+        began,
+        &reply,
+    );
     let claimed = match reply {
         Ok(types::ClaimReply::Claimed(claimed)) => claimed,
         Ok(types::ClaimReply::Capped(capped)) => {

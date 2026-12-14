@@ -19,7 +19,7 @@ use crate::id::{Id, same};
 use crate::plan::{Remedy, call, with};
 use crate::run::{self, WorkerPlan};
 use crate::setup::{self, Outcome as Setup, Stage};
-use crate::telemetry::{self, Span};
+use crate::telemetry::{self, Failure, Span};
 use crate::worktree::{self, Checkout, ClaimFile, Place};
 use types::{CardKind, RecipeKind};
 
@@ -164,6 +164,7 @@ impl Held {
             Self::Bare { launch, .. } => (launch.as_ref().map(Id::as_str), None),
         };
         telemetry::Launch {
+            epoch: self.epoch().as_str(),
             id,
             card,
             lane: self.lane().as_str(),
@@ -338,28 +339,56 @@ async fn answered(
     report: &Report,
     launch: telemetry::Launch<'_>,
 ) -> Result<types::Written, Error> {
-    let trace = match report {
-        Report::SubmitResult {
-            body: types::ResultBody::VerdictBody(body),
-            ..
-        } => {
-            let trace = Span::new("cm.verdict", Some(launch));
-            trace.verdict(body.verdict);
-            trace
-        }
-        Report::Release { .. } => Span::new("cm.release", Some(launch)),
-        _ => return send_report(held, signer, report).await,
-    };
-    let result = trace.result(send_report(held, signer, report)).await;
-    if launch.card.is_none() {
-        match result.as_ref().map(|written| &written.receipt) {
-            Ok(types::Receipt::Released(receipt)) => trace.card(&receipt.card),
-            Ok(types::Receipt::Judged(receipt)) => trace.card(&receipt.card),
-            Ok(_) => {}
-            Err(error) => trace.closed_claim(error),
+    let began = std::time::SystemTime::now();
+    let result = send_report(held, signer, report).await;
+    let card = launch.card.or(match &result {
+        Ok(written) => match &written.receipt {
+            types::Receipt::Released(receipt) => Some(receipt.card.as_str()),
+            types::Receipt::Judged(receipt) => Some(receipt.card.as_str()),
+            types::Receipt::Asked(receipt) => Some(receipt.card.as_str()),
+            types::Receipt::Submitted(receipt) => Some(receipt.card.as_str()),
+            _ => None,
+        },
+        Err(Error::Refused(types::Problem::ClaimClosed(closed))) => Some(closed.card.as_str()),
+        Err(_) => None,
+    });
+    report.trace(telemetry::Launch { card, ..launch }, began, result.is_ok());
+    result
+}
+
+impl Report {
+    fn trace(&self, launch: telemetry::Launch<'_>, began: std::time::SystemTime, success: bool) {
+        let span = |name| Span::at(name, launch, began);
+        let trace = match self {
+            Self::SubmitResult { body, .. } => match body {
+                types::ResultBody::VerdictBody(body) => {
+                    let trace = span("cm.verdict");
+                    trace.verdict(body.verdict);
+                    trace
+                }
+                types::ResultBody::Submission(body) => {
+                    let trace = span("cm.submit");
+                    trace.revision(&body.revision);
+                    trace
+                }
+                types::ResultBody::BugResult(body) => {
+                    let trace = span("cm.bug_result");
+                    trace.revision(&body.revision);
+                    if let Some(result) = body.result {
+                        trace.text("cm.result", &result.to_string());
+                    }
+                    trace
+                }
+            },
+            Self::Release { .. } => span("cm.release"),
+            Self::Ask { .. } => span("cm.ask"),
+        };
+        if success {
+            trace.outcome("sent");
+        } else {
+            trace.failed(Failure::Report);
         }
     }
-    result
 }
 
 async fn send_report(
@@ -465,6 +494,7 @@ async fn delivered_in(
 ) -> Result<types::Written, Error> {
     let account = telemetry::account();
     let launch = telemetry::Launch {
+        epoch: held.epoch().as_str(),
         id: Some(site.launch.as_str()),
         card: Some(site.card),
         lane: held.lane().as_str(),
@@ -765,6 +795,7 @@ struct ClaimRequest<'a> {
     launch: &'a Id,
     card: Option<&'a Id>,
     account: Option<&'a str>,
+    start: Option<telemetry::Start>,
     resume: Option<&'a WorkerPlan>,
     status: Option<&'a Path>,
     marker: Option<PathBuf>,
@@ -796,18 +827,7 @@ impl ClaimRequest<'_> {
             card: self.card.map(Id::to_string),
             launch: self.launch.to_string(),
         };
-        let trace = Span::new(
-            "cm.claim",
-            Some(telemetry::Launch {
-                id: Some(self.launch.as_str()),
-                card: None,
-                lane: self.lane.as_str(),
-                account: self.account,
-            }),
-        );
-        if let Some(card) = &body.card {
-            trace.requested_card(card);
-        }
+        let began = std::time::SystemTime::now();
         // A recorded launch has no start request. Authorize only its first claim
         // send, after client setup, even if the reply is lost.
         let mut gate = self.resume.take().and_then(WorkerPlan::start_gate);
@@ -829,7 +849,19 @@ impl ClaimRequest<'_> {
             })
         })
         .await;
-        trace.claim_reply(&reply);
+        telemetry::claim(
+            telemetry::Launch {
+                epoch: epoch.as_str(),
+                id: Some(self.launch.as_str()),
+                card: None,
+                lane: lane.as_str(),
+                account: self.account,
+            },
+            body.card.as_deref(),
+            self.start,
+            began,
+            &reply,
+        );
         let reply = match reply {
             Err(Error::Refused(types::Problem::Plain(problem)))
                 if problem.code == types::ProblemPlainCode::NothingClaimable =>
@@ -1069,20 +1101,9 @@ async fn take(
     };
     let mut tip = if manual { None } else { main_tip()? };
     let account = telemetry::account();
-    let start = if let Launch::New(id) = launch {
-        let start = Span::new(
-            "cm.start",
-            Some(telemetry::Launch {
-                id: Some(id.as_str()),
-                card: None,
-                lane: args.lane.as_str(),
-                account: account.as_deref(),
-            }),
-        );
-        if let Some(card) = &args.card {
-            start.requested_card(card.as_str());
-        }
-        if let Err(error) = start.result(launch.record(epoch, &args.lane, mode)).await {
+    let start = if let Launch::New(_) = launch {
+        let began = std::time::SystemTime::now();
+        if let Err(error) = launch.record(epoch, &args.lane, mode).await {
             if let Error::WorkerStartHeld { .. } = error
                 && let Some(clone) = fresh
             {
@@ -1090,7 +1111,9 @@ async fn take(
             }
             return Err(error);
         }
-        Some((start, std::time::SystemTime::now()))
+        Some(telemetry::Start::finished(began))
+    } else if matches!(mode, Take::LoopWorker) {
+        telemetry::Start::inherited()
     } else {
         None
     };
@@ -1105,6 +1128,7 @@ async fn take(
     };
     let launch = launch.id();
     let mut request = ClaimRequest {
+        start,
         resume,
         status,
         marker: None,
@@ -1131,12 +1155,6 @@ async fn take(
                 .map(|reply| (reply, tip.map(CheckoutTip::BeforeClaim)))
         }
     };
-    if let Some((start, started_at)) = start {
-        if let Ok((Some(types::ClaimReply::Claimed(claimed)), _)) = &acquired {
-            start.card(&claimed.card);
-        }
-        start.end_at(started_at);
-    }
     let (reply, tip) = acquired?;
     if manual
         && reply.is_none()
@@ -2343,14 +2361,29 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     // the loop identifies for its child through the environment.
     let account = plan.configured_account().or_else(telemetry::account);
     let launch = held.launch(account.as_deref());
-    let trace = Span::new("cm.worker", Some(launch));
     let cancellation = worker.setup_status.as_deref().map(setup::cancellation);
-    let cancelled = || match &cancellation {
+    let check_cancellation = || match &cancellation {
         Some(path) => path.try_exists().map_err(|error| Error::io(path, error)),
         None => Ok(false),
     };
-    let run = || {
-        harness::ran(
+    enum OnRefusal {
+        Retry,
+        Ask,
+    }
+    let mut on_refusal = OnRefusal::Retry;
+    loop {
+        let trace = Span::new("cm.worker", launch);
+        if let Some(kit) = &plan.kit {
+            trace.text("gen_ai.request.model", &kit.model);
+            trace.text("cm.effort", &kit.effort);
+        }
+        let cancelled =
+            || check_cancellation().inspect_err(|_| trace.failed(Failure::CancellationCheck));
+        if cancelled()? {
+            trace.outcome("cancelled");
+            return Ok(());
+        }
+        let ran = harness::ran(
             dir,
             &plan.command,
             plan.profile_dir(),
@@ -2362,81 +2395,84 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         .map(|mut run| {
             let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
             if let Held::Worktree { file, .. } = &held
-                && let Err(error) =
-                    crate::spend::record(file, plan.kit.clone(), &plan.command, run.meter.take())
+                && let Err(error) = crate::spend::record(
+                    file,
+                    plan.kit.clone(),
+                    &plan.command,
+                    run.meter.take(),
+                    &trace,
+                )
             {
                 eprintln!("cm work: could not record spend: {error}");
             }
             (run, usage)
-        })
-    };
-
-    enum OnRefusal {
-        Retry,
-        Ask,
-    }
-    let mut on_refusal = OnRefusal::Retry;
-    let finish = async {
-        loop {
-            if cancelled()? {
+        });
+        // A cancellation during lease grace or output draining also rules
+        // out a retry or report, including a release after a command failure.
+        let cancelled = cancelled()?;
+        let (mut run, usage) = match ran {
+            Ok(ran) => ran,
+            Err(error) if cancelled => {
                 trace.outcome("cancelled");
+                return Err(error);
+            }
+            Err(error) => {
+                trace.failed(Failure::Harness);
+                let stop = Error::Input(format!("the worker's command did not run: {error}"));
+                return trace.in_scope(stopped(&held, stop, Stop::Work(None))).await;
+            }
+        };
+        if cancelled {
+            run.status = Ran::Cancelled;
+        }
+        let ended = match run.status {
+            Ran::Cancelled => {
+                trace.outcome("cancelled");
+                eprintln!("cm work: card cancelled, leaving the worktree without reporting");
                 return Ok(());
             }
-            let ran = run();
-            // A cancellation during lease grace or output draining also rules
-            // out a retry or report, including a release after a command failure.
-            let cancelled = cancelled()?;
-            let (mut run, usage) = match ran {
-                Ok(ran) => ran,
-                Err(error) if cancelled => return Err(error),
-                Err(error) => {
-                    trace.outcome("harness_error");
-                    let stop = Error::Input(format!("the worker's command did not run: {error}"));
-                    return stopped(&held, stop, Stop::Work(None)).await;
-                }
-            };
-            if cancelled {
-                run.status = Ran::Cancelled;
+            Ran::Exited(status) if !status.success() => {
+                format!("the worker's command failed: {status}")
             }
-            if let Some(usage) = &usage {
-                trace.usage(usage);
+            Ran::Cut { .. } => {
+                "the claim's lease had ten minutes left, so cm killed the worker's command"
+                    .to_owned()
             }
-            let ended = match run.status {
-                Ran::Cancelled => {
-                    trace.outcome("cancelled");
-                    eprintln!("cm work: card cancelled, leaving the worktree without reporting");
-                    return Ok(());
-                }
-                Ran::Exited(status) if !status.success() => {
-                    format!("the worker's command failed: {status}")
-                }
-                Ran::Cut { .. } => {
-                    trace.outcome("lease_cutoff");
-                    "the claim's lease had ten minutes left, so cm killed the worker's command"
-                        .to_owned()
-                }
-                Ran::Exited(status) => format!("the worker's command ended with {status}"),
-            };
-            let mut outcome = harness::said(dir, kind);
-            if let Outcome::Release(problem) = &outcome
-                && let Some(kit) = &plan.kit
-                && kit.harness == "codex-exec"
-                && let Some(line) = run.codex_refusal()
-            {
-                if let OnRefusal::Retry = on_refusal {
-                    eprintln!(
-                        "cm work: provider refused and {problem}, retrying once in the same clone"
-                    );
-                    on_refusal = OnRefusal::Ask;
-                    continue;
-                }
-                outcome = refusal_ask(dir, kit, line);
+            Ran::Exited(status) => format!("the worker's command ended with {status}"),
+        };
+        let mut outcome = harness::said(dir, kind);
+        let ending = if let Outcome::Missing(problem) | Outcome::Invalid(problem) = &outcome
+            && let Some(kit) = &plan.kit
+            && kit.harness == "codex-exec"
+            && let Some(line) = run.codex_refusal()
+        {
+            if let OnRefusal::Retry = on_refusal {
+                eprintln!(
+                    "cm work: provider refused and {problem}, retrying once in the same clone"
+                );
+                trace.failed(Failure::ProviderRefused);
+                on_refusal = OnRefusal::Ask;
+                continue;
             }
-            if matches!(run.status, Ran::Exited(status) if !status.success()) {
-                trace.outcome("worker_failed");
-                trace.error("worker failed");
+            outcome = refusal_ask(dir, kit, line);
+            Err(Failure::ProviderRefused)
+        } else {
+            match &outcome {
+                _ if matches!(run.status, Ran::Cut { .. }) => Err(Failure::LeaseCutoff),
+                _ if matches!(run.status, Ran::Exited(status) if !status.success()) => {
+                    Err(Failure::WorkerFailed)
+                }
+                Outcome::Missing(_) => Err(Failure::MissingResult),
+                Outcome::Invalid(_) => Err(Failure::InvalidResult),
+                Outcome::Blocked(_) => Err(Failure::Blocked),
+                Outcome::Ask(_) => Ok("ask"),
+                Outcome::Submit { .. } => Ok("submit"),
+                Outcome::Verdict { .. } => Ok("verdict"),
+                Outcome::Result(_) => Ok("bug_result"),
             }
-            return report_worker(
+        };
+        let result = trace
+            .in_scope(report_worker(
                 ctx,
                 &held,
                 run.status,
@@ -2444,11 +2480,15 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                 outcome,
                 ended,
                 merge_tip.as_ref(),
-            )
+            ))
             .await;
+        match ending {
+            Err(category) => trace.failed(category),
+            Ok(_) if result.is_err() => trace.failed(Failure::Report),
+            Ok(kind) => trace.outcome(kind),
         }
-    };
-    trace.result(finish).await
+        return result;
+    }
 }
 
 fn refusal_ask(dir: &Path, kit: &crate::spend::Kit, line: &str) -> Outcome {
@@ -2479,7 +2519,7 @@ async fn report_worker(
         usage: usage.clone(),
     };
     let report = match outcome {
-        Outcome::Release(problem) => {
+        Outcome::Missing(problem) | Outcome::Invalid(problem) => {
             let mut reason = format!("{ended}, and {problem}");
             if let Ran::Cut { cutoff, program } = ran {
                 reason.push_str(&format!(

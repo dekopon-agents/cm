@@ -6,7 +6,7 @@ use super::{
 use crate::api::{self, types};
 use crate::error::Error;
 use crate::id::{Id, same};
-use crate::telemetry::{Launch, Span};
+use crate::telemetry::Launch;
 use crate::{Ctx, plan};
 use types::{ClaimReply, RoleView, StateView, StateWord};
 
@@ -187,7 +187,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         Word::Replace => bug_report(Some(types::RemedyWord::Replace), args.commit, None),
         Word::Ship => submission(commit_revision(args.commit), Vec::new(), None),
     };
-    match send_report(&held, Report::result(body)).await {
+    match send_report(&held, launch, Report::result(body)).await {
         Ok(receipt) => ctx.answer(&receipt),
         Err(error) => Err(release(&held, launch, Step::Result { noted }, error).await),
     }
@@ -226,17 +226,22 @@ impl From<Error> for FailedWrite {
     }
 }
 
-async fn send_report(held: &Held, report: Report) -> Result<types::Written, FailedWrite> {
+async fn send_report(
+    held: &Held,
+    launch: Launch<'_>,
+    report: Report,
+) -> Result<types::Written, FailedWrite> {
     let mut retried = false;
-    api::patiently_with(|| report.send(held, Signer::Lane), || retried = true)
-        .await
-        .map_err(|error| {
-            let mut failure = FailedWrite::from(error);
-            if retried {
-                failure.confirmation = Confirmation::NoReceipt;
-            }
-            failure
-        })
+    let began = std::time::SystemTime::now();
+    let result = api::patiently_with(|| report.send(held, Signer::Lane), || retried = true).await;
+    report.trace(launch, began, result.is_ok());
+    result.map_err(|error| {
+        let mut failure = FailedWrite::from(error);
+        if retried {
+            failure.confirmation = Confirmation::NoReceipt;
+        }
+        failure
+    })
 }
 
 async fn release(held: &Held, launch: Launch<'_>, step: Step, failed: FailedWrite) -> Error {
@@ -262,8 +267,7 @@ async fn release(held: &Held, launch: Launch<'_>, step: Step, failed: FailedWrit
         reason: reason.clone(),
         usage: None,
     };
-    let trace = Span::new("cm.release", Some(launch));
-    match trace.result(send_report(held, Report::release(body))).await {
+    match send_report(held, launch, Report::release(body)).await {
         Ok(_) => {
             eprintln!("cm: released claim {claim}");
             stopped

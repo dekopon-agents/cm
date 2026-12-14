@@ -33,7 +33,7 @@ use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
 use crate::spawn::Spec;
 use crate::spend::{Kit, Price};
-use crate::telemetry::{self, Span};
+use crate::telemetry;
 use crate::tokens;
 use crate::work::{CloneOrigins, WorkerClone};
 use crate::worktree::{Checkout, MERGE};
@@ -257,12 +257,7 @@ struct PlannedLane<'a, 'c> {
 }
 
 impl Pass<'_> {
-    // Record every failed read before checking for interrupts, even when the
-    // loop already printed this outage on a previous pass.
-    pub(super) fn read<T>(&mut self, trace: &Span, read: Read, result: &Result<T, Error>) {
-        if result.is_err() {
-            trace.error(super::DUTY_FAILED);
-        }
+    pub(super) fn read<T>(&mut self, read: Read, result: &Result<T, Error>) {
         self.notices.read(read, result);
     }
 
@@ -304,7 +299,6 @@ impl Pass<'_> {
         lanes: &[types::LaneDemand],
         events: &types::Events,
         demand: DemandTime,
-        trace: &Span,
     ) -> super::FilingResult {
         if self.interrupted().await {
             return Ok(());
@@ -318,7 +312,7 @@ impl Pass<'_> {
             return Ok(());
         }
         let board = async { call!(with(epoch, "read")?, get_board, epoch.as_str(), None) }.await;
-        self.read(trace, Read::Board, &board);
+        self.read(Read::Board, &board);
         if self.interrupted().await {
             return Ok(());
         }
@@ -348,7 +342,6 @@ impl Pass<'_> {
             )
             .await
             {
-                trace.error(super::DUTY_FAILED);
                 span.in_scope(|| tracing::info!("cm run: faults: {error}"));
             }
             if self.notices.spend_held() {
@@ -613,70 +606,56 @@ impl Pass<'_> {
                     break;
                 }
                 let mut pushed_through = None;
-                let trace = Span::new(
-                    "cm.start",
-                    Some(telemetry::Launch {
-                        id: Some(launch.as_str()),
-                        card: None,
-                        lane,
-                        account: account_name.as_deref(),
-                    }),
-                );
-                trace.requested_card(card);
+                let began = SystemTime::now();
                 let start = tracing::info_span!("start", lane, card, %launch, account = account_name.as_deref());
-                let started = trace
-                    .result(async {
-                        let authorize = || {
-                            setup = self.refresh_starts(lane);
-                            if matches!(setup, Starts::Hold) {
-                                trace.outcome("setup_held");
-                                return None;
-                            }
-                            if self.spend_held() {
-                                trace.outcome("spend_held");
-                                return None;
-                            }
-                            let now = OffsetDateTime::now_utc();
-                            let at = now.unix_timestamp().max(0) as u64;
-                            match permission(now) {
-                                Permission::Start => Some(at),
-                                Permission::PushThrough(until) => {
-                                    pushed_through = Some(until);
-                                    Some(at)
-                                }
-                                Permission::Hold => {
-                                    trace.outcome("authorization_expired");
-                                    None
-                                }
-                            }
-                        };
-                        let mut reserved_at = None;
-                        let reserve = |at| reserved_at = Some(at);
-                        let confirmed =
-                            confirm_start(epoch, lane, &launch, reserve, authorize, &start).await;
-                        if let Some(at) = reserved_at {
-                            plan.budget.reserve(at);
-                            self.targets.remember(&launch, lane, card, at);
+                let started = async {
+                    let authorize = || {
+                        setup = self.refresh_starts(lane);
+                        if matches!(setup, Starts::Hold) {
+                            return None;
                         }
-                        if !confirmed? {
-                            return Ok(None);
+                        if self.spend_held() {
+                            return None;
                         }
-                        let _start = start.enter();
-                        self.targets.confirm(&launch);
-                        in_flight.insert(card);
-                        self.history.confirm(lane, &launch, ready.logs(), card);
-                        launch_worker(
-                            ctx,
-                            epoch,
-                            (lane, card),
-                            ready,
-                            &launch,
-                            &events.entries,
-                            self.history,
-                        )
-                        .map(Some)
-                    })
-                    .await;
+                        let now = OffsetDateTime::now_utc();
+                        let at = now.unix_timestamp().max(0) as u64;
+                        match permission(now) {
+                            Permission::Start => Some(at),
+                            Permission::PushThrough(until) => {
+                                pushed_through = Some(until);
+                                Some(at)
+                            }
+                            Permission::Hold => None,
+                        }
+                    };
+                    let mut reserved_at = None;
+                    let reserve = |at| reserved_at = Some(at);
+                    let confirmed =
+                        confirm_start(epoch, lane, &launch, reserve, authorize, &start).await;
+                    if let Some(at) = reserved_at {
+                        plan.budget.reserve(at);
+                        self.targets.remember(&launch, lane, card, at);
+                    }
+                    if !confirmed? {
+                        return Ok(None);
+                    }
+                    let _start = start.enter();
+                    self.targets.confirm(&launch);
+                    in_flight.insert(card);
+                    self.history.confirm(lane, &launch, ready.logs(), card);
+                    let _timing = telemetry::Start::finished(began).attach();
+                    launch_worker(
+                        ctx,
+                        epoch,
+                        (lane, card),
+                        ready,
+                        &launch,
+                        &events.entries,
+                        self.history,
+                    )
+                    .map(Some)
+                }
+                .await;
                 let _start = start.enter();
                 if let (Some((account, gauge, _)), Some(until)) = (&mut meter, pushed_through) {
                     gauge.announce(*account, until);
@@ -684,7 +663,6 @@ impl Pass<'_> {
                 match started {
                     Ok(None) => break,
                     Ok(Some(Launch::SetupFailed { at, outcome })) => {
-                        trace.error("setup failed");
                         self.history.record(&launch, at, outcome);
                         break;
                     }
@@ -1697,7 +1675,6 @@ impl<'a> Model<'a> {
             command,
             "cm work",
             self.logs,
-            lane,
             launch,
             Some(&self.account().to_string()),
         )
@@ -1722,7 +1699,6 @@ fn detach(
     mut command: Spec,
     name: &str,
     logs: &Path,
-    lane: &str,
     launch: &Id,
     account: Option<&str>,
 ) -> Result<Launch, Error> {
@@ -1739,15 +1715,7 @@ fn detach(
         .map_err(|error| Error::io(&log_path, error.into()))?;
     let stderr = log.try_clone().map_err(|e| Error::io(&log_path, e))?;
     command.env(RUN_WORKER_LAUNCH, launch.as_str());
-    telemetry::runner_child(
-        &mut command,
-        telemetry::Launch {
-            id: Some(launch.as_str()),
-            card: None,
-            lane,
-            account,
-        },
-    );
+    telemetry::runner_child(&mut command, account);
     let pid = command.detached(log, stderr).map_err(|e| Error::Tool {
         command: name.to_owned(),
         why: e.to_string(),
@@ -1901,7 +1869,7 @@ fn launch_worker(
                     "checkout=after-claim".to_owned()
                 }
             };
-            let worker = detach(command, "cm ship-worker", logs, lane, launch, None)?;
+            let worker = detach(command, "cm ship-worker", logs, launch, None)?;
             if let Err(error) = ctx.show(&started, || {
                 format!("lane={lane} launch={launch} card={card} {description}")
             }) {

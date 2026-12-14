@@ -324,28 +324,37 @@ traces. The traces-specific setting takes precedence. The default protocol is HT
 Set `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` to select
 `http/protobuf`, `http/json`, or `grpc`. A general HTTP endpoint gets `/v1/traces` appended.
 
-The `cm.pass` span covers the pass. Use `cm.launch_id` to find a launch's start, claim,
-worker and verdict or release spans. They carry `cm.lane` and, for model workers,
-`cm.account`. Claim spans record `cm.card` when the API grants the claim or returns
-`claim_closed` on a retry. A model start records `cm.requested_card` while the worker
-is still acquiring the claim.
-When a harness reports token usage, `cm.worker` records its input, cached input and output
-token counts. A saved report keeps the original worker account for `cm work --resend`.
+Search `cm.work_card` for a work card across loops. Every span carries that name
+(the part before the first `~`), the full claimed piece in `cm.card`, `cm.epoch`,
+`cm.lane` and `cm.launch_id`. The start and claim also carry `cm.requested_card`
+when the caller named a card. The worker exports the original start interval
+once the API identifies the piece. Idle passes and starts without a known claim
+send nothing. The resource names the sender as `cm`, `cm-worker-codex` or
+`cm-worker-claude`. Its `service.version` identifies the cm build sending the spans.
+
+Each harness attempt has a `cm.worker` span with `cm.outcome`. Failures set error
+status and `error.type` without including the worker's response. Configured workers
+record `gen_ai.request.model` and `cm.effort`. When known, `gen_ai.usage.*` records
+input, cache reads, cache writes and output, and `cm.cost_usd` uses the same cost as
+`cm spend`. Follow the report in `cm.submit`, `cm.ask`, `cm.verdict`, `cm.bug_result`
+or `cm.release`. Submissions include `cm.commit` and, for pull requests, `cm.pull`.
+A saved report keeps the original worker account for `cm work --resend`.
 
 For a traced `cm claim`, cm saves the launch ID under the epoch's local state directory
-in `trace-launches`, keyed by a hash of the API address, lane and claim ID. This lets
-`cm release` and `cm verdict` recover the launch across processes and retries. They get
-the card ID from the receipt or a `claim_closed` refusal. On another machine or without
-that record, pass `--launch <id>` alongside `--lane` and `--claim` to include the launch
-in the trace.
+in `trace-launches`, keyed by a hash of the API address, lane and claim ID. Hand reports
+recover it across processes and retries and get the card from the receipt or a
+`claim_closed` refusal. On another machine or without that record, pass `--launch <id>`
+alongside `--lane` and `--claim`. Reports without a known launch or card still run
+but emit no span.
 
 For each traced Codex or Claude Code launch, cm starts a temporary loopback relay
 and passes the worker the trace context of `cm.worker`. Only cm knows the runner's
 collector URL and headers. The relay accepts trace batches up to 4 MiB, replaces
-worker resources with the runner's resource attributes and launch labels, and keeps
-span attributes. It builds a fresh request with the runner's headers and follows
-no redirects. This also applies to `cm work` with a configured harness. An unknown
-command supplied explicitly receives no relay.
+worker resources with the runner's resource attributes and launch labels, and applies
+those labels to every span. Other span attributes are preserved. The relay builds a
+fresh request with the runner's headers and follows no redirects. This also applies to
+`cm work` with a configured harness. An unknown command supplied explicitly receives
+no relay.
 
 Codex receives per-launch overrides for all three exporters and the header helper.
 cm checks the user config and selected profile for a gRPC trace exporter so the

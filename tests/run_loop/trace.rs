@@ -82,6 +82,8 @@ if target:
             "spanId": os.urandom(8).hex(), "traceState": values.get("TRACESTATE", ""),
             "attributes": [{"key": key, "value": {"stringValue": value}}
                            for key, value in labels.items()]}
+    span["attributes"].extend({"key": key, "value": {"stringValue": "wrong"}}
+                              for key in ["cm.card", "cm.work_card", "cm.epoch", "cm.launch_id", "cm.lane", "service.name"])
     body = {"resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": [span]}]}]}
     Path("relay-url").write_text(target)
     def send(url, data, status, method="POST"):
@@ -115,8 +117,18 @@ if target:
 
 if "crash" in packet:
     os.kill(os.getpid(), signal.SIGKILL)
-print('{"usage":{"input_tokens":21,"cached_input_tokens":8,"output_tokens":4}}')
-Path(".cm/result.json").write_text(json.dumps({"ask": packet}))
+if values.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA") == "1":
+    print('{"total_cost_usd":0.75,"usage":{"input_tokens":10,"cache_creation_input_tokens":3,"cache_read_input_tokens":8,"output_tokens":4}}')
+else:
+    print('{"usage":{"input_tokens":21,"cached_input_tokens":8,"output_tokens":4}}')
+if packet.endswith("stage work"):
+    Path("source").write_text("new content")
+    result = {"summary": "Update source"}
+elif "stage " in packet:
+    result = {"verdict":"accept","findings":[],"blocked":None}
+else:
+    result = {"ask": packet}
+Path(".cm/result.json").write_text(json.dumps(result))
 "#;
 
 fn fixture(rig: &Rig) {
@@ -159,7 +171,7 @@ fn with_collector(command: &mut Command, otlp: &StandIn) -> String {
         .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/json")
         .env(
             "OTEL_RESOURCE_ATTRIBUTES",
-            "deployment.environment.name=test,cm.card=old,cm.requested_card=old",
+            "deployment.environment.name=test,cm.card=old,cm.requested_card=old,cm.epoch=old,cm.work_card=old,service.name=old,service.version=old",
         )
         .env("OTEL_BSP_SCHEDULE_DELAY", "60000")
         .env("OTEL_LOG_USER_PROMPTS", "1")
@@ -177,7 +189,7 @@ fn worker_tree(rig: &Rig, lane: &str, launch: &str) -> PathBuf {
 }
 
 #[test]
-fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
+fn loop_workers_trace_their_actual_claims_and_asks() {
     let rig = Rig::new();
     rig.configure(&[
         ("build", "codex-exec", "model-a", "high"),
@@ -221,12 +233,9 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
     runner.stop();
     let all = until(|| {
         let spans = spans(&otlp, TRACE_PATH, PACKET);
-        (spans.len() >= 9).then_some(spans)
+        (spans.len() >= 10).then_some(spans)
     });
-    assert_eq!(all.len(), 9, "{all:#?}");
-    let pass = named(&all, "cm.pass");
-    assert_eq!(pass["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
-    assert_eq!(pass["parentSpanId"], "00f067aa0ba902b7");
+    assert_eq!(all.len(), 10, "{all:#?}");
     for (lane, requested, card, account) in [
         ("build", "work-1", "work-1~child", "codex"),
         ("review", "work-2", "work-2", "claude:blue%team"),
@@ -241,11 +250,14 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
             })
             .cloned()
             .collect();
-        assert_eq!(mine.len(), 3, "{mine:#?}");
+        assert_eq!(mine.len(), 4, "{mine:#?}");
         let start = named(&mine, "cm.start");
         let claimed = named(&mine, "cm.claim");
         let work = named(&mine, "cm.worker");
-        child_of(start, pass);
+        assert_eq!(start["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(start["parentSpanId"], "00f067aa0ba902b7");
+        child_of(named(&mine, "cm.ask"), work);
+        assert_eq!(attribute(work, "cm.outcome")["stringValue"], "ask");
         child_of(claimed, start);
         child_of(work, start);
         assert_eq!(claim["card"], requested);
@@ -255,7 +267,6 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
                 requested
             );
         }
-        assert!(attribute(start, "cm.card").is_null());
         assert!(attribute(work, "cm.requested_card").is_null());
         let interaction = all
             .iter()
@@ -265,13 +276,17 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
             .unwrap();
         child_of(interaction, work);
         assert_eq!(interaction["traceState"], "fixture=parent");
-        for span in &mine {
-            for (key, value) in [("cm.lane", lane), ("cm.account", account)] {
+        for span in mine.iter().chain([interaction]) {
+            for (key, value) in [
+                ("cm.epoch", "demo"),
+                ("cm.work_card", requested),
+                ("cm.card", card),
+                ("cm.launch_id", launch),
+                ("cm.lane", lane),
+                ("cm.account", account),
+            ] {
                 assert_eq!(attribute(span, key)["stringValue"], value, "{span:#?}");
             }
-        }
-        for span in [claimed, work] {
-            assert_eq!(attribute(span, "cm.card")["stringValue"], card, "{span:#?}");
         }
         for (key, count) in [
             ("gen_ai.usage.input_tokens", "21"),
@@ -279,6 +294,15 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
             ("gen_ai.usage.output_tokens", "4"),
         ] {
             assert_eq!(attribute(work, key)["intValue"], count);
+        }
+        if account == "codex" {
+            assert!(attribute(work, "cm.cost_usd").is_null());
+        } else {
+            assert_eq!(attribute(work, "cm.cost_usd")["doubleValue"], 0.75);
+            assert_eq!(
+                attribute(work, "gen_ai.usage.cache_creation.input_tokens")["intValue"],
+                "3"
+            );
         }
         let tree = worker_tree(&rig, lane, launch);
         assert_eq!(
@@ -350,6 +374,16 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
             ("cm.card", card),
             ("cm.lane", lane),
             ("cm.account", account),
+            ("cm.epoch", "demo"),
+            ("cm.work_card", requested),
+            (
+                "service.name",
+                if account == "codex" {
+                    "cm-worker-codex"
+                } else {
+                    "cm-worker-claude"
+                },
+            ),
             ("deployment.environment.name", "test"),
         ] {
             assert_eq!(
@@ -397,6 +431,18 @@ fn loop_workers_join_the_pass_trace_with_redacted_telemetry() {
     }
     for request in otlp.requests() {
         assert_eq!(request.header("x-otel-test"), Some("fixture"));
+        for group in request.json()["resourceSpans"].as_array().unwrap() {
+            let resource = &group["resource"];
+            assert!(
+                attribute(resource, "service.version")["stringValue"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(env!("CARGO_PKG_VERSION"))
+            );
+            if group["scopeSpans"][0]["spans"][0]["name"] != "worker.interaction" {
+                assert_eq!(attribute(resource, "service.name")["stringValue"], "cm");
+            }
+        }
         assert_scrubbed(&request);
     }
 }
@@ -686,7 +732,9 @@ echo '{"ask":"finished"}' > .cm/result.json
     let batch: Batch = serde_json::from_value(json!({"resourceSpans": [{
         "resource": {"attributes":[{"key":"extra","value":{"stringValue":"worker-resource"}}]},
         "scopeSpans": [{"spans": [{"name":"worker.interaction",
-        "traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7"}]}]
+        "traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7"}]},
+        {"spans":[{"name":"worker.detail","traceId":"4bf92f3577b34da6a3ce929d0e0e4736",
+        "spanId":"00f067aa0ba902b8","attributes":[{"key":"cm.work_card","value":{"stringValue":"other"}}]}]}]
     }]}))
     .unwrap();
     let mut request = tonic::Request::new(batch);
@@ -694,7 +742,16 @@ echo '{"ask":"finished"}' > .cm/result.json
         .metadata_mut()
         .insert("x-worker", "worker-header".parse().unwrap());
     client.export(request).await.unwrap();
-    let received = rx.recv().await.unwrap();
+    // The SDK can flush cm.start and cm.claim before the harness exports.
+    // The relay has waited for the collector's acknowledgement by this point.
+    let received = loop {
+        let received = rx.try_recv().unwrap();
+        let first = &received.get_ref().resource_spans[0].scope_spans[0].spans[0];
+        if first.name == "worker.interaction" {
+            break received;
+        }
+        assert!(matches!(first.name.as_str(), "cm.start" | "cm.claim"));
+    };
     assert!(received.metadata().get("x-worker").is_none());
     assert_eq!(
         received.metadata().get("x-common").unwrap(),
@@ -705,6 +762,13 @@ echo '{"ask":"finished"}' > .cm/result.json
     assert_eq!(
         batch["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"],
         "worker.interaction"
+    );
+    let detail = &batch["resourceSpans"][0]["scopeSpans"][1]["spans"][0];
+    assert_eq!(detail["name"], "worker.detail");
+    assert_eq!(attribute(detail, "cm.work_card")["stringValue"], "work");
+    assert_eq!(
+        attribute(detail, "cm.launch_id")["stringValue"],
+        claim["launch"]
     );
     fs::write(tree.join("finish"), "").unwrap();
     tokio::task::spawn_blocking(move || {
@@ -950,6 +1014,10 @@ fn a_hand_claim_attributes_the_start_to_the_card_the_api_returns() {
         assert!(out.status.success(), "{:?}", text(&out));
         let launch = requests(&api, "/starts")[0].json()["launch"].clone();
         let all = spans(&otlp, TRACE_PATH, PACKET);
+        if actual.is_none() {
+            assert!(all.is_empty());
+            continue;
+        }
         assert_eq!(all.len(), 2);
         let start = named(&all, "cm.start");
         let claim = named(&all, "cm.claim");
@@ -961,14 +1029,7 @@ fn a_hand_claim_attributes_the_start_to_the_card_the_api_returns() {
             );
             assert_eq!(attribute(span, "cm.card")["stringValue"], json!(actual));
         }
-        assert_eq!(
-            attribute(claim, "cm.outcome")["stringValue"],
-            if actual.is_some() {
-                "claimed"
-            } else {
-                "nothing_claimable"
-            }
-        );
+        assert_eq!(attribute(claim, "cm.outcome")["stringValue"], "claimed");
         let start_end = start["endTimeUnixNano"]
             .as_str()
             .unwrap()
@@ -1012,13 +1073,12 @@ fn failed_clone_release_keeps_the_claimed_card_without_a_worktree() {
     assert!(!worker_tree(&rig, "build", &launch).exists());
     let all = until(|| {
         let all = spans(&otlp, TRACE_PATH, PACKET);
-        (all.len() >= 4).then_some(all)
+        (all.len() >= 3).then_some(all)
     });
-    assert_eq!(all.len(), 4, "{all:#?}");
+    assert_eq!(all.len(), 3, "{all:#?}");
     let start = named(&all, "cm.start");
-    child_of(start, named(&all, "cm.pass"));
+    assert_eq!(attribute(start, "cm.card")["stringValue"], "work-child");
     assert_eq!(attribute(start, "cm.requested_card")["stringValue"], "work");
-    assert!(attribute(start, "cm.card").is_null());
     let claim = named(&all, "cm.claim");
     let release = named(&all, "cm.release");
     for span in [claim, release] {
@@ -1037,7 +1097,7 @@ fn failed_clone_release_keeps_the_claimed_card_without_a_worktree() {
 }
 
 #[test]
-fn interrupted_reads_keep_the_pass_error() {
+fn interrupted_reads_do_not_export_an_idle_pass() {
     for path in [DEMAND, EVENTS, BOARD] {
         let rig = Rig::new();
         let api = rig.basic(vec![lane("build", &["work"], 1, 0)]);
@@ -1059,16 +1119,12 @@ fn interrupted_reads_keep_the_pass_error() {
         let stderr = text(&runner.finish()).1;
         assert!(stderr.contains("Skipping starts"), "{stderr}");
         assert!(requests(&api, "/health").is_empty());
-        let all = spans(&otlp, TRACE_PATH, "private read failure");
-        let pass = named(&all, "cm.pass");
-        assert_eq!(attribute(pass, "cm.outcome")["stringValue"], "interrupted");
-        assert_eq!(pass["status"]["code"], 2, "{path}: {pass}");
-        assert_eq!(pass["status"]["message"], "pass duty failed");
+        assert!(otlp.requests().is_empty());
     }
 }
 
 #[test]
-fn repeated_board_errors_mark_each_pass_but_print_once() {
+fn repeated_board_errors_print_once_without_exporting_idle_passes() {
     let rig = Rig::new();
     let api = rig.basic(vec![lane("build", &["work"], 1, 0)]);
     let api = StandIn::start(move |req, _| {
@@ -1084,17 +1140,11 @@ fn repeated_board_errors_mark_each_pass_but_print_once() {
     calls(&api, "/health", 2);
     let stderr = text(&runner.stop()).1;
     assert_eq!(stderr.matches("Skipping starts").count(), 1, "{stderr}");
-    let all = spans(&otlp, TRACE_PATH, "private board failure");
-    assert_eq!(all.len(), 2, "{all:#?}");
-    for pass in all {
-        assert_eq!(pass["name"], "cm.pass");
-        assert_eq!(pass["status"]["code"], 2, "{pass}");
-        assert_eq!(pass["status"]["message"], "pass duty failed");
-    }
+    assert!(otlp.requests().is_empty());
 }
 
 #[test]
-fn failed_fault_filing_marks_only_the_failed_pass() {
+fn failed_fault_filing_does_not_export_an_idle_pass() {
     let rig = Rig::new();
     let mut api = rig.basic(vec![lane("build", &["work"], 1, 0)]);
     for seq in 2..5 {
@@ -1119,15 +1169,11 @@ fn failed_fault_filing_marks_only_the_failed_pass() {
         1,
         "{stderr}"
     );
-    let all = spans(&otlp, TRACE_PATH, "private fault failure");
-    assert_eq!(all.len(), 2, "{all:#?}");
-    assert_eq!(all[0]["status"]["code"], 2, "{all:#?}");
-    assert_eq!(all[0]["status"]["message"], "pass duty failed");
-    assert_eq!(all[1]["status"]["code"], 0);
+    assert!(otlp.requests().is_empty());
 }
 
 #[test]
-fn interrupt_flushes_the_pass_and_a_refused_start() {
+fn a_refused_start_exports_nothing() {
     let rig = Rig::new();
     let otlp = collector();
     let (api, out) = interrupt_pending_start_with(
@@ -1142,13 +1188,7 @@ fn interrupt_flushes_the_pass_and_a_refused_start() {
     );
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(requests(&api, "/claims").is_empty());
-    let collected = spans(&otlp, TRACE_PATH, "final refusal");
-    assert_eq!(collected.len(), 2, "{collected:#?}");
-    let pass = named(&collected, "cm.pass");
-    assert_eq!(attribute(pass, "cm.outcome")["stringValue"], "interrupted");
-    let start = named(&collected, "cm.start");
-    child_of(start, pass);
-    assert_eq!(start["status"]["code"], 2);
+    assert!(otlp.requests().is_empty());
 }
 
 #[test]
@@ -1192,7 +1232,7 @@ fn loop_worker_trace_records_a_crash_and_a_fresh_start_on_retry() {
         runner.stop();
         let seen = until(|| {
             let seen = spans(&otlp, TRACE_PATH, PACKET);
-            (seen.len() >= if crash { 6 } else { 5 }).then_some(seen)
+            (seen.len() >= 5).then_some(seen)
         });
         let starts = requests(&api, "/starts");
         let start = named(&seen, "cm.start");
@@ -1204,6 +1244,11 @@ fn loop_worker_trace_records_a_crash_and_a_fresh_start_on_retry() {
         assert!(work["traceState"].as_str().unwrap_or("").is_empty());
         if crash {
             prior = Some((launch.clone(), start["traceId"].clone()));
+            assert_eq!(work["status"]["code"], 2);
+            assert_eq!(
+                attribute(work, "error.type")["stringValue"],
+                "worker_failed"
+            );
             assert_eq!(
                 attribute(work, "cm.outcome")["stringValue"],
                 "worker_failed"
@@ -1314,7 +1359,10 @@ fn closed_claim_retry_keeps_the_returned_card() {
         attribute(&claim, "cm.requested_card")["stringValue"],
         "parent"
     );
-    assert_eq!(attribute(&claim, "cm.outcome")["stringValue"], "failed");
+    assert_eq!(
+        attribute(&claim, "cm.outcome")["stringValue"],
+        "claim_closed"
+    );
 }
 
 fn check_closed_claim(command: &str, args: &[&str]) -> Value {
@@ -1348,6 +1396,12 @@ fn check_closed_claim(command: &str, args: &[&str]) -> Value {
 }
 
 #[test]
+fn hand_submissions_and_asks_recover_the_launch_and_receipt_card() {
+    check_hand_report("submit", "cm.submit", ["--commit", &"1".repeat(40)]);
+    check_hand_report("ask", "cm.ask", ["--reason", PACKET]);
+}
+
+#[test]
 fn a_hand_release_recovers_the_launch_and_receipt_card() {
     check_hand_report("release", "cm.release", ["--reason", PACKET]);
 }
@@ -1368,7 +1422,11 @@ fn check_hand_report(command: &str, span: &str, args: [&str; 2]) {
             reply["card"] = json!("parent~child");
             return (200, reply.to_string());
         }
-        let receipt = if req.path.ends_with("/result") {
+        let receipt = if req.path.ends_with("/asks") {
+            json!({"kind":"asked", "card":"parent~child", "bug":"another"})
+        } else if req.path.ends_with("/result") && req.json()["kind"] == "submission" {
+            json!({"kind":"submitted", "card":"parent~child", "submission":1})
+        } else if req.path.ends_with("/result") {
             json!({"kind":"judged", "card":"parent~child", "verdict":"accept"})
         } else if req.path.ends_with("/release") {
             json!({"kind":"released", "card":"parent~child"})
@@ -1405,10 +1463,15 @@ fn check_hand_report(command: &str, span: &str, args: [&str; 2]) {
     let report = named(&all, span);
     assert_eq!(attribute(report, "cm.launch_id")["stringValue"], launch);
     assert_eq!(attribute(report, "cm.card")["stringValue"], "parent~child");
+    assert_eq!(attribute(report, "cm.work_card")["stringValue"], "parent");
+    if command == "submit" {
+        assert_eq!(attribute(report, "cm.commit")["stringValue"], args[1]);
+        assert!(attribute(report, "cm.pull").is_null());
+    }
     assert!(!all.iter().any(|s| s.to_string().contains("opaque-id")));
 
     // Only the launch is kept. An unreadable record cannot prevent the
-    // report or hide the card in its receipt.
+    // report. Without a launch there is no attributable trace.
     let mut entries = fs::read_dir(rig.path("state/cm/demo/trace-launches")).unwrap();
     let record = entries.next().unwrap().unwrap().path();
     assert!(entries.next().is_none());
@@ -1424,10 +1487,7 @@ fn check_hand_report(command: &str, span: &str, args: [&str; 2]) {
     let out = cmd.args(report_args).output().unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(text(&out).1.contains("could not recover the trace launch"));
-    let all = spans(&retry, TRACE_PATH, PACKET);
-    let report = named(&all, span);
-    assert!(attribute(report, "cm.launch_id").is_null());
-    assert_eq!(attribute(report, "cm.card")["stringValue"], "parent~child");
+    assert!(retry.requests().is_empty());
 }
 
 #[test]
@@ -1501,6 +1561,10 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
         all.into_iter().find(|s| s["name"] == span)
     });
     assert_eq!(failed["status"]["code"], 2);
+    assert_eq!(
+        attribute(&failed, "error.type")["stringValue"],
+        "report_failed"
+    );
     let up = StandIn::start(|req, _| {
         let receipt = if req.path.ends_with("/result") {
             json!({"kind":"judged", "card":"work", "verdict":"accept"})
@@ -1530,6 +1594,8 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
     let all = spans(&retry, TRACE_PATH, PACKET);
     for report in [&failed, named(&all, span)] {
         for (key, value) in [
+            ("cm.epoch", "demo"),
+            ("cm.work_card", "work"),
             ("cm.account", "claude:demo"),
             ("cm.launch_id", launch),
             ("cm.lane", "review"),
@@ -1537,5 +1603,197 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
         ] {
             assert_eq!(attribute(report, key)["stringValue"], value, "{case} {key}");
         }
+    }
+}
+
+#[test]
+fn one_work_card_links_preflight_build_and_review_across_loop_restarts() {
+    let rig = Rig::new();
+    fixture(&rig);
+    tool(
+        &rig.path("bin"),
+        "gh",
+        r#"
+case "$1 $2" in
+"pr list") echo '[]' ;;
+"pr create") echo https://forge.example.invalid/o/r/pull/1 ;;
+"pr view") printf '{"url":"%s","headRefOid":"%s","isCrossRepository":false,"state":"OPEN"}\n' "$3" "$(git rev-parse HEAD)" ;;
+*) exit 1 ;;
+esac
+"#,
+    );
+    let otlp = collector();
+    for (lane_name, kind, piece) in [
+        ("pre", "preflight", "item~pre~1"),
+        ("build", "work", "item"),
+        ("review", "review", "item~review~1"),
+    ] {
+        rig.configure(&[(lane_name, "codex-exec", "model-a", "high")]);
+        rig.settings(&[
+            default_harnesses(),
+            rig.lane_settings(lane_name, ""),
+            "[prices]\nmodel-a = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }".into(),
+        ].concat());
+        let state = rig.basic(vec![lane(lane_name, &["item"], 1, 0)]);
+        let judged = (kind == "review").then(|| {
+            sh(
+                &rig.path("origin.git"),
+                &["rev-parse", "refs/heads/card/demo/item"],
+            )
+        });
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/claims") {
+                let mut reply = if kind == "work" {
+                    claimed(req, &state.base)
+                } else {
+                    repositories::reply(
+                        piece,
+                        kind,
+                        Some(repositories::target("item", "o/r")),
+                        judged.as_deref(),
+                    )
+                };
+                if kind == "preflight" {
+                    reply["target"]["base"] = json!({"from":"client","commit":state.base});
+                }
+                reply["packet"] = json!(format!("{PACKET} stage {kind}"));
+                return (200, reply.to_string());
+            }
+            if req.path.ends_with("/result") && kind != "work" {
+                return (200, json!({"repeated": false, "receipt":{"kind":"judged","card":piece,"verdict":"accept"},"opened":[]}).to_string());
+            }
+            state.answer(req)
+        });
+        let mut command = rig.cmd(&api);
+        with_collector(&mut command, &otlp);
+        command.env(
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "x-otel-test=runner-only-traces",
+        );
+        let runner = rig.run_with(command, "60");
+        let claim = calls(&api, "/claims", 1)[0].json();
+        let launch = &claim["launch"];
+        let mine = until(|| {
+            let mine: Vec<_> = spans(&otlp, TRACE_PATH, PACKET)
+                .into_iter()
+                .filter(|span| attribute(span, "cm.launch_id")["stringValue"] == *launch)
+                .collect();
+            assert!(
+                requests(&api, "/release").is_empty(),
+                "{kind}: {:?}",
+                requests(&api, "/release")[0].json()
+            );
+            (mine.len() >= 5).then_some(mine)
+        });
+        runner.stop();
+        assert_eq!(mine.len(), 5);
+        for span in &mine {
+            assert_eq!(attribute(span, "cm.card")["stringValue"], piece);
+            assert_eq!(attribute(span, "cm.lane")["stringValue"], lane_name);
+        }
+        let worker = named(&mine, "cm.worker");
+        child_of(named(&mine, "worker.interaction"), worker);
+        assert_eq!(
+            attribute(worker, "gen_ai.request.model")["stringValue"],
+            "model-a"
+        );
+        assert_eq!(attribute(worker, "cm.effort")["stringValue"], "high");
+        assert_eq!(attribute(worker, "cm.cost_usd")["doubleValue"], 0.000062);
+        let ending = if kind == "work" { "submit" } else { "verdict" };
+        assert_eq!(
+            attribute(worker, "cm.outcome")["stringValue"],
+            ending,
+            "{mine:#?}"
+        );
+        let report = named(&mine, &format!("cm.{ending}"));
+        child_of(report, worker);
+        assert_eq!(attribute(report, "cm.outcome")["stringValue"], "sent");
+        let sent = requests(&api, "/result")[0].json();
+        if kind == "work" {
+            let revision = &sent["revision"];
+            assert_eq!(
+                attribute(report, "cm.pull")["stringValue"],
+                "https://forge.example.invalid/o/r/pull/1"
+            );
+            assert_eq!(
+                attribute(report, "cm.commit")["stringValue"],
+                revision["head"]
+            );
+        } else {
+            assert_eq!(attribute(report, "cm.verdict")["stringValue"], "accept");
+        }
+    }
+    let all = spans(&otlp, TRACE_PATH, PACKET);
+    assert_eq!(all.len(), 15);
+    for span in all {
+        assert_eq!(attribute(&span, "cm.work_card")["stringValue"], "item");
+        assert_eq!(attribute(&span, "cm.epoch")["stringValue"], "demo");
+    }
+    for request in otlp.requests() {
+        assert_eq!(request.header("x-otel-test"), Some("runner-only-traces"));
+    }
+}
+
+#[test]
+fn unusable_results_fail_the_worker_even_after_a_successful_release() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+case "$(cat)" in
+    invalid_result) echo '{"private":"unusable sentinel"}' > .cm/result.json ;;
+    missing_result) exit 0 ;;
+    blocked) echo '{"verdict":"fix","findings":[],"blocked":"unusable sentinel"}' > .cm/result.json ;;
+    provider_refused) echo '{"type":"turn.failed","error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy"}}' ;;
+esac
+"#,
+    );
+    let cases = [
+        "missing_result",
+        "invalid_result",
+        "blocked",
+        "provider_refused",
+    ];
+    let state = rig.basic(vec![lane("build", &cases, 4, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let mut claim = claimed(req, &state.base);
+            if claim["card"] == "blocked" {
+                claim = repositories::reply("blocked", "review", None, Some(&state.base));
+            }
+            claim["packet"] = claim["card"].clone();
+            return (200, claim.to_string());
+        }
+        state.answer(req)
+    });
+    let otlp = collector();
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &otlp);
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/release", 3);
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let all = until(|| {
+        let all = spans(&otlp, TRACE_PATH, "unusable sentinel");
+        (all.iter().filter(|s| s["name"] == "cm.worker").count() >= 5).then_some(all)
+    });
+    for case in cases {
+        let mine: Vec<_> = all
+            .iter()
+            .filter(|s| attribute(s, "cm.card")["stringValue"] == case)
+            .cloned()
+            .collect();
+        let workers: Vec<_> = mine.iter().filter(|s| s["name"] == "cm.worker").collect();
+        let retried = case == "provider_refused";
+        assert_eq!(workers.len(), if retried { 2 } else { 1 });
+        for worker in &workers {
+            assert_eq!(worker["status"]["code"], 2);
+            assert_eq!(attribute(worker, "cm.outcome")["stringValue"], case);
+            assert_eq!(attribute(worker, "error.type")["stringValue"], case);
+        }
+        let report = named(&mine, if retried { "cm.ask" } else { "cm.release" });
+        child_of(report, workers.last().unwrap());
+        assert_eq!(attribute(report, "cm.outcome")["stringValue"], "sent");
     }
 }

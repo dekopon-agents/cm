@@ -149,7 +149,9 @@ pub(crate) fn record(
     kit: Option<Kit>,
     command: &[String],
     last: Option<Meter>,
+    trace: &crate::telemetry::Span,
 ) -> Result<(), Error> {
+    let inclusive = last.as_ref().and_then(Meter::api);
     let (usage, cost_usd) = match last {
         Some(Meter::Claude(counts, cost)) => (Some(counts), cost),
         Some(Meter::Codex(counts)) => {
@@ -162,6 +164,12 @@ pub(crate) fn record(
         }
         None => (None, None),
     };
+    if let (Some(total), Some(counts)) = (&inclusive, &usage) {
+        trace.usage(total, counts.cache_write_input_tokens);
+    }
+    if let Some(cost) = cost_usd {
+        trace.cost(cost);
+    }
     let (harness, model, effort) = match kit {
         Some(kit) => (Some(kit.harness), Some(kit.model), Some(kit.effort)),
         None => {

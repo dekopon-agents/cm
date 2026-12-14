@@ -1,16 +1,19 @@
 //! Opt-in traces. cm's own spans contain lifecycle identifiers and outcomes,
 //! never packets, command lines, report bodies or error messages. Worker
-//! spans retain their original span attributes.
+//! spans retain their original attributes except for runner-owned labels.
 
 mod relay;
 
 use std::env;
 use std::future::Future;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use http::Uri;
 use opentelemetry::propagation::TextMapPropagator;
-use opentelemetry::trace::{FutureExt, Status, TraceContextExt, Tracer, TracerProvider};
+use opentelemetry::trace::{
+    FutureExt, SpanContext, Status, TraceContextExt, Tracer, TracerProvider,
+};
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
 use opentelemetry_otlp::{
@@ -25,7 +28,7 @@ use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProces
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
 use percent_encoding::{CONTROLS, utf8_percent_encode};
 
-use crate::api::types::{ClaimReply, Problem, ProblemPlainCode, Usage, VerdictWord};
+use crate::api::types::{ClaimReply, Problem, RevisionBody, Usage, VerdictWord};
 use crate::error::Error;
 use crate::id::Id;
 use crate::setup;
@@ -35,6 +38,9 @@ const TRACEPARENT: &str = "TRACEPARENT";
 const TRACESTATE: &str = "TRACESTATE";
 const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
 const ACCOUNT: &str = "CM_TRACE_ACCOUNT";
+const START: &str = "CM_TRACE_START";
+const EPOCH: &str = "cm.epoch";
+const WORK_CARD: &str = "cm.work_card";
 const LAUNCH_ID: &str = "cm.launch_id";
 const CARD: &str = "cm.card";
 const REQUESTED_CARD: &str = "cm.requested_card";
@@ -221,6 +227,8 @@ fn http_client() -> Result<reqwest::Client, ConfigError> {
 
 struct Tracing {
     tracer: SdkTracer,
+    // Each claim command (including a detached worker) handles one launch.
+    root: OnceLock<SpanContext>,
     runtime: tokio::runtime::Handle,
     target: Target,
 }
@@ -245,7 +253,12 @@ fn tracing() -> Result<Option<(Tracing, Export)>, ConfigError> {
         let _runtime = runtime.enter();
         target.exporter().map(|exporter| {
             SdkTracerProvider::builder()
-                .with_resource(Resource::builder_empty().with_service_name("cm").build())
+                .with_resource(
+                    Resource::builder_empty()
+                        .with_service_name("cm")
+                        .with_attribute(KeyValue::new("service.version", crate::CLI_VERSION))
+                        .build(),
+                )
                 .with_span_processor(BatchSpanProcessor::builder(exporter, Tokio).build())
                 .build()
         })
@@ -261,6 +274,7 @@ fn tracing() -> Result<Option<(Tracing, Export)>, ConfigError> {
     Ok(Some((
         Tracing {
             tracer,
+            root: OnceLock::new(),
             runtime: runtime.handle().clone(),
             target,
         },
@@ -303,6 +317,7 @@ pub async fn run<T>(future: impl Future<Output = T>) -> T {
 
 #[derive(Clone, Copy)]
 pub struct Launch<'a> {
+    pub epoch: &'a str,
     pub id: Option<&'a str>,
     pub card: Option<&'a str>,
     pub lane: &'a str,
@@ -312,7 +327,13 @@ pub struct Launch<'a> {
 impl<'a> Launch<'a> {
     fn fields(self) -> impl Iterator<Item = (&'static str, &'a str)> {
         [
+            (EPOCH, Some(self.epoch)),
             (LAUNCH_ID, self.id),
+            (
+                WORK_CARD,
+                self.card
+                    .map(|name| name.split_once('~').map_or(name, |(root, _)| root)),
+            ),
             (CARD, self.card),
             (LANE, Some(self.lane)),
             (ACCOUNT_KEY, self.account),
@@ -326,9 +347,9 @@ impl<'a> Launch<'a> {
             &CONTROLS.add(b' ').add(b',').add(b'=').add(b'%');
         let inherited = inherited(RESOURCE_ATTRIBUTES).unwrap_or_default();
         let provided = inherited.split(',').filter(|field| {
-            field.split_once('=').is_some_and(|(key, _)| {
-                ![LAUNCH_ID, CARD, REQUESTED_CARD, LANE, ACCOUNT_KEY].contains(&key.trim())
-            })
+            field
+                .split_once('=')
+                .is_some_and(|(key, _)| !reserved(key.trim()))
         });
         provided
             .map(str::to_owned)
@@ -381,101 +402,212 @@ pub fn recover(epoch: &Id, lane: &Id, claim: &str) -> Option<Id> {
     }
 }
 
+fn reserved(key: &str) -> bool {
+    matches!(
+        key,
+        EPOCH
+            | WORK_CARD
+            | LAUNCH_ID
+            | CARD
+            | REQUESTED_CARD
+            | LANE
+            | ACCOUNT_KEY
+            | "service.name"
+            | "service.version"
+    )
+}
+
+// A launch can request a parent and receive a different piece. Carry the
+// start interval into the claiming process and emit only after attribution.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Start {
+    began: SystemTime,
+    ended: SystemTime,
+}
+
+impl Start {
+    pub fn finished(began: SystemTime) -> Self {
+        Self {
+            began,
+            ended: SystemTime::now(),
+        }
+    }
+
+    pub fn attach(self) -> opentelemetry::ContextGuard {
+        Context::current().with_value(self).attach()
+    }
+
+    pub fn inherited() -> Option<Self> {
+        match serde_json::from_str(&inherited(START)?) {
+            Ok(start) => Some(start),
+            Err(error) => {
+                eprintln!("cm: invalid trace start interval: {error}");
+                None
+            }
+        }
+    }
+}
+
+pub fn claim(
+    launch: Launch<'_>,
+    requested: Option<&str>,
+    start: Option<Start>,
+    began: SystemTime,
+    reply: &Result<ClaimReply, Error>,
+) {
+    let current = Context::current();
+    let Some(tracing) = current.get::<Tracing>() else {
+        return;
+    };
+    let card = match reply {
+        Ok(ClaimReply::Claimed(claim)) => &claim.card,
+        Err(Error::Refused(Problem::ClaimClosed(closed))) => &closed.card,
+        _ => return,
+    };
+    let launch = Launch {
+        card: Some(card),
+        ..launch
+    };
+    let save_root = |span: &Span| {
+        if let Some(context) = &span.0 {
+            tracing
+                .root
+                .get_or_init(|| context.span().span_context().clone());
+        }
+    };
+    if let Some(start) = start {
+        let span = Span::at("cm.start", launch, start.began);
+        if let Some(name) = requested {
+            span.text(REQUESTED_CARD, name);
+        }
+        save_root(&span);
+        span.end_at(start.ended);
+    }
+    let span = Span::at("cm.claim", launch, began);
+    if let Some(name) = requested {
+        span.text(REQUESTED_CARD, name);
+    }
+    save_root(&span);
+    if reply.is_ok() {
+        span.outcome("claimed");
+    } else {
+        span.failed(Failure::ClaimClosed);
+    }
+}
+
+// Only these categories cross the exporter boundary. In particular, a
+// result parser's diagnostic can contain the worker's response.
+pub enum Failure {
+    ClaimClosed,
+    CancellationCheck,
+    Harness,
+    ProviderRefused,
+    LeaseCutoff,
+    WorkerFailed,
+    MissingResult,
+    InvalidResult,
+    Blocked,
+    Report,
+}
+
 pub struct Span(Option<Context>);
 
 impl Span {
-    pub fn new(name: &'static str, launch: Option<Launch<'_>>) -> Self {
-        let parent = Context::current();
-        let span = parent.get::<Tracing>().map(|tracing| {
-            let mut builder = tracing.tracer.span_builder(name);
-            if let Some(launch) = launch {
-                builder = builder.with_attributes(
+    pub fn new(name: &'static str, launch: Launch<'_>) -> Self {
+        Self::at(name, launch, SystemTime::now())
+    }
+
+    pub fn at(name: &'static str, launch: Launch<'_>, began: SystemTime) -> Self {
+        let current = Context::current();
+        let span = current.get::<Tracing>().and_then(|tracing| {
+            launch.id?;
+            launch.card?;
+            let parent = match tracing.root.get() {
+                Some(root)
+                    if !current.has_active_span() || current.span().span_context().is_remote() =>
+                {
+                    current.with_remote_span_context(root.clone())
+                }
+                _ => current.clone(),
+            };
+            let span = tracing
+                .tracer
+                .span_builder(name)
+                .with_start_time(began)
+                .with_attributes(
                     launch
                         .fields()
                         .map(|(key, value)| KeyValue::new(key, value.to_owned())),
-                );
-            }
-            let span = builder.start_with_context(&tracing.tracer, &parent);
-            parent.with_span(span)
+                )
+                .start_with_context(&tracing.tracer, &parent);
+            Some(parent.with_span(span))
         });
         Self(span)
     }
 
-    pub fn outcome(&self, outcome: &'static str) {
+    pub fn text(&self, key: &'static str, value: &str) {
         if let Some(context) = &self.0 {
             context
                 .span()
-                .set_attribute(KeyValue::new("cm.outcome", outcome));
+                .set_attribute(KeyValue::new(key, value.to_owned()));
         }
     }
 
-    pub fn error(&self, category: &'static str) {
+    pub fn failed(&self, failure: Failure) {
+        let category = match failure {
+            Failure::ClaimClosed => "claim_closed",
+            Failure::CancellationCheck => "cancellation_check",
+            Failure::Harness => "harness_error",
+            Failure::ProviderRefused => "provider_refused",
+            Failure::LeaseCutoff => "lease_cutoff",
+            Failure::WorkerFailed => "worker_failed",
+            Failure::MissingResult => "missing_result",
+            Failure::InvalidResult => "invalid_result",
+            Failure::Blocked => "blocked",
+            Failure::Report => "report_failed",
+        };
         if let Some(context) = &self.0 {
+            self.outcome(category);
+            context
+                .span()
+                .set_attribute(KeyValue::new("error.type", category));
             context.span().set_status(Status::error(category));
         }
     }
 
-    pub fn card(&self, card: &str) {
-        if let Some(context) = &self.0 {
-            context
-                .span()
-                .set_attribute(KeyValue::new(CARD, card.to_owned()));
-        }
+    pub fn outcome(&self, outcome: &'static str) {
+        self.text("cm.outcome", outcome);
     }
 
-    pub fn closed_claim(&self, error: &Error) {
-        if let Error::Refused(Problem::ClaimClosed(closed)) = error {
-            self.card(&closed.card);
-        }
-    }
-
-    pub fn requested_card(&self, card: &str) {
-        if let Some(context) = &self.0 {
-            context
-                .span()
-                .set_attribute(KeyValue::new(REQUESTED_CARD, card.to_owned()));
-        }
-    }
-
-    pub fn end_at(mut self, time: SystemTime) {
+    fn end_at(mut self, time: SystemTime) {
         if let Some(context) = self.0.take() {
             context.span().end_with_timestamp(time);
         }
     }
 
-    pub fn claim_reply(&self, reply: &Result<ClaimReply, Error>) {
-        if self.0.is_none() {
-            return;
+    pub fn revision(&self, revision: &RevisionBody) {
+        match revision {
+            RevisionBody::PullBody(pull) => {
+                self.text("cm.pull", &pull.pull);
+                self.text("cm.commit", &pull.head);
+            }
+            RevisionBody::CommitBody(commit) => self.text("cm.commit", &commit.commit),
         }
-        let outcome = match reply {
-            Ok(ClaimReply::Claimed(claim)) => {
-                self.card(&claim.card);
-                "claimed"
-            }
-            Ok(ClaimReply::Capped(_)) => "capped",
-            Err(Error::Refused(Problem::Plain(problem)))
-                if problem.code == ProblemPlainCode::NothingClaimable =>
-            {
-                "nothing_claimable"
-            }
-            Err(error) => {
-                self.closed_claim(error);
-                self.error("claim failed");
-                "failed"
-            }
-        };
-        self.outcome(outcome);
     }
 
     pub fn verdict(&self, verdict: VerdictWord) {
+        self.text("cm.verdict", &verdict.to_string());
+    }
+
+    pub fn cost(&self, cost: f64) {
         if let Some(context) = &self.0 {
             context
                 .span()
-                .set_attribute(KeyValue::new("cm.verdict", verdict.to_string()));
+                .set_attribute(KeyValue::new("cm.cost_usd", cost));
         }
     }
 
-    pub fn usage(&self, usage: &Usage) {
+    pub fn usage(&self, usage: &Usage, cache_write: u64) {
         if let Some(context) = &self.0 {
             for (key, count) in [
                 ("gen_ai.usage.input_tokens", usage.input_tokens),
@@ -483,6 +615,7 @@ impl Span {
                     "gen_ai.usage.cache_read.input_tokens",
                     usage.cached_input_tokens,
                 ),
+                ("gen_ai.usage.cache_creation.input_tokens", cache_write),
                 ("gen_ai.usage.output_tokens", usage.output_tokens),
             ] {
                 if let Ok(count) = i64::try_from(count) {
@@ -492,15 +625,11 @@ impl Span {
         }
     }
 
-    pub async fn result<T, E>(&self, future: impl Future<Output = Result<T, E>>) -> Result<T, E> {
-        let result = match &self.0 {
+    pub async fn in_scope<T>(&self, future: impl Future<Output = T>) -> T {
+        match &self.0 {
             Some(context) => future.with_context(context.clone()).await,
             None => future.await,
-        };
-        if result.is_err() {
-            self.error("operation failed");
         }
-        result
     }
 
     pub fn harness_child(
@@ -510,7 +639,7 @@ impl Span {
         args: &[String],
         launch: Launch<'_>,
     ) -> Option<relay::Relay> {
-        command.env_remove(ACCOUNT);
+        command.env_remove(ACCOUNT).env_remove(START);
         // Strip all runner exporter settings even if tracing failed to start.
         let mut configured = false;
         for (key, _) in env::vars_os() {
@@ -560,7 +689,12 @@ impl Span {
             } else {
                 relay::Input::Http
             };
-            match relay::Relay::start(tracing, &attributes, input) {
+            let service = if codex {
+                "cm-worker-codex"
+            } else {
+                "cm-worker-claude"
+            };
+            match relay::Relay::start(tracing, &attributes, input, service) {
                 Ok(listener) => relay = Some(listener),
                 Err(error) => eprintln!("cm: worker traces disabled: {error}"),
             }
@@ -614,14 +748,20 @@ impl Span {
     }
 }
 
-pub fn runner_child(command: &mut Spec, launch: Launch<'_>) {
+pub fn runner_child(command: &mut Spec, account: Option<&str>) {
     let context = Context::current();
-    if context.get::<Tracing>().is_some() {
-        inject(&context, command);
-        command.env(RESOURCE_ATTRIBUTES, launch.resource_attributes());
+    if context.get::<Tracing>().is_some()
+        && let Some(start) = context.get::<Start>()
+    {
+        match serde_json::to_string(start) {
+            Ok(interval) => {
+                command.env(START, interval);
+            }
+            Err(error) => eprintln!("cm: cannot pass trace start interval: {error}"),
+        }
     }
     // cm work also needs the account to isolate the harness without a span.
-    if let Some(account) = launch.account {
+    if let Some(account) = account {
         command.env(ACCOUNT, account);
     }
 }

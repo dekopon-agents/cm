@@ -8,7 +8,6 @@ use crate::api::{self, Client, types};
 use crate::error::Error;
 use crate::git;
 use crate::id::Id;
-use crate::telemetry::{Launch, Span};
 use crate::tokens::Token;
 
 /// A client holding the token kept for `name` in the epoch's folder, read now.
@@ -320,25 +319,13 @@ pub async fn start(ctx: &Ctx, lane: &Id) -> Result<(), Error> {
     let body = types::StartBody {
         launch: launch.to_string(),
     };
-    let started = Span::new(
-        "cm.start",
-        Some(Launch {
-            id: Some(launch.as_str()),
-            card: None,
-            lane: lane.as_str(),
-            account: None,
-        }),
-    )
-    .result(async {
-        call!(
-            with(epoch, "run")?,
-            record_start,
-            epoch.as_str(),
-            lane.as_str(),
-            &body
-        )
-    })
-    .await?;
+    let started = call!(
+        with(epoch, "run")?,
+        record_start,
+        epoch.as_str(),
+        lane.as_str(),
+        &body
+    )?;
     ctx.show(&started, || started.launch.clone())
 }
 
