@@ -87,6 +87,7 @@ pub(super) async fn run(
     let mut notices = Notices::default();
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
+    let mut clean = BTreeSet::new();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
         let timer = PassTimer(began);
@@ -138,6 +139,7 @@ pub(super) async fn run(
             setups: &mut setups,
             history: &mut history,
             setup_holds: &mut setup_holds,
+            clean: &mut clean,
             began: pass_time,
             every,
         };
@@ -197,6 +199,8 @@ pub(super) struct Pass<'a> {
     setups: &'a mut SetupLanes,
     history: &'a mut History,
     setup_holds: &'a mut BTreeSet<String>,
+    // Clones found with no build after their worker exited, not walked again.
+    clean: &'a mut BTreeSet<PathBuf>,
     began: SystemTime,
     every: Duration,
 }

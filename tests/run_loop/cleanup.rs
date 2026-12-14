@@ -159,18 +159,32 @@ fn finished_clones_reclaim_builds_and_keep_the_work() {
             "target/release",
             "target/doc",
             "target/optimized/target/debug",
+            "target/merge-checks/doc",
+            "target/merge-checks/debug",
             "target/merge-checks/base/target/custom",
+            "target/checkout/release",
+            "target/wasm32-unknown-unknown/release",
             "examples/providers/one/target/release",
             "examples/providers/one/target/copy/target/debug",
+            "examples/providers/one/target/custom/release",
         ];
-        let triple = "target/wasm32-unknown-unknown";
         let kept = [
             "source",
             "untracked",
             "target/tests.log",
             "target/optimized/Cargo.toml",
             "target/optimized/.git/config",
+            "target/merge-checks/tests.log",
             "target/merge-checks/base/Cargo.toml",
+            "target/merge-checks/base/uncommitted.rs",
+            "target/merge-checks/base/.git/config",
+            "target/checkout/Cargo.toml",
+            "target/checkout/doc/guide.md",
+            "target/unpacked/.fingerprint/keep",
+            "target/unpacked/copy/.git",
+            "target/optimized/target/doc/.git/config",
+            "examples/providers/one/target/doc/.git/config",
+            "examples/providers/one/target/custom/.git/config",
             "examples/providers/one/Cargo.toml",
             "examples/providers/one/target/copy/Cargo.toml",
             "examples/providers/two/target/debug/.fingerprint/keep",
@@ -194,14 +208,13 @@ fn finished_clones_reclaim_builds_and_keep_the_work() {
             }
             for build in builds {
                 let folder = tree.join(build);
-                if build == "target/doc" {
+                if build.ends_with("doc") {
                     create(&folder);
                 } else {
                     create(&folder.join(".fingerprint"));
                 }
                 fs::write(folder.join("output"), "build").unwrap();
             }
-            create(&tree.join(triple).join("release/.fingerprint"));
             symlink(rig.path("work"), tree.join("target/optimized/link")).unwrap();
             symlink(
                 tree.join("target/release/.fingerprint"),
@@ -215,7 +228,7 @@ fn finished_clones_reclaim_builds_and_keep_the_work() {
         let stderr = pass(&rig, &api, 1);
         for name in ["done", "submitted", "locked"] {
             let tree = rig.path(&format!("trees/{lane}/{name}"));
-            for path in builds.into_iter().chain([triple]) {
+            for path in builds {
                 assert_eq!(
                     tree.join(path).exists(),
                     name != "done",
@@ -327,4 +340,57 @@ fn cleanup_checks_the_original_launch_log_after_a_restart() {
     fs::remove_file(copy).unwrap();
     pass(&rig, &api, 3);
     assert!(!debug.exists());
+}
+
+#[test]
+fn source_in_place_of_a_build_is_kept() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let work = rig.path("work");
+    let mut heads = Vec::new();
+    let tree = claim_clone(&rig, &mut service, "build", "done");
+    for path in ["target/doc", "target/custom"] {
+        let checkout = tree.join(path);
+        create(checkout.parent().unwrap());
+        sh(&work, &["clone", "-q", ".", checkout.to_str().unwrap()]);
+        fs::write(checkout.join("only-here"), "committed").unwrap();
+        sh(&checkout, &["config", "user.email", "t@example.invalid"]);
+        sh(&checkout, &["config", "user.name", "t"]);
+        sh(&checkout, &["add", "only-here"]);
+        sh(&checkout, &["commit", "-q", "-m", "local"]);
+        let head = sh(&checkout, &["rev-parse", "HEAD"]);
+        fs::write(checkout.join("only-here"), "uncommitted").unwrap();
+        create(&checkout.join("release/.fingerprint"));
+        heads.push((checkout, head));
+    }
+    let api = serve(service);
+    let stderr = pass(&rig, &api, 1);
+    for (checkout, head) in &heads {
+        assert_eq!(&sh(checkout, &["rev-parse", "HEAD"]), head, "{stderr}");
+        let edit = fs::read_to_string(checkout.join("only-here")).unwrap();
+        assert_eq!(edit, "uncommitted");
+        assert!(!checkout.join("release").exists(), "{stderr}");
+    }
+    pass(&rig, &api, 2);
+    assert_eq!(requests(&api, "/cards/done").len(), 1);
+}
+
+#[test]
+fn a_clean_clone_is_not_walked_again_until_the_loop_restarts() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let release = claim_clone(&rig, &mut service, "build", "done").join("target/release");
+    let api = serve(service);
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    create(&release.join(".fingerprint"));
+    calls(&api, "/health", 4);
+    runner.stop();
+    assert!(release.exists());
+    assert!(requests(&api, "/cards/done").is_empty());
+
+    let runner = rig.run(&api, "60");
+    calls(&api, "/cards/done", 1);
+    runner.stop();
+    assert!(!release.exists());
 }

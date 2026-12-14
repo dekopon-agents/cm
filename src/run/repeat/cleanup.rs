@@ -1,5 +1,6 @@
 //! Reclaim builds only after both the card and its worker have finished.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
@@ -27,8 +28,16 @@ impl Pass<'_> {
             if same(lane, SHIP) {
                 continue;
             }
-            if let Err(error) =
-                clear_clone(self.history, root, epoch, lineage, start, self.interrupt).await
+            if let Err(error) = clear_clone(
+                self.history,
+                root,
+                epoch,
+                lineage,
+                start,
+                self.interrupt,
+                self.clean,
+            )
+            .await
             {
                 tracing::info!(lane, %launch, card, "cm run: cannot clear builds: {error}");
             }
@@ -46,18 +55,24 @@ async fn clear_clone(
     lineage: &str,
     (lane, launch, card): (&str, &Id, &str),
     interrupt: &mut Interrupt,
+    clean: &mut BTreeSet<PathBuf>,
 ) -> Result<(), Error> {
     let dir = root.join(launch.as_str());
-    if !is_dir(&dir)? {
+    if clean.contains(&dir) || !is_dir(&dir)? {
+        return Ok(());
+    }
+    let locks = history.lock_logs(lane, launch)?;
+    if locks.is_empty() || interrupt.wait(Duration::ZERO).await {
         return Ok(());
     }
     let state = crate::setup::state_dir(epoch)?;
     let builds = builds(&dir, &state)?;
     if builds.is_empty() {
+        // The worker has exited, so nothing builds here again.
+        clean.insert(dir);
         return Ok(());
     }
-    let locks = history.lock_logs(lane, launch)?;
-    if locks.is_empty() || interrupt.wait(Duration::ZERO).await {
+    if interrupt.wait(Duration::ZERO).await {
         return Ok(());
     }
     // A submission or ask ends the claim but can leave the card live.
@@ -136,36 +151,62 @@ fn scan_target(
     found: &mut Vec<Build>,
     copies: bool,
 ) -> Result<(), Error> {
-    'build: for path in directories(target)? {
-        let Some(entry) = metadata(&path)?.filter(fs::Metadata::is_dir) else {
-            continue;
-        };
-        let retry = marker(state, &path, &entry);
-        if path.ends_with("doc")
-            || is_dir(&path.join(".fingerprint"))?
-            || metadata(&retry)?.is_some_and(|m| m.is_file())
-        {
-            found.push(Build { path, retry });
+    for path in directories(target)? {
+        if let Some(build) = candidate(&path, state, path.ends_with("doc"))? {
+            found.push(build);
             continue;
         }
+        // A cross-compilation target or a custom target directory holds profile
+        // folders, but may hold logs and source too. Take only the builds.
         let children = directories(&path)?;
+        let mut profiles = Vec::new();
         for child in &children {
-            if is_dir(&child.join(".fingerprint"))? {
-                // A cross-compilation target contains the profile directories.
-                found.push(Build { path, retry });
-                continue 'build;
-            }
+            profiles.extend(candidate(child, state, false)?);
         }
+        if !profiles.is_empty() && !source(&path)? {
+            // The profiles show that this doc is rustdoc's, so it must go first:
+            // an interrupted pass then leaves that evidence for the next one.
+            found.extend(candidate(&path.join("doc"), state, true)?);
+        }
+        found.extend(profiles);
         if copies {
-            for source in std::iter::once(path).chain(children) {
-                let nested = source.join("target");
-                if manifest(&source)? && is_dir(&nested)? {
+            for copy in std::iter::once(path).chain(children) {
+                let nested = copy.join("target");
+                if manifest(&copy)? && is_dir(&nested)? {
                     scan_target(&nested, state, found, false)?;
                 }
             }
         }
     }
     Ok(())
+}
+
+fn candidate(path: &Path, state: &Path, doc: bool) -> Result<Option<Build>, Error> {
+    let Some(entry) = metadata(path)?.filter(fs::Metadata::is_dir) else {
+        return Ok(None);
+    };
+    let retry = marker(state, path, &entry);
+    if !doc && !is_dir(&path.join(".fingerprint"))? && metadata(&retry)?.is_none() {
+        return Ok(None);
+    }
+    // Source unpacked over a build, or directly into one, outweighs the space.
+    if source(path)? {
+        return Ok(None);
+    }
+    for child in directories(path)? {
+        if source(&child)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Build {
+        path: path.to_owned(),
+        retry,
+    }))
+}
+
+fn source(dir: &Path) -> Result<bool, Error> {
+    // A linked worktree has a .git file instead of a folder.
+    Ok(metadata(&dir.join(".git"))?.is_some() || metadata(&dir.join("Cargo.toml"))?.is_some())
 }
 
 fn manifest(dir: &Path) -> Result<bool, Error> {
