@@ -53,6 +53,11 @@ fn ships_both_repositories_past_an_unlisted_gate() {
 }
 
 #[test]
+fn ships_checkout_alongside_mapped_repositories() {
+    ship_repositories(&["missing", "one", "fixed", "two"], 1);
+}
+
+#[test]
 fn ships_two_repositories_one_at_a_time_without_a_fixed_checkout() {
     ship_repositories(&["one", "two"], 2);
 }
@@ -67,10 +72,15 @@ fn ship_repositories(cards: &'static [&str], capacity: u32) {
     }
     settings.push_str("\n[repositories]\n");
     let mut commits = BTreeMap::new();
-    for name in ["one", "two"] {
-        let work = repository(&rig.path(name), &[("source", name)]);
-        let origin = rig.path(&format!("{name}/origin.git"));
-        settings.push_str(&format!("\"O/{name}\" = {origin:?}\n"));
+    for &name in cards.iter().filter(|&&name| name != "missing") {
+        let work = if name == "fixed" {
+            checkout_origin(&rig, "O/FIXED.git");
+            rig.path("work")
+        } else {
+            let origin = rig.path(&format!("{name}/origin.git"));
+            settings.push_str(&format!("\"O/{name}\" = {origin:?}\n"));
+            repository(&rig.path(name), &[("source", name)])
+        };
         sh(&work, &["checkout", "-qb", "change"]);
         fs::write(work.join("reviewed"), name).unwrap();
         sh(&work, &["add", "reviewed"]);
@@ -183,7 +193,8 @@ esac
         fs::write(rig.path("home/go"), "").unwrap();
     }
     until(|| {
-        (requests(&api, "/result").len() == 2 || requests(&api, "/release").len() > releases)
+        (requests(&api, "/result").len() == expected.len()
+            || requests(&api, "/release").len() > releases)
             .then_some(())
     });
     let stderr = text(&runner.stop()).1;
@@ -233,21 +244,21 @@ enum Finish {
     CancelDuringStatus,
 }
 
+fn checkout_origin(rig: &Rig, path: &str) {
+    let origin = rig.path(path);
+    create(origin.parent().unwrap());
+    std::os::unix::fs::symlink(rig.path("origin.git"), &origin).unwrap();
+    sh(
+        &rig.path("work"),
+        &["remote", "set-url", "origin", origin.to_str().unwrap()],
+    );
+}
+
 fn queued_ship(finish: Finish) {
     let rig = Rig::new();
     configure(&rig, 2);
     let work = rig.path("work");
-    create(&rig.path("o"));
-    std::os::unix::fs::symlink(rig.path("origin.git"), rig.path("o/r.git")).unwrap();
-    sh(
-        &work,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            rig.path("o/r.git").to_str().unwrap(),
-        ],
-    );
+    checkout_origin(&rig, "o/r.git");
     let head = commit(&work, &[("reviewed", "change")], "reviewed");
     sh(&work, &["push", "origin", "HEAD:refs/pull/7/head"]);
     let merge = commit(&work, &[], "merged");
@@ -535,12 +546,10 @@ fn wrong_repository_releases_setup_and_holds_before_retry() {
     assert!(!rig.path("home/gauge-calls").exists());
 }
 
-#[test]
-fn restart_skips_unlisted_gate_until_its_repository_is_added() {
-    let rig = Rig::new();
-    configure(&rig, 6);
+fn replay_unlisted(rig: &Rig) -> Api {
+    configure(rig, 6);
     let mut settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    settings.push_str("\n[repositories]\n");
+    settings.push_str("\n[repositories]\n\"o/other\" = '/other.git'\n");
     rig.settings(&settings);
     let mut state = rig.basic(vec![lane("ship", &[GATE], 1, 0)]);
     prior_start(&mut state.events, "ship", rig.now - 120, GATE, 1);
@@ -551,11 +560,30 @@ fn restart_skips_unlisted_gate_until_its_repository_is_added() {
         r#"{"setup":"unlisted","repository":"O/R"}"#,
     )
     .unwrap();
+    state
+}
+
+#[test]
+fn restart_reconsiders_unlisted_gate_when_checkout_matches() {
+    let rig = Rig::new();
+    let state = replay_unlisted(&rig);
+    assert_eq!(replay_pass(&rig, &state).1, 0);
+    checkout_origin(&rig, "o/r.git");
+    let (stderr, starts) = replay_pass(&rig, &state);
+    assert_eq!(starts, 1, "{stderr}");
+}
+
+#[test]
+fn restart_skips_unlisted_gate_until_its_repository_is_added() {
+    let rig = Rig::new();
+    let state = replay_unlisted(&rig);
     let (stderr, starts) = replay_pass(&rig, &state);
     assert!(stderr.contains("O/R was not listed"), "{stderr}");
     assert_eq!(starts, 0, "{stderr}");
 
-    // A missing origin should now fail in setup, before reading the gate.
+    // Even a matching checkout cannot override an explicit mapping.
+    checkout_origin(&rig, "o/r.git");
+    let mut settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
     settings.push_str(&format!("\"o/r\" = {:?}\n", rig.path("gone.git")));
     rig.settings(&settings);
     let api = StandIn::start(move |req, _| {

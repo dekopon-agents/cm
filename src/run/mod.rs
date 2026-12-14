@@ -86,7 +86,7 @@ pub struct RunArgs {
     ///
     /// Set `spend_limit_usd` under `[run]` to hold all starts at that amount until `cm spend reset`.
     ///
-    /// Set logs under [lanes.ship] and supply [repositories] or a single ship checkout.
+    /// Set logs under [lanes.ship] and supply [repositories], a ship checkout or both.
     ///
     /// To allow starts past the Codex weekly ceiling until reset, set
     /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
@@ -729,11 +729,7 @@ pub(crate) struct ShipWorker {
     launch: Id,
     #[arg(long)]
     card: Id,
-    #[arg(
-        long,
-        required_unless_present = "repositories",
-        conflicts_with = "repositories"
-    )]
+    #[arg(long, required_unless_present = "repositories")]
     checkout: Option<PathBuf>,
     #[arg(long, value_parser = |arg: &str| serde_json::from_str::<BTreeMap<String, String>>(arg))]
     repositories: Option<BTreeMap<String, String>>,
@@ -748,13 +744,8 @@ impl ShipWorker {
                 "ship-worker requires a matching loop launch".into(),
             ));
         }
-        let source = match (&self.repositories, &self.checkout) {
-            (Some(origins), _) => ship::Source::Repositories(origins),
-            (None, Some(dir)) => ship::Source::Checkout(dir),
-            (None, None) => {
-                return Err(Error::Input("missing ship checkout or repositories".into()));
-            }
-        };
+        let source = ship::Source::new(self.repositories.as_ref(), self.checkout.as_deref())
+            .ok_or_else(|| Error::Input("missing ship checkout or repositories".into()))?;
         let worker = claim_ship(
             ctx,
             ctx.epoch()?,

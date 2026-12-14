@@ -214,9 +214,13 @@ enum Flow {
     Decide(Box<Pull>),
 }
 
-fn wrong_repository(dir: &Path, repo: &str) -> Result<Option<String>, Error> {
+fn checkout_repository(dir: &Path) -> Result<String, Error> {
     let origin = git::git(dir, &["remote", "get-url", "origin"])?;
-    let origin = repository_of(&origin);
+    Ok(repository_of(&origin))
+}
+
+fn wrong_repository(dir: &Path, repo: &str) -> Result<Option<String>, Error> {
+    let origin = checkout_repository(dir)?;
     Ok((!origin.eq_ignore_ascii_case(repo)).then(|| format!(
         "the checkout's origin is {origin}, not the claim's repository {repo}: the caller named the wrong folder"
     )))
@@ -238,7 +242,42 @@ pub(super) fn cancelled(status: Option<&Path>) -> Result<bool, Error> {
 
 pub(super) enum Source<'a> {
     Checkout(&'a Path),
-    Repositories(&'a BTreeMap<String, String>),
+    Repositories {
+        origins: &'a BTreeMap<String, String>,
+        checkout: Option<&'a Path>,
+    },
+}
+
+impl<'a> Source<'a> {
+    pub(super) fn new(
+        origins: Option<&'a BTreeMap<String, String>>,
+        checkout: Option<&'a Path>,
+    ) -> Option<Self> {
+        match origins {
+            Some(origins) => Some(Self::Repositories { origins, checkout }),
+            None => checkout.map(Self::Checkout),
+        }
+    }
+}
+
+/// Read the fallback at most once per pass, only for targets missing from the table.
+pub(super) fn fallback<'a>(checkout: Option<&'a Path>) -> impl Fn(&str) -> Option<&'a Path> {
+    let origin = std::cell::LazyCell::new(move || {
+        checkout.and_then(|dir| match checkout_repository(dir) {
+            Ok(repo) => Some(repo),
+            Err(error) => {
+                tracing::info!("cm run: ship: cannot read fallback checkout: {error}");
+                None
+            }
+        })
+    });
+    move |repo| {
+        checkout.filter(|_| {
+            origin
+                .as_ref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+        })
+    }
 }
 
 fn ship_clone(origin: &str) -> Result<tempfile::TempDir, Error> {
@@ -287,8 +326,17 @@ pub(super) async fn run(
             }
             dir
         }
-        Source::Repositories(origins) => {
-            let Some(origin) = origins.get(&repository.to_ascii_lowercase()) else {
+        Source::Repositories { origins, checkout } => {
+            let fallback = fallback(checkout);
+            if let Some(origin) = origins.get(&repository.to_ascii_lowercase()) {
+                clone = match ship_clone(origin) {
+                    Ok(clone) => clone,
+                    Err(error) => return Ok(setup_failed(status, error.to_string())),
+                };
+                clone.path()
+            } else if let Some(dir) = fallback(repository) {
+                dir
+            } else {
                 setup::publish(
                     status,
                     &Outcome::Unlisted {
@@ -296,14 +344,9 @@ pub(super) async fn run(
                     },
                 );
                 return Ok(End::SetupFailed(format!(
-                    "the claim's repository {repository} is not listed in [repositories]"
+                    "the claim's repository {repository} is not listed in [repositories] and has no matching ship checkout"
                 )));
-            };
-            clone = match ship_clone(origin) {
-                Ok(clone) => clone,
-                Err(error) => return Ok(setup_failed(status, error.to_string())),
-            };
-            clone.path()
+            }
         }
     };
     setup::publish(status, &Outcome::Ready);

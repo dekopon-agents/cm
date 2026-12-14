@@ -212,16 +212,11 @@ impl Config {
     fn ship(&self) -> Option<Ready<'_>> {
         let settings = self.runner.lane(SHIP)?;
         let logs = settings.logs()?;
-        let source = match &self.repositories {
-            Some(origins) => Source::Repositories(origins),
-            None => {
-                let dir = settings
-                    .checkout
-                    .as_deref()
-                    .filter(|p| !p.as_os_str().is_empty())?;
-                Source::Checkout(dir)
-            }
-        };
+        let checkout = settings
+            .checkout
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty());
+        let source = Source::new(self.repositories.as_ref(), checkout)?;
         Some(Ready::Ship { source, logs })
     }
 
@@ -414,9 +409,12 @@ impl Pass<'_> {
             }
             if same(lane, SHIP)
                 && let Ok(config) = self.config
-                && let Some(origins) = &config.repositories
+                && let Some(Ready::Ship {
+                    source: Source::Repositories { origins, checkout },
+                    ..
+                }) = config.ship()
             {
-                history.unlisted_ships = self.history.unlisted_ships(&history, origins);
+                history.unlisted_ships = self.history.unlisted_ships(&history, origins, checkout);
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
             in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
@@ -1861,10 +1859,13 @@ fn launch_worker(
                     started["checkout"] = serde_json::json!(dir);
                     format!("checkout={}", dir.display())
                 }
-                Source::Repositories(origins) => {
+                Source::Repositories { origins, checkout } => {
                     let arg = serde_json::to_string(origins)
                         .map_err(|e| Error::Input(format!("could not pass ship origins: {e}")))?;
                     command.arg("--repositories").arg(arg);
+                    if let Some(dir) = checkout {
+                        command.arg("--checkout").arg(dir);
+                    }
                     "checkout=after-claim".to_owned()
                 }
             };

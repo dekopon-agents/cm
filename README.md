@@ -98,7 +98,6 @@ ceiling = 6
 codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
 
 [repositories]
-"owner/repository" = "/path/to/repository.git"
 "owner/another-repository" = "/path/to/another-repository.git"
 
 [lanes.example-worker]
@@ -108,24 +107,27 @@ logs = "/path/to/logs"
 ceiling = 2
 
 [lanes.ship]
+checkout = "/path/to/checkout"
 logs = "/path/to/ship-logs"
 ```
 
-Shipping is optional. Set `logs` under `[lanes.ship]` and provide one of the following.
+Shipping is optional. Set `logs` under `[lanes.ship]` and provide a `checkout`, a
+`[repositories]` table or both. In the example, the checkout serves `owner/repository`
+and the table adds `owner/another-repository`.
 
-- With `[repositories]`, the worker claims first and makes a temporary clone of the
-  origin listed for the target repository. This table takes precedence over `checkout`.
-  The worker gives back an unlisted target with a reason, without spending an attempt.
-  The loop remembers the repository beside the launch log, even across restarts, and
-  skips just that gate until the repository is listed.
-- Without `[repositories]`, set `checkout = "/path/to/checkout"` under `[lanes.ship]`.
-  If the checkout's origin differs from the target, the worker gives the claim back
-  without spending an attempt. The loop reports the mismatch and skips shipping on
-  the next pass that sees the gate available again. It saves that skip beside the
-  launch log. Another successful setup resets the backoff but leaves the skip in place.
+After claiming, the worker makes a temporary clone if the table lists the target.
+Otherwise it uses `checkout` if its Git origin matches the target. If neither matches,
+the worker gives the claim back with a reason without spending an attempt.
+
+With a table, the loop remembers the unmatched repository beside the launch log and
+skips just that gate until the table or checkout covers it, even across restarts.
+With only a checkout, the loop reports the mismatch and skips shipping on the next
+pass that sees the gate available again. It saves that skip beside the launch log.
+Another successful setup resets the backoff but leaves the skip in place.
 
 The loop runs one ship at a time. Each uses the ship token and the target repository's
 merge queue, writes to `<logs>/<launch>.log` and can finish after the loop exits.
+Enable the merge queue on every target branch. A missing queue pauses all shipping.
 Ships use no model or weekly gauge. The `logs` and `checkout` paths can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting
 ship work once until the reason changes.

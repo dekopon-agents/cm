@@ -320,20 +320,24 @@ impl History {
         }
     }
 
-    /// Reconsider a released gate as soon as a settings reload lists its
-    /// repository. The same setup record and claim identify it on restart.
+    /// Reconsider a released gate as soon as the table or checkout covers it.
+    /// The same setup record and claim identify it on restart.
     pub(super) fn unlisted_ships(
         &self,
         claims: &super::history::History,
         repositories: &BTreeMap<String, String>,
+        checkout: Option<&Path>,
     ) -> BTreeSet<String> {
+        let fallback = super::ship::fallback(checkout);
         self.outcomes
             .iter()
             .filter_map(|(launch, (_, outcome))| {
                 let Outcome::Unlisted { repository } = outcome else {
                     return None;
                 };
-                if repositories.contains_key(&repository.to_ascii_lowercase()) {
+                if repositories.contains_key(&repository.to_ascii_lowercase())
+                    || fallback(repository).is_some()
+                {
                     return None;
                 }
                 let card = ship_card(claims, &self.starts, launch)?;
