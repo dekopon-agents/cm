@@ -1167,20 +1167,19 @@ fn account_for(profile: Option<&Profile<String>>) -> Account<'_> {
 }
 
 // A supplied command and cm usage can both name an account outside the lane table.
-fn account_override(name: &str, settings: Option<&Path>) -> Result<Option<ResetTime>, Error> {
+fn account_overrides(settings: Option<&Path>) -> Result<BTreeMap<String, ResetTime>, Error> {
     let Some(path) = settings else {
-        return Ok(None);
+        return Ok(BTreeMap::new());
     };
-    Ok(read_settings(path)?
+    read_settings(path)?
         .push_through_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
-        .map_err(|problems| Error::Input(format!("{}: {}", path.display(), problems.join(". "))))?
-        .remove(name))
+        .map_err(|problems| Error::Input(format!("{}: {}", path.display(), problems.join(". "))))
 }
 
 /// A standalone check has no lane table. Only the requested profile needs to exist locally.
 pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<(), Error> {
     let account = Account::parse(name).map_err(|error| Error::Input(error.to_string()))?;
-    let until = account_override(name, settings)?;
+    let until = account_overrides(settings)?.remove(name);
     let profile = profile::<&str>(account)?;
     let mut gate = Gate::manual(account, profile.as_ref().map(|p| p.path.as_path()));
     let reason = match gate.permission(account, until.as_ref(), OffsetDateTime::now_utc()) {
@@ -1224,7 +1223,7 @@ fn command_profile() -> Result<Profile<String>, Error> {
         .ok_or_else(invalid)?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .ok_or_else(invalid)?;
+        .ok_or_else(|| Error::Input("HOME is needed to find the Claude profile".to_owned()))?;
     if !dir.is_absolute() || dir.parent() != Some(home.as_path()) {
         return Err(invalid());
     }
@@ -1254,13 +1253,21 @@ impl WorkerPlan {
             .command
             .first()
             .and_then(|arg| Path::new(arg).file_name());
+        // On case-insensitive volumes, these spellings run the same executable.
         let profile = match program.and_then(|name| name.to_str()) {
-            Some("codex") => None,
-            Some("claude") => Some(command_profile()?),
+            Some(name) if name.eq_ignore_ascii_case("codex") => Ok(None),
+            Some(name) if name.eq_ignore_ascii_case("claude") => command_profile().map(Some),
             _ => return Ok(()),
         };
+        let (profile, mut overrides) = match (profile, account_overrides(settings)) {
+            (Ok(profile), Ok(overrides)) => (profile, overrides),
+            (Err(profile), Err(settings)) => {
+                return Err(Error::Input(format!("{profile}. {settings}")));
+            }
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+        };
         self.start = ManualStart::Metered {
-            until: account_override(&account_for(profile.as_ref()).to_string(), settings)?,
+            until: overrides.remove(&account_for(profile.as_ref()).to_string()),
             profile,
         };
         Ok(())

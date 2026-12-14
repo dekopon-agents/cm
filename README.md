@@ -39,7 +39,8 @@ once, just before the first start or claim request. API retries reuse that decis
 
 To supply your own command, use `--launch <id> -- <command>` with a recorded launch.
 This also works on a lane without a kit. Before claiming, cm checks the weekly gauge for
-`codex` or `claude` when you run either program directly, including by path. For `claude`,
+`codex` or `claude` when you run either program directly. It matches the executable's
+file name ignoring ASCII case, including when you give a path. For `claude`,
 set `CLAUDE_CONFIG_DIR` to an existing `~/.claude-<profile>` directory. Without that
 profile, cm refuses the launch. Pass `--settings <file>` to honor `push_through` for the
 command's account. Other programs run without a gauge check.

@@ -294,6 +294,113 @@ fn direct_commands_check_the_program_before_claiming_with_or_without_lanes() {
 }
 
 #[test]
+fn direct_commands_check_case_variants_by_name_and_path() {
+    for (program, variant) in [("codex", "Codex"), ("claude", "Claude")] {
+        let op = Operator::new(false, FILES);
+        tool(&op.path("bin"), program, ASK);
+        let original = op.path(&format!("bin/{program}"));
+        for name in [variant.to_owned(), program.to_ascii_uppercase()] {
+            // Give case-sensitive test filesystems the same alias as a Mac volume.
+            let alias = op.path(&format!("bin/{name}"));
+            if !alias.exists() {
+                std::fs::hard_link(&original, alias).unwrap();
+            }
+        }
+        let api = work_api(op.claim());
+        for arg in [
+            PathBuf::from(variant),
+            op.path(&format!("bin/{}", program.to_ascii_uppercase())),
+        ] {
+            let mut cmd = op.work(&api);
+            cmd.args(["--launch", "recorded", "--worktree"])
+                .arg(&op.work)
+                .arg("--")
+                .arg(arg);
+            check_direct_hold(&op, &api, &mut cmd, program);
+        }
+    }
+}
+
+#[test]
+fn direct_commands_still_check_with_an_inherited_loop_launch() {
+    for program in ["codex", "claude"] {
+        let op = Operator::new(false, FILES);
+        tool(&op.path("bin"), program, ASK);
+        let api = work_api(op.claim());
+        let mut cmd = op.work(&api);
+        cmd.env("CM_RUN_WORKER_LAUNCH", "recorded")
+            .args(["--launch", "recorded", "--card", "card-1", "--worktree"])
+            .arg(&op.work)
+            .args(["--", program]);
+        check_direct_hold(&op, &api, &mut cmd, program);
+    }
+}
+
+fn check_direct_hold(op: &Operator, api: &StandIn, cmd: &mut Command, program: &str) {
+    let profile = op.path(".claude-testing");
+    let account = if program == "claude" {
+        let out = cmd.env_remove("CLAUDE_CONFIG_DIR").output().unwrap();
+        assert!(
+            !out.status.success() && text(&out).1.contains("CLAUDE_CONFIG_DIR"),
+            "{:?}",
+            text(&out)
+        );
+        assert!(api.requests().is_empty());
+        std::fs::create_dir_all(&profile).unwrap();
+        cmd.env("CLAUDE_CONFIG_DIR", &profile);
+        "claude:testing"
+    } else {
+        "codex"
+    };
+    op.gauge(
+        account,
+        (program == "claude").then_some(&profile),
+        &weekly(100, None),
+    );
+    let out = cmd.output().unwrap();
+    assert!(
+        !out.status.success()
+            && text(&out)
+                .1
+                .contains(&format!("{account} held (100% weekly")),
+        "{:?}",
+        text(&out)
+    );
+    assert!(api.requests().is_empty());
+    assert!(!op.work.join(".cm/packet-seen").exists());
+}
+
+#[test]
+fn direct_scripts_keep_the_lane_table_requirement_with_explicit_settings() {
+    let op = Operator::new(false, FILES);
+    std::fs::remove_file(op.path("config/cm/lanes.toml")).unwrap();
+    let api = work_api(op.claim());
+    let mut cmd = op.work(&api);
+    cmd.args(["--launch", "recorded", "--worktree"])
+        .arg(&op.work);
+    let out = cmd
+        .args(["--settings", "missing.toml", "--", "harness"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success() && text(&out).1.contains("lanes.toml"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(api.requests().is_empty());
+    let out = op
+        .work(&api)
+        .args(["--launch", "recorded", "--worktree"])
+        .arg(&op.work)
+        .args(["--", "harness"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(op.work.join(".cm/packet-seen").is_file());
+    assert!(!op.path("gauge-calls").exists());
+}
+
+#[test]
 fn direct_claude_requires_a_home_profile_even_on_a_configured_claude_lane() {
     let op = Operator::new(false, FILES);
     op.claude();
@@ -327,6 +434,30 @@ fn direct_claude_requires_a_home_profile_even_on_a_configured_claude_lane() {
         assert!(!op.path("gauge-calls").exists());
         assert!(!op.path("ran").exists());
     }
+}
+
+#[test]
+fn direct_claude_reports_profile_and_settings_errors_together() {
+    let op = Operator::new(false, FILES);
+    tool(&op.path("bin"), "claude", ASK);
+    let api = work_api(op.claim());
+    let out = op
+        .work(&api)
+        .env_remove("HOME")
+        .env("CLAUDE_CONFIG_DIR", op.path(".claude-testing"))
+        .args(["--launch", "recorded", "--worktree"])
+        .arg(&op.work)
+        .args(["--settings", "missing.toml", "--", "claude"])
+        .output()
+        .unwrap();
+    let err = text(&out).1;
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("HOME") && err.contains("missing.toml"),
+        "{err}"
+    );
+    assert!(api.requests().is_empty());
+    assert!(!op.path("gauge-calls").exists());
 }
 
 #[test]
@@ -1392,18 +1523,33 @@ fn a_recorded_manual_command_checks_adoption_before_running_in_an_existing_check
 #[test]
 fn a_loop_worker_can_still_land_direct_when_the_claim_names_a_pull() {
     let op = Operator::new(true, &[FILES, &[DIRECT_GRANT]].concat());
+    tool(
+        &op.path("bin"),
+        "codex",
+        r#"printf 'change\n' > src.txt; printf '{"summary":"Change the file"}\n' > .cm/result.json"#,
+    );
     let mut claim = op.claim();
     claim["target"]["pull"] = json!(7);
     let api = work_api(claim);
     let out = op
         .work(&api)
         .env("CM_RUN_WORKER_LAUNCH", "recorded")
-        .args(["--launch", "recorded", "--card", "card-1", "--direct", "--worktree"])
-        .arg(&op.work)
         .args([
-            "--", "sh", "-c",
-            r#"printf 'change\n' > src.txt; printf '{"summary":"Change the file"}\n' > .cm/result.json"#,
+            "--runner-kit",
+            r#"{"harness":"codex-exec","model":"test-model","effort":"low"}"#,
         ])
+        .arg("--setup-status")
+        .arg(op.path("recorded.setup.json"))
+        .args([
+            "--launch",
+            "recorded",
+            "--card",
+            "card-1",
+            "--direct",
+            "--worktree",
+        ])
+        .arg(&op.work)
+        .args(["--", "codex"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));

@@ -2161,10 +2161,12 @@ fn plan(
         && (matches!(table, Err(Error::MissingConfigDirectory))
             || matches!(&table, Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound))
     {
-        return Ok((
-            WorkerPlan::explicit(dir.clone(), worker.command.clone()),
-            None,
-        ));
+        let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
+        plan.meter_supplied_command(worker.settings.as_deref())?;
+        // Only a model command can use --settings for push_through without a table.
+        if worker.settings.is_none() || plan.configured_account().is_some() {
+            return Ok((plan, None));
+        }
     }
     let (lanes, table) = table?;
     let settings = if needs_settings {
@@ -2177,7 +2179,7 @@ fn plan(
     } else {
         None
     };
-    let plan = run::manual(
+    let mut plan = run::manual(
         &worker.lane,
         launch,
         &table,
@@ -2185,6 +2187,9 @@ fn plan(
         checkout,
         worker.command.clone(),
     )?;
+    if !worker.command.is_empty() {
+        plan.meter_supplied_command(worker.settings.as_deref())?;
+    }
     Ok((plan, Some(WorkerConfig { lanes, settings })))
 }
 
@@ -2198,9 +2203,15 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let mut worker = args.worker.ok_or_else(|| {
         Error::Input("give --lane to work a card, or --resend with --worktree".to_owned())
     })?;
-    let loop_worker = worker.launch.as_ref().is_some_and(|launch| {
-        std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.as_str())
-    });
+    // A manual retry can inherit the launch variable. Only the loop passes its
+    // resolved kit and setup record alongside the named card and checkout.
+    let loop_worker = worker.runner_kit.is_some()
+        && worker.setup_status.is_some()
+        && worker.card.is_some()
+        && args.worktree.is_some()
+        && worker.launch.as_ref().is_some_and(|launch| {
+            std::env::var_os(run::RUN_WORKER_LAUNCH).is_some_and(|id| id == launch.as_str())
+        });
     let merge = same(worker.lane.as_str(), worktree::MERGE);
     if merge && (!loop_worker || worker.clone_origins.is_none() || worker.direct) {
         return Err(Error::MergeNeedsLoop);
@@ -2214,10 +2225,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     if merge && !matches!(checkout, Checkout::Missing(_)) {
         return Err(Error::Input("merge work needs a new clone".to_owned()));
     }
-    let (mut plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker)?;
-    if !loop_worker && !worker.command.is_empty() {
-        plan.meter_supplied_command(worker.settings.as_deref())?;
-    }
+    let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker)?;
     if let Launch::New(_) = launch
         && let Some(card) = &worker.card
     {
