@@ -1,6 +1,8 @@
 //! Runs the worker with the packet, keeps its usage, and reads the result from `.cm/`.
 //! For Codex exec, cm can supply the result path and schema as command-line options.
 
+mod stream;
+
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -15,6 +17,8 @@ use crate::spawn::{HarnessOutput, Spec};
 use crate::spend::{Counts, Meter};
 use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT, SCHEMA};
+
+use stream::Stream;
 
 /// How much of the lease is left at the cutoff: enough to stop the command and report.
 const LEFT: u64 = 10 * 60;
@@ -113,6 +117,7 @@ pub fn ran(
         _ => args,
     };
     let relay = trace.harness_child(&mut command, executable, options, launch);
+    let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
     let mut child = command.current_dir(dir).supervised(program)?;
     if let Some(mut stdin) = child.take_stdin() {
         std::thread::spawn(move || {
@@ -136,7 +141,13 @@ pub fn ran(
     });
     let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
-    let (ran, drain_end) = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
+    let mut read = |line: &[u8]| {
+        if let Some(stream) = &mut stream {
+            stream.read(line);
+        }
+        usage(line)
+    };
+    let waited = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => cut = true,
         HarnessOutput::Bytes(bytes) => {
             if let Err(cause) = pass.send(bytes.to_vec()) {
@@ -148,7 +159,7 @@ pub fn ran(
             for part in bytes.split_inclusive(|b| *b == b'\n') {
                 // Retain the completed line until another starts, even across reads.
                 if line.ends_with(b"\n") {
-                    last = usage(&line).or(last.take());
+                    last = read(&line).or(last.take());
                     line.clear();
                 }
                 let needed = line.len() + part.len();
@@ -164,9 +175,13 @@ pub fn ran(
                 line.extend_from_slice(part);
             }
         }
-    })?;
+    });
+    last = read(&line).or(last);
+    if let Some(stream) = stream {
+        stream.finish();
+    }
+    let (ran, drain_end) = waited?;
     drop(relay);
-    last = usage(&line).or(last);
     drop(pass);
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
     let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
@@ -175,6 +190,25 @@ pub fn ran(
         meter: last,
         last_line: line,
     })
+}
+
+#[derive(Deserialize)]
+struct ClaudeCounts {
+    input_tokens: u64,
+    cache_creation_input_tokens: u64,
+    cache_read_input_tokens: u64,
+    output_tokens: u64,
+}
+
+impl From<ClaudeCounts> for Counts {
+    fn from(usage: ClaudeCounts) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            cached_input_tokens: usage.cache_read_input_tokens,
+            cache_write_input_tokens: usage.cache_creation_input_tokens,
+            output_tokens: usage.output_tokens,
+        }
+    }
 }
 
 /// Keep each harness's input convention and the cost on the same line as the counts.
@@ -187,14 +221,6 @@ fn usage(line: &[u8]) -> Option<Meter> {
         )]
         usage: T,
         total_cost_usd: Option<serde_json::Value>,
-    }
-
-    #[derive(Deserialize)]
-    struct ClaudeCounts {
-        input_tokens: u64,
-        cache_creation_input_tokens: u64,
-        cache_read_input_tokens: u64,
-        output_tokens: u64,
     }
 
     fn counts<'de, T: Deserialize<'de>>(line: &'de str) -> serde_json::Result<Line<T>> {
@@ -213,15 +239,7 @@ fn usage(line: &[u8]) -> Option<Meter> {
         total_cost_usd,
     } = counts::<ClaudeCounts>(line).ok()?;
     let cost = total_cost_usd.and_then(|v| v.as_f64()).filter(|v| *v >= 0.);
-    let meter = Meter::Claude(
-        Counts {
-            input_tokens: usage.input_tokens,
-            cached_input_tokens: usage.cache_read_input_tokens,
-            cache_write_input_tokens: usage.cache_creation_input_tokens,
-            output_tokens: usage.output_tokens,
-        },
-        cost,
-    );
+    let meter = Meter::Claude(usage.into(), cost);
     meter.api()?;
     Some(meter)
 }
