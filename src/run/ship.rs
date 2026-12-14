@@ -6,7 +6,7 @@
 //! that is not harmless to repeat, a note names the forge's own ids, and a step goes forward
 //! only on evidence under those ids. Ownership comes from those ids, never from a clock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -722,9 +722,8 @@ impl<'a> Pass<'a> {
 
     /// A failure takes precedence over a pending check, and a re-run waits for both
     /// the required checks and the runs they belong to.
-    async fn classify(&self, pull: &Pull) -> Result<Checks, Halt> {
+    async fn classify(&self, mut missing: BTreeSet<String>) -> Result<Checks, Halt> {
         let checks = self.patient(Forge::checks).await?;
-        let mut missing = pull.required_checks();
         let mut pending = false;
         let mut lates = Vec::new();
         for check in &checks {
@@ -756,9 +755,7 @@ impl<'a> Pass<'a> {
             }
         }
         if !missing.is_empty() || pending {
-            return Ok(Checks::Pending(
-                missing.into_iter().map(str::to_owned).collect(),
-            ));
+            return Ok(Checks::Pending(missing.into_iter().collect()));
         }
         if let Some(first) = lates.first() {
             let ids = lates
@@ -776,7 +773,8 @@ impl<'a> Pass<'a> {
     /// ask is step 8's, since that read shows no entry: an open arming note's enqueue may
     /// still show one, and only step 8 decides what the ask closes.
     async fn checks(&mut self, before: &Pull) -> Result<Flow, Halt> {
-        let checks = self.classify(before).await?;
+        let required = self.patient(|f| f.required_checks(before)).await?;
+        let checks = self.classify(required.clone()).await?;
         match checks {
             Checks::Pending(missing) => return Ok(Flow::PendingChecks { missing }),
             // The forge still shows the attempt the retry re-ran: the same jobs, the same failure.
@@ -789,9 +787,9 @@ impl<'a> Pass<'a> {
         if !matches!(self.decide(&pull), Next::Checks) {
             return Ok(Flow::Decide(Box::new(pull)));
         }
-        // A retarget or a change to branch protection can invalidate the required list.
+        // A retarget or a change to branch protection or rulesets can invalidate the list.
         if before.base_ref_name != pull.base_ref_name
-            || before.required_checks() != pull.required_checks()
+            || required != self.patient(|f| f.required_checks(&pull)).await?
         {
             return Ok(Flow::Wait);
         }

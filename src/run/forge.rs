@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -190,6 +191,23 @@ struct Rule {
     required_status_check_contexts: Option<Vec<String>>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct BranchRule {
+    #[serde(rename = "type")]
+    kind: String,
+    parameters: Option<Parameters>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Parameters {
+    required_status_checks: Option<Vec<RequiredCheck>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RequiredCheck {
+    context: String,
+}
+
 /// The pull request as one GraphQL read gives it, with the account `gh` is signed in as.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -210,8 +228,8 @@ pub struct Pull {
 
 impl Pull {
     /// The viewer's update rule can be empty even when branch protection names checks
-    /// the merge queue requires. Neither list depends on which jobs have started.
-    pub fn required_checks(&self) -> BTreeSet<&str> {
+    /// the merge queue requires.
+    fn protection_checks(&self) -> BTreeSet<String> {
         let Some(base) = &self.base_ref else {
             return BTreeSet::new();
         };
@@ -220,7 +238,7 @@ impl Pull {
             .flatten()
             .filter_map(|rule| rule.required_status_check_contexts.as_ref())
             .flatten()
-            .map(String::as_str)
+            .cloned()
             .collect()
     }
 
@@ -425,6 +443,28 @@ impl Forge<'_> {
             pull = next;
         }
         Ok(pull)
+    }
+
+    /// Rulesets can require checks even when both GraphQL rules are null. Read the
+    /// rules in force on the base branch, including checks that have yet to report.
+    pub fn required_checks(&self, pull: &Pull) -> Result<BTreeSet<String>, Failed> {
+        let branch = utf8_percent_encode(&pull.base_ref_name, NON_ALPHANUMERIC);
+        let path = format!("repos/{}/rules/branches/{branch}", self.repo);
+        let text = self.gh(Class::Local, &["api", &path, "--paginate", "--slurp"])?;
+        let pages: Vec<Vec<BranchRule>> = read(&text, &path)?;
+        let mut required = pull.protection_checks();
+        for rule in pages.into_iter().flatten() {
+            if rule.kind != "required_status_checks" {
+                continue;
+            }
+            let Some(checks) = rule.parameters.and_then(|p| p.required_status_checks) else {
+                return Err(Failed::Other(format!(
+                    "{path}: required_status_checks rule has no check list"
+                )));
+            };
+            required.extend(checks.into_iter().map(|check| check.context));
+        }
+        Ok(required)
     }
 
     /// The required checks reported so far on the pull request's head. `gh pr checks` exits
