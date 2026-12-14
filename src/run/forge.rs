@@ -3,6 +3,7 @@
 //! directory it runs in. The one call that can merge is `enqueuePullRequest` with the expected
 //! head, and nothing here runs `gh pr merge` or arms auto-merge.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -30,7 +31,9 @@ impl std::fmt::Display for Failed {
 
 const PULL: &str = "query Pull($owner: String!, $name: String!, $number: Int!, $cursor: String) { viewer { login } \
 repository(owner: $owner, name: $name) { pullRequest(number: $number) { id state mergeable \
-baseRefName headRefOid isMergeQueueEnabled mergeCommit { oid } mergeQueueEntry { id state \
+baseRefName baseRef { branchProtectionRule { requiredStatusCheckContexts } \
+refUpdateRule { requiredStatusCheckContexts } } \
+headRefOid isMergeQueueEnabled mergeCommit { oid } mergeQueueEntry { id state \
 headCommit { oid } enqueuer { login } } timelineItems(last: 1, itemTypes: \
 [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { id reason \
 actor { login } beforeCommit { statusCheckRollup { contexts(first: 100, after: $cursor) { \
@@ -174,6 +177,19 @@ struct Nodes<T> {
     nodes: Vec<T>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Base {
+    branch_protection_rule: Option<Rule>,
+    ref_update_rule: Option<Rule>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Rule {
+    required_status_check_contexts: Option<Vec<String>>,
+}
+
 /// The pull request as one GraphQL read gives it, with the account `gh` is signed in as.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -182,6 +198,7 @@ pub struct Pull {
     pub state: State,
     pub mergeable: Mergeable,
     pub base_ref_name: String,
+    base_ref: Option<Base>,
     pub head_ref_oid: String,
     pub is_merge_queue_enabled: bool,
     pub merge_commit: Option<Commit>,
@@ -192,6 +209,21 @@ pub struct Pull {
 }
 
 impl Pull {
+    /// The viewer's update rule can be empty even when branch protection names checks
+    /// the merge queue requires. Neither list depends on which jobs have started.
+    pub fn required_checks(&self) -> BTreeSet<&str> {
+        let Some(base) = &self.base_ref else {
+            return BTreeSet::new();
+        };
+        [&base.branch_protection_rule, &base.ref_update_rule]
+            .into_iter()
+            .flatten()
+            .filter_map(|rule| rule.required_status_check_contexts.as_ref())
+            .flatten()
+            .map(String::as_str)
+            .collect()
+    }
+
     /// The newest removal from the queue, if the pull request has one.
     pub fn removal(&self) -> Option<&Removal> {
         self.timeline_items.nodes.last()
@@ -377,8 +409,8 @@ impl Forge<'_> {
         Ok(pull)
     }
 
-    /// The required checks of the pull request's head. `gh pr checks` exits 8 while one is
-    /// pending and 1 when one failed, printing the list either way.
+    /// The required checks reported so far on the pull request's head. `gh pr checks` exits
+    /// 8 while one is pending and 1 when one failed, printing the list either way.
     pub fn checks(&self) -> Result<Vec<Check>, Failed> {
         let number = self.number.to_string();
         let args = [
