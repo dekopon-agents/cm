@@ -2,8 +2,7 @@ use super::*;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
 
-// Keep the group forking when it is swept. Short-lived children keep the live
-// count steady even when a fixture allows extra time for checkout before TERM.
+// Keep the group forking when it is swept, with a steady live count.
 const FORKERS: &str = r#"
 fork_workers() {
     for i in 1 2 3; do
@@ -59,7 +58,7 @@ fn sigkill_repeatedly_removes_a_forking_harness_group() {
         r#"{FORKERS}
 fork_workers
 echo $$ > .cm/harness-pid
-wait
+sleep 30
 "#
     );
     for trial in 0..32 {
@@ -72,18 +71,12 @@ wait
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let pid = work.join(".cm/harness-pid");
-        let running = wait_for(15, || {
-            std::fs::metadata(&pid).is_ok_and(|file| file.len() > 0)
-        });
-        let group = running.then(|| group_of(&std::fs::read_to_string(pid).unwrap()));
-        let forking = group
-            .as_ref()
-            .is_some_and(|id| wait_for(3, || live_group(id).len() >= 6));
+        let group = running_group(&mut cm, &work);
+        let forking = wait_for(3, || live_group(&group).len() >= 6);
         std::thread::sleep(std::time::Duration::from_millis(2 * trial));
         cm.kill().unwrap();
         assert_eq!(cm.wait().unwrap().signal(), Some(libc::SIGKILL));
-        assert_group_ended(&group.unwrap());
+        assert_group_ended(&group);
         assert!(forking, "the harness never forked grandchildren");
         assert!(results(&api).is_empty());
     }
@@ -103,7 +96,7 @@ fn killing_cm_by_name_still_removes_the_harness_group() {
         r#"{FORKERS}
 fork_workers
 echo $$ > .cm/harness-pid
-wait
+sleep 30
 "#
     );
     for _ in 0..8 {
@@ -118,7 +111,7 @@ wait
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let group = running_group(&pid);
+        let group = running_group(&mut cm, &work);
         let forking = wait_for(3, || live_group(&group).len() >= 6);
         let killed = Command::new("/usr/bin/killall")
             .args(["-9", &name])
@@ -136,11 +129,8 @@ wait
     assert!(results(&api).is_empty());
 }
 
-fn running_group(pid: &Path) -> String {
-    assert!(wait_for(10, || {
-        std::fs::metadata(pid).is_ok_and(|file| file.len() > 0)
-    }));
-    group_of(&std::fs::read_to_string(pid).unwrap())
+fn running_group(cm: &mut std::process::Child, work: &Path) -> String {
+    group_of(&wait_for_worker(cm, &work.join(".cm/harness-pid")))
 }
 
 fn watcher_of(owner: u32, group: &str) -> String {
@@ -180,7 +170,7 @@ fn killing_cm_by_command_line_still_removes_the_harness_group() {
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap();
-            let group = running_group(&work.join(".cm/harness-pid"));
+            let group = running_group(&mut cm, &work);
             let owner = cm.id().to_string();
             assert_eq!(group_of(&owner), owner);
             assert_ne!(group, owner);
@@ -201,10 +191,22 @@ fn killing_cm_by_command_line_still_removes_the_harness_group() {
     }
 }
 
+// The debug trigger advances supervision to the cutoff. The grace still
+// runs in real time, and the release still names the claim's actual cutoff.
+fn trigger_cutoff(path: &Path) -> u64 {
+    let cutoff = now();
+    std::fs::write(path, []).unwrap();
+    cutoff
+}
+
 #[test]
 fn watcher_death_still_cleans_up_at_exit_and_cutoff() {
     std::thread::scope(|scope| {
-        for cut in [false, true] {
+        for cut in [
+            false,
+            #[cfg(debug_assertions)]
+            true,
+        ] {
             scope.spawn(move || {
                 let dir = tempfile::tempdir().unwrap();
                 let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
@@ -212,27 +214,30 @@ fn watcher_death_still_cleans_up_at_exit_and_cutoff() {
 trap '' TERM
 sleep 30 </dev/null >/dev/null 2>&1 &
 echo $$ > .cm/harness-pid
-while [ ! -e .cm/exit ]; do sleep 0.03; done
+while [ ! -e .cm/exit ] && kill -0 "$!" 2>/dev/null; do sleep 0.03; done
 "#;
-                let cutoff = now() + 6;
-                let lease = if cut { cutoff + 600 } else { FAR };
-                let api = api(reply("work", "claim-1", &base, lease), |_, _| None);
+                let trigger = dir.path().join("cutoff");
+                let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
                 let mut cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+                    .env("CM_TEST_LEASE_CUTOFF", &trigger)
                     .args(["sh", "-c", script])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
                     .unwrap();
-                let group = running_group(&work.join(".cm/harness-pid"));
+                let group = running_group(&mut cm, &work);
                 let watcher = watcher_of(cm.id(), &group);
                 let killed = Command::new("kill")
                     .args(["-KILL", &watcher])
                     .status()
                     .unwrap();
                 assert!(killed.success());
-                if !cut {
+                let cutoff = if cut {
+                    Some(trigger_cutoff(&trigger))
+                } else {
                     std::fs::write(work.join(".cm/exit"), []).unwrap();
-                }
+                    None
+                };
                 let start = std::time::Instant::now();
                 let bound = std::time::Duration::from_secs(if cut { 14 } else { 3 });
                 let mut finished = cm.try_wait().unwrap().is_some();
@@ -256,7 +261,7 @@ while [ ! -e .cm/exit ]; do sleep 0.03; done
                     cut,
                     "{reason}"
                 );
-                if cut {
+                if let Some(cutoff) = cutoff {
                     assert!(now() <= cutoff + 8);
                 }
             });
@@ -264,6 +269,7 @@ while [ ! -e .cm/exit ]; do sleep 0.03; done
     });
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn cutoff_lets_the_harness_handle_term_then_kills_its_group() {
     let dir = tempfile::tempdir().unwrap();
@@ -284,16 +290,17 @@ handle_term() {{
 trap handle_term TERM
 sh -c 'trap "" TERM; echo $$ > .cm/ignores-term; exec sleep 30' &
 while [ ! -s .cm/ignores-term ]; do sleep 0.02; done
-echo $$ > .cm/harness-pid
 printf '%s\n' '{usage}'
 echo 'before cutoff' >&2
-sleep 30 & wait
+echo $$ > .cm/harness-pid
+wait
 "#
         ),
     );
-    let cutoff = now() + 6;
-    let api = api(reply("work", "claim-1", &base, cutoff + 600), |_, _| None);
-    let cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+    let trigger = dir.path().join("cutoff");
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let mut cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+        .env("CM_TEST_LEASE_CUTOFF", &trigger)
         .arg(&command)
         .arg("one argument")
         .stdout(Stdio::piped())
@@ -302,6 +309,8 @@ sleep 30 & wait
         .unwrap();
     let term_path = work.join(".cm/term");
     let ignores_term = work.join(".cm/ignores-term");
+    wait_for_worker(&mut cm, &work.join(".cm/harness-pid"));
+    let cutoff = trigger_cutoff(&trigger);
     let handled_term = wait_for(10, || {
         std::fs::read_to_string(&term_path).is_ok_and(|text| text.ends_with("handled\n"))
     });
@@ -361,12 +370,14 @@ sleep 30 & wait
     assert!(reason.starts_with("the claim's lease had ten minutes left, so cm killed the worker's command, and the worker left no result"), "{reason}");
     assert!(
         reason.ends_with(&format!(
-            "Command {command:?} (cutoff at Unix timestamp {cutoff})"
+            "Command {command:?} (cutoff at Unix timestamp {})",
+            FAR - 600
         )),
         "{reason}"
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_summary_written_during_the_grace_is_submitted() {
     let dir = tempfile::tempdir().unwrap();
@@ -378,24 +389,28 @@ finish() {
     printf '{"summary":"Finish on TERM"}' > .cm/result.json
     exit 0
 }
+# Keep wait blocked until the shell itself handles TERM.
+trap '' TERM
+sleep 30 &
 trap finish TERM
-sleep 30 & wait
+: > "$CM_TEST_LEASE_CUTOFF"
+wait
 "#;
-    let cutoff = now() + 6;
-    let api = api(reply("work", "claim-1", &base, cutoff + 600), |_, _| None);
+    let trigger = dir.path().join("cutoff");
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
     let out = run(
         (&api.url, &tokens),
         &work,
         "lane-a",
         &[],
         script,
-        &[],
+        &[("CM_TEST_LEASE_CUTOFF", trigger.to_str().unwrap())],
         Some(&bin),
     );
     assert!(out.status.success(), "{:?}", text(&out));
     let sent = results(&api);
     assert_eq!(sent.len(), 1);
-    assert!(sent[0].path.ends_with("/result"));
+    assert!(sent[0].path.ends_with("/result"), "{}", sent[0].json());
     let body = sent[0].json();
     assert_eq!(body["kind"], "submission");
     let head = body["revision"]["head"].as_str().unwrap();
@@ -418,10 +433,12 @@ finish() {
     printf '{"ask":"Finished during grace"}' > .cm/result.json
     exit 0
 }
-trap finish TERM
 mkdir -p target/debug
-touch "$CM_TEST_LEASE_CUTOFF"
-sleep 30 & wait
+trap '' TERM
+sleep 30 &
+trap finish TERM
+: > "$CM_TEST_LEASE_CUTOFF"
+wait
 "#;
     let out = cm_work(
         &[],
@@ -447,6 +464,7 @@ sleep 30 & wait
     assert!(results(&api).is_empty());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn cutoff_reaps_a_group_still_forking_during_grace() {
     std::thread::scope(|scope| {
@@ -459,27 +477,23 @@ fn cutoff_reaps_a_group_still_forking_during_grace() {
 trap '' TERM
 fork_workers
 echo $$ > .cm/harness-pid
-wait
+sleep 30
 "#
                 );
-                // Three concurrent checkouts can take longer than four seconds
-                // under load. Allow the usual ten seconds for the PID marker.
-                let cutoff = now() + 12;
-                let api = api(reply("work", "claim-1", &base, cutoff + 600), |_, _| None);
-                let cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+                let trigger = dir.path().join("cutoff");
+                let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+                let mut cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+                    .env("CM_TEST_LEASE_CUTOFF", &trigger)
                     .args(["sh", "-c", &script])
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
                     .spawn()
                     .unwrap();
-                let pid = work.join(".cm/harness-pid");
-                let running = wait_for(10, || {
-                    std::fs::metadata(&pid).is_ok_and(|file| file.len() > 0)
-                });
-                let group = running.then(|| group_of(&std::fs::read_to_string(pid).unwrap()));
+                let group = running_group(&mut cm, &work);
+                let cutoff = trigger_cutoff(&trigger);
                 let out = cm.wait_with_output().unwrap();
                 assert!(out.status.success(), "{:?}", text(&out));
-                assert_group_ended(&group.expect("harness did not start before cutoff"));
+                assert_group_ended(&group);
                 assert!(now() <= cutoff + 8);
                 assert!(results(&api)[0].path.ends_with("/release"));
             });
@@ -487,20 +501,21 @@ wait
     });
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn cutoff_release_keeps_worker_arguments_private_even_when_unsent() {
     const VALUE: &str = "private-fixture-argument";
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
-    let cutoff = now() + 5;
-    let api = api(reply("work", "claim-1", &base, cutoff + 600), |req, _| {
+    let api = api(reply("work", "claim-1", &base, FAR), |req, _| {
         req.path.ends_with("/release").then(|| (503, String::new()))
     });
     let out = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
+        .env("CM_TEST_LEASE_CUTOFF", dir.path().join("cutoff"))
         .env("CM_PATIENCE_SECONDS", "0")
         .arg("/usr/bin/env")
         .arg(format!("CM_TEST_VALUE={VALUE}"))
-        .args(["sleep", "30"])
+        .args(["sh", "-c", r#": > "$CM_TEST_LEASE_CUTOFF"; exec sleep 30"#])
         .output()
         .unwrap();
     let (stdout, stderr) = text(&out);
@@ -513,7 +528,8 @@ fn cutoff_release_keeps_worker_arguments_private_even_when_unsent() {
         assert!(!reason.contains(VALUE));
         assert!(
             reason.ends_with(&format!(
-                "Command \"/usr/bin/env\" (cutoff at Unix timestamp {cutoff})"
+                "Command \"/usr/bin/env\" (cutoff at Unix timestamp {})",
+                FAR - 600
             )),
             "{reason}"
         );

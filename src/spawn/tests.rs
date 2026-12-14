@@ -74,12 +74,23 @@ impl Tree {
             .process_group(0)
             .spawn()
             .unwrap();
+        self.wait_ready(&child);
+        child
+    }
+
+    fn wait_ready(&self, child: &Child) {
+        let ready = self.path().join("ready");
         let start = Instant::now();
-        while !self.path().join("ready").exists() {
-            assert!(start.elapsed() < Duration::from_secs(5));
+        while !ready.try_exists().unwrap() {
+            if let Some(status) = peek(child).unwrap() {
+                panic!("fixture exited before readiness: {status}");
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(180),
+                "fixture never wrote {ready:?}"
+            );
             std::thread::sleep(TICK);
         }
-        child
     }
 }
 
@@ -127,10 +138,60 @@ fn timeout_kills_the_child_and_its_grandchild() {
     assert!(!alive(&tree.grandchild()));
 }
 
+impl Spec {
+    /// The fixture writes R after setup. Only its remaining work gets the one-second limit.
+    pub(crate) fn run_after_ready(
+        &self,
+        shown: &str,
+        class: Class,
+        stdin: Option<&[u8]>,
+    ) -> Result<Output, Failure> {
+        let mut child = self
+            .command()
+            .process_group(0)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.as_mut().unwrap();
+        let mut ready = [0];
+        if let Err(cause) =
+            readable(stdout.as_raw_fd(), 180_000).and_then(|()| stdout.read_exact(&mut ready))
+        {
+            return Err(failed(&mut child, shown, Step::ReadingStdout, cause));
+        }
+        if ready != *b"R" {
+            let cause = io::Error::other(format!("expected R from fixture, got {ready:?}"));
+            return Err(failed(&mut child, shown, Step::ReadingStdout, cause));
+        }
+        run(
+            &mut child,
+            shown,
+            Limit::Run {
+                class,
+                effective: SHORT,
+            },
+            stdin,
+            Instant::now(),
+            &AtomicBool::new(false),
+        )
+    }
+}
+
 #[test]
 fn an_exit_just_inside_the_bound_completes() {
-    let out = shell("sleep 0.75; printf done")
-        .start("fixture shell", options(SHORT, None))
+    // Start the delay on run's first write, with no process left to spawn.
+    let out = Spec::new("perl")
+        .args([
+            "-e",
+            r#"$| = 1; print "R"; <STDIN> or die; select(undef, undef, undef, 0.75); print "done""#,
+        ])
+        .run_after_ready("fixture perl", Class::Probe, Some(b"go\n"))
         .unwrap();
     assert!(out.status.success());
     assert_eq!(out.stdout, b"done");
@@ -431,18 +492,43 @@ fn a_visible_harness_exit_wins_at_an_expired_cutoff() {
 }
 
 #[test]
+fn a_running_harness_is_cut_when_the_clock_reaches_the_cutoff() {
+    let tree = Tree::new();
+    let supervised = shell(": > ready; exec sleep 12")
+        .current_dir(tree.path())
+        .supervised("fixture shell")
+        .unwrap();
+    tree.wait_ready(&supervised.child);
+
+    // Observe the real clock at TERM, before wait spends the grace period cleaning up.
+    let cutoff = crate::tokens::now() + 2;
+    let mut signalled = None;
+    let (ran, _) = supervised
+        .wait("fixture shell", Some(cutoff), None, SHORT, |event| {
+            if let HarnessOutput::Cutoff = event {
+                signalled = Some(crate::tokens::now());
+            }
+        })
+        .unwrap();
+    assert!(matches!(ran, Ran::Cut { cutoff: at, .. } if at == cutoff));
+    let when = signalled.expect("missing cutoff event");
+    assert!(
+        (cutoff..=cutoff + 2).contains(&when),
+        "TERM at {when}, cutoff {cutoff}"
+    );
+}
+
+#[test]
 fn a_cutoff_marks_the_bytes_already_queued_before_term() {
     let tree = Tree::new();
-    let supervised =
-        shell("trap 'printf after; exit 0' TERM; printf before; touch ready; sleep 30 & wait")
-            .current_dir(tree.path())
-            .supervised("fixture shell")
-            .unwrap();
-    let began = Instant::now();
-    while !tree.path().join("ready").exists() {
-        assert!(began.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(TICK);
-    }
+    // The child ignores TERM so wait cannot return before the shell runs its trap.
+    let supervised = shell(
+        "trap '' TERM; sleep 30 & trap 'printf after; exit 0' TERM; printf before; : > ready; wait",
+    )
+    .current_dir(tree.path())
+    .supervised("fixture shell")
+    .unwrap();
+    tree.wait_ready(&supervised.child);
     let mut passed = Vec::new();
     let mut cutoff_at = None;
     let (ran, _) = supervised
@@ -478,11 +564,7 @@ fn a_stopped_watcher_cannot_block_shutdown() {
         .supervised("fixture shell")
         .unwrap();
     let watcher = supervised.watch.child.id().to_string();
-    let began = Instant::now();
-    while !tree.path().join("ready").exists() {
-        assert!(began.elapsed() < GRACE);
-        std::thread::sleep(TICK);
-    }
+    tree.wait_ready(&supervised.child);
     assert!(signal_fixture("STOP", &watcher));
     let (ran, _) = supervised
         .wait("fixture shell", Some(0), None, SHORT, |_| {})
@@ -522,7 +604,7 @@ fn cm_killed_before_authorization_cannot_start_the_harness() {
             .unwrap();
         let ready = owner.stderr.as_mut().unwrap();
         let mut ids = [0; size_of::<[libc::pid_t; 3]>()];
-        let got_ids = readable(ready.as_raw_fd()).and_then(|()| ready.read_exact(&mut ids));
+        let got_ids = readable(ready.as_raw_fd(), 10_000).and_then(|()| ready.read_exact(&mut ids));
         if let Err(error) = got_ids {
             owner.kill().unwrap();
             owner.wait().unwrap();
@@ -584,7 +666,7 @@ fn pause_before_authorization(command: &mut Command, watcher: libc::pid_t, group
             if libc::write(2, ids.as_ptr().cast(), len) != len as isize {
                 return Err(io::Error::last_os_error());
             }
-            readable(0)?;
+            readable(0, 10_000)?;
             let mut byte = 0u8;
             if libc::read(0, (&raw mut byte).cast(), 1) != 1 || byte != b'R' {
                 return Err(io::Error::from_raw_os_error(libc::ECANCELED));
@@ -595,14 +677,14 @@ fn pause_before_authorization(command: &mut Command, watcher: libc::pid_t, group
 }
 
 #[allow(unsafe_code, reason = "bound the test's pipe handshake on both sides")]
-fn readable(fd: libc::c_int) -> io::Result<()> {
+fn readable(fd: libc::c_int, timeout_ms: libc::c_int) -> io::Result<()> {
     let mut poll = libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: poll has one initialized descriptor and a finite timeout.
-    match unsafe { libc::poll(&mut poll, 1, 10_000) } {
+    match unsafe { libc::poll(&mut poll, 1, timeout_ms) } {
         -1 => Err(io::Error::last_os_error()),
         0 => Err(io::ErrorKind::TimedOut.into()),
         _ => Ok(()),

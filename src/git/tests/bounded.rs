@@ -25,15 +25,14 @@ fn path_with(bin: &Path) -> std::ffi::OsString {
 fn remote_tip_cleans_up_a_ref_written_by_a_timed_out_fetch() {
     let dir = tempfile::tempdir().unwrap();
     let (work, _, _) = repository(dir.path());
-    let marker = dir.path().join("wrote-ref");
     let shim = dir.path().join("git");
     script(
         &shim,
         r#"set -eu
-PATH="${PATH#*:}" git "$@"
+PATH="${PATH#*:}" git "$@" >&2
 for last do :; done
 PATH="${PATH#*:}" git -C "$WORK" show-ref --verify --quiet "${last#*:}"
-touch "$MARKER"
+printf R
 exec sleep 30"#,
     );
     let error = remote_tip_with(&work, "main", |args, class| {
@@ -44,22 +43,16 @@ exec sleep 30"#,
         Ok(command(&work)?
             .args(args)
             .env("WORK", &work)
-            .env("MARKER", &marker)
             .env("PATH", path_with(dir.path()))
-            .start(
-                &shown(&work, args),
-                Mode::Run {
-                    class,
-                    shorter: Some(Duration::from_secs(1)),
-                    stdin: None,
-                },
-            )?)
+            .run_after_ready(&shown(&work, args), class, None)?)
     })
     .unwrap_err();
-    assert!(marker.exists(), "{error}");
-    assert!(matches!(error, Error::Tool { command, why }
-        if command.contains(" fetch ") && why.contains("timed out after 1s (Network)"),
-    ));
+    assert!(
+        matches!(&error, Error::Tool { command, why }
+            if command.contains(" fetch ") && why.contains("timed out after 1s (Network)"),
+        ),
+        "{error}"
+    );
     assert_eq!(git(&work, &["for-each-ref", "refs/cm/tip/"]).unwrap(), "");
 }
 
