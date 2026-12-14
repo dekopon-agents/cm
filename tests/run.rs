@@ -39,6 +39,9 @@ for i, rule in enumerate(json.load(open(os.path.join(d, "calls.json")))):
         n = int(open(seen).read()) if os.path.exists(seen) else 0
         open(seen, "w").write(str(n + 1))
         a = rule["answers"][min(n, len(rule["answers"]) - 1)]
+        if "requiredStatusCheckContexts" in a.get("out", ""):
+            query = "".join(sys.argv[4].split())
+            assert "baseRef{branchProtectionRule{requiredStatusCheckContexts}refUpdateRule{requiredStatusCheckContexts}}" in query
         if "beforeCommit" in a.get("out", ""):
             query = "".join(sys.argv[4].split())
             assert "beforeCommit{statusCheckRollup{contexts(first:100,after:$cursor)" in query
@@ -1715,6 +1718,103 @@ fn checks_still_running_when_time_runs_out_end_in_an_ask() {
     let s = ship(&w, &[], &c);
     s.asked("two hours ran out");
     assert_eq!(w.count(&enqueue(&w.r)), 0);
+}
+
+const REQUIRED: [&str; 5] = ["build", "lint", "test", "package", "quality (stable)"];
+
+fn protected(head: &str) -> Value {
+    set(
+        pr(head),
+        "baseRef",
+        json!({"branchProtectionRule": {"requiredStatusCheckContexts": REQUIRED},
+               "refUpdateRule": {"requiredStatusCheckContexts": []}}),
+    )
+}
+
+fn quality(last: Option<(&str, &str)>) -> Value {
+    let job = |name: &str, state: &str, bucket: &str| json!({"name": name, "state": state, "bucket": bucket, "link": ""});
+    let mut checks: Vec<_> = REQUIRED[..4]
+        .iter()
+        .map(|name| job(name, "SUCCESS", "pass"))
+        .collect();
+    if let Some((state, bucket)) = last {
+        checks.push(job(REQUIRED[4], state, bucket));
+    }
+    ok(json!(checks))
+}
+
+#[test]
+fn a_missing_required_check_must_appear_and_pass_before_enqueue() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    c[0].1
+        .splice(..2, std::iter::repeat_n(ok(protected(&w.r)), 4));
+    c[1].1 = vec![
+        quality(None),
+        quality(Some(("IN_PROGRESS", "pending"))),
+        quality(Some(("SUCCESS", "pass"))),
+    ];
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(
+        w.log("log"),
+        [
+            READ,
+            CHECKS,
+            READ,
+            CHECKS,
+            READ,
+            CHECKS,
+            READ,
+            &status(&w.r),
+            &enqueue(&w.r),
+            READ
+        ]
+    );
+}
+
+#[test]
+fn a_missing_required_check_is_named_when_time_runs_out() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    c[0].1 = vec![ok(protected(&w.r))];
+    c[1].1 = vec![quality(None)];
+    let s = ship(&w, &[], &calls(&c));
+    s.asked("two hours ran out");
+    s.asked("quality (stable)");
+    assert!(w.count(CHECKS) > 1);
+    assert!(writes(&w).is_empty());
+}
+
+#[test]
+fn a_branch_with_no_required_checks_can_ship() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    let base = json!({"branchProtectionRule": null, "refUpdateRule": null});
+    c[0].1[..2].fill(ok(set(pr(&w.r), "baseRef", base)));
+    c[1].1 = vec![refused(1, "no required checks reported")];
+    ship(&w, &[], &calls(&c)).accepted(&w.merge);
+    assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
+}
+
+#[test]
+fn a_new_requirement_on_the_read_before_enqueue_waits_for_its_first_report() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    let base = json!({"branchProtectionRule": null,
+                      "refUpdateRule": {"requiredStatusCheckContexts": ["test"]}});
+    let updated = ok(set(pr(&w.r), "baseRef", base));
+    c[0].1.splice(1..2, std::iter::repeat_n(updated, 4));
+    c[1].1 = vec![
+        refused(1, "no required checks reported"),
+        ok(json!([])),
+        passed(),
+    ];
+    ship(&w, &[], &calls(&c)).accepted(&w.merge);
+    let log = w.log("log");
+    let before = log.iter().take_while(|l| **l != enqueue(&w.r));
+    assert_eq!(before.filter(|l| *l == CHECKS).count(), 3, "{log:?}");
+    assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
 }
 
 /// Review 2's S2: a closing note whose ask the API never applied (the pass killed between

@@ -177,7 +177,8 @@ fn minute() -> Duration {
 
 enum Checks {
     Passed,
-    Pending,
+    /// Still running, including the names of required checks not yet reported.
+    Pending(Vec<String>),
     /// Timed out or cancelled: the first one's name, and each one's run and job, when every
     /// link names them.
     Late(String, Option<Vec<(String, String)>>),
@@ -214,6 +215,7 @@ enum Next {
 enum Flow {
     End(End),
     Wait,
+    PendingChecks { missing: Vec<String> },
     Failed(String),
     Decide(Box<Pull>),
 }
@@ -460,7 +462,7 @@ impl<'a> Pass<'a> {
         let mut pull = self.patient(Forge::pull).await?;
         let mut failed = None;
         loop {
-            match self.step(pull, failed.take()).await? {
+            let missing = match self.step(pull, failed.take()).await? {
                 Flow::End(end) => return Ok(end),
                 Flow::Decide(read) => {
                     pull = *read;
@@ -471,10 +473,18 @@ impl<'a> Pass<'a> {
                     pull = self.patient(Forge::pull).await?;
                     continue;
                 }
-                Flow::Wait => {}
-            }
+                Flow::Wait => Vec::new(),
+                Flow::PendingChecks { missing } => missing,
+            };
             if !self.wait().await {
-                return Err(Halt::Out("two hours ran out".to_owned()));
+                return Err(Halt::Out(if missing.is_empty() {
+                    "two hours ran out".to_owned()
+                } else {
+                    format!(
+                        "two hours ran out with missing required checks: {}",
+                        missing.join(", ")
+                    )
+                }));
             }
             pull = self.patient(Forge::pull).await?;
         }
@@ -510,7 +520,7 @@ impl<'a> Pass<'a> {
                 ))),
                 Err(why) => Flow::Failed(why),
             },
-            Next::Checks => self.checks().await?,
+            Next::Checks => self.checks(&pull).await?,
         })
     }
 
@@ -605,16 +615,16 @@ impl<'a> Pass<'a> {
     /// holds, as any read does, and the checks count only when it still calls for them. Its
     /// ask is step 8's, since that read shows no entry: an open arming note's enqueue may
     /// still show one, and only step 8 decides what the ask closes.
-    async fn checks(&mut self) -> Result<Flow, Halt> {
-        let checks = classify(&self.patient(Forge::checks).await?);
+    async fn checks(&mut self, before: &Pull) -> Result<Flow, Halt> {
+        let checks = classify(before, &self.patient(Forge::checks).await?);
         let ran = self.retry().and_then(|what| what.strip_prefix(RERAN));
         let ran = ran
             .and_then(|r| r.split_once(", jobs "))
             .map(|(_, jobs)| jobs);
-        match &checks {
-            Checks::Pending => return Ok(Flow::Wait),
+        match checks {
+            Checks::Pending(missing) => return Ok(Flow::PendingChecks { missing }),
             // The forge still shows the attempt the retry re-ran: the same jobs, the same failure.
-            Checks::Late(_, Some(ids))
+            Checks::Late(_, Some(ref ids))
                 if ran.is_some_and(|jobs| {
                     ids.iter().all(|(_, job)| jobs.split(' ').any(|j| j == job))
                 }) =>
@@ -626,6 +636,12 @@ impl<'a> Pass<'a> {
         let pull = self.patient(Forge::pull).await?;
         if !matches!(self.decide(&pull), Next::Checks) {
             return Ok(Flow::Decide(Box::new(pull)));
+        }
+        // A retarget or a change to branch protection can invalidate the required list.
+        if before.base_ref_name != pull.base_ref_name
+            || before.required_checks() != pull.required_checks()
+        {
+            return Ok(Flow::Wait);
         }
         let ask = |why: String| -> Result<Flow, Halt> { Err(Halt::Out(why)) };
         match checks {
@@ -667,7 +683,7 @@ impl<'a> Pass<'a> {
                     Ok(Flow::End(End::Fix(why)))
                 }
             }
-            Checks::Pending => Ok(Flow::Wait),
+            Checks::Pending(missing) => Ok(Flow::PendingChecks { missing }),
         }
     }
 
@@ -819,13 +835,17 @@ impl<'a> Pass<'a> {
 /// Step 4's reading of the required checks: a failure first, then one still running, then one
 /// that timed out or was cancelled. A re-run waits for every required job to finish, and then
 /// for each run it re-runs to complete, since the forge refuses one for a run still in progress.
-fn classify(checks: &[forge::Check]) -> Checks {
+fn classify(pull: &Pull, checks: &[forge::Check]) -> Checks {
     let late = |c: &&forge::Check| c.bucket == "cancel" || c.state == "TIMED_OUT";
     if let Some(failed) = checks.iter().find(|c| c.bucket == "fail" && !late(c)) {
         return Checks::Failed(failed.name.clone());
     }
-    if checks.iter().any(|c| c.bucket == "pending") {
-        return Checks::Pending;
+    let mut missing = pull.required_checks();
+    for check in checks {
+        missing.remove(check.name.as_str());
+    }
+    if !missing.is_empty() || checks.iter().any(|c| c.bucket == "pending") {
+        return Checks::Pending(missing.into_iter().map(str::to_owned).collect());
     }
     let lates: Vec<&forge::Check> = checks.iter().filter(late).collect();
     if let Some(first) = lates.first() {
