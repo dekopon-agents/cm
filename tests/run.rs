@@ -57,6 +57,7 @@ sys.exit(1)
 "#;
 
 const READ: &str = "api graphql -f query=Pull -f owner=o -f name=r -F number=7";
+const RULES: &str = "api repos/o/r/rules/branches/main --paginate --slurp";
 const CHECKS: &str = "pr checks 7 -R o/r --required --json name,state,bucket,link";
 const DEQUEUE: &str = "api graphql -f query=Dequeue(id) -f id=PR_7";
 const RERUN: &str = "run rerun 123 -R o/r --failed";
@@ -262,10 +263,13 @@ impl World {
 
     /// Writes the stand-in `gh` and the calls it answers.
     fn gh(&self, calls: &[(&str, Vec<Value>)]) {
-        let rules: Vec<Value> = calls
+        let mut rules: Vec<Value> = calls
             .iter()
             .map(|(call, answers)| json!({"call": call, "answers": answers}))
             .collect();
+        if !calls.iter().any(|(call, _)| *call == RULES) {
+            rules.push(json!({"call": RULES, "answers": [ok(json!([[]]))]}));
+        }
         std::fs::create_dir_all(self.path("gh")).unwrap();
         std::fs::write(
             self.path("gh/calls.json"),
@@ -640,7 +644,7 @@ fn calls(owned: &[(String, Vec<Value>)]) -> Vec<(&str, Vec<Value>)> {
 }
 
 fn writes(w: &World) -> Vec<String> {
-    let reads = [READ.to_owned(), CHECKS.to_owned()];
+    let reads = [READ.to_owned(), RULES.to_owned(), CHECKS.to_owned()];
     w.log("log")
         .into_iter()
         .filter(|l| !reads.contains(l))
@@ -1275,7 +1279,7 @@ fn a_failed_required_check_on_the_reviewed_head_is_a_fix() {
     let s = ship(&w, &[], &c);
     s.finding("fix", &format!("the required check test on {} failed", w.r));
     assert!(s.notes.is_empty());
-    assert_eq!(w.log("log"), [READ, CHECKS, READ]);
+    assert_eq!(w.log("log"), [READ, RULES, CHECKS, READ, RULES]);
 }
 
 /// S2.7 and R2's P4: no queue is read at the first read, before any note or forge write, and
@@ -1863,12 +1867,16 @@ fn a_missing_required_check_must_appear_and_pass_before_enqueue() {
         w.log("log"),
         [
             READ,
+            RULES,
             CHECKS,
             READ,
+            RULES,
             CHECKS,
             READ,
+            RULES,
             CHECKS,
             READ,
+            RULES,
             &status(&w.r),
             &enqueue(&w.r),
             READ
@@ -1887,6 +1895,83 @@ fn a_missing_required_check_is_named_when_time_runs_out() {
     s.asked("quality (stable)");
     assert!(w.count(CHECKS) > 1);
     assert!(writes(&w).is_empty());
+}
+
+fn validation_rules() -> Value {
+    ok(json!([
+        [{"type": "merge_queue"}],
+        [{"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "ci / validate", "integration_id": 1}]
+        }}]
+    ]))
+}
+
+#[test]
+fn a_ruleset_check_must_report_and_pass_before_enqueue() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    let base = json!({"branchProtectionRule": null, "refUpdateRule": null});
+    let open = ok(set(pr(&w.r), "baseRef", base));
+    c[0].1.splice(..2, std::iter::repeat_n(open, 3));
+    c.push((RULES.to_owned(), vec![validation_rules()]));
+    c[1].1 = vec![
+        refused(1, "no required checks reported"),
+        named_check("ci / validate", "SUCCESS", "pass", 9),
+    ];
+    ship(&w, &[], &calls(&c)).accepted(&w.merge);
+    assert_eq!(
+        w.log("log"),
+        [
+            READ,
+            RULES,
+            CHECKS,
+            READ,
+            RULES,
+            CHECKS,
+            READ,
+            RULES,
+            &status(&w.r),
+            &enqueue(&w.r),
+            READ
+        ]
+    );
+}
+
+#[test]
+fn a_new_ruleset_before_enqueue_adds_to_branch_protection() {
+    let w = world();
+    let mut c = arms(&w, 0);
+    let base = json!({"branchProtectionRule": {"requiredStatusCheckContexts": ["test"]}});
+    let open = ok(set(pr(&w.r), "baseRef", base));
+    c[0].1.splice(..2, std::iter::repeat_n(open, 5));
+    c.push((RULES.to_owned(), vec![ok(json!([[]])), validation_rules()]));
+    c[1].1 = vec![
+        passed(),
+        named_check("ci / validate", "SUCCESS", "pass", 9),
+        ok(json!([
+            {"name": "test", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "ci / validate", "state": "SUCCESS", "bucket": "pass", "link": ""}
+        ])),
+    ];
+    ship(&w, &[], &calls(&c)).accepted(&w.merge);
+    let log = w.log("log");
+    let before = log.iter().take_while(|l| **l != status(&w.r));
+    assert_eq!(before.filter(|l| *l == CHECKS).count(), 3, "{log:?}");
+    assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
+}
+
+#[test]
+fn unreadable_rules_on_the_base_branch_never_authorize_enqueue() {
+    let w = world();
+    let branch = "api repos/o/r/rules/branches/release%2Fnext --paginate --slurp";
+    let open = set(pr(&w.r), "baseRefName", json!("release/next"));
+    let incomplete = ok(json!([[{"type": "required_status_checks"}]]));
+    let c = [
+        (READ, vec![ok(open)]),
+        (branch, vec![incomplete, refused(4, "login required")]),
+    ];
+    ship(&w, &[], &c).released("login required");
+    assert_eq!(w.log("log"), [READ, branch, branch]);
 }
 
 #[test]
@@ -2869,7 +2954,7 @@ fn a_failed_check_under_an_unanswered_arming_note_leaves_it_open() {
     ];
     let s = ship(&w, &killed, &c);
     s.asked("the required check test");
-    assert_eq!(w.log("log"), [READ, CHECKS, READ, READ]);
+    assert_eq!(w.log("log"), [READ, RULES, CHECKS, READ, RULES, READ]);
     assert!(s.notes.is_empty());
     let notes: Vec<(u64, String)> = killed
         .iter()

@@ -134,6 +134,7 @@ case "$*" in
       if test -e "$HOME/wait" && ! test -e "$HOME/go"; then cat "$HOME/$name-queued"
       else cat "$HOME/$name-merged"; fi
     else cat "$HOME/$name-open"; fi ;;
+  "api repos/"*"/rules/branches/main --paginate --slurp") echo '[[]]' ;;
   "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
   *"statuses/"*) echo '{}' ;;
   *"mutation Enqueue"*)
@@ -444,6 +445,7 @@ case "$*" in
       cat "$HOME/merged"
     elif test -e "$HOME/enqueued"; then touch "$HOME/waiting"; cat "$HOME/queued"
     else cat "$HOME/open"; fi ;;
+  "api repos/"*"/rules/branches/main --paginate --slurp") echo '[[]]' ;;
   "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
   *"mutation Enqueue"*) echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"E"}}}}'
     touch "$HOME/enqueued" ;;
