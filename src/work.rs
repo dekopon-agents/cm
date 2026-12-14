@@ -759,6 +759,18 @@ struct ClaimRequest<'a> {
     card: Option<&'a Id>,
     account: Option<&'a str>,
     resume: Option<&'a WorkerPlan>,
+    status: Option<&'a Path>,
+    marker: Option<PathBuf>,
+}
+
+impl Drop for ClaimRequest<'_> {
+    fn drop(&mut self) {
+        if let Some(marker) = &self.marker
+            && let Err(error) = std::fs::remove_file(marker)
+        {
+            eprintln!("cm: could not clear {}: {error}", marker.display());
+        }
+    }
 }
 
 enum CheckoutTip {
@@ -819,6 +831,25 @@ impl ClaimRequest<'_> {
             }
             reply => reply.map(Some),
         };
+        // Let later starts claim while this worker clones and checks out.
+        // A no_base refusal is still in flight until the second send.
+        match &reply {
+            Ok(Some(types::ClaimReply::Claimed(_))) => {
+                if let Some(marker) = self.status.map(setup::claimed) {
+                    match std::fs::File::create_new(&marker) {
+                        Ok(_) => self.marker = Some(marker),
+                        Err(error) => eprintln!(
+                            "cm: could not signal the claim for {}: {error}",
+                            self.launch
+                        ),
+                    }
+                }
+            }
+            Ok(None | Some(types::ClaimReply::Capped(_))) => {
+                setup::publish(self.status, &Setup::Unclaimed)
+            }
+            Err(_) => {}
+        }
         // Decide before a named refusal can turn into a head diagnostic.
         // An unanswered request may have acquired a claim.
         if let Some(clone) = fresh
@@ -1060,6 +1091,8 @@ async fn take(
     let launch = launch.id();
     let mut request = ClaimRequest {
         resume,
+        status,
+        marker: None,
         epoch,
         lane: &args.lane,
         launch,
@@ -2049,6 +2082,9 @@ pub struct Worker {
     attempt_roots: Vec<PathBuf>,
     #[arg(long, hide = true, value_parser = CloneOrigins::parse)]
     clone_origins: Option<CloneOrigins>,
+    /// Earlier workers on this lane that may still be claiming the head.
+    #[arg(long, hide = true)]
+    after_start: Vec<PathBuf>,
     /// The runner's per-launch setup outcome file.
     #[arg(long, hide = true)]
     setup_status: Option<PathBuf>,
@@ -2254,6 +2290,9 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         reap: worker.reap,
         direct: worker.direct || plan.adopts,
     };
+    if loop_worker {
+        run::wait_for_claims(&worker.after_start).await?;
+    }
     let taken = take(
         ctx,
         &claim,

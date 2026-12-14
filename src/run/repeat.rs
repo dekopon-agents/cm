@@ -333,7 +333,7 @@ impl Pass<'_> {
                 &events.entries,
                 demand.received,
                 &mut faulted,
-                |id| self.history.failure(id).is_some(),
+                |id| self.history.failed(id),
             )
             .await
             {
@@ -420,7 +420,7 @@ impl Pass<'_> {
             in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
             let cards =
                 history.candidates(row, &events.entries, demand, pending, self.targets, |id| {
-                    demand.failed_before_claim(self.history.failure(id))
+                    demand.stopped_before_claim(self.history.stopped(id))
                 });
             if pending >= row.claimable.len() && cards.is_empty() {
                 tracing::debug!(lane, pending, "starts already pending");
@@ -648,8 +648,16 @@ impl Pass<'_> {
                         self.targets.confirm(&launch);
                         in_flight.insert(card);
                         self.history.confirm(lane, &launch, ready.logs(), card);
-                        launch_worker(ctx, epoch, lane, ready, card, &launch, &events.entries)
-                            .map(Some)
+                        launch_worker(
+                            ctx,
+                            epoch,
+                            (lane, card),
+                            ready,
+                            &launch,
+                            &events.entries,
+                            self.history.pending(lane),
+                        )
+                        .map(Some)
                     })
                     .await;
                 let _start = start.enter();
@@ -1593,11 +1601,11 @@ impl<'a> Model<'a> {
     fn spawn(
         &self,
         epoch: &Id,
-        lane: &str,
-        card: &str,
+        (lane, card): (&str, &str),
         launch: &Id,
         clone: &Path,
         note: Option<&str>,
+        pending: &[PathBuf],
     ) -> Result<Launch, Error> {
         fs::create_dir_all(self.logs).map_err(|e| Error::io(self.logs, e))?;
         let status = setup::path(self.logs, launch);
@@ -1614,6 +1622,10 @@ impl<'a> Model<'a> {
         }
         let mut command = worker_command(epoch)?;
         command.arg("work");
+        for log in pending {
+            let path = std::path::absolute(log).map_err(|error| Error::io(log, error))?;
+            command.arg("--after-start").arg(path);
+        }
         if self.direct {
             command.arg("--direct");
         } else if !same(lane, MERGE) {
@@ -1702,9 +1714,9 @@ fn detach(
         .map_err(|e| Error::io(&log_path, e))?;
     // The worker inherits the lock on its log until it exits. A new loop
     // process can tell whether the worker is still setting up after a restart.
-    if let Err(error) = log.try_lock() {
-        tracing::info!("cm run: cannot track setup worker {launch}: {error}");
-    }
+    // An unlocked log would tell the next pass this worker already exited.
+    log.try_lock()
+        .map_err(|error| Error::io(&log_path, error.into()))?;
     let stderr = log.try_clone().map_err(|e| Error::io(&log_path, e))?;
     command.env(RUN_WORKER_LAUNCH, launch.as_str());
     telemetry::runner_child(
@@ -1838,11 +1850,11 @@ async fn confirm_start(
 fn launch_worker(
     ctx: &Ctx,
     epoch: &Id,
-    lane: &str,
+    (lane, card): (&str, &str),
     ready: &Ready<'_>,
-    card: &str,
     launch: &Id,
     events: &[types::Logged],
+    pending: &[PathBuf],
 ) -> Result<Launch, Error> {
     let ready = match ready {
         Ready::Ship { source, logs } => {
@@ -1886,7 +1898,7 @@ fn launch_worker(
         .as_ref()
         .filter(|warning| !warning.noted)
         .map(|warning| warning.line.as_str());
-    let worker = ready.spawn(epoch, lane, card, launch, &clone, note)?;
+    let worker = ready.spawn(epoch, (lane, card), launch, &clone, note, pending)?;
     if let Launch::SetupFailed {
         outcome: Outcome::Failed { reason, .. },
         ..

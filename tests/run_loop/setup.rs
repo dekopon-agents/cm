@@ -849,3 +849,185 @@ fn a_one_off_watchdog_uses_the_loops_setup_records() {
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(requests(&api, "/faults").is_empty());
 }
+
+#[test]
+fn concurrent_starts_claim_in_order_through_no_base_and_refill_one_slot() {
+    let rig = Rig::new();
+    repositories::settings(&rig, "");
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &HARNESS.replace("$HOME/let-worker-finish", "let-worker-finish"),
+    );
+    fs::write(rig.path("home/hold-worker"), "").unwrap();
+    let state = rig.basic(vec![]);
+    let events = RefCell::new(state.events.clone());
+    let cards = ["one", "two", "three"];
+    let next = Cell::new(0);
+    let finished = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            let claimed = next.get();
+            let room = 2 + finished.get() - claimed;
+            let pending = events.borrow().len() - 1 - 2 * claimed;
+            let row = lane("build", &cards[claimed..], room as u32, pending as u32);
+            return (200, json!({"lanes":[row]}).to_string());
+        }
+        if req.path == EVENTS {
+            return event_page(&events);
+        }
+        if req.path.ends_with("/starts") {
+            record_start(&events, req, seconds());
+        }
+        if req.path.ends_with("/claims") {
+            let body = req.json();
+            let card = body["card"].as_str().unwrap();
+            if cards.get(next.get()) != Some(&card) {
+                return (
+                    409,
+                    problem("nothing_claimable", "only the head can be claimed"),
+                );
+            }
+            if card == "one" && body.get("base").is_none() {
+                return (409, problem("no_base", "need the client base"));
+            }
+            next.set(next.get() + 1);
+            let seq = events.borrow().len() as u64 + 1;
+            events.borrow_mut().push(claim_event(
+                seq,
+                "build",
+                seconds(),
+                &body["launch"],
+                card,
+                1,
+            ));
+            if card != "one" {
+                let mut target = repositories::target(card, "o/r");
+                target["base"] = json!({"from":"preflight", "commit":state.base});
+                return (
+                    200,
+                    repositories::reply(card, "work", Some(target), None).to_string(),
+                );
+            }
+        }
+        if req.path.ends_with("/asks") {
+            finished.set(finished.get() + 1);
+        }
+        state.answer(req)
+    });
+    // Hold the first retry across a pass. The second start must already be
+    // counted, but its claim cannot overtake the first.
+    let cmd = rig.git_wrapper(
+        &api,
+        r#"
+case " $* " in
+    *" clone "*) gate=retry ;;
+    *" checkout "*"card/demo/one "*) gate=checkout ;;
+    *) gate= ;;
+esac
+if [ -n "$gate" ]; then
+    i=0
+    while [ ! -f "$HOME/$gate" ] && [ "$i" -lt 400 ]; do
+        sleep .05
+        i=$((i + 1))
+    done
+    test -f "$HOME/$gate" || exit 1
+fi
+"#,
+    );
+    let runner = rig.run_with(cmd, "1");
+    calls(&api, "/claims", 1);
+    calls(&api, "/health", requests(&api, DEMAND).len() + 1);
+    let starts = requests(&api, "/starts");
+    let before_retry = requests(&api, "/claims");
+    fs::write(rig.path("home/retry"), "").unwrap();
+    assert_eq!(starts.len(), 2);
+    let first_pass = api
+        .requests()
+        .into_iter()
+        .take_while(|r| r.path != "/health");
+    assert_eq!(
+        first_pass.filter(|r| r.path.ends_with("/starts")).count(),
+        2
+    );
+    assert_eq!(before_retry.len(), 1);
+    assert_eq!(before_retry[0].json()["card"], "one");
+    // The first checkout must not hold up the second claim.
+    calls(&api, "/claims", 3);
+    fs::write(rig.path("home/checkout"), "").unwrap();
+    let tree = |i: usize| {
+        rig.path("trees/build")
+            .join(starts[i].json()["launch"].as_str().unwrap())
+    };
+    until(|| {
+        (0..2)
+            .all(|i| tree(i).join("worker-ready").exists())
+            .then_some(())
+    });
+    let pass = requests(&api, DEMAND).len();
+    calls(&api, "/health", pass + 1);
+    assert_eq!(requests(&api, "/starts").len(), 2);
+    fs::remove_file(rig.path("home/hold-worker")).unwrap();
+    fs::write(tree(0).join("let-worker-finish"), "").unwrap();
+    calls(&api, "/claims", 4);
+    assert!(requests(&api, "/asks")[0].path.ends_with("/claim-one/asks"));
+    assert!(!tree(1).join(".cm/result.json").exists());
+    fs::write(tree(1).join("let-worker-finish"), "").unwrap();
+    calls(&api, "/asks", 3);
+    runner.stop();
+    let starts = requests(&api, "/starts");
+    assert_eq!(starts.len(), 3);
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 4);
+    for (request, (card, index)) in
+        claims
+            .iter()
+            .zip([("one", 0), ("one", 0), ("two", 1), ("three", 2)])
+    {
+        assert_eq!(request.json()["card"], card);
+        assert_eq!(request.json()["launch"], starts[index].json()["launch"]);
+    }
+}
+
+#[test]
+fn nothing_claimable_frees_the_card_and_budget_on_the_next_pass() {
+    let rig = Rig::new();
+    rig.settings(&(default_harnesses() + &rig.lane_settings("build", "ceiling = 1")));
+    let state = rig.basic(vec![]);
+    let events = RefCell::new(state.events.clone());
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            let pending = events.borrow().len() as u32 - 1;
+            let row = lane("build", &["one", "two"], 1, pending);
+            return (200, json!({"lanes":[row]}).to_string());
+        }
+        if req.path == EVENTS {
+            return event_page(&events);
+        }
+        if req.path.ends_with("/starts") {
+            record_start(&events, req, seconds());
+        }
+        if req.path.ends_with("/claims") && events.borrow().len() == 2 {
+            return (409, problem("nothing_claimable", "no card yet"));
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    let first = calls(&api, "/claims", 1)[0].json();
+    calls(&api, "/health", 1);
+    runner.stop();
+    let log = rig
+        .path("logs/build")
+        .join(format!("{}.log", first["launch"].as_str().unwrap()));
+    fs::File::open(log).unwrap().lock().unwrap();
+
+    // A fresh process must also recognize the empty exit from its local history.
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 2);
+    runner.stop();
+    assert_eq!(requests(&api, "/starts").len(), 2);
+    calls(&api, "/asks", 1);
+    let second = requests(&api, "/claims")[1].json();
+    assert_eq!(second["card"], "one");
+    assert_ne!(first["launch"], second["launch"]);
+}
