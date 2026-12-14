@@ -365,6 +365,11 @@ enum CardCommand {
         #[arg(long)]
         card: Id,
     },
+    /// Local agent work by kind for one card, or by shipped card with medians (read, gh).
+    Work {
+        #[arg(long)]
+        card: Option<Id>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -578,6 +583,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         }) => plan::cancel(&ctx, &card, reason, dependents).await,
         Command::Card(CardCommand::Bug { card, reason }) => plan::bug(&ctx, &card, reason).await,
         Command::Card(CardCommand::Show { card }) => plan::show_card(&ctx, &card).await,
+        Command::Card(CardCommand::Work { card }) => spend::card_work(&ctx, card.as_ref()).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
         Command::Answer(args) => work::answer::run(&ctx, args).await,
         Command::Spend { command: None } => spend::show(&ctx),
