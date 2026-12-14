@@ -209,6 +209,15 @@ struct Config {
 }
 
 impl Config {
+    fn ship_capacity(&self) -> Option<usize> {
+        self.table.body.lanes.iter().find_map(|row| match row {
+            types::LaneRow::ScriptLane(row) if same(&row.lane.name, SHIP) => {
+                Some(row.limits.capacity as usize)
+            }
+            _ => None,
+        })
+    }
+
     fn ship(&self) -> Option<Ready<'_>> {
         let settings = self.runner.lane(SHIP)?;
         let logs = settings.logs()?;
@@ -273,10 +282,12 @@ impl Pass<'_> {
         self.setups.refresh(self.history, self.every);
         self.setups.print_holds(self.setup_holds);
         // Ship reports failures per launch, outside print_holds.
-        if !matches!(
-            self.setups.starts(self.history, SHIP, self.began),
-            Starts::Open
-        ) {
+        if self.history.running_ships() > 0
+            || !matches!(
+                self.setups.starts(self.history, SHIP, self.began),
+                Starts::Open
+            )
+        {
             self.setup_holds.insert(SHIP.to_owned());
         }
     }
@@ -418,7 +429,7 @@ impl Pass<'_> {
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
             in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
-            let cards =
+            let mut cards =
                 history.candidates(row, &events.entries, demand, pending, self.targets, |id| {
                     demand.stopped_before_claim(self.history.stopped(id))
                 });
@@ -456,6 +467,12 @@ impl Pass<'_> {
                     self.notices.missing_ship(lane);
                     continue;
                 };
+                // Demand already discounts active leases. Independently bound
+                // local workers by their log locks, including after a restart.
+                let capacity = config
+                    .ship_capacity()
+                    .unwrap_or(row.capacity_left.unwrap_or(0) as usize);
+                cards.truncate(capacity.saturating_sub(self.history.running_ships()));
                 Some(ship)
             } else {
                 None
@@ -1738,14 +1755,14 @@ fn detach(
 
 /// Git accepts both URLs and SSH addresses of the form `[user@]host:path`.
 /// A slash before the first colon makes a relative argument a local path.
-fn absolute_or_remote(origin: &str) -> bool {
+pub(super) fn absolute_or_remote(origin: &str) -> bool {
     Path::new(origin).is_absolute()
         || origin
             .split_once(':')
             .is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && !path.is_empty())
 }
 
-fn has_inline_credentials(origin: &str) -> bool {
+pub(super) fn has_inline_credentials(origin: &str) -> bool {
     let Some((scheme, rest)) = origin.split_once("://") else {
         return false;
     };

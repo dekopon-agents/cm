@@ -240,12 +240,10 @@ impl History {
         }
 
         let working = reserved.len();
-        let mut capacity = lane.capacity_left.unwrap_or(0) as usize;
+        let capacity = lane.capacity_left.unwrap_or(0) as usize;
         if same(&lane.lane, super::SHIP) {
-            // Skip unlisted gates before taking the single slot. They aren't
-            // working claims and do not consume capacity.
+            // Unlisted gates aren't working claims and do not consume capacity.
             reserved.extend(self.unlisted_ships.iter().map(String::as_str));
-            capacity = capacity.min(1);
         }
         let capacity = capacity.saturating_sub(working);
         let mut unknown = pending;

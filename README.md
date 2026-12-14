@@ -115,9 +115,10 @@ Shipping is optional. Set `logs` under `[lanes.ship]` and provide a `checkout`, 
 `[repositories]` table or both. In the example, the checkout serves `owner/repository`
 and the table adds `owner/another-repository`.
 
-After claiming, the worker makes a temporary clone if the table lists the target.
-Otherwise it uses `checkout` if its Git origin matches the target. If neither matches,
-the worker gives the claim back with a reason without spending an attempt.
+After claiming, each worker makes its own temporary clone. It clones the origin
+listed in the table for the target, or the Git origin of `checkout` if that matches
+an unlisted target. Keep credentials out of the origin URL. If neither source
+matches, the worker gives the claim back with a reason without spending an attempt.
 
 With a table, the loop remembers the unmatched repository beside the launch log and
 skips just that gate until the table or checkout covers it, even across restarts.
@@ -125,8 +126,10 @@ With only a checkout, the loop reports the mismatch and skips shipping on the ne
 pass that sees the gate available again. It saves that skip beside the launch log.
 Another successful setup resets the backoff but leaves the skip in place.
 
-The loop runs one ship at a time. Each uses the ship token and the target repository's
-merge queue, writes to `<logs>/<launch>.log` and can finish after the loop exits.
+The loop fills the ship capacity in the lane table as demand allows. Each ship
+uses the ship token and the target repository's merge queue, writes to
+`<logs>/<launch>.log` and can finish after the loop exits. A restarted loop
+counts workers still holding their log locks against that capacity.
 Enable the merge queue on every target branch. A missing queue pauses all shipping.
 Ships use no model or weekly gauge. The `logs` and `checkout` paths can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting
