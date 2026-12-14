@@ -488,6 +488,40 @@ fn a_checkout_buried_in_a_build_keeps_the_build() {
 }
 
 #[test]
+fn a_buried_checkout_is_found_however_the_disk_spells_git() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let source = rig.path("source");
+    sh(
+        &rig.path("work"),
+        &["clone", "-q", ".", source.to_str().unwrap()],
+    );
+    let head = sh(&source, &["rev-parse", "HEAD"]);
+    let tree = finished(&rig, &mut service);
+    let mut checkouts = Vec::new();
+    for target in TARGETS {
+        let build = tree.join(target).join("debug");
+        create(&build.join(".fingerprint"));
+        let checkout = build.join("merge-checks/base");
+        create(checkout.parent().unwrap());
+        sh(&source, &["clone", "-q", ".", checkout.to_str().unwrap()]);
+        fs::rename(checkout.join(".git"), checkout.join(".GiT")).unwrap();
+        if !checkout.join(".git").exists() {
+            // This disk minds case, so Git sees no checkout here either.
+            return;
+        }
+        checkouts.push(checkout);
+    }
+    let api = serve(service);
+    let stderr = pass(&rig, &api, 1);
+    let lost: Vec<_> = checkouts.iter().filter(|c| !c.exists()).collect();
+    assert!(lost.is_empty(), "{lost:#?} {stderr}");
+    for checkout in &checkouts {
+        assert_eq!(sh(checkout, &["rev-parse", "HEAD"]), head, "{stderr}");
+    }
+}
+
+#[test]
 fn a_build_that_cannot_be_read_through_is_kept() {
     for target in TARGETS {
         let rig = Rig::new();
@@ -560,6 +594,32 @@ fn only_docs_that_rustdoc_made_are_removed() {
     for guide in &written {
         create(guide.parent().unwrap());
         fs::write(guide, "keep").unwrap();
+    }
+    let api = serve(service);
+    let stderr = pass(&rig, &api, 1);
+    for build in &made {
+        assert!(!build.exists(), "{}: {stderr}", build.display());
+    }
+    let lost: Vec<_> = written.iter().filter(|guide| !guide.exists()).collect();
+    assert!(lost.is_empty(), "{lost:#?} {stderr}");
+}
+
+#[test]
+fn a_fingerprint_is_no_proof_that_rustdoc_made_a_doc_folder() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let tree = finished(&rig, &mut service);
+    let mut made = Vec::new();
+    let mut written = Vec::new();
+    for target in TARGETS {
+        let target = tree.join(target);
+        for parent in [target.clone(), target.join("wasm32-unknown-unknown")] {
+            create(&parent.join("debug/.fingerprint"));
+            made.push(parent.join("debug"));
+            create(&parent.join("doc/.fingerprint"));
+            fs::write(parent.join("doc/guide.md"), "keep").unwrap();
+            written.push(parent.join("doc/guide.md"));
+        }
     }
     let api = serve(service);
     let stderr = pass(&rig, &api, 1);

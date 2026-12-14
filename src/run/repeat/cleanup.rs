@@ -154,7 +154,7 @@ fn scan_target(
     copies: bool,
 ) -> Result<(), Error> {
     for path in directories(target)? {
-        if let Some(build) = candidate(&path, state, path.ends_with("doc"))? {
+        if let Some(build) = candidate(&path, state)? {
             found.push(build);
             continue;
         }
@@ -162,13 +162,13 @@ fn scan_target(
         // folders, but may hold logs and source too. Take only the builds.
         let children = directories(&path)?;
         let mut profiles = Vec::new();
-        for child in &children {
-            profiles.extend(candidate(child, state, false)?);
+        for child in children.iter().filter(|child| !is_doc(child)) {
+            profiles.extend(candidate(child, state)?);
         }
         if !profiles.is_empty() && !source(&path)? {
             // This doc is only looked for beside profiles, so it must go first:
             // an interrupted pass then leaves them for the next one to find.
-            found.extend(candidate(&path.join("doc"), state, true)?);
+            found.extend(candidate(&path.join("doc"), state)?);
         }
         found.extend(profiles);
         if copies {
@@ -183,17 +183,19 @@ fn scan_target(
     Ok(())
 }
 
-fn candidate(path: &Path, state: &Path, doc: bool) -> Result<Option<Build>, Error> {
+fn candidate(path: &Path, state: &Path) -> Result<Option<Build>, Error> {
     let Some(entry) = metadata(path)?.filter(fs::Metadata::is_dir) else {
         return Ok(None);
     };
     let retry = marker(state, path, &entry);
-    // Anyone can name a folder doc. Only rustdoc puts static.files in it; its
-    // fingerprint is Cargo's, and sits beside the folder.
-    let built = is_dir(&path.join(".fingerprint"))?
-        || (doc && is_dir(&path.join("static.files"))?)
-        || metadata(&retry)?.is_some();
-    if !built {
+    // Anyone can name a folder doc. Only rustdoc puts static.files in it, and
+    // Cargo allows no profile of that name, so a .fingerprint there proves nothing.
+    let proof = if is_doc(path) {
+        "static.files"
+    } else {
+        ".fingerprint"
+    };
+    if !is_dir(&path.join(proof))? && metadata(&retry)?.is_none() {
         return Ok(None);
     }
     // Source unpacked over a build, or directly into one, outweighs the space.
@@ -211,22 +213,28 @@ fn candidate(path: &Path, state: &Path, doc: bool) -> Result<Option<Build>, Erro
     }))
 }
 
+fn is_doc(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("doc"))
+}
+
 fn source(dir: &Path) -> Result<bool, Error> {
     // A linked worktree has a .git file instead of a folder.
     Ok(metadata(&dir.join(".git"))?.is_some() || metadata(&dir.join("Cargo.toml"))?.is_some())
 }
 
 // Cargo and rustdoc never write .git, so one at any depth is somebody's work.
-// Links are not followed, and a folder that cannot be read is an error.
+// Links are not followed, and a folder that cannot be read is an error. Each
+// folder is asked for .git by name, as Git does: a Mac's disk ignores case.
 fn holds_checkout(dir: &Path) -> Result<bool, Error> {
     let mut todo = vec![dir.to_owned()];
     while let Some(parent) = todo.pop() {
+        if metadata(&parent.join(".git"))?.is_some() {
+            return Ok(true);
+        }
         let io = |error| Error::io(&parent, error);
         for entry in fs::read_dir(&parent).map_err(io)? {
             let entry = entry.map_err(io)?;
-            if entry.file_name() == ".git" {
-                return Ok(true);
-            }
             if entry.file_type().map_err(io)?.is_dir() {
                 todo.push(entry.path());
             }
