@@ -17,6 +17,16 @@ use sha2::{Digest, Sha256};
 
 const YIELD: &str = "a~bug~1";
 
+/// The round-two verdict that filed the yield: its gate's view holds it, and so does the
+/// yield's, whose opening write it is.
+fn filing() -> Value {
+    json!({"seq": 50, "at": 100, "actor": "peer", "verb": "verdict",
+        "event": {"verb": "verdict", "card": "a~peer~2", "generation": 1, "verdict": "fix",
+            "findings": [{"row": "edges", "text": "round two: still no test for the empty lane"}]},
+        "receipt": {"kind": "judged", "card": "a~peer~2", "verdict": "fix"},
+        "opened": [YIELD]})
+}
+
 fn yield_view() -> Value {
     json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
         "edits": 0, "generation": 0, "notes": [],
@@ -25,47 +35,108 @@ fn yield_view() -> Value {
             "filed": {"kind": "hand", "body": "ab12"}},
         "seat": {"band": "bug", "position": 1},
         "standing": {"kind": "planned"}, "submissions": 0},
-        "history": [{"seq": 41, "at": 100, "actor": "cm", "verb": "file",
-            "event": {"verb": "file", "filing": {"kind": "hand", "card": "a"},
-                "reason": "Round two said fix"},
-            "opened": [YIELD]}],
+        "history": [filing()],
         "line": {"card": YIELD, "lane": "owner", "stale": [], "state": "planned",
             "subject": "a", "waits_on": []},
         "lineage": "l-1"})
 }
 
+/// The work card: its two submissions, each opening its gates. Its view holds no verdict,
+/// since a verdict's receipt names the gate.
 fn subject_view() -> Value {
     json!({"detail": {"counters": {"asks": 0, "attempts": 1, "replaced": 0, "rounds": 2},
         "edits": 0, "generation": 1, "notes": [],
         "role": {"commits": [], "file": {"hash": "00", "reference": "cmrn:demo:card/a@0123456789abcdef0123456789abcdef01234567"},
             "kind": "work", "moves": 0, "pin": 1, "relies_on": []},
         "seat": {"band": "work", "position": 2},
-        "standing": {"kind": "planned"}, "submissions": 1},
+        "standing": {"kind": "planned"}, "submissions": 2},
         "history": [
             {"seq": 30, "at": 90, "actor": "build", "verb": "submit",
                 "event": {"verb": "submit", "card": "a", "generation": 1,
-                    "revision": {"kind": "commit", "commit": "feedface00"}, "adopts": []}},
-            {"seq": 35, "at": 95, "actor": "review", "verb": "verdict",
-                "event": {"verb": "verdict", "card": "a~review~1", "generation": 1, "verdict": "fix",
-                    "findings": [{"row": "edges", "text": "no test for the empty lane"}]}}],
+                    "revision": {"kind": "commit", "commit": "feedface00"}, "adopts": []},
+                "receipt": {"kind": "submitted", "card": "a", "submission": 1},
+                "opened": ["a~review~1"]},
+            {"seq": 40, "at": 96, "actor": "build", "verb": "submit",
+                "event": {"verb": "submit", "card": "a", "generation": 1,
+                    "revision": {"kind": "commit", "commit": "feedface01"}, "adopts": []},
+                "receipt": {"kind": "submitted", "card": "a", "submission": 2},
+                "opened": ["a~review~2", "a~peer~2"]}],
         "line": {"card": "a", "lane": "build", "stale": [], "state": "planned", "waits_on": []},
         "lineage": "l-1"})
 }
 
+fn gate_view(card: &str, submission: u32, verdict: Value) -> Value {
+    json!({"detail": {"counters": {"asks": 0, "attempts": 1, "replaced": 0, "rounds": 0},
+        "edits": 0, "generation": 1, "notes": [],
+        "role": {"kind": "after", "gate": "review", "stage": 0, "submission": submission,
+            "read": {"kind": "commit", "commit": "feedface00"}, "pin": 1, "moves": 0},
+        "seat": {"band": "gate", "position": 1},
+        "standing": {"kind": "judged", "verdict": verdict["event"]["verdict"]},
+        "submissions": 1},
+        "history": [verdict],
+        "line": {"card": card, "lane": "review", "stale": [], "state": "shipped",
+            "subject": "a", "waits_on": []},
+        "lineage": "l-1"})
+}
+
+fn judged(seq: u64, card: &str, verdict: &str, findings: Value) -> Value {
+    json!({"seq": seq, "at": 90 + seq, "actor": "review", "verb": "verdict",
+        "event": {"verb": "verdict", "card": card, "generation": 1, "verdict": verdict,
+            "findings": findings},
+        "receipt": {"kind": "judged", "card": card, "verdict": verdict},
+        "opened": []})
+}
+
+/// A card's view as the stand-in serves it.
+fn card(name: &str) -> Option<Value> {
+    Some(match name {
+        YIELD => yield_view(),
+        "a" => subject_view(),
+        "a~review~1" => gate_view(
+            name,
+            1,
+            judged(
+                35,
+                name,
+                "fix",
+                json!([{"row": "edges", "text": "no test for the empty lane"}]),
+            ),
+        ),
+        "a~review~2" => gate_view(
+            name,
+            2,
+            judged(
+                45,
+                name,
+                "fix",
+                json!([{"row": "stated", "text": "the lane's name is unchecked"}]),
+            ),
+        ),
+        "a~peer~2" => gate_view(name, 2, filing()),
+        _ => return None,
+    })
+}
+
 const WRITTEN: &str =
     r#"{"repeated":false,"receipt":{"kind":"cancelled","cards":["a"]},"opened":[]}"#;
+const FILED: &str = r#"{"repeated":false,"receipt":{"kind":"filed","bug":"a~bug~1~bug~1"},"opened":["a~bug~1~bug~1"]}"#;
 
-/// The stand-in an adjudicator's commands read and write: the two card views, and a move.
-fn api() -> StandIn {
-    StandIn::start(|req: &Request, _| {
+/// The stand-in an adjudicator's commands read and write: the cards' views, and a move,
+/// answered with `written`.
+fn api_answering(written: &'static str) -> StandIn {
+    StandIn::start(move |req: &Request, _| {
         let path = req.path.as_str();
-        match (req.method.as_str(), path) {
-            ("GET", "/v1/epochs/demo/cards/a~bug~1") => (200, yield_view().to_string()),
-            ("GET", "/v1/epochs/demo/cards/a") => (200, subject_view().to_string()),
-            ("POST", "/v1/epochs/demo/yields/a~bug~1/moves") => (200, WRITTEN.to_owned()),
+        let viewed = path.strip_prefix("/v1/epochs/demo/cards/").and_then(card);
+        match (req.method.as_str(), path, viewed) {
+            ("GET", _, Some(view)) => (200, view.to_string()),
+            ("POST", "/v1/epochs/demo/yields/a~bug~1/moves", _) => (200, written.to_owned()),
             _ => (404, problem("unknown_card", path)),
         }
     })
+}
+
+fn api() -> StandIn {
+    api_answering(WRITTEN)
 }
 
 fn json_of(out: &Output) -> Value {
@@ -229,9 +300,10 @@ fn queue_gives_the_claim_order_and_each_hold() {
     assert_eq!(api.requests()[0].path, "/v1/epochs/demo/lanes/build/queue");
 }
 
-/// A yield with no claim packet: the packet is built from its view and its subject's, with
-/// the bug card's text, both histories, the verdict's findings and the submission's revision,
-/// and the hash is of exactly the text shown.
+/// A yield with no claim packet: the packet is built from its view, its subject's and those of
+/// the gates their histories name, with the bug card's text, both histories, every round's
+/// findings from every gate (the verdict the yield and its gate both hold shown once) and each
+/// submission's revision, and the hash is of exactly the text shown.
 #[test]
 fn a_packet_without_a_generation_is_built_and_hashed() {
     let api = api();
@@ -252,23 +324,54 @@ fn a_packet_without_a_generation_is_built_and_hashed() {
         "Round two said fix: no test covers the empty lane.",
         "## The card it is filed on",
         r#"{"row":"edges","text":"no test for the empty lane"}"#,
+        r#"{"row":"stated","text":"the lane's name is unchecked"}"#,
         "event 35: a~review~1 generation 1 fix",
+        "event 45: a~review~2 generation 1 fix",
         r#"event 30: a generation 1: {"commit":"feedface00","kind":"commit"}"#,
+        r#"event 40: a generation 1: {"commit":"feedface01","kind":"commit"}"#,
         "cmrn:demo:card/a@0123456789abcdef0123456789abcdef01234567",
-        r#""seq":41"#,
+        r#""seq":50"#,
+        r#"{"card":"a~peer~2","#,
     ] {
         assert!(shown.contains(part), "{part} missing from:\n{shown}");
     }
+    assert_eq!(
+        shown.matches("event 50: a~peer~2 generation 1 fix").count(),
+        1,
+        "a verdict two views hold is shown once:\n{shown}"
+    );
+    let findings = shown.split("## Findings").nth(1).unwrap();
+    let order: Vec<usize> = ["event 35", "event 45", "event 50"]
+        .iter()
+        .map(|e| findings.find(e).unwrap())
+        .collect();
+    assert!(
+        order.is_sorted(),
+        "findings in the order written:\n{findings}"
+    );
     let args = ["--epoch", "demo", "--json", "packet", "--card", YIELD];
     let read = json_of(&cm(&api.url, dir.path(), &args));
     assert_eq!(read["packet"], shown.as_str());
     assert_eq!(read["hash"], hash);
     assert_eq!(read["yield"], yield_view());
     assert_eq!(read["subject"], subject_view());
+    let named: Vec<&str> = read["named"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["line"]["card"].as_str().unwrap())
+        .collect();
+    assert_eq!(named, ["a~peer~2", "a~review~1", "a~review~2"]);
     let paths: Vec<String> = api.requests().iter().map(|r| r.path.clone()).collect();
     assert_eq!(
-        paths[..2],
-        ["/v1/epochs/demo/cards/a~bug~1", "/v1/epochs/demo/cards/a"]
+        paths[..5],
+        [
+            "/v1/epochs/demo/cards/a~bug~1",
+            "/v1/epochs/demo/cards/a",
+            "/v1/epochs/demo/cards/a~peer~2",
+            "/v1/epochs/demo/cards/a~review~1",
+            "/v1/epochs/demo/cards/a~review~2"
+        ]
     );
 }
 
@@ -314,6 +417,15 @@ why_not = "the ruling settles it"
     )
 }
 
+/// The hash `cm packet --card` gives for the yield: what an adjudicator read.
+fn read_hash(url: &str, tokens: &Path) -> String {
+    let args = ["--epoch", "demo", "--json", "packet", "--card", YIELD];
+    json_of(&cm(url, tokens, &args))["hash"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 fn decide(url: &str, tokens: &Path, cwd: &Path, args: &[&str]) -> Output {
     cm_command()
         .current_dir(cwd)
@@ -344,6 +456,7 @@ fn decide_sends_the_why_with_its_provenance() {
     std::fs::write(&file, &written).unwrap();
     let api = api();
     let checkout = format!("o/r={}", work.display());
+    let hash = read_hash(&api.url, &tokens);
     let args = [
         "--epoch",
         "demo",
@@ -356,6 +469,8 @@ fn decide_sends_the_why_with_its_provenance() {
         file.to_str().unwrap(),
         "--checkout",
         &checkout,
+        "--packet-sha256",
+        &hash,
     ];
     let out = decide(&api.url, &tokens, &work, &args);
     assert_eq!(
@@ -400,11 +515,59 @@ fn decide_sends_the_why_with_its_provenance() {
     assert_eq!(resolved[&format!("o/r@{sha}")].as_str(), Some(sha.as_str()));
     assert_eq!(resolved.len(), 3, "the event is no commit: {resolved:?}");
 
-    let args = ["--epoch", "demo", "--json", "packet", "--card", YIELD];
-    let packet = json_of(&cm(&api.url, &tokens, &args));
-    assert_eq!(
-        provenance["packet_sha256"].as_str(),
-        packet["hash"].as_str()
+    assert_eq!(provenance["packet_sha256"].as_str(), Some(hash.as_str()));
+}
+
+/// A packet that changed after it was read is not decided on: the why is not sent, and the
+/// error names the hash read and the hash now.
+#[test]
+fn a_packet_changed_since_it_was_read_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path().join("tokens");
+    token(&tokens, "demo", "read", None);
+    token(&tokens, "demo", "adjudicate", None);
+    let hash = read_hash(&api().url, &tokens);
+    let changed = StandIn::start(|req: &Request, _| {
+        let name = req
+            .path
+            .strip_prefix("/v1/epochs/demo/cards/")
+            .unwrap_or("");
+        match (req.method.as_str(), card(name)) {
+            ("GET", Some(mut view)) => {
+                if name == "a" {
+                    view["line"]["state"] = json!("cancelled");
+                }
+                (200, view.to_string())
+            }
+            _ => (200, WRITTEN.to_owned()),
+        }
+    });
+    let file = dir.path().join("why.toml");
+    std::fs::write(&file, "move = \"escalate\"\n").unwrap();
+    let args = [
+        "--epoch",
+        "demo",
+        "escalate",
+        "--card",
+        YIELD,
+        "--why-file",
+        file.to_str().unwrap(),
+        "--packet-sha256",
+        &hash,
+    ];
+    let out = decide(&changed.url, &tokens, dir.path(), &args);
+    assert!(!out.status.success());
+    let (_, err) = text(&out);
+    let now = read_hash(&changed.url, &tokens);
+    assert_ne!(now, hash);
+    assert!(
+        err.contains(&format!("the packet read was {hash}, but it is {now} now")),
+        "{err}"
+    );
+    assert!(
+        changed.requests().iter().all(|r| r.method == "GET"),
+        "{:?}",
+        changed.requests()
     );
 }
 
@@ -421,6 +584,8 @@ fn a_why_citing_what_does_not_resolve_is_refused_locally() {
     token(&tokens, "demo", "adjudicate", None);
     let file = dir.path().join("why.toml");
     let missing = "0000000deadbeef0000000000000000000000000";
+    let in_test = "0000000deadbeef0000000000000000000000001";
+    let in_run = "0000000deadbeef0000000000000000000000002";
     std::fs::write(
         &file,
         format!(
@@ -430,11 +595,16 @@ fn a_why_citing_what_does_not_resolve_is_refused_locally() {
              [[evidence]]\nkind = \"test\"\nref = \"src/gone.rs:1@{sha}\"\nsays = \"x\"\n\
              [[evidence]]\nkind = \"commit\"\nref = \"other/repo@{sha}\"\nsays = \"x\"\n\
              [[evidence]]\nkind = \"commit\"\nref = \"HEAD\"\nsays = \"x\"\n\
+             [[evidence]]\nkind = \"test\"\nref = \"o/r@{in_test}\"\nsays = \"x\"\n\
+             [[evidence]]\nkind = \"ci-run\"\nref = \"{in_run}\"\nsays = \"x\"\n\
+             [[evidence]]\nkind = \"commit\"\nref = \"sub/repo@{sha}\"\nsays = \"x\"\n\
              [[evidence]]\nkind = \"path\"\nref = \"src/lib.rs:3@{sha}\"\nsays = \"resolves\"\n"
         ),
     )
     .unwrap();
     let api = api();
+    let checkout = format!("o/r={}", work.display());
+    let inside = format!("sub/repo={}", work.join("src").display());
     let args = [
         "--epoch",
         "demo",
@@ -444,6 +614,12 @@ fn a_why_citing_what_does_not_resolve_is_refused_locally() {
         "drop",
         "--why-file",
         file.to_str().unwrap(),
+        "--checkout",
+        &checkout,
+        "--checkout",
+        &inside,
+        "--packet-sha256",
+        "00",
     ];
     let out = decide(&api.url, &tokens, &work, &args);
     assert!(!out.status.success());
@@ -455,6 +631,10 @@ fn a_why_citing_what_does_not_resolve_is_refused_locally() {
         format!("\"src/gone.rs:1@{sha}\" names no file"),
         format!("\"other/repo@{sha}\" has no checkout"),
         "\"HEAD\" does not read: a commit is cited as".to_owned(),
+        format!("\"o/r@{in_test}\" names no commit"),
+        format!("{in_run:?} names no commit"),
+        format!("\"sub/repo@{sha}\" has no checkout"),
+        "is not a checkout's top folder".to_owned(),
     ] {
         assert!(err.contains(&named), "{named} missing from {err}");
     }
@@ -465,15 +645,17 @@ fn a_why_citing_what_does_not_resolve_is_refused_locally() {
     assert!(api.requests().is_empty(), "{:?}", api.requests());
 }
 
-/// `escalate` adds `move = "escalate"` to a why with none; a why naming another move than
-/// the command's, or bringing its own provenance, is refused before anything is sent.
+/// `escalate` adds `move = "escalate"` to a why with none and prints the filing, plain or as
+/// the API's JSON; a why naming another move than the command's, or bringing its own
+/// provenance, is refused before anything is sent.
 #[test]
 fn escalate_names_its_move_and_a_conflicting_why_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "read", None);
     token(&tokens, "demo", "adjudicate", None);
-    let api = api();
+    let api = api_answering(FILED);
+    let hash = read_hash(&api.url, &tokens);
     let file = dir.path().join("why.toml");
     let written = "rule = \"section 5\"\n\n[yield]\ncard = \"a~bug~1\"\n";
     std::fs::write(&file, written).unwrap();
@@ -485,12 +667,14 @@ fn escalate_names_its_move_and_a_conflicting_why_is_refused() {
         YIELD,
         "--why-file",
         file.to_str().unwrap(),
+        "--packet-sha256",
+        &hash,
     ];
     let out = decide(&api.url, &tokens, dir.path(), &args);
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(
         text(&out).0,
-        "opened=[] receipt.cards=[a] receipt.kind=cancelled repeated=false\n"
+        "opened=[a~bug~1~bug~1] receipt.bug=a~bug~1~bug~1 receipt.kind=filed repeated=false\n"
     );
     let sent = api
         .requests()
@@ -502,6 +686,15 @@ fn escalate_names_its_move_and_a_conflicting_why_is_refused() {
         why.starts_with(&format!("move = \"escalate\"\n{written}")),
         "{why}"
     );
+    let doc: toml::Table = toml::from_str(&why).unwrap();
+    assert_eq!(
+        doc["provenance"]["packet_sha256"].as_str(),
+        Some(hash.as_str())
+    );
+    assert_eq!(doc["provenance"]["model"].as_str(), Some("opus"));
+    let json_args: Vec<&str> = ["--json"].into_iter().chain(args).collect();
+    let out = decide(&api.url, &tokens, dir.path(), &json_args);
+    assert_eq!(json_of(&out), serde_json::from_str::<Value>(FILED).unwrap());
 
     let before = api.requests().len();
     std::fs::write(
@@ -518,6 +711,8 @@ fn escalate_names_its_move_and_a_conflicting_why_is_refused() {
         "drop",
         "--why-file",
         file.to_str().unwrap(),
+        "--packet-sha256",
+        &hash,
     ];
     let out = decide(&api.url, &tokens, dir.path(), &args);
     assert!(!out.status.success());
@@ -542,11 +737,17 @@ fn a_refused_move_is_printed_and_not_resent() {
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "read", None);
     token(&tokens, "demo", "adjudicate", None);
-    let api = StandIn::start(|req: &Request, _| match req.method.as_str() {
-        "GET" if req.path.ends_with("/cards/a") => (200, subject_view().to_string()),
-        "GET" => (200, yield_view().to_string()),
-        _ => (409, problem("not_listed", "drop is not listed now")),
+    let api = StandIn::start(|req: &Request, _| {
+        let name = req
+            .path
+            .strip_prefix("/v1/epochs/demo/cards/")
+            .unwrap_or("");
+        match (req.method.as_str(), card(name)) {
+            ("GET", Some(view)) => (200, view.to_string()),
+            _ => (409, problem("not_listed", "drop is not listed now")),
+        }
     });
+    let hash = read_hash(&api.url, &tokens);
     let file = dir.path().join("why.toml");
     std::fs::write(&file, "move = \"drop\"\n").unwrap();
     let args = [
@@ -558,6 +759,8 @@ fn a_refused_move_is_printed_and_not_resent() {
         "drop",
         "--why-file",
         file.to_str().unwrap(),
+        "--packet-sha256",
+        &hash,
     ];
     let out = decide(&api.url, &tokens, dir.path(), &args);
     assert!(!out.status.success());

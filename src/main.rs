@@ -214,9 +214,9 @@ Example settings.toml prices in USD per million tokens
     ///
     /// With --generation, that claim's packet as its worker was handed it (or with a work
     /// token, --lane and --claim). Without, one cm builds from the card's view and the view of
-    /// the card it is filed on: its text, standing and history, every verdict's findings and
-    /// every submission's revision. The last plain line is the SHA-256 of the text above it,
-    /// which `decide` and `escalate` record.
+    /// the card it is filed on and of the cards their histories name (its gates among them): its text, standing
+    /// and history, every verdict's findings and every submission's revision. The last plain
+    /// line is the SHA-256 of the text above it, which `decide` and `escalate` are given.
     Packet {
         #[arg(long)]
         card: Id,
@@ -242,10 +242,11 @@ Example settings.toml prices in USD per million tokens
     /// Take a move on a yield, with its why (adjudicate token; read for the packet).
     ///
     /// Before anything is sent, every commit and `path:line@commit` the why's evidence cites
-    /// must resolve in a local checkout; one that does not is named and nothing is sent. cm
+    /// must resolve in a local checkout, and the packet `cm packet --card` builds now must
+    /// still hash to --packet-sha256; otherwise each problem is named and nothing is sent. cm
     /// adds a `[provenance]` table: cm's version, the model and effort from CM_MODEL and
-    /// CM_EFFORT, the session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, the SHA-256 of
-    /// the packet `cm packet --card` builds now, and the full commit each citation resolved to.
+    /// CM_EFFORT, the session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, the packet's
+    /// SHA-256, and the full commit each citation resolved to.
     Decide {
         #[arg(long)]
         card: Id,

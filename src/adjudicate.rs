@@ -120,8 +120,10 @@ fn hold_text(hold: &types::HoldView) -> String {
     }
 }
 
-/// A packet built from what the store keeps of a card: the card's view, and the view of the
-/// card it is filed on. `text` is what is shown; `hash` is its SHA-256.
+/// A packet built from what the store keeps of a card: the card's view, the view of the
+/// card it is filed on, and the views of the cards their histories name: the gates, whose
+/// views hold the verdicts, and any other card a write opened. `text` is what
+/// is shown; `hash` is its SHA-256.
 #[derive(Serialize)]
 pub struct Built {
     card: String,
@@ -131,31 +133,59 @@ pub struct Built {
     seen: types::CardView,
     #[serde(skip_serializing_if = "Option::is_none")]
     subject: Option<types::CardView>,
+    named: Vec<types::CardView>,
+}
+
+fn card_id(name: &str) -> Result<Id, Error> {
+    name.parse().map_err(|why| Error::BadReply {
+        operation: "get_card",
+        why: format!("the card {name:?}: {why}"),
+    })
+}
+
+/// The cards the histories name that were not read yet: each card a write opened, and each
+/// gate a verdict judged. A card's view holds only the writes whose receipts name it, and a
+/// verdict's receipt names its gate, so a work card's verdicts are read from its gates.
+fn named(views: &[&types::CardView]) -> Vec<String> {
+    let mut cards: Vec<String> = Vec::new();
+    let read: Vec<&str> = views.iter().map(|v| v.line.card.as_str()).collect();
+    for logged in views.iter().flat_map(|v| &v.history) {
+        let judged = match &logged.receipt {
+            Some(types::Receipt::Judged(judged)) => Some(&judged.card),
+            _ => None,
+        };
+        for card in logged.opened.iter().chain(judged) {
+            if !read.contains(&card.as_str()) && !cards.contains(card) {
+                cards.push(card.clone());
+            }
+        }
+    }
+    cards
 }
 
 /// The card's packet as cm builds it, for a yield with no claim packet: its text (a bug
 /// card's reason and filing), its history, the card it is filed on with its history, every
-/// verdict's findings and every submission's revision in either history, and the file
-/// revisions that card is pinned to. Every value is rendered as the document gives it.
+/// verdict's findings and every submission's revision in those histories and in the cards
+/// they name, and the file revisions that card is pinned to. Every value is rendered as
+/// the document gives it.
 pub async fn build(epoch: &Id, card: &Id) -> Result<Built, Error> {
     let seen = view(epoch, card).await?;
     let subject = match &seen.line.subject {
-        Some(subject) => {
-            let subject: Id = subject.parse().map_err(|why| Error::BadReply {
-                operation: "get_card",
-                why: format!("the subject {subject:?}: {why}"),
-            })?;
-            Some(view(epoch, &subject).await?)
-        }
+        Some(subject) => Some(view(epoch, &card_id(subject)?).await?),
         None => None,
     };
-    let packet = render(epoch, &seen, subject.as_ref())?;
+    let mut read = Vec::new();
+    for other in named(&std::iter::once(&seen).chain(&subject).collect::<Vec<_>>()) {
+        read.push(view(epoch, &card_id(&other)?).await?);
+    }
+    let packet = render(epoch, &seen, subject.as_ref(), &read)?;
     Ok(Built {
         card: seen.line.card.clone(),
         hash: crate::git::sha256(packet.as_bytes()),
         packet,
         seen,
         subject,
+        named: read,
     })
 }
 
@@ -167,6 +197,7 @@ fn render(
     epoch: &Id,
     seen: &types::CardView,
     subject: Option<&types::CardView>,
+    named: &[types::CardView],
 ) -> Result<String, Error> {
     let mut text = format!(
         "# Packet of {}, read in epoch {epoch}, lineage {}\n\n## The card\n\n{}\n",
@@ -198,9 +229,21 @@ fn render(
         ));
         history(&mut text, &subject.history)?;
     }
-    let histories = std::iter::once(seen)
+    text.push_str("\n## The cards their histories name\n\n");
+    if named.is_empty() {
+        text.push_str("(none)\n");
+    }
+    for other in named {
+        text.push_str(&format!("{}\n", json(&other.line)?));
+    }
+    // A write a card's view and its gate's both hold is shown once, in the order written.
+    let mut histories: Vec<&types::Logged> = std::iter::once(seen)
         .chain(subject)
-        .flat_map(|v| &v.history);
+        .chain(named)
+        .flat_map(|v| &v.history)
+        .collect();
+    histories.sort_by_key(|logged| logged.seq);
+    histories.dedup_by_key(|logged| logged.seq);
     let (mut findings, mut revisions) = (Vec::new(), Vec::new());
     for logged in histories {
         match &logged.event {
@@ -270,17 +313,28 @@ pub struct WhyArgs {
     /// when its `origin` is that repository, and one naming none resolves there.
     #[arg(long, value_name = "REPO=FOLDER")]
     checkout: Vec<Checkout>,
+    /// The SHA-256 of the packet decided on, the last line `cm packet --card` printed. cm
+    /// builds the packet again and sends nothing when it differs.
+    #[arg(long, value_name = "SHA256")]
+    packet_sha256: String,
 }
 
 /// `decide` and `escalate`: the why is checked here first, every commit and line it cites
-/// resolved, and nothing is sent when one does not; then the packet is built and hashed, the
-/// provenance added, and the move sent with the `adjudicate` token.
+/// resolved, and nothing is sent when one does not; then the packet is built again, nothing
+/// sent when its hash is not the one read, the provenance added, and the move sent with the
+/// `adjudicate` token.
 pub async fn take(ctx: &Ctx, card: &Id, word: types::MoveWord, args: WhyArgs) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let text = std::fs::read_to_string(&args.why_file).map_err(|e| Error::io(&args.why_file, e))?;
     let here = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
     let checked = why::check(&text, word, &here, &args.checkout)?;
     let built = build(epoch, card).await?;
+    if !built.hash.eq_ignore_ascii_case(&args.packet_sha256) {
+        return Err(Error::Why(vec![why::Problem::PacketChanged {
+            read: args.packet_sha256,
+            now: built.hash,
+        }]));
+    }
     let body = types::MoveBody {
         why: checked.with_provenance(&built.hash)?,
     };

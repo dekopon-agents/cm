@@ -109,12 +109,20 @@ fn as_lines(cited: &str) -> Option<Cite> {
 }
 
 /// What `kind` and `ref` cite: a `commit` must be one, a `path` must be one, and any other
-/// kind whose ref reads as `path:line@commit` is checked as one.
+/// kind is checked as whichever it reads as without doubt: `path:line@commit`,
+/// `<owner>/<name>@<sha>` or a full commit id. A shorter bare hex ref of another kind may be
+/// a run's number or an event's, so it is left alone.
 fn cite(kind: &str, cited: &str) -> Result<Option<Cite>, &'static str> {
     match kind {
         "commit" => as_commit(cited).map(Some).ok_or(COMMIT_FORM),
         "path" => as_lines(cited).map(Some).ok_or(PATH_FORM),
-        _ => Ok(as_lines(cited)),
+        _ => Ok(as_lines(cited).or_else(|| match as_commit(cited)? {
+            Cite::Commit {
+                repository: None,
+                commit,
+            } if !matches!(commit.len(), 40 | 64) => None,
+            found => Some(found),
+        })),
     }
 }
 
@@ -129,6 +137,7 @@ pub enum Problem {
     NoCommit { cited: String, why: String },
     NoFile { cited: String, why: String },
     NoLines { cited: String, lines: u64 },
+    PacketChanged { read: String, now: String },
 }
 
 impl fmt::Display for Problem {
@@ -148,6 +157,11 @@ impl fmt::Display for Problem {
             Self::NoLines { cited, lines } => {
                 write!(f, "{cited:?} names lines past the file's end at {lines}")
             }
+            Self::PacketChanged { read, now } => write!(
+                f,
+                "the packet read was {read}, but it is {now} now: read `cm packet` again, and \
+                 decide on what it shows"
+            ),
         }
     }
 }
@@ -230,7 +244,7 @@ fn folder(
             .iter()
             .find(|c| c.repository.eq_ignore_ascii_case(name))
     }) {
-        return Ok(given.folder.clone());
+        return top_of(&given.folder).map_err(none);
     }
     let top = git::git(here, &["rev-parse", "--show-toplevel"])
         .map_err(|e| none(format!("the current folder is in no checkout ({e})")))?;
@@ -253,6 +267,27 @@ fn folder(
         false => Err(none(format!(
             "the current folder's origin is not {name}: pass --checkout {name}=<folder>"
         ))),
+    }
+}
+
+/// `folder` when it is a checkout's top: Git run in a folder inside another checkout would
+/// resolve that checkout's commits as the named repository's.
+fn top_of(folder: &Path) -> Result<PathBuf, String> {
+    let shown = folder.display();
+    let given = folder
+        .canonicalize()
+        .map_err(|e| format!("{shown} is no folder ({e})"))?;
+    let top = git::git(&given, &["rev-parse", "--show-toplevel"])
+        .map_err(|e| format!("{shown} is in no checkout ({e})"))?;
+    let top = PathBuf::from(top)
+        .canonicalize()
+        .map_err(|e| format!("{shown}'s checkout is not readable ({e})"))?;
+    match top == given {
+        true => Ok(given),
+        false => Err(format!(
+            "{shown} is not a checkout's top folder: it is inside {}",
+            top.display()
+        )),
     }
 }
 
@@ -402,7 +437,22 @@ mod tests {
             Err(COMMIT_FORM)
         );
         assert_eq!(cite("path", "src/a.rs@abc1234"), Err(PATH_FORM));
-        // Other kinds are checked only when they read as a line citation.
+        // Other kinds are checked when they read as a citation without doubt.
+        assert_eq!(
+            cite("test", &format!("o/r@{sha}")),
+            Ok(Some(Cite::Commit {
+                repository: Some("o/r".to_owned()),
+                commit: sha.to_owned()
+            }))
+        );
+        assert_eq!(
+            cite("ci-run", sha),
+            Ok(Some(Cite::Commit {
+                repository: None,
+                commit: sha.to_owned()
+            }))
+        );
+        assert_eq!(cite("ci-run", "49523911465"), Ok(None));
         assert_eq!(cite("event", "41"), Ok(None));
         assert_eq!(cite("card", "cmrn:e:card/x@abc1234"), Ok(None));
         assert_eq!(cite("ruling", "ruling 297"), Ok(None));
