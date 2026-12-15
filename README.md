@@ -322,6 +322,25 @@ If hits and writes together exceed input, or usage or a price is missing, the co
 is unknown. Claude reports uncached input separately. The file keeps each harness's
 original input count. Changing prices affects future launches only.
 
+### Every epoch on one page
+
+`cm board --web` prints an address such as `http://127.0.0.1:52814/` and serves a page there until
+you stop it with Ctrl-C. Open the address in a browser on the same machine and leave it open.
+
+The page shows every epoch with a `read.jwt` in the token folder, whatever `--epoch` says. Each
+has its progress, then its lanes with their live cards, `owner` and `mac` first. Progress counts
+the cards people asked for. The gates and bugs cm makes are counted apart and shown under the card
+they belong to, and those on `owner` or `mac` on that lane too.
+
+It refreshes every 30 seconds while it is on screen and not at all while hidden. The first read of
+a large epoch takes longer, because cm reads each finished card once to learn whether it shipped or
+was cancelled. Until that is done the page says how many are not counted yet and refreshes without
+the wait. If an epoch, the API or cm itself can't be read, the page keeps the last answer and says
+how old it is. A pruned epoch can't be counted.
+
+The tokens stay in cm, and nothing can be changed from the page. cm listens on `127.0.0.1` only and
+answers only a GET whose `Host` is the address it printed, so `localhost` doesn't work.
+
 ### Work per card
 
 `cm card work --card X` shows the card total and a breakdown by preflight,
