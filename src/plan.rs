@@ -582,6 +582,8 @@ pub enum Counter {
     Attempts,
     Asks,
     Rounds,
+    Conflicts,
+    MergeFixes,
 }
 
 impl From<Counter> for types::CounterWord {
@@ -590,6 +592,8 @@ impl From<Counter> for types::CounterWord {
             Counter::Attempts => Self::Attempts,
             Counter::Asks => Self::Asks,
             Counter::Rounds => Self::Rounds,
+            Counter::Conflicts => Self::Conflicts,
+            Counter::MergeFixes => Self::MergeFixes,
         }
     }
 }

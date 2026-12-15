@@ -4856,6 +4856,53 @@ fn every_force_sends_what_it_read_of_the_card() {
     }
 }
 
+/// A reset sends the counter its word names, so the operator can clear the conflict and
+/// merge-fix counts that stop a card as well as its attempts, asks and rounds.
+#[test]
+fn a_reset_sends_the_counter_its_word_names() {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "admin", None);
+    token(dir.path(), "demo", "read", None);
+    let api = StandIn::start(|req, _| match req.method.as_str() {
+        "GET" => (200, card_view(3, 2).to_string()),
+        _ => (
+            200,
+            json!({"opened": [], "repeated": false, "receipt": {"card": "card-1", "kind": "forced",
+                "counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0}, "generation": 4,
+                "state": {"kind": "planned"}}})
+            .to_string(),
+        ),
+    });
+    for (word, sent) in [
+        ("attempts", "attempts"),
+        ("asks", "asks"),
+        ("rounds", "rounds"),
+        ("conflicts", "conflicts"),
+        ("merge-fixes", "merge_fixes"),
+    ] {
+        let args = [
+            "--epoch",
+            "demo",
+            "force",
+            "--card",
+            "card-1",
+            "reset",
+            "--reason",
+            "r",
+            "--counter",
+            word,
+        ];
+        let out = cm(&api.url, dir.path(), &args);
+        assert!(out.status.success(), "{word}: {:?}", text(&out));
+        let seen = api.requests();
+        let force = &seen[seen.len() - 1];
+        assert_eq!(force.path, "/v1/epochs/demo/cards/card-1/force", "{word}");
+        let body = force.json();
+        assert_eq!(body["form"], "reset", "{word}: {body}");
+        assert_eq!(body["counter"], sent, "{word}: {body}");
+    }
+}
+
 /// A packet fault names one claim by its epoch, card and generation, the lineage it was read
 /// in and its packet's hash, and never by a claim id no view shows.
 #[test]
