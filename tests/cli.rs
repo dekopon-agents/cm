@@ -553,9 +553,8 @@ impl Publish {
         }
     }
 
-    /// A git on PATH that, for the first `moves` pushes, first pushes another commit to
-    /// origin's main from a second clone, so each of those pushes finds main moved.
-    fn moving_git(&self, moves: u32) -> std::path::PathBuf {
+    /// A second clone of origin, to move origin's main from.
+    fn side(&self) -> std::path::PathBuf {
         let side = self.dir.path().join("side");
         let origin = self.dir.path().join("origin.git");
         sh(
@@ -569,6 +568,23 @@ impl Publish {
         );
         sh(&side, &["config", "user.email", "t@example.invalid"]);
         sh(&side, &["config", "user.name", "t"]);
+        side
+    }
+
+    /// `name` in the checkout, holding `mine`, untracked and ignored.
+    fn ignored(&self, name: &str, mine: &str) {
+        std::fs::write(self.work.join(".git/info/exclude"), format!("{name}\n")).unwrap();
+        std::fs::write(self.work.join(name), mine).unwrap();
+    }
+
+    /// A git on PATH that, for the first `moves` pushes, first pushes another commit to
+    /// origin's main from a second clone, so each of those pushes finds main moved. The
+    /// commit adds `adds` with `upstream` in it, if given.
+    fn moving_git(&self, moves: u32, adds: Option<&str>) -> std::path::PathBuf {
+        let side = self.side();
+        let add = adds.map_or(String::new(), |name| {
+            format!("printf 'upstream\\n' > '{name}' && '{{real}}' add '{name}' &&")
+        });
         let real = std::process::Command::new("which")
             .arg("git")
             .output()
@@ -585,7 +601,7 @@ impl Publish {
     echo push >> '{pushes}'
     if [ "$(wc -l < '{pushes}')" -le {moves} ]; then
         (cd '{side}' && unset GIT_GRAFT_FILE GIT_NO_REPLACE_OBJECTS &&
-            '{real}' pull -q --ff-only origin main &&
+            '{real}' pull -q --ff-only origin main && {add}
             '{real}' commit -q --allow-empty -m moved &&
             '{real}' push -q origin HEAD:main) >&2 || exit 99
     fi ;;
@@ -593,6 +609,7 @@ esac
 exec '{real}' "$@""#,
                 pushes = pushes.display(),
                 side = side.display(),
+                add = add.replace("{real}", &real),
             ),
         );
         bin
@@ -697,7 +714,7 @@ fn a_new_card_file_is_refused_off_main_or_ahead_of_origin() {
 #[test]
 fn a_main_that_moved_is_pulled_and_the_push_tried_once_more() {
     let rig = Publish::new();
-    let bin = rig.moving_git(1);
+    let bin = rig.moving_git(1, None);
     std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
     let out = rig.create("cards/card-2.md", Some(&bin));
     assert!(out.status.success(), "{:?}", text(&out));
@@ -724,9 +741,67 @@ fn a_main_that_moved_is_pulled_and_the_push_tried_once_more() {
 }
 
 #[test]
+fn a_pull_before_the_retry_keeps_an_ignored_file_main_gained() {
+    let rig = Publish::new();
+    let before = rig.origin_main();
+    let bin = rig.moving_git(1, Some("draft.md"));
+    rig.ignored("draft.md", "mine\n");
+    std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
+    let out = rig.create("cards/card-2.md", Some(&bin));
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("draft.md"), "{:?}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(rig.work.join("draft.md")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(rig.pushes(), 1);
+    assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), before);
+    assert!(rig.api.requests().is_empty());
+}
+
+#[test]
+fn main_following_the_push_keeps_an_ignored_file_main_gained() {
+    let rig = Publish::new();
+    let before = rig.origin_main();
+    let side = rig.side();
+    std::fs::write(side.join("draft.md"), "upstream\n").unwrap();
+    sh(&side, &["add", "draft.md"]);
+    sh(&side, &["commit", "-q", "-m", "draft"]);
+    sh(&side, &["push", "-q", "origin", "HEAD:main"]);
+    rig.ignored("draft.md", "mine\n");
+    std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
+    let out = rig.create("cards/card-2.md", None);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("did not follow"), "{:?}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(rig.work.join("draft.md")).unwrap(),
+        "mine\n"
+    );
+    let pushed = rig.origin_main();
+    assert_eq!(
+        rig.api.requests()[0].json()["file"]["commit"],
+        pushed.as_str()
+    );
+    assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), before);
+}
+
+#[test]
+fn a_new_card_file_without_a_plan_token_pushes_nothing() {
+    let rig = Publish::new();
+    let before = rig.origin_main();
+    std::fs::remove_dir_all(&rig.tokens).unwrap();
+    std::fs::create_dir(&rig.tokens).unwrap();
+    std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
+    let out = rig.create("cards/card-2.md", None);
+    assert!(!out.status.success());
+    assert_eq!(rig.origin_main(), before);
+    assert!(rig.api.requests().is_empty());
+}
+
+#[test]
 fn a_main_that_moves_on_both_pushes_registers_nothing() {
     let rig = Publish::new();
-    let bin = rig.moving_git(2);
+    let bin = rig.moving_git(2, None);
     std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
     let out = rig.create("cards/card-2.md", Some(&bin));
     assert!(!out.status.success());

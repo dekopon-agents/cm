@@ -139,6 +139,8 @@ pub async fn create_card(
     at: Option<&str>,
 ) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
+    // The client first: without a plan token, nothing is pushed.
+    let plan = with(epoch, "plan")?;
     let file = match at {
         Some(at) => git::registered(file, at)?,
         None => git::publish(file)?,
@@ -148,7 +150,7 @@ pub async fn create_card(
         lane: lane.to_string(),
     };
     ctx.answer(&call!(
-        with(epoch, "plan")?,
+        plan,
         create_card,
         epoch.as_str(),
         card.as_str(),

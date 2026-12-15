@@ -764,10 +764,6 @@ pub fn publish(file: &Path) -> Result<FileBody, Error> {
         0 => "100644",
         _ => "100755",
     };
-    let on_disk = root.join(&path);
-    let on_disk = on_disk
-        .to_str()
-        .ok_or_else(|| Error::Input(format!("{} is not UTF-8", on_disk.display())))?;
     for retry in [false, true] {
         let tip = main_tip(&root)?;
         if !literal(
@@ -791,9 +787,9 @@ pub fn publish(file: &Path) -> Result<FileBody, Error> {
             )));
         }
         if retry {
-            git(&root, &["merge", "--quiet", "--ff-only", tip.as_str()])?;
+            fast_forward(&root, &tip)?;
         }
-        let blob = git(&root, &["hash-object", "-w", "--no-filters", "--", on_disk])?;
+        let blob = blob(&root, &bytes)?;
         let entry = format!("{mode},{blob},{path}");
         let commit = one_file(&root, &tip, &path, &entry)?;
         match push_main(&root, &commit) {
@@ -812,6 +808,28 @@ pub fn publish(file: &Path) -> Result<FileBody, Error> {
     Err(Error::Input(format!(
         "origin's main moved during both pushes of {path}: nothing was registered; run it again"
     )))
+}
+
+/// The checkout's `main` fast-forwards to `to`. A file Git ignores is not in Git, so it is
+/// kept, and the merge refused, rather than overwritten by one the commits add.
+fn fast_forward(root: &Path, to: &Oid) -> Result<String, Error> {
+    let args = ["merge", "--quiet", "--ff-only", "--no-overwrite-ignore"];
+    git(root, &[&args[..], &[to.as_str()]].concat())
+}
+
+/// `bytes` written as a blob, as they are: the bytes that were read and checked, not the
+/// file again, and with no `.gitattributes` filter.
+fn blob(root: &Path, bytes: &[u8]) -> Result<String, Error> {
+    let args = ["hash-object", "-w", "--no-filters", "--stdin"];
+    let out = command(root)?.args(args).start(
+        &shown(root, &args),
+        Mode::Run {
+            class: Class::Local,
+            shorter: None,
+            stdin: Some(bytes),
+        },
+    )?;
+    checked_text(root, &args, out)
 }
 
 /// The checkout at `root` has `main` checked out.
@@ -865,7 +883,7 @@ fn one_file(root: &Path, tip: &Oid, path: &str, entry: &str) -> Result<Oid, Erro
 /// on origin's main either way, so a failure here is said and not returned.
 fn follow(root: &Path, entry: &str, commit: &Oid) {
     let followed = git(root, &["update-index", "--add", "--cacheinfo", entry])
-        .and_then(|_| git(root, &["merge", "--quiet", "--ff-only", commit.as_str()]));
+        .and_then(|_| fast_forward(root, commit));
     if let Err(error) = followed {
         eprintln!(
             "cm: origin's main holds {commit}, but this checkout's main did not follow it: {error}"

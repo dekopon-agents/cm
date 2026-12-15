@@ -320,7 +320,8 @@ enum CardCommand {
     ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is
-    /// registered at main's tip; one main holds with other content is refused.
+    /// registered at main's tip; one main holds with other content is refused. That commit
+    /// is built from the file's bytes as read, so no Git hook or filter runs for it.
     Create {
         /// The card's id; the file's name without its extension by default.
         #[arg(long)]
