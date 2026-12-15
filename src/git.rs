@@ -366,12 +366,7 @@ pub enum Pushed {
 /// `git push origin <commit>:refs/heads/main`, without force or tags. Any failure but Git's
 /// own `[rejected]` is an error, since the push may have landed.
 pub fn push_main(dir: &Path, commit: &Oid) -> Result<Pushed, Error> {
-    push_branch(dir, commit, "main")
-}
-
-/// [`push_main`] to the branch `branch`.
-pub fn push_branch(dir: &Path, commit: &Oid, branch: &str) -> Result<Pushed, Error> {
-    let to = format!("{commit}:refs/heads/{branch}");
+    let to = format!("{commit}:refs/heads/main");
     let args = ["push", "--porcelain", "--no-follow-tags", "origin", &to];
     let out = run_class(dir, &args, Class::Network)?;
     let rejected = String::from_utf8_lossy(&out.stdout).lines().any(|line| {

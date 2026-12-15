@@ -2,7 +2,7 @@
 //! names the repository and the pull request's number from the claim; none relies on the
 //! directory it runs in. The one call that can merge is `enqueuePullRequest` with the expected
 //! head, and nothing here runs `gh pr merge` or arms auto-merge. A direct landing pushes with
-//! Git and only closes the pull request here.
+//! Git, and here only reads main and closes the pull request.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -615,6 +615,16 @@ impl Forge<'_> {
             ],
         )?;
         read(&text, "gh run list")
+    }
+
+    /// Whether the repository's `branch` holds `commit`: false for a commit it lacks.
+    pub fn holds(&self, branch: &str, commit: &Oid) -> Result<bool, Failed> {
+        let compare = format!("repos/{}/compare/{commit}...{branch}", self.repo);
+        match self.gh(Class::Local, &["api", &compare, "--jq", ".status"]) {
+            Ok(status) => Ok(matches!(status.trim(), "identical" | "ahead")),
+            Err(Failed::Other(why)) if why.contains("HTTP 404") => Ok(false),
+            Err(failed) => Err(failed),
+        }
     }
 
     /// Closes the pull request with `comment`.

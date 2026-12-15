@@ -143,13 +143,15 @@ direct = true
 workflows = ["CI"]
 ```
 
-Ship then puts the reviewed head's changes on the base branch as one commit, pushes it
-without force (once more if the branch moved), and waits up to `direct_wait_minutes`
-for the named workflows' runs on that commit. A workflow with no run after five
-minutes counts as passed, since its path filters matched nothing. When the runs pass,
-the pull request is closed with a comment naming the commit. A red run lands a revert
-as a new commit and sends the card back with the run's id. Each commit is noted on the
-ship card before its push, so a rerun after a crash never lands twice.
+Ship then puts the reviewed head's changes on main as one commit, pushes it without
+force to origin's one URL (once more if main moved), and waits up to
+`direct_wait_minutes` for the named workflows' runs on that commit. A pull request
+based on another branch lands nothing. A workflow with no run after five minutes counts
+as passed, since its path filters matched nothing. When the runs pass and the forge's
+own main holds the commit, the pull request is closed with a comment naming it. A red
+run lands a revert as a new commit and sends the card back with the run's id; a
+cancelled run asks instead. Each commit is noted on the ship card before its push, so a
+rerun after a crash never lands twice.
 `cm run --once --settings <file>` reads these too.
 Ships use no model or weekly gauge. The `logs` and `checkout` paths can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting

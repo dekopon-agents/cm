@@ -1003,6 +1003,7 @@ case "$*" in
   *"query Pull"*) cat "$HOME/one-open" ;;
   "run list -R O/one --commit "*)
     echo '[{"databaseId":1,"workflowName":"ci","status":"completed","conclusion":"success"}]' ;;
+  "api repos/O/one/compare/"*"...main --jq .status") echo ahead ;;
   "pr close 7 -R O/one --comment "*) echo "$*" > "$HOME/one-closed" ;;
   *) exit 4 ;;
 esac

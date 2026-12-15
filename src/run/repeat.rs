@@ -249,9 +249,10 @@ impl Config {
             )));
         }
         let push_through = runner.push_through(&table).map_err(invalid)?;
+        let directs = runner.directs().map_err(invalid)?;
         Ok(Self {
             table,
-            directs: runner.directs(),
+            directs,
             runner,
             repositories,
             push_through,
@@ -815,17 +816,44 @@ impl Settings {
         }
     }
 
-    /// The repositories `[lanes.ship]` names direct, with the workflows each waits for.
-    fn directs(&self) -> Directs {
-        let Some(ship) = self.lane(SHIP) else {
-            return Directs::default();
+    /// The repositories `[lanes.ship]` names direct, with the workflows each waits for. Two
+    /// entries naming one repository, and either key on another lane, are reported together.
+    fn directs(&self) -> Result<Directs, Error> {
+        let mut problems = Vec::new();
+        for (lane, settings) in &self.lanes {
+            if !same(lane, SHIP)
+                && (!settings.repositories.is_empty() || settings.direct_wait_minutes.is_some())
+            {
+                problems.push(format!(
+                    "lane {lane:?}: repositories and direct_wait_minutes belong under [lanes.ship]"
+                ));
+            }
+        }
+        let mut directs = Directs {
+            wait_minutes: DIRECT_WAIT_MINUTES,
+            repositories: BTreeMap::new(),
         };
-        Directs {
-            wait_minutes: ship.direct_wait_minutes.unwrap_or(DIRECT_WAIT_MINUTES),
-            repositories: (ship.repositories.iter())
-                .filter(|(_, repository)| repository.direct)
-                .map(|(name, repository)| (name.to_ascii_lowercase(), repository.workflows.clone()))
-                .collect(),
+        if let Some(ship) = self.lane(SHIP) {
+            directs.wait_minutes = ship.direct_wait_minutes.unwrap_or(DIRECT_WAIT_MINUTES);
+            let mut seen = BTreeMap::new();
+            for (name, repository) in &ship.repositories {
+                let key = name.to_ascii_lowercase();
+                if let Some(first) = seen.insert(key.clone(), name) {
+                    problems.push(format!(
+                        "[lanes.ship.repositories] entry {name:?} names the same repository as {first:?}"
+                    ));
+                }
+                if repository.direct {
+                    directs
+                        .repositories
+                        .insert(key, repository.workflows.clone());
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok(directs)
+        } else {
+            Err(Error::Input(problems.join(". ")))
         }
     }
 
@@ -1016,9 +1044,10 @@ const DIRECT_WAIT_MINUTES: u32 = 45;
 
 /// `[lanes.ship]`'s direct repositories in the settings file `path`, for a one-off pass.
 pub(crate) fn directs(path: &Path) -> Result<Directs, Error> {
-    Ok(read_settings(path)
+    read_settings(path)
         .map_err(|error| Error::Input(format!("settings: {error}")))?
-        .directs())
+        .directs()
+        .map_err(|error| Error::Input(format!("settings: {}: {error}", path.display())))
 }
 
 impl Lane {
@@ -2021,10 +2050,34 @@ mod tests {
         let Ok(settings) = parse_settings(text.to_owned()) else {
             panic!("the settings do not read");
         };
-        let directs = settings.directs();
+        let Ok(directs) = settings.directs() else {
+            panic!("the direct repositories do not read");
+        };
         assert_eq!(directs.wait_minutes, DIRECT_WAIT_MINUTES);
         let named: Vec<_> = directs.repositories.into_iter().collect();
         assert_eq!(named, [("o/trail".to_owned(), vec!["cm API".to_owned()])]);
+    }
+
+    #[test]
+    fn direct_repositories_that_clash_are_reported_together() {
+        let text = "[lanes.ship]\nlogs = 'l'\n[lanes.ship.repositories.'O/Trail']\ndirect = true\nworkflows = ['cm API']\n[lanes.ship.repositories.'o/trail']\ndirect = false\n[lanes.build]\ndirect_wait_minutes = 3\n";
+        let Ok(settings) = parse_settings(text.to_owned()) else {
+            panic!("the settings do not read");
+        };
+        let Err(error) = settings.directs() else {
+            panic!("two entries for one repository read as one");
+        };
+        let said = error.to_string();
+        assert!(
+            said.contains("\"o/trail\" names the same repository as \"O/Trail\""),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "lane \"build\": repositories and direct_wait_minutes belong under [lanes.ship]"
+            ),
+            "{said}"
+        );
     }
 }
 
