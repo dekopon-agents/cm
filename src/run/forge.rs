@@ -345,14 +345,21 @@ struct Job {
     conclusion: Option<String>,
 }
 
-/// What the jobs behind a failed summary show, with the names of those that did not pass
-/// besides the summary itself.
+/// What the jobs behind a failed summary show, with those that did not pass besides the
+/// summary itself.
 pub enum Summary {
     /// A job failed, or the summary failed with no cancellation or timeout behind it.
-    Failed(Vec<String>),
+    Failed(Vec<Unpassed>),
     Pending,
     /// Only cancellations or timeouts behind the summary.
-    Late(Vec<String>),
+    Late(Vec<Unpassed>),
+}
+
+/// A job that did not pass, and how it ended in the forge's words: `failure`, `cancelled`,
+/// `timed_out`.
+pub struct Unpassed {
+    pub name: String,
+    pub conclusion: String,
 }
 
 /// The repository and pull request every call names, and the checkout `gh` runs in.
@@ -509,19 +516,23 @@ impl Forge<'_> {
         let mut pending = false;
         let mut missed = Vec::new();
         for job in pages.into_iter().flat_map(|page| page.jobs) {
-            match job.conclusion.as_deref() {
-                Some("failure") if job.id.to_string() == summary => found = true,
-                Some("cancelled" | "timed_out") => {
-                    late = true;
-                    missed.push(job.name);
+            let Some(conclusion) = job.conclusion else {
+                pending = true;
+                continue;
+            };
+            match conclusion.as_str() {
+                "failure" if job.id.to_string() == summary => {
+                    found = true;
+                    continue;
                 }
-                Some("success" | "skipped" | "neutral") => {}
-                None => pending = true,
-                _ => {
-                    failed = true;
-                    missed.push(job.name);
-                }
+                "success" | "skipped" | "neutral" => continue,
+                "cancelled" | "timed_out" => late = true,
+                _ => failed = true,
             }
+            missed.push(Unpassed {
+                name: job.name,
+                conclusion,
+            });
         }
         Ok(if failed || !found || !late {
             Summary::Failed(missed)

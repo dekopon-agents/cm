@@ -203,17 +203,21 @@ struct Missed {
     run: String,
     job: String,
     link: String,
-    /// The jobs that did not pass: the check's own, or the ones behind a summary.
-    jobs: Vec<String>,
+    /// The jobs that did not pass, each with how it ended: the check's own, or the ones
+    /// behind a summary.
+    jobs: Vec<forge::Unpassed>,
 }
 
 impl Missed {
     /// What the retry's note says of it, so a week of notes counts which checks fail by
     /// chance without opening a run.
     fn told(&self) -> String {
-        let jobs = match self.jobs.as_slice() {
+        let each: Vec<String> = (self.jobs.iter())
+            .map(|j| format!("{} ({})", j.name, j.conclusion))
+            .collect();
+        let jobs = match each.as_slice() {
             [job] => format!("job {job}"),
-            jobs => format!("jobs {}", jobs.join(", ")),
+            each => format!("jobs {}", each.join(", ")),
         };
         format!(
             "{}: {} in {jobs}, first run {}",
@@ -799,7 +803,10 @@ impl<'a> Pass<'a> {
                 };
                 continue;
             };
-            let mut jobs = vec![check.name.clone()];
+            let mut jobs = vec![forge::Unpassed {
+                name: check.name.clone(),
+                conclusion: check.state.to_lowercase(),
+            }];
             // The jobs API may already show the new attempt while the required check still
             // names the one the retry note re-ran.
             if !timed && !self.reran(&job) {
@@ -813,9 +820,9 @@ impl<'a> Pass<'a> {
                         forge::Summary::Failed(_) if self.retry().is_some() => {
                             return Ok(Checks::Failed(check.name));
                         }
-                        forge::Summary::Failed(names) | forge::Summary::Late(names) => {
-                            if !names.is_empty() {
-                                jobs = names;
+                        forge::Summary::Failed(behind) | forge::Summary::Late(behind) => {
+                            if !behind.is_empty() {
+                                jobs = behind;
                             }
                         }
                     }

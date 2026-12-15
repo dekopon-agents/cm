@@ -1119,7 +1119,7 @@ fn a_required_check_that_timed_out_is_run_again_once() {
     let s = ship(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(w.count(RERUN), 1);
-    let test = told("test", "TIMED_OUT", "job test", 9);
+    let test = told("test", "TIMED_OUT", "job test (timed_out)", 9);
     assert_eq!(
         s.notes[..2],
         [
@@ -1148,8 +1148,9 @@ fn summary_jobs(job: u32, macos: &str, other: Option<&str>) -> Value {
     ]))
 }
 
-#[test]
-fn a_failed_summary_of_a_cancelled_job_is_rerun_and_ships() {
+/// A failed summary whose macOS job ended `macos` is re-run once and ships; the retry note
+/// names how that job ended.
+fn a_failed_summary_is_rerun_and_ships(macos: &str) {
     let w = world();
     let mut c = arms(&w, 1);
     c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 3));
@@ -1161,7 +1162,7 @@ fn a_failed_summary_of_a_cancelled_job_is_rerun_and_ships() {
     ];
     c.push((
         JOBS.to_owned(),
-        vec![summary_jobs(9, "cancelled", Some("success"))],
+        vec![summary_jobs(9, macos, Some("success"))],
     ));
     c.push((RUN.to_owned(), vec![run_is("completed")]));
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
@@ -1169,8 +1170,26 @@ fn a_failed_summary_of_a_cancelled_job_is_rerun_and_ships() {
     s.accepted(&w.merge);
     assert_eq!(w.count(JOBS), 1);
     assert_eq!(w.count(RERUN), 1);
-    let summary = told("quality (stable)", "FAILURE", "job macOS", 9);
-    assert_eq!(s.notes[0], retry(&w.r, "9", &[summary]));
+    let job = format!("job macOS ({macos})");
+    let summary = told("quality (stable)", "FAILURE", &job, 9);
+    assert_eq!(
+        s.notes[..2],
+        [
+            retry(&w.r, "9", std::slice::from_ref(&summary)),
+            format!("rerun for {} passed; {summary}", w.r)
+        ]
+    );
+}
+
+#[test]
+fn a_failed_summary_of_a_cancelled_job_is_rerun_and_ships() {
+    a_failed_summary_is_rerun_and_ships("cancelled");
+}
+
+/// The notes tell a job that failed behind the summary from one that was cancelled.
+#[test]
+fn a_failed_summary_of_a_failed_job_is_rerun_and_ships() {
+    a_failed_summary_is_rerun_and_ships("failure");
 }
 
 /// A failed test job behind the summary is re-run once with the cancelled one, and the
@@ -1199,7 +1218,12 @@ fn a_failed_summary_with_a_failure_and_a_cancellation_is_rerun_once_then_a_fix()
     s.fixed("the required check quality (stable)");
     assert_eq!(w.count(JOBS), 3);
     assert_eq!(w.count(RERUN), 1);
-    let summary = told("quality (stable)", "FAILURE", "jobs macOS, test", 9);
+    let summary = told(
+        "quality (stable)",
+        "FAILURE",
+        "jobs macOS (cancelled), test (failure)",
+        9,
+    );
     assert_eq!(
         s.notes,
         [
@@ -1249,7 +1273,12 @@ fn a_failed_summary_with_no_cancellation_behind_it_is_rerun_too() {
     s.accepted(&w.merge);
     assert_eq!(w.count(JOBS), 2);
     assert_eq!(w.count(RERUN), 1);
-    let summary = told("quality (stable)", "FAILURE", "job quality (stable)", 9);
+    let summary = told(
+        "quality (stable)",
+        "FAILURE",
+        "job quality (stable) (failure)",
+        9,
+    );
     assert_eq!(s.notes[0], retry(&w.r, "9", &[summary]));
 }
 
@@ -1353,7 +1382,7 @@ fn a_failed_required_check_is_run_again_once_and_ships() {
     let s = ship(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(w.count(RERUN), 1);
-    let test = told("test", "FAILURE", "job test", 9);
+    let test = told("test", "FAILURE", "job test (failure)", 9);
     assert_eq!(
         s.notes,
         [
@@ -1382,7 +1411,7 @@ fn a_required_check_that_fails_twice_is_a_fix() {
     let why = format!("the required check test on {} failed", w.r);
     s.finding("fix", &why);
     assert_eq!(w.count(RERUN), 1);
-    let test = told("test", "FAILURE", "job test", 9);
+    let test = told("test", "FAILURE", "job test (failure)", 9);
     assert_eq!(
         s.notes,
         [
@@ -1419,7 +1448,7 @@ fn a_failure_after_the_retry_went_to_a_cancellation_is_a_fix() {
     let notes = [retry(
         &w.r,
         "9",
-        &[told("test", "CANCELLED", "job test", 9)],
+        &[told("test", "CANCELLED", "job test (cancelled)", 9)],
     )];
     let c = [
         (READ, vec![ok(pr(&w.r))]),
