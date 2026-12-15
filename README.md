@@ -486,6 +486,32 @@ export even if tracing is disabled or misconfigured. With none set, the harness 
 and environment stay unchanged. Packets go to the worker on standard input. Use the final
 collector URL because cm's HTTP exporter follows no redirects.
 
+## Adjudication
+
+An adjudicator works a decision through six commands. `cm yields` lists the cards waiting on
+one, oldest first; `cm moves --card <yield>` the moves that would go through now and those
+refused; `cm packet --card <yield>` the packet it decides on; `cm queue --lane <lane>` the
+lane's claim order and what holds each card. These read with the `read` token. Without
+`--generation`, `cm packet` builds the packet from the card's view, the view of the card it is
+filed on and those of the cards their histories name, its gates among them (its text, standing
+and history, every verdict's findings, every submission's revision), and its last plain line is
+the SHA-256 of the text above it.
+
+`cm decide --card <yield> <move> --why-file why.toml --packet-sha256 <hash>` takes a move
+(`escalate`, `drop` or `resume`), and `cm escalate --card <yield> --why-file why.toml
+--packet-sha256 <hash>` escalates. The why is the TOML document `take_move` describes. Before
+anything is sent, every commit and `[<owner>/<name>:]<path>:<line>[-<line>]@<commit>` its
+evidence cites must resolve: a bare citation in the current folder's checkout, one naming a
+repository in the top folder of the checkout given by `--checkout <owner>/<name>=<folder>` or
+in the current checkout when its `origin` is that repository. A piece of another kind is
+checked when its ref reads as one of these or as a full commit id. Then the packet is built
+again, and must still hash to the `<hash>` read. Any problem is named, and nothing is sent. cm
+adds `move` when the why has none, and appends a `[provenance]` table, which the why must not
+have: cm's version, `model` and `effort` from `CM_MODEL` and `CM_EFFORT`, `session` from
+`CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`, `packet_sha256`, and under `resolved` the full
+commit each citation resolved to. A move is sent with the `adjudicate` token, minted with `cm
+--epoch <epoch> token mint --scope adjudicate` and bound to that epoch.
+
 ## cm-ci in a workflow
 
 `cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci

@@ -9,6 +9,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod adjudicate;
 mod api;
 mod board;
 mod config;
@@ -62,7 +63,7 @@ pub fn hex(bytes: &[u8]) -> String {
 #[command(
     after_help = "The API's address is CM_API. A token is read, on every call, from \
 <folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
-the lane for a work command and otherwise the scope (plan, run, read, admin).\n\n\
+the lane for a work command and otherwise the scope (plan, run, read, admin, adjudicate).\n\n\
 cm wraps Git for a card: `cm claim --worktree` checks the card out, and `cm submit --worktree` \
 commits, rebases onto main, pushes and registers. Run `cm submit` rather than committing, \
 rebasing and pushing by hand. Use Git by hand only for what cm stops on, as the line it prints \
@@ -209,16 +210,57 @@ Example settings.toml prices in USD per million tokens
         #[arg(long)]
         web: bool,
     },
-    /// A claim's packet, as its worker was handed it (read token; or work with --lane and --claim).
+    /// A card's packet: a claim's with --generation, else one built from the card (read token).
+    ///
+    /// With --generation, that claim's packet as its worker was handed it (or with a work
+    /// token, --lane and --claim). Without, one cm builds from the card's view and the view of
+    /// the card it is filed on and of the cards their histories name (its gates among them): its text, standing
+    /// and history, every verdict's findings and every submission's revision. The last plain
+    /// line is the SHA-256 of the text above it, which `decide` and `escalate` are given.
     Packet {
         #[arg(long)]
         card: Id,
         #[arg(long)]
-        generation: u64,
-        #[arg(long, requires = "claim")]
+        generation: Option<u64>,
+        #[arg(long, requires_all = ["claim", "generation"])]
         lane: Option<Id>,
         #[arg(long, requires = "lane")]
         claim: Option<String>,
+    },
+    /// The cards waiting on a decision, oldest first (read token).
+    Yields,
+    /// A yield's moves that would go through now, and those refused (read token).
+    Moves {
+        #[arg(long)]
+        card: Id,
+    },
+    /// A lane's live cards in claim order, and what holds each (read token).
+    Queue {
+        #[arg(long)]
+        lane: Id,
+    },
+    /// Take a move on a yield, with its why (adjudicate token; read for the packet).
+    ///
+    /// Before anything is sent, every commit and `path:line@commit` the why's evidence cites
+    /// must resolve in a local checkout, and the packet `cm packet --card` builds now must
+    /// still hash to --packet-sha256; otherwise each problem is named and nothing is sent. cm
+    /// adds a `[provenance]` table: cm's version, the model and effort from CM_MODEL and
+    /// CM_EFFORT, the session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, the packet's
+    /// SHA-256, and the full commit each citation resolved to.
+    Decide {
+        #[arg(long)]
+        card: Id,
+        #[arg(value_enum, value_name = "MOVE")]
+        move_word: api::types::MoveWord,
+        #[command(flatten)]
+        why: adjudicate::WhyArgs,
+    },
+    /// Escalate a yield to the owner, with its why: `decide escalate` (adjudicate token).
+    Escalate {
+        #[arg(long)]
+        card: Id,
+        #[command(flatten)]
+        why: adjudicate::WhyArgs,
     },
     /// The epoch's events after a lineage and sequence number (read token).
     Events {
@@ -635,10 +677,26 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Board { web: true } => board::serve::serve(&ctx).await,
         Command::Packet {
             card,
-            generation,
+            generation: Some(generation),
             lane,
             claim,
         } => plan::packet(&ctx, &card, generation, lane.zip(claim)).await,
+        Command::Packet {
+            card,
+            generation: None,
+            ..
+        } => adjudicate::packet(&ctx, &card).await,
+        Command::Yields => adjudicate::yields(&ctx).await,
+        Command::Moves { card } => adjudicate::moves(&ctx, &card).await,
+        Command::Queue { lane } => adjudicate::queue(&ctx, &lane).await,
+        Command::Decide {
+            card,
+            move_word,
+            why,
+        } => adjudicate::take(&ctx, &card, move_word, why).await,
+        Command::Escalate { card, why } => {
+            adjudicate::take(&ctx, &card, api::types::MoveWord::Escalate, why).await
+        }
         Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
         Command::Health => plan::health(&ctx).await,
         Command::Revision(RevisionCommand::Register {

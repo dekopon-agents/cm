@@ -163,6 +163,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         progenitor::TypePatch::default().with_derive("clap::ValueEnum"),
     );
     settings.with_patch(
+        "MoveWord",
+        progenitor::TypePatch::default().with_derive("clap::ValueEnum"),
+    );
+    settings.with_patch(
         "VerdictWord",
         progenitor::TypePatch::default().with_derive("clap::ValueEnum"),
     );
