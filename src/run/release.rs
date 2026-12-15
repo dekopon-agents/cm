@@ -6,8 +6,9 @@
 //! run-name carries the version, the source SHA and `preview` or `publish`, the tags, and the
 //! runs for the tags. It makes at most one write, a dispatch or a re-run, and returns; waits
 //! are passes. `release.json` in the state directory keeps what the forge cannot tell: a write
-//! made that it does not show yet, recorded before it is made so no loop makes it twice, and
-//! the attempts that ended, with any line the webhook has not taken yet.
+//! made that it does not show yet, recorded before it is made so no loop makes it twice, what
+//! the attempt in flight asked for and saw that the forge's reads may not carry, and the
+//! attempts that ended, with any line the webhook has not taken yet.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
@@ -568,6 +569,13 @@ enum Step {
         source: String,
     },
     NoTagRuns([String; 2]),
+    /// The runs for the tags list a run at an older attempt than its own read showed after a
+    /// re-run: the listing is behind.
+    Behind {
+        run: u64,
+        listed: u32,
+        seen: u32,
+    },
     Jobs(Vec<String>),
     Busy {
         run: u64,
@@ -614,6 +622,11 @@ impl fmt::Display for Step {
                 "dispatched the {kind} of {version} (chart {chart}) from {source}"
             ),
             Self::NoTagRuns(tags) => write!(f, "waiting for runs on {} and {}", tags[0], tags[1]),
+            Self::Behind { run, listed, seen } => write!(
+                f,
+                "the runs for the tags list run {run} at attempt {listed}, and its own read \
+                 showed attempt {seen}; waiting for the listing to catch up"
+            ),
             Self::Jobs(jobs) => write!(f, "waiting for {}", jobs.join(", ")),
             Self::Busy { run, jobs } => write!(
                 f,
@@ -1023,8 +1036,23 @@ impl Gh<'_> {
 struct Kept {
     repository: String,
     pending: Option<Pending>,
+    #[serde(default)]
+    flight: Option<Flight>,
     /// The newest attempts that ended, newest last.
     ended: Vec<Ended>,
+}
+
+/// What the loop asked for and saw of one attempt that the forge's reads may not carry, kept
+/// until the attempt ends.
+#[derive(Deserialize, Serialize)]
+struct Flight {
+    version: Version,
+    source: String,
+    /// The chart version the loop's preview dispatch asked for; none for a preview it adopted.
+    chart: Option<Version>,
+    /// Each run for the tags that a re-run was seen to take, at the attempt its own read showed.
+    #[serde(default)]
+    attempts: BTreeMap<u64, u32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1107,6 +1135,28 @@ impl Store {
             .any(|e| e.version == version && e.source == source)
     }
 
+    fn flight(&self, version: Version, source: &str) -> Option<&Flight> {
+        self.kept
+            .flight
+            .as_ref()
+            .filter(|f| f.version == version && f.source == source)
+    }
+
+    /// Keeps that a re-run of `run` took, reaching `attempt`; saved with the next save.
+    fn seen(&mut self, version: Version, source: &str, run: u64, attempt: u32) {
+        let flight = match &mut self.kept.flight {
+            Some(f) if f.version == version && f.source == source => f,
+            other => other.insert(Flight {
+                version,
+                source: source.to_owned(),
+                chart: None,
+                attempts: BTreeMap::new(),
+            }),
+        };
+        let kept = flight.attempts.entry(run).or_default();
+        *kept = (*kept).max(attempt);
+    }
+
     /// Ends an attempt: logs its line, and keeps it for the webhook when there is one.
     fn end(
         &mut self,
@@ -1123,6 +1173,9 @@ impl Store {
         }
         .to_string();
         tracing::info!("cm run: release: {line}");
+        if self.flight(version, source).is_some() {
+            self.kept.flight = None;
+        }
         self.kept.ended.push(Ended {
             version,
             source: source.to_owned(),
@@ -1276,6 +1329,13 @@ impl Releaser {
             source: merges.head.clone(),
             at: now(),
         };
+        // Saved with the pending dispatch: the artifact must name this chart version.
+        store.kept.flight = Some(Flight {
+            version: next,
+            source: merges.head.clone(),
+            chart: Some(chart_next),
+            attempts: BTreeMap::new(),
+        });
         if let Some(failure) = store.write(pending, || gh.dispatch(&s.workflow, inputs))? {
             store.end(s, next, &merges.head, &Outcome::Failed(failure))?;
             return Ok(Step::Blocked {
@@ -1361,14 +1421,14 @@ impl Releaser {
             if !taken.is_empty() {
                 return failed(Failure::TagsExist(taken));
             }
-            // The preview was asked for the next chart patch; it publishes nothing else.
-            let chart_next = found.charted.next_patch();
-            if chart_version != chart_next {
-                return uploaded(
-                    Field::ChartVersion,
-                    &read.chart_version,
-                    chart_next.to_string(),
-                );
+            // It publishes only the chart version asked for: the one the loop's dispatch kept,
+            // and for a preview it adopted, the next chart patch.
+            let asked = store
+                .flight(version, attempt.source)
+                .and_then(|f| f.chart)
+                .unwrap_or_else(|| found.charted.next_patch());
+            if chart_version != asked {
+                return uploaded(Field::ChartVersion, &read.chart_version, asked.to_string());
             }
             // An empty commit would dispatch another preview.
             let sha = read.commit.len() == 40
@@ -1458,7 +1518,14 @@ fn reconcile(
         Write::Dispatch(kind) => named
             .iter()
             .any(|n| n.kind == kind && n.of(pending.version, &pending.source)),
-        Write::Rerun { run, attempt } => gh.run(run)?.run_attempt > attempt,
+        Write::Rerun { run, attempt } => {
+            let read = gh.run(run)?.run_attempt;
+            let took = read > attempt;
+            if took {
+                store.seen(pending.version, &pending.source, run, read);
+            }
+            took
+        }
     };
     let waited = now().saturating_sub(pending.at);
     if !shown && waited < UNSEEN.as_secs() {
@@ -1497,6 +1564,19 @@ fn ready(
     }
     if runs.is_empty() {
         return Ok(Progress::Step(Step::NoTagRuns(tags)));
+    }
+    let seen = store
+        .flight(attempt.version, attempt.source)
+        .map(|f| &f.attempts);
+    if let Some(behind) = runs.values().find_map(|run| {
+        let seen = *seen?.get(&run.id)?;
+        (run.run_attempt < seen).then_some(Step::Behind {
+            run: run.id,
+            listed: run.run_attempt,
+            seen,
+        })
+    }) {
+        return Ok(Progress::Step(behind));
     }
     let mut listed: BTreeMap<&str, Vec<(&Run, Option<String>)>> = s
         .jobs

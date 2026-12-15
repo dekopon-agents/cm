@@ -997,3 +997,112 @@ fn every_is_read_again_on_each_pass() {
     has_line(&log, "6 of 7 card merges");
     assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
 }
+
+/// Run 900 failed its first attempt on attest; once re-run, its own read shows attempt 2 in
+/// progress while the runs for the tags still list attempt 1 failed.
+fn rerun_listed_behind(rig: &Rig) -> (Forge, String) {
+    let (forge, source) = published(
+        rig,
+        1,
+        &[
+            ("attest", Some("failure")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    forge.after().answer(
+        &format!("repos/{REPO}/actions/runs/900"),
+        run(900, "Build", None, 2),
+    );
+    (forge, source)
+}
+
+#[test]
+fn a_tag_run_listing_behind_a_rerun_waits_and_makes_no_second_write() {
+    let rig = Rig::new();
+    let (forge, source) = rerun_listed_behind(&rig);
+    // Any write past the first would be refused while attempt 2 runs.
+    fs::write(
+        forge.after().0.join("write-error"),
+        "HTTP 403: This workflow is already running",
+    )
+    .unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 4);
+    has_line(
+        &log,
+        "the runs for the tags list run 900 at attempt 1, and its own read showed attempt 2; \
+         waiting for the listing to catch up",
+    );
+    // A restarted loop keeps the attempt it saw.
+    let log = passes(&rig, &api, 2);
+    has_line(
+        &log,
+        "list run 900 at attempt 1, and its own read showed attempt 2",
+    );
+    let rerun = format!("run rerun 900 -R {REPO} --failed");
+    assert_eq!(writes(&rig), vec![rerun.clone()]);
+    assert_eq!(told(&api), Vec::<String>::new());
+
+    // The listing catches up: attempt 2 passed.
+    forge.tag_runs("v0.123.0", &[run(900, "Build", Some("success"), 2)]);
+    forge.jobs(
+        900,
+        &[
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    let log = passes(&rig, &api, 2);
+    let released = format!("{REPO}: released v0.123.0 and chart-1.4.1 from {source}");
+    has_line(&log, &released);
+    passes(&rig, &api, 1);
+    assert_eq!(told(&api), vec![released]);
+    assert_eq!(writes(&rig), vec![rerun]);
+}
+
+#[test]
+fn a_tag_run_listing_that_stays_behind_gets_exactly_one_rerun() {
+    let rig = Rig::new();
+    rerun_listed_behind(&rig);
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 5);
+    assert_eq!(
+        writes(&rig),
+        vec![format!("run rerun 900 -R {REPO} --failed")]
+    );
+    assert_eq!(told(&api), Vec::<String>::new());
+}
+
+#[test]
+fn a_preview_the_loop_dispatched_publishes_only_the_chart_version_it_asked_for() {
+    let (rig, forge, head) = counted(6, &SIX);
+    // Meanwhile chart-1.4.1 is tagged at another commit, and the preview names chart 1.4.2.
+    let shown = forge.after();
+    shown.runs(&[preview_run(801, &head, None)]);
+    shown.tags(
+        "chart-",
+        &[
+            ("chart-1.3.9", &sha(1)),
+            ("chart-1.4.0", &sha(10)),
+            ("chart-1.4.1", &sha(50)),
+        ],
+    );
+    let body = json!({"version": "0.123.0", "chart_version": "1.4.2", "source": head,
+        "commit": sha(30)});
+    fs::write(shown.0.join("preview.json"), body.to_string()).unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "waiting for the preview run 801 of 0.123.0");
+
+    // The preview finishes while no loop runs; the next one reads what was asked from its state.
+    forge.runs(&[preview_run(801, &head, Some("success"))]);
+    let log = passes(&rig, &api, 2);
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {head} failed: the preview run 801 uploaded \
+         chart_version \"1.4.2\", not 1.4.1"
+    );
+    has_line(&log, &failed);
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+    assert_eq!(told(&api), vec![failed]);
+}

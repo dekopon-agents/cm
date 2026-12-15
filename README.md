@@ -349,7 +349,10 @@ past the failed attempt's source.
 Each pass makes at most one write and logs a `cm run: release:` line saying where it stopped.
 It reads the release's state back from the workflow's runs, the tags and the runs for them,
 so a restarted loop carries on. `release.json` in the state directory records each write
-before it is made, and no loop makes another until the forge shows it. A write with no clear
+before it is made, and no loop makes another until the forge shows it. It also keeps, until
+the attempt ends, the chart version its preview dispatch asked for, which the artifact must
+name, and the attempt a re-run was seen to reach: runs for the tags listed at an older attempt
+make the pass wait. A write with no clear
 answer that the forge still does not show after 30 minutes fails the attempt. A finished or
 failed release is logged once and posted as one line to the webhook. `release.json` keeps the
 line until the webhook takes it, trying again each pass.
