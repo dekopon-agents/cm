@@ -41,6 +41,8 @@ impl Request {
 
 enum Reply {
     Answer(u16, String),
+    /// A 302 to this URL.
+    Redirect(String),
     Close,
 }
 
@@ -155,12 +157,13 @@ impl Registry {
                     Ask::LoginRead(..) | Ask::StrangerRead(..) => status(404),
                     Ask::Other => status(400),
                 });
-                let (code, body) = match reply {
-                    Reply::Answer(code, body) => (code, body),
+                let (code, body, location) = match reply {
+                    Reply::Answer(code, body) => (code, body, String::new()),
+                    Reply::Redirect(to) => (302, String::new(), format!("location: {to}\r\n")),
                     Reply::Close => continue,
                 };
                 let head = format!(
-                    "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {code} X\r\n{location}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes());
@@ -443,7 +446,7 @@ fn any_other_status_at_any_step_fails_naming_package_step_and_status() {
             "reading 0.4.2 without a login",
         ),
     ];
-    for (at, step) in steps {
+    for (at, step) in &steps {
         for code in [500, 429, 302, 400] {
             let failing = at.clone();
             let registry = Registry::start(move |ask| match ask {
@@ -461,6 +464,30 @@ fn any_other_status_at_any_step_fails_naming_package_step_and_status() {
             );
         }
     }
+    // A redirect is a status too: it is never followed, wherever it points.
+    for (at, step) in steps {
+        let elsewhere = Registry::start(|_| Some(status(200)));
+        let (failing, to) = (at.clone(), elsewhere.url.clone());
+        let registry = Registry::start(move |ask| match ask {
+            _ if *ask == failing => Some(Reply::Redirect(format!(
+                "{to}/v2/acme/widget/manifests/0.4.1"
+            ))),
+            Ask::LoginRead(..) => Some(status(200)),
+            _ => None,
+        });
+        let run = present(&registry.url, &["acme/widget"]);
+        assert_eq!(run.code, Some(1), "{step}");
+        assert!(
+            run.stderr
+                .contains(&format!("acme/widget: {step}: status 302\n")),
+            "{step}: {}",
+            run.stderr
+        );
+        assert!(
+            elsewhere.requests().is_empty(),
+            "{step} followed the redirect"
+        );
+    }
     // The login refused, or no such package: the login token is a failure, not a private package.
     for code in [404, 401] {
         let registry =
@@ -474,23 +501,87 @@ fn any_other_status_at_any_step_fails_naming_package_step_and_status() {
 
 #[test]
 fn a_pull_token_answer_without_a_token_fails_without_printing_it() {
-    // The body carries the secret, as an echoing proxy's might; it is never printed.
-    for at in [
-        Ask::LoginToken("acme/widget".into()),
-        Ask::StrangerToken("acme/widget".into()),
+    // Each body carries the secret, as an echoing proxy's might; `seen` checks it is never
+    // printed. A bare JSON string is the one a decoder's own message would quote.
+    let bodies = [
+        (format!(r#""{SECRET}""#), "no string `token` in its JSON"),
+        (
+            format!(r#"{{"tok":"{SECRET}"}}"#),
+            "no string `token` in its JSON",
+        ),
+        (
+            format!(r#"{{"token":["{SECRET}"]}}"#),
+            "no string `token` in its JSON",
+        ),
+        (
+            format!(r#"{{"token":"{SECRET}""#),
+            "the body is not JSON (Eof error at line 1 column",
+        ),
+        (
+            format!(r#"{{"token":"{SECRET}"}} {SECRET}"#),
+            "the body is not JSON (Syntax error at line 1 column",
+        ),
+    ];
+    for (at, step) in [
+        (
+            Ask::LoginToken("acme/widget".into()),
+            "pull token with the login",
+        ),
+        (
+            Ask::StrangerToken("acme/widget".into()),
+            "pull token without a login",
+        ),
     ] {
-        let failing = at.clone();
-        let registry = Registry::start(move |ask| {
-            (*ask == failing).then(|| Reply::Answer(200, format!(r#"{{"tok":"{SECRET}"}}"#)))
-        });
-        let run = absent(&registry.url, &["acme/widget"]);
-        assert_eq!(run.code, Some(1));
-        assert!(
-            run.stderr
-                .contains("status 200 without a pull token in JSON"),
-            "{}",
-            run.stderr
-        );
+        for (body, says) in &bodies {
+            let (failing, body) = (at.clone(), body.clone());
+            let registry = Registry::start(move |ask| {
+                (*ask == failing).then(|| Reply::Answer(200, body.clone()))
+            });
+            let run = absent(&registry.url, &["acme/widget"]);
+            assert_eq!(run.code, Some(1), "{step} {says}");
+            assert!(
+                run.stderr.contains(&format!(
+                    "acme/widget: {step}: status 200 without a pull token: {says}"
+                )),
+                "{}",
+                run.stderr
+            );
+        }
+    }
+}
+
+#[test]
+fn a_blank_pull_token_is_no_evidence_of_privacy() {
+    for (at, step) in [
+        (
+            Ask::LoginToken("acme/widget".into()),
+            "pull token with the login",
+        ),
+        (
+            Ask::StrangerToken("acme/widget".into()),
+            "pull token without a login",
+        ),
+    ] {
+        for blank in ["", "  "] {
+            let failing = at.clone();
+            let registry = Registry::start(move |ask| (*ask == failing).then(|| ok_token(blank)));
+            let run = absent(&registry.url, &["acme/widget"]);
+            assert_eq!(run.code, Some(1), "{step} {blank:?}");
+            assert!(
+                run.stderr.contains(&format!(
+                    "acme/widget: {step}: status 200 with a blank pull token\n"
+                )),
+                "{}",
+                run.stderr
+            );
+            assert!(
+                !registry
+                    .asks()
+                    .iter()
+                    .any(|ask| matches!(ask, Ask::StrangerRead(..))),
+                "{step}: a stranger read on after a blank token"
+            );
+        }
     }
 }
 
@@ -586,6 +677,30 @@ fn the_login_comes_from_github_actor_and_gh_token() {
         run.stderr,
         "cm-ci: GITHUB_ACTOR is not set\ncm-ci: GH_TOKEN is not set\n"
     );
+    assert!(registry.requests().is_empty());
+
+    // A token that isn't Unicode is named as such, not as unset, and not printed.
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut garbled = SECRET.as_bytes().to_vec();
+    garbled.push(0xff);
+    let out = Command::new(env!("CARGO_BIN_EXE_cm-ci"))
+        .env("GITHUB_ACTOR", ACTOR)
+        .env("GH_TOKEN", std::ffi::OsStr::from_bytes(&garbled))
+        .args(["private-package", "--registry", &registry.url])
+        .args([
+            "--known-tag",
+            "0.4.1",
+            "--version",
+            "0.4.2",
+            "--expect",
+            "absent",
+            "acme/widget",
+        ])
+        .output()
+        .unwrap();
+    let run = seen(out);
+    assert_eq!(run.code, Some(2));
+    assert_eq!(run.stderr, "cm-ci: GH_TOKEN is not valid Unicode\n");
     assert!(registry.requests().is_empty());
 }
 

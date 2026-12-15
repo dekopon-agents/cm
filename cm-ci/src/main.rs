@@ -45,7 +45,7 @@ struct PrivatePackage {
 
 fn main() -> ExitCode {
     let Command::PrivatePackage(args) = Cli::parse().command;
-    let login = Login::from_env(|name| std::env::var(name).ok());
+    let login = Login::from_env(|name| std::env::var(name));
     let check = Check::new(
         &args.registry,
         args.packages,

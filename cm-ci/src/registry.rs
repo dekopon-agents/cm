@@ -1,11 +1,11 @@
 //! Asks a container registry, for each package, whether a release's version is unused or
 //! there, and whether a stranger can read the package.
 
+use std::env::VarError;
 use std::error::Error;
 use std::fmt;
 
 use reqwest::{Client, Response, Url, header};
-use serde::Deserialize;
 
 /// The manifest types a read accepts: OCI indexes and manifests, images and charts alike.
 const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
@@ -29,17 +29,16 @@ pub struct Login {
 
 impl Login {
     /// Reads `GITHUB_ACTOR` and `GH_TOKEN`; an empty one counts as unset.
-    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<Self, Vec<Invalid>> {
-        let read = |name| var(name).filter(|value: &String| !value.is_empty());
+    pub fn from_env(var: impl Fn(&str) -> Result<String, VarError>) -> Result<Self, Vec<Invalid>> {
+        let read = |name| match var(name) {
+            Ok(value) if !value.is_empty() => Ok(value),
+            Ok(_) | Err(VarError::NotPresent) => Err(Invalid::Unset(name)),
+            // The value itself is dropped: it can be the token.
+            Err(VarError::NotUnicode(_)) => Err(Invalid::NotUnicode(name)),
+        };
         match (read("GITHUB_ACTOR"), read("GH_TOKEN")) {
-            (Some(actor), Some(token)) => Ok(Self { actor, token }),
-            (actor, token) => Err([
-                actor.is_none().then_some(Invalid::Unset("GITHUB_ACTOR")),
-                token.is_none().then_some(Invalid::Unset("GH_TOKEN")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect()),
+            (Ok(actor), Ok(token)) => Ok(Self { actor, token }),
+            (actor, token) => Err([actor.err(), token.err()].into_iter().flatten().collect()),
         }
     }
 }
@@ -51,6 +50,7 @@ pub enum Invalid {
     Tag { flag: &'static str, value: String },
     Registry(String),
     Unset(&'static str),
+    NotUnicode(&'static str),
 }
 
 impl fmt::Display for Invalid {
@@ -68,6 +68,7 @@ impl fmt::Display for Invalid {
             ),
             Self::Registry(value) => write!(f, "--registry {value:?} is not an http or https URL"),
             Self::Unset(name) => write!(f, "{name} is not set"),
+            Self::NotUnicode(name) => write!(f, "{name} is not valid Unicode"),
         }
     }
 }
@@ -249,17 +250,16 @@ impl Check {
     }
 }
 
-#[derive(Deserialize)]
-struct PullToken {
-    token: String,
-}
-
+/// The `token` of a pull token's answer. Nothing from the body reaches a message: a decoder's
+/// own message can quote it, and the body can hold a token.
 async fn pull_token(response: Response) -> Result<String, Fault> {
-    response
-        .json::<PullToken>()
-        .await
-        .map(|body| body.token)
-        .map_err(Fault::TokenBody)
+    let body = response.bytes().await.map_err(Fault::TokenUnread)?;
+    let json: serde_json::Value = serde_json::from_slice(&body).map_err(Fault::TokenNotJson)?;
+    match json.get("token").and_then(serde_json::Value::as_str) {
+        None => Err(Fault::NoToken),
+        Some(token) if token.trim().is_empty() => Err(Fault::BlankToken),
+        Some(token) => Ok(token.to_owned()),
+    }
 }
 
 /// Where in a package's check something went wrong.
@@ -295,8 +295,14 @@ pub enum Fault {
     Status(u16),
     /// The registry never answered: never read as absent or private.
     Unreachable(reqwest::Error),
-    /// A pull token's answer was 200 without a token in it.
-    TokenBody(reqwest::Error),
+    /// A pull token's answer was 200, but its body broke off.
+    TokenUnread(reqwest::Error),
+    /// A pull token's answer was 200, but not JSON.
+    TokenNotJson(serde_json::Error),
+    /// A pull token's answer was JSON without a string `token`.
+    NoToken,
+    /// A pull token's answer had an empty or blank `token`: no evidence of anything.
+    BlankToken,
     AlreadyExists,
     Missing,
     Public,
@@ -307,13 +313,23 @@ impl fmt::Display for Fault {
         match self {
             Self::Status(status) => write!(f, "status {status}"),
             Self::Unreachable(error) => write!(f, "could not reach the registry: {}", Chain(error)),
-            Self::TokenBody(error) => {
-                write!(
-                    f,
-                    "status 200 without a pull token in JSON: {}",
-                    Chain(error)
-                )
+            Self::TokenUnread(error) => write!(
+                f,
+                "status 200, but the pull token's body broke off: {}",
+                Chain(error)
+            ),
+            // The kind and place of the fault only: serde_json's message can quote the body.
+            Self::TokenNotJson(error) => write!(
+                f,
+                "status 200 without a pull token: the body is not JSON ({:?} error at line {} column {})",
+                error.classify(),
+                error.line(),
+                error.column()
+            ),
+            Self::NoToken => {
+                f.write_str("status 200 without a pull token: no string `token` in its JSON")
             }
+            Self::BlankToken => f.write_str("status 200 with a blank pull token"),
             Self::AlreadyExists => {
                 f.write_str("status 200: already exists: cut the next patch version")
             }
@@ -419,6 +435,7 @@ mod tests {
                     .iter()
                     .find(|(k, _)| *k == name)
                     .map(|(_, v)| (*v).to_owned())
+                    .ok_or(VarError::NotPresent)
             }
         };
         let login =
@@ -437,6 +454,14 @@ mod tests {
         assert_eq!(
             Login::from_env(env(&[("GITHUB_ACTOR", "octo")])).err(),
             Some(vec![Invalid::Unset("GH_TOKEN")])
+        );
+        let not_unicode = |name: &str| match name {
+            "GH_TOKEN" => Err(VarError::NotUnicode("s3cret\u{fffd}".into())),
+            _ => Ok("octo".to_owned()),
+        };
+        assert_eq!(
+            Login::from_env(not_unicode).err(),
+            Some(vec![Invalid::NotUnicode("GH_TOKEN")])
         );
     }
 }
