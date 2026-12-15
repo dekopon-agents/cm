@@ -5,7 +5,8 @@ name: Release
 
 on:
   push:
-    tags: ["cm-*"]
+    # A digit after "cm-": cm-ci-X.Y.Z tags release cm-ci through release-cm-ci.yml instead.
+    tags: ["cm-[0-9]*"]
 
 permissions:
   contents: read

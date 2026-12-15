@@ -452,3 +452,30 @@ When any `OTEL_*` variable is present, the runner turns off prompt logging and O
 export even if tracing is disabled or misconfigured. With none set, the harness arguments
 and environment stay unchanged. Packets go to the worker on standard input. Use the final
 collector URL because cm's HTTP exporter follows no redirects.
+
+## cm-ci in a workflow
+
+`cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci
+private-package`. Pushing a `cm-ci-X.Y.Z` tag on a commit on `main`, matching
+`cm-ci/Cargo.toml`'s version, publishes static Linux builds for x86-64 and ARM64. Each comes with a
+`.sha256` file and a provenance attestation. These releases are never marked latest, so
+`releases/latest` keeps serving `cm`. A workflow on either kind of Linux runner fetches a pinned
+version, checks it and puts it on `PATH` with:
+
+```yaml
+- name: Install cm-ci
+  env:
+    CM_CI_VERSION: 0.1.0
+  run: |
+    archive="cm-ci-$CM_CI_VERSION-$(uname -m)-unknown-linux-musl"
+    base="https://github.com/dekopon-agents/cm/releases/download/cm-ci-$CM_CI_VERSION"
+    curl -fsSLO "$base/$archive.tar.gz"
+    curl -fsSLO "$base/$archive.tar.gz.sha256"
+    sha256sum -c "$archive.tar.gz.sha256"
+    tar -xzf "$archive.tar.gz"
+    echo "$PWD/$archive" >> "$GITHUB_PATH"
+- run: cm-ci --version
+```
+
+To check the provenance too, add `gh attestation verify "$archive.tar.gz" --repo
+dekopon-agents/cm` after the checksum, with `GH_TOKEN: ${{ github.token }}` in `env`.

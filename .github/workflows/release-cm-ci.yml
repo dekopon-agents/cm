@@ -1,0 +1,136 @@
+name: Release cm-ci
+
+# Pushing a cm-ci-X.Y.Z tag releases cm-ci: static Linux builds for x86-64 and ARM64, each with
+# a .sha256 file and a provenance attestation. The tag must match cm-ci/Cargo.toml's version and
+# point at a commit on main. The release is never marked latest, so releases/latest keeps serving cm.
+
+on:
+  push:
+    tags: ["cm-ci-[0-9]*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cm-ci
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    name: check the tag
+    needs: ci
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! $TAG =~ ^cm-ci-([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::tag '$TAG' is not cm-ci-<major>.<minor>.<patch>"
+            exit 1
+          fi
+          version=${BASH_REMATCH[1]}
+          declared=$(sed -n 's/^version = "\(.*\)"$/\1/p' cm-ci/Cargo.toml | head -n 1)
+          if [[ $declared != "$version" ]]; then
+            echo "::error::tag $TAG does not match cm-ci/Cargo.toml version $declared"
+            exit 1
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$TAG does not point at a commit on main"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "::notice::releasing $TAG from $GITHUB_SHA"
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: cm
+          key: ${{ hashFiles('rust-toolchain.toml') }}-${{ matrix.target }}
+      # The TLS stack's C code needs a musl C compiler.
+      - run: |
+          sudo apt-get install -y --no-install-recommends musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked -p cm-ci --target "$TARGET"
+      - name: Package and check the binary
+        run: .github/scripts/package-cm-ci.sh "$TARGET" "$VERSION"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cm-ci-${{ matrix.target }}
+          path: |
+            cm-ci-*.tar.gz
+            cm-ci-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: publish cm-ci-${{ needs.version.outputs.version }}
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: cm-ci-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="cm-ci-$VERSION"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice::$tag already has a release; uploading the assets into it"
+            gh release upload "$tag" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --latest=false --title "$tag" \
+              --notes "cm-ci $VERSION, static for x86_64 and aarch64 Linux. The README's \"cm-ci in a workflow\" fetches, checks and runs it."
+          fi
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ $latest == cm-ci-* ]]; then
+            echo "::error::$latest is marked latest; releases/latest/download must serve cm. Mark a cm release latest."
+            exit 1
+          fi
