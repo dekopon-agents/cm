@@ -19,7 +19,7 @@ use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::history::{self, Budget, Targets};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
 use super::ship::{Directs, Source};
-use super::wait::{Notices, Read};
+use super::wait::{Idle, Notices, Read};
 use super::{
     DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault, reviews,
     stamp,
@@ -85,6 +85,7 @@ pub(super) async fn run(
     let mut setups = SetupLanes::default();
     let mut history = History::open(epoch)?;
     let mut notices = Notices::default();
+    let mut idle = Idle::default();
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
     let mut clean = BTreeSet::new();
@@ -133,6 +134,7 @@ pub(super) async fn run(
         let pass = Pass {
             config: config.as_ref(),
             notices: &mut notices,
+            idle: &mut idle,
             weekly_holds: BTreeSet::new(),
             targets: &mut targets,
             interrupt: &mut interrupt,
@@ -193,6 +195,7 @@ fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
 pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
+    idle: &'a mut Idle,
     weekly_holds: BTreeSet<String>,
     targets: &'a mut Targets,
     interrupt: &'a mut Interrupt,
@@ -330,6 +333,7 @@ impl Pass<'_> {
         let mut faulted = Vec::new();
         let in_flight = if let Ok(board) = board {
             self.notices.demand(lanes);
+            self.idle(lanes, &board.cards, demand.received);
             faulted = board
                 .lanes
                 .into_iter()
@@ -389,6 +393,36 @@ impl Pass<'_> {
             &in_flight,
         )
         .await
+    }
+
+    /// Says each lane the loop starts workers for that has had nothing claimable, no start
+    /// pending and no card working for `[run] idle_minutes`, once per idle stretch.
+    fn idle(&mut self, lanes: &[types::LaneDemand], cards: &[types::CardLine], now: u64) {
+        let Ok(config) = self.config else {
+            return;
+        };
+        let working: BTreeSet<String> = cards
+            .iter()
+            .filter(|card| card.state == types::StateWord::Working)
+            .map(|card| card.lane.to_ascii_lowercase())
+            .collect();
+        let read = lanes
+            .iter()
+            .filter(|row| row.capacity_left.is_some() && config.runner.lane(&row.lane).is_some())
+            .map(|row| {
+                let busy = !row.claimable.is_empty()
+                    || row.starts_pending > 0
+                    || working.contains(&row.lane.to_ascii_lowercase());
+                (row.lane.as_str(), busy)
+            });
+        let limit = config.runner.run.idle_minutes.saturating_mul(60);
+        for (lane, seconds) in self.idle.observe(read, now, limit) {
+            tracing::info!(
+                lane,
+                "cm run: idle: {lane} nothing claimable for {}m",
+                seconds / 60
+            );
+        }
     }
 
     fn spend_held(&mut self) -> bool {
@@ -738,6 +772,9 @@ struct RunSettings {
     #[serde(deserialize_with = "read_ceiling")]
     ceiling: usize,
     spend_limit_usd: Option<f64>,
+    /// Minutes a lane the loop starts workers for may sit with nothing claimable and
+    /// nothing working before the loop says so.
+    idle_minutes: u64,
 }
 
 impl Default for RunSettings {
@@ -745,9 +782,12 @@ impl Default for RunSettings {
         Self {
             ceiling: DEFAULT_CEILING,
             spend_limit_usd: None,
+            idle_minutes: DEFAULT_IDLE_MINUTES,
         }
     }
 }
+
+const DEFAULT_IDLE_MINUTES: u64 = 60;
 
 fn read_ceiling<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
     let value = toml::Value::deserialize(deserializer)?;

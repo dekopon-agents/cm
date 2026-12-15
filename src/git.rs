@@ -741,6 +741,156 @@ pub fn registered(file: &Path, at: &str) -> Result<FileBody, Error> {
     revision(&root, &path, &commit)
 }
 
+/// A file named on the command line and not yet on `origin/main`, put there and read at the
+/// commit that did it: committed alone on main's fetched tip, pushed without force, and
+/// pushed once more on main's new tip if Git refuses the push because main moved. A file main
+/// already holds as written is read at that tip; one main holds with other bytes is refused,
+/// since a registered file is never edited. The checkout must be on `main`, holding nothing
+/// origin's main lacks. Its `main` moves only by fast-forward: to the new tip before the
+/// retry, and to the pushed commit once that lands.
+pub fn publish(file: &Path) -> Result<FileBody, Error> {
+    let (root, path) = locate(file)?;
+    on_main(&root)?;
+    let shown = file.display();
+    let meta = std::fs::symlink_metadata(file).map_err(|e| Error::io(file, e))?;
+    if !meta.is_file() {
+        return Err(Error::Input(format!("{shown} is not a regular file")));
+    }
+    let bytes = std::fs::read(file).map_err(|e| Error::io(file, e))?;
+    if std::str::from_utf8(&bytes).is_err() {
+        return Err(Error::Input(format!("{shown} is not UTF-8")));
+    }
+    let mode = match meta.permissions().mode() & 0o111 {
+        0 => "100644",
+        _ => "100755",
+    };
+    for retry in [false, true] {
+        let tip = main_tip(&root)?;
+        if !literal(
+            &root,
+            &["ls-tree", "--full-tree", tip.as_str(), "--", &path],
+        )?
+        .is_empty()
+        {
+            let held = revision(&root, &path, &tip)?;
+            return match held.hash == sha256(&bytes) {
+                true => Ok(held),
+                false => Err(Error::Input(format!(
+                    "origin's main {tip} already holds {path} with other content, and a registered file is never edited: register it as main has it (--at {tip}), or write the change as a new file"
+                ))),
+            };
+        }
+        let local = head(&root)?;
+        if !ancestor(&root, &local, &tip)? {
+            return Err(Error::Input(format!(
+                "this checkout's main {local} holds commits origin's main {tip} lacks: push or drop them, then register"
+            )));
+        }
+        if retry {
+            fast_forward(&root, &tip)?;
+        }
+        let blob = blob(&root, &bytes)?;
+        let entry = format!("{mode},{blob},{path}");
+        let commit = one_file(&root, &tip, &path, &entry)?;
+        match push_main(&root, &commit) {
+            Ok(Pushed::Landed) => {
+                follow(&root, &entry, &commit);
+                return revision(&root, &path, &commit);
+            }
+            Ok(Pushed::Moved) => {}
+            Err(error) => {
+                return Err(Error::Input(format!(
+                    "{error}\nthe push of {commit}, which adds {path} alone, may have landed: if origin's main holds it, register it with --at {commit}"
+                )));
+            }
+        }
+    }
+    Err(Error::Input(format!(
+        "origin's main moved during both pushes of {path}: nothing was registered; run it again"
+    )))
+}
+
+/// The checkout's `main` fast-forwards to `to`. A file Git ignores is not in Git, so it is
+/// kept, and the merge refused, rather than overwritten by one the commits add.
+fn fast_forward(root: &Path, to: &Oid) -> Result<String, Error> {
+    let args = ["merge", "--quiet", "--ff-only", "--no-overwrite-ignore"];
+    git(root, &[&args[..], &[to.as_str()]].concat())
+}
+
+/// `bytes` written as a blob, as they are: the bytes that were read and checked, not the
+/// file again, and with no `.gitattributes` filter.
+fn blob(root: &Path, bytes: &[u8]) -> Result<String, Error> {
+    let args = ["hash-object", "-w", "--no-filters", "--stdin"];
+    let out = command(root)?.args(args).start(
+        &shown(root, &args),
+        Mode::Run {
+            class: Class::Local,
+            shorter: None,
+            stdin: Some(bytes),
+        },
+    )?;
+    checked_text(root, &args, out)
+}
+
+/// The checkout at `root` has `main` checked out.
+fn on_main(root: &Path) -> Result<(), Error> {
+    let args = ["symbolic-ref", "--quiet", "HEAD"];
+    let out = run(root, &args)?;
+    let on = String::from_utf8_lossy(&out.stdout);
+    match (out.status.code(), on.trim_end()) {
+        (Some(0), "refs/heads/main") => Ok(()),
+        (Some(0), other) => Err(Error::Input(format!(
+            "{} has {} checked out, not main: register a new file from main",
+            root.display(),
+            other.strip_prefix("refs/heads/").unwrap_or(other)
+        ))),
+        (Some(1), _) => Err(Error::Input(format!(
+            "{} has a detached HEAD, not main: register a new file from main",
+            root.display()
+        ))),
+        _ => Err(failed(root, &args, stderr(&out))),
+    }
+}
+
+/// A commit on `tip` that adds `entry` (`<mode>,<blob>,<path>`) and changes nothing else,
+/// built in an index of its own, so neither the checkout's index nor its `main` moves.
+fn one_file(root: &Path, tip: &Oid, path: &str, entry: &str) -> Result<Oid, Error> {
+    let scratch = tempfile::Builder::new()
+        .prefix("cm-publish-")
+        .tempdir()
+        .map_err(|e| Error::io(&std::env::temp_dir(), e))?;
+    let index = scratch.path().join("index");
+    let indexed = |args: &[&str]| -> Result<String, Error> {
+        let out = base_command(root)
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .start(&shown(root, args), Mode::run(Class::Local))?;
+        checked_text(root, args, out)
+    };
+    indexed(&["read-tree", tip.as_str()])?;
+    indexed(&["update-index", "--add", "--cacheinfo", entry])?;
+    let tree = indexed(&["write-tree"])?;
+    let message = format!("Add {path}");
+    let made = git(
+        root,
+        &["commit-tree", &tree, "-p", tip.as_str(), "-m", &message],
+    )?;
+    Oid::parse(&made).map_err(|why| failed(root, &["commit-tree"], why))
+}
+
+/// The checkout's `main` fast-forwards to `commit`, which origin's main now holds, with the
+/// file staged as committed so Git does not refuse to overwrite it. The registration stands
+/// on origin's main either way, so a failure here is said and not returned.
+fn follow(root: &Path, entry: &str, commit: &Oid) {
+    let followed = git(root, &["update-index", "--add", "--cacheinfo", entry])
+        .and_then(|_| fast_forward(root, commit));
+    if let Err(error) = followed {
+        eprintln!(
+            "cm: origin's main holds {commit}, but this checkout's main did not follow it: {error}"
+        );
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use std::os::unix::process::ExitStatusExt;

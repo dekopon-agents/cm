@@ -9,6 +9,8 @@ mod cleanup;
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
+#[path = "run_loop/idle.rs"]
+mod idle;
 #[path = "run_loop/logging.rs"]
 mod logging;
 #[path = "run_loop/merge.rs"]

@@ -85,6 +85,9 @@ pub struct RunArgs {
     ///
     /// Set `spend_limit_usd` under `[run]` to hold all starts at that amount until `cm spend reset`.
     ///
+    /// Set `idle_minutes` under `[run]` (default: 60) for how long a lane may have nothing
+    /// claimable and nothing working before the loop says `cm run: idle: <lane>` once.
+    ///
     /// Set logs under [lanes.ship] and supply [repositories], a ship checkout or both.
     ///
     /// To land a repository's reviewed cards as one commit on main instead of through a merge
