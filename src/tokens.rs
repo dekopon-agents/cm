@@ -184,6 +184,22 @@ pub fn folder(epoch: &Id) -> Result<PathBuf, Error> {
     Ok(root()?.join(epoch.as_str()))
 }
 
+/// Every epoch whose folder holds a `read` token, by name.
+pub fn readable() -> Result<Vec<Id>, Error> {
+    let root = root()?;
+    let mut epochs = Vec::new();
+    for entry in std::fs::read_dir(&root).map_err(|e| Error::io(&root, e))? {
+        let entry = entry.map_err(|e| Error::io(&root, e))?;
+        if let Some(Ok(epoch)) = entry.file_name().to_str().map(str::parse::<Id>)
+            && entry.path().join("read.jwt").is_file()
+        {
+            epochs.push(epoch);
+        }
+    }
+    epochs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    Ok(epochs)
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

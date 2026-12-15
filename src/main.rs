@@ -10,6 +10,7 @@
 )]
 
 mod api;
+mod board;
 mod config;
 mod error;
 mod git;
@@ -202,7 +203,12 @@ Example settings.toml prices in USD per million tokens
     #[command(hide = true)]
     ShipWorker(run::ShipWorker),
     /// Every live card, the lanes, the costs (read token).
-    Board,
+    Board {
+        /// Serve a page showing every epoch that has a read token, on this machine only,
+        /// and print its address. The page refreshes itself. Stop it with Ctrl-C.
+        #[arg(long)]
+        web: bool,
+    },
     /// A claim's packet, as its worker was handed it (read token; or work with --lane and --claim).
     Packet {
         #[arg(long)]
@@ -620,7 +626,8 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Copy => plan::copy(&ctx).await,
         Command::Run(args) => run::run(&ctx, args).await,
         Command::ShipWorker(worker) => worker.run(&ctx).await,
-        Command::Board => plan::board(&ctx).await,
+        Command::Board { web: false } => plan::board(&ctx).await,
+        Command::Board { web: true } => board::serve::serve(&ctx).await,
         Command::Packet {
             card,
             generation,
