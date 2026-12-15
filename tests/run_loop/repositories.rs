@@ -117,6 +117,12 @@ esac > .cm/result.json
                 let card = body["card"].as_str().unwrap();
                 return (200, replies[card].to_string());
             }
+            // A review judging a commit reads its card: these judge direct work.
+            if let Some(card) = req.path.strip_prefix("/v1/epochs/demo/cards/") {
+                let commit = &replies[card]["judges"]["commit"];
+                let read = json!({"kind": "commit", "commit": commit});
+                return (200, review_view(card, read).to_string());
+            }
             if let Some(claim) = req.path.strip_suffix("/result") {
                 let card = claim
                     .rsplit('/')
@@ -194,6 +200,123 @@ esac > .cm/result.json
                 assert_eq!(result["revision"]["commit"], *commit);
             }
         }
+    }
+}
+
+/// A review card's view, reading a bug card's result.
+pub(super) fn reviews_result(card: &str, result: &str) -> Value {
+    review_view(
+        card,
+        json!({"kind":"result","result":result,"set":"0".repeat(64)}),
+    )
+}
+
+/// A review card's view, reading `read`.
+fn review_view(card: &str, read: Value) -> Value {
+    json!({
+        "detail":{"counters":{"asks":0,"attempts":0,"replaced":0,"rounds":0},
+            "edits":0,"generation":1,"notes":[],"submissions":0,
+            "role":{"kind":"after","gate":"review","stage":1,"submission":1,"pin":1,"moves":0,
+                "read":read},
+            "seat":{"band":"gate","position":1},"standing":{"kind":"planned"}},
+        "line":{"card":card,"lane":"build","stale":[],"state":"planned","waits_on":[]},
+        "history":[],"lineage":"l-1"
+    })
+}
+
+#[test]
+fn a_replace_is_reviewed_from_the_ledger_and_a_resume_from_the_cards_repository() {
+    let rig = Rig::new();
+    let x = repository(&rig.path("x"), &[("source", "in x\n")]);
+    let ledger = repository(&rig.path("ledger"), &[("cards/old.md", "old\n")]);
+    let resumed = commit(&x, &[("source", "fixed\n")], "fix x");
+    let replaced = commit(&ledger, &[("cards/new.md", "new\n")], "the successor");
+    let x_origin = rig.path("x/origin.git");
+    let ledger_origin = rig.path("ledger/origin.git");
+    let absent = Command::new("git")
+        .current_dir(&x_origin)
+        .args(["cat-file", "-e", &replaced])
+        .status()
+        .unwrap();
+    assert!(!absent.success(), "{replaced} is in the card's repository");
+    rig.settings(&format!(
+        "ledger = 'A/Ledger'\n{}{}\n[repositories]\n\"a/x\" = {x_origin:?}\n\"a/ledger\" = {ledger_origin:?}",
+        default_harnesses(),
+        rig.lane_settings("build", "")
+    ));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+set -e
+cat > packet-seen
+printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
+"#,
+    );
+    // Both review a bug card on a card whose repository is a/x.
+    let cases = [
+        ("x~bug~1~review~1", "replace", ledger_origin, replaced),
+        ("y~bug~1~review~1", "resume", x_origin, resumed),
+    ];
+    let cards = cases.each_ref().map(|(card, ..)| *card);
+    let state = rig.basic(vec![lane("build", &cards, cards.len() as u32, 0)]);
+    let trees = rig.path("trees/build");
+    let served = cases
+        .each_ref()
+        .map(|(card, result, _, commit)| (*card, *result, commit.clone()));
+    let api = StandIn::start(move |req, _| {
+        for (card, result, commit) in &served {
+            let (card, result) = (*card, *result);
+            if req.path.ends_with("/claims") && req.json()["card"] == card {
+                let target = target(card, "a/x");
+                return (
+                    200,
+                    reply(card, "review", Some(target), Some(commit)).to_string(),
+                );
+            }
+            if req.path == format!("/v1/epochs/demo/cards/{card}") {
+                return (200, reviews_result(card, result).to_string());
+            }
+            if req.path.ends_with(&format!("/claim-{card}/result")) {
+                let receipt = json!({"kind": "judged", "card": card, "verdict": "accept"});
+                return (
+                    200,
+                    json!({"repeated": false, "receipt": receipt, "opened": []}).to_string(),
+                );
+            }
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    let results = calls(&api, "/result", cases.len());
+    runner.stop();
+    assert!(requests(&api, "/release").is_empty());
+    let claims = requests(&api, "/claims");
+    for (card, _, origin, commit) in &cases {
+        let claim = claims
+            .iter()
+            .find(|req| req.json()["card"] == *card)
+            .unwrap()
+            .json();
+        let clone = clone_path(&trees, &claim);
+        assert_eq!(
+            sh(&clone, &["remote", "get-url", "origin"]),
+            origin.to_str().unwrap(),
+            "{card}"
+        );
+        assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), *commit, "{card}");
+        assert_eq!(
+            fs::read_to_string(clone.join("packet-seen"))
+                .unwrap()
+                .trim(),
+            "review"
+        );
+        let result = results
+            .iter()
+            .find(|req| req.path.ends_with(&format!("/claim-{card}/result")))
+            .unwrap()
+            .json();
+        assert_eq!(result["verdict"], "accept", "{card}");
     }
 }
 

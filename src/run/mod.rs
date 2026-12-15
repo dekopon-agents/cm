@@ -273,9 +273,15 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             starts(ctx, lanes, Some(events), demand_time, |id| {
                 setups.as_ref()?.stopped(id)
             })?;
-            if let Err((_, error)) = faults(ctx, epoch, lanes, events, now, &mut faulted, |id| {
-                setups.as_ref().is_some_and(|s| s.failed(id))
-            })
+            if let Err((_, error)) = faults(
+                ctx,
+                epoch,
+                lanes,
+                events,
+                now,
+                &mut faulted,
+                setups.as_ref(),
+            )
             .await
             {
                 fail("faults", error);
@@ -519,7 +525,9 @@ fn newly_filed_bug(written: &types::Written) -> Option<&str> {
 /// Duty 3, from the events alone: after the lane's newest fault, its starts newest first. A
 /// start whose launch made a claim ends the walk; one under ten minutes old neither counts
 /// nor ends it. Three counted pause the lane with a fault, so the three the last fault
-/// answered, and starts still inside their ten minutes, never file another.
+/// answered, and starts still inside their ten minutes, never file another. A start since
+/// that fault whose claim's commit is not in its origin pauses the lane at once: the claim
+/// was given back, and another start would fetch the same commit from the same origin.
 async fn faults(
     ctx: &Ctx,
     epoch: &Id,
@@ -527,8 +535,9 @@ async fn faults(
     events: &[types::Logged],
     now: u64,
     faulted: &mut Vec<LaneFault>,
-    setup_failed: impl Fn(&str) -> bool,
+    setups: Option<&setup::History>,
 ) -> FilingResult {
+    let setup_failed = |launch: &str| setups.is_some_and(|s| s.failed(launch));
     let claimed: Vec<&str> = events
         .iter()
         .filter_map(|e| match &e.event {
@@ -542,6 +551,19 @@ async fn faults(
             continue;
         }
         let after = &events[last_fault(events, lane).map_or(0, |(index, _)| index + 1)..];
+        let absent = started_on(after, lane)
+            .rev()
+            .find_map(|e| setups?.not_in_origin(e.launch.as_deref()?));
+        if let Some((commit, origin)) = absent {
+            faulted.push(LaneFault {
+                status: FaultStatus::Unfiled,
+                lane: lane.clone(),
+                reason: format!(
+                    "a claim on {lane} checks out {commit}, which {origin} does not hold, so its worktree cannot be set up"
+                ),
+            });
+            continue;
+        }
         let unclaimed = started_on(after, lane)
             .rev()
             .take_while(|e| {
@@ -549,7 +571,7 @@ async fn faults(
                 !claimed.iter().any(|c| same(c, launch))
             })
             .filter(|e| {
-                now.saturating_sub(e.at) >= CLAIM && !e.launch.as_deref().is_some_and(&setup_failed)
+                now.saturating_sub(e.at) >= CLAIM && !e.launch.as_deref().is_some_and(setup_failed)
             })
             .count();
         if unclaimed < DEAD {

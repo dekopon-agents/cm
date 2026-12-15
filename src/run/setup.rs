@@ -428,12 +428,21 @@ impl History {
         )
     }
 
+    /// The commit a launch's claim could not fetch, and the origin that lacks it.
+    pub(super) fn not_in_origin(&self, launch: &str) -> Option<(&str, &str)> {
+        match self.outcomes.get(&launch.to_ascii_lowercase())? {
+            (_, Outcome::NotInOrigin { commit, origin }) => Some((commit, origin)),
+            _ => None,
+        }
+    }
+
     pub(super) fn stopped(&self, launch: &str) -> Option<(SystemTime, Stage)> {
         match self.outcomes.get(&launch.to_ascii_lowercase())? {
             (at, Outcome::Failed { stage, .. }) => Some((*at, *stage)),
-            (at, Outcome::Unlisted { .. } | Outcome::RetryBase { .. }) => {
-                Some((*at, Stage::AfterClaim))
-            }
+            (
+                at,
+                Outcome::Unlisted { .. } | Outcome::RetryBase { .. } | Outcome::NotInOrigin { .. },
+            ) => Some((*at, Stage::AfterClaim)),
             (at, Outcome::Unclaimed) => Some((*at, Stage::BeforeClaim)),
             (_, Outcome::Ready) => None,
         }
@@ -455,8 +464,12 @@ impl History {
         for (at, Start { lane, launch, .. }, outcome) in observed {
             let key = lane.to_ascii_lowercase();
             match outcome {
-                // Learning a repository is an expected retry and leaves backoff alone.
-                Outcome::Unclaimed | Outcome::Unlisted { .. } | Outcome::RetryBase { .. } => {
+                // Learning a repository is an expected retry and leaves backoff alone. A
+                // commit origin lacks pauses the lane with a fault instead.
+                Outcome::Unclaimed
+                | Outcome::Unlisted { .. }
+                | Outcome::RetryBase { .. }
+                | Outcome::NotInOrigin { .. } => {
                     continue;
                 }
                 Outcome::Ready => {

@@ -353,7 +353,7 @@ impl Pass<'_> {
                 &events.entries,
                 demand.received,
                 &mut faulted,
-                |id| self.history.failed(id),
+                Some(&*self.history),
             )
             .await
             {
@@ -762,6 +762,9 @@ struct Settings {
     #[serde(default)]
     push_through: Vec<toml::Value>,
     repositories: Option<BTreeMap<String, toml::Value>>,
+    /// The `[repositories]` entry holding the card files. A review of a bug card's
+    /// `replace` is cloned from it, since the replace's commit holds the successor's file.
+    ledger: Option<String>,
     #[serde(skip)]
     malformed_ceilings: BTreeMap<String, Vec<String>>,
 }
@@ -813,7 +816,12 @@ impl Settings {
 
     fn repository_origins(&self) -> Result<Option<BTreeMap<String, String>>, Error> {
         let Some(entries) = &self.repositories else {
-            return Ok(None);
+            return match &self.ledger {
+                Some(ledger) => Err(Error::Input(format!(
+                    "ledger {ledger:?} has no [repositories] entry"
+                ))),
+                None => Ok(None),
+            };
         };
         let mut origins = BTreeMap::new();
         let mut seen = BTreeMap::new();
@@ -836,6 +844,11 @@ impl Settings {
                     "repositories entry {repository:?}: origin must be an absolute path or a network address"
                 )),
             }
+        }
+        if let Some(ledger) = &self.ledger
+            && !seen.contains_key(&ledger.to_ascii_lowercase())
+        {
+            problems.push(format!("ledger {ledger:?} has no [repositories] entry"));
         }
         // The worker receives the entire map and its fallback in its process arguments.
         for (lane, settings) in &self.lanes {
@@ -1532,6 +1545,7 @@ pub(crate) fn manual(
         }
         Ok(Some(url.to_owned()))
     };
+    let ledger = runner.as_ref().and_then(|s| s.ledger.clone());
     let (dir, origin) = match checkout {
         Checkout::Existing(dir) => (Ok(dir), Ok(None)),
         Checkout::Missing(dir) => (Ok(dir), fallback()),
@@ -1567,6 +1581,7 @@ pub(crate) fn manual(
                             fallback,
                             repositories,
                             base_repository: None,
+                            ledger,
                         }))
                     }
                     (Some(origin), None) => Some(WorkerClone::BeforeClaim(origin)),
@@ -1577,6 +1592,7 @@ pub(crate) fn manual(
                         )?,
                         repositories,
                         base_repository: None,
+                        ledger,
                     })),
                     (None, None) => None,
                 },
@@ -1634,6 +1650,7 @@ impl Ready<'_> {
 struct Model<'a> {
     origin: &'a str,
     repositories: Option<&'a BTreeMap<String, String>>,
+    ledger: Option<&'a str>,
     worktrees: &'a Path,
     attempt_roots: BTreeSet<&'a Path>,
     logs: &'a Path,
@@ -1668,6 +1685,7 @@ impl<'a> Model<'a> {
             (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile)) => Ok(Self {
                 origin,
                 repositories,
+                ledger: settings.ledger.as_deref(),
                 worktrees,
                 attempt_roots: settings
                     .lanes
@@ -1762,6 +1780,7 @@ impl<'a> Model<'a> {
                     fallback: self.origin.to_owned(),
                     repositories: repositories.clone(),
                     base_repository: history.base_repository(card).map(str::to_owned),
+                    ledger: self.ledger.map(str::to_owned),
                 };
                 let arg = serde_json::to_string(&origins).map_err(|e| {
                     Error::Input(format!("could not pass clone origins to cm work: {e}"))
@@ -2096,6 +2115,34 @@ mod tests {
         assert_eq!(directs.wait_minutes, DIRECT_WAIT_MINUTES);
         let named: Vec<_> = directs.repositories.into_iter().collect();
         assert_eq!(named, [("o/trail".to_owned(), vec!["cm API".to_owned()])]);
+    }
+
+    #[test]
+    fn a_ledger_names_a_repositories_entry() {
+        let named = |text: &str| {
+            let Ok(settings) = parse_settings(text.to_owned()) else {
+                panic!("the settings do not read: {text}");
+            };
+            settings
+                .repository_origins()
+                .map_err(|error| error.to_string())
+        };
+        let mapped = named("ledger = 'O/Trail'\n[repositories]\n'o/trail' = '/trail.git'\n");
+        assert!(matches!(mapped, Ok(Some(origins)) if origins.contains_key("o/trail")));
+        let Err(said) = named(
+            "ledger = 'o/missing'\n[repositories]\n'o/trail' = '/trail.git'\n'o/x' = 'relative'\n",
+        ) else {
+            panic!("a ledger with no entry reads");
+        };
+        assert!(
+            said.contains("ledger \"o/missing\" has no [repositories] entry"),
+            "{said}"
+        );
+        assert!(said.contains("repositories entry \"o/x\""), "{said}");
+        let Err(said) = named("ledger = 'o/trail'\n") else {
+            panic!("a ledger without [repositories] reads");
+        };
+        assert!(said.contains("has no [repositories] entry"), "{said}");
     }
 
     #[test]
