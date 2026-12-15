@@ -82,7 +82,9 @@ Add `--reload-from <checkout>` to give the loop its own clean, trusted checkout 
 The loop and its workers run from copies under `target/cm-loop`. After each pass the loop
 fetches `origin/main`. If the fetched commit is a strict descendant of the running build,
 the loop fast-forwards the checkout, runs `cargo build --release --locked` and checks the
-release's reported commit. It then replaces itself with a copy of that release using the
+release's reported commit. It runs the release's `cm api check`, which compares the API
+document the release was built from with the live API's `/openapi.json` and refuses a
+release that cannot read every answer the API can send. It then replaces itself with a copy of that release using the
 same arguments. Running workers finish on their original version.
 
 The loop needs Git, Cargo and a build whose `cm --version` shows a commit. A failed

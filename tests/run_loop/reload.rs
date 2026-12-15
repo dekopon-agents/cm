@@ -47,6 +47,9 @@ if [ "\$1" = "--version" ]; then
     echo 'cm next (commit $tip)'
     exit 0
 fi
+if [ "\$1" = "api" ]; then
+    exec "\$TEST_CM" "\$@"
+fi
 printf '%s\n' '$tip' "\$\$" "\$0" "\$@" > "\$HOME/reloaded"
 exec "\$TEST_CM" "\$@"
 SCRIPT
@@ -104,6 +107,52 @@ fn a_failed_build_retries_the_same_tip_and_execs_a_copy_with_the_original_argume
             CHECKOUT,
         ]
     );
+}
+
+#[test]
+fn a_client_the_live_api_refuses_is_kept_out_until_the_api_moves() {
+    let rig = Rig::new();
+    let upstream = checkout(&rig);
+    // The deployed API leaves out a property this cm requires, as cm-api 0.2.6 did for a
+    // client that required `claim`.
+    let mut deployed: Value = serde_json::from_str(DOCUMENT).unwrap();
+    let view = &mut deployed["components"]["schemas"]["StateView_ClaimView"];
+    view["properties"].as_object_mut().unwrap().remove("launch");
+    view["required"] = json!(["kind", "generation", "cut"]);
+    let moved = rig.path("home/api-moved");
+    let stand_in = rig.basic(vec![]);
+    let flag = moved.clone();
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/openapi.json" if !flag.exists() => (200, deployed.to_string()),
+        _ => stand_in.answer(req),
+    });
+    let runner = start(&rig, &api, "1", BUILD);
+    let pid = runner.0.as_ref().unwrap().id();
+    calls(&api, "/health", 2);
+    let tip = advance(&upstream);
+    let builds = || fs::read_to_string(rig.path("home/builds")).unwrap_or_default();
+    until(|| (builds().lines().count() >= 3).then_some(()));
+    assert!(!rig.path("home/reloaded").exists());
+    let ps = Command::new("ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .unwrap();
+    assert!(text(&ps).0.contains("cm-loop/a/cm"), "{:?}", text(&ps));
+    fs::write(&moved, "").unwrap();
+    until(|| rig.path("home/reloaded").exists().then_some(()));
+    calls(&api, "/health", requests(&api, "/health").len() + 1);
+    let (_, log) = text(&runner.stop());
+    assert_eq!(log.matches("reload failed").count(), 1, "{log}");
+    logging::has(
+        &log,
+        &[
+            "reload failed",
+            "cm api check",
+            "StateView_ClaimView: this cm requires `launch`",
+            "Keeping this version",
+        ],
+    );
+    assert!(log.contains(&format!("reloading at commit {tip}")), "{log}");
 }
 
 #[test]
@@ -230,8 +279,11 @@ fn a_stale_artifact_and_a_failed_exec_leave_the_active_copy_usable() {
             tip=$(git rev-parse HEAD)
             cat > target/release/cm <<SCRIPT
 #!/bin/sh
-echo 'cm next (commit $tip)'
-rm "\$0"
+if [ "\$1" = "--version" ]; then
+    echo 'cm next (commit $tip)'
+else
+    rm "\$0"
+fi
 SCRIPT
             chmod +x target/release/cm
         fi

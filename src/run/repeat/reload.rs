@@ -285,6 +285,23 @@ fn install(checkout: &Path, next: &Path, tip: &Oid) -> Result<(), Error> {
             ),
         });
     }
+    // A client that cannot read what the API it calls sends stops every card it reaches.
+    // Keep this version until the API or the client moves.
+    let check = Spec::new(next)
+        .args(["api", "check"])
+        .start("cm api check", Mode::run(Class::Probe))?;
+    if !check.status.success() {
+        let stderr = git::stderr(&check);
+        let reason = stderr.lines().last().unwrap_or_default();
+        return Err(Error::Tool {
+            command: "cm api check".to_owned(),
+            why: format!(
+                "{} ({})",
+                reason.strip_prefix("cm: ").unwrap_or(reason),
+                check.status
+            ),
+        });
+    }
     Ok(())
 }
 
