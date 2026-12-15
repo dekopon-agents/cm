@@ -2813,7 +2813,7 @@ fn a_lapsed_lease_starts_the_stall_clock_at_its_end() {
         let w = world();
         let mut api = Api::plain(json!({"lanes": [lane("build", &["held"], Some(1), 0, 0)]}));
         let mut held = view("held", "build", work_role(&[]), &[], 1);
-        held["detail"]["standing"] = json!({"kind": "working", "claim": "claim-1", "generation": 1, "cut": false,
+        held["detail"]["standing"] = json!({"kind": "working", "generation": 1, "cut": false,
             "launch": "l1", "lease_until": now() - lease_ago});
         api.histories.push(("held".to_owned(), held));
         api.events = vec![claim(1, OLD + 60, "l1", "held")];
@@ -2847,7 +2847,7 @@ fn a_refused_stall_does_not_stop_the_next() {
 /// A card held under a lease that ended `ago` seconds back, on `build`.
 fn lapsed(card: &str, ago: u64) -> Value {
     let mut held = view(card, "build", work_role(&[]), &[], 1);
-    held["detail"]["standing"] = json!({"kind": "working", "claim": "claim-1", "generation": 1, "cut": false,
+    held["detail"]["standing"] = json!({"kind": "working", "generation": 1, "cut": false,
         "launch": "l1", "lease_until": now() - ago});
     held
 }

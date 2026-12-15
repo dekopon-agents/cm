@@ -5176,7 +5176,7 @@ fn card_view(generation: u64, submissions: u32) -> serde_json::Value {
         "role": {"commits": [], "file": {"hash": "00", "reference": "cmrn:demo:card/card-1@0123456789abcdef0123456789abcdef01234567"},
             "kind": "work", "moves": 0, "pin": 1, "relies_on": []},
         "seat": {"band": "work", "position": 1},
-        "standing": {"cut": false, "generation": generation, "kind": "working", "claim": "claim-1", "launch": "launch-1",
+        "standing": {"cut": false, "generation": generation, "kind": "working", "launch": "launch-1",
             "lease_until": 4_000_000_000u64, "named": "card-1"},
         "submissions": submissions},
         "history": [],

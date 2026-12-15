@@ -30,12 +30,10 @@ pub enum Scope {
     Work,
     Run,
     Admin,
-    Adjudicate,
 }
 
-/// What a token speaks for: `work` is bound to an epoch and a lane, `run` and `adjudicate`
-/// to an epoch (the API reads the latter as `adjudicate:<epoch>`), the other three to
-/// neither.
+/// What a token speaks for: `work` is bound to an epoch and a lane, `run` to an epoch,
+/// the other three to neither.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Grant {
     Read,
@@ -43,7 +41,6 @@ pub enum Grant {
     Work { epoch: Id, lane: Id },
     Run { epoch: Id },
     Admin,
-    Adjudicate { epoch: Id },
 }
 
 impl Grant {
@@ -55,10 +52,7 @@ impl Grant {
                 lane,
             }),
             (Scope::Work, None) => Err(Error::Input("a work token needs --lane".to_owned())),
-            (
-                Scope::Read | Scope::Plan | Scope::Run | Scope::Admin | Scope::Adjudicate,
-                Some(_),
-            ) => Err(Error::Input(
+            (Scope::Read | Scope::Plan | Scope::Run | Scope::Admin, Some(_)) => Err(Error::Input(
                 "only a work token is bound to a lane".to_owned(),
             )),
             (Scope::Read, None) => Ok(Self::Read),
@@ -67,9 +61,6 @@ impl Grant {
                 epoch: epoch.clone(),
             }),
             (Scope::Admin, None) => Ok(Self::Admin),
-            (Scope::Adjudicate, None) => Ok(Self::Adjudicate {
-                epoch: epoch.clone(),
-            }),
         }
     }
 
@@ -81,7 +72,6 @@ impl Grant {
             Self::Work { lane, .. } => lane.as_str(),
             Self::Run { .. } => "run",
             Self::Admin => "admin",
-            Self::Adjudicate { .. } => "adjudicate",
         }
     }
 }
@@ -107,7 +97,6 @@ impl Claims {
             Grant::Work { epoch, lane } => (Scope::Work, Some(epoch), Some(lane)),
             Grant::Run { epoch } => (Scope::Run, Some(epoch), None),
             Grant::Admin => (Scope::Admin, None, None),
-            Grant::Adjudicate { epoch } => (Scope::Adjudicate, Some(epoch), None),
         };
         Self {
             scope,
@@ -134,10 +123,7 @@ impl Claims {
             (Scope::Read, None, None) => Ok(Grant::Read),
             (Scope::Plan, None, None) => Ok(Grant::Plan),
             (Scope::Admin, None, None) => Ok(Grant::Admin),
-            (Scope::Adjudicate, _, None) => Ok(Grant::Adjudicate {
-                epoch: id(&self.epoch, "epoch")?,
-            }),
-            (Scope::Read | Scope::Plan | Scope::Run | Scope::Admin | Scope::Adjudicate, _, _) => {
+            (Scope::Read | Scope::Plan | Scope::Run | Scope::Admin, _, _) => {
                 Err("a claim its scope does not take".to_owned())
             }
         }
@@ -461,15 +447,11 @@ mod tests {
         let run = Grant::Run {
             epoch: "demo".parse().unwrap(),
         };
-        let adjudicate = Grant::Adjudicate {
-            epoch: "demo".parse().unwrap(),
-        };
         for (grant, keys) in [
             (Grant::Plan, &["exp", "scope", "sub"][..]),
             (Grant::Read, &["exp", "scope", "sub"][..]),
             (Grant::Admin, &["exp", "scope", "sub"][..]),
             (run, &["epoch", "exp", "scope", "sub"][..]),
-            (adjudicate, &["epoch", "exp", "scope", "sub"][..]),
         ] {
             let token = sign(&key(1), &Claims::new(&grant, "tester", 10)).unwrap();
             let body = token.split('.').nth(1).unwrap();

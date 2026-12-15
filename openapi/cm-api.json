@@ -1927,211 +1927,6 @@
         "title": "Health",
         "type": "object"
       },
-      "HoldView": {
-        "anyOf": [
-          {
-            "$ref": "#/components/schemas/HoldView_LeasedHold"
-          },
-          {
-            "$ref": "#/components/schemas/HoldView_SubmittedHold"
-          },
-          {
-            "$ref": "#/components/schemas/HoldView_PausedHold"
-          },
-          {
-            "$ref": "#/components/schemas/HoldView_WaitsHold"
-          },
-          {
-            "$ref": "#/components/schemas/HoldView_CappedHold"
-          },
-          {
-            "$ref": "#/components/schemas/HoldView_PreflightHold"
-          },
-          {
-            "$ref": "#/components/schemas/HoldView_LastAttemptHold"
-          },
-          {
-            "$ref": "#/components/schemas/HoldView_FullHold"
-          }
-        ],
-        "description": "What keeps a card from the next claim on its lane, in the order the claim checks.",
-        "discriminator": {
-          "mapping": {
-            "capped": "#/components/schemas/HoldView_CappedHold",
-            "full": "#/components/schemas/HoldView_FullHold",
-            "last_attempt": "#/components/schemas/HoldView_LastAttemptHold",
-            "leased": "#/components/schemas/HoldView_LeasedHold",
-            "paused": "#/components/schemas/HoldView_PausedHold",
-            "preflight": "#/components/schemas/HoldView_PreflightHold",
-            "submitted": "#/components/schemas/HoldView_SubmittedHold",
-            "waits": "#/components/schemas/HoldView_WaitsHold"
-          },
-          "propertyName": "kind"
-        },
-        "type": "object"
-      },
-      "HoldView_CappedHold": {
-        "additionalProperties": false,
-        "description": "The first of its counters at its cap.",
-        "properties": {
-          "counter": {
-            "$ref": "#/components/schemas/CounterWord"
-          },
-          "kind": {
-            "enum": [
-              "capped"
-            ],
-            "example": "capped",
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind",
-          "counter"
-        ],
-        "title": "HoldView_CappedHold",
-        "type": "object"
-      },
-      "HoldView_FullHold": {
-        "additionalProperties": false,
-        "description": "Nothing of its own, but its lane is at capacity: a claim is refused until a lease\nends.",
-        "properties": {
-          "kind": {
-            "enum": [
-              "full"
-            ],
-            "example": "full",
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind"
-        ],
-        "title": "HoldView_FullHold",
-        "type": "object"
-      },
-      "HoldView_LastAttemptHold": {
-        "additionalProperties": false,
-        "description": "Its lapsed claim is one attempt short of the cap: a claim counts the attempt, files\na cap bug card on it and takes the next card.",
-        "properties": {
-          "kind": {
-            "enum": [
-              "last_attempt"
-            ],
-            "example": "last_attempt",
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind"
-        ],
-        "title": "HoldView_LastAttemptHold",
-        "type": "object"
-      },
-      "HoldView_LeasedHold": {
-        "additionalProperties": false,
-        "description": "A claim holds it, and its lease has not lapsed.",
-        "properties": {
-          "kind": {
-            "enum": [
-              "leased"
-            ],
-            "example": "leased",
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind"
-        ],
-        "title": "HoldView_LeasedHold",
-        "type": "object"
-      },
-      "HoldView_PausedHold": {
-        "additionalProperties": false,
-        "description": "The live bug cards filed on its lane, which pause the lane.",
-        "properties": {
-          "bugs": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "kind": {
-            "enum": [
-              "paused"
-            ],
-            "example": "paused",
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind",
-          "bugs"
-        ],
-        "title": "HoldView_PausedHold",
-        "type": "object"
-      },
-      "HoldView_PreflightHold": {
-        "additionalProperties": false,
-        "description": "Its lane names a preflight, and none has accepted its current revision.",
-        "properties": {
-          "kind": {
-            "enum": [
-              "preflight"
-            ],
-            "example": "preflight",
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind"
-        ],
-        "title": "HoldView_PreflightHold",
-        "type": "object"
-      },
-      "HoldView_SubmittedHold": {
-        "additionalProperties": false,
-        "description": "It is submitted, and waits on its gates.",
-        "properties": {
-          "kind": {
-            "enum": [
-              "submitted"
-            ],
-            "example": "submitted",
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind"
-        ],
-        "title": "HoldView_SubmittedHold",
-        "type": "object"
-      },
-      "HoldView_WaitsHold": {
-        "additionalProperties": false,
-        "description": "The cards it waits on that have not shipped.",
-        "properties": {
-          "cards": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "kind": {
-            "enum": [
-              "waits"
-            ],
-            "example": "waits",
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind",
-          "cards"
-        ],
-        "title": "HoldView_WaitsHold",
-        "type": "object"
-      },
       "KitRow": {
         "additionalProperties": false,
         "description": "What a lane's workers run on, and the recipe their packets are compiled from.",
@@ -2251,27 +2046,6 @@
           "paused"
         ],
         "title": "LaneLine",
-        "type": "object"
-      },
-      "LaneQueue": {
-        "additionalProperties": false,
-        "description": "A lane's live cards in the order a claim takes them, read with the code the claim\nruns: the first claimable card is the one a claim naming no card takes. A person\nnaming a card takes the first claimable card among it and the cards under it.",
-        "properties": {
-          "cards": {
-            "items": {
-              "$ref": "#/components/schemas/QueueLine"
-            },
-            "type": "array"
-          },
-          "lane": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "lane",
-          "cards"
-        ],
-        "title": "LaneQueue",
         "type": "object"
       },
       "LaneRow": {
@@ -2515,90 +2289,6 @@
         "title": "Logged",
         "type": "object"
       },
-      "MoveBody": {
-        "additionalProperties": false,
-        "description": "A move on a yield, with its why: a TOML document, kept word for word as the text of\nthe event the move writes.\n\n```toml\nmove = \"drop\"              # escalate, drop or resume\ndependents = \"cancel\"      # a drop's: keep, cancel or drop; no other move names any\nrule = \"ruling 236: \\\"a round-two fix is the operator's\\\"\"\nconfidence = \"medium\"      # high, medium or low\nfalsifier = \"what would prove this wrong, and which check would see it\"\n\n[yield]\nepoch = \"demo\"             # optional: the path's\ncard = \"a~bug~1\"           # the yield\ngeneration = 0             # the yield's generation now\nrevision = 42              # the sequence of the write that opened it (`opened`)\n\n[[evidence]]               # at least one\nkind = \"event\"             # finding, commit, path, test, ci-run, ruling, event or card\nref = \"41\"                 # an event's sequence, or a card's id, which the epoch has\nsays = \"what it shows, in one sentence\"\n\n[[alternatives]]           # every other move the moves read lists; `[]` for none\nmove = \"escalate\"\nwhy_not = \"why not\"\n\n[[alternatives]]\nmove = \"drop\"\ndependents = \"drop\"\nwhy_not = \"why not\"\n\n[provenance]               # optional, kept and not read\n```",
-        "properties": {
-          "why": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "why"
-        ],
-        "title": "MoveBody",
-        "type": "object"
-      },
-      "MoveLine": {
-        "additionalProperties": false,
-        "description": "A move that would go through now: the move, the route it is made through and the card\nthat route names, the dependents a drop is made with, and what the write would answer\nif it were made now.",
-        "properties": {
-          "card": {
-            "type": "string"
-          },
-          "dependents": {
-            "$ref": "#/components/schemas/DependentsWord"
-          },
-          "move": {
-            "$ref": "#/components/schemas/MoveWord"
-          },
-          "step": {
-            "$ref": "#/components/schemas/StepWord"
-          },
-          "writes": {
-            "$ref": "#/components/schemas/Written"
-          }
-        },
-        "required": [
-          "move",
-          "step",
-          "card",
-          "writes"
-        ],
-        "title": "MoveLine",
-        "type": "object"
-      },
-      "MoveWord": {
-        "description": "A move from a yield's menu that has a step.",
-        "enum": [
-          "escalate",
-          "drop",
-          "resume"
-        ],
-        "type": "string"
-      },
-      "Moves": {
-        "additionalProperties": false,
-        "description": "A yield, what it is, the moves from its menu that would go through now, and those that\nwould be refused. A move with no step that works without a claim is in neither list.",
-        "properties": {
-          "card": {
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/YieldWord"
-          },
-          "moves": {
-            "items": {
-              "$ref": "#/components/schemas/MoveLine"
-            },
-            "type": "array"
-          },
-          "refused": {
-            "items": {
-              "$ref": "#/components/schemas/RefusedMove"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "card",
-          "kind",
-          "moves",
-          "refused"
-        ],
-        "title": "Moves",
-        "type": "object"
-      },
       "NoteBody": {
         "additionalProperties": false,
         "description": "A note for the card's next worker.",
@@ -2760,7 +2450,6 @@
           "mapping": {
             "adoption_not_allowed": "#/components/schemas/Problem_Plain",
             "already_zero": "#/components/schemas/Problem_Plain",
-            "always_ask": "#/components/schemas/Problem_Plain",
             "bad_copy": "#/components/schemas/Problem_Plain",
             "bad_lanes": "#/components/schemas/Problem_Plain",
             "bad_name": "#/components/schemas/Problem_Plain",
@@ -2768,7 +2457,6 @@
             "bad_rubric": "#/components/schemas/Problem_Plain",
             "bad_template": "#/components/schemas/Problem_Plain",
             "bad_token": "#/components/schemas/Problem_Plain",
-            "bad_why": "#/components/schemas/Problem_Plain",
             "blank": "#/components/schemas/Problem_Plain",
             "cap_would_change": "#/components/schemas/Problem_Plain",
             "card_exists": "#/components/schemas/Problem_Plain",
@@ -2814,13 +2502,11 @@
             "not_gate": "#/components/schemas/Problem_Plain",
             "not_held": "#/components/schemas/Problem_Plain",
             "not_holder": "#/components/schemas/Problem_Plain",
-            "not_listed": "#/components/schemas/Problem_Plain",
             "not_live": "#/components/schemas/Problem_Plain",
             "not_newer": "#/components/schemas/Problem_Plain",
             "not_planned": "#/components/schemas/Problem_Plain",
             "not_utf8": "#/components/schemas/Problem_Plain",
             "not_work": "#/components/schemas/Problem_Plain",
-            "not_yield": "#/components/schemas/Problem_Plain",
             "nothing_claimable": "#/components/schemas/Problem_Plain",
             "nothing_to_hand_on": "#/components/schemas/Problem_Plain",
             "other_belt": "#/components/schemas/Problem_Plain",
@@ -2976,10 +2662,6 @@
               "unknown_row",
               "not_closed",
               "stale_accept",
-              "not_yield",
-              "not_listed",
-              "bad_why",
-              "always_ask",
               "bad_copy",
               "no_base",
               "no_token",
@@ -3047,36 +2729,6 @@
           "epoch"
         ],
         "title": "Pruned",
-        "type": "object"
-      },
-      "QueueLine": {
-        "additionalProperties": false,
-        "description": "One card in its lane's claim order: its place from the front, 1 first, its band and\nplace in the band, whether a claim may take it now and, if not, what holds it.",
-        "properties": {
-          "card": {
-            "type": "string"
-          },
-          "claimable": {
-            "type": "boolean"
-          },
-          "hold": {
-            "$ref": "#/components/schemas/HoldView"
-          },
-          "position": {
-            "format": "uint32",
-            "type": "integer"
-          },
-          "seat": {
-            "$ref": "#/components/schemas/Seat"
-          }
-        },
-        "required": [
-          "position",
-          "card",
-          "seat",
-          "claimable"
-        ],
-        "title": "QueueLine",
         "type": "object"
       },
       "ReadView": {
@@ -3678,35 +3330,6 @@
           "skills"
         ],
         "title": "RecipeRow",
-        "type": "object"
-      },
-      "RefusedMove": {
-        "additionalProperties": false,
-        "description": "A move from a yield's menu that would be refused now: the move, the route, the card\nthat route names, the dependents a drop would be made with, and the refusal's code.",
-        "properties": {
-          "card": {
-            "type": "string"
-          },
-          "code": {
-            "type": "string"
-          },
-          "dependents": {
-            "$ref": "#/components/schemas/DependentsWord"
-          },
-          "move": {
-            "$ref": "#/components/schemas/MoveWord"
-          },
-          "step": {
-            "$ref": "#/components/schemas/StepWord"
-          }
-        },
-        "required": [
-          "move",
-          "step",
-          "card",
-          "code"
-        ],
-        "title": "RefusedMove",
         "type": "object"
       },
       "Registered": {
@@ -4410,11 +4033,8 @@
       },
       "StateView_ClaimView": {
         "additionalProperties": false,
-        "description": "A card's open claim: its id, its launch, its generation, the end of its lease (none on\na lane a person works), whether a lapse cut it short, and the card the claim named.",
+        "description": "A card's open claim, by its launch: its generation, the end of its lease (none on a\nlane a person works), whether a lapse cut it short, and the card the claim named.",
         "properties": {
-          "claim": {
-            "type": "string"
-          },
           "cut": {
             "type": "boolean"
           },
@@ -4442,7 +4062,6 @@
         },
         "required": [
           "kind",
-          "claim",
           "generation",
           "cut",
           "launch"
@@ -4571,15 +4190,6 @@
           "submitted",
           "shipped",
           "cancelled"
-        ],
-        "type": "string"
-      },
-      "StepWord": {
-        "description": "The route a move is made through, by its operation id: `file_bug` for an escalation,\n`cancel_card` for a drop, `force_card` shipping with `resume` for a resume.",
-        "enum": [
-          "file_bug",
-          "cancel_card",
-          "force_card"
         ],
         "type": "string"
       },
@@ -5031,75 +4641,12 @@
         ],
         "title": "Written",
         "type": "object"
-      },
-      "YieldLine": {
-        "additionalProperties": false,
-        "description": "A card waiting on a decision: the bug card, what it is, its lane, the card or the lane\nit is filed on, and the sequence of the write that opened it, which a why names as the\nyield's `revision`, and its age in seconds from that write; both none once that write\nis no longer kept.",
-        "properties": {
-          "age": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "card": {
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/YieldWord"
-          },
-          "lane": {
-            "type": "string"
-          },
-          "opened": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "subject": {
-            "type": "string"
-          },
-          "subject_lane": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "card",
-          "kind",
-          "lane"
-        ],
-        "title": "YieldLine",
-        "type": "object"
-      },
-      "YieldWord": {
-        "description": "What a yield is: `round_cap`, the bug card a round-two `fix` or a split files at the\nrounds cap; `triage_ask`, a triage worker's ask on the bug card it was triaging;\n`owner`, any other bug card on the owner's lane; `lane_fault`, a lane's bug card.",
-        "enum": [
-          "round_cap",
-          "triage_ask",
-          "owner",
-          "lane_fault"
-        ],
-        "type": "string"
-      },
-      "Yields": {
-        "additionalProperties": false,
-        "description": "The cards waiting on a decision, oldest first.",
-        "properties": {
-          "yields": {
-            "items": {
-              "$ref": "#/components/schemas/YieldLine"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "yields"
-        ],
-        "title": "Yields",
-        "type": "object"
       }
     }
   },
   "info": {
     "title": "cm-api",
-    "version": "0.2.6"
+    "version": "0.2.0"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -5167,7 +4714,6 @@
     },
     "/v1/epochs/{epoch}": {
       "put": {
-        "description": "On a working epoch, an admin may change lane kits (harness, model, effort\nand recipe) and the capacity of model and script lanes. Each recipe names\nfiles with an accepted revision. New claims use the new capacity. Existing\nleases and packets stay intact. A full or overfull lane reports zero capacity\nleft until fewer leases are live than its limit. Applying the same table\nchanges nothing, even on a closed epoch.",
         "operationId": "apply_epoch",
         "parameters": [
           {
@@ -5213,7 +4759,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Start an epoch or update its lane table.",
+        "summary": "Start an epoch with its lane table, or apply a table to a working epoch that\nchanges only lanes' harness, model, effort and recipe. Each recipe names files with\nan accepted revision. The same table again changes nothing.",
         "tags": [
           "Admin"
         ]
@@ -6305,7 +5851,6 @@
     },
     "/v1/epochs/{epoch}/lanes/{lane}/claims": {
       "post": {
-        "description": "On a person's lane, naming a card limits the search to that card and those\nunder it, in belt order. Models and scripts always start at the front of the\nlane and can only take a card within the requested scope. A refusal writes\nnothing. Returns the claim's id, which is returned nowhere else, and the packet.",
         "operationId": "claim",
         "parameters": [
           {
@@ -6361,7 +5906,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Claim the first claimable card on the lane.",
+        "summary": "Claim the first claimable card on the lane, or only the named card and the cards\nunder it. Returns the claim's id, which is returned nowhere else, and the packet.",
         "tags": [
           "Work"
         ]
@@ -6427,59 +5972,6 @@
         "summary": "Pause the lane and file its bug card on `owner`.",
         "tags": [
           "Run"
-        ]
-      }
-    },
-    "/v1/epochs/{epoch}/lanes/{lane}/queue": {
-      "get": {
-        "operationId": "get_queue",
-        "parameters": [
-          {
-            "deprecated": false,
-            "explode": true,
-            "in": "path",
-            "name": "epoch",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "deprecated": false,
-            "explode": true,
-            "in": "path",
-            "name": "lane",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json; charset=utf-8": {
-                "schema": {
-                  "$ref": "#/components/schemas/LaneQueue"
-                }
-              }
-            },
-            "description": ""
-          },
-          "default": {
-            "content": {
-              "application/json; charset=utf-8": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Refused: nothing was written. The status follows the code."
-          }
-        },
-        "summary": "A lane's live cards in the order a claim takes them: each with its place, whether\na claim may take it now and, if not, what holds it.",
-        "tags": [
-          "Read"
         ]
       }
     },
@@ -6649,163 +6141,6 @@
         "summary": "Prune a closed epoch's events. A packet read after is the bytes its claim stored,\nas before. Pruned again, nothing changes.",
         "tags": [
           "Admin"
-        ]
-      }
-    },
-    "/v1/epochs/{epoch}/yields": {
-      "get": {
-        "operationId": "list_yields",
-        "parameters": [
-          {
-            "deprecated": false,
-            "explode": true,
-            "in": "path",
-            "name": "epoch",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json; charset=utf-8": {
-                "schema": {
-                  "$ref": "#/components/schemas/Yields"
-                }
-              }
-            },
-            "description": ""
-          },
-          "default": {
-            "content": {
-              "application/json; charset=utf-8": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Refused: nothing was written. The status follows the code."
-          }
-        },
-        "summary": "The cards waiting on a decision, oldest first, each with what it is: a rounds cap's\nbug card, a triage worker's ask, another bug card on the owner's lane, or a lane's\nfault. One escalated, asked about, claimed, under review, shipped or cancelled is not\nwaiting.",
-        "tags": [
-          "Read"
-        ]
-      }
-    },
-    "/v1/epochs/{epoch}/yields/{card}/moves": {
-      "get": {
-        "operationId": "list_moves",
-        "parameters": [
-          {
-            "deprecated": false,
-            "explode": true,
-            "in": "path",
-            "name": "epoch",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "deprecated": false,
-            "explode": true,
-            "in": "path",
-            "name": "card",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json; charset=utf-8": {
-                "schema": {
-                  "$ref": "#/components/schemas/Moves"
-                }
-              }
-            },
-            "description": ""
-          },
-          "default": {
-            "content": {
-              "application/json; charset=utf-8": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Refused: nothing was written. The status follows the code."
-          }
-        },
-        "summary": "The moves from a yield's menu that would go through now, each with the route it is\nmade through, the card that route names and what the write would answer, and those\nrefused now, each with its refusal's code. Each is tried as that write, every check\nwith it, and rolled back: nothing is written. A move with no step that works without\na claim is in neither list.",
-        "tags": [
-          "Read"
-        ]
-      },
-      "post": {
-        "operationId": "take_move",
-        "parameters": [
-          {
-            "deprecated": false,
-            "explode": true,
-            "in": "path",
-            "name": "epoch",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "deprecated": false,
-            "explode": true,
-            "in": "path",
-            "name": "card",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json; charset=utf-8": {
-              "schema": {
-                "$ref": "#/components/schemas/MoveBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json; charset=utf-8": {
-                "schema": {
-                  "$ref": "#/components/schemas/Written"
-                }
-              }
-            },
-            "description": ""
-          },
-          "default": {
-            "content": {
-              "application/json; charset=utf-8": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Refused: nothing was written. The status follows the code."
-          }
-        },
-        "summary": "Take one move the moves read lists for a yield now, or escalate it, with a why\nthe API checks and keeps word for word as the event's text, under the token's\n`sub`. The why names the move: an escalation files a bug card by hand on the\nyield's bug card, which lands on the owner's lane and is never a yield itself; a\ndrop cancels the card the yield is filed on with the dependents it names; a resume\nships the yield by force with `resume`. A card that is not a yield is `not_yield`,\na move not listed now `not_listed`, a why with a field missing or empty, naming\nanother yield, generation or opening write, with alternatives that are not every\nother listed move, or citing a card or an event the epoch lacks `bad_why`, and a\nwhy whose rule cites the constitution's §5 (as `§5`, `section 5` or \"Always ask\",\nwith or without an item) on any move but escalate `always_ask`; each writes\nnothing. The same body sent again on the yield its why names is answered as before.",
-        "tags": [
-          "Adjudicate"
         ]
       }
     },
@@ -7136,10 +6471,6 @@
   },
   "servers": [],
   "tags": [
-    {
-      "description": "A session the owner delegated one decision to.",
-      "name": "Adjudicate"
-    },
     {
       "description": "The owner's.",
       "name": "Admin"
