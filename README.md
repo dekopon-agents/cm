@@ -131,6 +131,26 @@ uses the ship token and the target repository's merge queue, writes to
 `<logs>/<launch>.log` and can finish after the loop exits. A restarted loop
 counts workers still holding their log locks against that capacity.
 Enable the merge queue on every target branch. A missing queue pauses all shipping.
+
+A repository that takes direct commits instead ships without a queue:
+
+```toml
+[lanes.ship]
+direct_wait_minutes = 45
+
+[lanes.ship.repositories."owner/repository"]
+direct = true
+workflows = ["CI"]
+```
+
+Ship then puts the reviewed head's changes on the base branch as one commit, pushes it
+without force (once more if the branch moved), and waits up to `direct_wait_minutes`
+for the named workflows' runs on that commit. A workflow with no run after five
+minutes counts as passed, since its path filters matched nothing. When the runs pass,
+the pull request is closed with a comment naming the commit. A red run lands a revert
+as a new commit and sends the card back with the run's id. Each commit is noted on the
+ship card before its push, so a rerun after a crash never lands twice.
+`cm run --once --settings <file>` reads these too.
 Ships use no model or weekly gauge. The `logs` and `checkout` paths can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting
 ship work once until the reason changes.
