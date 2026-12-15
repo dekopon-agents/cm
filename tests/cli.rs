@@ -276,10 +276,95 @@ fn tokens_mint_into_their_folder_and_renew_only_what_ends_soon() {
         .status
         .success()
     );
+    let admin_before = std::fs::read(tokens.join("demo/admin.jwt")).unwrap();
     let out = run(&[
         "--epoch", "demo", "token", "renew", "--key", k, "--within", "6h",
     ]);
-    assert!(text(&out).1.contains("admin token"), "{:?}", text(&out));
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        std::fs::read(tokens.join("demo/admin.jwt")).unwrap(),
+        admin_before
+    );
+}
+
+/// The `exp` a token file carries, read from its body.
+fn expiry(path: &std::path::Path) -> u64 {
+    use base64::Engine;
+    let token = std::fs::read_to_string(path).unwrap();
+    let body = token.trim().split('.').nth(1).unwrap();
+    let body = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body)
+        .unwrap();
+    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["exp"]
+        .as_u64()
+        .unwrap()
+}
+
+/// An admin token left in the folder, ended or due, is neither renewed nor deleted, and
+/// keeps no other due token from renewing.
+#[test]
+fn renew_leaves_an_admin_token_as_it_is_and_renews_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    let key = tokens.join("k.pem");
+    let run = |args: &[&str]| cm("http://127.0.0.1:1", tokens, args);
+    assert!(
+        run(&["key", "new", "--out", key.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let k = key.to_str().unwrap();
+    let mint = |epoch: &str, scope: &[&str], lifetime: &str| {
+        let mut args = vec!["--epoch", epoch, "token", "mint", "--key", k, "--scope"];
+        args.extend(scope);
+        args.extend(["--for", lifetime]);
+        let out = run(&args);
+        assert!(out.status.success(), "{:?}", text(&out));
+    };
+    let renew = |epoch: &str| {
+        let out = run(&[
+            "--epoch", epoch, "--json", "token", "renew", "--key", k, "--within", "6h",
+        ]);
+        assert!(out.status.success(), "{:?}", text(&out));
+        let renewed: serde_json::Value = serde_json::from_str(&text(&out).0).unwrap();
+        renewed["renewed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // A due work token beside an ended admin token.
+    mint("demo", &["work", "--lane", "lane-a"], "1h");
+    mint("demo", &["admin"], "-1h");
+    let work = tokens.join("demo/lane-a.jwt");
+    let admin = tokens.join("demo/admin.jwt");
+    let (work_before, admin_before) = (
+        std::fs::read(&work).unwrap(),
+        std::fs::read(&admin).unwrap(),
+    );
+    assert!(expiry(&work) <= now + 3600 + 60);
+    assert_eq!(renew("demo"), [work.to_str().unwrap()]);
+    assert_ne!(std::fs::read(&work).unwrap(), work_before);
+    assert!(expiry(&work) > now + 6 * 3600, "{}", expiry(&work));
+    assert_eq!(std::fs::read(&admin).unwrap(), admin_before);
+
+    // A due admin token alone.
+    mint("solo", &["admin"], "1h");
+    let admin = tokens.join("solo/admin.jwt");
+    let admin_before = std::fs::read(&admin).unwrap();
+    assert!(renew("solo").is_empty());
+    assert_eq!(std::fs::read(&admin).unwrap(), admin_before);
+    let files: Vec<_> = std::fs::read_dir(tokens.join("solo"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files, ["admin.jwt"]);
 }
 
 const LANES: &str = r#"

@@ -348,8 +348,8 @@ pub fn mint(
 
 /// Mints again, with the same claims and a fresh day, every token file in `epoch`'s
 /// folder that ends within `within` seconds, an ended one included. It makes no file
-/// that is not there already, and refuses, before writing any, when an `admin` token
-/// is among them. Returns the files it wrote.
+/// that is not there already, and leaves an `admin` token as it is, naming it in the log:
+/// a person mints one for an act and deletes it after. Returns the files it wrote.
 pub fn renew(key: &SigningKey, epoch: &Id, within: i64) -> Result<Vec<PathBuf>, Error> {
     let dir = folder(epoch)?;
     let entries = std::fs::read_dir(&dir).map_err(|e| Error::io(&dir, e))?;
@@ -365,15 +365,18 @@ pub fn renew(key: &SigningKey, epoch: &Id, within: i64) -> Result<Vec<PathBuf>, 
         let grant = claims
             .grant()
             .map_err(|why| Error::Input(format!("{}: {why}", path.display())))?;
-        if i128::from(claims.exp) <= i128::from(now()) + i128::from(within) {
-            due.push((path, claims, grant));
+        if i128::from(claims.exp) > i128::from(now()) + i128::from(within) {
+            continue;
         }
-    }
-    if let Some((path, _, _)) = due.iter().find(|(_, _, g)| *g == Grant::Admin) {
-        return Err(Error::Input(format!(
-            "{} is an admin token, which is never renewed: mint one for the act, and delete it after",
-            path.display()
-        )));
+        if grant == Grant::Admin {
+            tracing::info!(
+                file = %path.display(),
+                expires_at = claims.exp,
+                "admin token left as it is: never renewed, delete it after the act"
+            );
+            continue;
+        }
+        due.push((path, claims, grant));
     }
     let exp = ends(now(), RENEWED)?;
     due.sort_by(|a, b| a.0.cmp(&b.0));
