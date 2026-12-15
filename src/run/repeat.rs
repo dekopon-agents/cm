@@ -18,7 +18,7 @@ use tracing::Instrument;
 use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::history::{self, Budget, Targets};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
-use super::ship::Source;
+use super::ship::{Directs, Source};
 use super::wait::{Idle, Notices, Read};
 use super::{
     DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault, reviews,
@@ -211,6 +211,7 @@ pub(super) struct Pass<'a> {
 struct Config {
     table: crate::lanes::Lanes,
     runner: Settings,
+    directs: Directs,
     repositories: Option<BTreeMap<String, String>>,
     push_through: BTreeMap<String, ResetTime>,
 }
@@ -233,7 +234,11 @@ impl Config {
             .as_deref()
             .filter(|p| !p.as_os_str().is_empty());
         let source = Source::new(self.repositories.as_ref(), checkout)?;
-        Some(Ready::Ship { source, logs })
+        Some(Ready::Ship {
+            source,
+            logs,
+            directs: &self.directs,
+        })
     }
 
     fn read(table: crate::lanes::Lanes, settings: &Path) -> Result<Self, Error> {
@@ -247,8 +252,10 @@ impl Config {
             )));
         }
         let push_through = runner.push_through(&table).map_err(invalid)?;
+        let directs = runner.directs().map_err(invalid)?;
         Ok(Self {
             table,
+            directs,
             runner,
             repositories,
             push_through,
@@ -849,6 +856,47 @@ impl Settings {
         }
     }
 
+    /// The repositories `[lanes.ship]` names direct, with the workflows each waits for. Two
+    /// entries naming one repository, and either key on another lane, are reported together.
+    fn directs(&self) -> Result<Directs, Error> {
+        let mut problems = Vec::new();
+        for (lane, settings) in &self.lanes {
+            if !same(lane, SHIP)
+                && (!settings.repositories.is_empty() || settings.direct_wait_minutes.is_some())
+            {
+                problems.push(format!(
+                    "lane {lane:?}: repositories and direct_wait_minutes belong under [lanes.ship]"
+                ));
+            }
+        }
+        let mut directs = Directs {
+            wait_minutes: DIRECT_WAIT_MINUTES,
+            repositories: BTreeMap::new(),
+        };
+        if let Some(ship) = self.lane(SHIP) {
+            directs.wait_minutes = ship.direct_wait_minutes.unwrap_or(DIRECT_WAIT_MINUTES);
+            let mut seen = BTreeMap::new();
+            for (name, repository) in &ship.repositories {
+                let key = name.to_ascii_lowercase();
+                if let Some(first) = seen.insert(key.clone(), name) {
+                    problems.push(format!(
+                        "[lanes.ship.repositories] entry {name:?} names the same repository as {first:?}"
+                    ));
+                }
+                if repository.direct {
+                    directs
+                        .repositories
+                        .insert(key, repository.workflows.clone());
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok(directs)
+        } else {
+            Err(Error::Input(problems.join(". ")))
+        }
+    }
+
     fn lane(&self, lane: &str) -> Option<&Lane> {
         self.lanes
             .iter()
@@ -1014,6 +1062,32 @@ struct Lane {
     logs: Option<PathBuf>,
     profile: Option<String>,
     ceiling: Option<toml::Value>,
+    /// Ship's: each repository it lands by a direct commit rather than a merge queue.
+    #[serde(default)]
+    repositories: BTreeMap<String, ShipRepository>,
+    /// Ship's: how long a direct landing waits for its runs.
+    direct_wait_minutes: Option<u32>,
+}
+
+/// A repository under `[lanes.ship.repositories]`: landed by a direct commit, and the
+/// workflows whose runs on it ship waits for.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShipRepository {
+    direct: bool,
+    #[serde(default)]
+    workflows: Vec<String>,
+}
+
+/// How many minutes a direct landing waits for its runs when the settings do not say.
+const DIRECT_WAIT_MINUTES: u32 = 45;
+
+/// `[lanes.ship]`'s direct repositories in the settings file `path`, for a one-off pass.
+pub(crate) fn directs(path: &Path) -> Result<Directs, Error> {
+    read_settings(path)
+        .map_err(|error| Error::Input(format!("settings: {error}")))?
+        .directs()
+        .map_err(|error| Error::Input(format!("settings: {}: {error}", path.display())))
 }
 
 impl Lane {
@@ -1541,7 +1615,11 @@ pub(crate) fn manual(
 
 enum Ready<'a> {
     Model(Model<'a>),
-    Ship { source: Source<'a>, logs: &'a Path },
+    Ship {
+        source: Source<'a>,
+        logs: &'a Path,
+        directs: &'a Directs,
+    },
 }
 
 impl Ready<'_> {
@@ -1892,13 +1970,23 @@ fn launch_worker(
     history: &History,
 ) -> Result<Launch, Error> {
     let ready = match ready {
-        Ready::Ship { source, logs } => {
+        Ready::Ship {
+            source,
+            logs,
+            directs,
+        } => {
             fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
             let mut command = worker_command(epoch)?;
             command
                 .args(["ship-worker", "--launch", launch.as_str(), "--card", card])
                 .arg("--setup-status")
                 .arg(setup::path(logs, launch));
+            if !directs.is_empty() {
+                let arg = serde_json::to_string(directs).map_err(|e| {
+                    Error::Input(format!("could not pass direct repositories: {e}"))
+                })?;
+                command.arg("--direct").arg(arg);
+            }
             let mut started = serde_json::json!({"lane": lane, "launch": launch, "card": card});
             let description = match source {
                 Source::Checkout(dir) => {
@@ -1994,6 +2082,42 @@ mod tests {
             assert_eq!(settings.ceiling("two").unwrap().get(), 4);
         }
         assert!(parse_settings("[lanes.one]\nceiling_extra: 2".to_owned()).is_err());
+    }
+
+    #[test]
+    fn the_ship_lane_names_its_direct_repositories() {
+        let text = "[lanes.ship]\nlogs = 'l'\n[lanes.ship.repositories.'O/Trail']\ndirect = true\nworkflows = ['cm API']\n[lanes.ship.repositories.'o/queued']\ndirect = false\nworkflows = ['ci']\n";
+        let Ok(settings) = parse_settings(text.to_owned()) else {
+            panic!("the settings do not read");
+        };
+        let Ok(directs) = settings.directs() else {
+            panic!("the direct repositories do not read");
+        };
+        assert_eq!(directs.wait_minutes, DIRECT_WAIT_MINUTES);
+        let named: Vec<_> = directs.repositories.into_iter().collect();
+        assert_eq!(named, [("o/trail".to_owned(), vec!["cm API".to_owned()])]);
+    }
+
+    #[test]
+    fn direct_repositories_that_clash_are_reported_together() {
+        let text = "[lanes.ship]\nlogs = 'l'\n[lanes.ship.repositories.'O/Trail']\ndirect = true\nworkflows = ['cm API']\n[lanes.ship.repositories.'o/trail']\ndirect = false\n[lanes.build]\ndirect_wait_minutes = 3\n";
+        let Ok(settings) = parse_settings(text.to_owned()) else {
+            panic!("the settings do not read");
+        };
+        let Err(error) = settings.directs() else {
+            panic!("two entries for one repository read as one");
+        };
+        let said = error.to_string();
+        assert!(
+            said.contains("\"o/trail\" names the same repository as \"O/Trail\""),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "lane \"build\": repositories and direct_wait_minutes belong under [lanes.ship]"
+            ),
+            "{said}"
+        );
     }
 }
 

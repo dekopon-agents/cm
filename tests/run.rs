@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 /// The stand-in `gh`. A GraphQL document is named by its operation and the fields its input
 /// sets, so a call reads as `api graphql -f query=Enqueue(pullRequestId,expectedHeadOid) -f
 /// id=PR_7 ...` and an enqueue that drops `expectedHeadOid` is a call no rule names. Each
-/// call's answers are given in turn, the last again. Every call goes to `log`, and one no rule
-/// names to `refused` as well.
+/// call's answers are given in turn, the last again. A rule ending in `*` names every call that
+/// starts with what comes before it. Every call goes to `log`, and one no rule names to
+/// `refused` as well.
 const GH: &str = r#"#!/usr/bin/env python3
 import json, os, re, sys
 d = os.environ["GH_STANDIN"]
@@ -34,7 +35,7 @@ def named(a):
 key = " ".join(named(a) for a in sys.argv[1:])
 open(os.path.join(d, "log"), "a").write(key + "\n")
 for i, rule in enumerate(json.load(open(os.path.join(d, "calls.json")))):
-    if rule["call"] == key:
+    if rule["call"] == key or (rule["call"].endswith("*") and key.startswith(rule["call"][:-1])):
         seen = os.path.join(d, "n%d" % i)
         n = int(open(seen).read()) if os.path.exists(seen) else 0
         open(seen, "w").write(str(n + 1))
@@ -335,6 +336,8 @@ struct Api {
     /// The read token's file, the bearer it held and the token it is renewed to after the first
     /// card read: the old bearer is refused from then on.
     renewal: Option<(PathBuf, String, String)>,
+    /// A bare origin and a commit its main is moved to when the first landing note arrives.
+    moves: Option<(PathBuf, String)>,
 }
 
 fn now() -> u64 {
@@ -399,6 +402,7 @@ impl Api {
             unstallable: None,
             unfaultable: None,
             renewal: None,
+            moves: None,
         }
     }
 
@@ -458,8 +462,13 @@ impl Api {
                 (503, problem("unavailable", "down"))
             }
             ("POST", p) if p.ends_with("/notes") => {
-                self.notes
-                    .push(req.json()["note"].as_str().unwrap().to_owned());
+                let note = req.json()["note"].as_str().unwrap().to_owned();
+                if note.starts_with("landing ")
+                    && let Some((origin, to)) = self.moves.take()
+                {
+                    sh(&origin, &["update-ref", "refs/heads/main", &to]);
+                }
+                self.notes.push(note);
                 (200, written(json!({"kind": "noted", "card": CARD})))
             }
             ("POST", p) if p.ends_with("/result") => {
@@ -531,6 +540,10 @@ fn run_command(world: &World, url: &str, args: &[&str]) -> Command {
         .env("CM_PATIENCE_SECONDS", "1")
         .env("CM_SHIP_MINUTE_MS", "40")
         .env("GH_STANDIN", world.path("gh"))
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
         .env("PATH", path)
         .args(["--epoch", "demo", "run", "--once"])
         .args(args);
@@ -555,15 +568,23 @@ fn ship_with(
     calls: &[(&str, Vec<Value>)],
     change: impl FnOnce(&mut Api),
 ) -> Shipped {
+    ship_args(world, notes, calls, change, &[])
+}
+
+fn ship_args(
+    world: &World,
+    notes: &[String],
+    calls: &[(&str, Vec<Value>)],
+    change: impl FnOnce(&mut Api),
+    extra: &[&str],
+) -> Shipped {
     world.gh(calls);
     let mut api = Api::ship(&world.r, notes);
     change(&mut api);
     let (standin, _) = serve(api, &world.path("tokens"));
-    let out = run(
-        world,
-        &standin.url,
-        &["--worktree", world.checkout.to_str().unwrap()],
-    );
+    let mut args = vec!["--worktree", world.checkout.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    let out = run(world, &standin.url, &args);
     let requests = standin.requests();
     let report = requests
         .iter()
@@ -3235,4 +3256,535 @@ fn a_later_entry_gh_s_account_made_after_an_armed_note_is_not_the_scripts() {
     s.asked("entry E2 by shipper, which this script did not make");
     assert!(!s.notes.contains(&armed(&w.r, "E2")), "{:?}", s.notes);
     assert!(writes(&w).is_empty(), "{:?}", writes(&w));
+}
+
+/// A direct landing's read of the runs on the commit it landed, whose id no test knows ahead.
+const RUNS: &str = "run list -R o/r --commit *";
+const CLOSE: &str = "pr close 7 -R o/r --comment *";
+/// The forge's read of whether its own main holds the landed commit.
+const HOLDS: &str = "api repos/o/r/compare/*";
+
+fn holds_on(landed: &str) -> String {
+    format!("api repos/o/r/compare/{landed}...main --jq .status")
+}
+
+fn held() -> Value {
+    json!({"out": "ahead\n"})
+}
+
+fn runs_on(landed: &str) -> String {
+    format!(
+        "run list -R o/r --commit {landed} --limit 100 --json databaseId,workflowName,status,conclusion"
+    )
+}
+
+/// The world with origin's main put back to before the card's squash, so main lacks `R`'s
+/// changes: its tip, returned, changed b.txt since `R`'s base.
+fn direct_world() -> (World, PathBuf, String) {
+    let w = world();
+    let origin = w.path("forge/o/r.git");
+    let before = sh(&origin, &["rev-parse", &format!("{}^", w.merge)]);
+    sh(&origin, &["update-ref", "refs/heads/main", &before]);
+    (w, origin, before)
+}
+
+/// Settings that land `repository` directly, waiting for `cm API` and `cm API model`.
+fn direct_settings(w: &World, repository: &str) -> String {
+    let path = w.path("settings.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[lanes.ship]\ndirect_wait_minutes = 10\n\n[lanes.ship.repositories.\"{repository}\"]\ndirect = true\nworkflows = [\"cm API\", \"cm API model\"]\n"
+        ),
+    )
+    .unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+fn direct(
+    w: &World,
+    notes: &[String],
+    calls: &[(&str, Vec<Value>)],
+    change: impl FnOnce(&mut Api),
+) -> Shipped {
+    let settings = direct_settings(w, "o/r");
+    ship_args(w, notes, calls, change, &["--settings", &settings])
+}
+
+/// `gh run list`'s answer: each run's id, workflow, status and conclusion.
+fn listed(runs: &[(u64, &str, &str, &str)]) -> Value {
+    let runs: Vec<Value> = (runs.iter())
+        .map(|(id, name, status, conclusion)| {
+            json!({"databaseId": id, "workflowName": name, "status": status,
+                "conclusion": conclusion})
+        })
+        .collect();
+    ok(json!(runs))
+}
+
+fn green() -> Value {
+    listed(&[
+        (1, "cm API", "completed", "success"),
+        (2, "cm API model", "completed", "success"),
+    ])
+}
+
+fn closed() -> Value {
+    json!({"out": ""})
+}
+
+fn titled(r: &str) -> Value {
+    ok(set(pr(r), "title", json!("Add the reviewed change")))
+}
+
+fn landing(r: &str, landed: &str, after: &str) -> String {
+    format!("landing {r} on main as {landed} after {after}")
+}
+
+fn main_of(origin: &Path) -> String {
+    sh(origin, &["rev-parse", "refs/heads/main"])
+}
+
+/// `landed` is one commit on `before` whose tree is `R`'s changes put on `before`.
+fn proves(origin: &Path, landed: &str, before: &str, r: &str) {
+    assert_eq!(sh(origin, &["rev-parse", &format!("{landed}^")]), before);
+    assert_eq!(
+        sh(
+            origin,
+            &["rev-list", "--count", &format!("{before}..{landed}")]
+        ),
+        "1"
+    );
+    let put = sh(origin, &["merge-tree", "--write-tree", before, r]);
+    assert_eq!(
+        sh(origin, &["rev-parse", &format!("{landed}^{{tree}}")]),
+        put
+    );
+}
+
+/// A commit on `parent` that sets `file` to `text`, kept in origin under `refs/keep/<file>`.
+fn on_main(w: &World, parent: &str, file: &str, text: &str) -> String {
+    let c = &w.checkout;
+    sh(c, &["config", "user.email", "t@example.invalid"]);
+    sh(c, &["config", "user.name", "t"]);
+    sh(c, &["checkout", "-q", "--detach", parent]);
+    std::fs::write(c.join(file), text).unwrap();
+    sh(c, &["add", file]);
+    sh(c, &["commit", "-q", "-m", "elsewhere on main"]);
+    let made = sh(c, &["rev-parse", "HEAD"]);
+    sh(
+        c,
+        &["push", "-q", "origin", &format!("{made}:refs/keep/{file}")],
+    );
+    made
+}
+
+#[test]
+fn a_direct_landing_whose_runs_pass_ships_one_commit_on_main() {
+    let (w, origin, before) = direct_world();
+    let s = direct(
+        &w,
+        &[],
+        &[
+            (READ, vec![titled(&w.r)]),
+            (
+                RUNS,
+                vec![listed(&[(1, "cm API", "in_progress", "")]), green()],
+            ),
+            (HOLDS, vec![held()]),
+            (CLOSE, vec![closed()]),
+        ],
+        |_| {},
+    );
+    let landed = main_of(&origin);
+    s.accepted(&landed);
+    proves(&origin, &landed, &before, &w.r);
+    let message = sh(&origin, &["log", "-1", "--format=%B", &landed]);
+    assert!(
+        message.starts_with("Add the reviewed change\n"),
+        "{message}"
+    );
+    for named in [CARD, "o/r#7", w.r.as_str()] {
+        assert!(message.contains(named), "{message}");
+    }
+    assert_eq!(s.notes.len(), 2, "{:?}", s.notes);
+    assert_eq!(s.notes[0], landing(&w.r, &landed, &before));
+    let receipt = format!(
+        "landed {} on main as {landed}, its changes on {before}",
+        w.r
+    );
+    assert!(s.notes[1].starts_with(&receipt), "{}", s.notes[1]);
+    assert!(s.notes[1].contains("cm API: run 1 success; cm API model: run 2 success"));
+    assert_eq!(
+        w.log("log"),
+        [
+            READ.to_owned(),
+            runs_on(&landed),
+            runs_on(&landed),
+            holds_on(&landed),
+            READ.to_owned(),
+            format!(
+                "pr close 7 -R o/r --comment Landed on main as {landed}, and the runs on it passed."
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_direct_landing_tries_once_more_when_main_moved() {
+    let (w, origin, before) = direct_world();
+    let moved = on_main(&w, &before, "c.txt", "elsewhere\n");
+    let s = direct(
+        &w,
+        &[],
+        &[
+            (READ, vec![ok(pr(&w.r))]),
+            (RUNS, vec![green()]),
+            (HOLDS, vec![held()]),
+            (CLOSE, vec![closed()]),
+        ],
+        |api| api.moves = Some((origin.clone(), moved.clone())),
+    );
+    let landed = main_of(&origin);
+    s.accepted(&landed);
+    proves(&origin, &landed, &moved, &w.r);
+    assert_eq!(s.notes.len(), 3, "{:?}", s.notes);
+    assert!(s.notes[0].starts_with(&format!("landing {} on main as ", w.r)));
+    assert!(s.notes[0].ends_with(&format!(" after {before}")));
+    assert_ne!(s.notes[0], landing(&w.r, &landed, &before));
+    assert_eq!(s.notes[1], landing(&w.r, &landed, &moved));
+    let message = sh(&origin, &["log", "-1", "--format=%s", &landed]);
+    assert_eq!(message, "Land pull request #7");
+}
+
+#[test]
+fn a_direct_landing_that_conflicts_takes_the_conflict_path() {
+    let (w, origin, before) = direct_world();
+    let clash = on_main(&w, &before, "a.txt", "a, otherwise\n");
+    sh(&origin, &["update-ref", "refs/heads/main", &clash]);
+    let s = direct(&w, &[], &[(READ, vec![ok(pr(&w.r))])], |_| {});
+    s.finding("conflict", "conflicts with the base");
+    assert!(s.notes.is_empty());
+    assert_eq!(main_of(&origin), clash);
+    assert_eq!(w.log("log"), [READ]);
+}
+
+#[test]
+fn a_named_workflow_with_no_run_passes_after_its_grace() {
+    let (w, origin, before) = direct_world();
+    let s = direct(
+        &w,
+        &[],
+        &[
+            (READ, vec![ok(pr(&w.r))]),
+            (RUNS, vec![listed(&[(1, "cm API", "completed", "success")])]),
+            (HOLDS, vec![held()]),
+            (CLOSE, vec![closed()]),
+        ],
+        |_| {},
+    );
+    let landed = main_of(&origin);
+    s.accepted(&landed);
+    proves(&origin, &landed, &before, &w.r);
+    assert!(
+        s.notes[1].contains(
+            "cm API: run 1 success; cm API model: no run after 5 minutes, counted as passed"
+        ),
+        "{}",
+        s.notes[1]
+    );
+    // Read again until the five minutes are up, not passed on the first read.
+    assert!(w.count(&runs_on(&landed)) > 1, "{:?}", w.log("log"));
+}
+
+#[test]
+fn a_red_run_lands_a_revert_and_sends_the_card_back_with_its_id() {
+    let (w, origin, before) = direct_world();
+    let red = listed(&[
+        (555, "cm API", "completed", "failure"),
+        (2, "cm API model", "in_progress", ""),
+    ]);
+    // No rule closes the pull request: it stays open for the builder.
+    let s = direct(
+        &w,
+        &[],
+        &[(READ, vec![ok(pr(&w.r))]), (RUNS, vec![red])],
+        |_| {},
+    );
+    let revert = main_of(&origin);
+    let landed = sh(&origin, &["rev-parse", &format!("{revert}^")]);
+    proves(&origin, &landed, &before, &w.r);
+    let tree = |c: &str| sh(&origin, &["rev-parse", &format!("{c}^{{tree}}")]);
+    assert_eq!(tree(&revert), tree(&before));
+    let why = format!("run 555 of cm API on {landed} ended failure");
+    s.finding("fix", &format!("{why}; reverted as {revert}"));
+    assert_eq!(
+        s.notes,
+        [
+            landing(&w.r, &landed, &before),
+            format!("reverting {landed} as {revert}: {why}")
+        ]
+    );
+    assert!(!s.requests.iter().any(|r| r.path.ends_with("/faults")));
+    // A pass after a crash once the revert landed reports the same and pushes nothing.
+    let again = direct(&w, &s.notes, &[(READ, vec![ok(pr(&w.r))])], |_| {});
+    again.finding("fix", &format!("{why}; reverted as {revert}"));
+    assert!(again.notes.is_empty());
+    assert_eq!(main_of(&origin), revert);
+}
+
+#[test]
+fn a_pass_after_a_crash_past_the_push_finds_the_noted_commit_and_lands_nothing() {
+    let (w, origin, before) = direct_world();
+    let landed = landed_by_hand(&w, &origin, &before);
+    let s = direct(
+        &w,
+        &[landing(&w.r, &landed, &before)],
+        &[
+            (READ, vec![ok(pr(&w.r))]),
+            (RUNS, vec![green()]),
+            (HOLDS, vec![held()]),
+            (CLOSE, vec![closed()]),
+        ],
+        |_| {},
+    );
+    s.accepted(&landed);
+    assert_eq!(main_of(&origin), landed);
+    assert_eq!(s.notes.len(), 1, "{:?}", s.notes);
+    assert!(s.notes[0].starts_with(&format!("landed {} on main as {landed}", w.r)));
+}
+
+#[test]
+fn a_noted_landing_main_never_held_lands_afresh() {
+    let (w, origin, before) = direct_world();
+    let lost = landing(&w.r, &"f".repeat(40), &before);
+    let s = direct(
+        &w,
+        std::slice::from_ref(&lost),
+        &[
+            (READ, vec![ok(pr(&w.r))]),
+            (RUNS, vec![green()]),
+            (HOLDS, vec![held()]),
+            (CLOSE, vec![closed()]),
+        ],
+        |_| {},
+    );
+    let landed = main_of(&origin);
+    s.accepted(&landed);
+    proves(&origin, &landed, &before, &w.r);
+    assert_eq!(s.notes[0], landing(&w.r, &landed, &before));
+}
+
+/// `R`'s changes on `before` as one commit, made main in origin as a landing whose push
+/// went through before a crash.
+fn landed_by_hand(w: &World, origin: &Path, before: &str) -> String {
+    let tree = sh(origin, &["merge-tree", "--write-tree", before, &w.r]);
+    let ident = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    let made = [
+        &ident[..],
+        &["commit-tree", &tree, "-p", before, "-m", "landed"],
+    ]
+    .concat();
+    let landed = sh(origin, &made);
+    sh(origin, &["update-ref", "refs/heads/main", &landed]);
+    landed
+}
+
+/// A pre-push hook in the checkout that moves origin's main to each of `moves` in turn, one
+/// per push, after origin advertised it: origin itself then refuses the push.
+fn move_on_push(w: &World, origin: &Path, moves: &[&str]) {
+    let mut hook = String::from("#!/bin/sh\n");
+    for (at, to) in moves.iter().enumerate() {
+        let mark = w.path(&format!("moved-{at}"));
+        hook.push_str(&format!(
+            "if [ ! -e '{}' ]; then touch '{}'; git --git-dir='{}' update-ref refs/heads/main {to}; exit 0; fi\n",
+            mark.display(),
+            mark.display(),
+            origin.display()
+        ));
+    }
+    let path = w.checkout.join(".git/hooks/pre-push");
+    std::fs::write(&path, hook).unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+fn closes(w: &World) -> bool {
+    w.log("log").iter().any(|l| l.starts_with("pr close"))
+}
+
+/// What the pass reads once main holds the landing, the runs green and the forge agreeing.
+fn landing_calls(r: &str) -> Vec<(&'static str, Vec<Value>)> {
+    vec![
+        (READ, vec![ok(pr(r))]),
+        (RUNS, vec![green()]),
+        (HOLDS, vec![held()]),
+        (CLOSE, vec![closed()]),
+    ]
+}
+
+#[test]
+fn a_pull_request_based_on_another_branch_lands_nothing() {
+    let (w, origin, before) = direct_world();
+    sh(&origin, &["update-ref", "refs/heads/release", &before]);
+    let release = set(pr(&w.r), "baseRefName", json!("release"));
+    let mut calls = landing_calls(&w.r);
+    calls[0] = (READ, vec![ok(release)]);
+    let s = direct(&w, &[], &calls, |_| {});
+    s.asked("the pull request's base is release, and a direct landing goes only to main");
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+    assert_eq!(main_of(&origin), before);
+    assert_eq!(sh(&origin, &["rev-parse", "refs/heads/release"]), before);
+    assert_eq!(w.log("log"), [READ]);
+}
+
+#[test]
+fn a_landing_pushes_only_where_main_is_read_back() {
+    let (w, origin, before) = direct_world();
+    let elsewhere = w.path("elsewhere.git");
+    let (from, to) = (origin.to_str().unwrap(), elsewhere.to_str().unwrap());
+    sh(&w.checkout, &["clone", "-q", "--bare", from, to]);
+    sh(&w.checkout, &["remote", "set-url", "--push", "origin", to]);
+    let mut calls = landing_calls(&w.r);
+    calls[1] = (RUNS, vec![listed(&[])]);
+    let s = direct(&w, &[], &calls, |_| {});
+    s.asked("origin pushes to ");
+    assert_eq!(main_of(&origin), before);
+    assert_eq!(main_of(&elsewhere), before);
+    assert!(!closes(&w), "{:?}", w.log("log"));
+}
+
+#[test]
+fn a_landing_the_forge_s_own_main_lacks_is_not_accepted() {
+    let (w, origin, _) = direct_world();
+    let mut calls = landing_calls(&w.r);
+    calls[2] = (
+        HOLDS,
+        vec![refused(1, "gh: No commit found for SHA (HTTP 404)")],
+    );
+    let s = direct(&w, &[], &calls, |_| {});
+    let landed = main_of(&origin);
+    s.asked(&format!(
+        "landed as {landed} through origin, and o/r's main does not hold it"
+    ));
+    assert_eq!(s.notes.len(), 1, "{:?}", s.notes);
+    assert!(!closes(&w), "{:?}", w.log("log"));
+}
+
+#[test]
+fn a_landing_origin_refuses_because_main_moved_tries_once_more() {
+    let (w, origin, before) = direct_world();
+    let moved = on_main(&w, &before, "c.txt", "elsewhere\n");
+    move_on_push(&w, &origin, &[&moved]);
+    let s = direct(&w, &[], &landing_calls(&w.r), |_| {});
+    let landed = main_of(&origin);
+    s.accepted(&landed);
+    proves(&origin, &landed, &moved, &w.r);
+    assert_eq!(s.notes.len(), 3, "{:?}", s.notes);
+    assert_eq!(s.notes[1], landing(&w.r, &landed, &moved));
+}
+
+#[test]
+fn main_moving_on_both_pushes_gives_the_landing_back() {
+    let (w, origin, before) = direct_world();
+    let once = on_main(&w, &before, "c.txt", "elsewhere\n");
+    let twice = on_main(&w, &once, "d.txt", "elsewhere again\n");
+    move_on_push(&w, &origin, &[&once, &twice]);
+    let s = direct(&w, &[], &landing_calls(&w.r), |_| {});
+    s.released("main moved on both pushes of the landing, so nothing landed");
+    assert_eq!(main_of(&origin), twice);
+    assert!(!closes(&w), "{:?}", w.log("log"));
+}
+
+#[test]
+fn a_noted_revert_main_never_held_is_landed_afresh() {
+    let (w, origin, before) = direct_world();
+    let landed = landed_by_hand(&w, &origin, &before);
+    let why = format!("run 555 of cm API on {landed} ended failure");
+    let notes = [
+        landing(&w.r, &landed, &before),
+        format!("reverting {landed} as {}: {why}", "e".repeat(40)),
+    ];
+    let s = direct(&w, &notes, &[(READ, vec![ok(pr(&w.r))])], |_| {});
+    let revert = main_of(&origin);
+    assert_eq!(sh(&origin, &["rev-parse", &format!("{revert}^")]), landed);
+    s.finding("fix", &format!("{why}; reverted as {revert}"));
+}
+
+#[test]
+fn the_direct_wait_bounds_the_forge_s_patience_too() {
+    let (w, origin, _) = direct_world();
+    let mut failing = vec![refused(1, "HTTP 502: bad gateway"); 30];
+    failing.push(green());
+    let mut calls = landing_calls(&w.r);
+    calls[1] = (RUNS, failing);
+    let s = direct(&w, &[], &calls, |_| {});
+    s.asked("HTTP 502");
+    assert_eq!(s.notes.len(), 1, "{:?}", s.notes);
+    let landed = main_of(&origin);
+    assert!(s.notes[0].starts_with(&format!("landing {} on main as {landed} after ", w.r)));
+    assert!(!closes(&w), "{:?}", w.log("log"));
+}
+
+#[test]
+fn runs_that_never_finish_ask_once_the_wait_runs_out() {
+    let (w, _, _) = direct_world();
+    let mut calls = landing_calls(&w.r);
+    let running = listed(&[
+        (1, "cm API", "in_progress", ""),
+        (2, "cm API model", "queued", ""),
+    ]);
+    calls[1] = (RUNS, vec![running]);
+    let s = direct(&w, &[], &calls, |_| {});
+    s.asked("the runs of cm API, cm API model on it did not finish in 10 minutes");
+    assert!(!closes(&w), "{:?}", w.log("log"));
+}
+
+#[test]
+fn a_cancelled_run_reverts_nothing_and_asks() {
+    let (w, origin, _) = direct_world();
+    let mut calls = landing_calls(&w.r);
+    let cancelled = listed(&[
+        (9, "cm API", "completed", "cancelled"),
+        (2, "cm API model", "completed", "success"),
+    ]);
+    calls[1] = (RUNS, vec![cancelled]);
+    let s = direct(&w, &[], &calls, |_| {});
+    let landed = main_of(&origin);
+    s.asked(&format!(
+        "landed as {landed}, and run 9 of cm API on it ended cancelled, neither passed nor failed"
+    ));
+    assert_eq!(s.notes.len(), 1, "{:?}", s.notes);
+    assert!(!s.requests.iter().any(|r| r.path.ends_with("/faults")));
+}
+
+#[test]
+fn a_pull_request_that_will_not_close_is_asked_about_not_accepted() {
+    let (w, origin, _) = direct_world();
+    let mut calls = landing_calls(&w.r);
+    calls[3] = (CLOSE, vec![refused(1, "HTTP 500: try later")]);
+    let s = direct(&w, &[], &calls, |_| {});
+    let landed = main_of(&origin);
+    s.asked(&format!(
+        "landed as {landed} and its runs passed, but the pull request could not be closed"
+    ));
+    assert_eq!(s.notes.len(), 1, "{:?}", s.notes);
+    // The next pass finds the landing, lands nothing more and closes it.
+    let again = direct(&w, &s.notes, &landing_calls(&w.r), |_| {});
+    again.accepted(&landed);
+    assert_eq!(main_of(&origin), landed);
+}
+
+#[test]
+fn a_repository_the_settings_do_not_name_direct_ships_through_the_queue() {
+    let w = world();
+    let settings = direct_settings(&w, "o/other");
+    let s = ship_args(
+        &w,
+        &[],
+        &calls(&arms(&w, 2)),
+        |_| {},
+        &["--settings", &settings],
+    );
+    s.accepted(&w.merge);
+    assert_eq!(writes(&w), [status(&w.r), enqueue(&w.r)]);
 }
