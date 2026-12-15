@@ -76,7 +76,7 @@ fn view(card: &str, kind: &str) -> Value {
 fn working(mut view: Value, launch: &str, named: Option<&str>) -> Value {
     view["line"]["state"] = json!("working");
     view["detail"]["generation"] = json!(1);
-    let mut standing = json!({"kind": "working", "generation": 1, "launch": launch, "cut": false});
+    let mut standing = json!({"kind": "working", "claim": "claim-1", "generation": 1, "launch": launch, "cut": false});
     if let Some(named) = named {
         standing["named"] = json!(named);
     }

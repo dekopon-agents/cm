@@ -475,6 +475,30 @@ export even if tracing is disabled or misconfigured. With none set, the harness 
 and environment stay unchanged. Packets go to the worker on standard input. Use the final
 collector URL because cm's HTTP exporter follows no redirects.
 
+## Adjudication
+
+An adjudicator works a decision through six commands. `cm yields` lists the cards waiting on
+one, oldest first; `cm moves --card <yield>` the moves that would go through now and those
+refused; `cm packet --card <yield>` the packet it decides on; `cm queue --lane <lane>` the
+lane's claim order and what holds each card. These read with the `read` token. Without
+`--generation`, `cm packet` builds the packet from the card's view and the view of the card it
+is filed on (its text, standing and history, every verdict's findings, every submission's
+revision), and its last plain line is the SHA-256 of the text above it.
+
+`cm decide --card <yield> <move> --why-file why.toml` takes a move (`escalate`, `drop` or
+`resume`), and `cm escalate --card <yield> --why-file why.toml` escalates. The why is the TOML
+document `take_move` describes. Before anything is sent, every commit and
+`[<owner>/<name>:]<path>:<line>[-<line>]@<commit>` its evidence cites must resolve: a bare
+citation in the current folder's checkout, one naming a repository in the folder given by
+`--checkout <owner>/<name>=<folder>` or in the current checkout when its `origin` is that
+repository. Any that does not is named, and nothing is sent. cm adds `move` when the why has
+none, and appends a `[provenance]` table, which the why must not have: cm's version, `model`
+and `effort` from `CM_MODEL` and `CM_EFFORT`, `session` from `CLAUDE_CODE_SESSION_ID` or
+`CODEX_THREAD_ID`, `packet_sha256` of the packet `cm packet --card` builds at that moment,
+and under `resolved` the full commit each citation resolved to. A move is sent with the
+`adjudicate` token, minted with `cm --epoch <epoch> token mint --scope adjudicate` and bound to
+that epoch.
+
 ## cm-ci in a workflow
 
 `cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci

@@ -136,6 +136,8 @@ pub enum Error {
         expected: String,
         claimed: String,
     },
+    /// A why that did not pass cm's checks, every problem named; nothing was sent.
+    Why(Vec<crate::adjudicate::why::Problem>),
     /// An answer stopped after claiming, and the release did not confirm it was given back.
     AnswerRelease {
         stopped: Box<Error>,
@@ -189,6 +191,7 @@ impl Error {
             | Self::Stale(_)
             | Self::Unsent(_)
             | Self::AnswerClaimMismatch { .. }
+            | Self::Why(_)
             | Self::AnswerRelease { .. } => false,
         }
     }
@@ -345,6 +348,11 @@ impl fmt::Display for Error {
                     f,
                     "asked to answer {expected}, but the launch claimed {claimed}"
                 )
+            }
+            Self::Why(problems) => {
+                f.write_str("the why was not sent: ")?;
+                let named: Vec<String> = problems.iter().map(ToString::to_string).collect();
+                f.write_str(&named.join("; "))
             }
             Self::AnswerRelease {
                 stopped,
