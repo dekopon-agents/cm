@@ -56,6 +56,9 @@ progenitor = "=0.17.1"
 serde_json = "=1.0.157"
 syn = "=3.0.10"
 
+[workspace]
+members = ["cm-ci"]
+
 [profile.release]
 codegen-units = 1
 lto = true
