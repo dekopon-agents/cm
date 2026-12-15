@@ -120,10 +120,11 @@ fn hold_text(hold: &types::HoldView) -> String {
     }
 }
 
-/// A packet built from what the store keeps of a card: the card's view, the view of the
-/// card it is filed on, and the views of the cards their histories name: the gates, whose
-/// views hold the verdicts, and any other card a write opened. `text` is what
-/// is shown; `hash` is its SHA-256.
+/// A packet built from what the store keeps of a card: the card's view, the views up its
+/// subject chain (the card it is filed on, the card that one is filed on, and so on), and the
+/// views of every card a history read names, until none names a card not read: the gates,
+/// whose views hold the verdicts, and any other card a write opened. `text` is what is shown;
+/// `hash` is its SHA-256.
 #[derive(Serialize)]
 pub struct Built {
     card: String,
@@ -133,6 +134,8 @@ pub struct Built {
     seen: types::CardView,
     #[serde(skip_serializing_if = "Option::is_none")]
     subject: Option<types::CardView>,
+    /// The subject's subject, that card's subject, and so on.
+    above: Vec<types::CardView>,
     named: Vec<types::CardView>,
 }
 
@@ -143,19 +146,30 @@ fn card_id(name: &str) -> Result<Id, Error> {
     })
 }
 
-/// The cards the histories name that were not read yet: each card a write opened, and each
-/// gate a verdict judged. A card's view holds only the writes whose receipts name it, and a
-/// verdict's receipt names its gate, so a work card's verdicts are read from its gates.
-fn named(views: &[&types::CardView]) -> Vec<String> {
+/// A card of the packet, read once: a card the API does not serve fails the packet, named.
+async fn read(epoch: &Id, name: &str, asked: &mut Vec<String>) -> Result<types::CardView, Error> {
+    asked.push(name.to_owned());
+    view(epoch, &card_id(name)?)
+        .await
+        .map_err(|why| Error::PacketCard {
+            card: name.to_owned(),
+            why: Box::new(why),
+        })
+}
+
+/// The cards the histories name that were not asked for yet: each card a write opened, and
+/// each gate a verdict judged. A card's view holds only the writes whose receipts name it
+/// and the writes that opened it, so a work card's verdicts are read from its gates, and a
+/// gate another gate's verdict opened is named only in that gate's history.
+fn named(views: &[&types::CardView], asked: &[String]) -> Vec<String> {
     let mut cards: Vec<String> = Vec::new();
-    let read: Vec<&str> = views.iter().map(|v| v.line.card.as_str()).collect();
     for logged in views.iter().flat_map(|v| &v.history) {
         let judged = match &logged.receipt {
             Some(types::Receipt::Judged(judged)) => Some(&judged.card),
             _ => None,
         };
         for card in logged.opened.iter().chain(judged) {
-            if !read.contains(&card.as_str()) && !cards.contains(card) {
+            if !asked.contains(card) && !cards.contains(card) {
                 cards.push(card.clone());
             }
         }
@@ -164,28 +178,44 @@ fn named(views: &[&types::CardView]) -> Vec<String> {
 }
 
 /// The card's packet as cm builds it, for a yield with no claim packet: its text (a bug
-/// card's reason and filing), its history, the card it is filed on with its history, every
-/// verdict's findings and every submission's revision in those histories and in the cards
-/// they name, and the file revisions that card is pinned to. Every value is rendered as
-/// the document gives it.
+/// card's reason and filing), its history, each card up its subject chain with its history,
+/// every verdict's findings and every submission's revision in those histories and in the
+/// cards they name, read until none names a card not read, and the file revisions the work
+/// card in the chain is pinned to. Every value is rendered as the document gives it.
 pub async fn build(epoch: &Id, card: &Id) -> Result<Built, Error> {
-    let seen = view(epoch, card).await?;
-    let subject = match &seen.line.subject {
-        Some(subject) => Some(view(epoch, &card_id(subject)?).await?),
-        None => None,
-    };
-    let mut read = Vec::new();
-    for other in named(&std::iter::once(&seen).chain(&subject).collect::<Vec<_>>()) {
-        read.push(view(epoch, &card_id(&other)?).await?);
+    let mut asked = Vec::new();
+    let seen = read(epoch, card.as_str(), &mut asked).await?;
+    let mut chain = Vec::new();
+    let mut up = seen.line.subject.clone();
+    while let Some(subject) = up.take().filter(|s| !asked.contains(s)) {
+        let filed_on = read(epoch, &subject, &mut asked).await?;
+        up = filed_on.line.subject.clone();
+        chain.push(filed_on);
     }
-    let packet = render(epoch, &seen, subject.as_ref(), &read)?;
+    let mut read_named = Vec::new();
+    loop {
+        let views: Vec<_> = std::iter::once(&seen)
+            .chain(&chain)
+            .chain(&read_named)
+            .collect();
+        let more = named(&views, &asked);
+        if more.is_empty() {
+            break;
+        }
+        for other in more {
+            read_named.push(read(epoch, &other, &mut asked).await?);
+        }
+    }
+    let packet = render(epoch, &seen, &chain, &read_named)?;
+    let mut chain = chain.into_iter();
     Ok(Built {
         card: seen.line.card.clone(),
         hash: crate::git::sha256(packet.as_bytes()),
         packet,
         seen,
-        subject,
-        named: read,
+        subject: chain.next(),
+        above: chain.collect(),
+        named: read_named,
     })
 }
 
@@ -196,7 +226,7 @@ fn json(value: &impl Serialize) -> Result<String, Error> {
 fn render(
     epoch: &Id,
     seen: &types::CardView,
-    subject: Option<&types::CardView>,
+    chain: &[types::CardView],
     named: &[types::CardView],
 ) -> Result<String, Error> {
     let mut text = format!(
@@ -221,13 +251,19 @@ fn render(
         json(&seen.detail)?
     ));
     history(&mut text, &seen.history)?;
-    if let Some(subject) = subject {
+    let mut below = None;
+    for subject in chain {
+        let heading = match below {
+            None => "The card it is filed on".to_owned(),
+            Some(card) => format!("The card {card} is filed on"),
+        };
         text.push_str(&format!(
-            "\n## The card it is filed on\n\n{}\n\n### Its standing\n\n{}\n\n### Its history\n\n",
+            "\n## {heading}\n\n{}\n\n### Its standing\n\n{}\n\n### Its history\n\n",
             json(&subject.line)?,
             json(&subject.detail)?
         ));
         history(&mut text, &subject.history)?;
+        below = Some(&subject.line.card);
     }
     text.push_str("\n## The cards their histories name\n\n");
     if named.is_empty() {
@@ -238,7 +274,7 @@ fn render(
     }
     // A write a card's view and its gate's both hold is shown once, in the order written.
     let mut histories: Vec<&types::Logged> = std::iter::once(seen)
-        .chain(subject)
+        .chain(chain)
         .chain(named)
         .flat_map(|v| &v.history)
         .collect();
@@ -267,7 +303,11 @@ fn render(
             _ => {}
         }
     }
-    if let Some(types::RoleView::WorkView(work)) = subject.map(|s| &s.detail.role) {
+    let work = chain.iter().find_map(|c| match &c.detail.role {
+        types::RoleView::WorkView(work) => Some(work),
+        _ => None,
+    });
+    if let Some(work) = work {
         revisions.push(format!(
             "- its file {}, relies on {}",
             json(&work.file)?,

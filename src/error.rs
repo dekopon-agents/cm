@@ -138,6 +138,11 @@ pub enum Error {
     },
     /// A why that did not pass cm's checks, every problem named; nothing was sent.
     Why(Vec<crate::adjudicate::why::Problem>),
+    /// A card a built packet reads that the API did not serve: the packet is not built.
+    PacketCard {
+        card: String,
+        why: Box<Error>,
+    },
     /// An answer stopped after claiming, and the release did not confirm it was given back.
     AnswerRelease {
         stopped: Box<Error>,
@@ -192,6 +197,7 @@ impl Error {
             | Self::Unsent(_)
             | Self::AnswerClaimMismatch { .. }
             | Self::Why(_)
+            | Self::PacketCard { .. }
             | Self::AnswerRelease { .. } => false,
         }
     }
@@ -353,6 +359,9 @@ impl fmt::Display for Error {
                 f.write_str("the why was not sent: ")?;
                 let named: Vec<String> = problems.iter().map(ToString::to_string).collect();
                 f.write_str(&named.join("; "))
+            }
+            Self::PacketCard { card, why } => {
+                write!(f, "the packet's card {card} was not read: {why}")
             }
             Self::AnswerRelease {
                 stopped,

@@ -776,3 +776,315 @@ fn a_refused_move_is_printed_and_not_resent() {
         1
     );
 }
+
+/// A write that opened cards: every card in `opened` holds it, and so does its receipt's.
+fn submitted(seq: u64, card: &str, submission: u32, opened: &[&str]) -> Value {
+    json!({"seq": seq, "at": 90 + seq, "actor": "build", "verb": "submit",
+        "event": {"verb": "submit", "card": card, "generation": 1,
+            "revision": {"kind": "commit", "commit": format!("c0ffee{submission:02}")}, "adopts": []},
+        "receipt": {"kind": "submitted", "card": card, "submission": submission},
+        "opened": opened})
+}
+
+/// A verdict on `card` with one finding, opening `opened`.
+fn verdict(seq: u64, card: &str, verdict: &str, finding: &str, opened: &[&str]) -> Value {
+    let mut written = judged(
+        seq,
+        card,
+        verdict,
+        json!([{"row": "edges", "text": finding}]),
+    );
+    written["opened"] = json!(opened);
+    written
+}
+
+fn work_view(card: &str, history: Vec<Value>) -> Value {
+    let mut view = subject_view();
+    view["line"]["card"] = json!(card);
+    view["detail"]["role"]["file"]["reference"] = json!(format!(
+        "cmrn:demo:card/{card}@0123456789abcdef0123456789abcdef01234567"
+    ));
+    view["history"] = json!(history);
+    view
+}
+
+fn gate_on(card: &str, subject: &str, history: Vec<Value>) -> Value {
+    let mut view = gate_view(card, 1, json!({}));
+    view["line"]["subject"] = json!(subject);
+    view["detail"]["standing"] = json!({"kind": "planned"});
+    view["history"] = json!(history);
+    view
+}
+
+fn bug_on(card: &str, subject: &str, history: Vec<Value>) -> Value {
+    let mut view = yield_view();
+    view["line"]["card"] = json!(card);
+    view["line"]["subject"] = json!(subject);
+    view["history"] = json!(history);
+    view
+}
+
+/// A stand-in serving these views by their card, and nothing else.
+fn serving(views: Vec<Value>) -> StandIn {
+    StandIn::start(move |req: &Request, _| {
+        let name = req
+            .path
+            .strip_prefix("/v1/epochs/demo/cards/")
+            .unwrap_or("");
+        match views.iter().find(|v| v["line"]["card"] == name) {
+            Some(view) if req.method == "GET" => (200, view.to_string()),
+            _ => (404, problem("no_such_card", "no such card")),
+        }
+    })
+}
+
+/// The packet `cm packet --card` shows for `card`, and its hash; each card read once.
+fn packet_of(api: &StandIn, card: &str) -> (String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let args = ["--epoch", "demo", "--json", "packet", "--card", card];
+    let read = json_of(&cm(&api.url, dir.path(), &args));
+    let paths: Vec<String> = api.requests().iter().map(|r| r.path.clone()).collect();
+    let mut once = paths.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), paths.len(), "a card read twice: {paths:?}");
+    (
+        read["packet"].as_str().unwrap().to_owned(),
+        read["hash"].as_str().unwrap().to_owned(),
+    )
+}
+
+fn holds(shown: &str, parts: &[&str]) {
+    let missing: Vec<&&str> = parts.iter().filter(|p| !shown.contains(**p)).collect();
+    assert!(missing.is_empty(), "{missing:?} missing from:\n{shown}");
+    let findings = shown.split("## Findings").nth(1).unwrap();
+    let findings = findings.split("## Revisions").next().unwrap();
+    let mut events: Vec<u64> = findings
+        .lines()
+        .filter_map(|l| l.strip_prefix("- event "))
+        .map(|l| l.split(':').next().unwrap().parse().unwrap())
+        .collect();
+    let written = events.clone();
+    events.sort();
+    events.dedup();
+    assert_eq!(written, events, "each verdict once, in the order written");
+}
+
+/// A triage ask: its yield is filed on the bug card the round cap filed on the work card, so
+/// the work card is two cards up. The packet holds the preflight's verdict, both rounds'
+/// findings, the work card's submissions and its file.
+#[test]
+fn an_asks_packet_holds_the_work_card_two_up_and_every_round() {
+    let created = json!({"seq": 1, "at": 1, "actor": "plan", "verb": "create",
+        "opened": ["w~pre~1"]});
+    let pre = verdict(2, "w~pre~1", "accept", "preflight: the card is enough", &[]);
+    let one = submitted(10, "w", 1, &["w~review~1", "w~peer~1"]);
+    let review_one = verdict(
+        11,
+        "w~review~1",
+        "fix",
+        "round one: no empty-lane test",
+        &[],
+    );
+    let peer_one = verdict(12, "w~peer~1", "fix", "round one: unchecked lane name", &[]);
+    let two = submitted(20, "w", 2, &["w~review~2", "w~peer~2"]);
+    let review_two = verdict(
+        21,
+        "w~review~2",
+        "fix",
+        "round two: still no empty-lane test",
+        &[],
+    );
+    let capped = verdict(
+        22,
+        "w~peer~2",
+        "accept",
+        "round two: fine by me",
+        &["w~bug~1"],
+    );
+    let asked = json!({"seq": 30, "at": 130, "actor": "triage", "verb": "ask",
+        "receipt": {"kind": "asked", "card": "w~bug~1", "bug": "w~bug~1~bug~1"},
+        "opened": ["w~bug~1~bug~1"]});
+    let api = serving(vec![
+        bug_on("w~bug~1~bug~1", "w~bug~1", vec![asked.clone()]),
+        bug_on("w~bug~1", "w", vec![capped.clone(), asked]),
+        work_view("w", vec![created.clone(), one.clone(), two.clone()]),
+        gate_on("w~pre~1", "w", vec![created, pre]),
+        gate_on("w~review~1", "w", vec![one.clone(), review_one]),
+        gate_on("w~peer~1", "w", vec![one, peer_one]),
+        gate_on("w~review~2", "w", vec![two.clone(), review_two]),
+        gate_on("w~peer~2", "w", vec![two, capped]),
+    ]);
+    let (shown, hash) = packet_of(&api, "w~bug~1~bug~1");
+    assert_eq!(hash, sha256(&shown));
+    holds(
+        &shown,
+        &[
+            "## The card it is filed on",
+            "## The card w~bug~1 is filed on",
+            "event 2: w~pre~1 generation 1 accept",
+            "round one: no empty-lane test",
+            "round one: unchecked lane name",
+            "round two: still no empty-lane test",
+            "event 22: w~peer~2 generation 1 accept",
+            r#"event 10: w generation 1: {"commit":"c0ffee01","kind":"commit"}"#,
+            r#"event 20: w generation 1: {"commit":"c0ffee02","kind":"commit"}"#,
+            "cmrn:demo:card/w@0123456789abcdef0123456789abcdef01234567",
+        ],
+    );
+}
+
+/// The views of a lane whose first stage is a check, whose accept opens two review gates,
+/// over two rounds; `later` is round two's second-stage finding.
+fn checked_lane(later: &str) -> Vec<Value> {
+    let one = submitted(10, "c", 1, &["c~check~1"]);
+    let check_one = verdict(
+        11,
+        "c~check~1",
+        "accept",
+        "check one passes",
+        &["c~review~1", "c~peer~1"],
+    );
+    let review_one = verdict(12, "c~review~1", "fix", "round one: review finding", &[]);
+    let peer_one = verdict(13, "c~peer~1", "fix", "round one: peer finding", &[]);
+    let two = submitted(20, "c", 2, &["c~check~2"]);
+    let check_two = verdict(
+        21,
+        "c~check~2",
+        "accept",
+        "check two passes",
+        &["c~review~2", "c~peer~2"],
+    );
+    let review_two = verdict(22, "c~review~2", "fix", later, &[]);
+    let peer_two = verdict(
+        23,
+        "c~peer~2",
+        "fix",
+        "round two: peer finding",
+        &["c~bug~1"],
+    );
+    vec![
+        bug_on("c~bug~1", "c", vec![peer_two.clone()]),
+        work_view("c", vec![one.clone(), two.clone()]),
+        gate_on("c~check~1", "c", vec![one, check_one.clone()]),
+        gate_on("c~review~1", "c", vec![check_one.clone(), review_one]),
+        gate_on("c~peer~1", "c", vec![check_one, peer_one]),
+        gate_on("c~check~2", "c", vec![two, check_two.clone()]),
+        gate_on("c~review~2", "c", vec![check_two.clone(), review_two]),
+        gate_on("c~peer~2", "c", vec![check_two, peer_two]),
+    ]
+}
+
+/// A lane whose first stage is a check: the reviews are opened by the check's accept, not by
+/// the work card. The packet holds every round's findings, and a later stage's finding is
+/// under the hash.
+#[test]
+fn a_packet_holds_the_findings_of_gates_a_check_opened() {
+    let (shown, hash) = packet_of(
+        &serving(checked_lane("round two: review finding")),
+        "c~bug~1",
+    );
+    holds(
+        &shown,
+        &[
+            "check one passes",
+            "round one: review finding",
+            "round one: peer finding",
+            "check two passes",
+            "round two: review finding",
+            "round two: peer finding",
+        ],
+    );
+    let (changed, other) = packet_of(
+        &serving(checked_lane("round two: another finding")),
+        "c~bug~1",
+    );
+    assert!(changed.contains("round two: another finding"), "{changed}");
+    assert_ne!(hash, other, "a later stage's finding is under the hash");
+}
+
+/// A round two where the first reviewer's accept opens the second reviewer's gate, whose
+/// accept opens the ship gate, whose verdict files the yield; round one went the same way to
+/// a fix from the second reviewer. The packet holds all three of round two's verdicts and the
+/// finding of round one's second reviewer, which no card but its own gate holds.
+#[test]
+fn a_packet_holds_the_verdicts_of_gates_a_gate_opened() {
+    let one = submitted(10, "s", 1, &["s~review~1"]);
+    let review_one = verdict(
+        11,
+        "s~review~1",
+        "accept",
+        "round one: review accepts",
+        &["s~peer~1"],
+    );
+    let peer_one = verdict(12, "s~peer~1", "fix", "round one: peer finding", &[]);
+    let two = submitted(20, "s", 2, &["s~review~2"]);
+    let review_two = verdict(
+        21,
+        "s~review~2",
+        "accept",
+        "round two: review accepts",
+        &["s~peer~2"],
+    );
+    let peer_two = verdict(
+        22,
+        "s~peer~2",
+        "accept",
+        "round two: peer accepts",
+        &["s~ship~2"],
+    );
+    let ship = verdict(
+        23,
+        "s~ship~2",
+        "fix",
+        "round two: the merge was refused",
+        &["s~bug~1"],
+    );
+    let api = serving(vec![
+        bug_on("s~bug~1", "s", vec![ship.clone()]),
+        work_view("s", vec![one.clone(), two.clone()]),
+        gate_on("s~review~1", "s", vec![one, review_one.clone()]),
+        gate_on("s~peer~1", "s", vec![review_one, peer_one]),
+        gate_on("s~review~2", "s", vec![two, review_two.clone()]),
+        gate_on("s~peer~2", "s", vec![review_two, peer_two.clone()]),
+        gate_on("s~ship~2", "s", vec![peer_two, ship]),
+    ]);
+    let (shown, _) = packet_of(&api, "s~bug~1");
+    holds(
+        &shown,
+        &[
+            "event 21: s~review~2 generation 1 accept",
+            "event 22: s~peer~2 generation 1 accept",
+            "event 23: s~ship~2 generation 1 fix",
+            "round two: the merge was refused",
+            "event 12: s~peer~1 generation 1 fix",
+            "round one: peer finding",
+        ],
+    );
+}
+
+/// A card the walk reaches that the API does not serve fails the packet, named, and so
+/// nothing is decided on it.
+#[test]
+fn a_card_the_api_does_not_serve_fails_the_packet_named() {
+    let mut views = checked_lane("round two: review finding");
+    views.retain(|v| v["line"]["card"] != "c~review~1");
+    let api = serving(views);
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &["--epoch", "demo", "packet", "--card", "c~bug~1"],
+    );
+    assert!(!out.status.success());
+    let (plain, err) = text(&out);
+    assert!(plain.is_empty(), "{plain}");
+    assert!(
+        err.contains(
+            "the packet's card c~review~1 was not read: refused no_such_card: no such card"
+        ),
+        "{err}"
+    );
+}
