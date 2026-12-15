@@ -257,9 +257,10 @@ new launch directory, the worker can keep an unanswered release in `.cm/unsent.j
 A review of a bug card's `replace` judges the commit holding the successor's card file, so the
 worker clones the repository the top-level `ledger` setting names instead of the card's.
 `ledger` must name a `[repositories]` entry; without it, such a review clones the lane's
-origin. When origin answers but cannot give the commit a review, ship or preflight checks
-out, the worker gives the claim back once and the next pass pauses the lane with a fault
-naming the commit and the origin.
+origin. When a worker lays out a review's, ship gate's or preflight's worktree and origin
+refuses the commit as an object it does not hold (Git's `not our ref`), the worker gives the
+claim back once and the next pass pauses the lane with a fault naming the commit and the
+origin. Any other failed fetch is an ordinary setup failure, retried with backoff.
 
 Only `cm run --loop` starts merge work. Settings with `[lanes.merge]` require
 `[repositories]` so the worker can claim before cloning. When a ship gate reports

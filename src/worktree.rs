@@ -730,6 +730,11 @@ pub(crate) fn merge_history(
 /// `commit`, fetched from origin by its id, and read back as that commit.
 fn fetched(dir: &Path, commit: &Oid) -> Result<Oid, Error> {
     crate::git::fetch(dir, commit.as_str())?;
+    peeled(dir, commit)
+}
+
+/// `commit`, already fetched, read back as that commit.
+fn peeled(dir: &Path, commit: &Oid) -> Result<Oid, Error> {
     let peeled = crate::git::commit(dir, commit.as_str())?;
     match peeled == *commit {
         true => Ok(peeled),
@@ -739,24 +744,34 @@ fn fetched(dir: &Path, commit: &Oid) -> Result<Oid, Error> {
     }
 }
 
-/// `commit`, which a review, ship or preflight checks out, fetched from origin by its id. When
-/// that fails while origin still answers, origin does not hold the commit: the error says so,
-/// and keeps the fetch's own.
+/// What Git prints when origin refuses to send an object it does not hold: protocol v2's
+/// `upload-pack: not our ref`, and protocol v0's refusal of an unadvertised object.
+const REFUSED: [&str; 2] = [
+    "upload-pack: not our ref",
+    "does not allow request for unadvertised object",
+];
+
+/// `commit`, which a review, preflight or another scratch checkout lays out, fetched from
+/// origin by its id. Only when the fetch fails with origin's own refusal of the object does
+/// the error say origin lacks it, keeping the fetch's error. Any other failure (the network,
+/// a lock, a fetch cut short) is returned as it is, and the claim is set up again.
 fn in_origin(dir: &Path, commit: &Oid) -> Result<Oid, Error> {
-    fetched(dir, commit).map_err(|why| match crate::git::remote_has(dir, "main") {
-        Ok(_) => Error::NotInOrigin {
-            commit: commit.to_string(),
-            origin: git(dir, &["remote", "get-url", "origin"]).map_or_else(
-                |error| format!("origin ({error})"),
-                |url| uncredentialed(&url),
-            ),
-            why: Box::new(why),
-        },
-        Err(unanswered) => {
-            eprintln!("cm: origin did not answer after the fetch of {commit} failed: {unanswered}");
-            why
+    match crate::git::fetch(dir, commit.as_str()) {
+        Err(error @ Error::Tool { .. })
+            if REFUSED.iter().any(|r| error.to_string().contains(r)) =>
+        {
+            return Err(Error::NotInOrigin {
+                commit: commit.to_string(),
+                origin: git(dir, &["remote", "get-url", "origin"]).map_or_else(
+                    |error| format!("origin ({error})"),
+                    |url| uncredentialed(&url),
+                ),
+                why: Box::new(error),
+            });
         }
-    })
+        fetch => fetch?,
+    }
+    peeled(dir, commit)
 }
 
 /// `HEAD` detached at `commit`, which must then be `HEAD`. A scratch worktree, which the

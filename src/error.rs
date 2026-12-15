@@ -127,8 +127,8 @@ pub enum Error {
         base_origin: String,
         target_origin: String,
     },
-    /// Origin answers, but a fetch of the commit a claim checks out by id fails: origin
-    /// does not hold it, and the same claim set up again fetches from the same origin.
+    /// Origin refused the commit a claim checks out by id as an object it does not hold,
+    /// and the same claim set up again fetches from the same origin.
     NotInOrigin {
         commit: String,
         origin: String,

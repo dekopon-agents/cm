@@ -279,6 +279,101 @@ fn a_commit_its_origin_lacks_gives_the_claim_back_once_and_faults_the_lane() {
     }
 }
 
+#[test]
+fn a_fetch_cut_short_is_set_up_again_and_reviewed_without_a_fault() {
+    let rig = Rig::new();
+    let x = repository(&rig.path("x"), &[("source", "in x\n")]);
+    // Origin holds the judged commit: it is origin's main.
+    let judged = sh(&x, &["rev-parse", "HEAD"]);
+    let origin = rig.path("x/origin.git");
+    repositories::settings(&rig, &format!("\"a/x\" = {origin:?}"));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+set -e
+cat > packet-seen
+printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
+"#,
+    );
+    let state = rig.basic(Vec::new());
+    let events = RefCell::new(state.events.clone());
+    let served = judged.clone();
+    let reviewed = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            let cards: &[&str] = if reviewed.get() { &[] } else { &["review"] };
+            return (
+                200,
+                json!({"lanes": [lane("build", cards, 1, 0)]}).to_string(),
+            );
+        }
+        if req.path.ends_with("/starts") {
+            record_start(&events, req, seconds());
+        }
+        if req.path == EVENTS {
+            return event_page(&events);
+        }
+        if req.path.ends_with("/claims") {
+            let target = repositories::target("review", "a/x");
+            let claimed = repositories::reply("review", "review", Some(target), Some(&served));
+            return (200, claimed.to_string());
+        }
+        if req.path == "/v1/epochs/demo/cards/review" {
+            return (
+                200,
+                repositories::reviews_result("review", "resume").to_string(),
+            );
+        }
+        if req.path.ends_with("/claim-review/result") {
+            reviewed.set(true);
+            let receipt = json!({"kind": "judged", "card": "review", "verdict": "accept"});
+            return (
+                200,
+                json!({"repeated": false, "receipt": receipt, "opened": []}).to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    // The first fetch of the judged commit is cut short, as a dropped connection would be.
+    let command = rig.git_wrapper(
+        &api,
+        &format!(
+            r#"
+case "$*" in
+    *fetch*{judged}*)
+        if [ ! -f "$HOME/cut-short" ]; then
+            : > "$HOME/cut-short"
+            echo "fatal: early EOF" >&2
+            exit 128
+        fi ;;
+esac
+"#
+        ),
+    );
+    let runner = rig.run_with(command, "1");
+    let results = calls(&api, "/claim-review/result", 1);
+    let stderr = text(&runner.stop()).1;
+    assert!(rig.path("home/cut-short").exists(), "{stderr}");
+    assert_eq!(results[0].json()["verdict"], "accept", "{stderr}");
+    let released = requests(&api, "/release");
+    assert_eq!(released.len(), 1, "{stderr}");
+    assert_eq!(released[0].json()["setup"], true);
+    assert!(requests(&api, "/faults").is_empty(), "{stderr}");
+    let claims = requests(&api, "/claims");
+    assert_eq!(claims.len(), 2, "{stderr}");
+    let clone = rig
+        .path("trees/build")
+        .join(claims[1].json()["launch"].as_str().unwrap());
+    assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), judged);
+    assert_eq!(
+        fs::read_to_string(clone.join("packet-seen"))
+            .unwrap()
+            .trim(),
+        "review"
+    );
+}
+
 fn seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
