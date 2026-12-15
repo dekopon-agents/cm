@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::api::types::Problem;
+use crate::api::types::{Problem, StateWord};
 use crate::id::Id;
 
 pub(crate) const DIRECT_GRANT: &str = ".cm-direct.toml";
@@ -14,6 +14,17 @@ pub enum GrantProblem {
     Read(Box<Error>),
     Invalid(Box<toml::de::Error>),
     OtherRepository(String),
+}
+
+/// Why `card first` will not move a card.
+#[derive(Debug)]
+pub enum Unmovable {
+    /// A preflight, gate or bug card: cm made it and seats it.
+    MadeByCm(&'static str),
+    /// Claimed or submitted.
+    Started(StateWord),
+    /// Shipped or cancelled.
+    Finished(StateWord),
 }
 
 #[derive(Debug)]
@@ -53,6 +64,11 @@ pub enum Error {
     },
     /// What the command was given does not hold.
     Input(String),
+    /// `card first` was given a card that is not a waiting work card.
+    Unmovable {
+        card: String,
+        why: Unmovable,
+    },
     MissingEpoch,
     EpochEnvironment(String),
     MissingConfigDirectory,
@@ -148,6 +164,7 @@ impl Error {
             | Self::Tool { .. }
             | Self::Io { .. }
             | Self::Input(_)
+            | Self::Unmovable { .. }
             | Self::MissingEpoch
             | Self::EpochEnvironment(_)
             | Self::MissingConfigDirectory
@@ -204,6 +221,20 @@ impl fmt::Display for Error {
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
             Self::Input(why) => f.write_str(why),
+            Self::Unmovable { card, why } => match why {
+                Unmovable::MadeByCm(kind) => write!(
+                    f,
+                    "{card} is a {kind} card, made by cm: only a waiting work card goes first"
+                ),
+                Unmovable::Started(state) => write!(
+                    f,
+                    "{card} has started ({state}): only a waiting work card goes first"
+                ),
+                Unmovable::Finished(state) => write!(
+                    f,
+                    "{card} has finished ({state}): only a waiting work card goes first"
+                ),
+            },
             Self::MissingEpoch => {
                 f.write_str("--epoch, CM_EPOCH or an epoch in the user's cm config is needed")
             }

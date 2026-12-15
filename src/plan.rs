@@ -1,6 +1,9 @@
 //! The plan, run, read and admin commands: each one call, or for `epoch apply` three
 //! steps, on the generated client.
 
+mod first;
+pub use first::first;
+
 use std::path::Path;
 
 use crate::Ctx;
@@ -162,20 +165,14 @@ pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error
 pub async fn edit(ctx: &Ctx, card: &Id, lane: Option<Id>, swap: Option<Id>) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let seen = view(epoch, card).await?;
-    let (edits, lineage) = (seen.detail.edits, seen.lineage);
     let body = match (lane, swap) {
         (Some(lane), None) => types::EditBody::ToLane(types::EditBodyToLane {
             change: types::EditBodyToLaneChange::Lane,
-            edits,
+            edits: seen.detail.edits,
             lane: lane.to_string(),
-            lineage,
+            lineage: seen.lineage,
         }),
-        (None, Some(other)) => types::EditBody::SwapWith(types::EditBodySwapWith {
-            card: other.to_string(),
-            change: types::EditBodySwapWithChange::Swap,
-            edits,
-            lineage,
-        }),
+        (None, Some(other)) => swap_with(&seen, other.as_str()),
         (Some(_), Some(_)) | (None, None) => {
             return Err(Error::Input("give one of --lane and --swap".to_owned()));
         }
@@ -187,6 +184,16 @@ pub async fn edit(ctx: &Ctx, card: &Id, lane: Option<Id>, swap: Option<Id>) -> R
         card.as_str(),
         &body
     )?)
+}
+
+/// A swap of the card as `seen` read it with `other`, on its belt.
+fn swap_with(seen: &types::CardView, other: &str) -> types::EditBody {
+    types::EditBody::SwapWith(types::EditBodySwapWith {
+        card: other.to_owned(),
+        change: types::EditBodySwapWithChange::Swap,
+        edits: seen.detail.edits,
+        lineage: seen.lineage.clone(),
+    })
 }
 
 /// A re-pin names the commit the card is moved from, as its view shows it.
