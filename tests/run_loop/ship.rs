@@ -965,3 +965,97 @@ fn a_pass_during_release_cannot_spend_the_ship_skip() {
     }
     assert_eq!(starts, [3], "{stderr}");
 }
+
+/// The loop hands `[lanes.ship]`'s direct repositories to its ship worker, which lands the
+/// reviewed head as one commit on main and waits for the named workflow, with no queue.
+#[test]
+fn the_loop_lands_a_direct_repository_as_one_commit_on_main() {
+    let rig = Rig::new();
+    configure(&rig, 6);
+    ship_capacity(&rig, 1);
+    let origin = rig.path("one/origin.git");
+    let mut settings = fs::read_to_string(rig.path("settings.toml"))
+        .unwrap()
+        .replace("checkout = \"work\"\n", "");
+    settings.push_str(&format!(
+        "\n[lanes.ship.repositories.\"O/one\"]\ndirect = true\nworkflows = [\"ci\"]\n\n[repositories]\n\"O/one\" = {origin:?}\n"
+    ));
+    rig.settings(&settings);
+    let work = repository(&rig.path("one"), &[("source", "one")]);
+    sh(&work, &["push", "-q", "origin", "main"]);
+    let before = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["checkout", "-qb", "change"]);
+    fs::write(work.join("reviewed"), "one").unwrap();
+    sh(&work, &["add", "reviewed"]);
+    sh(&work, &["commit", "-qm", "reviewed"]);
+    let head = sh(&work, &["rev-parse", "HEAD"]);
+    sh(&work, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+    let pull = json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":{
+        "id":"one", "state":"OPEN", "mergeable":"MERGEABLE", "baseRefName":"main",
+        "headRefOid":head, "isMergeQueueEnabled":false, "mergeCommit":null,
+        "mergeQueueEntry":null, "timelineItems":{"nodes":[]}}}}});
+    fs::write(rig.path("home/one-open"), pull.to_string()).unwrap();
+    tool(
+        &rig.path("bin"),
+        "gh",
+        r#"
+case "$*" in
+  *"query Pull"*) cat "$HOME/one-open" ;;
+  "run list -R O/one --commit "*)
+    echo '[{"databaseId":1,"workflowName":"ci","status":"completed","conclusion":"success"}]' ;;
+  "api repos/O/one/compare/"*"...main --jq .status") echo ahead ;;
+  "pr close 7 -R O/one --comment "*) echo "$*" > "$HOME/one-closed" ;;
+  *) exit 4 ;;
+esac
+"#,
+    );
+    let state = rig.basic(Vec::new());
+    let reviewed = head.clone();
+    let api = StandIn::start(move |req, _| {
+        let path = req.path.as_str();
+        if path == DEMAND {
+            return (
+                200,
+                json!({"lanes":[lane("ship", &["one"], 1, 0)]}).to_string(),
+            );
+        }
+        if path.ends_with(CLAIM) {
+            return ship_claim("one", "one", "O/one", &reviewed);
+        }
+        if path.contains("/cards/") {
+            return gate(path.rsplit('/').next().unwrap());
+        }
+        if path.ends_with("/notes") || path.ends_with("/result") {
+            let receipt = match path.ends_with("/notes") {
+                true => json!({"kind":"noted","card":"one"}),
+                false => json!({"kind":"judged","card":"one","verdict":"accept"}),
+            };
+            return (
+                200,
+                json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    let mut command = rig.cmd(&api);
+    command
+        .env("CM_SHIP_MINUTE_MS", "200")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
+    let runner = rig.run_with(command, "1");
+    until(|| (!requests(&api, "/result").is_empty()).then_some(()));
+    let stderr = text(&runner.stop()).1;
+    let landed = sh(&origin, &["rev-parse", "refs/heads/main"]);
+    let result = requests(&api, "claim-one/result")[0].json();
+    assert_eq!(result["verdict"], "accept", "{stderr}");
+    assert_eq!(result["merge_commit"], landed.as_str());
+    assert_eq!(sh(&origin, &["rev-parse", &format!("{landed}^")]), before);
+    assert_eq!(
+        sh(&origin, &["rev-parse", &format!("{landed}^{{tree}}")]),
+        sh(&origin, &["rev-parse", &format!("{head}^{{tree}}")])
+    );
+    let closed = fs::read_to_string(rig.path("home/one-closed")).unwrap();
+    assert!(closed.contains(&landed), "{closed}");
+}

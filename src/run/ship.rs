@@ -5,6 +5,11 @@
 //! or went unanswered, and the deadline's last read all go through it. Before each forge write
 //! that is not harmless to repeat, a note names the forge's own ids, and a step goes forward
 //! only on evidence under those ids. Ownership comes from those ids, never from a clock.
+//! A repository the settings name direct has no queue: `direct` lands it by a commit of its own.
+
+mod direct;
+
+pub(crate) use direct::Directs;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -382,6 +387,7 @@ pub(super) async fn run(
     claimed: &types::ClaimReplyClaimed,
     source: Source<'_>,
     status: Option<&Path>,
+    directs: &Directs,
 ) -> Result<End, Error> {
     if claimed.card_kind != types::CardKind::Ship {
         return Ok(End::Release(format!(
@@ -429,11 +435,15 @@ pub(super) async fn run(
     {
         return Ok(End::Release(why));
     }
-    pass.run().await
+    match directs.workflows(&pass.forge.repo) {
+        Some(workflows) => pass.direct(workflows, directs.wait_minutes).await,
+        None => pass.run().await,
+    }
 }
 
 struct Pass<'a> {
     status: Option<&'a Path>,
+    card: String,
     epoch: &'a Id,
     held: &'a Held,
     forge: Forge<'a>,
@@ -472,6 +482,7 @@ impl<'a> Pass<'a> {
             .filter(|n| !matches!(note(&n.note), Note::Closed) || asked.contains(&n.generation));
         Ok(Self {
             status,
+            card: card.to_owned(),
             epoch,
             held,
             forge: Forge {
@@ -492,6 +503,10 @@ impl<'a> Pass<'a> {
             Err(Halt::Out(why)) => self.out(why).await,
             Err(halt) => Err(halt),
         };
+        Self::ended(end)
+    }
+
+    fn ended(end: Result<End, Halt>) -> Result<End, Error> {
         match end {
             Ok(end) => Ok(end),
             Err(Halt::Cancelled) => Ok(End::Cancelled),
