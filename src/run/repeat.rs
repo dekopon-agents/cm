@@ -17,6 +17,7 @@ use tracing::Instrument;
 
 use super::gauge::{Account, Gate, Permission, ResetTime};
 use super::history::{self, Budget, Targets};
+use super::release;
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
 use super::ship::Source;
 use super::wait::{Notices, Read};
@@ -88,6 +89,7 @@ pub(super) async fn run(
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
     let mut clean = BTreeSet::new();
+    let mut releaser = release::Releaser::default();
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
         let timer = PassTimer(began);
@@ -145,6 +147,13 @@ pub(super) async fn run(
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
         setups.print_holds(&mut setup_holds);
+        // After the pass's starts, so the release never delays a worker.
+        if let Ok(config) = &config
+            && let Some(release) = &config.runner.release
+            && !interrupt.wait(Duration::ZERO).await
+        {
+            releaser.pass(epoch, release, Path::new(".")).await;
+        }
         drop(timer);
         let stopped = match &mut reload {
             Some(reload) => reload.between_passes(&mut interrupt, began, every).await,
@@ -721,6 +730,7 @@ struct Settings {
     #[serde(default)]
     push_through: Vec<toml::Value>,
     repositories: Option<BTreeMap<String, toml::Value>>,
+    release: Option<release::Settings>,
     #[serde(skip)]
     malformed_ceilings: BTreeMap<String, Vec<String>>,
 }
