@@ -114,10 +114,15 @@ enum Note<'a> {
         head: &'a str,
         entry: &'a str,
     },
-    /// Step 4's one re-run for a head, before the forge write: the runs and jobs it re-runs.
+    /// Step 4's one re-run for a head, before the forge write: the runs and jobs it re-runs,
+    /// then each check it re-runs, its failed jobs and its first run's address.
     Retry {
         head: &'a str,
         what: &'a str,
+    },
+    /// The re-run for a head is over: whether it passed, and what it re-ran.
+    Over {
+        head: &'a str,
     },
     /// Before a dequeue, naming the entry: the script's from then on, whatever comes after.
     Taking {
@@ -134,6 +139,7 @@ const AFTER: &str = " after removal ";
 const ARMED: &str = "armed the merge queue for ";
 const RETRY: &str = "retry used for ";
 const RERAN: &str = "rerun of runs ";
+const OVER: &str = "rerun for ";
 const TAKING: &str = "taking entry ";
 const OUT: &str = " out of the merge queue";
 const CLOSING: &str = "closed: ";
@@ -148,6 +154,9 @@ fn note(text: &str) -> Note<'_> {
     }
     if let Some((head, what)) = split(RETRY, ": ") {
         return Note::Retry { head, what };
+    }
+    if let Some((head, _)) = split(OVER, " ") {
+        return Note::Over { head };
     }
     if let Some((entry, _)) = split(TAKING, OUT) {
         return Note::Taking { entry };
@@ -171,14 +180,50 @@ fn minute() -> Duration {
     Duration::from_secs(60)
 }
 
+/// The check whose failure can stand for jobs that were cancelled or timed out behind it.
+const SUMMARY: &str = "quality (stable)";
+
 enum Checks {
     Passed,
     /// Still running, including the names of required checks not yet reported.
     Pending(Vec<String>),
-    /// Timed out or cancelled: the first one's name, and each one's run and job, when every
-    /// link names them.
-    Late(String, Option<Vec<(String, String)>>),
+    /// Ran as Actions jobs and did not pass: what the one re-run re-runs, or what it re-ran
+    /// still shown.
+    Missed(Vec<Missed>),
+    /// Timed out or cancelled with no Actions job its link names: the first one's name.
+    Late(String),
     Failed(String),
+}
+
+/// A required check that ran as an Actions job and did not pass.
+struct Missed {
+    name: String,
+    /// In the forge's words: `FAILURE`, `TIMED_OUT`, `CANCELLED`.
+    state: String,
+    run: String,
+    job: String,
+    link: String,
+    /// The jobs that did not pass, each with how it ended: the check's own, or the ones
+    /// behind a summary.
+    jobs: Vec<forge::Unpassed>,
+}
+
+impl Missed {
+    /// What the retry's note says of it, so a week of notes counts which checks fail by
+    /// chance without opening a run.
+    fn told(&self) -> String {
+        let each: Vec<String> = (self.jobs.iter())
+            .map(|j| format!("{} ({})", j.name, j.conclusion))
+            .collect();
+        let jobs = match each.as_slice() {
+            [job] => format!("job {job}"),
+            each => format!("jobs {}", each.join(", ")),
+        };
+        format!(
+            "{}: {} in {jobs}, first run {}",
+            self.name, self.state, self.link
+        )
+    }
 }
 
 /// Whether the entry the queue holds is this script's: named by an open note, "armed" or
@@ -509,7 +554,22 @@ impl<'a> Pass<'a> {
         self.retry()
             .and_then(|what| what.strip_prefix(RERAN))
             .and_then(|runs| runs.split_once(", jobs "))
-            .is_some_and(|(_, jobs)| jobs.split(' ').any(|j| j == job))
+            .and_then(|(_, jobs)| jobs.split(';').next())
+            .is_some_and(|jobs| jobs.split(' ').any(|j| j == job))
+    }
+
+    /// Once the open re-run for `R` is over, one note of whether it passed and what it re-ran.
+    async fn over(&mut self, how: &str) -> Result<(), Halt> {
+        let Some(what) = self.retry().map(str::to_owned) else {
+            return Ok(());
+        };
+        let noted = |n: &String| matches!(note(n), Note::Over { head } if head == self.head());
+        if self.open().iter().any(noted) {
+            return Ok(());
+        }
+        let ran = what.split_once("; ").map_or(what.as_str(), |(_, ran)| ran);
+        self.note(format!("{OVER}{} {how}; {ran}", self.reviewed))
+            .await
     }
 
     // A blocking forge command can outlast the worker's timer. Do not
@@ -720,49 +780,73 @@ impl<'a> Pass<'a> {
         )))
     }
 
-    /// A failure takes precedence over a pending check, and a re-run waits for both
-    /// the required checks and the runs they belong to.
+    /// A failure the retry cannot re-run takes precedence over a pending check, and a re-run
+    /// waits for both the required checks and the runs they belong to. A check that ran as an
+    /// Actions job and did not pass is the one re-run's while it is unused; after it, only the
+    /// attempt it re-ran, still shown, is waited out, and any other failure is one.
     async fn classify(&self, mut missing: BTreeSet<String>) -> Result<Checks, Halt> {
         let checks = self.patient(Forge::checks).await?;
         let mut pending = false;
-        let mut lates = Vec::new();
-        for check in &checks {
+        let mut late = None;
+        let mut missed = Vec::new();
+        for check in checks {
             missing.remove(check.name.as_str());
-            if check.bucket == "cancel" || check.state == "TIMED_OUT" {
-                lates.push(check);
-            } else if check.bucket == "fail" {
-                // Only this check is known to sum up other jobs. A failed test job can
-                // itself cause its siblings to be cancelled.
-                let Some((run, job)) = check
-                    .ids()
-                    .filter(|_| check.name == "quality (stable)" && check.state == "FAILURE")
-                else {
-                    return Ok(Checks::Failed(check.name.clone()));
-                };
-                // The jobs API may already show the new attempt while the required
-                // check still names the failure recorded in our retry note.
-                if self.reran(job) {
-                    lates.push(check);
-                    continue;
-                }
-                match self.patient(|f| f.summary(run, job)).await? {
-                    forge::Summary::Failed => return Ok(Checks::Failed(check.name.clone())),
-                    forge::Summary::Pending => pending = true,
-                    forge::Summary::Late => lates.push(check),
-                }
-            } else if check.bucket == "pending" {
-                pending = true;
+            let timed = check.bucket == "cancel" || check.state == "TIMED_OUT";
+            if !timed && check.bucket != "fail" {
+                pending |= check.bucket == "pending";
+                continue;
             }
+            let Some((run, job)) = check.ids().map(|(r, j)| (r.to_owned(), j.to_owned())) else {
+                match timed {
+                    true => late.get_or_insert(check.name),
+                    false => return Ok(Checks::Failed(check.name)),
+                };
+                continue;
+            };
+            let mut jobs = vec![forge::Unpassed {
+                name: check.name.clone(),
+                conclusion: check.state.to_lowercase(),
+            }];
+            // The jobs API may already show the new attempt while the required check still
+            // names the one the retry note re-ran.
+            if !timed && !self.reran(&job) {
+                if check.name == SUMMARY && check.state == "FAILURE" {
+                    // A failed test job can itself cause its siblings to be cancelled.
+                    match self.patient(|f| f.summary(&run, &job)).await? {
+                        forge::Summary::Pending => {
+                            pending = true;
+                            continue;
+                        }
+                        forge::Summary::Failed(_) if self.retry().is_some() => {
+                            return Ok(Checks::Failed(check.name));
+                        }
+                        forge::Summary::Failed(behind) | forge::Summary::Late(behind) => {
+                            if !behind.is_empty() {
+                                jobs = behind;
+                            }
+                        }
+                    }
+                } else if self.retry().is_some() {
+                    return Ok(Checks::Failed(check.name));
+                }
+            }
+            missed.push(Missed {
+                name: check.name,
+                state: check.state,
+                run,
+                job,
+                link: check.link,
+                jobs,
+            });
         }
         if !missing.is_empty() || pending {
             return Ok(Checks::Pending(missing.into_iter().collect()));
         }
-        if let Some(first) = lates.first() {
-            let ids = lates
-                .iter()
-                .map(|c| c.ids().map(|(r, j)| (r.to_owned(), j.to_owned())))
-                .collect();
-            return Ok(Checks::Late(first.name.clone(), ids));
+        if let Some(name) = late {
+            return Ok(Checks::Late(name));
+        }
+        if !missed.is_empty() {
+            return Ok(Checks::Missed(missed));
         }
         Ok(Checks::Passed)
     }
@@ -778,7 +862,7 @@ impl<'a> Pass<'a> {
         match checks {
             Checks::Pending(missing) => return Ok(Flow::PendingChecks { missing }),
             // The forge still shows the attempt the retry re-ran: the same jobs, the same failure.
-            Checks::Late(_, Some(ref ids)) if ids.iter().all(|(_, job)| self.reran(job)) => {
+            Checks::Missed(ref missed) if missed.iter().all(|m| self.reran(&m.job)) => {
                 return Ok(Flow::Wait);
             }
             _ => {}
@@ -793,12 +877,22 @@ impl<'a> Pass<'a> {
         {
             return Ok(Flow::Wait);
         }
-        let ask = |why: String| -> Result<Flow, Halt> { Err(Halt::Out(why)) };
+        let late = |name: &str| {
+            format!(
+                "the required check {name} on {} timed out or was cancelled, and the retry for this head is used or cannot be made",
+                self.reviewed
+            )
+        };
         match checks {
-            Checks::Passed => self.arm(&pull).await,
-            Checks::Late(_, Some(ids)) if self.retry().is_none() => {
-                let (mut runs, jobs): (Vec<&str>, Vec<&str>) =
-                    ids.iter().map(|(r, j)| (r.as_str(), j.as_str())).unzip();
+            Checks::Passed => {
+                self.over("passed").await?;
+                self.arm(&pull).await
+            }
+            Checks::Missed(missed) if self.retry().is_none() => {
+                let (mut runs, jobs): (Vec<&str>, Vec<&str>) = missed
+                    .iter()
+                    .map(|m| (m.run.as_str(), m.job.as_str()))
+                    .unzip();
                 runs.sort_unstable();
                 runs.dedup();
                 // The forge refuses a re-run while any job of the run is going, and the
@@ -808,7 +902,13 @@ impl<'a> Pass<'a> {
                         return Ok(Flow::Wait);
                     }
                 }
-                let what = format!("{RERAN}{}, jobs {}", runs.join(" "), jobs.join(" "));
+                let told: Vec<String> = missed.iter().map(Missed::told).collect();
+                let what = format!(
+                    "{RERAN}{}, jobs {}; {}",
+                    runs.join(" "),
+                    jobs.join(" "),
+                    told.join("; ")
+                );
                 self.note(format!("{RETRY}{}: {what}", self.reviewed))
                     .await?;
                 // The note spends the retry, so no re-run is made twice; whether this one
@@ -820,15 +920,27 @@ impl<'a> Pass<'a> {
                 }
                 Ok(Flow::Wait)
             }
-            Checks::Late(name, _) => ask(format!(
-                "the required check {name} on {} timed out or was cancelled, and the retry for this head is used or cannot be made",
-                self.reviewed
-            )),
+            // After the retry, only a timeout or cancellation is left here: a failure it did
+            // not re-run is `Failed`.
+            Checks::Missed(missed) => {
+                let name = (missed.iter().find(|m| !self.reran(&m.job)))
+                    .or(missed.first())
+                    .map_or("", |m| m.name.as_str());
+                let why = late(name);
+                self.over(&format!("did not pass: {why}")).await?;
+                Err(Halt::Out(why))
+            }
+            Checks::Late(name) => {
+                let why = late(&name);
+                self.over(&format!("did not pass: {why}")).await?;
+                Err(Halt::Out(why))
+            }
             Checks::Failed(name) => {
                 let why = format!("the required check {name} on {} failed", self.reviewed);
+                self.over(&format!("did not pass: {why}")).await?;
                 if self.arming().is_some() {
                     // An interrupted enqueue may still show an entry on the final read.
-                    ask(why)
+                    Err(Halt::Out(why))
                 } else {
                     Ok(Flow::End(End::Fix(why)))
                 }

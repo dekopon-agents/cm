@@ -341,14 +341,25 @@ struct Jobs {
 #[derive(Deserialize, Serialize)]
 struct Job {
     id: u64,
+    name: String,
     conclusion: Option<String>,
 }
 
-/// What the jobs behind a failed summary show.
+/// What the jobs behind a failed summary show, with those that did not pass besides the
+/// summary itself.
 pub enum Summary {
-    Failed,
+    /// A job failed, or the summary failed with no cancellation or timeout behind it.
+    Failed(Vec<Unpassed>),
     Pending,
-    Late,
+    /// Only cancellations or timeouts behind the summary.
+    Late(Vec<Unpassed>),
+}
+
+/// A job that did not pass, and how it ended in the forge's words: `failure`, `cancelled`,
+/// `timed_out`.
+pub struct Unpassed {
+    pub name: String,
+    pub conclusion: String,
 }
 
 /// The repository and pull request every call names, and the checkout `gh` runs in.
@@ -501,22 +512,34 @@ impl Forge<'_> {
         let pages: Vec<Jobs> = read(&text, &path)?;
         let mut found = false;
         let mut late = false;
+        let mut failed = false;
         let mut pending = false;
+        let mut missed = Vec::new();
         for job in pages.into_iter().flat_map(|page| page.jobs) {
-            match job.conclusion.as_deref() {
-                Some("failure") if job.id.to_string() == summary => found = true,
-                Some("cancelled" | "timed_out") => late = true,
-                Some("success" | "skipped" | "neutral") => {}
-                None => pending = true,
-                _ => return Ok(Summary::Failed),
+            let Some(conclusion) = job.conclusion else {
+                pending = true;
+                continue;
+            };
+            match conclusion.as_str() {
+                "failure" if job.id.to_string() == summary => {
+                    found = true;
+                    continue;
+                }
+                "success" | "skipped" | "neutral" => continue,
+                "cancelled" | "timed_out" => late = true,
+                _ => failed = true,
             }
+            missed.push(Unpassed {
+                name: job.name,
+                conclusion,
+            });
         }
-        Ok(if !found || !late {
-            Summary::Failed
+        Ok(if failed || !found || !late {
+            Summary::Failed(missed)
         } else if pending {
             Summary::Pending
         } else {
-            Summary::Late
+            Summary::Late(missed)
         })
     }
 

@@ -161,6 +161,30 @@ fn named_check(name: &str, state: &str, bucket: &str, job: u32) -> Value {
         "link": format!("https://forge.example.invalid/o/r/actions/runs/123/job/{job}")}]))
 }
 
+/// A required status `name` that failed with no Actions job behind it.
+fn status_failed(name: &str) -> Value {
+    ok(json!([{"name": name, "state": "FAILURE", "bucket": "fail",
+        "link": "https://ci.example.invalid/o/r/builds/9"}]))
+}
+
+/// The address of job `job` of run 123, as a check's link gives it.
+fn first_run(job: u32) -> String {
+    format!("https://forge.example.invalid/o/r/actions/runs/123/job/{job}")
+}
+
+/// The retry note for `r` that re-runs run 123's `jobs`, naming each check it re-runs.
+fn retry(r: &str, jobs: &str, told: &[String]) -> String {
+    format!(
+        "retry used for {r}: rerun of runs 123, jobs {jobs}; {}",
+        told.join("; ")
+    )
+}
+
+/// How a retry note names a check: its state, the jobs that did not pass, its first run.
+fn told(check: &str, state: &str, jobs: &str, job: u32) -> String {
+    format!("{check}: {state} in {jobs}, first run {}", first_run(job))
+}
+
 fn passed() -> Value {
     check("SUCCESS", "pass", 9)
 }
@@ -1104,9 +1128,13 @@ fn a_required_check_that_timed_out_is_run_again_once() {
     let s = ship(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(w.count(RERUN), 1);
+    let test = told("test", "TIMED_OUT", "job test (timed_out)", 9);
     assert_eq!(
-        s.notes[0],
-        format!("retry used for {}: rerun of runs 123, jobs 9", w.r)
+        s.notes[..2],
+        [
+            retry(&w.r, "9", std::slice::from_ref(&test)),
+            format!("rerun for {} passed; {test}", w.r)
+        ]
     );
     let log = w.log("log");
     let noted = s.requests.iter().position(|r| r.path.ends_with("/notes"));
@@ -1129,8 +1157,9 @@ fn summary_jobs(job: u32, macos: &str, other: Option<&str>) -> Value {
     ]))
 }
 
-#[test]
-fn a_failed_summary_of_a_cancelled_job_is_rerun_and_ships() {
+/// A failed summary whose macOS job ended `macos` is re-run once and ships; the retry note
+/// names how that job ended.
+fn a_failed_summary_is_rerun_and_ships(macos: &str) {
     let w = world();
     let mut c = arms(&w, 1);
     c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 3));
@@ -1142,7 +1171,7 @@ fn a_failed_summary_of_a_cancelled_job_is_rerun_and_ships() {
     ];
     c.push((
         JOBS.to_owned(),
-        vec![summary_jobs(9, "cancelled", Some("success"))],
+        vec![summary_jobs(9, macos, Some("success"))],
     ));
     c.push((RUN.to_owned(), vec![run_is("completed")]));
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
@@ -1150,31 +1179,70 @@ fn a_failed_summary_of_a_cancelled_job_is_rerun_and_ships() {
     s.accepted(&w.merge);
     assert_eq!(w.count(JOBS), 1);
     assert_eq!(w.count(RERUN), 1);
+    let job = format!("job macOS ({macos})");
+    let summary = told("quality (stable)", "FAILURE", &job, 9);
     assert_eq!(
-        s.notes[0],
-        format!("retry used for {}: rerun of runs 123, jobs 9", w.r)
+        s.notes[..2],
+        [
+            retry(&w.r, "9", std::slice::from_ref(&summary)),
+            format!("rerun for {} passed; {summary}", w.r)
+        ]
     );
 }
 
 #[test]
-fn a_failed_summary_with_a_failure_and_a_cancellation_is_a_fix() {
+fn a_failed_summary_of_a_cancelled_job_is_rerun_and_ships() {
+    a_failed_summary_is_rerun_and_ships("cancelled");
+}
+
+/// The notes tell a job that failed behind the summary from one that was cancelled.
+#[test]
+fn a_failed_summary_of_a_failed_job_is_rerun_and_ships() {
+    a_failed_summary_is_rerun_and_ships("failure");
+}
+
+/// A failed test job behind the summary is re-run once with the cancelled one, and the
+/// summary failing again on the new attempt is a fix.
+#[test]
+fn a_failed_summary_with_a_failure_and_a_cancellation_is_rerun_once_then_a_fix() {
     let w = world();
     let c = [
         (READ, vec![ok(pr(&w.r))]),
-        (CHECKS, vec![failed_summary(9)]),
+        (
+            CHECKS,
+            vec![failed_summary(9), failed_summary(9), failed_summary(10)],
+        ),
         (
             JOBS,
             vec![
                 summary_jobs(9, "cancelled", None),
                 summary_jobs(9, "cancelled", Some("failure")),
+                summary_jobs(10, "success", Some("failure")),
             ],
         ),
+        (RUN, vec![run_is("completed")]),
+        (RERUN, vec![ok(json!({}))]),
     ];
     let s = ship(&w, &[], &c);
     s.fixed("the required check quality (stable)");
-    assert_eq!(w.count(JOBS), 2);
-    assert!(s.notes.is_empty());
-    assert_eq!(w.count(RERUN), 0);
+    assert_eq!(w.count(JOBS), 3);
+    assert_eq!(w.count(RERUN), 1);
+    let summary = told(
+        "quality (stable)",
+        "FAILURE",
+        "jobs macOS (cancelled), test (failure)",
+        9,
+    );
+    assert_eq!(
+        s.notes,
+        [
+            retry(&w.r, "9", std::slice::from_ref(&summary)),
+            format!(
+                "rerun for {0} did not pass: the required check quality (stable) on {0} failed; {summary}",
+                w.r
+            ),
+        ]
+    );
 }
 
 #[test]
@@ -1191,24 +1259,36 @@ fn a_failed_summary_of_another_timeout_after_restart_is_an_ask() {
     assert_eq!(w.count(RERUN), 0);
 }
 
+/// A summary that failed with nothing cancelled behind it is re-run like any failed job.
 #[test]
-fn a_failed_summary_requires_a_cancellation_or_timeout_to_rerun() {
+fn a_failed_summary_with_no_cancellation_behind_it_is_rerun_too() {
     let w = world();
-    let c = [
-        (READ, vec![ok(pr(&w.r))]),
-        (CHECKS, vec![failed_summary(9)]),
-        (
-            JOBS,
-            vec![
-                refused(1, "HTTP 502"),
-                summary_jobs(9, "skipped", Some("success")),
-            ],
-        ),
+    let mut c = arms(&w, 1);
+    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 2));
+    c[1].1 = vec![
+        failed_summary(9),
+        named_check("quality (stable)", "SUCCESS", "pass", 10),
     ];
-    let s = ship(&w, &[], &c);
-    s.fixed("the required check quality (stable)");
+    c.push((
+        JOBS.to_owned(),
+        vec![
+            refused(1, "HTTP 502"),
+            summary_jobs(9, "skipped", Some("success")),
+        ],
+    ));
+    c.push((RUN.to_owned(), vec![run_is("completed")]));
+    c.push((RERUN.to_owned(), vec![ok(json!({}))]));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
     assert_eq!(w.count(JOBS), 2);
-    assert!(s.notes.is_empty());
+    assert_eq!(w.count(RERUN), 1);
+    let summary = told(
+        "quality (stable)",
+        "FAILURE",
+        "job quality (stable) (failure)",
+        9,
+    );
+    assert_eq!(s.notes[0], retry(&w.r, "9", &[summary]));
 }
 
 /// S4.7: after the retry, a new job of the run times out.
@@ -1225,6 +1305,8 @@ fn a_required_check_that_times_out_twice_is_an_ask() {
     s.asked("timed out or was cancelled");
     assert_eq!(w.count(RERUN), 1);
     assert_eq!(w.count(&enqueue(&w.r)), 0);
+    let over = format!("rerun for {} did not pass: the required check test", w.r);
+    assert!(s.notes[1].starts_with(&over), "{:?}", s.notes);
 }
 
 /// S4.6, R2's P2: after the re-run the forge still shows the first attempt's job.
@@ -1292,12 +1374,107 @@ fn a_check_of_a_head_that_moved_meanwhile_is_not_rerun() {
     assert_eq!(w.count(RERUN), 0);
 }
 
+/// A required check that failed as an Actions job is run again once, passes, and ships; the
+/// notes name the check, its job and its first run, then that the second passed.
 #[test]
-fn a_failed_required_check_on_the_reviewed_head_is_a_fix() {
+fn a_failed_required_check_is_run_again_once_and_ships() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 3));
+    c[1].1 = vec![
+        check("FAILURE", "fail", 9),
+        check("IN_PROGRESS", "pending", 10),
+        check("SUCCESS", "pass", 10),
+    ];
+    c.push((RUN.to_owned(), vec![run_is("completed")]));
+    c.push((RERUN.to_owned(), vec![ok(json!({}))]));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(RERUN), 1);
+    let test = told("test", "FAILURE", "job test (failure)", 9);
+    assert_eq!(
+        s.notes,
+        [
+            retry(&w.r, "9", std::slice::from_ref(&test)),
+            format!("rerun for {} passed; {test}", w.r),
+            arming(&w.r, "none"),
+            armed(&w.r, "E1"),
+        ]
+    );
+}
+
+/// The re-run fails too: a fix, after one re-run, and a note that it did not pass.
+#[test]
+fn a_required_check_that_fails_twice_is_a_fix() {
     let w = world();
     let c = [
         (READ, vec![ok(pr(&w.r))]),
-        (CHECKS, vec![check("FAILURE", "fail", 9)]),
+        (
+            CHECKS,
+            vec![check("FAILURE", "fail", 9), check("FAILURE", "fail", 10)],
+        ),
+        (RUN, vec![run_is("completed")]),
+        (RERUN, vec![ok(json!({}))]),
+    ];
+    let s = ship(&w, &[], &c);
+    let why = format!("the required check test on {} failed", w.r);
+    s.finding("fix", &why);
+    assert_eq!(w.count(RERUN), 1);
+    let test = told("test", "FAILURE", "job test (failure)", 9);
+    assert_eq!(
+        s.notes,
+        [
+            retry(&w.r, "9", std::slice::from_ref(&test)),
+            format!("rerun for {} did not pass: {why}; {test}", w.r),
+        ]
+    );
+}
+
+/// After the re-run the forge still shows the first attempt's failed job: it is waited out,
+/// not read as the second failure.
+#[test]
+fn the_first_attempts_failure_still_shown_after_the_rerun_is_waited_out() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 3));
+    c[1].1 = vec![
+        check("FAILURE", "fail", 9),
+        check("FAILURE", "fail", 9),
+        check("SUCCESS", "pass", 10),
+    ];
+    c.push((RUN.to_owned(), vec![run_is("completed")]));
+    c.push((RERUN.to_owned(), vec![ok(json!({}))]));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(RERUN), 1);
+    assert_eq!(w.count(CHECKS), 3);
+}
+
+/// The one re-run for the head went to a cancelled job: a failure after it is a fix at once.
+#[test]
+fn a_failure_after_the_retry_went_to_a_cancellation_is_a_fix() {
+    let w = world();
+    let notes = [retry(
+        &w.r,
+        "9",
+        &[told("test", "CANCELLED", "job test (cancelled)", 9)],
+    )];
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![named_check("lint", "FAILURE", "fail", 11)]),
+    ];
+    let s = ship(&w, &notes, &c);
+    s.fixed("the required check lint");
+    assert_eq!(w.count(RERUN), 0);
+}
+
+/// A failed required status with no Actions job behind it has nothing to re-run.
+#[test]
+fn a_failed_status_with_no_actions_job_is_a_fix_at_once() {
+    let w = world();
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![status_failed("test")]),
     ];
     let s = ship(&w, &[], &c);
     s.finding("fix", &format!("the required check test on {} failed", w.r));
@@ -1557,7 +1734,7 @@ fn a_queue_failure_on_the_final_read_after_an_interrupted_enqueue_decides_the_ve
     );
     let c = [
         (READ, vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(drop)]),
-        (CHECKS, vec![check("FAILURE", "fail", 9)]),
+        (CHECKS, vec![status_failed("test")]),
     ];
     let s = ship(&w, &[arming(&w.r, "none")], &c);
     s.finding("conflict", "the merge with the base fails checks: build");
@@ -2973,7 +3150,7 @@ fn a_failed_check_under_an_unanswered_arming_note_leaves_it_open() {
     let killed = [arming(&w.r, "none")];
     let c = [
         (READ, vec![ok(pr(&w.r))]),
-        (CHECKS, vec![check("FAILURE", "fail", 9)]),
+        (CHECKS, vec![status_failed("test")]),
     ];
     let s = ship(&w, &killed, &c);
     s.asked("the required check test");
