@@ -1,7 +1,8 @@
 //! The forge as the ship script reads and writes it, through the `gh` on `PATH`. Every call
 //! names the repository and the pull request's number from the claim; none relies on the
 //! directory it runs in. The one call that can merge is `enqueuePullRequest` with the expected
-//! head, and nothing here runs `gh pr merge` or arms auto-merge.
+//! head, and nothing here runs `gh pr merge` or arms auto-merge. A direct landing pushes with
+//! Git, and here only reads main and closes the pull request.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -31,7 +32,7 @@ impl std::fmt::Display for Failed {
 }
 
 const PULL: &str = "query Pull($owner: String!, $name: String!, $number: Int!, $cursor: String) { viewer { login } \
-repository(owner: $owner, name: $name) { pullRequest(number: $number) { id state mergeable \
+repository(owner: $owner, name: $name) { pullRequest(number: $number) { id title state mergeable \
 baseRefName baseRef { branchProtectionRule { requiredStatusCheckContexts } \
 refUpdateRule { requiredStatusCheckContexts } } \
 headRefOid isMergeQueueEnabled mergeCommit { oid } mergeQueueEntry { id state \
@@ -213,6 +214,8 @@ struct RequiredCheck {
 #[serde(rename_all = "camelCase")]
 pub struct Pull {
     pub id: String,
+    /// Read only by a direct landing, for its commit's subject.
+    pub title: Option<String>,
     pub state: State,
     pub mergeable: Mergeable,
     pub base_ref_name: String,
@@ -343,6 +346,17 @@ struct Job {
     id: u64,
     name: String,
     conclusion: Option<String>,
+}
+
+/// An Actions run of a commit, as `gh run list --json` gives it. `conclusion` is empty until
+/// the run completes.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Listed {
+    pub database_id: u64,
+    pub workflow_name: String,
+    pub status: String,
+    pub conclusion: String,
 }
 
 /// What the jobs behind a failed summary show, with those that did not pass besides the
@@ -582,6 +596,54 @@ impl Forge<'_> {
                 &format!("context={STATUS}"),
                 "-f",
                 "description=The head both reviews accepted, put in the merge queue",
+            ],
+        )
+        .map(drop)
+    }
+
+    /// Every Actions run of `commit`, newest first.
+    pub fn runs(&self, commit: &Oid) -> Result<Vec<Listed>, Failed> {
+        let text = self.gh(
+            Class::Local,
+            &[
+                "run",
+                "list",
+                "-R",
+                &self.repo,
+                "--commit",
+                commit.as_str(),
+                "--limit",
+                "100",
+                "--json",
+                "databaseId,workflowName,status,conclusion",
+            ],
+        )?;
+        read(&text, "gh run list")
+    }
+
+    /// Whether the repository's `branch` holds `commit`: false for a commit it lacks.
+    pub fn holds(&self, branch: &str, commit: &Oid) -> Result<bool, Failed> {
+        let compare = format!("repos/{}/compare/{commit}...{branch}", self.repo);
+        match self.gh(Class::Local, &["api", &compare, "--jq", ".status"]) {
+            Ok(status) => Ok(matches!(status.trim(), "identical" | "ahead")),
+            Err(Failed::Other(why)) if why.contains("HTTP 404") => Ok(false),
+            Err(failed) => Err(failed),
+        }
+    }
+
+    /// Closes the pull request with `comment`.
+    pub fn close(&self, comment: &str) -> Result<(), Failed> {
+        let number = self.number.to_string();
+        self.gh(
+            Class::Network,
+            &[
+                "pr",
+                "close",
+                &number,
+                "-R",
+                &self.repo,
+                "--comment",
+                comment,
             ],
         )
         .map(drop)

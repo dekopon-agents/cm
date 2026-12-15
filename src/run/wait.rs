@@ -161,3 +161,80 @@ impl Notices {
         );
     }
 }
+
+/// Where a lane stands in a stretch with nothing claimable and nothing working.
+#[derive(Debug, PartialEq, Eq)]
+enum Stretch {
+    /// Idle since this many seconds after 1970, not yet said.
+    Since(u64),
+    /// Said once; quiet until the lane has work again.
+    Said,
+}
+
+/// Each lane the loop starts workers for that sat idle at its last pass.
+#[derive(Default)]
+pub(super) struct Idle {
+    lanes: BTreeMap<String, Stretch>,
+}
+
+impl Idle {
+    /// Reads one pass: each lane the loop starts workers for, and whether it had anything
+    /// claimable or working, at `now`. A lane with work, or not read this pass, starts afresh.
+    /// Returns each lane that has now been idle for `limit` seconds, with how long, once per
+    /// stretch.
+    pub(super) fn observe<'a>(
+        &mut self,
+        lanes: impl IntoIterator<Item = (&'a str, bool)>,
+        now: u64,
+        limit: u64,
+    ) -> Vec<(&'a str, u64)> {
+        let mut said = Vec::new();
+        let mut idle = BTreeMap::new();
+        for (lane, busy) in lanes {
+            let key = lane.to_ascii_lowercase();
+            if busy {
+                continue;
+            }
+            let stretch = match self.lanes.remove(&key).unwrap_or(Stretch::Since(now)) {
+                Stretch::Since(since) if now.saturating_sub(since) >= limit => {
+                    said.push((lane, now.saturating_sub(since)));
+                    Stretch::Said
+                }
+                stretch => stretch,
+            };
+            idle.insert(key, stretch);
+        }
+        self.lanes = idle;
+        said
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Idle;
+
+    #[test]
+    fn an_idle_lane_is_said_once_at_the_limit_and_again_only_after_work() {
+        let mut idle = Idle::default();
+        let hour = 3600;
+        assert!(idle.observe([("build", false)], 0, hour).is_empty());
+        assert!(idle.observe([("build", false)], hour - 1, hour).is_empty());
+        assert_eq!(
+            idle.observe([("Build", false), ("review", false)], hour, hour),
+            [("Build", hour)]
+        );
+        assert!(idle.observe([("build", false)], 5 * hour, hour).is_empty());
+        assert!(idle.observe([("build", true)], 6 * hour, hour).is_empty());
+        assert!(
+            idle.observe([("build", false)], 7 * hour - 1, hour)
+                .is_empty()
+        );
+        assert_eq!(
+            idle.observe([("build", false)], 8 * hour - 1, hour),
+            [("build", hour)]
+        );
+        // A lane the pass did not read starts afresh when it is read again.
+        assert!(idle.observe([], 9 * hour, hour).is_empty());
+        assert!(idle.observe([("build", false)], 10 * hour, hour).is_empty());
+    }
+}

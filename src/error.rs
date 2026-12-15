@@ -127,6 +127,13 @@ pub enum Error {
         base_origin: String,
         target_origin: String,
     },
+    /// Origin refused the commit a claim checks out by id as an object it does not hold,
+    /// and the same claim set up again fetches from the same origin.
+    NotInOrigin {
+        commit: String,
+        origin: String,
+        why: Box<Error>,
+    },
     /// `.cm/claim.json` was written for another launch.
     Stale(String),
     /// A report never reached the API and was kept in `.cm/unsent.json`.
@@ -186,6 +193,7 @@ impl Error {
             | Self::DirectGrant { .. }
             | Self::CloneSetup { .. }
             | Self::BaseOriginMismatch { .. }
+            | Self::NotInOrigin { .. }
             | Self::Stale(_)
             | Self::Unsent(_)
             | Self::AnswerClaimMismatch { .. }
@@ -338,6 +346,13 @@ impl fmt::Display for Error {
                 f,
                 "repository {repository} maps to {target_origin:?}, but the claim's base came from {base_origin:?}"
             ),
+            Self::NotInOrigin {
+                commit,
+                origin,
+                why,
+            } => {
+                write!(f, "{commit} is not in {origin:?}: {why}")
+            }
             Self::Stale(why) => write!(f, "stale: {why}"),
             Self::Unsent(why) => write!(f, "unsent: {why}"),
             Self::AnswerClaimMismatch { expected, claimed } => {

@@ -9,6 +9,8 @@ mod cleanup;
 mod common;
 #[path = "run_loop/gauges.rs"]
 mod gauges;
+#[path = "run_loop/idle.rs"]
+mod idle;
 #[path = "run_loop/logging.rs"]
 mod logging;
 #[path = "run_loop/merge.rs"]
@@ -1852,7 +1854,7 @@ lane = {{ name = "{name}", asks = 0, preflight = false, after = [], adopts = fal
 }
 
 #[test]
-fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
+fn renewal_precedes_demand_and_a_due_admin_is_left_as_it_is() {
     for admin in [false, true] {
         let rig = Rig::new();
         rig.lane_table(
@@ -1899,7 +1901,7 @@ fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
                     let contents = fs::read(path).unwrap();
                     assert_eq!(
                         contents == *old,
-                        admin || path.ends_with("read.jwt"),
+                        path.ends_with("read.jwt") || path.ends_with("admin.jwt"),
                         "unexpected renewal state for {path:?}"
                     );
                     if path.ends_with("run.jwt") {
@@ -1913,16 +1915,17 @@ fn renewal_precedes_demand_and_a_due_admin_refuses_every_renewal() {
         let runner = rig.run(&api, "60");
         calls(&api, "/asks", 1);
         let stderr = text(&runner.stop()).1;
-        assert_eq!(rig.path("tokens/demo/idle.jwt").is_file(), !admin);
+        assert!(rig.path("tokens/demo/idle.jwt").is_file());
         let mut lines = run_lines(&stderr);
         pass_time(lines.next().unwrap());
+        assert_eq!(lines.next(), None, "{stderr}");
+        assert_eq!(
+            stderr.matches("admin token left as it is").count(),
+            usize::from(admin),
+            "{stderr}"
+        );
         if admin {
-            assert!(
-                stderr.contains("renewal:") && stderr.contains("is an admin token"),
-                "{stderr}"
-            );
-        } else {
-            assert_eq!(lines.next(), None, "{stderr}");
+            assert!(stderr.contains("admin.jwt"), "{stderr}");
         }
     }
 }

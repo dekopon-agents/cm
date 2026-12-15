@@ -24,16 +24,36 @@ pub(crate) enum Stage {
 pub(crate) enum Outcome {
     Unclaimed,
     Ready,
-    Unlisted { repository: String },
-    RetryBase { card: String, repository: String },
-    Failed { stage: Stage, reason: String },
+    Unlisted {
+        repository: String,
+    },
+    RetryBase {
+        card: String,
+        repository: String,
+    },
+    /// The claim's commit is not in the origin it was cloned from. Set up again, the claim
+    /// would fetch the same commit from the same origin, so the loop pauses the lane.
+    NotInOrigin {
+        commit: String,
+        origin: String,
+    },
+    Failed {
+        stage: Stage,
+        reason: String,
+    },
 }
 
 impl Outcome {
     pub(crate) fn failed(stage: Stage, error: &Error) -> Self {
-        Self::Failed {
-            stage,
-            reason: error.to_string(),
+        match error {
+            Error::NotInOrigin { commit, origin, .. } => Self::NotInOrigin {
+                commit: commit.clone(),
+                origin: origin.clone(),
+            },
+            _ => Self::Failed {
+                stage,
+                reason: error.to_string(),
+            },
         }
     }
 }

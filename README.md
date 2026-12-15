@@ -91,6 +91,8 @@ after later passes, even if the checkout already advanced. Without `--reload-fro
 the loop does no update checks.
 
 ```toml
+ledger = "owner/card-files"
+
 [run]
 ceiling = 6
 
@@ -99,6 +101,7 @@ codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reas
 
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
+"owner/card-files" = "/path/to/card-files.git"
 
 [lanes.example-worker]
 origin = "/path/to/repository.git"
@@ -131,6 +134,28 @@ uses the ship token and the target repository's merge queue, writes to
 `<logs>/<launch>.log` and can finish after the loop exits. A restarted loop
 counts workers still holding their log locks against that capacity.
 Enable the merge queue on every target branch. A missing queue pauses all shipping.
+
+A repository that takes direct commits instead ships without a queue:
+
+```toml
+[lanes.ship]
+direct_wait_minutes = 45
+
+[lanes.ship.repositories."owner/repository"]
+direct = true
+workflows = ["CI"]
+```
+
+Ship then puts the reviewed head's changes on main as one commit, pushes it without
+force to origin's one URL (once more if main moved), and waits up to
+`direct_wait_minutes` for the named workflows' runs on that commit. A pull request
+based on another branch lands nothing. A workflow with no run after five minutes counts
+as passed, since its path filters matched nothing. When the runs pass and the forge's
+own main holds the commit, the pull request is closed with a comment naming it. A red
+run lands a revert as a new commit and sends the card back with the run's id; a
+cancelled run asks instead. Each commit is noted on the ship card before its push, so a
+rerun after a crash never lands twice.
+`cm run --once --settings <file>` reads these too.
 Ships use no model or weekly gauge. The `logs` and `checkout` paths can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting
 ship work once until the reason changes.
@@ -228,6 +253,14 @@ record survives a loop restart. This release and releases for clone, fetch or ch
 failures after claiming spend no attempt (API 0.2.2). If Git leaves a
 new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
 `cm work --resend --worktree <clone>`, even if Git failed to check out files.
+
+A review of a bug card's `replace` judges the commit holding the successor's card file, so the
+worker clones the repository the top-level `ledger` setting names instead of the card's.
+`ledger` must name a `[repositories]` entry; without it, such a review clones the lane's
+origin. When a worker lays out a review's, ship gate's or preflight's worktree and origin
+refuses the commit as an object it does not hold (Git's `not our ref`), the worker gives the
+claim back once and the next pass pauses the lane with a fault naming the commit and the
+origin. Any other failed fetch is an ordinary setup failure, retried with backoff.
 
 Only `cm run --loop` starts merge work. Settings with `[lanes.merge]` require
 `[repositories]` so the worker can claim before cloning. When a ship gate reports
