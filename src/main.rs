@@ -331,6 +331,16 @@ enum CardCommand {
         #[arg(long)]
         swap: Option<Id>,
     },
+    /// Move a waiting work card ahead of every other waiting card on its lane, keeping their
+    /// order, and print the cards it passed, the cards being worked on its lane and the
+    /// cards it relies on that have not shipped (plan, read).
+    First {
+        #[arg(long)]
+        card: Id,
+        /// Print the same and move nothing (read).
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Move a card to a newer revision of its file (plan, read).
     ///
     /// Re-pinning is also how a rubric replaced for cause drops the accepts read under the
@@ -572,6 +582,9 @@ async fn run(cli: Cli) -> Result<(), Error> {
         }) => plan::create_card(&ctx, stem(&file, card)?, &lane, &file, &at).await,
         Command::Card(CardCommand::Edit { card, lane, swap }) => {
             plan::edit(&ctx, &card, lane, swap).await
+        }
+        Command::Card(CardCommand::First { card, dry_run }) => {
+            plan::first(&ctx, &card, dry_run).await
         }
         Command::Card(CardCommand::Repin { card, file, at }) => {
             plan::repin(&ctx, &card, &file, &at).await
