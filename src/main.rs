@@ -317,6 +317,10 @@ enum IdeaCommand {
 #[derive(Subcommand)]
 enum CardCommand {
     /// Create a card from its file at a commit on origin/main, on a lane (plan).
+    ///
+    /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
+    /// pushed to main and registered at that commit; one main holds as written is
+    /// registered at main's tip; one main holds with other content is refused.
     Create {
         /// The card's id; the file's name without its extension by default.
         #[arg(long)]
@@ -326,7 +330,7 @@ enum CardCommand {
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
-        at: String,
+        at: Option<String>,
     },
     /// Move a planned card to another lane, or swap it with a card on its belt (plan, read).
     Edit {
@@ -585,7 +589,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             lane,
             file,
             at,
-        }) => plan::create_card(&ctx, stem(&file, card)?, &lane, &file, &at).await,
+        }) => plan::create_card(&ctx, stem(&file, card)?, &lane, &file, at.as_deref()).await,
         Command::Card(CardCommand::Edit { card, lane, swap }) => {
             plan::edit(&ctx, &card, lane, swap).await
         }

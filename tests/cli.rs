@@ -500,6 +500,250 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
     assert_eq!(sent.json()["file"]["path"], "cards/card-1.md");
 }
 
+/// A scratch checkout on main with a bare origin, a plan token and an API that creates any
+/// card, for `cm card create` without `--at`.
+struct Publish {
+    dir: tempfile::TempDir,
+    work: std::path::PathBuf,
+    tokens: std::path::PathBuf,
+    api: StandIn,
+}
+
+impl Publish {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let work = repository(dir.path(), &[("cards/card-1.md", "one\n")]);
+        let tokens = dir.path().join("tokens");
+        token(&tokens, "demo", "plan", None);
+        let api = StandIn::start(|_, _| {
+            (
+                200,
+                json!({"repeated": false, "receipt": {"kind": "created", "card": "card"}, "opened": []})
+                    .to_string(),
+            )
+        });
+        Self {
+            dir,
+            work,
+            tokens,
+            api,
+        }
+    }
+
+    fn origin_main(&self) -> String {
+        sh(&self.dir.path().join("origin.git"), &["rev-parse", "main"])
+    }
+
+    /// `cm card create` of `path` in the checkout, without `--at`, with `bin` first on PATH.
+    fn create(&self, path: &str, bin: Option<&std::path::Path>) -> std::process::Output {
+        let file = self.work.join(path);
+        let args = [
+            "--epoch",
+            "demo",
+            "card",
+            "create",
+            "--lane",
+            "lane-a",
+            "--file",
+            file.to_str().unwrap(),
+        ];
+        match bin {
+            Some(bin) => cm_with_path(&self.api.url, &self.tokens, bin, &args),
+            None => cm(&self.api.url, &self.tokens, &args),
+        }
+    }
+
+    /// A git on PATH that, for the first `moves` pushes, first pushes another commit to
+    /// origin's main from a second clone, so each of those pushes finds main moved.
+    fn moving_git(&self, moves: u32) -> std::path::PathBuf {
+        let side = self.dir.path().join("side");
+        let origin = self.dir.path().join("origin.git");
+        sh(
+            self.dir.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                side.to_str().unwrap(),
+            ],
+        );
+        sh(&side, &["config", "user.email", "t@example.invalid"]);
+        sh(&side, &["config", "user.name", "t"]);
+        let real = std::process::Command::new("which")
+            .arg("git")
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+        let bin = self.dir.path().join("bin");
+        let pushes = self.dir.path().join("pushes");
+        tool(
+            &bin,
+            "git",
+            &format!(
+                r#"case " $* " in
+*" push "*)
+    echo push >> '{pushes}'
+    if [ "$(wc -l < '{pushes}')" -le {moves} ]; then
+        (cd '{side}' && unset GIT_GRAFT_FILE GIT_NO_REPLACE_OBJECTS &&
+            '{real}' pull -q --ff-only origin main &&
+            '{real}' commit -q --allow-empty -m moved &&
+            '{real}' push -q origin HEAD:main) >&2 || exit 99
+    fi ;;
+esac
+exec '{real}' "$@""#,
+                pushes = pushes.display(),
+                side = side.display(),
+            ),
+        );
+        bin
+    }
+
+    fn pushes(&self) -> usize {
+        std::fs::read_to_string(self.dir.path().join("pushes"))
+            .map_or(0, |pushes| pushes.lines().count())
+    }
+}
+
+#[test]
+fn a_new_card_file_is_committed_alone_pushed_and_registered_at_the_pushed_commit() {
+    let rig = Publish::new();
+    let before = rig.origin_main();
+    std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
+    std::fs::write(rig.work.join("staged.txt"), "staged\n").unwrap();
+    std::fs::write(rig.work.join("loose.txt"), "loose\n").unwrap();
+    sh(&rig.work, &["add", "staged.txt"]);
+    let out = rig.create("cards/card-2.md", None);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let pushed = rig.origin_main();
+    assert_ne!(pushed, before);
+    assert_eq!(sh(&rig.work, &["rev-parse", &format!("{pushed}^")]), before);
+    assert_eq!(
+        sh(
+            &rig.work,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", &pushed]
+        ),
+        "cards/card-2.md"
+    );
+    let sent = rig.api.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/v1/epochs/demo/cards/card-2");
+    let file = &sent[0].json()["file"];
+    assert_eq!(file["commit"], pushed.as_str());
+    assert_eq!(file["path"], "cards/card-2.md");
+    assert_eq!(file["text"], "two\n");
+    // The checkout's main followed the push, and what it had staged stays staged, uncommitted.
+    assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), pushed);
+    assert_eq!(
+        sh(&rig.work, &["status", "--porcelain"]),
+        "A  staged.txt\n?? loose.txt"
+    );
+}
+
+#[test]
+fn a_card_file_main_holds_unchanged_registers_at_mains_tip_and_pushes_nothing() {
+    let rig = Publish::new();
+    let before = rig.origin_main();
+    let out = rig.create("cards/card-1.md", None);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(rig.origin_main(), before);
+    let file = &rig.api.requests()[0].json()["file"];
+    assert_eq!(file["commit"], before.as_str());
+    assert_eq!(file["text"], "one\n");
+}
+
+#[test]
+fn a_changed_registered_card_file_is_refused_and_nothing_moves() {
+    let rig = Publish::new();
+    let before = rig.origin_main();
+    std::fs::write(rig.work.join("cards/card-1.md"), "edited\n").unwrap();
+    let out = rig.create("cards/card-1.md", None);
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("never edited"), "{:?}", text(&out));
+    assert_eq!(rig.origin_main(), before);
+    assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), before);
+    assert_eq!(
+        sh(&rig.work, &["status", "--porcelain"]),
+        "M cards/card-1.md"
+    );
+    assert!(rig.api.requests().is_empty());
+}
+
+#[test]
+fn a_new_card_file_is_refused_off_main_or_ahead_of_origin() {
+    let rig = Publish::new();
+    let before = rig.origin_main();
+    std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
+    sh(&rig.work, &["checkout", "-q", "-b", "side"]);
+    let out = rig.create("cards/card-2.md", None);
+    assert!(
+        text(&out).1.contains("side checked out, not main"),
+        "{:?}",
+        text(&out)
+    );
+    sh(&rig.work, &["checkout", "-q", "--detach"]);
+    let out = rig.create("cards/card-2.md", None);
+    assert!(text(&out).1.contains("detached HEAD"), "{:?}", text(&out));
+    sh(&rig.work, &["checkout", "-q", "main"]);
+    sh(
+        &rig.work,
+        &["commit", "-q", "--allow-empty", "-m", "unpushed"],
+    );
+    let out = rig.create("cards/card-2.md", None);
+    assert!(text(&out).1.contains("lacks"), "{:?}", text(&out));
+    assert_eq!(rig.origin_main(), before);
+    assert!(rig.api.requests().is_empty());
+}
+
+#[test]
+fn a_main_that_moved_is_pulled_and_the_push_tried_once_more() {
+    let rig = Publish::new();
+    let bin = rig.moving_git(1);
+    std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
+    let out = rig.create("cards/card-2.md", Some(&bin));
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(rig.pushes(), 2);
+    let pushed = rig.origin_main();
+    let moved = sh(&rig.work, &["rev-parse", &format!("{pushed}^")]);
+    assert_eq!(
+        sh(&rig.work, &["log", "-1", "--format=%s", &moved]),
+        "moved"
+    );
+    assert_eq!(
+        sh(
+            &rig.work,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", &pushed]
+        ),
+        "cards/card-2.md"
+    );
+    assert_eq!(
+        rig.api.requests()[0].json()["file"]["commit"],
+        pushed.as_str()
+    );
+    assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), pushed);
+    assert_eq!(sh(&rig.work, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_main_that_moves_on_both_pushes_registers_nothing() {
+    let rig = Publish::new();
+    let bin = rig.moving_git(2);
+    std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
+    let out = rig.create("cards/card-2.md", Some(&bin));
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains("moved during both pushes"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(rig.pushes(), 2);
+    let origin = rig.dir.path().join("origin.git");
+    assert_eq!(
+        sh(&origin, &["log", "--format=%s", "-3", "main"]),
+        "moved\nmoved\nstart"
+    );
+    assert!(rig.api.requests().is_empty());
+}
+
 #[test]
 fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale() {
     let dir = tempfile::tempdir().unwrap();
