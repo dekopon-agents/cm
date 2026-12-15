@@ -1106,3 +1106,88 @@ fn a_preview_the_loop_dispatched_publishes_only_the_chart_version_it_asked_for()
     assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
     assert_eq!(told(&api), vec![failed]);
 }
+
+#[test]
+fn a_newer_hand_preview_does_not_replace_the_attempt_in_flight() {
+    let (rig, forge, head) = counted(6, &SIX);
+    // The loop's preview 801 runs; meanwhile chart-1.4.1 is tagged at another commit, and a
+    // preview dispatched by hand from another source finished naming chart 1.4.2.
+    let other = sha(60);
+    let shown = forge.after();
+    shown.runs(&[
+        preview_run(801, &head, None),
+        preview_run(802, &other, Some("success")),
+    ]);
+    shown.tags(
+        "chart-",
+        &[
+            ("chart-1.3.9", &sha(1)),
+            ("chart-1.4.0", &sha(10)),
+            ("chart-1.4.1", &sha(50)),
+        ],
+    );
+    let body = json!({"version": "0.123.0", "chart_version": "1.4.2", "source": other,
+        "commit": sha(30)});
+    fs::write(shown.0.join("preview.json"), body.to_string()).unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "waiting for the preview run 801 of 0.123.0");
+    // A restarted loop keeps the attempt in flight too.
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "waiting for the preview run 801 of 0.123.0");
+    // A listing that drops the loop's preview makes it wait, not adopt the other.
+    forge.runs(&[preview_run(802, &other, Some("success"))]);
+    let log = passes(&rig, &api, 2);
+    has_line(
+        &log,
+        &format!("the runs do not list the preview of 0.123.0 from {head}, the attempt in flight"),
+    );
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+    assert_eq!(told(&api), Vec::<String>::new());
+}
+
+#[test]
+fn a_listed_publish_releases_only_the_chart_version_the_loop_asked_for() {
+    let (rig, forge, head) = counted(6, &SIX);
+    forge.after().runs(&[preview_run(801, &head, None)]);
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "waiting for the preview run 801 of 0.123.0");
+
+    // While no loop runs, the preview finishes naming chart 1.4.2, and a publish dispatched by
+    // hand for the same version and source tags v0.123.0 and chart-1.4.2; attest failed.
+    let commit = sha(30);
+    forge.runs(&[
+        preview_run(801, &head, Some("success")),
+        publish_run(802, &head, Some("success")),
+    ]);
+    let body = json!({"version": "0.123.0", "chart_version": "1.4.2", "source": head,
+        "commit": commit});
+    fs::write(forge.0.join("preview.json"), body.to_string()).unwrap();
+    forge.tags(
+        "v",
+        &[("v0.122.0", &sha(10)), ("v0.123.0", commit.as_str())],
+    );
+    forge.tags(
+        "chart-",
+        &[("chart-1.4.0", &sha(10)), ("chart-1.4.2", commit.as_str())],
+    );
+    forge.tag_runs("v0.123.0", &[run(900, "Build", Some("failure"), 1)]);
+    forge.tag_runs("chart-1.4.2", &[]);
+    forge.jobs(
+        900,
+        &[
+            ("attest", Some("failure")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    let log = passes(&rig, &api, 2);
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {head} failed: the preview run 801 uploaded \
+         chart_version \"1.4.2\", not 1.4.1"
+    );
+    has_line(&log, &failed);
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+    assert_eq!(told(&api), vec![failed]);
+}

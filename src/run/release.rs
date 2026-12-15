@@ -274,19 +274,23 @@ impl<'a> Attempt<'a> {
             .iter()
             .filter(|n| previewed(n))
             .max_by_key(|n| n.run.id)?;
-        let (version, source) = (newest.version, newest.source);
+        Self::of(named, newest.version, newest.source)
+    }
+
+    /// The try at `version` from `source`, once a preview of it is listed.
+    fn of(named: &[Named<'a>], version: Version, source: &str) -> Option<Self> {
         let last = |kind| {
             named
                 .iter()
                 .filter(|n| n.kind == kind && n.of(version, source))
                 .max_by_key(|n| n.run.id)
-                .map(|n| n.run)
         };
+        let preview = last(Kind::Preview)?;
         Some(Self {
             version,
-            source,
-            preview: last(Kind::Preview)?,
-            publish: last(Kind::Publish),
+            source: preview.source,
+            preview: preview.run,
+            publish: last(Kind::Publish).map(|n| n.run),
         })
     }
 }
@@ -568,6 +572,11 @@ enum Step {
         chart: Version,
         source: String,
     },
+    /// The attempt in flight, which `release.json` keeps, has no preview in the runs listed.
+    Missing {
+        version: Version,
+        source: String,
+    },
     NoTagRuns([String; 2]),
     /// The runs for the tags list a run at an older attempt than its own read showed after a
     /// re-run: the listing is behind.
@@ -620,6 +629,11 @@ impl fmt::Display for Step {
             } => write!(
                 f,
                 "dispatched the {kind} of {version} (chart {chart}) from {source}"
+            ),
+            Self::Missing { version, source } => write!(
+                f,
+                "the runs do not list the preview of {version} from {source}, the attempt in \
+                 flight; waiting for them to"
             ),
             Self::NoTagRuns(tags) => write!(f, "waiting for runs on {} and {}", tags[0], tags[1]),
             Self::Behind { run, listed, seen } => write!(
@@ -1208,6 +1222,10 @@ impl Store {
             return Err(Problem::Unanswered { write, failed });
         }
         self.kept.pending = None;
+        if matches!(write, Write::Dispatch(Kind::Preview)) && answer == Answer::Unmade {
+            // Not made: the next dispatch keeps its own.
+            self.kept.flight = None;
+        }
         self.save()?;
         match answer {
             Answer::Refused => Ok(Some(Failure::Rejected {
@@ -1279,7 +1297,21 @@ impl Releaser {
             return Ok(step);
         }
         let next = newest.next_minor();
-        if let Some(attempt) = Attempt::latest(&named, [newest, next])
+        // The attempt in flight stands until it ends: a newer run, by hand or not, does not
+        // replace it. With none in flight, the loop adopts the newest preview.
+        let attempt = match &store.kept.flight {
+            Some(f) => match Attempt::of(&named, f.version, &f.source) {
+                Some(attempt) => Some(attempt),
+                None => {
+                    return Ok(Step::Missing {
+                        version: f.version,
+                        source: f.source.clone(),
+                    });
+                }
+            },
+            None => Attempt::latest(&named, [newest, next]),
+        };
+        if let Some(attempt) = attempt
             && !store.ended(attempt.version, attempt.source)
         {
             let found = Found {
@@ -1413,6 +1445,8 @@ impl Releaser {
             format!("{}{chart_version}", s.chart_tag_prefix),
         ];
         let wanted = [(found.core, version), (found.chart, chart_version)];
+        // The chart version the loop's preview dispatch asked for, if it made one.
+        let kept = store.flight(version, attempt.source).and_then(|f| f.chart);
         let Some(publish) = attempt.publish else {
             let taken: Vec<String> = wanted
                 .iter()
@@ -1423,10 +1457,7 @@ impl Releaser {
             }
             // It publishes only the chart version asked for: the one the loop's dispatch kept,
             // and for a preview it adopted, the next chart patch.
-            let asked = store
-                .flight(version, attempt.source)
-                .and_then(|f| f.chart)
-                .unwrap_or_else(|| found.charted.next_patch());
+            let asked = kept.unwrap_or_else(|| found.charted.next_patch());
             if chart_version != asked {
                 return uploaded(Field::ChartVersion, &read.chart_version, asked.to_string());
             }
@@ -1466,6 +1497,12 @@ impl Releaser {
                 source: attempt.source.to_owned(),
             }));
         };
+        // A publish listed already, by hand or not, releases only the chart version kept.
+        if let Some(asked) = kept
+            && chart_version != asked
+        {
+            return uploaded(Field::ChartVersion, &read.chart_version, asked.to_string());
+        }
         match publish.ended() {
             None => {
                 return Ok(Progress::Step(Step::Running {
