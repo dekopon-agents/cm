@@ -304,19 +304,22 @@ A preview run uploads a `release-preview` artifact holding one JSON file with `v
 `publish`, the version as its first `X.Y.Z`, and the 40-character `sha`, such as
 `Release ${{ inputs.version }} ${{ inputs.publish_commit == '' && 'preview' || 'publish' }} ${{ inputs.sha }}`.
 
-The loop dispatches a preview of `main`'s head, then a publish of the artifact's `commit`. The
-publish is ready when both tags peel to that commit and each job named in `jobs` succeeded in
-the runs for the tags. A failed listed job is re-run, at most twice. Any other job that did not
-pass is named in the notice. Existing tags for the version, a refused run, a mismatch or a
-listed job still failing ends the release as failed. Nothing more is tried until `main` moves
+The loop dispatches a preview of `main`'s head, then a publish of the artifact's `commit`,
+once the artifact names the version, source and chart version asked for and a full commit SHA.
+The publish is ready when both tags peel to that commit and each job named in `jobs` succeeded
+in the runs for the tags. A failed listed job is re-run, at most twice. Any other job that did
+not pass is named in the notice. Existing tags for the version, a failed run, a missing or
+mismatched artifact, a write the forge refuses (an HTTP 4xx other than credentials or rate) or
+a listed job still failing ends the release as failed. Nothing more is tried until `main` moves
 past the failed attempt's source.
 
 Each pass makes at most one write and logs a `cm run: release:` line saying where it stopped.
 It reads the release's state back from the workflow's runs, the tags and the runs for them,
-so a restarted loop carries on. A dispatch whose run the forge has not listed yet is never
-repeated by the same loop. A finished or failed release is logged once and posted as one
-line to the webhook. `release-told` in the state directory records it, so a restart does not
-post it again.
+so a restarted loop carries on. `release.json` in the state directory records each write
+before it is made, and no loop makes another until the forge shows it. A write with no clear
+answer that the forge still does not show after 30 minutes fails the attempt. A finished or
+failed release is logged once and posted as one line to the webhook. `release.json` keeps the
+line until the webhook takes it, trying again each pass.
 
 ### Local spend
 

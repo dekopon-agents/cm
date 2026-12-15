@@ -5,15 +5,16 @@
 //! Each pass reads where the release stands back from the forge: the workflow's runs, whose
 //! run-name carries the version, the source SHA and `preview` or `publish`, the tags, and the
 //! runs for the tags. It makes at most one write, a dispatch or a re-run, and returns; waits
-//! are passes. The loop's own memory only keeps it from repeating a write the forge has not
-//! shown yet, and from reading a finished release again.
+//! are passes. `release.json` in the state directory keeps what the forge cannot tell: a write
+//! made that it does not show yet, recorded before it is made so no loop makes it twice, and
+//! the attempts that ended, with any line the webhook has not taken yet.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,11 @@ const ARTIFACT: &str = "release-preview";
 const RERUNS: u32 = 2;
 /// The newest dispatches of the workflow, where any release in flight is.
 const RUNS: &str = "50";
+/// A write with no clear answer that the forge still does not show after this long ends its
+/// attempt as failed.
+const UNSEEN: Duration = Duration::from_secs(30 * 60);
+/// The ended attempts `release.json` keeps.
+const ENDED: usize = 20;
 /// Pages of `main`'s history, 100 commits each, searched for the newest release's source.
 const PAGES: usize = 10;
 const MERGES: &str = "query ReleaseMerges($owner: String!, $name: String!, $tag: GitObjectID!, \
@@ -67,7 +73,8 @@ pub(super) struct Settings {
     webhook_file: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
 struct Version {
     major: u64,
     minor: u64,
@@ -112,6 +119,20 @@ impl Version {
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+impl TryFrom<String> for Version {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        Self::parse(&text).ok_or_else(|| format!("{text:?} is not X.Y.Z"))
+    }
+}
+
+impl From<Version> for String {
+    fn from(version: Version) -> Self {
+        version.to_string()
     }
 }
 
@@ -172,7 +193,8 @@ struct Job {
     conclusion: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Kind {
     Preview,
     Publish,
@@ -277,33 +299,117 @@ struct Preview {
     commit: String,
 }
 
-/// A write made that the forge has not listed yet.
-#[derive(Clone)]
+/// A write, made or about to be, that the forge does not show yet. It is kept in the state
+/// directory before it is made, so no loop, this one or one restarted, makes it twice.
+#[derive(Clone, Deserialize, Serialize)]
 struct Pending {
-    kind: Kind,
+    write: Write,
+    /// The attempt it is for.
     version: Version,
     source: String,
-    /// What the dispatch answered, when it failed.
-    answered: Option<String>,
+    /// Seconds since 1970 when it was made.
+    at: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Write {
+    Dispatch(Kind),
+    /// A re-run of a run's failed jobs, shown once the run's attempt passes `attempt`.
+    Rerun {
+        run: u64,
+        attempt: u32,
+    },
+}
+
+impl fmt::Display for Write {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dispatch(kind) => write!(f, "the {kind} dispatch"),
+            Self::Rerun { run, attempt } => {
+                write!(f, "the re-run of run {run} after attempt {attempt}")
+            }
+        }
+    }
+}
+
+/// How the forge answered a write that did not succeed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// It refused it: a 4xx that is not about credentials or rate.
+    Refused,
+    /// It was not made, and can be made again: credentials or rate.
+    Unmade,
+    /// It may have been made.
+    Unclear,
+}
+
+impl Answer {
+    fn of(failed: &Failed) -> Self {
+        let said = match failed {
+            Failed::Auth(_) => return Self::Unmade,
+            Failed::Other(said) => said,
+        };
+        let code = said
+            .split("HTTP ")
+            .skip(1)
+            .find_map(|rest| rest.get(..3)?.parse::<u16>().ok());
+        match code {
+            Some(408 | 429) => Self::Unmade,
+            Some(403) if said.to_ascii_lowercase().contains("rate limit") => Self::Unmade,
+            Some(400..=499) => Self::Refused,
+            _ => Self::Unclear,
+        }
+    }
+}
+
+/// A field of the preview's artifact.
+#[derive(Clone, Copy)]
+enum Field {
+    Version,
+    Source,
+    ChartVersion,
+    Commit,
+}
+
+impl fmt::Display for Field {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Version => "version",
+            Self::Source => "source",
+            Self::ChartVersion => "chart_version",
+            Self::Commit => "commit",
+        })
+    }
+}
+
 enum Failure {
     Refused {
         kind: Kind,
         run: u64,
         conclusion: String,
     },
-    /// The preview's artifact names another version or source than its run.
+    /// The forge refused a write.
+    Rejected {
+        write: Write,
+        why: String,
+    },
+    /// A write with no clear answer that the forge never showed.
+    Unseen {
+        write: Write,
+        minutes: u64,
+    },
+    /// The preview's artifact is gone or does not read.
+    Artifact {
+        run: u64,
+        why: String,
+    },
+    /// The preview's artifact names another value than the one asked for.
     Uploaded {
         run: u64,
-        version: String,
-        source: String,
-    },
-    /// The preview's artifact names a chart version that is no `X.Y.Z`.
-    Chart {
-        run: u64,
-        chart_version: String,
+        field: Field,
+        found: String,
+        wanted: String,
     },
     /// The publish run succeeded and the tag is not there.
     Untagged {
@@ -321,6 +427,7 @@ enum Failure {
         jobs: Vec<String>,
         run: u64,
         attempts: u32,
+        unpassed: Vec<(String, String)>,
     },
     Missing(Vec<String>),
 }
@@ -333,17 +440,22 @@ impl fmt::Display for Failure {
                 run,
                 conclusion,
             } => write!(f, "the {kind} run {run} ended {conclusion}"),
+            Self::Rejected { write, why } => write!(f, "the forge refused {write}: {why}"),
+            Self::Unseen { write, minutes } => write!(
+                f,
+                "{write} got no clear answer, and the forge did not show it in {minutes} minutes"
+            ),
+            Self::Artifact { run, why } => {
+                write!(f, "the {ARTIFACT} artifact of run {run}: {why}")
+            }
             Self::Uploaded {
                 run,
-                version,
-                source,
+                field,
+                found,
+                wanted,
             } => write!(
                 f,
-                "the preview run {run} uploaded version {version} from {source}, not the run's own"
-            ),
-            Self::Chart { run, chart_version } => write!(
-                f,
-                "the preview run {run} uploaded chart_version {chart_version:?}, not X.Y.Z"
+                "the preview run {run} uploaded {field} {found:?}, not {wanted}"
             ),
             Self::Untagged { run, tag } => {
                 write!(
@@ -364,11 +476,15 @@ impl fmt::Display for Failure {
                 jobs,
                 run,
                 attempts,
-            } => write!(
-                f,
-                "{} still failed in run {run} after {attempts} attempts",
-                jobs.join(", ")
-            ),
+                unpassed,
+            } => {
+                write!(
+                    f,
+                    "{} still failed in run {run} after {attempts} attempts",
+                    jobs.join(", ")
+                )?;
+                write_unpassed(f, unpassed)
+            }
             Self::Missing(jobs) => {
                 write!(f, "no run for the tags had a job named {}", jobs.join(", "))
             }
@@ -376,7 +492,18 @@ impl fmt::Display for Failure {
     }
 }
 
-#[derive(Clone)]
+/// Other jobs that did not pass, and how each ended.
+fn write_unpassed(f: &mut fmt::Formatter<'_>, unpassed: &[(String, String)]) -> fmt::Result {
+    if unpassed.is_empty() {
+        return Ok(());
+    }
+    let jobs: Vec<String> = unpassed
+        .iter()
+        .map(|(name, conclusion)| format!("{name} {conclusion}"))
+        .collect();
+    write!(f, "; not passed, not required: {}", jobs.join(", "))
+}
+
 enum Outcome {
     /// The listed jobs passed. Other jobs that did not, and how each ended.
     Released {
@@ -386,34 +513,32 @@ enum Outcome {
     Failed(Failure),
 }
 
-/// A finished release to tell of once.
-struct Report {
+/// The line a finished release is told in.
+struct Told<'a> {
+    repo: &'a str,
     version: Version,
-    source: String,
-    outcome: Outcome,
+    source: &'a str,
+    outcome: &'a Outcome,
 }
 
-impl Report {
-    fn line(&self, repo: &str) -> String {
-        match &self.outcome {
+impl fmt::Display for Told<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (repo, version, source) = (self.repo, self.version, self.source);
+        match self.outcome {
             Outcome::Released { tags, unpassed } => {
-                let mut line = format!(
-                    "{repo}: released {} and {} from {}",
-                    tags[0], tags[1], self.source
-                );
-                if !unpassed.is_empty() {
-                    let jobs: Vec<String> = unpassed
-                        .iter()
-                        .map(|(name, conclusion)| format!("{name} {conclusion}"))
-                        .collect();
-                    line.push_str(&format!("; not passed, not required: {}", jobs.join(", ")));
-                }
-                line
+                write!(
+                    f,
+                    "{repo}: released {} and {} from {source}",
+                    tags[0], tags[1]
+                )?;
+                write_unpassed(f, unpassed)
             }
-            Outcome::Failed(why) => format!(
-                "{repo}: the release of {} from {} failed: {why}",
-                self.version, self.source
-            ),
+            Outcome::Failed(why) => {
+                write!(
+                    f,
+                    "{repo}: the release of {version} from {source} failed: {why}"
+                )
+            }
         }
     }
 }
@@ -448,9 +573,6 @@ enum Step {
         run: u64,
         jobs: Vec<String>,
     },
-    Rerunning {
-        run: u64,
-    },
     Reran {
         run: u64,
         attempt: u32,
@@ -474,20 +596,11 @@ impl fmt::Display for Step {
                 f,
                 "the release of {version} failed from {source}; nothing more until main moves past it"
             ),
-            Self::Unlisted(pending) => {
-                write!(
-                    f,
-                    "dispatched the {} of {} from {}, and its run is not listed yet",
-                    pending.kind, pending.version, pending.source
-                )?;
-                match &pending.answered {
-                    Some(why) => write!(
-                        f,
-                        "; the dispatch answered {why}, and the loop will not dispatch it again until it restarts"
-                    ),
-                    None => Ok(()),
-                }
-            }
+            Self::Unlisted(pending) => write!(
+                f,
+                "made {} of {} from {}, and the forge does not show it yet",
+                pending.write, pending.version, pending.source
+            ),
             Self::Running { kind, version, run } => {
                 write!(f, "waiting for the {kind} run {run} of {version}")
             }
@@ -507,9 +620,6 @@ impl fmt::Display for Step {
                 "{} failed in run {run}; waiting for the run to finish before re-running it",
                 jobs.join(", ")
             ),
-            Self::Rerunning { run } => {
-                write!(f, "re-ran run {run}; waiting for its new attempt to show")
-            }
             Self::Reran { run, attempt, jobs } => write!(
                 f,
                 "re-ran the failed jobs of run {run} after attempt {attempt}: {}",
@@ -524,13 +634,26 @@ enum Progress {
     Done(Outcome),
 }
 
-/// Why a pass could not tell where the release stands.
+/// Why a pass could not tell where the release stands, or could not move it.
 enum Problem {
     Forge(Failed),
+    /// A write that may have been made: it is kept pending until the forge shows it.
+    Unanswered {
+        write: Write,
+        failed: Failed,
+    },
     NoTag(String),
+    NoMain,
+    NotACommit {
+        kind: String,
+        sha: String,
+    },
     Repository(String),
     Unreached(String),
-    Artifact { run: u64, why: String },
+    State {
+        path: PathBuf,
+        why: String,
+    },
 }
 
 impl From<Failed> for Problem {
@@ -543,7 +666,15 @@ impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Forge(failed) => write!(f, "{failed}"),
+            Self::Unanswered { write, failed } => write!(
+                f,
+                "{write} got no clear answer ({failed}); waiting for the forge to show it"
+            ),
             Self::NoTag(prefix) => write!(f, "no tag {prefix}X.Y.Z to release after"),
+            Self::NoMain => write!(f, "the repository has no {MAIN}"),
+            Self::NotACommit { kind, sha } => {
+                write!(f, "a tag comes to the {kind} {sha}, not a commit")
+            }
             Self::Repository(repo) => write!(f, "repository {repo:?} is not owner/name"),
             Self::Unreached(commit) => write!(
                 f,
@@ -551,9 +682,7 @@ impl fmt::Display for Problem {
                  first-parent line within {} commits",
                 PAGES * 100
             ),
-            Self::Artifact { run, why } => {
-                write!(f, "the {ARTIFACT} artifact of run {run}: {why}")
-            }
+            Self::State { path, why } => write!(f, "{}: {why}", path.display()),
         }
     }
 }
@@ -690,7 +819,7 @@ impl Gh<'_> {
     }
 
     /// The commit a tag's object comes to, through annotated tags.
-    fn peel(&self, object: &Object) -> Result<String, Failed> {
+    fn peel(&self, object: &Object) -> Result<String, Problem> {
         let mut sha = object.sha.clone();
         let mut kind = object.kind.clone();
         for _ in 0..4 {
@@ -703,9 +832,7 @@ impl Gh<'_> {
         }
         match kind.as_str() {
             "commit" => Ok(sha),
-            _ => Err(Failed::Other(format!(
-                "a tag comes to the {kind} {sha}, not a commit"
-            ))),
+            _ => Err(Problem::NotACommit { kind, sha }),
         }
     }
 
@@ -716,6 +843,10 @@ impl Gh<'_> {
             self.repo
         );
         Ok(self.api::<Runs>(&path)?.workflow_runs)
+    }
+
+    fn run(&self, run: u64) -> Result<Run, Failed> {
+        self.api(&format!("repos/{}/actions/runs/{run}", self.repo))
     }
 
     fn tag_runs(&self, tag: &str) -> Result<Vec<Run>, Failed> {
@@ -736,26 +867,33 @@ impl Gh<'_> {
         Ok(pages.into_iter().flat_map(|page| page.jobs).collect())
     }
 
-    fn preview(&self, run: u64) -> Result<Preview, Problem> {
-        let artifact = |why: String| Problem::Artifact { run, why };
-        let dir = tempfile::tempdir().map_err(|e| artifact(e.to_string()))?;
-        let to = dir
-            .path()
-            .to_str()
-            .ok_or_else(|| artifact("the temporary directory is not UTF-8".to_owned()))?;
+    /// The preview run's artifact: `Ok(Err(why))` when the forge has none, or it does not read.
+    fn preview(&self, run: u64) -> Result<Result<Preview, String>, Problem> {
+        let local = |e: std::io::Error| Problem::Forge(Failed::Other(e.to_string()));
+        let dir = tempfile::tempdir().map_err(local)?;
+        let to = dir.path().to_str().ok_or_else(|| {
+            Problem::Forge(Failed::Other(
+                "the temporary directory is not UTF-8".to_owned(),
+            ))
+        })?;
         let id = run.to_string();
-        forge::call(
-            self.dir,
-            Class::Local,
-            &[
-                "run", "download", &id, "-R", self.repo, "-n", ARTIFACT, "-D", to,
-            ],
-        )?;
+        let args = [
+            "run", "download", &id, "-R", self.repo, "-n", ARTIFACT, "-D", to,
+        ];
+        if let Err(failed) = forge::call(self.dir, Class::Local, &args) {
+            let said = failed.to_string();
+            // `gh` says so when the run has no artifact of that name, or it expired.
+            let gone = said.contains("no valid artifacts") || said.contains("no artifact matches");
+            if gone || Answer::of(&failed) == Answer::Refused {
+                return Ok(Err(said));
+            }
+            return Err(failed.into());
+        }
         let mut files = Vec::new();
         let mut dirs = vec![dir.path().to_owned()];
         while let Some(next) = dirs.pop() {
-            for entry in fs::read_dir(&next).map_err(|e| artifact(e.to_string()))? {
-                let path = entry.map_err(|e| artifact(e.to_string()))?.path();
+            for entry in fs::read_dir(&next).map_err(local)? {
+                let path = entry.map_err(local)?.path();
                 if path.is_dir() {
                     dirs.push(path);
                 } else {
@@ -764,13 +902,13 @@ impl Gh<'_> {
             }
         }
         let [file] = files.as_slice() else {
-            return Err(artifact(format!(
+            return Ok(Err(format!(
                 "it holds {} files, not one JSON file",
                 files.len()
             )));
         };
-        let text = fs::read_to_string(file).map_err(|e| artifact(e.to_string()))?;
-        forge::read(&text, ARTIFACT).map_err(|e| artifact(e.to_string()))
+        let text = fs::read_to_string(file).map_err(local)?;
+        Ok(forge::read(&text, ARTIFACT).map_err(|e| e.to_string()))
     }
 
     /// Walks `main`'s first-parent line down from its head to the release's source, `tag` when
@@ -805,9 +943,7 @@ impl Gh<'_> {
                 .as_ref()
                 .and_then(Parented::first)
                 .map(str::to_owned);
-            let main = repository.main.ok_or_else(|| {
-                Problem::Forge(Failed::Other(format!("{} has no {MAIN}", self.repo)))
-            })?;
+            let main = repository.main.ok_or(Problem::NoMain)?;
             Ok((parent, main.target.history))
         };
         let (parent, mut history) = page(None)?;
@@ -882,42 +1018,198 @@ impl Gh<'_> {
     }
 }
 
-/// What the loop keeps between passes: writes the forge has not shown yet, the artifacts read
-/// and the releases already finished.
+/// What `release.json` in the state directory keeps for one repository.
+#[derive(Default, Deserialize, Serialize)]
+struct Kept {
+    repository: String,
+    pending: Option<Pending>,
+    /// The newest attempts that ended, newest last.
+    ended: Vec<Ended>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Ended {
+    version: Version,
+    source: String,
+    ending: Ending,
+    /// The line the webhook has not taken yet.
+    untold: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Ending {
+    Released,
+    Failed,
+}
+
+/// `release.json` and what it holds.
+struct Store {
+    path: PathBuf,
+    kept: Kept,
+}
+
+impl Store {
+    /// What the state directory keeps for `repo`; nothing when it kept another repository.
+    fn open(epoch: &Id, repo: &str) -> Result<Self, Problem> {
+        let path = crate::setup::state_dir(epoch)
+            .map_err(|e| Problem::State {
+                path: PathBuf::from("the state directory"),
+                why: e.to_string(),
+            })?
+            .join("release.json");
+        let fresh = || Kept {
+            repository: repo.to_owned(),
+            ..Kept::default()
+        };
+        let kept = match fs::read_to_string(&path) {
+            Ok(text) => {
+                let kept: Kept = serde_json::from_str(&text).map_err(|e| Problem::State {
+                    path: path.clone(),
+                    why: e.to_string(),
+                })?;
+                if kept.repository == repo {
+                    kept
+                } else {
+                    fresh()
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fresh(),
+            Err(e) => {
+                return Err(Problem::State {
+                    path,
+                    why: e.to_string(),
+                });
+            }
+        };
+        Ok(Self { path, kept })
+    }
+
+    fn save(&self) -> Result<(), Problem> {
+        let state = |e: &dyn fmt::Display| Problem::State {
+            path: self.path.clone(),
+            why: e.to_string(),
+        };
+        let text = serde_json::to_string_pretty(&self.kept).map_err(|e| state(&e))?;
+        let part = self.path.with_extension("part");
+        self.path
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::write(&part, text))
+            .and_then(|()| fs::rename(&part, &self.path))
+            .map_err(|e| state(&e))
+    }
+
+    fn ended(&self, version: Version, source: &str) -> bool {
+        self.kept
+            .ended
+            .iter()
+            .any(|e| e.version == version && e.source == source)
+    }
+
+    /// Ends an attempt: logs its line, and keeps it for the webhook when there is one.
+    fn end(
+        &mut self,
+        s: &Settings,
+        version: Version,
+        source: &str,
+        outcome: &Outcome,
+    ) -> Result<(), Problem> {
+        let line = Told {
+            repo: &s.repository,
+            version,
+            source,
+            outcome,
+        }
+        .to_string();
+        tracing::info!("cm run: release: {line}");
+        self.kept.ended.push(Ended {
+            version,
+            source: source.to_owned(),
+            ending: match outcome {
+                Outcome::Released { .. } => Ending::Released,
+                Outcome::Failed(_) => Ending::Failed,
+            },
+            untold: s.webhook_file.is_some().then_some(line),
+        });
+        let over = self.kept.ended.len().saturating_sub(ENDED);
+        self.kept.ended.drain(..over);
+        self.save()
+    }
+
+    /// Keeps `pending`, then makes the write. A write the forge refused comes back as the
+    /// failure it is; one with no clear answer stays pending until the forge shows it.
+    fn write(
+        &mut self,
+        pending: Pending,
+        make: impl FnOnce() -> Result<(), Failed>,
+    ) -> Result<Option<Failure>, Problem> {
+        let write = pending.write;
+        self.kept.pending = Some(pending);
+        self.save()?;
+        let Err(failed) = make() else {
+            return Ok(None);
+        };
+        let answer = Answer::of(&failed);
+        if answer == Answer::Unclear {
+            return Err(Problem::Unanswered { write, failed });
+        }
+        self.kept.pending = None;
+        self.save()?;
+        match answer {
+            Answer::Refused => Ok(Some(Failure::Rejected {
+                write,
+                why: failed.to_string(),
+            })),
+            Answer::Unmade | Answer::Unclear => Err(failed.into()),
+        }
+    }
+}
+
+/// Seconds since 1970; a clock before it reads as 1970, which only makes a wait look longer.
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// The tags as this pass read them.
+struct Found<'a> {
+    core: &'a BTreeMap<Version, Tag>,
+    chart: &'a BTreeMap<Version, Tag>,
+    /// The newest chart version tagged.
+    charted: Version,
+}
+
+/// What the loop keeps between passes besides `release.json`: the artifacts read.
 #[derive(Default)]
 pub(super) struct Releaser {
-    pending: Option<Pending>,
-    reran: BTreeSet<(u64, u32)>,
     previews: BTreeMap<u64, Preview>,
-    finished: BTreeMap<(Version, String), Outcome>,
 }
 
 impl Releaser {
     /// One pass of the release: reads, at most one write, and a line in the log saying where it
-    /// stopped. A finished release is told of once, to the log and the webhook.
+    /// stopped. A finished release is logged once and posted to the webhook until it takes it.
     pub(super) async fn pass(&mut self, epoch: &Id, settings: &Settings, dir: &Path) {
-        let gh = Gh {
-            dir,
-            repo: &settings.repository,
-        };
-        let mut report = None;
-        let step = self.step(settings, &gh, &mut report);
-        if let Some(report) = report {
-            tell(epoch, settings, &report).await;
-        }
         let repo = &settings.repository;
-        match step {
+        let gh = Gh { dir, repo };
+        let mut store = match Store::open(epoch, repo) {
+            Ok(store) => store,
+            Err(problem) => {
+                tracing::info!("cm run: release: {repo}: {problem}");
+                return;
+            }
+        };
+        match self.step(settings, &gh, &mut store) {
             Ok(step) => tracing::info!("cm run: release: {repo}: {step}"),
             Err(problem) => tracing::info!("cm run: release: {repo}: {problem}"),
         }
+        tell(settings, &mut store).await;
     }
 
-    fn step(
-        &mut self,
-        s: &Settings,
-        gh: &Gh,
-        report: &mut Option<Report>,
-    ) -> Result<Step, Problem> {
+    fn step(&mut self, s: &Settings, gh: &Gh, store: &mut Store) -> Result<Step, Problem> {
+        // The runs before the tags: a publish run seen finished has pushed its tags.
+        let runs = gh.runs(&s.workflow)?;
         let core = gh.tags(&s.tag_prefix)?;
         let chart = gh.tags(&s.chart_tag_prefix)?;
         let Some((&newest, newest_tag)) = core.last_key_value() else {
@@ -926,48 +1218,41 @@ impl Releaser {
         let Some((&charted, _)) = chart.last_key_value() else {
             return Err(Problem::NoTag(s.chart_tag_prefix.clone()));
         };
-        let runs = gh.runs(&s.workflow)?;
         let named: Vec<Named> = runs
             .iter()
             .filter_map(|run| Named::read(run, &s.tag_prefix))
             .collect();
-        if let Some(pending) = &self.pending {
-            let listed = named
-                .iter()
-                .any(|n| n.kind == pending.kind && n.of(pending.version, &pending.source));
-            if !listed {
-                return Ok(Step::Unlisted(pending.clone()));
-            }
-            self.pending = None;
+        if let Some(step) = reconcile(s, gh, store, &named)? {
+            return Ok(step);
         }
         let next = newest.next_minor();
-        let mut failed = None;
-        if let Some(attempt) = Attempt::latest(&named, [newest, next]) {
-            let key = (attempt.version, attempt.source.to_owned());
-            let outcome = match self.finished.get(&key) {
-                Some(outcome) => outcome.clone(),
-                None => match self.progress(s, gh, &attempt, &core, &chart)? {
-                    Progress::Step(step) => return Ok(step),
-                    Progress::Done(outcome) => {
-                        self.finished.insert(key.clone(), outcome.clone());
-                        *report = Some(Report {
-                            version: key.0,
-                            source: key.1.clone(),
-                            outcome: outcome.clone(),
-                        });
-                        outcome
-                    }
-                },
+        if let Some(attempt) = Attempt::latest(&named, [newest, next])
+            && !store.ended(attempt.version, attempt.source)
+        {
+            let found = Found {
+                core: &core,
+                chart: &chart,
+                charted,
             };
-            if matches!(outcome, Outcome::Failed(_)) {
-                failed = Some(key);
+            match self.progress(s, gh, store, &attempt, &found)? {
+                Progress::Step(step) => return Ok(step),
+                Progress::Done(outcome) => {
+                    store.end(s, attempt.version, attempt.source, &outcome)?;
+                }
             }
         }
         let merges = gh.merges(&gh.peel(&newest_tag.object)?, &s.card_prefix)?;
-        if let Some((version, source)) = failed
-            && merges.head == source
+        if let Some(failed) = store
+            .kept
+            .ended
+            .iter()
+            .rev()
+            .find(|e| e.ending == Ending::Failed && e.source == merges.head)
         {
-            return Ok(Step::Blocked { version, source });
+            return Ok(Step::Blocked {
+                version: failed.version,
+                source: failed.source.clone(),
+            });
         }
         if merges.cards < s.every.get() as usize {
             return Ok(Step::Counting {
@@ -985,36 +1270,24 @@ impl Releaser {
             ("chart_version", &chart_version),
             ("publish_commit", ""),
         ];
-        self.dispatch(gh, s, Kind::Preview, next, chart_next, inputs)
-    }
-
-    /// Records the write before making it, so a dispatch whose answer is lost is never made
-    /// twice.
-    fn dispatch(
-        &mut self,
-        gh: &Gh,
-        s: &Settings,
-        kind: Kind,
-        version: Version,
-        chart: Version,
-        inputs: [(&str, &str); 4],
-    ) -> Result<Step, Problem> {
-        let source = inputs[0].1.to_owned();
-        let pending = self.pending.insert(Pending {
-            kind,
-            version,
-            source: source.clone(),
-            answered: None,
-        });
-        if let Err(failed) = gh.dispatch(&s.workflow, inputs) {
-            pending.answered = Some(failed.to_string());
-            return Err(failed.into());
+        let pending = Pending {
+            write: Write::Dispatch(Kind::Preview),
+            version: next,
+            source: merges.head.clone(),
+            at: now(),
+        };
+        if let Some(failure) = store.write(pending, || gh.dispatch(&s.workflow, inputs))? {
+            store.end(s, next, &merges.head, &Outcome::Failed(failure))?;
+            return Ok(Step::Blocked {
+                version: next,
+                source: merges.head,
+            });
         }
         Ok(Step::Dispatched {
-            kind,
-            version,
-            chart,
-            source,
+            kind: Kind::Preview,
+            version: next,
+            chart: chart_next,
+            source: merges.head,
         })
     }
 
@@ -1022,9 +1295,9 @@ impl Releaser {
         &mut self,
         s: &Settings,
         gh: &Gh,
+        store: &mut Store,
         attempt: &Attempt,
-        core: &BTreeMap<Version, Tag>,
-        chart: &BTreeMap<Version, Tag>,
+        found: &Found,
     ) -> Result<Progress, Problem> {
         let failed = |failure| Ok(Progress::Done(Outcome::Failed(failure)));
         let version = attempt.version;
@@ -1048,28 +1321,38 @@ impl Releaser {
         }
         let read = match self.previews.entry(preview.id) {
             Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => entry.insert(gh.preview(preview.id)?).clone(),
+            Entry::Vacant(entry) => match gh.preview(preview.id)? {
+                Ok(read) => entry.insert(read).clone(),
+                Err(why) => {
+                    return failed(Failure::Artifact {
+                        run: preview.id,
+                        why,
+                    });
+                }
+            },
         };
-        if Version::loose(&read.version, &s.tag_prefix) != Some(version)
-            || read.source != attempt.source
-        {
-            return failed(Failure::Uploaded {
+        let uploaded = |field, found: &str, wanted: String| {
+            failed(Failure::Uploaded {
                 run: preview.id,
-                version: read.version,
-                source: read.source,
-            });
+                field,
+                found: found.to_owned(),
+                wanted,
+            })
+        };
+        if Version::loose(&read.version, &s.tag_prefix) != Some(version) {
+            return uploaded(Field::Version, &read.version, version.to_string());
+        }
+        if read.source != attempt.source {
+            return uploaded(Field::Source, &read.source, attempt.source.to_owned());
         }
         let Some(chart_version) = Version::loose(&read.chart_version, &s.chart_tag_prefix) else {
-            return failed(Failure::Chart {
-                run: preview.id,
-                chart_version: read.chart_version,
-            });
+            return uploaded(Field::ChartVersion, &read.chart_version, "X.Y.Z".to_owned());
         };
         let tags = [
             format!("{}{version}", s.tag_prefix),
             format!("{}{chart_version}", s.chart_tag_prefix),
         ];
-        let wanted = [(core, version), (chart, chart_version)];
+        let wanted = [(found.core, version), (found.chart, chart_version)];
         let Some(publish) = attempt.publish else {
             let taken: Vec<String> = wanted
                 .iter()
@@ -1078,6 +1361,28 @@ impl Releaser {
             if !taken.is_empty() {
                 return failed(Failure::TagsExist(taken));
             }
+            // The preview was asked for the next chart patch; it publishes nothing else.
+            let chart_next = found.charted.next_patch();
+            if chart_version != chart_next {
+                return uploaded(
+                    Field::ChartVersion,
+                    &read.chart_version,
+                    chart_next.to_string(),
+                );
+            }
+            // An empty commit would dispatch another preview.
+            let sha = read.commit.len() == 40
+                && read
+                    .commit
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if !sha {
+                return uploaded(
+                    Field::Commit,
+                    &read.commit,
+                    "a 40-character commit SHA".to_owned(),
+                );
+            }
             let (version_text, chart_text) = (version.to_string(), chart_version.to_string());
             let inputs = [
                 ("sha", attempt.source),
@@ -1085,9 +1390,21 @@ impl Releaser {
                 ("chart_version", &chart_text),
                 ("publish_commit", &read.commit),
             ];
-            return self
-                .dispatch(gh, s, Kind::Publish, version, chart_version, inputs)
-                .map(Progress::Step);
+            let pending = Pending {
+                write: Write::Dispatch(Kind::Publish),
+                version,
+                source: attempt.source.to_owned(),
+                at: now(),
+            };
+            if let Some(failure) = store.write(pending, || gh.dispatch(&s.workflow, inputs))? {
+                return failed(failure);
+            }
+            return Ok(Progress::Step(Step::Dispatched {
+                kind: Kind::Publish,
+                version,
+                chart: chart_version,
+                source: attempt.source.to_owned(),
+            }));
         };
         match publish.ended() {
             None => {
@@ -1106,8 +1423,8 @@ impl Releaser {
                 });
             }
         }
-        for ((found, v), name) in wanted.iter().zip(&tags) {
-            let Some(tag) = found.get(v) else {
+        for ((tags_found, v), name) in wanted.iter().zip(&tags) {
+            let Some(tag) = tags_found.get(v) else {
                 return failed(Failure::Untagged {
                     run: publish.id,
                     tag: name.clone(),
@@ -1122,138 +1439,174 @@ impl Releaser {
                 });
             }
         }
-        self.ready(s, gh, tags)
+        ready(s, gh, store, attempt, tags)
     }
+}
 
-    /// Whether the listed jobs in the runs for the new tags all succeeded, re-running a failed
-    /// one at most twice.
-    fn ready(&mut self, s: &Settings, gh: &Gh, tags: [String; 2]) -> Result<Progress, Problem> {
-        let mut runs = BTreeMap::new();
-        for tag in &tags {
-            runs.extend(gh.tag_runs(tag)?.into_iter().map(|run| (run.id, run)));
-        }
-        if runs.is_empty() {
-            return Ok(Progress::Step(Step::NoTagRuns(tags)));
-        }
-        let mut listed: BTreeMap<&str, Vec<(&Run, Option<String>)>> = s
-            .jobs
+/// Settles the write `release.json` holds: done once the forge shows it, failed once it has
+/// waited [`UNSEEN`], and otherwise the step to wait in.
+fn reconcile(
+    s: &Settings,
+    gh: &Gh,
+    store: &mut Store,
+    named: &[Named],
+) -> Result<Option<Step>, Problem> {
+    let Some(pending) = store.kept.pending.clone() else {
+        return Ok(None);
+    };
+    let shown = match pending.write {
+        Write::Dispatch(kind) => named
             .iter()
-            .map(|job| (job.as_str(), Vec::new()))
-            .collect();
-        let mut unpassed = Vec::new();
-        for run in runs.values() {
-            for job in gh.jobs(run.id)? {
-                match listed.get_mut(job.name.as_str()) {
-                    Some(seen) => seen.push((run, job.conclusion)),
-                    None => {
-                        if let Some(conclusion) = job.conclusion
-                            && !matches!(conclusion.as_str(), "success" | "skipped" | "neutral")
-                        {
-                            unpassed.push((job.name, conclusion));
-                        }
+            .any(|n| n.kind == kind && n.of(pending.version, &pending.source)),
+        Write::Rerun { run, attempt } => gh.run(run)?.run_attempt > attempt,
+    };
+    let waited = now().saturating_sub(pending.at);
+    if !shown && waited < UNSEEN.as_secs() {
+        return Ok(Some(Step::Unlisted(pending)));
+    }
+    store.kept.pending = None;
+    if shown {
+        store.save()?;
+    } else {
+        let failure = Failure::Unseen {
+            write: pending.write,
+            minutes: waited / 60,
+        };
+        store.end(
+            s,
+            pending.version,
+            &pending.source,
+            &Outcome::Failed(failure),
+        )?;
+    }
+    Ok(None)
+}
+
+/// Whether the listed jobs in the runs for the new tags all succeeded, re-running a failed
+/// one at most twice.
+fn ready(
+    s: &Settings,
+    gh: &Gh,
+    store: &mut Store,
+    attempt: &Attempt,
+    tags: [String; 2],
+) -> Result<Progress, Problem> {
+    let mut runs = BTreeMap::new();
+    for tag in &tags {
+        runs.extend(gh.tag_runs(tag)?.into_iter().map(|run| (run.id, run)));
+    }
+    if runs.is_empty() {
+        return Ok(Progress::Step(Step::NoTagRuns(tags)));
+    }
+    let mut listed: BTreeMap<&str, Vec<(&Run, Option<String>)>> = s
+        .jobs
+        .iter()
+        .map(|job| (job.as_str(), Vec::new()))
+        .collect();
+    let mut unpassed = Vec::new();
+    for run in runs.values() {
+        for job in gh.jobs(run.id)? {
+            match listed.get_mut(job.name.as_str()) {
+                Some(seen) => seen.push((run, job.conclusion)),
+                None => {
+                    if let Some(conclusion) = job.conclusion
+                        && !matches!(conclusion.as_str(), "success" | "skipped" | "neutral")
+                    {
+                        unpassed.push((job.name, conclusion));
                     }
                 }
             }
         }
-        let red: Vec<(&str, &Run)> = listed
-            .iter()
-            .flat_map(|(name, seen)| {
-                seen.iter()
-                    .filter(|(_, c)| c.as_deref().is_some_and(|c| c != "success"))
-                    .map(move |(run, _)| (*name, *run))
-            })
-            .collect();
-        let in_run = |id: u64| -> Vec<String> {
-            red.iter()
-                .filter(|(_, run)| run.id == id)
-                .map(|(name, _)| (*name).to_owned())
-                .collect()
-        };
-        if let Some((_, run)) = red.iter().find(|(_, run)| run.run_attempt > RERUNS) {
-            return Ok(Progress::Done(Outcome::Failed(Failure::Red {
-                jobs: in_run(run.id),
-                run: run.id,
-                attempts: run.run_attempt,
-            })));
+    }
+    let red: Vec<(&str, &Run)> = listed
+        .iter()
+        .flat_map(|(name, seen)| {
+            seen.iter()
+                .filter(|(_, c)| c.as_deref().is_some_and(|c| c != "success"))
+                .map(move |(run, _)| (*name, *run))
+        })
+        .collect();
+    let in_run = |id: u64| -> Vec<String> {
+        red.iter()
+            .filter(|(_, run)| run.id == id)
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    };
+    if let Some((_, run)) = red.iter().find(|(_, run)| run.run_attempt > RERUNS) {
+        return Ok(Progress::Done(Outcome::Failed(Failure::Red {
+            jobs: in_run(run.id),
+            run: run.id,
+            attempts: run.run_attempt,
+            unpassed,
+        })));
+    }
+    if let Some((_, run)) = red.first() {
+        let jobs = in_run(run.id);
+        if run.ended().is_none() {
+            return Ok(Progress::Step(Step::Busy { run: run.id, jobs }));
         }
-        if let Some((_, run)) = red.first() {
-            let jobs = in_run(run.id);
-            if run.ended().is_none() {
-                return Ok(Progress::Step(Step::Busy { run: run.id, jobs }));
-            }
-            if !self.reran.insert((run.id, run.run_attempt)) {
-                return Ok(Progress::Step(Step::Rerunning { run: run.id }));
-            }
-            gh.rerun(run.id)?;
-            return Ok(Progress::Step(Step::Reran {
+        let pending = Pending {
+            write: Write::Rerun {
                 run: run.id,
                 attempt: run.run_attempt,
-                jobs,
-            }));
+            },
+            version: attempt.version,
+            source: attempt.source.to_owned(),
+            at: now(),
+        };
+        if let Some(failure) = store.write(pending, || gh.rerun(run.id))? {
+            return Ok(Progress::Done(Outcome::Failed(failure)));
         }
-        let running: Vec<String> = listed
-            .iter()
-            .filter(|(_, seen)| seen.iter().any(|(_, c)| c.is_none()))
-            .map(|(name, _)| (*name).to_owned())
-            .collect();
-        if !running.is_empty() {
-            return Ok(Progress::Step(Step::Jobs(running)));
-        }
-        let missing: Vec<String> = listed
-            .iter()
-            .filter(|(_, seen)| seen.is_empty())
-            .map(|(name, _)| (*name).to_owned())
-            .collect();
-        if !missing.is_empty() {
-            if runs.values().all(|run| run.ended().is_some()) {
-                return Ok(Progress::Done(Outcome::Failed(Failure::Missing(missing))));
-            }
-            return Ok(Progress::Step(Step::Jobs(missing)));
-        }
-        Ok(Progress::Done(Outcome::Released { tags, unpassed }))
+        return Ok(Progress::Step(Step::Reran {
+            run: run.id,
+            attempt: run.run_attempt,
+            jobs,
+        }));
     }
+    let running: Vec<String> = listed
+        .iter()
+        .filter(|(_, seen)| seen.iter().any(|(_, c)| c.is_none()))
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
+    if !running.is_empty() {
+        return Ok(Progress::Step(Step::Jobs(running)));
+    }
+    let missing: Vec<String> = listed
+        .iter()
+        .filter(|(_, seen)| seen.is_empty())
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
+    if !missing.is_empty() {
+        if runs.values().all(|run| run.ended().is_some()) {
+            return Ok(Progress::Done(Outcome::Failed(Failure::Missing(missing))));
+        }
+        return Ok(Progress::Step(Step::Jobs(missing)));
+    }
+    Ok(Progress::Done(Outcome::Released { tags, unpassed }))
 }
 
-/// Logs a finished release and posts its line to the webhook, unless the state directory
-/// shows it was already told, by this loop or one before it.
-async fn tell(epoch: &Id, settings: &Settings, report: &Report) {
+/// Posts each ended attempt's line the webhook has not taken yet; one it refuses is tried
+/// again next pass.
+async fn tell(settings: &Settings, store: &mut Store) {
     let repo = &settings.repository;
-    let told = match crate::setup::state_dir(epoch) {
-        Ok(dir) => dir.join("release-told"),
-        Err(error) => {
-            tracing::info!("cm run: release: {repo}: cannot record what was told: {error}");
-            return;
+    let mut changed = false;
+    for ended in &mut store.kept.ended {
+        let Some(line) = &ended.untold else {
+            continue;
+        };
+        if let Some(file) = &settings.webhook_file
+            && let Err(why) = post(file, line).await
+        {
+            tracing::info!(
+                "cm run: release: {repo}: the webhook was not told, trying again next pass: {why}"
+            );
+            continue;
         }
-    };
-    let key = format!("{repo} {} {}\n", report.version, report.source);
-    match fs::read_to_string(&told) {
-        Ok(text) if text == key => return,
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        // Telling twice beats never telling.
-        Err(error) => tracing::info!(
-            "cm run: release: {repo}: cannot read what was told from {}: {error}",
-            told.display()
-        ),
+        ended.untold = None;
+        changed = true;
     }
-    let line = report.line(repo);
-    tracing::info!("cm run: release: {line}");
-    if let Some(file) = &settings.webhook_file
-        && let Err(why) = post(file, &line).await
-    {
-        tracing::info!("cm run: release: {repo}: the webhook was not told: {why}");
-    }
-    let part = told.with_extension("part");
-    let written = told
-        .parent()
-        .map_or(Ok(()), fs::create_dir_all)
-        .and_then(|()| fs::write(&part, &key))
-        .and_then(|()| fs::rename(&part, &told));
-    if let Err(error) = written {
-        tracing::info!(
-            "cm run: release: {repo}: cannot record what was told in {}: {error}",
-            told.display()
-        );
+    if changed && let Err(problem) = store.save() {
+        tracing::info!("cm run: release: {repo}: {problem}");
     }
 }
 
