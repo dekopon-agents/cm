@@ -784,10 +784,14 @@ pub(crate) struct CloneOrigins {
     pub(crate) fallback: String,
     pub(crate) repositories: BTreeMap<String, String>,
     pub(crate) base_repository: Option<String>,
+    /// The repository holding the card files, named by the settings' `ledger`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ledger: Option<String>,
 }
 
 impl CloneOrigins {
-    fn parse(arg: &str) -> Result<Self, serde_json::Error> {
+    /// Boxed, so the worker's arguments stay small beside the other commands.
+    fn parse(arg: &str) -> Result<Box<Self>, serde_json::Error> {
         serde_json::from_str(arg)
     }
 
@@ -801,15 +805,15 @@ impl CloneOrigins {
         self.origin(self.base_repository.as_deref())
     }
 
-    fn check_base(&self, target: Option<&types::Target>) -> Result<(), Error> {
-        let Some(target) = target else {
+    fn check_base(&self, repository: Option<&str>) -> Result<(), Error> {
+        let Some(repository) = repository else {
             return Ok(());
         };
         let base_origin = self.base_origin();
-        let origin = self.origin(Some(&target.repository));
+        let origin = self.origin(Some(repository));
         if origin != base_origin {
             return Err(Error::BaseOriginMismatch {
-                repository: target.repository.clone(),
+                repository: repository.to_owned(),
                 base_origin: worktree::uncredentialed(base_origin),
                 target_origin: worktree::uncredentialed(origin),
             });
@@ -963,27 +967,40 @@ impl ClaimRequest<'_> {
         let Some(types::ClaimReply::Claimed(claimed)) = &reply else {
             return Ok((reply, None));
         };
-        let target = claimed.target.as_ref();
-        let origin = origins.origin(target.map(|target| target.repository.as_str()));
-        let clone_setup = |why| Error::CloneSetup {
-            destination: match target {
-                Some(target) => format!("repository {}", target.repository),
-                None => format!("lane {}", self.lane),
-            },
-            origin: worktree::uncredentialed(origin),
-            why: Box::new(why),
-        };
-        let prepared = match client_tip {
-            Some(main) => origins
-                .check_base(target)
-                .map(|()| CheckoutTip::BeforeClaim(main))
-                .map_err(|why| (why, Some(dir))),
-            None => match clone_after_claim(dir, origin, mode) {
-                Ok(()) => ready_tip(dir, reap, mode)
-                    .map(CheckoutTip::AfterClaim)
-                    .map_err(|why| (clone_setup(why), Some(dir))),
-                Err((why, site)) => Err((clone_setup(why), site)),
-            },
+        let target = claimed
+            .target
+            .as_ref()
+            .map(|target| target.repository.as_str());
+        let prepared = match reviews_replace(self.epoch, claimed).await {
+            Err(why) => Err((why, None)),
+            Ok(replace) => {
+                let repository = if replace {
+                    origins.ledger.as_deref()
+                } else {
+                    target
+                };
+                let origin = origins.origin(repository);
+                let clone_setup = |why| Error::CloneSetup {
+                    destination: match repository {
+                        Some(repository) => format!("repository {repository}"),
+                        None => format!("lane {}", self.lane),
+                    },
+                    origin: worktree::uncredentialed(origin),
+                    why: Box::new(why),
+                };
+                match client_tip {
+                    Some(main) => origins
+                        .check_base(repository)
+                        .map(|()| CheckoutTip::BeforeClaim(main))
+                        .map_err(|why| (why, Some(dir))),
+                    None => match clone_after_claim(dir, origin, mode) {
+                        Ok(()) => ready_tip(dir, reap, mode)
+                            .map(CheckoutTip::AfterClaim)
+                            .map_err(|why| (clone_setup(why), Some(dir))),
+                        Err((why, site)) => Err((clone_setup(why), site)),
+                    },
+                }
+            }
         };
         match prepared {
             Ok(main) => Ok((reply, Some(main))),
@@ -1015,6 +1032,29 @@ impl ClaimRequest<'_> {
             }
         }
     }
+}
+
+/// Whether a claim reviews a bug card's `replace`. Its commit holds the successor's card
+/// file, so it is in the ledger, not the card's repository. Only a review judging a commit
+/// can be one, and only such a claim reads its card to tell.
+async fn reviews_replace(epoch: &Id, claimed: &types::ClaimReplyClaimed) -> Result<bool, Error> {
+    if claimed.card_kind != CardKind::Review
+        || !matches!(claimed.judges, Some(types::RevisionBody::CommitBody(_)))
+    {
+        return Ok(false);
+    }
+    let card: Id = claimed.card.parse().map_err(|why| Error::BadReply {
+        operation: "claim",
+        why,
+    })?;
+    let seen = crate::plan::view(epoch, &card).await?;
+    Ok(matches!(
+        &seen.detail.role,
+        types::RoleView::AfterView(after) if matches!(
+            &after.read,
+            types::ReadView::Result(read) if read.result == Some(types::RemedyWord::Replace)
+        )
+    ))
 }
 
 /// Git can leave a clone when it fails to check out files. Only use a directory
@@ -1254,7 +1294,7 @@ async fn take(
                     && let Some(WorkerClone::Pending(origins)) = &plan.clone
                 {
                     origins
-                        .check_base(file.target.as_ref())
+                        .check_base(file.target.as_ref().map(|t| t.repository.as_str()))
                         .map_err(Preparation::Setup)?;
                 }
                 // Main may have moved since this launch first sent its client base.
@@ -2144,7 +2184,7 @@ pub struct Worker {
     #[arg(long = "attempts-in", hide = true)]
     attempt_roots: Vec<PathBuf>,
     #[arg(long, hide = true, value_parser = CloneOrigins::parse)]
-    clone_origins: Option<CloneOrigins>,
+    clone_origins: Option<Box<CloneOrigins>>,
     /// Earlier workers on this lane that may still be claiming the head.
     #[arg(long, hide = true)]
     after_start: Vec<PathBuf>,
@@ -2361,7 +2401,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         &claim,
         &launch,
         mode,
-        worker.clone_origins.as_ref(),
+        worker.clone_origins.as_deref(),
         worker.setup_status.as_deref(),
         &worker.attempt_roots,
     )

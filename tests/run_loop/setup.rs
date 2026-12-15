@@ -206,6 +206,79 @@ fn expired_pre_claim_failures_count_for_once_but_allow_a_loop_retry() {
     assert_eq!(requests(&api, "/starts").len(), 1);
 }
 
+#[test]
+fn a_commit_its_origin_lacks_gives_the_claim_back_once_and_faults_the_lane() {
+    let rig = Rig::new();
+    repository(&rig.path("x"), &[("source", "in x\n")]);
+    let elsewhere = repository(&rig.path("y"), &[("source", "in y\n")]);
+    let judged = sh(&elsewhere, &["rev-parse", "HEAD"]);
+    let origin = rig.path("x/origin.git");
+    repositories::settings(&rig, &format!("\"a/x\" = {origin:?}"));
+    let state = rig.basic(Vec::new());
+    let events = RefCell::new(state.events.clone());
+    let paused = Cell::new(false);
+    let served = judged.clone();
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            return (
+                200,
+                json!({"lanes": [lane("build", &["review"], 1, 0)]}).to_string(),
+            );
+        }
+        if req.path == BOARD && paused.get() {
+            return (
+                200,
+                board(json!([{"lane":"build","paused":true}])).to_string(),
+            );
+        }
+        if req.path.ends_with("/starts") {
+            record_start(&events, req, seconds());
+        }
+        if req.path == EVENTS {
+            return event_page(&events);
+        }
+        if req.path.ends_with("/claims") {
+            let target = repositories::target("review", "a/x");
+            let claimed = repositories::reply("review", "review", Some(target), Some(&served));
+            return (200, claimed.to_string());
+        }
+        if req.path.ends_with("/faults") {
+            let mut events = events.borrow_mut();
+            let seq = events.len() as u64 + 1;
+            events.push(
+                json!({"seq": seq, "at": seconds(), "actor": "run", "verb": "file",
+                "event": {"verb": "file", "filing": {"kind": "fault", "lane": "build"},
+                    "reason": req.json()["reason"]}, "opened": ["bug-fault"]}),
+            );
+            paused.set(true);
+        }
+        if req.path == "/v1/epochs/demo/cards/review" {
+            return (
+                200,
+                repositories::reviews_result("review", "resume").to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/faults", 1);
+    // Passes after the fault start nothing and file nothing more.
+    calls(&api, DEMAND, requests(&api, DEMAND).len() + 3);
+    let stderr = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/starts").len(), 1, "{stderr}");
+    assert_eq!(requests(&api, "/claims").len(), 1, "{stderr}");
+    let released = requests(&api, "/release");
+    assert_eq!(released.len(), 1, "{stderr}");
+    assert_eq!(released[0].json()["setup"], true);
+    let faults = requests(&api, "/faults");
+    assert_eq!(faults.len(), 1, "{stderr}");
+    assert!(faults[0].path.ends_with("/lanes/build/faults"));
+    let reason = faults[0].json()["reason"].as_str().unwrap().to_owned();
+    for named in [judged.as_str(), origin.to_str().unwrap()] {
+        assert!(reason.contains(named), "{reason}");
+    }
+}
+
 fn seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

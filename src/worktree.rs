@@ -595,9 +595,11 @@ pub fn check_out(
             target
         }
         Place::Detached { commit, scratch } => {
-            if pending {
+            if scratch {
+                in_origin(dir, &commit)?;
+            } else if pending {
                 fetched(dir, &commit)?;
-            } else if !scratch {
+            } else {
                 finish_previous(dir, file, None)?;
             }
             detach(dir, &commit, scratch && !pending)?;
@@ -737,12 +739,31 @@ fn fetched(dir: &Path, commit: &Oid) -> Result<Oid, Error> {
     }
 }
 
-/// `HEAD` detached at `commit`, which must then be `HEAD`. A scratch worktree is fetched to
-/// it and reset: what a killed worker left there goes.
+/// `commit`, which a review, ship or preflight checks out, fetched from origin by its id. When
+/// that fails while origin still answers, origin does not hold the commit: the error says so,
+/// and keeps the fetch's own.
+fn in_origin(dir: &Path, commit: &Oid) -> Result<Oid, Error> {
+    fetched(dir, commit).map_err(|why| match crate::git::remote_has(dir, "main") {
+        Ok(_) => Error::NotInOrigin {
+            commit: commit.to_string(),
+            origin: git(dir, &["remote", "get-url", "origin"]).map_or_else(
+                |error| format!("origin ({error})"),
+                |url| uncredentialed(&url),
+            ),
+            why: Box::new(why),
+        },
+        Err(unanswered) => {
+            eprintln!("cm: origin did not answer after the fetch of {commit} failed: {unanswered}");
+            why
+        }
+    })
+}
+
+/// `HEAD` detached at `commit`, which must then be `HEAD`. A scratch worktree, which the
+/// caller has fetched to it, is reset: what a killed worker left there goes.
 fn detach(dir: &Path, commit: &Oid, scratch: bool) -> Result<(), Error> {
     match scratch {
         true => {
-            fetched(dir, commit)?;
             git(
                 dir,
                 &[

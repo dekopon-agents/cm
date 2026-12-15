@@ -91,6 +91,8 @@ after later passes, even if the checkout already advanced. Without `--reload-fro
 the loop does no update checks.
 
 ```toml
+ledger = "owner/card-files"
+
 [run]
 ceiling = 6
 
@@ -99,6 +101,7 @@ codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reas
 
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
+"owner/card-files" = "/path/to/card-files.git"
 
 [lanes.example-worker]
 origin = "/path/to/repository.git"
@@ -250,6 +253,13 @@ record survives a loop restart. This release and releases for clone, fetch or ch
 failures after claiming spend no attempt (API 0.2.2). If Git leaves a
 new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
 `cm work --resend --worktree <clone>`, even if Git failed to check out files.
+
+A review of a bug card's `replace` judges the commit holding the successor's card file, so the
+worker clones the repository the top-level `ledger` setting names instead of the card's.
+`ledger` must name a `[repositories]` entry; without it, such a review clones the lane's
+origin. When origin answers but cannot give the commit a review, ship or preflight checks
+out, the worker gives the claim back once and the next pass pauses the lane with a fault
+naming the commit and the origin.
 
 Only `cm run --loop` starts merge work. Settings with `[lanes.merge]` require
 `[repositories]` so the worker can claim before cloning. When a ship gate reports
