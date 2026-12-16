@@ -351,9 +351,11 @@ It reads the release's state back from the workflow's runs, the tags and the run
 so a restarted loop carries on. `release.json` in the state directory records each write
 before it is made, and no loop makes another until the forge shows it. It also keeps the
 attempt in flight until it ends: a newer preview, dispatched by hand or not, does not replace
-it, and a listing without its preview makes the pass wait. It keeps the chart version its
-preview dispatch asked for, which the artifact must name, a publish already listed included,
-and the attempt a re-run was seen to reach: runs for the tags listed at an older attempt make
+it, and a listing without its preview, or without the publish the loop dispatched, makes the
+pass wait. It keeps the chart version its preview dispatch asked for, which the artifact must
+name, a publish already listed included. Its publish dispatch, of a preview it adopted too,
+keeps the chart version and commit it sends, and both tags must then peel to that commit. It
+keeps the attempt a re-run was seen to reach: runs for the tags listed at an older attempt make
 the pass wait. A write with no clear
 answer that the forge still does not show after 30 minutes fails the attempt. A finished or
 failed release is logged once and posted as one line to the webhook. `release.json` keeps the

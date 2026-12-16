@@ -421,11 +421,11 @@ enum Failure {
         run: u64,
         tag: String,
     },
-    /// The tag comes to another commit than the preview's.
+    /// The tag comes to another commit than the one it should be at.
     Elsewhere {
         tag: String,
         commit: String,
-        preview: String,
+        wanted: Wanted,
     },
     TagsExist(Vec<String>),
     Red {
@@ -471,11 +471,8 @@ impl fmt::Display for Failure {
             Self::Elsewhere {
                 tag,
                 commit,
-                preview,
-            } => write!(
-                f,
-                "{tag} is at {commit}, not the preview's commit {preview}"
-            ),
+                wanted,
+            } => write!(f, "{tag} is at {commit}, not {wanted}"),
             Self::TagsExist(tags) => write!(f, "{} already exist", tags.join(" and ")),
             Self::Red {
                 jobs,
@@ -507,6 +504,31 @@ fn write_unpassed(f: &mut fmt::Formatter<'_>, unpassed: &[(String, String)]) -> 
         .map(|(name, conclusion)| format!("{name} {conclusion}"))
         .collect();
     write!(f, "; not passed, not required: {}", jobs.join(", "))
+}
+
+/// The commit the tags must be at.
+enum Wanted {
+    /// The newest preview's, for a publish the loop did not dispatch.
+    Preview(String),
+    /// The one the loop's publish dispatch sent.
+    Sent(String),
+}
+
+impl Wanted {
+    fn commit(&self) -> &str {
+        match self {
+            Self::Preview(commit) | Self::Sent(commit) => commit,
+        }
+    }
+}
+
+impl fmt::Display for Wanted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Preview(commit) => write!(f, "the preview's commit {commit}"),
+            Self::Sent(commit) => write!(f, "the commit the publish dispatch sent {commit}"),
+        }
+    }
 }
 
 enum Outcome {
@@ -572,8 +594,10 @@ enum Step {
         chart: Version,
         source: String,
     },
-    /// The attempt in flight, which `release.json` keeps, has no preview in the runs listed.
+    /// The attempt in flight, which `release.json` keeps, has no run of this kind in the runs
+    /// listed: its preview, or the publish the loop dispatched.
     Missing {
+        kind: Kind,
         version: Version,
         source: String,
     },
@@ -630,9 +654,13 @@ impl fmt::Display for Step {
                 f,
                 "dispatched the {kind} of {version} (chart {chart}) from {source}"
             ),
-            Self::Missing { version, source } => write!(
+            Self::Missing {
+                kind,
+                version,
+                source,
+            } => write!(
                 f,
-                "the runs do not list the preview of {version} from {source}, the attempt in \
+                "the runs do not list the {kind} of {version} from {source}, the attempt in \
                  flight; waiting for them to"
             ),
             Self::NoTagRuns(tags) => write!(f, "waiting for runs on {} and {}", tags[0], tags[1]),
@@ -1062,8 +1090,12 @@ struct Kept {
 struct Flight {
     version: Version,
     source: String,
-    /// The chart version the loop's preview dispatch asked for; none for a preview it adopted.
+    /// The chart version the loop's preview dispatch asked for, or its publish dispatch sent;
+    /// none for a preview it adopted and has dispatched no publish of.
     chart: Option<Version>,
+    /// The commit the loop's publish dispatch sent; none before it dispatches one.
+    #[serde(default)]
+    commit: Option<String>,
     /// Each run for the tags that a re-run was seen to take, at the attempt its own read showed.
     #[serde(default)]
     attempts: BTreeMap<u64, u32>,
@@ -1164,6 +1196,7 @@ impl Store {
                 version,
                 source: source.to_owned(),
                 chart: None,
+                commit: None,
                 attempts: BTreeMap::new(),
             }),
         };
@@ -1204,15 +1237,18 @@ impl Store {
         self.save()
     }
 
-    /// Keeps `pending`, then makes the write. A write the forge refused comes back as the
-    /// failure it is; one with no clear answer stays pending until the forge shows it.
+    /// Keeps `pending`, and `flight` when given, what the write asks for, then makes the write.
+    /// A write the forge refused comes back as the failure it is; one with no clear answer stays
+    /// pending until the forge shows it. One not made puts back the flight it replaced.
     fn write(
         &mut self,
         pending: Pending,
+        flight: Option<Flight>,
         make: impl FnOnce() -> Result<(), Failed>,
     ) -> Result<Option<Failure>, Problem> {
         let write = pending.write;
         self.kept.pending = Some(pending);
+        let replaced = flight.map(|f| self.kept.flight.replace(f));
         self.save()?;
         let Err(failed) = make() else {
             return Ok(None);
@@ -1222,9 +1258,11 @@ impl Store {
             return Err(Problem::Unanswered { write, failed });
         }
         self.kept.pending = None;
-        if matches!(write, Write::Dispatch(Kind::Preview)) && answer == Answer::Unmade {
+        if answer == Answer::Unmade
+            && let Some(replaced) = replaced
+        {
             // Not made: the next dispatch keeps its own.
-            self.kept.flight = None;
+            self.kept.flight = replaced;
         }
         self.save()?;
         match answer {
@@ -1300,15 +1338,22 @@ impl Releaser {
         // The attempt in flight stands until it ends: a newer run, by hand or not, does not
         // replace it. With none in flight, the loop adopts the newest preview.
         let attempt = match &store.kept.flight {
-            Some(f) => match Attempt::of(&named, f.version, &f.source) {
-                Some(attempt) => Some(attempt),
-                None => {
-                    return Ok(Step::Missing {
-                        version: f.version,
-                        source: f.source.clone(),
-                    });
+            Some(f) => {
+                let missing = |kind| Step::Missing {
+                    kind,
+                    version: f.version,
+                    source: f.source.clone(),
+                };
+                match Attempt::of(&named, f.version, &f.source) {
+                    // A publish the loop dispatched and the runs no longer list is waited for,
+                    // not dispatched again.
+                    Some(attempt) if f.commit.is_some() && attempt.publish.is_none() => {
+                        return Ok(missing(Kind::Publish));
+                    }
+                    Some(attempt) => Some(attempt),
+                    None => return Ok(missing(Kind::Preview)),
                 }
-            },
+            }
             None => Attempt::latest(&named, [newest, next]),
         };
         if let Some(attempt) = attempt
@@ -1362,13 +1407,16 @@ impl Releaser {
             at: now(),
         };
         // Saved with the pending dispatch: the artifact must name this chart version.
-        store.kept.flight = Some(Flight {
+        let flight = Flight {
             version: next,
             source: merges.head.clone(),
             chart: Some(chart_next),
+            commit: None,
             attempts: BTreeMap::new(),
-        });
-        if let Some(failure) = store.write(pending, || gh.dispatch(&s.workflow, inputs))? {
+        };
+        if let Some(failure) =
+            store.write(pending, Some(flight), || gh.dispatch(&s.workflow, inputs))?
+        {
             store.end(s, next, &merges.head, &Outcome::Failed(failure))?;
             return Ok(Step::Blocked {
                 version: next,
@@ -1487,7 +1535,18 @@ impl Releaser {
                 source: attempt.source.to_owned(),
                 at: now(),
             };
-            if let Some(failure) = store.write(pending, || gh.dispatch(&s.workflow, inputs))? {
+            // Saved with the pending dispatch, for a preview the loop adopted too: the attempt
+            // stands until it ends, and the tags must be at this commit.
+            let flight = Flight {
+                version,
+                source: attempt.source.to_owned(),
+                chart: Some(chart_version),
+                commit: Some(read.commit.clone()),
+                attempts: BTreeMap::new(),
+            };
+            if let Some(failure) =
+                store.write(pending, Some(flight), || gh.dispatch(&s.workflow, inputs))?
+            {
                 return failed(failure);
             }
             return Ok(Progress::Step(Step::Dispatched {
@@ -1520,6 +1579,14 @@ impl Releaser {
                 });
             }
         }
+        // The commit the loop's publish dispatch sent, if it made one; else the preview's.
+        let at = match store
+            .flight(version, attempt.source)
+            .and_then(|f| f.commit.clone())
+        {
+            Some(sent) => Wanted::Sent(sent),
+            None => Wanted::Preview(read.commit),
+        };
         for ((tags_found, v), name) in wanted.iter().zip(&tags) {
             let Some(tag) = tags_found.get(v) else {
                 return failed(Failure::Untagged {
@@ -1528,11 +1595,11 @@ impl Releaser {
                 });
             };
             let commit = gh.peel(&tag.object)?;
-            if commit != read.commit {
+            if commit != at.commit() {
                 return failed(Failure::Elsewhere {
                     tag: name.clone(),
                     commit,
-                    preview: read.commit,
+                    wanted: at,
                 });
             }
         }
@@ -1671,7 +1738,7 @@ fn ready(
             source: attempt.source.to_owned(),
             at: now(),
         };
-        if let Some(failure) = store.write(pending, || gh.rerun(run.id))? {
+        if let Some(failure) = store.write(pending, None, || gh.rerun(run.id))? {
             return Ok(Progress::Done(Outcome::Failed(failure)));
         }
         return Ok(Progress::Step(Step::Reran {

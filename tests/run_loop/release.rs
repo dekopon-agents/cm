@@ -1,7 +1,8 @@
 //! The loop's release, against a `gh` that answers from files: each file is the forge's
 //! answer to one read, and a write (a dispatch or a re-run) moves the files staged in
 //! `after/` into place, as the forge would show the write on the next read. A write while
-//! `write-error` exists fails with its text instead, and shows nothing.
+//! `write-error` exists fails with its text instead, and shows nothing. A run's artifact is
+//! `preview-<run>.json`, else `preview.json`.
 
 use super::*;
 
@@ -28,11 +29,13 @@ case "$1 $2" in
     fi
     exit 0 ;;
 "run download")
+    from="$d/preview-$3.json"
+    [ -f "$from" ] || from="$d/preview.json"
     while [ $# -gt 0 ]; do
         if [ "$1" = -D ]; then to="$2"; fi
         shift
     done
-    cp "$d/preview.json" "$to/preview.json"
+    cp "$from" "$to/preview.json"
     exit 0 ;;
 "api graphql")
     page=""
@@ -1189,5 +1192,125 @@ fn a_listed_publish_releases_only_the_chart_version_the_loop_asked_for() {
     has_line(&log, &failed);
     passes(&rig, &api, 1);
     assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+    assert_eq!(told(&api), vec![failed]);
+}
+
+/// The loop adopts preview 801 of `previewed` and dispatches publish 802, which the forge then
+/// lists running.
+fn publish_sent(rig: &Rig, api: &StandIn, forge: &Forge, source: &str) {
+    forge.after().runs(&[
+        preview_run(801, source, Some("success")),
+        publish_run(802, source, None),
+    ]);
+    let log = passes(rig, api, 2);
+    has_line(
+        &log,
+        &format!("dispatched the publish of 0.123.0 (chart 1.4.1) from {source}"),
+    );
+    has_line(&log, "waiting for the publish run 802 of 0.123.0");
+}
+
+/// A preview of 0.123.0 run `run` uploaded.
+fn artifact(forge: &Forge, run: u64, chart: &str, source: &str, commit: &str) {
+    let body = json!({"version": "0.123.0", "chart_version": chart, "source": source,
+        "commit": commit});
+    fs::write(
+        forge.0.join(format!("preview-{run}.json")),
+        body.to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_newer_hand_preview_does_not_replace_a_publish_the_loop_sent_from_an_adopted_one() {
+    // The hand preview names chart 1.4.1; or chart-1.4.1 was tagged meanwhile, and it names 1.4.2.
+    for (tagged, chart) in [(false, "1.4.1"), (true, "1.4.2")] {
+        let rig = Rig::new();
+        let (forge, source, commit) = previewed(&rig);
+        let api = serve(&rig, vec![]);
+        publish_sent(&rig, &api, &forge, &source);
+
+        // While 802 runs and no loop does, a preview dispatched by hand from another source
+        // finishes.
+        let other = sha(60);
+        forge.runs(&[
+            preview_run(801, &source, Some("success")),
+            publish_run(802, &source, None),
+            preview_run(803, &other, Some("success")),
+        ]);
+        artifact(&forge, 803, chart, &other, &sha(31));
+        if tagged {
+            forge.tags(
+                "chart-",
+                &[
+                    ("chart-1.3.9", &sha(1)),
+                    ("chart-1.4.0", &sha(10)),
+                    ("chart-1.4.1", &sha(50)),
+                ],
+            );
+        }
+        let log = passes(&rig, &api, 2);
+        has_line(&log, "waiting for the publish run 802 of 0.123.0");
+        // A listing that drops 802 makes it wait, not publish again.
+        forge.runs(&[
+            preview_run(801, &source, Some("success")),
+            preview_run(803, &other, Some("success")),
+        ]);
+        let log = passes(&rig, &api, 2);
+        has_line(
+            &log,
+            &format!(
+                "the runs do not list the publish of 0.123.0 from {source}, the attempt in flight"
+            ),
+        );
+        assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
+        assert_eq!(told(&api), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn tags_at_a_newer_previews_commit_fail_a_publish_the_loop_sent() {
+    let rig = Rig::new();
+    let (forge, source, commit) = previewed(&rig);
+    let api = serve(&rig, vec![]);
+    publish_sent(&rig, &api, &forge, &source);
+
+    // While no loop runs, a second preview of the same version and source names another
+    // commit, 802 succeeds, and both tags are at that commit; their jobs passed.
+    let other = sha(31);
+    forge.runs(&[
+        preview_run(801, &source, Some("success")),
+        publish_run(802, &source, Some("success")),
+        preview_run(803, &source, Some("success")),
+    ]);
+    artifact(&forge, 803, "1.4.1", &source, &other);
+    forge.tags("v", &[("v0.122.0", &sha(10)), ("v0.123.0", other.as_str())]);
+    forge.tags(
+        "chart-",
+        &[("chart-1.4.0", &sha(10)), ("chart-1.4.1", other.as_str())],
+    );
+    forge.tag_runs("v0.123.0", &[run(900, "Build", Some("success"), 1)]);
+    forge.tag_runs("chart-1.4.1", &[]);
+    forge.jobs(
+        900,
+        &[
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    forge.history(
+        "",
+        &source,
+        line(&[(source.clone(), "card/demo/z")], &sha(19)),
+        None,
+    );
+    let log = passes(&rig, &api, 2);
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {source} failed: v0.123.0 is at {other}, not the \
+         commit the publish dispatch sent {commit}"
+    );
+    has_line(&log, &failed);
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
     assert_eq!(told(&api), vec![failed]);
 }
