@@ -818,7 +818,36 @@ pub fn publish(draft: &Draft, body: Option<&str>) -> Result<FileBody, Error> {
         mode,
         text,
     } = draft;
-    let (root, path, bytes) = (root.as_path(), path.as_str(), text.as_bytes());
+    land(root, path, text.as_bytes(), mode, body, Checkout::Follows)
+}
+
+/// What a commit put on origin's main does to the checkout it was made from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checkout {
+    /// Its `main`, checked out, follows: to the new tip before the retry, and to the pushed
+    /// commit once that lands.
+    Follows,
+    /// Nothing moves: a detached worktree, or one on another branch, can file too.
+    Stays,
+}
+
+/// `text` as `path` alone on origin's main, as [`publish`] puts a card file there, without
+/// moving the checkout at `root`, which may be detached or on any branch. One main already
+/// holds as written is read at its tip; one it holds with other bytes is refused.
+pub fn put_on_main(root: &Path, path: &str, text: &str) -> Result<FileBody, Error> {
+    land(root, path, text.as_bytes(), "100644", None, Checkout::Stays)
+}
+
+/// The one-file commit on main's fetched tip, pushed, and pushed once more on the new tip
+/// if Git refuses the push because main moved.
+fn land(
+    root: &Path,
+    path: &str,
+    bytes: &[u8],
+    mode: &str,
+    body: Option<&str>,
+    checkout: Checkout,
+) -> Result<FileBody, Error> {
     for retry in [false, true] {
         let tip = main_tip(root)?;
         if !literal(root, &["ls-tree", "--full-tree", tip.as_str(), "--", path])?.is_empty() {
@@ -830,21 +859,25 @@ pub fn publish(draft: &Draft, body: Option<&str>) -> Result<FileBody, Error> {
                 ))),
             };
         }
-        let local = head(root)?;
-        if !ancestor(root, &local, &tip)? {
-            return Err(Error::Input(format!(
-                "this checkout's main {local} holds commits origin's main {tip} lacks: push or drop them, then register"
-            )));
-        }
-        if retry {
-            fast_forward(root, &tip)?;
+        if checkout == Checkout::Follows {
+            let local = head(root)?;
+            if !ancestor(root, &local, &tip)? {
+                return Err(Error::Input(format!(
+                    "this checkout's main {local} holds commits origin's main {tip} lacks: push or drop them, then register"
+                )));
+            }
+            if retry {
+                fast_forward(root, &tip)?;
+            }
         }
         let blob = blob(root, bytes)?;
         let entry = format!("{mode},{blob},{path}");
         let commit = one_file(root, &tip, path, &entry, body)?;
         match push_main(root, &commit) {
             Ok(Pushed::Landed) => {
-                follow(root, &entry, &commit);
+                if checkout == Checkout::Follows {
+                    follow(root, &entry, &commit);
+                }
                 return revision(root, path, &commit);
             }
             Ok(Pushed::Moved) => {}

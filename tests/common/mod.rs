@@ -127,6 +127,12 @@ impl StandIn {
     pub fn requests(&self) -> Vec<Request> {
         self.seen.lock().unwrap().clone()
     }
+
+    /// Every request but a read.
+    pub fn writes(&self) -> Vec<Request> {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().filter(|r| r.method != "GET").cloned().collect()
+    }
 }
 
 pub fn problem(code: &str, sentence: &str) -> String {
@@ -149,6 +155,26 @@ pub fn board_read(req: &Request) -> bool {
             .split('?')
             .next()
             .is_some_and(|p| p.ends_with("/board"))
+}
+
+/// Whether `req` reads an epoch's events.
+pub fn events_read(req: &Request) -> bool {
+    req.method == "GET"
+        && req
+            .path
+            .split('?')
+            .next()
+            .is_some_and(|p| p.ends_with("/events"))
+}
+
+/// The answer to a read of an epoch's events or board, the reads `card create` makes before
+/// it registers, for an epoch with no history and no cards; `None` for any other call.
+pub fn no_history(req: &Request) -> Option<(u16, String)> {
+    if events_read(req) {
+        let page = serde_json::json!({"lineage": "l-1", "page": "all", "entries": []});
+        return Some((200, page.to_string()));
+    }
+    board_read(req).then(|| (200, empty_board()))
 }
 
 /// The card creations the stand-in was sent: what `card create` registered.

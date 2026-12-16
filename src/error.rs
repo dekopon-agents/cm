@@ -152,6 +152,10 @@ pub enum Error {
         expected: String,
         claimed: String,
     },
+    /// The card line has been refused twice: nothing was registered.
+    LineStopped(Box<crate::line::Stopped>),
+    /// `card cancel` or `card bug` would end work in progress: nothing was sent.
+    InProgress(crate::plan::InProgress),
     /// An answer stopped after claiming, and the release did not confirm it was given back.
     AnswerRelease {
         stopped: Box<Error>,
@@ -208,6 +212,8 @@ impl Error {
             | Self::Unsent(_)
             | Self::AnswerClaimMismatch { .. }
             | Self::Incompatible(_)
+            | Self::LineStopped(_)
+            | Self::InProgress(_)
             | Self::AnswerRelease { .. } => false,
         }
     }
@@ -393,6 +399,8 @@ impl fmt::Display for Error {
                     n => write!(f, " (and {} more)", n - 1),
                 }
             }
+            Self::LineStopped(stopped) => stopped.fmt(f),
+            Self::InProgress(busy) => busy.fmt(f),
             Self::AnswerRelease {
                 stopped,
                 release,

@@ -2119,6 +2119,19 @@ pub struct ChildArgs {
 pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
     let card = crate::stem(&args.file, args.card)?;
+    // The card it is written under: a bug card's subject's line is the child's too.
+    let under = match &held {
+        Held::Worktree { file, .. } => Some(file.card.clone()),
+        Held::Bare { epoch, claim, .. } => crate::line::claimed_bug(epoch, claim).await?,
+    };
+    crate::line::check(crate::line::New {
+        card: &card,
+        lane: &args.on,
+        file: &args.file,
+        epoch: held.epoch(),
+        under: under.as_deref(),
+    })
+    .await?;
     let body = types::ChildBody {
         file: crate::git::registered(&args.file, &args.at)?,
         front: args.front,

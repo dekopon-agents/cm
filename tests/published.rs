@@ -856,8 +856,8 @@ fn api_failing(claimed: serde_json::Value, first: Option<(u16, String)>, lose: b
         if result && lost.compare_exchange(1, 2, SeqCst, SeqCst).is_ok() {
             return (401, problem("token_expired", "the token has expired"));
         }
-        if board_read(req) {
-            return (200, empty_board());
+        if let Some(answer) = no_history(req) {
+            return answer;
         }
         let path = req.path.as_str();
         let registration = path.starts_with("/v1/revisions/") && !path.ends_with("/accept");
@@ -951,7 +951,15 @@ fn given(scene: &Scene, given: Given, local: &str) -> Option<(String, String)> {
 
 /// What the row's command sent, or that it sent nothing beyond `before` requests.
 fn sent(api: &StandIn, before: usize, out: &Output) -> Option<serde_json::Value> {
-    let seen = api.requests();
+    sent_of(api.requests(), before, out)
+}
+
+/// As `sent`, counting only writes: a registration reads its card line first.
+fn written(api: &StandIn, out: &Output) -> Option<serde_json::Value> {
+    sent_of(api.writes(), 0, out)
+}
+
+fn sent_of(seen: Vec<Request>, before: usize, out: &Output) -> Option<serde_json::Value> {
     match (out.status.success(), seen.len() > before) {
         (true, true) => Some(seen.last().unwrap().json()),
         (false, false) => None,
@@ -1018,7 +1026,7 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                         }
                         _ => cm(&api.url, &scene.tokens, &args),
                     };
-                    return match sent(&api, 0, &out) {
+                    return match written(&api, &out) {
                         Some(body) => {
                             assert_eq!(body["file"]["commit"], full.as_str());
                             let stored = format!("{full}:cards/card-1.md");

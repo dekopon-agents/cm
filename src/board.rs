@@ -21,7 +21,7 @@ use crate::plan::{call, view, with};
 use crate::tokens;
 
 /// The lanes where a card waits for a person, shown first.
-const PEOPLE: [&str; 2] = ["owner", "mac"];
+pub(crate) const PEOPLE: [&str; 2] = ["owner", "mac"];
 /// How long a refresh waits for one epoch, so a slow one doesn't hold up the others.
 const PATIENCE: Duration = Duration::from_secs(20);
 /// How long a refresh keeps starting reads of finished cards. A first read of a large epoch

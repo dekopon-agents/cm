@@ -12,8 +12,9 @@ use crate::Ctx;
 use crate::api::{self, Client, types};
 use crate::error::Error;
 use crate::git;
-use crate::id::Id;
+use crate::id::{Id, same};
 use crate::tokens::Token;
+use types::StateWord;
 
 /// A client holding the token kept for `name` in the epoch's folder, read now.
 pub fn with(epoch: &Id, name: &str) -> Result<Client, Error> {
@@ -145,7 +146,17 @@ pub async fn create_card(
     alone: Option<String>,
 ) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
-    // The clients first: without a plan or a read token, nothing is pushed.
+    // The line first, before the neighbours: a line refused twice registers nothing, and its
+    // stop card is filed.
+    crate::line::check(crate::line::New {
+        card: &card,
+        lane,
+        file,
+        epoch,
+        under: None,
+    })
+    .await?;
+    // The clients next: without a plan or a read token, nothing is pushed.
     let plan = with(epoch, "plan")?;
     let read = with(epoch, "read")?;
     // Read once: the bytes checked here are the bytes pushed.
@@ -294,6 +305,9 @@ pub async fn repin(ctx: &Ctx, card: &Id, file: &Path, at: &str) -> Result<(), Er
     )?)
 }
 
+/// Cancels the card once it reads that nothing the cancel would end is being built: the card,
+/// and with `--dependents cancel` every live card that waits on it, directly or not, as the
+/// board shows them. A card being built ends only by force.
 pub async fn cancel(
     ctx: &Ctx,
     card: &Id,
@@ -301,6 +315,39 @@ pub async fn cancel(
     dependents: Dependents,
 ) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
+    let read = with(epoch, "read")?;
+    let mut ending = vec![card.to_string()];
+    if matches!(dependents, Dependents::Cancel) {
+        let board = call!(read, get_board, epoch.as_str(), None)?;
+        ending.extend(waiting_on(&board.cards, card.as_str()));
+    }
+    let mut cards = Vec::new();
+    for name in &ending {
+        let seen = call!(read, get_card, epoch.as_str(), name)?;
+        let built = match seen.line.state {
+            StateWord::Working | StateWord::Submitted => true,
+            StateWord::Planned => seen.detail.submissions > 0,
+            StateWord::Shipped | StateWord::Cancelled => false,
+        };
+        if built {
+            cards.push(Busy::of(&seen));
+        }
+    }
+    if !cards.is_empty() {
+        let word = match dependents {
+            Dependents::Keep => "keep",
+            Dependents::Cancel => "cancel",
+            Dependents::Drop => "drop",
+        };
+        return Err(Error::InProgress(InProgress {
+            command: "cancel",
+            cards,
+            forced: vec![format!(
+                "cm force --card {card} cancel --reason {} --dependents {word} --epoch {epoch}",
+                shell_word(&reason)
+            )],
+        }));
+    }
     let body = types::CancelBody {
         dependents: dependents.into(),
         reason,
@@ -314,8 +361,72 @@ pub async fn cancel(
     )?)
 }
 
+/// Every live card that waits on `card`, directly or not, as the board shows them: work
+/// cards, not the gate and bug cards that are made on a subject.
+fn waiting_on(board: &[types::CardLine], card: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut next = vec![card.to_owned()];
+    while let Some(on) = next.pop() {
+        for line in board {
+            let waits = line.waits_on.iter().any(|w| same(&w.card, &on));
+            let made = line.subject.is_some() || line.subject_lane.is_some();
+            if waits
+                && !made
+                && !found.iter().any(|f| same(f, &line.card))
+                && !same(&line.card, card)
+            {
+                found.push(line.card.clone());
+                next.push(line.card.clone());
+            }
+        }
+    }
+    found
+}
+
+/// Files a bug card on the card once it reads that no claim the filing would close is
+/// working: filing closes every open claim on the card and on its gate cards, and leaves
+/// the card and its submissions as they were.
 pub async fn bug(ctx: &Ctx, card: &Id, reason: String) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
+    let read = with(epoch, "read")?;
+    let seen = call!(read, get_card, epoch.as_str(), card.as_str())?;
+    let mut cards = Vec::new();
+    if seen.line.state == StateWord::Working {
+        cards.push(Busy::of(&seen));
+    }
+    let board = call!(read, get_board, epoch.as_str(), None)?;
+    for line in board.cards.iter().filter(|line| {
+        line.state == StateWord::Working
+            && line
+                .subject
+                .as_deref()
+                .is_some_and(|s| same(s, card.as_str()))
+            && !line.card.to_ascii_lowercase().contains("~bug~")
+    }) {
+        let gate = call!(read, get_card, epoch.as_str(), &line.card)?;
+        cards.push(Busy::of(&gate));
+    }
+    if !cards.is_empty() {
+        let mut forced: Vec<String> = cards
+            .iter()
+            .map(|busy| {
+                format!(
+                    "cm force --card {} release --reason {} --epoch {epoch}",
+                    busy.card,
+                    shell_word(&reason)
+                )
+            })
+            .collect();
+        forced.push(format!(
+            "cm card bug --card {card} --reason {} --epoch {epoch}",
+            shell_word(&reason)
+        ));
+        return Err(Error::InProgress(InProgress {
+            command: "bug",
+            cards,
+            forced,
+        }));
+    }
     let body = types::Reason { reason };
     ctx.answer(&call!(
         with(epoch, "plan")?,
@@ -324,6 +435,84 @@ pub async fn bug(ctx: &Ctx, card: &Id, reason: String) -> Result<(), Error> {
         card.as_str(),
         &body
     )?)
+}
+
+/// Work a `card cancel` or `card bug` would end, and the forced way to end it.
+#[derive(Debug)]
+pub struct InProgress {
+    command: &'static str,
+    cards: Vec<Busy>,
+    forced: Vec<String>,
+}
+
+/// A card being built, as its view shows it.
+#[derive(Debug)]
+struct Busy {
+    card: String,
+    state: StateWord,
+    submissions: u32,
+    /// When its newest claim began, as its history holds it.
+    claimed: Option<u64>,
+}
+
+impl Busy {
+    fn of(seen: &types::CardView) -> Self {
+        let claimed = seen
+            .history
+            .iter()
+            .rev()
+            .find(|e| e.verb == types::VerbWord::Claim)
+            .map(|e| e.at);
+        Self {
+            card: seen.line.card.clone(),
+            state: seen.line.state,
+            submissions: seen.detail.submissions,
+            claimed,
+        }
+    }
+}
+
+impl std::fmt::Display for InProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "cm card {} would end work in progress, so nothing was sent:",
+            self.command
+        )?;
+        for busy in &self.cards {
+            write!(f, "  {}: {}", busy.card, busy.state)?;
+            if busy.submissions > 0 {
+                write!(f, ", {} submissions", busy.submissions)?;
+            }
+            match (busy.state, busy.claimed) {
+                (StateWord::Working | StateWord::Submitted, Some(at)) => {
+                    writeln!(f, ", claimed {}", crate::line::utc(at))?;
+                }
+                (StateWord::Working | StateWord::Submitted, None) => {
+                    writeln!(f, ", its claim's start not in its history")?;
+                }
+                _ => writeln!(f, ", no open claim")?,
+            }
+        }
+        write!(f, "Only force ends it (admin):")?;
+        for command in &self.forced {
+            write!(f, "\n  {command}")?;
+        }
+        Ok(())
+    }
+}
+
+/// `text` as one shell word.
+fn shell_word(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./=:@%+,".contains(&b))
+    {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {

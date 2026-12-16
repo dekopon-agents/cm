@@ -18,6 +18,7 @@ mod git;
 mod harness;
 mod id;
 mod lanes;
+mod line;
 mod plan;
 mod run;
 mod setup;
@@ -167,7 +168,9 @@ Example settings.toml prices in USD per million tokens
         #[command(subcommand)]
         command: Option<SpendCommand>,
     },
-    /// Write a child card under a bug or carding card's claim (work token).
+    /// Write a child card under a bug or carding card's claim (work and read tokens; plan to
+    /// file a stopped line's stop card). A child joins its line, and a line refused twice
+    /// registers nothing, as `card create`.
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).
     Demand,
@@ -330,7 +333,15 @@ enum IdeaCommand {
 enum CardCommand {
     /// Create a card from its file at a commit on origin/main, on a lane (plan, read).
     ///
-    /// First, before anything is pushed or registered, it lists the planned cards on the
+    /// First, before anything is pushed or registered, it counts the refusals of the card's
+    /// line: every work card, in each epoch read, whose id less one trailing `-<digits>` is
+    /// its own, and the children of their bug cards. Once the line was refused twice (a
+    /// preflight's fix, or a review's round cap) since it last shipped or the owner answered
+    /// its stop card, nothing is registered: the line's history is printed, and its stop card
+    /// `<line>-stopped` is filed on owner unless one is waiting. Every epoch beside the file's
+    /// epoch folder and each with a read token is read.
+    ///
+    /// Next, before anything is pushed or registered, it lists the planned cards on the
     /// lane that the new card could be folded into: in the same repository (the `repo` of
     /// each one's file, read in this checkout from the new file's folder at the commit its
     /// reference pins), never submitted, not moved ahead of an older card, not a triage
@@ -389,7 +400,10 @@ enum CardCommand {
         #[arg(long)]
         at: String,
     },
-    /// Cancel a card, saying what becomes of the cards that rely on it (plan).
+    /// Cancel a card, saying what becomes of the cards that rely on it (plan, read).
+    ///
+    /// Refused when it would end a card being built: working, submitted, or planned with an
+    /// earlier submission. `cm force ... cancel` ends one.
     Cancel {
         #[arg(long)]
         card: Id,
@@ -398,7 +412,10 @@ enum CardCommand {
         #[arg(long, value_enum)]
         dependents: plan::Dependents,
     },
-    /// File a bug card on a card by hand (plan).
+    /// File a bug card on a card by hand (plan, read).
+    ///
+    /// Refused when the card or one of its gate cards is working, since filing closes its
+    /// claim; `cm force ... release` ends it.
     Bug {
         #[arg(long)]
         card: Id,
