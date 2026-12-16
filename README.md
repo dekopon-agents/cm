@@ -84,8 +84,8 @@ fetches `origin/main`. If the fetched commit is a strict descendant of the runni
 the loop fast-forwards the checkout, runs `cargo build --release --locked` and checks the
 release's reported commit. It runs the release's `cm api check`, which compares the API
 document the release was built from with the live API's `/openapi.json` and refuses a
-release that cannot read every answer the API can send. It then replaces itself with a copy of that release using the
-same arguments. Running workers finish on their original version.
+release that cannot read every answer the API can send. It then replaces itself with a copy
+of that release using the same arguments. Running workers finish on their original version.
 
 The loop needs Git, Cargo and a build whose `cm --version` shows a commit. A failed
 reload leaves the current version running. The loop logs the failure once and retries
