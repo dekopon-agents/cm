@@ -149,8 +149,27 @@ pub(crate) fn reset(ctx: &Ctx) -> Result<(), Error> {
     })
 }
 
+/// Who ran: the claim's epoch, card, lane and launch, or an adjudicator's.
+pub(crate) struct Whose<'a> {
+    pub(crate) epoch: &'a Id,
+    pub(crate) card: &'a str,
+    pub(crate) lane: &'a Id,
+    pub(crate) launch: &'a Id,
+}
+
+impl<'a> From<&'a ClaimFile> for Whose<'a> {
+    fn from(file: &'a ClaimFile) -> Self {
+        Self {
+            epoch: &file.epoch,
+            card: &file.card,
+            lane: &file.lane,
+            launch: &file.launch,
+        }
+    }
+}
+
 pub(crate) fn record(
-    file: &ClaimFile,
+    whose: Whose<'_>,
     kit: Option<Kit>,
     command: &[String],
     last: Option<Meter>,
@@ -190,10 +209,10 @@ pub(crate) fn record(
         }
     };
     Record {
-        epoch: file.epoch.clone(),
-        card: file.card.clone(),
-        lane: file.lane.clone(),
-        launch: file.launch.clone(),
+        epoch: whose.epoch.clone(),
+        card: whose.card.to_owned(),
+        lane: whose.lane.clone(),
+        launch: whose.launch.clone(),
         harness,
         model,
         effort,

@@ -350,10 +350,23 @@ pub fn mint(
     sub: &str,
     by: i64,
 ) -> Result<PathBuf, Error> {
+    mint_in(&root()?, key, epoch, grant, sub, by)
+}
+
+/// `mint`, into `<root>/<epoch>/` rather than the token folder this process reads: the
+/// folder the runner hands a session it starts.
+pub fn mint_in(
+    root: &Path,
+    key: &SigningKey,
+    epoch: &Id,
+    grant: &Grant,
+    sub: &str,
+    by: i64,
+) -> Result<PathBuf, Error> {
     let exp = ends(now(), by)?;
     let token = sign(key, &Claims::new(grant, sub, exp))?;
-    let dir = folder(epoch)?;
-    make_folder(&root()?)?;
+    let dir = root.join(epoch.as_str());
+    make_folder(root)?;
     make_folder(&dir)?;
     let path = dir.join(format!("{}.jwt", grant.name()));
     put(&path, token.as_bytes())?;

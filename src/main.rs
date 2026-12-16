@@ -209,6 +209,8 @@ Example settings.toml prices in USD per million tokens
     Run(run::RunArgs),
     #[command(hide = true)]
     ShipWorker(run::ShipWorker),
+    #[command(hide = true)]
+    AdjudicateWorker(run::AdjudicateWorker),
     /// Every live card, the lanes, the costs (read token).
     Board {
         /// Serve a page showing every epoch that has a read token, on this machine only,
@@ -707,6 +709,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Copy => plan::copy(&ctx).await,
         Command::Run(args) => run::run(&ctx, args).await,
         Command::ShipWorker(worker) => worker.run(&ctx).await,
+        Command::AdjudicateWorker(worker) => worker.run(&ctx).await,
         Command::Board { web: false } => plan::board(&ctx).await,
         Command::Board { web: true } => board::serve::serve(&ctx).await,
         Command::Packet {
@@ -788,6 +791,7 @@ async fn execute(cli: Cli) -> ExitCode {
         cli.command,
         Command::Run(_)
             | Command::ShipWorker(_)
+            | Command::AdjudicateWorker(_)
             | Command::Work(_)
             | Command::Claim(_)
             | Command::Answer(_)

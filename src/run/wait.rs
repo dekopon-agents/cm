@@ -31,6 +31,8 @@ pub(super) struct Notices {
     unread: BTreeSet<String>,
     // The reset position for which we already announced the hold.
     held_since_reset: Option<u64>,
+    // What last held the adjudication duty, as said.
+    adjudication: Option<String>,
 }
 
 fn one_line(detail: impl Display) -> String {
@@ -128,6 +130,16 @@ impl Notices {
             tracing::info!(lane, account, "cm run: {lane} held ({})", one_line(detail));
             self.lanes.insert(key, reason);
         }
+    }
+
+    /// What holds the adjudication duty this pass, said once until it changes; none clears it.
+    pub(super) fn adjudication(&mut self, hold: Option<String>) {
+        if let Some(detail) = &hold
+            && self.adjudication.as_ref() != Some(detail)
+        {
+            tracing::info!("cm run: adjudicate held ({})", one_line(detail));
+        }
+        self.adjudication = hold;
     }
 
     pub(super) fn missing_ship(&mut self, lane: &str) {
