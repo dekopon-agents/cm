@@ -226,15 +226,70 @@ fn revoke_revokes_the_connector_then_deletes_its_file() {
     assert_eq!(answer["connector"], revoked("chat-a"));
 }
 
-#[test]
-fn a_refused_revoke_keeps_the_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let tokens = dir.path();
+/// A token folder with an admin token for `demo` and `chat-a`'s secret on file.
+fn with_secret_on_file(tokens: &Path) -> std::path::PathBuf {
     token(tokens, "demo", "admin", None);
     let file = tokens.join("connectors/chat-a.secret");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, SECRET).unwrap();
-    let api = StandIn::start(|_, _| (404, problem("not_found", "no such connector")));
+    file
+}
+
+const REVOKE: [&str; 7] = [
+    "--epoch",
+    "demo",
+    "connector",
+    "revoke",
+    "chat-a",
+    "--reason",
+    "rotated",
+];
+
+#[test]
+fn a_refused_revoke_keeps_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    let file = with_secret_on_file(tokens);
+    let api = StandIn::start(|_, _| {
+        (
+            404,
+            problem("no_such_connector", "no connector of that name"),
+        )
+    });
+    let out = cm(&api.url, tokens, &REVOKE);
+    let (_, stderr) = text(&out);
+    assert!(!out.status.success());
+    assert!(stderr.contains("no_such_connector"), "{stderr}");
+    let requests = api.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/connectors/chat-a/revoke");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), SECRET);
+}
+
+#[test]
+fn a_revoke_answered_without_this_connectors_revocation_keeps_the_file() {
+    let standing = json!({"connector": "chat-a", "made": 1_000, "ends": 9_000_000_000u64});
+    for answer in [standing, revoked("chat-b")] {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path();
+        let file = with_secret_on_file(tokens);
+        let body = answer.to_string();
+        let api = StandIn::start(move |_, _| (200, body.clone()));
+        let out = cm(&api.url, tokens, &REVOKE);
+        let (stdout, stderr) = text(&out);
+        assert!(!out.status.success(), "{answer}: {stdout}");
+        assert!(stderr.contains("the secret file is kept"), "{stderr}");
+        assert_eq!(api.requests().len(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SECRET, "{answer}");
+    }
+}
+
+#[test]
+fn revoke_deletes_the_file_by_the_spelling_the_api_answers_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    let file = with_secret_on_file(tokens);
+    let api = StandIn::start(|_, _| (200, revoked("chat-a").to_string()));
     let out = cm(
         &api.url,
         tokens,
@@ -243,13 +298,83 @@ fn a_refused_revoke_keeps_the_file() {
             "demo",
             "connector",
             "revoke",
-            "chat-a",
+            "Chat-A",
             "--reason",
             "rotated",
         ],
     );
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(!file.exists());
+    assert!(
+        stdout.contains(&format!("deleted {}", file.display())),
+        "{stdout}"
+    );
+}
+
+const ADD: [&str; 7] = [
+    "--epoch",
+    "demo",
+    "connector",
+    "add",
+    "chat-a",
+    "--for",
+    "30d",
+];
+
+#[test]
+fn add_makes_an_existing_folder_private_before_it_asks() {
+    for before in [0o755, 0o500] {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path();
+        token(tokens, "demo", "admin", None);
+        let folder = tokens.join("connectors");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(before)).unwrap();
+        let api = StandIn::start(|req, _| made(req));
+        let out = cm(&api.url, tokens, &ADD);
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{before:o}: {stdout}{stderr}");
+        assert_eq!(mode(&folder), 0o700, "{before:o}");
+        let file = folder.join("chat-a.secret");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SECRET);
+        assert_eq!(mode(&file), 0o600);
+    }
+}
+
+#[test]
+fn add_where_no_file_can_be_made_is_refused_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    token(tokens, "demo", "admin", None);
+    // A file where the folder goes: nothing can be made in it.
+    std::fs::write(tokens.join("connectors"), "").unwrap();
+    let api = StandIn::start(|req, _| made(req));
+    let out = cm(&api.url, tokens, &ADD);
     assert!(!out.status.success());
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), SECRET);
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn add_refuses_a_lifetime_of_none_or_less_before_any_request() {
+    for by in ["--for=-1h", "--for=0d"] {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path();
+        token(tokens, "demo", "admin", None);
+        let api = StandIn::start(|req, _| made(req));
+        let out = cm(
+            &api.url,
+            tokens,
+            &["--epoch", "demo", "connector", "add", "chat-a", by],
+        );
+        let (_, stderr) = text(&out);
+        assert!(!out.status.success(), "{by}");
+        assert!(
+            stderr.contains("not a length of time after now"),
+            "{stderr}"
+        );
+        assert!(api.requests().is_empty(), "{by}");
+    }
 }
 
 #[test]

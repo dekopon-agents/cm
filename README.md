@@ -10,9 +10,10 @@ the release the API asks for in place of this binary, after checking its sha256 
 
 A connector is one read-only secret for a hosted client, each revocable on its own. With the admin
 token, `cm connector add <name> --for 365d` makes one and writes the secret the API hands back
-once to `<token folder>/connectors/<name>.secret`, mode 0600; it never prints the secret and
-never writes over a file already there. `cm connector revoke <name> --reason <text>` revokes it
-and deletes that file, and `cm connector list` shows each connector's lifetime and revocation.
+once to `<token folder>/connectors/<name>.secret`, mode 0600 in a folder it sets to 0700. It never
+prints the secret and never writes over a file already there. `cm connector revoke <name> --reason
+<text>` revokes it and, once the API confirms the revocation, deletes that file; `cm connector
+list` shows each connector's lifetime and revocation.
 `cm token renew` leaves `connectors/` alone.
 
 The epoch comes from `--epoch`, then `CM_EPOCH`, then `epoch` in the user's
