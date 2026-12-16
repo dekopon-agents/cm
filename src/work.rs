@@ -922,17 +922,50 @@ impl ClaimRequest<'_> {
             }
             Err(_) => {}
         }
+        // Every claim cm takes comes in here, so a check card, which this cm has no worker
+        // for, is given back before any clone, checkout or worker, even on a repeated claim.
+        let check = match &reply {
+            Ok(Some(types::ClaimReply::Claimed(claimed)))
+                if claimed.card_kind == CardKind::Check =>
+            {
+                Some(claimed)
+            }
+            _ => None,
+        };
         // Decide before a named refusal can turn into a head diagnostic.
         // An unanswered request may have acquired a claim.
         if let Some(clone) = fresh
-            && matches!(
-                reply,
-                Ok(None | Some(types::ClaimReply::Capped(_))) | Err(Error::WorkerStartHeld { .. })
-            )
+            && (check.is_some()
+                || matches!(
+                    reply,
+                    Ok(None | Some(types::ClaimReply::Capped(_)))
+                        | Err(Error::WorkerStartHeld { .. })
+                ))
         {
             clone.discard();
         }
+        if let Some(claimed) = check {
+            return self.refuse_check(claimed).await;
+        }
         reply
+    }
+
+    /// Gives back a check card's claim, saying why, and fails with the refusal.
+    async fn refuse_check(
+        &self,
+        claimed: &types::ClaimReplyClaimed,
+    ) -> Result<Option<types::ClaimReply>, Error> {
+        let error = worktree::no_check_worker();
+        eprintln!("cm: claim {}: {error}", claimed.claim);
+        setup::publish(self.status, &Setup::failed(Stage::AfterClaim, &error));
+        let held = Held::Bare {
+            epoch: self.epoch.clone(),
+            lane: self.lane.clone(),
+            claim: claimed.claim.clone(),
+            launch: Some(self.launch.clone()),
+            card_kind: Some(claimed.card_kind),
+        };
+        stopped(&held, error, Stop::Work(None)).await
     }
 
     async fn claim_then_clone(

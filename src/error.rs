@@ -156,6 +156,13 @@ pub enum Error {
     LineStopped(Box<crate::line::Stopped>),
     /// `card cancel` or `card bug` would end work in progress: nothing was sent.
     InProgress(crate::plan::InProgress),
+    /// A why that did not pass cm's checks, every problem named; nothing was sent.
+    Why(Vec<crate::adjudicate::why::Problem>),
+    /// A card a built packet reads that the API did not serve: the packet is not built.
+    PacketCard {
+        card: String,
+        why: Box<Error>,
+    },
     /// An answer stopped after claiming, and the release did not confirm it was given back.
     AnswerRelease {
         stopped: Box<Error>,
@@ -214,6 +221,8 @@ impl Error {
             | Self::Incompatible(_)
             | Self::LineStopped(_)
             | Self::InProgress(_)
+            | Self::Why(_)
+            | Self::PacketCard { .. }
             | Self::AnswerRelease { .. } => false,
         }
     }
@@ -401,6 +410,14 @@ impl fmt::Display for Error {
             }
             Self::LineStopped(stopped) => stopped.fmt(f),
             Self::InProgress(busy) => busy.fmt(f),
+            Self::Why(problems) => {
+                f.write_str("the why was not sent: ")?;
+                let named: Vec<String> = problems.iter().map(ToString::to_string).collect();
+                f.write_str(&named.join("; "))
+            }
+            Self::PacketCard { card, why } => {
+                write!(f, "the packet's card {card} was not read: {why}")
+            }
             Self::AnswerRelease {
                 stopped,
                 release,

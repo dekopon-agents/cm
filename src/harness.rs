@@ -422,6 +422,9 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
             }),
             &["result", "ask"],
         ),
+        // No worker of this cm takes a check card: the claim's intake gives it back before a
+        // schema is written. The arm is here only to keep the match total.
+        CardKind::Check => (serde_json::json!({}), &[]),
         CardKind::Preflight | CardKind::Review | CardKind::Ship => {
             let verdicts: &[&str] = if kind == CardKind::Ship {
                 &["accept", "fix", "conflict"]
@@ -542,6 +545,11 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
             },
             Err(e) => unmatched(e),
         },
+        // Unreachable in practice: the claim's intake gives a check claim back.
+        CardKind::Check => Outcome::Invalid(format!(
+            "cm {} has no worker for a check card",
+            env!("CARGO_PKG_VERSION")
+        )),
         CardKind::Preflight | CardKind::Review | CardKind::Ship => {
             match crate::strict::from_slice(&text) {
                 Ok(Judged {

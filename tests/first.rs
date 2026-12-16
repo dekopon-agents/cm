@@ -45,7 +45,7 @@ fn view(c: &Card) -> Value {
     };
     let standing = match c.state {
         "working" => {
-            json!({"kind": "working", "cut": false, "generation": 1, "launch": "launch-1"})
+            json!({"kind": "working", "claim": "claim-1", "cut": false, "generation": 1, "launch": "launch-1"})
         }
         "shipped" => json!({"kind": "done", "submission": {"adopts": []}}),
         _ => json!({"kind": "planned"}),
