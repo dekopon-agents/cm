@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crate::api;
 use crate::api::types::{
-    self, Board, CardView, EventView, FormView, Logged, Problem, ProblemPlainCode, Receipt,
-    RemedyWord, RoleView, StateView, StateWord, VerbWord, VerdictWord, WhyWord,
+    self, Board, CardView, EventView, FileBody, FormView, Logged, Problem, ProblemPlainCode,
+    Receipt, RemedyWord, RoleView, StateView, StateWord, VerbWord, VerdictWord, WhyWord,
 };
 use crate::board::PEOPLE;
 use crate::error::Error;
@@ -44,10 +44,10 @@ pub async fn check(new: New<'_>) -> Result<(), Error> {
     if person(new.lane.as_str()) {
         return Ok(());
     }
-    let epochs = read(new.file, new.epoch).await?;
+    let mut checkout = Checkout::of(new.file)?;
+    let epochs = read(&checkout, new.epoch).await?;
     let line = Line::find(&epochs, new.card.as_str(), new.under);
     let versions = line.versions(new.epoch, &epochs).await?;
-    let mut checkout = Checkout::of(new.file)?;
     let stops = line.stops(new.epoch, &epochs, &mut checkout).await?;
     // What starts the count again: each shipped version, and each answered stop card.
     let resets: Vec<(Mark, Option<(&str, &str)>)> = versions
@@ -181,11 +181,11 @@ impl Mark {
 }
 
 /// Every epoch cm reads for a line: the command's, each with a read token in the token
-/// folder, and, when the new card's folder names an epoch, each folder beside it that names
-/// one. One read token reads them all. A folder or token folder the API knows no epoch by
-/// is not one; any other epoch that can't be read, or whose events were pruned, stops the
-/// registration.
-async fn read(file: &Path, epoch: &Id) -> Result<Vec<Epoch>, Error> {
+/// folder, and the new card's folder and each folder beside it, whatever the new card's own
+/// folder is called. One read token reads them all. A folder or token folder the API knows
+/// no epoch by is not one; any other epoch that can't be read, or whose events were pruned,
+/// stops the registration. A file at the checkout's root has no folder, and nothing beside.
+async fn read(checkout: &Checkout, epoch: &Id) -> Result<Vec<Epoch>, Error> {
     let client = with(epoch, "read")?;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut epochs = Vec::new();
@@ -199,20 +199,10 @@ async fn read(file: &Path, epoch: &Id) -> Result<Vec<Epoch>, Error> {
             take(one(&client, &name).await?, &mut epochs);
         }
     }
-    let (folder, cards) = epoch_folders(file)?;
-    let Some(folder) = folder else {
-        return Ok(epochs);
-    };
-    let named = match seen.insert(folder.as_str().to_ascii_lowercase()) {
-        true => take(one(&client, &folder).await?, &mut epochs),
-        false => epochs
-            .iter()
-            .any(|e| same(e.name.as_str(), folder.as_str())),
-    };
-    if !named {
+    if checkout.folder.as_os_str().is_empty() {
         return Ok(epochs);
     }
-    for name in beside(&cards)? {
+    for name in beside(&checkout.root.join(&checkout.cards))? {
         if seen.insert(name.as_str().to_ascii_lowercase()) {
             take(one(&client, &name).await?, &mut epochs);
         }
@@ -220,9 +210,9 @@ async fn read(file: &Path, epoch: &Id) -> Result<Vec<Epoch>, Error> {
     Ok(epochs)
 }
 
-/// Keeps an epoch read, `None` when the API knows no such epoch; whether it was one.
-fn take(read: Option<Epoch>, epochs: &mut Vec<Epoch>) -> bool {
-    read.map(|one| epochs.push(one)).is_some()
+/// Keeps an epoch read, unless the API knows no such epoch.
+fn take(read: Option<Epoch>, epochs: &mut Vec<Epoch>) {
+    epochs.extend(read);
 }
 
 /// One epoch's events and board, read; `None` when the API knows no such epoch: a folder
@@ -256,18 +246,6 @@ fn unread(name: &Id, why: Error) -> Error {
 /// Whether the API answered that it knows no such epoch.
 fn no_such_epoch(error: &Error) -> bool {
     matches!(error, Error::Refused(Problem::Plain(p)) if p.code == ProblemPlainCode::NoSuchEpoch)
-}
-
-/// The name of the folder the file is in, if it can name an epoch, and the folder above it.
-fn epoch_folders(file: &Path) -> Result<(Option<Id>, PathBuf), Error> {
-    let file = std::path::absolute(file).map_err(|e| Error::io(file, e))?;
-    let folder = file.parent().unwrap_or(Path::new("/"));
-    let name = folder
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.parse::<Id>().ok());
-    let cards = folder.parent().unwrap_or(folder).to_path_buf();
-    Ok((name, cards))
 }
 
 /// Each folder in `cards` whose name can name an epoch.
@@ -336,8 +314,8 @@ struct Created {
     mark: Mark,
     actor: String,
     parent: Option<String>,
-    /// The reference its file was registered at.
-    file: String,
+    /// The revision its file was registered at: its reference and hash.
+    file: types::Pin,
 }
 
 /// The cards the epochs' events created, in order.
@@ -361,7 +339,7 @@ fn created(epochs: &[Epoch]) -> Vec<Created> {
                     mark: Mark::of(index, row),
                     actor: row.actor.clone(),
                     parent: event.parent.as_ref().map(|p| p.card.clone()),
-                    file: event.file.reference.clone(),
+                    file: event.file.clone(),
                 });
             }
         }
@@ -453,14 +431,22 @@ impl Line {
                     }
                 }
             }
-            let shipped = (view.line.state == StateWord::Shipped).then(|| last(made, &view));
+            let shipped = (view.line.state == StateWord::Shipped)
+                .then(|| shipped_at(&epoch.events, made).unwrap_or_else(|| last(made, &view)));
+            // Its current pin: the create event's, re-pinned since.
+            let file = match &view.detail.role {
+                RoleView::WorkView(role) => role.file.clone(),
+                RoleView::PreflightView(_) | RoleView::AfterView(_) | RoleView::BugView(_) => {
+                    made.file.clone()
+                }
+            };
             versions.push(Version {
                 epoch: epoch.name.clone(),
                 index: made.epoch,
                 card: made.card.clone(),
                 created: made.mark,
                 actor: made.actor.clone(),
-                file: made.file.clone(),
+                file,
                 refusals,
                 ending: ending(&epoch.events, &made.card, view.line.state),
                 shipped,
@@ -472,7 +458,8 @@ impl Line {
     }
 
     /// Every stop card of the line: an `owner` card `<stem>-stopped` or `<stem>-stopped-<n>`
-    /// whose file, at the commit it was registered at, is a stop card of the line, read.
+    /// whose file, the one at the commit it was registered at whose bytes hash to its
+    /// registered hash, is a stop card of the line, read.
     async fn stops(
         &self,
         token: &Id,
@@ -497,6 +484,7 @@ impl Line {
             }
             let header = checkout
                 .pinned(&epoch.name, &made.card, &made.file)
+                .map(|body| body.text)
                 .and_then(|text| Header::read(&text).map_err(|why| Error::Input(format!("{why}"))))
                 .map_err(|why| {
                     Error::Input(format!(
@@ -574,8 +562,35 @@ fn person(lane: &str) -> bool {
     PEOPLE.iter().any(|p| same(p, lane))
 }
 
-/// When a shipped card shipped: its last event, by sequence; its creation if its history
-/// holds none.
+/// When a version shipped, by the event that shipped it: the last of an `accept` verdict on
+/// one of its `~ship~N` gates, and a forced ship of it or of such a gate that gave no `fix`.
+/// A ship gate's verdict names the gate alone, so the version's own history never holds it.
+/// `None` when the epoch's events hold no such event.
+fn shipped_at(events: &[Logged], made: &Created) -> Option<Mark> {
+    events
+        .iter()
+        .filter(|row| match &row.event {
+            Some(EventView::VerdictView(verdict)) => {
+                verdict.verdict == VerdictWord::Accept
+                    && gate_of(&verdict.card, &made.card, Some("ship"))
+            }
+            Some(EventView::ForceView(force)) => match &force.form {
+                FormView::ShipForm(ship) => {
+                    ship.verdict != Some(VerdictWord::Fix)
+                        && (same(&force.card, &made.card)
+                            || gate_of(&force.card, &made.card, Some("ship")))
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+        .max_by_key(|row| row.seq)
+        .map(|row| Mark::of(made.epoch, row))
+}
+
+/// When a card's last write landed: its last event, by sequence; its creation if its
+/// history holds none. A stop card's answer, and a shipped version's date when its epoch's
+/// events hold no event that shipped it.
 fn last(made: &Created, view: &CardView) -> Mark {
     view.history
         .iter()
@@ -672,8 +687,8 @@ struct Version {
     card: String,
     created: Mark,
     actor: String,
-    /// The reference its file was registered at.
-    file: String,
+    /// The revision its file is pinned at now: its reference and hash.
+    file: types::Pin,
     refusals: Vec<Refusal>,
     ending: Ending,
     /// When it shipped, if it did.
@@ -835,6 +850,8 @@ fn toml_string(text: &str) -> String {
 /// main, fetched once when a file there is read.
 struct Checkout {
     root: PathBuf,
+    /// The new file's folder, from the checkout's root; empty at the root.
+    folder: PathBuf,
     /// The cards folder, from the checkout's root: the parent of the new file's folder.
     cards: PathBuf,
     tip: Option<Oid>,
@@ -843,13 +860,14 @@ struct Checkout {
 impl Checkout {
     fn of(file: &Path) -> Result<Self, Error> {
         let (root, path) = git::locate(file)?;
-        let cards = Path::new(&path)
+        let folder = Path::new(&path)
             .parent()
-            .and_then(Path::parent)
             .unwrap_or(Path::new(""))
             .to_path_buf();
+        let cards = folder.parent().unwrap_or(Path::new("")).to_path_buf();
         Ok(Self {
             root,
+            folder,
             cards,
             tip: None,
         })
@@ -857,10 +875,7 @@ impl Checkout {
 
     /// `<cards>/<epoch>/<card>.md` from the checkout's root.
     fn path(&self, epoch: &Id, card: &str) -> Result<String, Error> {
-        let path = self.cards.join(epoch.as_str()).join(format!("{card}.md"));
-        path.to_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| Error::Input(format!("{} is not UTF-8", path.display())))
+        utf8(self.cards.join(epoch.as_str()).join(format!("{card}.md")))
     }
 
     /// Origin's main, fetched on the first call.
@@ -875,10 +890,13 @@ impl Checkout {
         }
     }
 
-    /// A card's file at the commit its reference (`…@<commit>`) pins, main fetched first so
-    /// a commit another checkout pushed is here.
-    fn pinned(&mut self, epoch: &Id, card: &str, reference: &str) -> Result<String, Error> {
+    /// A card's file at the commit its pin's reference (`…@<commit>`) names, main fetched
+    /// first so a commit another checkout pushed is here: the file at
+    /// `<cards>/<epoch>/<card>.md`, `<new file's folder>/<card>.md` or `<cards>/<card>.md`
+    /// whose bytes hash to the pin's hash. Bytes that don't are not that card's.
+    fn pinned(&mut self, epoch: &Id, card: &str, pin: &types::Pin) -> Result<FileBody, Error> {
         self.tip()?;
+        let reference = &pin.reference;
         let commit = reference
             .rsplit_once('@')
             .ok_or_else(|| format!("its file reference {reference} pins no commit"))
@@ -887,8 +905,30 @@ impl Checkout {
                     .map_err(|why| format!("its file reference {reference} pins no commit: {why}"))
             })
             .map_err(Error::Input)?;
-        let path = self.path(epoch, card)?;
-        Ok(git::revision(&self.root, &path, &commit)?.text)
+        let name = format!("{card}.md");
+        let mut paths: Vec<String> = Vec::new();
+        for path in [
+            self.path(epoch, card)?,
+            utf8(self.folder.join(&name))?,
+            utf8(self.cards.join(&name))?,
+        ] {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        let mut misses = Vec::new();
+        for path in &paths {
+            match git::revision(&self.root, path, &commit) {
+                Ok(body) if body.hash.eq_ignore_ascii_case(&pin.hash) => return Ok(body),
+                Ok(body) => misses.push(format!("{path} hashes to {}", body.hash)),
+                Err(why) => misses.push(why.to_string()),
+            }
+        }
+        Err(Error::Input(format!(
+            "no file at {commit} hashes to its registered hash {}: {}",
+            pin.hash,
+            misses.join("; ")
+        )))
     }
 
     /// What origin's main holds at `<cards>/<epoch>/<card>.md`, if anything.
@@ -904,6 +944,13 @@ impl Checkout {
             false => Ok(Some(git::revision(&self.root, &path, &tip)?.text)),
         }
     }
+}
+
+/// `path` as UTF-8.
+fn utf8(path: PathBuf) -> Result<String, Error> {
+    path.into_os_string()
+        .into_string()
+        .map_err(|path| Error::Input(format!("{} is not UTF-8", Path::new(&path).display())))
 }
 
 /// Writes the line's stop card and files it on `owner` in the epoch of its newest version,
@@ -927,7 +974,7 @@ async fn file(
     let stem = stem(&oldest.card);
     let repo = checkout
         .pinned(&newest.epoch, &newest.card, &newest.file)
-        .and_then(|text| Header::read(&text).map_err(|why| Error::Input(why.to_string())))
+        .and_then(|body| Header::read(&body.text).map_err(|why| Error::Input(why.to_string())))
         .and_then(|header| {
             header
                 .repo
@@ -935,7 +982,7 @@ async fn file(
         })
         .map_err(|why| {
             Error::Input(format!(
-                "the newest version {}'s file, as registered, gives no repo: {why}",
+                "the newest version {}'s file, at its current pin, gives no repo: {why}",
                 newest.card
             ))
         });
