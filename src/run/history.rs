@@ -83,7 +83,9 @@ impl History {
                         FormView::Nothing(_) => Outcome::Wasted,
                         FormView::CancelForm(_) => Outcome::Cancelled,
                         FormView::ShipForm(_) => Outcome::Reported,
+                        FormView::ContinueForm(_) => Outcome::Reported,
                         FormView::ResetForm(_) => continue,
+                        FormView::ResumeForm(_) => continue,
                     };
                     history.close_current(&e.card, outcome);
                     continue;

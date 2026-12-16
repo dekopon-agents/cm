@@ -13,6 +13,7 @@ mod api;
 mod board;
 mod compat;
 mod config;
+mod connector;
 mod error;
 mod git;
 mod harness;
@@ -89,6 +90,10 @@ enum Command {
     /// Tokens minted from the signing key.
     #[command(subcommand)]
     Token(TokenCommand),
+    /// Connectors: a read-only secret each for a hosted client, kept in
+    /// <folder>/connectors/<name>.secret (admin token).
+    #[command(subcommand)]
+    Connector(connector::Command),
     /// An epoch's lane table, its close and its prune.
     #[command(subcommand)]
     Epoch(EpochCommand),
@@ -603,6 +608,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 format!("renewed {}: {}", names.len(), names.join(" "))
             })
         }
+        Command::Connector(command) => connector::run(&ctx, command).await,
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
         Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,
         Command::Epoch(EpochCommand::Prune) => plan::prune(&ctx).await,

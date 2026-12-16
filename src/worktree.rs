@@ -112,7 +112,7 @@ impl ClaimFile {
 
     /// Where the card's kind puts the worktree: a work card on its target's branch, or at
     /// main's tip with `--direct`; a preflight at the target's base or at main's tip when
-    /// claimed before cloning without a base; a review or ship card at
+    /// claimed before cloning without a base; a review, ship or check card at
     /// the head it judges; a bug card at main's tip.
     pub fn place(&self) -> Result<Place<'_>, Error> {
         let lacks = |what: &str| Error::BadReply {
@@ -148,7 +148,7 @@ impl ClaimFile {
                     scratch: true,
                 })
             }
-            (CardKind::Review | CardKind::Ship, _) => {
+            (CardKind::Review | CardKind::Ship | CardKind::Check, _) => {
                 let text = match self
                     .judges
                     .as_ref()

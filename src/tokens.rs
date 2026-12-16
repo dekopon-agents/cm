@@ -224,7 +224,7 @@ pub fn seconds(text: &str) -> Result<i64, String> {
 }
 
 /// `now` moved by `by` seconds, as an `exp`. One in the past is allowed, for a test.
-fn ends(now: u64, by: i64) -> Result<u64, Error> {
+pub fn ends(now: u64, by: i64) -> Result<u64, Error> {
     now.checked_add_signed(by)
         .filter(|end| *end > 0)
         .ok_or(Error::Input("that expiry is before 1970".to_owned()))
@@ -247,7 +247,7 @@ fn put(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 }
 
 /// Makes the token folders mode 0700.
-fn make_folder(path: &Path) -> Result<(), Error> {
+pub fn make_folder(path: &Path) -> Result<(), Error> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)

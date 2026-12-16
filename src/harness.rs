@@ -422,7 +422,7 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
             }),
             &["result", "ask"],
         ),
-        CardKind::Preflight | CardKind::Review | CardKind::Ship => {
+        CardKind::Preflight | CardKind::Review | CardKind::Ship | CardKind::Check => {
             let verdicts: &[&str] = if kind == CardKind::Ship {
                 &["accept", "fix", "conflict"]
             } else {
@@ -542,7 +542,7 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
             },
             Err(e) => unmatched(e),
         },
-        CardKind::Preflight | CardKind::Review | CardKind::Ship => {
+        CardKind::Preflight | CardKind::Review | CardKind::Ship | CardKind::Check => {
             match crate::strict::from_slice(&text) {
                 Ok(Judged {
                     blocked: Some(why), ..
