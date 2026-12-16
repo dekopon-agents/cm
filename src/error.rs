@@ -168,6 +168,10 @@ pub enum Error {
         expected: String,
         claimed: String,
     },
+    /// The card line has been refused twice: nothing was registered.
+    LineStopped(Box<crate::line::Stopped>),
+    /// `card cancel` or `card bug` would end work in progress: nothing was sent.
+    InProgress(crate::plan::InProgress),
     /// A why that did not pass cm's checks, every problem named; nothing was sent.
     Why(Vec<crate::adjudicate::why::Problem>),
     /// A card a built packet reads that the API did not serve: the packet is not built.
@@ -234,6 +238,8 @@ impl Error {
             | Self::Unsent(_)
             | Self::AnswerClaimMismatch { .. }
             | Self::Incompatible(_)
+            | Self::LineStopped(_)
+            | Self::InProgress(_)
             | Self::Why(_)
             | Self::PacketCard { .. }
             | Self::AnswerRelease { .. } => false,
@@ -456,6 +462,8 @@ impl fmt::Display for Error {
                     n => write!(f, " (and {} more)", n - 1),
                 }
             }
+            Self::LineStopped(stopped) => stopped.fmt(f),
+            Self::InProgress(busy) => busy.fmt(f),
             Self::Why(problems) => {
                 f.write_str("the why was not sent: ")?;
                 let named: Vec<String> = problems.iter().map(ToString::to_string).collect();

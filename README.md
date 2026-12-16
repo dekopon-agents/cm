@@ -477,6 +477,28 @@ deletions. Review returns count review verdicts requesting a fix. If another
 card submitted the same pull request first, its name appears beside the total
 so you can look up its work separately.
 
+### A card line refused twice
+
+A card line is every work card whose id, less one trailing `-<digits>`, is the same
+(`topic`, `topic-2`, `topic-4`), with the children written under their bug cards. Before
+`cm card create` or `cm child` registers a card off the `owner` and `mac` lanes, it reads the
+line in its own epoch, every epoch with a read token, and, when the card file's folder names an
+epoch, every folder beside it that the API knows as one. An epoch that can't be read, or whose
+events were pruned, stops the registration. It counts the line's refusals since it last shipped
+or the owner last answered its stop card, in each epoch's own order. A refusal is a preflight's
+`fix`, forced or not, or a review that spent the round cap; asks, stalls, faults, releases and
+the merge lane's cap are not. At two, nothing is registered or pushed: cm prints the line's history,
+and files one stop card, `<line>-stopped`, on `owner` in the epoch of the newest version, alone on
+origin's main without moving the checkout. If a stop card is already waiting, cm names it and files
+nothing; if it can't file one, it prints the card's text and why. Once the stop card ships, the
+next version registers, and the owner's answer is printed above its output.
+
+`cm card cancel` and `cm card bug` read first and send nothing when they would end work in
+progress. A cancel is refused when the card, or with `--dependents cancel` a card that waits on
+it, is working, submitted, or planned with an earlier submission; a bug, which closes the open
+claims on its card and the card's gates, when either is working. The refusal prints the
+`cm force` command that ends it.
+
 ### Traces
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to turn on OTLP

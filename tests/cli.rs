@@ -530,9 +530,9 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
     token(&tokens, "demo", "plan", None);
     token(&tokens, "demo", "read", None);
     let api = StandIn::start(|req, _| {
-        match board_read(req) {
-        true => (200, empty_board()),
-        false => (
+        match no_history(req) {
+        Some(answer) => answer,
+        None => (
             200,
             json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"}, "opened": []})
                 .to_string(),
@@ -561,7 +561,7 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
         "{:?}",
         text(&out)
     );
-    assert!(api.requests().is_empty());
+    assert!(api.writes().is_empty());
     let out = cm(
         &api.url,
         &tokens,
@@ -606,9 +606,9 @@ impl Publish {
         token(&tokens, "demo", "plan", None);
         token(&tokens, "demo", "read", None);
         let api = StandIn::start(|req, _| {
-            match board_read(req) {
-            true => (200, empty_board()),
-            false => (
+            match no_history(req) {
+            Some(answer) => answer,
+            None => (
                 200,
                 json!({"repeated": false, "receipt": {"kind": "created", "card": "card"}, "opened": []})
                     .to_string(),

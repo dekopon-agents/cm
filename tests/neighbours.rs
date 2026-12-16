@@ -96,6 +96,10 @@ fn view(c: &Card) -> Value {
 /// Serves `cards` on the board and by view, and creates any card.
 fn api(cards: Vec<Card>) -> StandIn {
     StandIn::start(move |req, _| {
+        if events_read(req) {
+            let page = json!({"lineage": "l-1", "page": "all", "entries": []});
+            return (200, page.to_string());
+        }
         if board_read(req) {
             let mut board: Value = serde_json::from_str(&empty_board()).unwrap();
             board["cards"] = cards.iter().map(line).collect();
@@ -471,7 +475,12 @@ fn none_of_these_is_a_neighbour() {
         assert!(out.status.success(), "{case}: {:?}", text(&out));
         assert_eq!(creations(&api).len(), 1, "{case}");
         let checked = !case.contains("owner-question");
-        assert_eq!(api.requests().iter().any(board_read), checked, "{case}");
+        // The card line's check reads the board once; the neighbour check, once more.
+        let reads = api
+            .requests()
+            .into_iter()
+            .filter(|r| r.path == "/v1/epochs/demo/board");
+        assert_eq!(reads.count(), 1 + usize::from(checked), "{case}");
         assert_eq!(message(&rig.origin(), "main"), "Add cards/new.md", "{case}");
     }
 }
@@ -517,7 +526,7 @@ fn a_new_card_whose_header_cannot_be_read_is_refused_changing_nothing() {
         let (_, err) = text(&out);
         assert!(!out.status.success(), "{broken:?}: {err}");
         assert!(err.contains("nothing was pushed or registered"), "{err}");
-        assert!(api.requests().is_empty(), "{broken:?}");
+        assert!(api.writes().is_empty(), "{broken:?}");
         assert_eq!(rig.origin_main(), before);
     }
 }
