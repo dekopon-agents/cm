@@ -72,16 +72,17 @@ impl Run {
     }
 }
 
-/// How the command's run is read when it ends, which decides what cm adds to a Codex exec
-/// command.
+/// How the command's run ends: by when, and how it is read, which decides what cm adds to a
+/// Codex exec command.
 #[derive(Clone, Copy)]
 pub(crate) enum Ends {
-    /// A claim's worker: Codex writes its last message to `.cm/result.json`, held to
-    /// `.cm/result.schema.json`.
-    WithResult,
-    /// A session that ends with a write of its own, in a folder that is no Git checkout:
-    /// Codex is given no result file and skips its checkout check.
-    WithWrite,
+    /// A claim's worker, cut with ten minutes of its lease left (never on a person's lane):
+    /// Codex writes its last message to `.cm/result.json`, held to `.cm/result.schema.json`.
+    WithResult { lease_until: Option<u64> },
+    /// A session that ends with a write of its own, cut ten minutes before `until`, in a
+    /// folder that is no Git checkout: Codex is given no result file and skips its checkout
+    /// check.
+    WithWrite { until: u64 },
 }
 
 /// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
@@ -95,7 +96,6 @@ pub fn ran(
     dir: &Path,
     command: &[String],
     profile: Option<&Path>,
-    lease_until: Option<u64>,
     cancel: Option<&Path>,
     trace: &Span,
     launch: Launch<'_>,
@@ -118,7 +118,7 @@ pub fn ran(
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
             match ends {
-                Ends::WithResult => {
+                Ends::WithResult { .. } => {
                     if !options_only().any(|arg| {
                         arg.starts_with("-o")
                             || arg == "--output-last-message"
@@ -132,7 +132,7 @@ pub fn ran(
                         }
                     }
                 }
-                Ends::WithWrite => {
+                Ends::WithWrite { .. } => {
                     if !options_only().any(|arg| arg == "--skip-git-repo-check") {
                         command.arg("--skip-git-repo-check");
                     }
@@ -166,6 +166,10 @@ pub fn ran(
         }
     });
     let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
+    let lease_until = match ends {
+        Ends::WithResult { lease_until } => lease_until,
+        Ends::WithWrite { until } => Some(until),
+    };
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let mut session_id = None;
     let mut read = |line: &[u8]| {

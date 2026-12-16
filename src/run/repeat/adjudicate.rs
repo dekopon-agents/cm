@@ -7,8 +7,11 @@
 //! rule of its own into the menu: what to escalate is the session's, by the skill.
 //!
 //! Each start leaves `<logs>/<launch>.log`, locked by its worker for as long as it runs,
-//! and `<launch>.yield.json` beside it, naming the yield. The two are the duty's whole
-//! memory, so a restarted loop counts running, stalled and recent starts as the last did.
+//! and `<launch>.yield.json` beside it, naming the yield and its epoch. The two are the
+//! duty's whole memory, so a restarted loop counts running, stalled and recent starts as the
+//! last did. A pass holds `<logs>/adjudicate.lock` from reading them to writing its own, so
+//! two loops sharing the folder never both start a session for one yield, or both take the
+//! last start the hourly ceiling leaves.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions, TryLockError};
@@ -26,15 +29,19 @@ use crate::Ctx;
 use crate::adjudicate::{self, Built, why};
 use crate::api::{self, types};
 use crate::error::Error;
-use crate::harness::{self, Ran};
+use crate::harness::{self, Ends, Ran};
 use crate::id::{Id, same};
 use crate::plan::{call, with};
+use crate::spend::{self, Kit};
 use crate::telemetry::{self, Launch, Span};
 use crate::tokens::{self, Grant};
 use crate::worktree::PACKET;
 
-/// The name the duty's logs, holds and telemetry go under.
+/// The name the duty's logs, holds, telemetry and spend records go under.
 const ADJUDICATE: &str = "adjudicate";
+
+/// The lock a pass holds over the logs while it reads and writes start records.
+const PASS_LOCK: &str = "adjudicate.lock";
 
 /// How long a session may run before its harness is stopped: an hour. Its tokens end when
 /// the harness's grace after that does.
@@ -74,6 +81,8 @@ struct Duty<'a> {
     logs: &'a Path,
     sessions: &'a Path,
     kit: &'a EpochKit,
+    /// The kit with its price, as a spend record keeps it.
+    priced: Kit,
     command: Vec<String>,
     profile: Option<Profile<&'a str>>,
     tries: usize,
@@ -121,6 +130,7 @@ impl<'a> Duty<'a> {
                 logs,
                 sessions,
                 kit,
+                priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
                 command,
                 profile,
                 tries: config.runner.run.adjudicate_tries,
@@ -148,19 +158,31 @@ impl<'a> Duty<'a> {
     }
 }
 
-/// What a start's `<launch>.yield.json` keeps: the yield it was started for, by its card and
-/// the write that opened it, and when.
+/// What a start's `<launch>.yield.json` keeps: the yield it was started for, by its epoch,
+/// card and the write that opened it, and when.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
+    epoch: String,
     card: String,
     opened: Option<u64>,
     at: u64,
 }
 
 impl Record {
-    fn of(&self, line: &types::YieldLine) -> bool {
-        same(&self.card, &line.card) && self.opened == line.opened
+    fn new(epoch: &Id, line: &types::YieldLine, at: u64) -> Self {
+        Self {
+            epoch: epoch.as_str().to_owned(),
+            card: line.card.clone(),
+            opened: line.opened,
+            at,
+        }
+    }
+
+    fn of(&self, epoch: &Id, line: &types::YieldLine) -> bool {
+        same(&self.epoch, epoch.as_str())
+            && same(&self.card, &line.card)
+            && self.opened == line.opened
     }
 }
 
@@ -220,6 +242,24 @@ fn locked(log: &Path) -> Result<bool, Error> {
     }
 }
 
+/// The pass's hold on the logs, or none when another loop's pass has it: that pass reads
+/// and writes the records, and this loop's next pass sees what it wrote.
+fn hold_pass(logs: &Path) -> Result<Option<fs::File>, Error> {
+    fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
+    let path = logs.join(PASS_LOCK);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| Error::io(&path, e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(Error::io(&path, error)),
+    }
+}
+
 /// What holds the duty's starts this pass, said once until it changes.
 enum Hold {
     Ceiling { limit: usize, frees: Option<u64> },
@@ -257,6 +297,11 @@ impl Pass<'_> {
         config: &Config,
         duty: &Duty<'_>,
     ) -> Result<(), Error> {
+        // Released when the pass ends, after every record it wrote.
+        let Some(_pass) = hold_pass(duty.logs)? else {
+            tracing::debug!("cm run: {ADJUDICATE}: another loop's pass holds the logs");
+            return Ok(());
+        };
         let mut started = starts(duty.logs)?;
         let listed = call!(with(epoch, "read")?, list_yields, epoch.as_str())?;
         let account = duty.account();
@@ -266,7 +311,10 @@ impl Pass<'_> {
             if self.interrupt.wait(Duration::ZERO).await {
                 return Ok(());
             }
-            let mine: Vec<&Started> = started.iter().filter(|s| s.record.of(line)).collect();
+            let mine: Vec<&Started> = started
+                .iter()
+                .filter(|s| s.record.of(epoch, line))
+                .collect();
             if mine.iter().any(|start| start.running) {
                 continue;
             }
@@ -317,6 +365,16 @@ impl Pass<'_> {
                 };
                 gate = Some(read);
             }
+            // The gauge can take a while: what it held up is read again after it, and the
+            // start is timed from then.
+            if self.interrupt.wait(Duration::ZERO).await {
+                return Ok(());
+            }
+            if self.spend_held() {
+                break;
+            }
+            // Later than the ceiling's reading, so the hour it holds a slot starts no early.
+            let now = tokens::now();
             let Some(gauge) = gate.as_mut() else {
                 break;
             };
@@ -339,11 +397,7 @@ impl Pass<'_> {
                     );
                     started.push(Started {
                         launch: launch.to_string(),
-                        record: Record {
-                            card: line.card.clone(),
-                            opened: line.opened,
-                            at: now,
-                        },
+                        record: Record::new(epoch, line, now),
                         running: true,
                     });
                 }
@@ -392,11 +446,7 @@ fn start(
     ] {
         tokens::mint_in(&tokens, &key, epoch, &grant, grant.name(), good_for)?;
     }
-    let record = Record {
-        card: line.card.clone(),
-        opened: line.opened,
-        at: now,
-    };
+    let record = Record::new(epoch, line, now);
     let path = duty.logs.join(format!("{launch}{RECORD}"));
     let text = serde_json::to_vec(&record).map_err(|e| Error::Input(e.to_string()))?;
     let part = path.with_extension("part");
@@ -428,6 +478,11 @@ fn start(
         ])
         .arg("--skill")
         .arg(&duty.skill)
+        .args([
+            "--kit",
+            &serde_json::to_string(&duty.priced)
+                .map_err(|e| Error::Input(format!("passing the kit to the worker: {e}")))?,
+        ])
         .arg("--tokens")
         .arg(&tokens)
         .arg("--")
@@ -578,6 +633,9 @@ pub(crate) struct AdjudicateWorker {
     /// The session's token folder, which the worker removes when the session ends.
     #[arg(long)]
     tokens: PathBuf,
+    /// The harness, model, effort and price its spend is recorded with.
+    #[arg(long, value_parser = |s: &str| serde_json::from_str::<Box<Kit>>(s))]
+    kit: Box<Kit>,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -620,7 +678,33 @@ impl AdjudicateWorker {
         };
         let trace = Span::new("cm.adjudicator", launch);
         let ends = tokens::now() + SESSION + harness::LEFT;
-        let run = harness::ran(&dir, &self.command, None, Some(ends), None, &trace, launch)?;
+        let mut run = harness::ran(
+            &dir,
+            &self.command,
+            None,
+            None,
+            &trace,
+            launch,
+            Ends::WithWrite { until: ends },
+        )?;
+        let lane: Id = ADJUDICATE.parse().map_err(Error::Input)?;
+        let whose = spend::Whose {
+            epoch,
+            card: self.card.as_str(),
+            lane: &lane,
+            launch: &self.launch,
+        };
+        let kit = Some((*self.kit).clone());
+        if let Err(error) = spend::record(
+            whose,
+            kit,
+            &self.command,
+            run.meter.take(),
+            run.session_id.take(),
+            &trace,
+        ) {
+            eprintln!("cm adjudicate-worker: could not record spend: {error}");
+        }
         match run.status {
             Ran::Exited(status) => eprintln!("cm adjudicate-worker: the session ended: {status}"),
             Ran::Cut { .. } => eprintln!(

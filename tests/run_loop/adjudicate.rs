@@ -38,6 +38,38 @@ if [ -f "$HOME/decide" ]; then
 fi
 "#;
 
+/// Codex exec as far as a session needs it: it refuses a schema file that is not there and a
+/// folder that is no Git checkout unless told to skip the check, reports a million input
+/// tokens, and escalates when told to.
+const CODEX: &str = r#"
+cat > prompt-seen
+printf '%s\n' "$@" > args-seen
+prev=
+skip=
+for arg in "$@"; do
+    if [ "$prev" = --output-schema ] && [ ! -f "$arg" ]; then
+        echo "Failed to read output schema file $arg: No such file or directory" >&2
+        exit 1
+    fi
+    [ "$arg" = --skip-git-repo-check ] && skip=1
+    prev=$arg
+done
+if [ -z "$skip" ]; then
+    echo 'Not inside a trusted directory and --skip-git-repo-check was not specified.' >&2
+    exit 1
+fi
+cp "$CM_TOKEN_DIR/demo/adjudicate.jwt" adjudicate-seen.jwt
+echo '{"type":"turn.completed","usage":{"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}}'
+if [ -f "$HOME/decide" ]; then
+    sha=$(cm packet --card a~bug~1 | tail -n 1 | cut -d ' ' -f 2)
+    printf 'rule = "r"\n' > why.toml
+    cm escalate --card a~bug~1 --why-file why.toml --packet-sha256 "$sha"
+fi
+"#;
+
+/// Two dollars a million input tokens, for `model-j`.
+const PRICE: &str = "[prices.model-j]\ninput = 2\ncached_input = 0\ncache_write = 0\noutput = 0\n";
+
 fn yield_line(card: &str, opened: u64) -> Value {
     json!({"card": card, "kind": "round_cap", "lane": "owner", "subject": "a",
         "opened": opened, "age": 60})
@@ -99,7 +131,13 @@ fn serve(rig: &Rig, yields: Vec<Value>) -> (StandIn, Arc<Mutex<Vec<Value>>>) {
 impl Rig {
     /// Settings that start adjudicators for `demo` and no lane workers.
     fn adjudicating(&self, run: &str) {
+        self.adjudicating_with(run, r#"["adjudicator", "{model}", "{effort}"]"#, "");
+    }
+
+    /// As [`Rig::adjudicating`], with the `codex-exec` command and more settings.
+    fn adjudicating_with(&self, run: &str, command: &str, more: &str) {
         tool(&self.path("bin"), "adjudicator", SESSION);
+        tool(&self.path("bin"), "codex", CODEX);
         fs::write(self.path("skill.md"), SKILL).unwrap();
         self.settings(&format!(
             r#"
@@ -107,7 +145,9 @@ impl Rig {
 {run}
 
 [harnesses]
-codex-exec = ["adjudicator", "{{model}}", "{{effort}}"]
+codex-exec = {command}
+
+{more}
 
 [adjudicate]
 skill = {skill:?}
@@ -307,6 +347,192 @@ fn starts_count_against_the_hourly_ceiling() {
         .filter(|line| line.starts_with("cm run: adjudicate held (hourly ceiling 1"))
         .collect();
     assert_eq!(held.len(), 1, "{log}");
+}
+
+const CODEX_EXEC: &str = r#"["codex", "exec", "--json", "-m", "{model}"]"#;
+
+/// The spend records `cm spend` reads.
+fn spent(rig: &Rig) -> Vec<Value> {
+    fs::read_to_string(rig.path("state/cm/spend.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_codex_exec_session_runs_outside_a_checkout_and_its_spend_is_recorded() {
+    let rig = Rig::new();
+    rig.adjudicating_with("", CODEX_EXEC, PRICE);
+    fs::write(rig.path("home/decide"), b"").unwrap();
+    let (api, listed) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    let posted = until(|| {
+        requests(&api, MOVES)
+            .into_iter()
+            .find(|req| req.method == "POST")
+    });
+    let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
+    let record = until(|| spent(&rig).into_iter().next());
+    passes(&api, 2);
+    let log = text(&runner.stop()).1;
+    assert!(listed.lock().unwrap().is_empty());
+    assert_eq!(rig.sessions().len(), 1, "{log}");
+    assert!(!log.contains("escalated"), "{log}");
+    let folder = rig.path(&format!("sessions/{launch}"));
+    // The move is the session's, not the loop's.
+    let token = fs::read_to_string(folder.join("adjudicate-seen.jwt")).unwrap();
+    assert_eq!(bearer(&posted), token.trim());
+    let args = read(&folder, "args-seen");
+    assert!(args.contains("--skip-git-repo-check\n"), "{args}");
+    assert!(!args.contains("--output"), "{args}");
+    assert!(read(&folder, "prompt-seen").contains(SKILL));
+
+    assert_eq!(record["epoch"], "demo");
+    assert_eq!(record["card"], YIELD);
+    assert_eq!(record["lane"], "adjudicate");
+    assert_eq!(record["launch"], launch.as_str());
+    assert_eq!(record["harness"], "codex-exec");
+    assert_eq!(record["model"], "model-j");
+    assert_eq!(record["usage"]["input_tokens"], 1_000_000);
+    assert_eq!(record["cost_usd"], 2.0);
+}
+
+#[test]
+fn a_stalled_session_s_spend_holds_the_next_start() {
+    let rig = Rig::new();
+    rig.adjudicating_with(
+        "spend_limit_usd = 1\nadjudicate_tries = 5",
+        CODEX_EXEC,
+        PRICE,
+    );
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
+    let record = until(|| spent(&rig).into_iter().next());
+    passes(&api, 3);
+    let log = text(&runner.stop()).1;
+    assert_eq!(record["launch"], launch.as_str());
+    assert_eq!(record["cost_usd"], 2.0);
+    assert_eq!(rig.sessions().len(), 1, "{log}");
+    logging::has(&log, &["cm run: owner note:", "$2.00", "limit $1.00"]);
+}
+
+/// A gauge read that takes over a second, and notes when it ended.
+fn slow_gauge(rig: &Rig, also: &str) {
+    tool(
+        &rig.path("bin"),
+        "codexbar",
+        &format!(
+            "sleep 1.2\n{also}\ndate +%s > \"$HOME/gauge-read\"\nprintf '[{{\"usage\":{{\"secondary\":{{\"usedPercent\":0}}}}}}]\\n'\n"
+        ),
+    );
+}
+
+#[test]
+fn a_start_is_timed_from_after_the_gauge_read() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    fs::write(rig.path("home/hold-session"), b"").unwrap();
+    slow_gauge(&rig, "");
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    let (_, record) = until(|| rig.sessions().into_iter().next());
+    let log = text(&runner.stop()).1;
+    let read: u64 = read(&rig.path("home"), "gauge-read")
+        .trim()
+        .parse()
+        .unwrap();
+    let at = record["at"].as_u64().unwrap();
+    assert!(
+        at >= read,
+        "started at {at}, the gauge read ended at {read}: {log}"
+    );
+    fs::write(rig.path("home/end-session"), b"").unwrap();
+}
+
+#[test]
+fn spend_recorded_during_the_gauge_read_holds_the_start() {
+    let rig = Rig::new();
+    rig.adjudicating("spend_limit_usd = 1");
+    let spend = rig.path("state/cm/spend.jsonl");
+    let row =
+        r#"{"epoch":"demo","card":"x","lane":"build","launch":"one","ended_at":42,"cost_usd":1.5}"#;
+    slow_gauge(
+        &rig,
+        &format!(
+            "mkdir -p {dir:?}\nprintf '%s\\n' '{row}' >> {spend:?}",
+            dir = spend.parent().unwrap(),
+        ),
+    );
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    until(|| rig.path("home/gauge-read").exists().then_some(()));
+    passes(&api, 2);
+    let log = text(&runner.stop()).1;
+    assert!(rig.sessions().is_empty(), "{log}");
+    logging::has(&log, &["cm run: owner note:", "$1.50"]);
+}
+
+#[test]
+fn another_epoch_s_stalled_starts_on_the_same_card_count_for_nothing_here() {
+    let rig = Rig::new();
+    rig.adjudicating("adjudicate_tries = 2");
+    fs::write(rig.path("home/hold-session"), b"").unwrap();
+    let logs = rig.path("logs/adjudicate");
+    fs::create_dir_all(&logs).unwrap();
+    for launch in ["other1", "other2"] {
+        let record = json!({"epoch": "other", "card": YIELD, "opened": 41, "at": rig.now});
+        fs::write(
+            logs.join(format!("{launch}.yield.json")),
+            record.to_string(),
+        )
+        .unwrap();
+    }
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    let (launch, _) = until(|| {
+        rig.sessions()
+            .into_iter()
+            .find(|(_, record)| record["epoch"] == "demo")
+    });
+    until(|| {
+        rig.path(&format!("sessions/{launch}/session-ready"))
+            .exists()
+            .then_some(())
+    });
+    passes(&api, 2);
+    let log = text(&runner.stop()).1;
+    let posts = requests(&api, MOVES)
+        .into_iter()
+        .filter(|req| req.method == "POST")
+        .count();
+    assert_eq!(posts, 0, "{log}");
+    assert_eq!(rig.sessions().len(), 3, "{log}");
+    fs::write(rig.path("home/end-session"), b"").unwrap();
+}
+
+#[test]
+fn a_pass_another_loop_holds_starts_nothing_until_it_lets_go() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    fs::write(rig.path("home/hold-session"), b"").unwrap();
+    let logs = rig.path("logs/adjudicate");
+    fs::create_dir_all(&logs).unwrap();
+    let lock = fs::File::create(logs.join("adjudicate.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    // The held pass reads no yields, so count passes by the loop's health checks.
+    calls(&api, "/health", 3);
+    assert!(requests(&api, YIELDS).is_empty());
+    assert!(rig.sessions().is_empty());
+    drop(lock);
+    until(|| rig.sessions().first().map(|_| ()));
+    passes(&api, 2);
+    let log = text(&runner.stop()).1;
+    assert_eq!(rig.sessions().len(), 1, "{log}");
+    fs::write(rig.path("home/end-session"), b"").unwrap();
 }
 
 fn read(folder: &Path, name: &str) -> String {

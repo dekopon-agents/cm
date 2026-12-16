@@ -534,15 +534,19 @@ fresh session with the epoch's harness from `[harnesses]`, in its own folder und
 The session gets its own `read` token and an `adjudicate` token for the epoch, both ending an
 hour and ten minutes after the start, and `cm` and `CM_EPOCH` set for that epoch. Its prompt says
 to make one `cm decide` or `cm escalate` and end, and carries the skill file as read and the
-yield's packet. The harness is stopped after an hour, and its tokens are removed when it ends.
+yield's packet. With `codex exec`, cm adds `--skip-git-repo-check`, since the folder is no Git
+checkout, and no result file or schema: the session ends with its write. The harness is stopped
+after an hour, and its tokens are removed when it ends. Each run's usage goes into `cm spend`
+under the lane `adjudicate`, priced from `[prices]`, whether or not it wrote.
 The runner takes no move of its own on the menu: what to escalate is the session's, by the
-skill. Each start writes `<logs>/<launch>.log` and `<launch>.yield.json`, naming the yield, and
-these are all the loop remembers, across restarts too. A session that ends with its yield
+skill. Each start writes `<logs>/<launch>.log` and `<launch>.yield.json`, naming the yield and
+its epoch, and these are all the loop remembers, across restarts too. A pass holds
+`<logs>/adjudicate.lock` while it reads and writes them, so loops sharing `logs` take turns. A session that ends with its yield
 still listed has stalled, and the next pass starts another. After `[run] adjudicate_tries`
 stalls (default 2), the loop escalates the yield itself, with a why naming the stalled starts,
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
-`[run] ceiling` per hour, and a session's account is held by the weekly gauge and the spend
-limit like a lane's.
+`[run] ceiling` per hour, counting every start under `logs`, and a session's account is held
+by the weekly gauge and the spend limit like a lane's.
 
 ## cm-ci in a workflow
 
