@@ -1,8 +1,10 @@
 //! The loop's release, against a `gh` that answers from files: each file is the forge's
 //! answer to one read, and a write (a dispatch or a re-run) moves the files staged in
 //! `after/` into place, as the forge would show the write on the next read. A write while
-//! `write-error` exists fails with its text instead, and shows nothing. A run's artifact is
-//! `preview-<run>.json`, else `preview.json`.
+//! `write-error` exists fails with its text instead, and shows nothing. A run's
+//! `release-preview` artifact is `preview-<run>.json`, else `preview.json`; its `semver-floor`
+//! is `floor-<run>.json`, and without one the run has none; with `floor-<run>.error` its
+//! download fails with that text.
 
 use super::*;
 
@@ -29,12 +31,28 @@ case "$1 $2" in
     fi
     exit 0 ;;
 "run download")
-    from="$d/preview-$3.json"
-    [ -f "$from" ] || from="$d/preview.json"
+    run="$3"
     while [ $# -gt 0 ]; do
-        if [ "$1" = -D ]; then to="$2"; fi
+        case "$1" in
+        -D) to="$2" ;;
+        -n) name="$2" ;;
+        esac
         shift
     done
+    if [ "$name" = semver-floor ]; then
+        if [ -f "$d/floor-$run.error" ]; then
+            cat "$d/floor-$run.error" >&2
+            exit 1
+        fi
+        if [ ! -f "$d/floor-$run.json" ]; then
+            echo "no artifact matches any of the names or patterns provided" >&2
+            exit 1
+        fi
+        cp "$d/floor-$run.json" "$to/semver-floor.json"
+        exit 0
+    fi
+    from="$d/preview-$run.json"
+    [ -f "$from" ] || from="$d/preview.json"
     cp "$from" "$to/preview.json"
     exit 0 ;;
 "api graphql")
@@ -171,6 +189,20 @@ impl Forge {
         let body = json!({"version": "0.123.0", "chart_version": "1.4.1", "source": source,
             "commit": commit});
         fs::write(self.0.join("preview.json"), body.to_string()).unwrap();
+    }
+
+    /// The runs of any workflow on `sha`.
+    fn ci(&self, sha: &str, runs: &[Value]) {
+        self.answer(
+            &format!("repos/{REPO}/actions/runs?head_sha={sha}&per_page=100"),
+            json!({"total_count": runs.len(), "workflow_runs": runs}),
+        );
+    }
+
+    /// Run `run` uploaded a `semver-floor` saying `bump`.
+    fn floor(&self, run: u64, bump: &str) {
+        let body = json!({ "bump": bump });
+        fs::write(self.0.join(format!("floor-{run}.json")), body.to_string()).unwrap();
     }
 
     /// The runs for `tag`, each also answering a read of its own.
@@ -310,8 +342,12 @@ fn told(api: &StandIn) -> Vec<String> {
 }
 
 fn preview_dispatch(head: &str) -> String {
+    dispatch_of(head, "0.123.0")
+}
+
+fn dispatch_of(head: &str, version: &str) -> String {
     format!(
-        "workflow run release.yml -R {REPO} --ref main -f sha={head} -f version=0.123.0 \
+        "workflow run release.yml -R {REPO} --ref main -f sha={head} -f version={version} \
          -f chart_version=1.4.1 -f publish_commit="
     )
 }
@@ -343,6 +379,8 @@ fn counted(every: u32, branches: &[&'static str]) -> (Rig, Forge, String) {
     ));
     forge.history("", &sha(9), nodes, None);
     let head = above.first().map_or(tag, |(oid, _)| oid.clone());
+    // No CI run on the head: the version is the next minor.
+    forge.ci(&head, &[]);
     (rig, forge, head)
 }
 
@@ -668,6 +706,7 @@ fn a_failure_holds_until_main_moves_past_its_source() {
     nodes.extend(line(&[(source.clone(), "card/demo/z")], &sha(19)));
     nodes.extend(line(&merges(14, &SIX[..5]), &sha(10)));
     forge.history("", &sha(9), nodes, None);
+    forge.ci(&head, &[]);
     let log = passes(&rig, &api, 2);
     assert_eq!(writes(&rig), vec![preview_dispatch(&head)], "{log}");
     assert_eq!(told(&api), vec![failed]);
@@ -680,6 +719,7 @@ fn moved(forge: &Forge) -> String {
     nodes.extend(line(&merges(100, &SIX), &sha(10)));
     nodes.extend(line(&[(sha(10), "card/demo/released")], &sha(9)));
     forge.history("", &sha(9), nodes, None);
+    forge.ci(&head, &[]);
     head
 }
 
@@ -1373,4 +1413,257 @@ fn a_newer_preview_of_the_same_source_does_not_end_a_publish_the_loop_sent() {
         assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
         assert_eq!(told(&api).len(), 1);
     }
+}
+
+/// What `release.json` keeps.
+fn kept(rig: &Rig) -> Value {
+    let text = fs::read_to_string(rig.path("state/cm/demo/release.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn the_ci_floor_on_the_head_gives_the_version_and_its_basis_is_kept() {
+    for (bump, version) in [
+        ("patch", "0.122.1"),
+        ("minor", "0.123.0"),
+        ("major", "0.123.0"),
+    ] {
+        let (rig, forge, head) = counted(6, &SIX);
+        // The newest successful run with a floor counts: 902 failed, 901 uploaded none.
+        forge.ci(
+            &head,
+            &[
+                run(902, "CI", Some("failure"), 1),
+                run(901, "Docs", Some("success"), 1),
+                run(900, "CI", Some("success"), 1),
+            ],
+        );
+        forge.floor(902, "patch");
+        forge.floor(900, bump);
+        let api = serve(&rig, vec![]);
+        let log = passes(&rig, &api, 2);
+        assert_eq!(writes(&rig), vec![dispatch_of(&head, version)], "{bump}");
+        let says = match bump {
+            "major" => "says major, a minor before 1.0".to_owned(),
+            other => format!("says {other}"),
+        };
+        has_line(
+            &log,
+            &format!(
+                "dispatched the preview of {version} (chart 1.4.1) from {head}; version: the \
+                 semver-floor of CI run 900 {says}"
+            ),
+        );
+        assert_eq!(
+            kept(&rig)["flight"]["basis"],
+            json!({"from": "floor", "bump": bump, "run": 900})
+        );
+    }
+}
+
+#[test]
+fn no_floor_from_a_successful_run_is_the_next_minor_recorded_as_the_fallback() {
+    let (rig, forge, head) = counted(6, &SIX);
+    // A floor from a run that did not succeed is no floor.
+    forge.ci(
+        &head,
+        &[
+            run(901, "CI", Some("failure"), 1),
+            run(900, "Docs", Some("success"), 1),
+        ],
+    );
+    forge.floor(901, "patch");
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+    let why = format!(
+        "no successful run of the 2 on {head} uploaded one (run 900: gh run download -R \
+         {REPO}: no artifact matches any of the names or patterns provided)"
+    );
+    has_line(
+        &log,
+        &format!("version: the next minor, with no semver-floor: {why}"),
+    );
+    assert_eq!(
+        kept(&rig)["flight"]["basis"],
+        json!({"from": "fallback", "why": why})
+    );
+}
+
+#[test]
+fn ci_still_running_on_the_head_holds_the_cut_until_it_ends() {
+    let (rig, forge, head) = counted(6, &SIX);
+    forge.ci(&head, &[run(900, "CI", None, 1)]);
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), Vec::<String>::new());
+    has_line(
+        &log,
+        &format!("waiting for CI run 900 on {head} before reading its semver-floor"),
+    );
+
+    forge.ci(&head, &[run(900, "CI", Some("success"), 1)]);
+    forge.floor(900, "patch");
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), vec![dispatch_of(&head, "0.122.1")]);
+}
+
+#[test]
+fn a_refused_cut_keeps_its_basis_in_the_ended_record() {
+    let (rig, forge, head) = counted(6, &SIX);
+    fs::write(forge.0.join("write-error"), "HTTP 422: Unexpected inputs").unwrap();
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 1);
+    let kept = kept(&rig);
+    assert_eq!(kept["ended"][0]["source"], head.as_str());
+    assert_eq!(kept["ended"][0]["basis"]["from"], "fallback");
+    assert_eq!(kept["flight"], Value::Null);
+}
+
+/// A rig at v1.4.0 whose head's CI run 900 says major, with an owner card folder in a ledger
+/// checkout and a plan token. The API takes any card, after refusing the first `refusals`.
+fn major_from_1_0(refusals: usize) -> (Rig, Forge, String, PathBuf, StandIn) {
+    let (rig, forge, head) = counted(6, &SIX);
+    let ledger = repository(&rig.path("ledger"), &[("cards/README", "cards\n")]);
+    token(&rig.path("tokens"), "demo", "plan", None);
+    let owner_cards = ledger.join("cards");
+    configure_with(
+        &rig,
+        6,
+        &format!(
+            "webhook_file = \"hook-url\"\nowner_cards = \"{}\"",
+            owner_cards.display()
+        ),
+    );
+    forge.tags("v", &[("v1.3.0", &sha(1)), ("v1.4.0", &sha(10))]);
+    forge.ci(&head, &[run(900, "CI", Some("success"), 1)]);
+    forge.floor(900, "major");
+    let state = rig.basic(vec![]);
+    let refused = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.method == "PUT" && req.path.starts_with("/v1/epochs/demo/cards/") {
+            if refused.get() < refusals {
+                refused.set(refused.get() + 1);
+                return (503, json!({"error": "unavailable"}).to_string());
+            }
+            let card = req.path.rsplit('/').next().unwrap();
+            let written = json!({"repeated": false, "receipt": {"kind": "created", "card": card},
+                "opened": []});
+            return (200, written.to_string());
+        }
+        state.answer(req)
+    });
+    (rig, forge, head, owner_cards, api)
+}
+
+const OWNER_CARD: &str = "release-after-1.4.0-is-major";
+
+#[test]
+fn a_major_floor_from_1_0_cuts_nothing_and_files_one_owner_card() {
+    let (rig, forge, head, _, api) = major_from_1_0(0);
+    let log = passes(&rig, &api, 3);
+    assert_eq!(writes(&rig), Vec::<String>::new());
+    let card = OWNER_CARD;
+    let created = requests(&api, &format!("/v1/epochs/demo/cards/{card}"));
+    assert_eq!(created.len(), 1, "{log}");
+    assert_eq!(created[0].json()["lane"], "owner");
+    let file = sh(
+        &rig.path("ledger/origin.git"),
+        &["show", &format!("main:cards/{card}.md")],
+    );
+    assert!(file.contains("classes = [\"owner-question\"]"), "{file}");
+    assert!(file.contains(&head) && file.contains("v1.4.0"), "{file}");
+    has_line(
+        &log,
+        &format!(
+            "no release after 1.4.0 from {head}: the semver-floor of CI run 900 says major, and \
+             from 1.0 on that version is the owner's call"
+        ),
+    );
+    has_line(&log, &format!("; owner card {card}"));
+    assert_eq!(kept(&rig)["held"]["card"], card);
+
+    // The owner tags a release by hand at the head: the loop counts from it again.
+    forge.tags("v", &[("v1.4.0", &sha(10)), ("v2.0.0", &head)]);
+    let log = passes(&rig, &api, 1);
+    has_line(&log, "0 of 6 card merges since v2.0.0");
+    assert_eq!(kept(&rig)["held"], Value::Null);
+    assert_eq!(writes(&rig), Vec::<String>::new());
+}
+
+#[test]
+fn an_owner_card_filed_again_after_a_refusal_keeps_the_file_it_wrote() {
+    let (rig, _forge, _head, owner_cards, api) = major_from_1_0(1);
+    let log = passes(&rig, &api, 3);
+    has_line(&log, "was not filed, trying again next pass");
+    let created = requests(&api, &format!("/v1/epochs/demo/cards/{OWNER_CARD}"));
+    assert_eq!(created.len(), 2, "{log}");
+    assert_eq!(kept(&rig)["held"]["card"], OWNER_CARD);
+    let file = fs::read_to_string(owner_cards.join(format!("{OWNER_CARD}.md"))).unwrap();
+    assert!(file.contains("classes = [\"owner-question\"]"), "{file}");
+}
+
+#[test]
+fn a_file_already_at_the_owner_cards_path_is_left_as_it_is() {
+    let (rig, _forge, _head, owner_cards, api) = major_from_1_0(0);
+    let file = owner_cards.join(format!("{OWNER_CARD}.md"));
+    fs::write(&file, "a draft of the owner's own\n").unwrap();
+    let log = passes(&rig, &api, 2);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "a draft of the owner's own\n"
+    );
+    has_line(&log, "is already there with other content; left as it is");
+    assert!(requests(&api, &format!("/v1/epochs/demo/cards/{OWNER_CARD}")).is_empty());
+    assert_eq!(kept(&rig)["held"]["card"], Value::Null);
+    assert_eq!(writes(&rig), Vec::<String>::new());
+}
+
+#[test]
+fn a_held_release_adopts_no_preview_and_holds_until_a_newer_tag() {
+    let (rig, forge, head, _, api) = major_from_1_0(0);
+    passes(&rig, &api, 1);
+    assert_eq!(kept(&rig)["held"]["after"], "1.4.0");
+    // A preview of the next patch of the held source, run by hand, succeeded.
+    forge.runs(&[run(
+        801,
+        &format!("Release v1.4.1 preview {head}"),
+        Some("success"),
+        1,
+    )]);
+    let body = json!({"version": "1.4.1", "chart_version": "1.4.1", "source": head,
+        "commit": sha(30)});
+    fs::write(forge.0.join("preview-801.json"), body.to_string()).unwrap();
+    let log = passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), Vec::<String>::new(), "{log}");
+    has_line(&log, &format!("no release after 1.4.0 from {head}"));
+    assert_eq!(kept(&rig)["held"]["after"], "1.4.0");
+
+    // An older newest tag, v1.4.0 deleted, is no newer release: the hold stands.
+    forge.runs(&[]);
+    forge.tags("v", &[("v1.3.0", &sha(1))]);
+    let log = passes(&rig, &api, 1);
+    has_line(&log, &format!("no release after 1.4.0 from {head}"));
+    assert_eq!(kept(&rig)["held"]["after"], "1.4.0");
+    assert_eq!(writes(&rig), Vec::<String>::new());
+}
+
+#[test]
+fn a_refused_floor_download_is_read_again_not_taken_as_missing() {
+    let (rig, forge, head) = counted(6, &SIX);
+    forge.ci(&head, &[run(900, "CI", Some("success"), 1)]);
+    forge.floor(900, "patch");
+    let refused = forge.0.join("floor-900.error");
+    fs::write(&refused, "HTTP 403: Resource not accessible by integration").unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), Vec::<String>::new(), "{log}");
+    has_line(
+        &log,
+        "the forge refused the semver-floor of CI run 900, reading it again next pass",
+    );
+
+    fs::remove_file(&refused).unwrap();
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), vec![dispatch_of(&head, "0.122.1")]);
 }
