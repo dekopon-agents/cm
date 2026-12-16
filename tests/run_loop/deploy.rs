@@ -28,12 +28,16 @@ fn old() -> String {
 }
 
 /// How the check transport answers a request it verified.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Turn {
     Answered,
+    /// `200` with `outcome` answered and an `errorType` beside it.
+    AnsweredWithError,
     Failed,
     Busy,
     Never,
+    /// A `307` to another URL.
+    Moved(String),
 }
 
 /// What Argo CD shows, and what it was asked to do.
@@ -45,7 +49,10 @@ struct Argo {
     app: Value,
     /// The deployed app once its operation was terminated.
     terminated: Option<Value>,
+    /// `null` when the resource tree cannot be read.
     tree: Value,
+    /// Another origin every application read is redirected to.
+    moved: Option<String>,
 }
 
 struct Scene {
@@ -54,7 +61,7 @@ struct Scene {
 }
 
 fn parent(revision: &str) -> Value {
-    json!({"metadata": {"name": "homelab"},
+    json!({"metadata": {"name": "example-parent"},
         "spec": {"source": {"repoURL": "https://git.example.net/deploy.git", "path": "apps",
             "targetRevision": "main"}},
         "status": {"sync": {"status": "Synced", "revision": revision},
@@ -103,6 +110,7 @@ fn live(merge: &str) -> Argo {
         app: deployed(merge),
         terminated: None,
         tree: tree(&new(), &new()),
+        moved: None,
     }
 }
 
@@ -165,8 +173,13 @@ fn serve_deploy(rig: &Rig, argo: Argo) -> (StandIn, Scene) {
                 return Reply::Answer(status, String::new());
             }
             let body = |outcome: &str| json!({"outcome": outcome}).to_string();
-            return match *turn.lock().unwrap() {
+            return match turn.lock().unwrap().clone() {
                 Turn::Answered => Reply::Answer(200, body("answered")),
+                Turn::AnsweredWithError => Reply::Answer(
+                    200,
+                    json!({"outcome": "answered", "errorType": "model"}).to_string(),
+                ),
+                Turn::Moved(to) => Reply::Redirect(307, to),
                 Turn::Failed => Reply::Answer(
                     502,
                     json!({"outcome": "failed", "errorType": "model"}).to_string(),
@@ -182,14 +195,20 @@ fn serve_deploy(rig: &Rig, argo: Argo) -> (StandIn, Scene) {
                 return Reply::Answer(401, String::new());
             }
             let mut argo = argo.lock().unwrap();
+            if let Some(moved) = &argo.moved {
+                return Reply::Redirect(307, format!("{moved}{path}"));
+            }
+            if rest == "example/resource-tree" && argo.tree.is_null() {
+                return Reply::Answer(500, String::new());
+            }
             let shown = match (req.method.as_str(), rest) {
-                ("GET", "homelab?refresh=normal") => {
+                ("GET", "example-parent?refresh=normal") => {
                     if let Some(refreshed) = argo.refreshed.take() {
                         argo.parent = refreshed;
                     }
                     argo.parent.clone()
                 }
-                ("GET", "homelab") => argo.parent.clone(),
+                ("GET", "example-parent") => argo.parent.clone(),
                 ("GET", "example") => argo.app.clone(),
                 ("GET", "example/resource-tree") => argo.tree.clone(),
                 ("DELETE", "example/operation") => {
@@ -227,7 +246,7 @@ image = "ghcr.io/example-org/example-app:v{{core}}"
 argo_url = "{url}"
 argo_token_file = "argo-token"
 argo_header_files = ["proxy-header"]
-argo_apps = ["homelab", "example"]
+argo_apps = ["example-parent", "example"]
 check_url = "{url}/webhooks/check"
 check_secret_file = "check-secret"
 check_text = "{TEXT}"
@@ -256,10 +275,15 @@ impl Forge {
         );
     }
 
-    /// The pull request from the branch, open at `head`, or merged as `merge`.
+    /// The pull request from the branch, open at `head`, or merged as `merge` now.
     fn pull(&self, head: &str, merge: Option<&str>) {
+        self.pull_merged(head, merge, unix_now());
+    }
+
+    /// The pull request from the branch, open at `head`, or merged as `merge` at `at`.
+    fn pull_merged(&self, head: &str, merge: Option<&str>, at: u64) {
         let pull = json!({"number": 7, "state": if merge.is_some() { "closed" } else { "open" },
-            "merged_at": merge.map(|_| "2026-12-16T03:00:00Z"),
+            "merged_at": merge.map(|_| rfc3339(at)),
             "merge_commit_sha": merge.unwrap_or("0000000000000000000000000000000000000abc"),
             "head": {"ref": BRANCH, "sha": head}});
         self.answer(
@@ -284,6 +308,38 @@ impl Forge {
             json!({"total_count": 1, "workflow_runs": [run(610, "probe", Some(conclusion), 1)]}),
         );
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// `at`, in Unix seconds, as the forge writes a time.
+fn rfc3339(at: u64) -> String {
+    let t = time::OffsetDateTime::from_unix_timestamp(at as i64).unwrap();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+/// The forge as the next write would show it, shown without one: a run made by someone else.
+fn advance(forge: &Forge) {
+    let (after, next) = (forge.0.join("after"), forge.0.join(".next"));
+    fs::rename(&after, &next).unwrap();
+    for entry in fs::read_dir(&next).unwrap() {
+        let entry = entry.unwrap();
+        fs::rename(entry.path(), forge.0.join(entry.file_name())).unwrap();
+    }
+    fs::remove_dir(&next).unwrap();
 }
 
 fn deploy_run(id: u64, action: &str, head: &str, conclusion: Option<&str>) -> Value {
@@ -460,6 +516,40 @@ fn a_deploy_run_in_flight_for_the_branch_is_waited_for_and_nothing_dispatched() 
 }
 
 #[test]
+fn an_open_run_made_elsewhere_is_followed_to_its_pull_request_and_not_made_again() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    // An open at main's head, queued before the loop's first deploy pass.
+    forge.deploy_runs(&[deploy_run(499, "open", &sha(40), None)]);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let log = passes(&rig, &api, 3);
+    has(
+        &log,
+        &format!("deploy run 499 for {BRANCH} is queued or running; waiting for it"),
+    );
+    // It succeeds, and its pull request shows, with no write of the loop's.
+    advance(&forge);
+    forge.deploy_runs(&[deploy_run(499, "open", &sha(40), Some("success"))]);
+    let log = passes(&rig, &api, 5);
+    assert_eq!(deploy_writes(&rig), vec![dispatch("merge", &sha(41))]);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+}
+
+#[test]
+fn an_open_run_already_made_for_the_head_is_followed_not_made_again() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    // The open at main's head succeeded before the loop's first deploy pass.
+    advance(&forge);
+    forge.deploy_runs(&[deploy_run(499, "open", &sha(40), Some("success"))]);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let log = passes(&rig, &api, 5);
+    has(&log, "the open run 499 was already made; following it");
+    assert_eq!(deploy_writes(&rig), vec![dispatch("merge", &sha(41))]);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+}
+
+#[test]
 fn a_failing_render_check_stops_before_the_merge_and_says_so() {
     let rig = Rig::new();
     let (_, opened, _) = ready(&rig);
@@ -486,18 +576,26 @@ fn a_parent_not_synced_after_a_minute_is_refreshed_once() {
     let log = passes(&rig, &api, 4);
     has(
         &log,
-        "waiting at step 1 (the parent app): homelab is Synced at",
+        "waiting at step 1 (the parent app): example-parent is Synced at",
     );
     assert_eq!(
-        argo_calls(&api, "GET", "/api/v1/applications/homelab?refresh=normal"),
+        argo_calls(
+            &api,
+            "GET",
+            "/api/v1/applications/example-parent?refresh=normal"
+        ),
         0
     );
     backdate(&rig, "since", 61);
     let log = passes(&rig, &api, 4);
-    has(&log, "refreshed the parent app homelab");
+    has(&log, "refreshed the parent app example-parent");
     has(&log, &format!("{REPO}: deployed v0.123.0"));
     assert_eq!(
-        argo_calls(&api, "GET", "/api/v1/applications/homelab?refresh=normal"),
+        argo_calls(
+            &api,
+            "GET",
+            "/api/v1/applications/example-parent?refresh=normal"
+        ),
         1
     );
 }
@@ -735,4 +833,115 @@ fn a_dispatch_with_no_clear_answer_is_waited_for_then_fails_unseen() {
         ),
     );
     assert_eq!(deploy_writes(&rig).len(), 1);
+}
+
+#[test]
+fn an_answered_turn_with_an_error_type_beside_it_fails_step_5() {
+    let (line, _) = turn(Turn::AnsweredWithError, "s3cret");
+    assert!(
+        line.ends_with(
+            "failed at step 5 (one real turn): HTTP 200, outcome answered, errorType model"
+        ),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_redirected_turn_is_not_followed_and_fails_step_5() {
+    let elsewhere = StandIn::start(|_, _| (200, r#"{"outcome":"answered"}"#));
+    let (line, _) = turn(
+        Turn::Moved(format!("{}/webhooks/check", elsewhere.url)),
+        "s3cret",
+    );
+    assert!(
+        line.ends_with("failed at step 5 (one real turn): HTTP 307"),
+        "{line}"
+    );
+    assert_eq!(elsewhere.requests().len(), 0);
+}
+
+#[test]
+fn argo_redirects_are_not_followed_and_its_headers_stay_with_its_origin() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let elsewhere = StandIn::start(|_, _| (200, "{}"));
+    let mut argo = live(&merge);
+    argo.moved = Some(elsewhere.url.clone());
+    let (api, _) = serve_deploy(&rig, argo);
+    let log = passes(&rig, &api, 4);
+    has(
+        &log,
+        "waiting at step 1 (the parent app): Argo CD: /api/v1/applications/example-parent answered HTTP 307",
+    );
+    assert_eq!(elsewhere.requests().len(), 0);
+    assert_eq!(checks(&api), 0);
+}
+
+#[test]
+fn an_unreadable_resource_tree_fails_at_step_3_once_the_30_minutes_pass() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let mut argo = live(&merge);
+    argo.tree = Value::Null;
+    let (api, _) = serve_deploy(&rig, argo);
+    let log = passes(&rig, &api, 4);
+    let cause = "Argo CD: /api/v1/applications/example/resource-tree answered HTTP 500";
+    has(&log, &format!("waiting at step 3 (the pods): {cause}"));
+    backdate(&rig, "since", 31 * 60);
+    let log = passes(&rig, &api, 2);
+    let line = format!("{REPO}: the deploy of v0.123.0 failed at step 3 (the pods): {cause}");
+    has(&log, &line);
+    assert!(told(&api).contains(&line), "{:?}", told(&api));
+    assert_eq!(checks(&api), 0);
+}
+
+#[test]
+fn a_merge_more_than_30_minutes_old_when_the_steps_hold_fails_without_a_turn() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    // The pull request merged 31 minutes ago: the minutes run from its merge, not from when
+    // the loop saw it.
+    Forge(opened.0.join("after")).pull_merged(&sha(41), Some(&merge), unix_now() - 31 * 60);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let log = passes(&rig, &api, 4);
+    has(
+        &log,
+        "the deploy of v0.123.0 failed at step 5 (one real turn): not sent: the 30 minutes from \
+         the merge ran out",
+    );
+    assert!(!log.contains("deployed v0.123.0"), "{log}");
+    assert_eq!(checks(&api), 0);
+}
+
+#[test]
+fn the_turn_is_held_no_longer_than_the_minutes_left() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let mut argo = live(&merge);
+    argo.tree = tree(&old(), &old());
+    let (api, scene) = serve_deploy(&rig, argo);
+    // A check transport that takes the request and never answers.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/webhooks/check", held.local_addr().unwrap());
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let streams = kept.clone();
+    std::thread::spawn(move || {
+        for stream in held.incoming().flatten() {
+            streams.lock().unwrap().push(stream);
+        }
+    });
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replace(&format!("{}/webhooks/check", api.url), &url));
+    passes(&rig, &api, 4);
+    // Ten seconds are left when the pods come right.
+    backdate(&rig, "since", 30 * 60 - 10);
+    scene.argo.lock().unwrap().tree = tree(&new(), &new());
+    let log = passes(&rig, &api, 14);
+    has(&log, "sent the check's turn; waiting for its answer");
+    let line = has(
+        &log,
+        "the deploy of v0.123.0 failed at step 5 (one real turn): no answer: none within",
+    );
+    assert!(!line.contains("600s"), "{line}");
+    assert_eq!(kept.lock().unwrap().len(), 1);
 }

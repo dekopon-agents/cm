@@ -392,8 +392,8 @@ line until the webhook takes it, trying again each pass.
 
 #### Deploying each release
 
-With `[release.deploy]` and `enabled = true`, the loop deploys each release that is ready,
-as soon as it is, with no one approving it. It says the release is deployed only once the new
+With `[release.deploy]` and `enabled = true`, the loop deploys its newest release once it is
+ready, as soon as it is, with no one approving it. It says the release is deployed only once the new
 version is the one serving; otherwise it names the step that failed and what it saw.
 
 ```toml
@@ -410,7 +410,7 @@ image = "ghcr.io/example-org/example-app:v{core}"
 argo_url = "https://argo.example.net"
 argo_token_file = "argo-token"
 argo_header_files = ["proxy-id-header"]   # optional: each file holds one `Name: value`
-argo_apps = ["homelab", "example"]        # the parent app, then the deployed app
+argo_apps = ["example-parent", "example"]        # the parent app, then the deployed app
 check_url = "https://gateway.example.net/webhooks/check"
 check_secret_file = "check-secret"
 check_text = "deploy check: answer with one word"
@@ -424,11 +424,13 @@ The deploy repository's workflow makes every write there. It takes `action` (`op
 or `merge`), `file`, `branch`, `lines` (a JSON list), `expected_head` and `rollback`, and names
 its runs `deploy <branch> <action> <expected_head>`. The loop dispatches `open` at `main`'s
 head, waits for the pull request and its `render_check` on its head, dispatches `update` first
-if `main` moved, then `merge` at the head. A run already queued or running for the branch is
-waited for, never dispatched again. A failed render check (a release that needs a config change
-in the deploy repository) stops the deploy there.
+if `main` moved, then `merge` at the head. A run of the same dispatch already made, or any run
+queued or running for the branch, is followed instead of dispatching. A failed render check (a
+release that needs a config change in the deploy repository) stops the deploy there.
 
-After the merge, the live check, within 30 minutes:
+After the merge, the live check, within 30 minutes of the pull request's `merged_at`. A step
+that does not hold yet, or cannot be read, is read again each pass; once the 30 minutes pass, the
+deploy fails at the first step that does not hold, with what it saw or why it could not read it.
 
 1. The parent app is Synced at the merge commit; it is refreshed once if not after a minute.
 2. The deployed app is Synced at the merge commit and Healthy, and its last operation succeeded
@@ -438,8 +440,9 @@ After the merge, the live check, within 30 minutes:
 4. The probe workflow's push run for the merge commit succeeded.
 5. One request to the gateway's check transport, signed with `x-hub-signature-256` over the
    body `{"text": check_text, "timestamp": <Unix seconds>}`, answers
-   `200 {"outcome":"answered"}` within 10 minutes. Any other answer fails the step, and the
-   notice names the status and the body's `outcome` and `errorType`; the reply's text never
+   exactly `200 {"outcome":"answered"}` within 10 minutes, or what is left of the 30. Any other
+   answer, a redirect included (neither Argo CD's nor the check's is followed), fails the step,
+   and the notice names the status and the body's `outcome` and `errorType`; the reply's text never
    comes back. The request runs beside the loop's passes, and a loop stopped while it is open
    fails the step as `no answer`.
 

@@ -37,16 +37,31 @@ pub(super) enum Heard {
 
 impl Heard {
     fn read(status: u16, body: &[u8]) -> Self {
-        // A body that is not JSON is quoted as it came, below.
-        let value: Option<serde_json::Value> = serde_json::from_slice(body).ok();
-        let field = |key| value.as_ref()?.get(key)?.as_str().map(str::to_owned);
+        // A body that is not a JSON object is quoted as it came, below.
+        let object: Option<serde_json::Map<String, serde_json::Value>> =
+            serde_json::from_slice(body).ok();
+        let field = |key| object.as_ref()?.get(key)?.as_str().map(str::to_owned);
         let (outcome, error_type) = (field("outcome"), field("errorType"));
-        match (status, outcome.as_deref()) {
-            (200, Some("answered")) => Self::Answered,
-            (503, Some("busy")) => Self::Busy,
-            (400 | 401 | 408 | 413, _) if body.is_empty() => Self::Refused(status),
+        // Exactly `{"outcome":"<label>"}`, with no other key.
+        let only = |label: &str| {
+            object.as_ref().is_some_and(|o| o.len() == 1) && outcome.as_deref() == Some(label)
+        };
+        match status {
+            200 if only("answered") => Self::Answered,
+            503 if only("busy") => Self::Busy,
+            400 | 401 | 408 | 413 if body.is_empty() => Self::Refused(status),
             _ => {
-                let quoted = (outcome.is_none() && !body.is_empty())
+                // An object of `outcome` and `errorType` alone says all it holds; any other
+                // body is quoted.
+                let said = outcome.is_some()
+                    && object.as_ref().is_some_and(|o| {
+                        o.iter().all(|(key, value)| match key.as_str() {
+                            "outcome" => true,
+                            "errorType" => value.is_string(),
+                            _ => false,
+                        })
+                    });
+                let quoted = (!said && !body.is_empty())
                     .then(|| String::from_utf8_lossy(body).chars().take(QUOTED).collect());
                 Self::Other {
                     status,
@@ -122,7 +137,8 @@ fn body(text: &str, timestamp: u64) -> Vec<u8> {
         .into_bytes()
 }
 
-/// Sends one signed check to `url` and waits up to `limit` for how the turn ended.
+/// Sends one signed check to `url` and waits up to `limit` for how the turn ended. A redirect is
+/// an answer, not followed: the signed request goes to the URL the settings name and no other.
 pub(super) async fn ask(
     url: String,
     secret: Vec<u8>,
@@ -135,6 +151,7 @@ pub(super) async fn ask(
         let http = reqwest::Client::builder()
             .user_agent(concat!("cm/", env!("CARGO_PKG_VERSION")))
             .timeout(limit)
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let response = http
             .post(&url)
@@ -204,7 +221,7 @@ mod tests {
                 error_type: error.map(str::to_owned),
                 body: body.map(str::to_owned),
             };
-        let cases: [(u16, &str, Heard); 9] = [
+        let cases: [(u16, &str, Heard); 13] = [
             (200, r#"{"outcome":"answered"}"#, Heard::Answered),
             (503, r#"{"outcome":"busy"}"#, Heard::Busy),
             (401, "", Heard::Refused(401)),
@@ -224,6 +241,28 @@ mod tests {
                 r#"{"outcome":"declined"}"#,
                 other(200, Some("declined"), None, None),
             ),
+            // Only the exact success object passes.
+            (
+                200,
+                r#"{"outcome":"answered","errorType":"model"}"#,
+                other(200, Some("answered"), Some("model"), None),
+            ),
+            (
+                200,
+                r#"{"outcome":"answered","extra":1}"#,
+                other(
+                    200,
+                    Some("answered"),
+                    None,
+                    Some(r#"{"outcome":"answered","extra":1}"#),
+                ),
+            ),
+            (
+                503,
+                r#"{"outcome":"busy","errorType":"queue"}"#,
+                other(503, Some("busy"), Some("queue"), None),
+            ),
+            (307, "", other(307, None, None, None)),
             (200, "", other(200, None, None, None)),
             (500, "oops", other(500, None, None, Some("oops"))),
         ];

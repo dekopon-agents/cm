@@ -3,7 +3,8 @@
 //! request pinning the release, `update` it when `main` moved, and `merge` it at its head once
 //! its render check passed. cm only dispatches it and reads the forge back.
 //!
-//! After the merge, the live check, all within [`DEADLINE`]: the parent Argo app is Synced at
+//! After the merge, the live check, all within [`DEADLINE`] of the pull request's merge, the
+//! turn held no longer than what is left of it: the parent Argo app is Synced at
 //! the merge commit (refreshed once after a minute); the deployed app is Synced there, Healthy
 //! and its last operation ran on the new chart (an operation stuck on the old chart for two
 //! minutes is terminated once); every pod in its resource tree runs the pinned digest; the
@@ -24,13 +25,14 @@ use percent_encoding::utf8_percent_encode;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::JoinHandle;
 
 use super::turn::{self, Heard};
 use super::{Answer, Failed, Gh, GitRef, PART, Run, Runs, UNSEEN, now, post};
 use crate::id::Id;
 
-/// The live check, from the merge, and any wait for the pull request's render check.
+/// The live check, from the pull request's merge, and any wait for its render check.
 const DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// The parent app is refreshed once if it is not Synced at the merge commit by then.
 const REFRESH: Duration = Duration::from_secs(60);
@@ -144,6 +146,13 @@ impl Action {
             Self::Merge => "merge",
         }
     }
+
+    /// The action a run's name gives.
+    fn named(word: &str) -> Option<Self> {
+        [Self::Open, Self::Update, Self::Merge]
+            .into_iter()
+            .find(|action| action.as_str() == word)
+    }
 }
 
 impl fmt::Display for Action {
@@ -172,9 +181,8 @@ fn in_flight<'a>(runs: &'a [Run], branch: &str) -> Option<&'a Run> {
 /// The deploy of one release, kept until it ends.
 #[derive(Clone, Deserialize, Serialize)]
 struct Flight {
-    /// The release's core and chart tags.
+    /// The release's core tag.
     core: String,
-    chart: String,
     /// The chart version the deployed app must run on.
     chart_version: String,
     /// `sha256:<hex>`, the image the pods must run.
@@ -207,7 +215,7 @@ enum Stage {
 #[derive(Clone, Deserialize, Serialize)]
 struct Live {
     merge: String,
-    /// When the loop saw the merge.
+    /// When the pull request merged: the live check's [`DEADLINE`] runs from here.
     since: u64,
     /// The parent app's one refresh was made.
     refreshed: bool,
@@ -338,6 +346,11 @@ enum Step {
         action: Action,
         head: String,
     },
+    /// A run of the dispatch it would make was already made, and is followed instead.
+    Made {
+        action: Action,
+        run: u64,
+    },
     Running {
         action: Action,
         run: u64,
@@ -378,6 +391,9 @@ impl fmt::Display for Step {
                 f,
                 "made the {action} dispatch at {head}, and the forge does not show it yet"
             ),
+            Self::Made { action, run } => {
+                write!(f, "the {action} run {run} was already made; following it")
+            }
             Self::Running { action, run } => write!(f, "waiting for the {action} run {run}"),
             Self::Render { head } => write!(f, "waiting for the render check on {head}"),
             Self::Waiting { check, saw } => write!(f, "waiting at {check}: {saw}"),
@@ -535,11 +551,35 @@ impl Store {
     }
 }
 
-/// A file a setting names, its trailing newline trimmed.
+/// The bytes of a file a setting names, its trailing newline trimmed.
+fn key(file: &Path) -> Result<Vec<u8>, Problem> {
+    let mut bytes =
+        fs::read(file).map_err(|e| Problem::File(format!("{}: {e}", file.display())))?;
+    while bytes.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
+        bytes.pop();
+    }
+    Ok(bytes)
+}
+
+/// The text of a file a setting names, its trailing newline trimmed.
 fn secret(file: &Path) -> Result<String, Problem> {
-    fs::read_to_string(file)
-        .map(|text| text.trim_end_matches(['\n', '\r']).to_owned())
-        .map_err(|e| Problem::File(format!("{}: {e}", file.display())))
+    String::from_utf8(key(file)?).map_err(|e| Problem::File(format!("{}: {e}", file.display())))
+}
+
+/// When a pull request merged, in Unix seconds and never later than now. A time that does not
+/// read counts from now, and the log says so.
+fn merged_since(repo: &str, merged_at: &str) -> u64 {
+    let now = now();
+    match OffsetDateTime::parse(merged_at, &Rfc3339) {
+        Ok(at) => u64::try_from(at.unix_timestamp()).map_or(0, |at| at.min(now)),
+        Err(e) => {
+            tracing::info!(
+                "cm run: deploy: {repo}: the merge time {merged_at:?} does not read ({e}); \
+                 the live check's minutes run from now"
+            );
+            now
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -841,10 +881,12 @@ impl Argo {
             value.set_sensitive(true);
             headers.insert(name, value);
         }
+        // The token and headers go to `argo_url` alone: a redirect is an answer, not followed.
         let http = reqwest::Client::builder()
             .user_agent(concat!("cm/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
             .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Problem::Argo(e.to_string()))?;
         Ok(Self {
@@ -1006,13 +1048,13 @@ impl Deployer {
                     flight.stage = match action {
                         Action::Open | Action::Update => Stage::Pull { base, since: now() },
                         Action::Merge => {
+                            // The pull request merged at the head the merge was made with.
                             let pulls = gh.pulls(&flight.branch)?;
-                            let merged = pulls
-                                .iter()
-                                .filter(|p| p.merged_at.is_some())
-                                .max_by_key(|p| p.number)
-                                .and_then(|p| p.merge_commit_sha.clone());
-                            let Some(merge) = merged else {
+                            let merged =
+                                pulls.iter().filter(|p| p.head.sha == head).find_map(|p| {
+                                    Some((p.merge_commit_sha.clone()?, p.merged_at.as_deref()?))
+                                });
+                            let Some((merge, merged_at)) = merged else {
                                 let failure = Failure::Unmerged {
                                     branch: flight.branch.clone(),
                                 };
@@ -1020,7 +1062,7 @@ impl Deployer {
                             };
                             Stage::Live(Live {
                                 merge,
-                                since: now(),
+                                since: merged_since(&s.repository, merged_at),
                                 refreshed: false,
                                 stuck: None,
                                 terminated: false,
@@ -1139,9 +1181,9 @@ impl Deployer {
             );
             return store.end(release, &tag, line);
         }
-        let argo = Argo::new(s)?;
         let waited = now().saturating_sub(live.since);
-        let late = waited >= DEADLINE.as_secs();
+        let left = DEADLINE.saturating_sub(Duration::from_secs(waited));
+        let late = left.is_zero();
         let unmet = |store: &mut Store, check, saw| {
             if late {
                 store.fail(release, &tag, Failure::Live { check, saw })
@@ -1149,88 +1191,155 @@ impl Deployer {
                 Ok(Step::Waiting { check, saw })
             }
         };
-        let [parent_app, app_name] = &s.argo_apps;
-
-        let parent = argo.app(parent_app).await?;
-        if !parent.synced_at(&live.merge) {
-            if !live.refreshed && waited >= REFRESH.as_secs() {
-                live.refreshed = true;
-                flight.stage = Stage::Live(live);
-                store.keep(flight)?;
-                argo.refresh(parent_app).await?;
-                return Ok(Step::Refreshed(parent_app.clone()));
+        match Self::steps(s, gh, store, &mut flight, &mut live, waited, late).await {
+            Ok(()) => {}
+            Err(Unheld::Unmet { check, saw }) => return unmet(store, check, saw),
+            Err(Unheld::Failed { check, saw }) => {
+                return store.fail(release, &tag, Failure::Live { check, saw });
             }
-            return unmet(store, Check::Parent, parent.saw(parent_app));
+            Err(Unheld::Wrote(step)) => return Ok(step),
+            Err(Unheld::State(problem)) => return Err(problem),
         }
 
-        let app = argo.app(app_name).await?;
-        let stuck = app.stuck(&flight.chart_version).map(str::to_owned);
-        let since = stuck.as_ref().map(|_| live.stuck.unwrap_or_else(now));
-        if since != live.stuck {
-            live.stuck = since;
-            flight.stage = Stage::Live(live.clone());
-            store.keep(flight.clone())?;
-        }
-        if let (Some(chart), Some(since)) = (stuck, since)
-            && !live.terminated
-            && now().saturating_sub(since) >= STUCK.as_secs()
-        {
-            live.terminated = true;
-            flight.stage = Stage::Live(live);
-            store.keep(flight)?;
-            argo.terminate(app_name).await?;
-            return Ok(Step::Terminated {
-                app: app_name.clone(),
-                chart,
-            });
-        }
-        if !(app.synced_at(&live.merge) && app.healthy() && app.ran(&flight.chart_version)) {
-            return unmet(store, Check::App, app.saw(app_name));
-        }
-
-        let tree = argo.tree(app_name).await?;
-        if let Some(saw) = tree.unpinned(app_name, &flight.digest) {
-            return unmet(store, Check::Pods, saw);
-        }
-
-        let probe = &s.probe_workflow;
-        match gh.push_run(probe, &live.merge)? {
-            None => {
-                let saw = format!("no push run of {probe} for {}", live.merge);
-                return unmet(store, Check::Probe, saw);
-            }
-            Some(run) => match run.ended() {
-                None => {
-                    let saw = format!("the probe run {} is {}", run.id, run.status);
-                    return unmet(store, Check::Probe, saw);
-                }
-                Some("success") => {}
-                Some(conclusion) => {
-                    let saw = format!("the probe run {} ended {conclusion}", run.id);
-                    let failure = Failure::Live {
-                        check: Check::Probe,
-                        saw,
-                    };
-                    return store.fail(release, &tag, failure);
-                }
-            },
-        }
-
-        let key = secret(&s.check_secret_file)?;
+        // Steps 1 to 4 hold: the one turn, held no longer than the minutes left.
+        let key = if late {
+            Err(format!(
+                "not sent: the {} minutes from the merge ran out before steps 1 to 4 held",
+                DEADLINE.as_secs() / 60
+            ))
+        } else {
+            key(&s.check_secret_file).map_err(|problem| problem.to_string())
+        };
+        let key = match key {
+            Ok(key) => key,
+            Err(saw) => return unmet(store, Check::Turn, saw),
+        };
         let sent = now();
         live.sent = Some(sent);
         flight.stage = Stage::Live(live);
         store.keep(flight)?;
         let handle = tokio::spawn(turn::ask(
             s.check_url.clone(),
-            key.into_bytes(),
+            key,
             s.check_text.clone(),
             sent,
-            turn::LIMIT,
+            left.min(turn::LIMIT),
         ));
         self.turn = Some((tag, handle));
         Ok(Step::Sent)
     }
+
+    /// Steps 1 to 4, read again each pass. Stops at the first that does not hold, with what it
+    /// showed or why it could not be read, or at the pass's one write: the parent's refresh or
+    /// the stuck operation's terminate, neither made once the minutes ran out.
+    async fn steps(
+        s: &Settings,
+        gh: &Gh<'_>,
+        store: &mut Store,
+        flight: &mut Flight,
+        live: &mut Live,
+        waited: u64,
+        late: bool,
+    ) -> Result<(), Unheld> {
+        let [parent_app, app_name] = &s.argo_apps;
+        let argo = Argo::new(s).map_err(at(Check::Parent))?;
+
+        let parent = argo.app(parent_app).await.map_err(at(Check::Parent))?;
+        if !parent.synced_at(&live.merge) {
+            if !late && !live.refreshed && waited >= REFRESH.as_secs() {
+                live.refreshed = true;
+                keep(store, flight, live)?;
+                argo.refresh(parent_app)
+                    .await
+                    .map_err(|e| at(Check::Parent)(format!("the refresh failed: {e}")))?;
+                return Err(Unheld::Wrote(Step::Refreshed(parent_app.clone())));
+            }
+            return Err(at(Check::Parent)(parent.saw(parent_app)));
+        }
+
+        let app = argo.app(app_name).await.map_err(at(Check::App))?;
+        let stuck = app.stuck(&flight.chart_version).map(str::to_owned);
+        let since = stuck.as_ref().map(|_| live.stuck.unwrap_or_else(now));
+        if since != live.stuck {
+            live.stuck = since;
+            keep(store, flight, live)?;
+        }
+        if let (Some(chart), Some(since)) = (stuck, since)
+            && !late
+            && !live.terminated
+            && now().saturating_sub(since) >= STUCK.as_secs()
+        {
+            live.terminated = true;
+            keep(store, flight, live)?;
+            argo.terminate(app_name)
+                .await
+                .map_err(|e| at(Check::App)(format!("the terminate failed: {e}")))?;
+            return Err(Unheld::Wrote(Step::Terminated {
+                app: app_name.clone(),
+                chart,
+            }));
+        }
+        if !(app.synced_at(&live.merge) && app.healthy() && app.ran(&flight.chart_version)) {
+            return Err(at(Check::App)(app.saw(app_name)));
+        }
+
+        let tree = argo.tree(app_name).await.map_err(at(Check::Pods))?;
+        if let Some(saw) = tree.unpinned(app_name, &flight.digest) {
+            return Err(at(Check::Pods)(saw));
+        }
+
+        let probe = &s.probe_workflow;
+        let run = gh
+            .push_run(probe, &live.merge)
+            .map_err(|e| at(Check::Probe)(format!("reading {probe}: {e}")))?;
+        let Some(run) = run else {
+            return Err(at(Check::Probe)(format!(
+                "no push run of {probe} for {}",
+                live.merge
+            )));
+        };
+        match run.ended() {
+            None => Err(at(Check::Probe)(format!(
+                "the probe run {} is {}",
+                run.id, run.status
+            ))),
+            Some("success") => Ok(()),
+            Some(conclusion) => Err(Unheld::Failed {
+                check: Check::Probe,
+                saw: format!("the probe run {} ended {conclusion}", run.id),
+            }),
+        }
+    }
+}
+
+/// Why steps 1 to 4 do not all hold this pass, or the write the pass made instead.
+enum Unheld {
+    /// A step does not hold yet, or could not be read: waited for until the minutes run out.
+    Unmet {
+        check: Check,
+        saw: String,
+    },
+    /// A step that ended without holding.
+    Failed {
+        check: Check,
+        saw: String,
+    },
+    Wrote(Step),
+    State(Problem),
+}
+
+/// A step not holding, with what it showed or why it could not be read.
+fn at<E: fmt::Display>(check: Check) -> impl FnOnce(E) -> Unheld {
+    move |saw| Unheld::Unmet {
+        check,
+        saw: saw.to_string(),
+    }
+}
+
+/// Keeps the live check as it stands, before a write.
+fn keep(store: &mut Store, flight: &mut Flight, live: &Live) -> Result<(), Unheld> {
+    flight.stage = Stage::Live(live.clone());
+    store.keep(flight.clone()).map_err(Unheld::State)
 }
 
 /// Starts the deploy of the release `core` and `chart`: reads the image's digest, then
@@ -1266,7 +1375,6 @@ fn start(
     let head = gh.main()?;
     let flight = Flight {
         core: core.to_owned(),
-        chart: chart.to_owned(),
         chart_version: pins.chart.to_owned(),
         digest: digest.clone(),
         branch: pins.fill(&s.branch),
@@ -1304,11 +1412,41 @@ fn dispatch(
     base: String,
 ) -> Result<Step, Problem> {
     let runs = gh.runs(&s.workflow)?;
-    if let Some(run) = in_flight(&runs, &flight.branch) {
-        return Ok(Step::InFlight {
-            run: run.id,
-            branch: flight.branch,
-        });
+    // A run already made for this dispatch, else any run queued or running for the branch, is
+    // followed instead: its stage is kept, and the next pass reads it.
+    let wanted = (flight.branch.as_str(), action.as_str(), head.as_str());
+    let made = runs
+        .iter()
+        .filter(|run| titled(run) == Some(wanted))
+        .max_by_key(|run| run.id);
+    if let Some(run) = made.or_else(|| in_flight(&runs, &flight.branch)) {
+        let step = match run.ended() {
+            None => Step::InFlight {
+                run: run.id,
+                branch: flight.branch.clone(),
+            },
+            Some(_) => Step::Made {
+                action,
+                run: run.id,
+            },
+        };
+        let named = titled(run).and_then(|(_, word, at)| Some((Action::named(word)?, at)));
+        // A run whose name gives no action is waited for, and nothing kept.
+        if let Some((action, at)) = named {
+            let base = if action == Action::Open {
+                at.to_owned()
+            } else {
+                base
+            };
+            flight.stage = Stage::Run {
+                action,
+                head: at.to_owned(),
+                base,
+                at: now(),
+            };
+            store.keep(flight)?;
+        }
+        return Ok(step);
     }
     let before = store.kept.flight.clone();
     flight.stage = Stage::Run {
