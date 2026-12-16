@@ -148,15 +148,8 @@ impl ClaimFile {
                     scratch: true,
                 })
             }
-            // A check gate is judged by a script, and its worker comes with a later cm. Refusing
-            // here stops the claim before a worktree is laid out or a model is started.
-            (CardKind::Check, _) => Err(Error::BadReply {
-                operation: "claim",
-                why: format!(
-                    "cm {} has no worker for a check card; a script check needs a later cm",
-                    env!("CARGO_PKG_VERSION")
-                ),
-            }),
+            // The claim's intake refuses a check card before this is reached.
+            (CardKind::Check, _) => Err(no_check_worker()),
             (CardKind::Review | CardKind::Ship, _) => {
                 let text = match self
                     .judges
@@ -172,6 +165,18 @@ impl ClaimFile {
                 })
             }
         }
+    }
+}
+
+/// A check gate is judged by a script, and its worker comes with a later cm: this one refuses
+/// a check card's claim as soon as the reply names one.
+pub(crate) fn no_check_worker() -> Error {
+    Error::BadReply {
+        operation: "claim",
+        why: format!(
+            "cm {} has no worker for a check card; a script check needs a later cm",
+            env!("CARGO_PKG_VERSION")
+        ),
     }
 }
 
