@@ -2,7 +2,9 @@
 //! steps, on the generated client.
 
 mod first;
+mod neighbours;
 pub use first::first;
+pub use neighbours::Neighbour;
 
 use std::path::Path;
 
@@ -131,19 +133,60 @@ pub async fn register_idea(ctx: &Ctx, idea: Id, file: &Path, at: &str) -> Result
     ctx.answer(&call!(plan, register_idea, idea.as_str(), &body)?)
 }
 
+/// A card's registration: first the cards beside it it could fold into, and with any, a
+/// stop unless `alone` says why it goes alone; then its file pushed, or read at `at`; then
+/// the card created.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
     lane: &Id,
     file: &Path,
     at: Option<&str>,
+    alone: Option<String>,
 ) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
-    // The client first: without a plan token, nothing is pushed.
+    // The clients first: without a plan or a read token, nothing is pushed.
     let plan = with(epoch, "plan")?;
-    let file = match at {
-        Some(at) => git::registered(file, at)?,
-        None => git::publish(file)?,
+    let read = with(epoch, "read")?;
+    // Read once: the bytes checked here are the bytes pushed.
+    let source = match at {
+        Some(at) => Source::Registered(git::registered(file, at)?),
+        None => {
+            let draft = git::Draft::read(file)?;
+            // Fetched now, so the files the neighbours pin can be read.
+            git::main_tip(draft.root())?;
+            Source::Draft(draft)
+        }
+    };
+    let (root, path, text) = match &source {
+        Source::Registered(body) => (git::locate(file)?.0, body.path.clone(), body.text.as_str()),
+        Source::Draft(draft) => (
+            draft.root().to_path_buf(),
+            draft.path().to_owned(),
+            draft.text(),
+        ),
+    };
+    let beside = neighbours::neighbours(epoch, &read, &card, lane, &root, &path, text).await?;
+    let note = match (beside.is_empty(), alone) {
+        (true, _) => None,
+        (false, None) => {
+            return Err(Error::Neighbours {
+                card,
+                lane: lane.clone(),
+                beside,
+            });
+        }
+        (false, Some(why)) => {
+            let cards: Vec<&str> = beside.iter().map(|n| n.card.as_str()).collect();
+            Some(format!(
+                "Registered alone beside {}:\n{why}",
+                cards.join(", ")
+            ))
+        }
+    };
+    let file = match source {
+        Source::Registered(body) => body,
+        Source::Draft(draft) => git::publish(&draft, note.as_deref())?,
     };
     let body = types::CardBody {
         file,
@@ -155,7 +198,25 @@ pub async fn create_card(
         epoch.as_str(),
         card.as_str(),
         &body
-    )?)
+    )?)?;
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    Ok(())
+}
+
+/// Where a new card's file comes from: a commit main holds (`--at`), or the checkout.
+enum Source {
+    Registered(types::FileBody),
+    Draft(git::Draft),
+}
+
+/// `--alone`'s why: refused when blank.
+pub fn why(text: &str) -> Result<String, String> {
+    match text.trim().is_empty() {
+        true => Err("say why the card goes alone".to_owned()),
+        false => Ok(text.to_owned()),
+    }
 }
 
 pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error> {

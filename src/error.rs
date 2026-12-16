@@ -64,6 +64,13 @@ pub enum Error {
     },
     /// What the command was given does not hold.
     Input(String),
+    /// `card create` found planned cards beside the new one that it could fold into, and
+    /// was not told to register it alone: nothing was pushed or registered.
+    Neighbours {
+        card: Id,
+        lane: Id,
+        beside: Vec<crate::plan::Neighbour>,
+    },
     /// `card first` was given a card that is not a waiting work card.
     Unmovable {
         card: String,
@@ -173,6 +180,7 @@ impl Error {
             | Self::Tool { .. }
             | Self::Io { .. }
             | Self::Input(_)
+            | Self::Neighbours { .. }
             | Self::Unmovable { .. }
             | Self::MissingEpoch
             | Self::EpochEnvironment(_)
@@ -232,6 +240,19 @@ impl fmt::Display for Error {
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
             Self::Input(why) => f.write_str(why),
+            Self::Neighbours { card, lane, beside } => {
+                writeln!(
+                    f,
+                    "{card} was not registered, and nothing was pushed: these planned cards on {lane}, in the same repository, could take it"
+                )?;
+                for neighbour in beside {
+                    writeln!(f, "  {neighbour}")?;
+                }
+                write!(
+                    f,
+                    "Two ways on:\n  1. Fold: write one file that declares the parts, its body opening with `A declared combo of <N> parts.`, each part with its own outcome and acceptance; cancel each folded card with `cm card cancel --card <id> --dependents keep --reason \"folded into <new id>\"`; register the combo.\n  2. Register this card alone: run the same command with --alone \"<why>\"."
+                )
+            }
             Self::Unmovable { card, why } => match why {
                 Unmovable::MadeByCm(kind) => write!(
                     f,
