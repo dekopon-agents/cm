@@ -1314,3 +1314,63 @@ fn tags_at_a_newer_previews_commit_fail_a_publish_the_loop_sent() {
     assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
     assert_eq!(told(&api), vec![failed]);
 }
+
+#[test]
+fn a_newer_preview_of_the_same_source_does_not_end_a_publish_the_loop_sent() {
+    // The newer preview was cancelled, or still runs.
+    for ended in [Some("cancelled"), None] {
+        let rig = Rig::new();
+        let (forge, source, commit) = previewed(&rig);
+        let api = serve(&rig, vec![]);
+        publish_sent(&rig, &api, &forge, &source);
+
+        // While 802 runs and no loop does, a second preview of the same version and source
+        // starts, and main moves one card merge ahead.
+        forge.runs(&[
+            preview_run(801, &source, Some("success")),
+            publish_run(802, &source, None),
+            preview_run(803, &source, ended),
+        ]);
+        artifact(&forge, 803, "1.4.1", &source, &sha(31));
+        let head = sha(21);
+        let mut nodes = line(&[(head.clone(), "card/demo/y")], &source);
+        nodes.extend(line(&[(source.clone(), "card/demo/z")], &sha(19)));
+        nodes.extend(line(&merges(14, &SIX[..5]), &sha(10)));
+        forge.history("", &sha(9), nodes, None);
+        let log = passes(&rig, &api, 2);
+        has_line(&log, "waiting for the publish run 802 of 0.123.0");
+        assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
+        assert_eq!(told(&api), Vec::<String>::new());
+
+        // 802 succeeds with both tags at the commit sent: released, from 801's artifact.
+        forge.runs(&[
+            preview_run(801, &source, Some("success")),
+            publish_run(802, &source, Some("success")),
+            preview_run(803, &source, ended),
+        ]);
+        forge.tags(
+            "v",
+            &[("v0.122.0", &sha(10)), ("v0.123.0", commit.as_str())],
+        );
+        forge.tags(
+            "chart-",
+            &[("chart-1.4.0", &sha(10)), ("chart-1.4.1", commit.as_str())],
+        );
+        forge.tag_runs("v0.123.0", &[run(900, "Build", Some("success"), 1)]);
+        forge.tag_runs("chart-1.4.1", &[]);
+        forge.jobs(
+            900,
+            &[
+                ("attest", Some("success")),
+                ("publish-image", Some("success")),
+            ],
+        );
+        let log = passes(&rig, &api, 2);
+        has_line(
+            &log,
+            &format!("{REPO}: released v0.123.0 and chart-1.4.1 from {source}"),
+        );
+        assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
+        assert_eq!(told(&api).len(), 1);
+    }
+}

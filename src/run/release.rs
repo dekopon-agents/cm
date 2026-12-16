@@ -274,15 +274,17 @@ impl<'a> Attempt<'a> {
             .iter()
             .filter(|n| previewed(n))
             .max_by_key(|n| n.run.id)?;
-        Self::of(named, newest.version, newest.source)
+        Self::of(named, newest.version, newest.source, None)
     }
 
-    /// The try at `version` from `source`, once a preview of it is listed.
-    fn of(named: &[Named<'a>], version: Version, source: &str) -> Option<Self> {
+    /// The try at `version` from `source`, once a preview of it is listed: preview run `bound`
+    /// when given, else the newest.
+    fn of(named: &[Named<'a>], version: Version, source: &str, bound: Option<u64>) -> Option<Self> {
         let last = |kind| {
             named
                 .iter()
                 .filter(|n| n.kind == kind && n.of(version, source))
+                .filter(|n| kind == Kind::Publish || bound.is_none_or(|id| n.run.id == id))
                 .max_by_key(|n| n.run.id)
         };
         let preview = last(Kind::Preview)?;
@@ -1093,12 +1095,20 @@ struct Flight {
     /// The chart version the loop's preview dispatch asked for, or its publish dispatch sent;
     /// none for a preview it adopted and has dispatched no publish of.
     chart: Option<Version>,
-    /// The commit the loop's publish dispatch sent; none before it dispatches one.
+    /// What the loop's publish dispatch sent; none before it dispatches one.
     #[serde(default)]
-    commit: Option<String>,
+    sent: Option<Sent>,
     /// Each run for the tags that a re-run was seen to take, at the attempt its own read showed.
     #[serde(default)]
     attempts: BTreeMap<u64, u32>,
+}
+
+/// What the loop's publish dispatch sent, and the preview run whose artifact named it. That
+/// preview stands for the attempt until it ends: a newer one does not replace it.
+#[derive(Deserialize, Serialize)]
+struct Sent {
+    commit: String,
+    preview: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1196,7 +1206,7 @@ impl Store {
                 version,
                 source: source.to_owned(),
                 chart: None,
-                commit: None,
+                sent: None,
                 attempts: BTreeMap::new(),
             }),
         };
@@ -1344,10 +1354,11 @@ impl Releaser {
                     version: f.version,
                     source: f.source.clone(),
                 };
-                match Attempt::of(&named, f.version, &f.source) {
+                let bound = f.sent.as_ref().map(|sent| sent.preview);
+                match Attempt::of(&named, f.version, &f.source, bound) {
                     // A publish the loop dispatched and the runs no longer list is waited for,
                     // not dispatched again.
-                    Some(attempt) if f.commit.is_some() && attempt.publish.is_none() => {
+                    Some(attempt) if f.sent.is_some() && attempt.publish.is_none() => {
                         return Ok(missing(Kind::Publish));
                     }
                     Some(attempt) => Some(attempt),
@@ -1411,7 +1422,7 @@ impl Releaser {
             version: next,
             source: merges.head.clone(),
             chart: Some(chart_next),
-            commit: None,
+            sent: None,
             attempts: BTreeMap::new(),
         };
         if let Some(failure) =
@@ -1536,12 +1547,16 @@ impl Releaser {
                 at: now(),
             };
             // Saved with the pending dispatch, for a preview the loop adopted too: the attempt
-            // stands until it ends, and the tags must be at this commit.
+            // stands until it ends, read through this preview, and the tags must be at this
+            // commit.
             let flight = Flight {
                 version,
                 source: attempt.source.to_owned(),
                 chart: Some(chart_version),
-                commit: Some(read.commit.clone()),
+                sent: Some(Sent {
+                    commit: read.commit.clone(),
+                    preview: preview.id,
+                }),
                 attempts: BTreeMap::new(),
             };
             if let Some(failure) =
@@ -1582,7 +1597,8 @@ impl Releaser {
         // The commit the loop's publish dispatch sent, if it made one; else the preview's.
         let at = match store
             .flight(version, attempt.source)
-            .and_then(|f| f.commit.clone())
+            .and_then(|f| f.sent.as_ref())
+            .map(|sent| sent.commit.clone())
         {
             Some(sent) => Wanted::Sent(sent),
             None => Wanted::Preview(read.commit),

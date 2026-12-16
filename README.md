@@ -354,7 +354,9 @@ attempt in flight until it ends: a newer preview, dispatched by hand or not, doe
 it, and a listing without its preview, or without the publish the loop dispatched, makes the
 pass wait. It keeps the chart version its preview dispatch asked for, which the artifact must
 name, a publish already listed included. Its publish dispatch, of a preview it adopted too,
-keeps the chart version and commit it sends, and both tags must then peel to that commit. It
+keeps the chart version and commit it sends and the preview run that named them: from then on
+that preview stands for the attempt, a newer one of the same version and source included, and
+both tags must peel to that commit. It
 keeps the attempt a re-run was seen to reach: runs for the tags listed at an older attempt make
 the pass wait. A write with no clear
 answer that the forge still does not show after 30 minutes fails the attempt. A finished or
