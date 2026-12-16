@@ -1,0 +1,466 @@
+//! `cm connector` against the stand-in: a connector's secret goes into a 0600 file, is
+//! never printed, is never written over, and is deleted once the API revokes it.
+
+#![allow(clippy::disallowed_methods)]
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use common::*;
+use serde_json::json;
+
+const SECRET: &str = "cmc_q8Zr3VnK0aTfYw1sLbE7uXhJ5dPgM2cR9oIeN4tA6yQ";
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// Whether `text` holds the secret or any eight characters of it in a row.
+fn leaks(text: &str) -> bool {
+    let secret = SECRET.as_bytes();
+    secret
+        .windows(8)
+        .any(|part| text.contains(std::str::from_utf8(part).unwrap()))
+}
+
+/// Answers a make as the API does: the connector, its secret and the `ends` it was sent.
+fn made(req: &Request) -> (u16, String) {
+    let name = req.path.rsplit('/').next().unwrap().to_owned();
+    let ends = req.json()["ends"].as_u64().unwrap();
+    let body = json!({"connector": name, "secret": SECRET, "made": 1_000, "ends": ends});
+    (200, body.to_string())
+}
+
+#[test]
+fn add_writes_the_secret_into_a_private_file_and_prints_no_part_of_it() {
+    for json in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path();
+        token(tokens, "demo", "admin", None);
+        let api = StandIn::start(|req, _| made(req));
+        let mut args = vec!["--epoch", "demo"];
+        if json {
+            args.push("--json");
+        }
+        args.extend(["connector", "add", "chat-a", "--for", "30d"]);
+        let before = now();
+        let out = cm(&api.url, tokens, &args);
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{stdout}{stderr}");
+        assert!(!leaks(&stdout), "stdout holds the secret: {stdout}");
+        assert!(!leaks(&stderr), "stderr holds the secret: {stderr}");
+
+        let requests = api.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(requests[0].path, "/v1/connectors/chat-a");
+        assert!(
+            requests[0]
+                .header("authorization")
+                .is_some_and(|h| h.starts_with("Bearer "))
+        );
+        let ends = requests[0].json()["ends"].as_u64().unwrap();
+        assert!((before + 30 * 86_400..=now() + 30 * 86_400).contains(&ends));
+
+        let folder = tokens.join("connectors");
+        let file = folder.join("chat-a.secret");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SECRET);
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(&folder), 0o700);
+        let files: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(files, ["chat-a.secret"]);
+
+        let shown = file.to_str().unwrap();
+        if json {
+            let answer: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(
+                answer,
+                json!({"connector": "chat-a", "made": 1_000, "ends": ends, "file": shown})
+            );
+        } else {
+            assert!(stdout.contains(shown), "{stdout}");
+            assert!(stdout.contains("chat-a"), "{stdout}");
+            assert!(stdout.contains(&ends.to_string()), "{stdout}");
+        }
+    }
+}
+
+#[test]
+fn add_with_the_file_already_there_is_refused_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    token(tokens, "demo", "admin", None);
+    let file = tokens.join("connectors/chat-a.secret");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "an earlier secret").unwrap();
+    let api = StandIn::start(|req, _| made(req));
+    let out = cm(
+        &api.url,
+        tokens,
+        &[
+            "--epoch",
+            "demo",
+            "connector",
+            "add",
+            "chat-a",
+            "--for",
+            "30d",
+        ],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(!out.status.success(), "{stdout}");
+    assert!(stderr.contains("chat-a.secret already exists"), "{stderr}");
+    assert!(api.requests().is_empty());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "an earlier secret");
+}
+
+#[test]
+fn add_the_api_refuses_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    token(tokens, "demo", "admin", None);
+    let api = StandIn::start(|_, _| {
+        (
+            409,
+            problem(
+                "connector_exists",
+                "a connector of that name was made before",
+            ),
+        )
+    });
+    let out = cm(
+        &api.url,
+        tokens,
+        &[
+            "--epoch",
+            "demo",
+            "connector",
+            "add",
+            "chat-a",
+            "--for",
+            "30d",
+        ],
+    );
+    let (_, stderr) = text(&out);
+    assert!(!out.status.success());
+    assert!(stderr.contains("connector_exists"), "{stderr}");
+    assert_eq!(api.requests().len(), 1);
+    let folder = tokens.join("connectors");
+    let left: Vec<_> = std::fs::read_dir(&folder)
+        .map(|entries| entries.map(|e| e.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+fn revoked(name: &str) -> serde_json::Value {
+    json!({"connector": name, "made": 1_000, "ends": 9_000_000_000u64,
+        "revoked": {"at": 2_000, "by": "admin", "reason": "rotated"}})
+}
+
+#[test]
+fn revoke_revokes_the_connector_then_deletes_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    token(tokens, "demo", "admin", None);
+    let file = tokens.join("connectors/chat-a.secret");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, SECRET).unwrap();
+    let api = StandIn::start(|_, _| (200, revoked("chat-a").to_string()));
+    let out = cm(
+        &api.url,
+        tokens,
+        &[
+            "--epoch",
+            "demo",
+            "connector",
+            "revoke",
+            "chat-a",
+            "--reason",
+            "rotated",
+        ],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let requests = api.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/v1/connectors/chat-a/revoke");
+    assert_eq!(requests[0].json(), json!({"reason": "rotated"}));
+    assert!(!file.exists());
+    assert!(
+        stdout.contains(&format!("deleted {}", file.display())),
+        "{stdout}"
+    );
+
+    // Again, with no file left: revoked as it stands, and it says no file was there.
+    let out = cm(
+        &api.url,
+        tokens,
+        &[
+            "--epoch",
+            "demo",
+            "--json",
+            "connector",
+            "revoke",
+            "chat-a",
+            "--reason",
+            "rotated",
+        ],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let answer: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(answer["deleted"], json!(null));
+    assert_eq!(answer["connector"], revoked("chat-a"));
+}
+
+/// A token folder with an admin token for `demo` and `chat-a`'s secret on file.
+fn with_secret_on_file(tokens: &Path) -> std::path::PathBuf {
+    token(tokens, "demo", "admin", None);
+    let file = tokens.join("connectors/chat-a.secret");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, SECRET).unwrap();
+    file
+}
+
+const REVOKE: [&str; 7] = [
+    "--epoch",
+    "demo",
+    "connector",
+    "revoke",
+    "chat-a",
+    "--reason",
+    "rotated",
+];
+
+#[test]
+fn a_refused_revoke_keeps_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    let file = with_secret_on_file(tokens);
+    let api = StandIn::start(|_, _| {
+        (
+            404,
+            problem("no_such_connector", "no connector of that name"),
+        )
+    });
+    let out = cm(&api.url, tokens, &REVOKE);
+    let (_, stderr) = text(&out);
+    assert!(!out.status.success());
+    assert!(stderr.contains("no_such_connector"), "{stderr}");
+    let requests = api.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/connectors/chat-a/revoke");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), SECRET);
+}
+
+#[test]
+fn a_revoke_answered_without_this_connectors_revocation_keeps_the_file() {
+    let standing = json!({"connector": "chat-a", "made": 1_000, "ends": 9_000_000_000u64});
+    for answer in [standing, revoked("chat-b")] {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path();
+        let file = with_secret_on_file(tokens);
+        let body = answer.to_string();
+        let api = StandIn::start(move |_, _| (200, body.clone()));
+        let out = cm(&api.url, tokens, &REVOKE);
+        let (stdout, stderr) = text(&out);
+        assert!(!out.status.success(), "{answer}: {stdout}");
+        assert!(stderr.contains("the secret file is kept"), "{stderr}");
+        assert_eq!(api.requests().len(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SECRET, "{answer}");
+    }
+}
+
+#[test]
+fn revoke_deletes_the_file_by_the_spelling_the_api_answers_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    let file = with_secret_on_file(tokens);
+    let api = StandIn::start(|_, _| (200, revoked("chat-a").to_string()));
+    let out = cm(
+        &api.url,
+        tokens,
+        &[
+            "--epoch",
+            "demo",
+            "connector",
+            "revoke",
+            "Chat-A",
+            "--reason",
+            "rotated",
+        ],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(!file.exists());
+    assert!(
+        stdout.contains(&format!("deleted {}", file.display())),
+        "{stdout}"
+    );
+}
+
+const ADD: [&str; 7] = [
+    "--epoch",
+    "demo",
+    "connector",
+    "add",
+    "chat-a",
+    "--for",
+    "30d",
+];
+
+#[test]
+fn add_makes_an_existing_folder_private_before_it_asks() {
+    for before in [0o755, 0o500] {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path();
+        token(tokens, "demo", "admin", None);
+        let folder = tokens.join("connectors");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(before)).unwrap();
+        let api = StandIn::start(|req, _| made(req));
+        let out = cm(&api.url, tokens, &ADD);
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{before:o}: {stdout}{stderr}");
+        assert_eq!(mode(&folder), 0o700, "{before:o}");
+        let file = folder.join("chat-a.secret");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SECRET);
+        assert_eq!(mode(&file), 0o600);
+    }
+}
+
+#[test]
+fn add_where_no_file_can_be_made_is_refused_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    token(tokens, "demo", "admin", None);
+    // A file where the folder goes: nothing can be made in it.
+    std::fs::write(tokens.join("connectors"), "").unwrap();
+    let api = StandIn::start(|req, _| made(req));
+    let out = cm(&api.url, tokens, &ADD);
+    assert!(!out.status.success());
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn add_refuses_a_lifetime_of_none_or_less_before_any_request() {
+    for by in ["--for=-1h", "--for=0d"] {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path();
+        token(tokens, "demo", "admin", None);
+        let api = StandIn::start(|req, _| made(req));
+        let out = cm(
+            &api.url,
+            tokens,
+            &["--epoch", "demo", "connector", "add", "chat-a", by],
+        );
+        let (_, stderr) = text(&out);
+        assert!(!out.status.success(), "{by}");
+        assert!(
+            stderr.contains("not a length of time after now"),
+            "{stderr}"
+        );
+        assert!(api.requests().is_empty(), "{by}");
+    }
+}
+
+#[test]
+fn list_shows_a_revoked_connector_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    token(tokens, "demo", "admin", None);
+    let answer = json!({"connectors": [
+        {"connector": "chat-b", "made": 1_000, "ends": 5_000},
+        revoked("chat-a"),
+    ]});
+    let body = answer.to_string();
+    let api = StandIn::start(move |_, _| (200, body.clone()));
+    let out = cm(&api.url, tokens, &["--epoch", "demo", "connector", "list"]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let requests = api.requests();
+    assert_eq!(
+        (requests[0].method.as_str(), requests[0].path.as_str()),
+        ("GET", "/v1/connectors")
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "chat-b made 1000 ends 5000 standing",
+            "chat-a made 1000 ends 9000000000 revoked at 2000 by admin: rotated",
+        ]
+    );
+    let out = cm(
+        &api.url,
+        tokens,
+        &["--epoch", "demo", "--json", "connector", "list"],
+    );
+    let shown: serde_json::Value = serde_json::from_str(&text(&out).0).unwrap();
+    assert_eq!(shown, answer);
+}
+
+/// Every file under `dir`, by its path from `dir`, with its mode and bytes.
+fn snapshot(dir: &Path) -> Vec<(String, u32, Vec<u8>)> {
+    let mut all = vec![(String::new(), mode(dir), Vec::new())];
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            for (inner, mode, bytes) in snapshot(&path) {
+                all.push((format!("{name}/{inner}"), mode, bytes));
+            }
+        } else {
+            all.push((name, mode(&path), std::fs::read(&path).unwrap()));
+        }
+    }
+    all
+}
+
+#[test]
+fn renew_leaves_the_connectors_folder_byte_for_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path();
+    token(tokens, "demo", "read", None);
+    let key = tokens.join("signing.pem");
+    let k = key.to_str().unwrap();
+    let folder = tokens.join("connectors");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (name, text) in [("chat-a.secret", SECRET), ("chat-b.secret", "cmc_other")] {
+        std::fs::write(folder.join(name), text).unwrap();
+        std::fs::set_permissions(folder.join(name), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let before = snapshot(&folder);
+    let read = tokens.join("demo/read.jwt");
+    let read_before = std::fs::read(&read).unwrap();
+    let out = cm(
+        "http://127.0.0.1:1",
+        tokens,
+        &[
+            "--epoch", "demo", "token", "renew", "--key", k, "--within", "6h",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_ne!(std::fs::read(&read).unwrap(), read_before, "renew ran");
+    assert_eq!(snapshot(&folder), before);
+}

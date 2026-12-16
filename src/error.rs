@@ -64,6 +64,22 @@ pub enum Error {
     },
     /// What the command was given does not hold.
     Input(String),
+    /// `connector add` found a file where it would write the secret: nothing was sent.
+    SecretExists(PathBuf),
+    /// The API made the connector and handed its secret back, and the secret is not at
+    /// `path`: in the file `aside` names, or nowhere.
+    SecretNotKept {
+        connector: String,
+        path: PathBuf,
+        aside: Option<PathBuf>,
+        why: std::io::Error,
+    },
+    /// The API revoked the connector, and its secret file is still there.
+    SecretNotDeleted {
+        connector: String,
+        path: PathBuf,
+        why: std::io::Error,
+    },
     /// `card create` found planned cards beside the new one that it could fold into, and
     /// was not told to register it alone: nothing was pushed or registered.
     Neighbours {
@@ -187,6 +203,9 @@ impl Error {
             | Self::Tool { .. }
             | Self::Io { .. }
             | Self::Input(_)
+            | Self::SecretExists(_)
+            | Self::SecretNotKept { .. }
+            | Self::SecretNotDeleted { .. }
             | Self::Neighbours { .. }
             | Self::Unmovable { .. }
             | Self::MissingEpoch
@@ -249,6 +268,41 @@ impl fmt::Display for Error {
             Self::Tool { command, why } => write!(f, "{command}: {why}"),
             Self::Io { path, why } => write!(f, "{path}: {why}"),
             Self::Input(why) => f.write_str(why),
+            Self::SecretExists(path) => write!(
+                f,
+                "{} already exists, and a connector's secret is never written over: nothing was sent. Revoke that connector, or move the file, first",
+                path.display()
+            ),
+            Self::SecretNotKept {
+                connector,
+                path,
+                aside: Some(aside),
+                why,
+            } => write!(
+                f,
+                "connector {connector} was made and its secret is in {}, which could not be linked to {}: {why}. Move it there by hand",
+                aside.display(),
+                path.display()
+            ),
+            Self::SecretNotKept {
+                connector,
+                path,
+                aside: None,
+                why,
+            } => write!(
+                f,
+                "connector {connector} was made, and its secret could not be written beside {}: {why}. No copy is kept: revoke it with `cm connector revoke {connector} --reason <why>` and add one under another name",
+                path.display()
+            ),
+            Self::SecretNotDeleted {
+                connector,
+                path,
+                why,
+            } => write!(
+                f,
+                "connector {connector} is revoked, and its secret file {} was not deleted: {why}",
+                path.display()
+            ),
             Self::Neighbours { card, lane, beside } => {
                 writeln!(
                     f,

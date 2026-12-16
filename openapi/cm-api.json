@@ -491,6 +491,116 @@
         "title": "Closing",
         "type": "object"
       },
+      "ConnectorBody": {
+        "additionalProperties": false,
+        "description": "A connector to make: when its secret stops being taken, in seconds since 1970.",
+        "properties": {
+          "ends": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ends"
+        ],
+        "title": "ConnectorBody",
+        "type": "object"
+      },
+      "ConnectorMade": {
+        "additionalProperties": false,
+        "description": "A connector just made, with its secret: `cmc_` and 32 random bytes in unpadded\nbase64url. No later answer carries the secret: the store keeps only its SHA-256.",
+        "properties": {
+          "connector": {
+            "type": "string"
+          },
+          "ends": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "made": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "secret": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "connector",
+          "secret",
+          "made",
+          "ends"
+        ],
+        "title": "ConnectorMade",
+        "type": "object"
+      },
+      "ConnectorRevoked": {
+        "additionalProperties": false,
+        "description": "When a connector was revoked, by whom and why.",
+        "properties": {
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "by": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "by",
+          "reason"
+        ],
+        "title": "ConnectorRevoked",
+        "type": "object"
+      },
+      "ConnectorView": {
+        "additionalProperties": false,
+        "description": "A connector: its name, when it was made, when its secret stops being taken, and its\nrevocation, none while it stands. Never its secret or the secret's hash.",
+        "properties": {
+          "connector": {
+            "type": "string"
+          },
+          "ends": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "made": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "revoked": {
+            "$ref": "#/components/schemas/ConnectorRevoked"
+          }
+        },
+        "required": [
+          "connector",
+          "made",
+          "ends"
+        ],
+        "title": "ConnectorView",
+        "type": "object"
+      },
+      "Connectors": {
+        "additionalProperties": false,
+        "description": "Every connector, in the order they were made.",
+        "properties": {
+          "connectors": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectorView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "connectors"
+        ],
+        "title": "Connectors",
+        "type": "object"
+      },
       "Copied": {
         "additionalProperties": false,
         "properties": {
@@ -3117,6 +3227,7 @@
             "child_of_taken": "#/components/schemas/Problem_Plain",
             "claim_closed": "#/components/schemas/Problem_ClaimClosed",
             "conflict_ship": "#/components/schemas/Problem_Plain",
+            "connector_exists": "#/components/schemas/Problem_Plain",
             "cycle": "#/components/schemas/Problem_Plain",
             "epoch_closed": "#/components/schemas/Problem_Plain",
             "epoch_exists": "#/components/schemas/Problem_Plain",
@@ -3149,6 +3260,7 @@
             "no_receiving_epoch": "#/components/schemas/Problem_Plain",
             "no_such_card": "#/components/schemas/Problem_Plain",
             "no_such_claim": "#/components/schemas/Problem_Plain",
+            "no_such_connector": "#/components/schemas/Problem_Plain",
             "no_such_copy": "#/components/schemas/Problem_Plain",
             "no_such_epoch": "#/components/schemas/Problem_Plain",
             "no_such_lane": "#/components/schemas/Problem_Plain",
@@ -3196,6 +3308,7 @@
             "target": "#/components/schemas/Problem_Plain",
             "token_alg": "#/components/schemas/Problem_Plain",
             "token_expired": "#/components/schemas/Problem_Plain",
+            "token_revoked": "#/components/schemas/Problem_Plain",
             "triaging": "#/components/schemas/Problem_Plain",
             "unaccepted": "#/components/schemas/Problem_Plain",
             "unknown_class": "#/components/schemas/Problem_Plain",
@@ -3317,6 +3430,8 @@
               "no_such_claim",
               "no_such_start",
               "no_such_copy",
+              "no_such_connector",
+              "connector_exists",
               "unregistered",
               "no_path",
               "bad_name",
@@ -3343,6 +3458,7 @@
               "token_alg",
               "token_expired",
               "no_expiry",
+              "token_revoked",
               "wrong_scope",
               "wrong_epoch",
               "not_holder",
@@ -4352,6 +4468,20 @@
           "pull"
         ],
         "title": "RevisionBody_PullBody",
+        "type": "object"
+      },
+      "RevokeBody": {
+        "additionalProperties": false,
+        "description": "Why a connector is revoked.",
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "RevokeBody",
         "type": "object"
       },
       "RoleView": {
@@ -5490,6 +5620,143 @@
         "summary": "The version, the store's schema, the oldest `cm` accepted, the seconds since the\nrunner last polled and the age of the newest copy. 200 whenever the store opens.",
         "tags": [
           "Open"
+        ]
+      }
+    },
+    "/v1/connectors": {
+      "get": {
+        "operationId": "list_connectors",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Connectors"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Every connector, in the order they were made: its name, when it was made, when it\nends and its revocation. Never a secret or a secret's hash.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/connectors/{connector}": {
+      "put": {
+        "operationId": "make_connector",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "connector",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorMade"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Make a connector: one read-only secret for a hosted client, taken until `ends`, in\nseconds since 1970. The answer carries the secret, and no later answer does: the\nstore keeps only its SHA-256. A name made before, live or revoked, is\n`connector_exists`, so a revoked connector stays revoked. A name is the connector's\nactor, so it is at most 64 characters. A connector's secret calls no route yet.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/connectors/{connector}/revoke": {
+      "post": {
+        "operationId": "revoke_connector",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "connector",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorView"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Revoke a connector: from the next request on, its secret is `token_revoked`. A\nconnector revoked before keeps the first revocation, and is answered as it stands.",
+        "tags": [
+          "Admin"
         ]
       }
     },
