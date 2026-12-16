@@ -2,6 +2,8 @@
 
 #![allow(clippy::disallowed_methods)]
 
+#[path = "run_loop/adjudicate.rs"]
+mod adjudicate;
 #[path = "run_loop/claude.rs"]
 mod claude;
 #[path = "run_loop/cleanup.rs"]

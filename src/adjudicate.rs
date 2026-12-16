@@ -128,10 +128,10 @@ fn hold_text(hold: &types::HoldView) -> String {
 #[derive(Serialize)]
 pub struct Built {
     card: String,
-    hash: String,
-    packet: String,
+    pub(crate) hash: String,
+    pub(crate) packet: String,
     #[serde(rename = "yield")]
-    seen: types::CardView,
+    pub(crate) seen: types::CardView,
     #[serde(skip_serializing_if = "Option::is_none")]
     subject: Option<types::CardView>,
     /// The subject's subject, that card's subject, and so on.
@@ -375,14 +375,17 @@ pub async fn take(ctx: &Ctx, card: &Id, word: types::MoveWord, args: WhyArgs) ->
             now: built.hash,
         }]));
     }
-    let body = types::MoveBody {
-        why: checked.with_provenance(&built.hash)?,
-    };
-    let written = api::patiently(|| {
+    let written = send(epoch, card, checked.with_provenance(&built.hash)?).await?;
+    ctx.answer(&written)
+}
+
+/// A why as sent, with the epoch's `adjudicate` token.
+pub(crate) async fn send(epoch: &Id, card: &Id, why: String) -> Result<types::Written, Error> {
+    let body = types::MoveBody { why };
+    api::patiently(|| {
         let client = with(epoch, "adjudicate")?;
         let (epoch, card, body) = (epoch.clone(), card.clone(), body.clone());
         Ok(async move { call!(client, take_move, epoch.as_str(), card.as_str(), &body) })
     })
-    .await?;
-    ctx.answer(&written)
+    .await
 }

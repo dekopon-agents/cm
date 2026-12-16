@@ -1,8 +1,11 @@
 //! The loop owns each pass, one at a time. A start owns its API retries and, once
 //! confirmed, its local launch. Interrupts are observed only outside that sequence.
 
+mod adjudicate;
 mod cleanup;
 mod reload;
+
+pub(crate) use adjudicate::AdjudicateWorker;
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
@@ -144,6 +147,7 @@ pub(super) async fn run(
             clean: &mut clean,
             began: pass_time,
             every,
+            key,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
         setups.print_holds(&mut setup_holds);
@@ -206,6 +210,8 @@ pub(super) struct Pass<'a> {
     clean: &'a mut BTreeSet<PathBuf>,
     began: SystemTime,
     every: Duration,
+    /// The signing key, for the tokens each adjudicator session is handed.
+    key: &'a Path,
 }
 
 struct Config {
@@ -761,6 +767,7 @@ struct Settings {
     lanes: BTreeMap<String, Lane>,
     #[serde(default)]
     push_through: Vec<toml::Value>,
+    adjudicate: Option<adjudicate::Table>,
     repositories: Option<BTreeMap<String, toml::Value>>,
     /// The `[repositories]` entry holding the card files. A review of a bug card's
     /// `replace` is cloned from it, since the replace's commit holds the successor's file.
@@ -778,6 +785,9 @@ struct RunSettings {
     /// Minutes a lane the loop starts workers for may sit with nothing claimable and
     /// nothing working before the loop says so.
     idle_minutes: u64,
+    /// How many adjudicator starts on one yield may end without a move before the loop
+    /// escalates it.
+    adjudicate_tries: usize,
 }
 
 impl Default for RunSettings {
@@ -786,6 +796,7 @@ impl Default for RunSettings {
             ceiling: DEFAULT_CEILING,
             spend_limit_usd: None,
             idle_minutes: DEFAULT_IDLE_MINUTES,
+            adjudicate_tries: adjudicate::DEFAULT_TRIES,
         }
     }
 }
@@ -1185,6 +1196,9 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
         .is_some_and(|limit| !limit.is_finite() || limit < 0.)
     {
         problems.push("run.spend_limit_usd must be finite and non-negative".to_owned());
+    }
+    if settings.run.adjudicate_tries == 0 {
+        problems.push("run.adjudicate_tries must be positive".to_owned());
     }
     if !problems.is_empty() {
         return Err(Error::Input(format!(

@@ -11,7 +11,7 @@ mod setup;
 mod ship;
 mod wait;
 
-pub(crate) use repeat::{WorkerPlan, manual, read_lanes, usage};
+pub(crate) use repeat::{AdjudicateWorker, WorkerPlan, manual, read_lanes, usage};
 pub(crate) use setup::wait_for_claims;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,6 +87,10 @@ pub struct RunArgs {
     ///
     /// Set `idle_minutes` under `[run]` (default: 60) for how long a lane may have nothing
     /// claimable and nothing working before the loop says `cm run: idle: <lane>` once.
+    ///
+    /// Set [adjudicate] with skill, logs, sessions and [adjudicate.epochs.<epoch>] to start an
+    /// adjudicator session for each yield; [run] adjudicate_tries (default: 2) stalls before
+    /// the loop escalates the yield itself.
     ///
     /// Set logs under [lanes.ship] and supply [repositories], a ship checkout or both.
     ///
@@ -302,6 +306,12 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     }
     if mode.interrupted().await {
         return Ok(());
+    }
+    if let Mode::Loop(pass) = &mut mode {
+        pass.adjudicate(ctx, epoch).await;
+        if pass.interrupted().await {
+            return Ok(());
+        }
     }
     if let Err(error) = copy(ctx, epoch).await {
         fail("copy", error);

@@ -21,7 +21,7 @@ use crate::worktree::{PACKET, RESULT, SCHEMA};
 use stream::Stream;
 
 /// How much of the lease is left at the cutoff: enough to stop the command and report.
-const LEFT: u64 = 10 * 60;
+pub(crate) const LEFT: u64 = 10 * 60;
 
 /// How long, once the command has ended, its output may take to drain: a process that left
 /// the group holding its standard output, or a slow reader of cm's, does not hold the report

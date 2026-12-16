@@ -514,6 +514,36 @@ have: cm's version, `model` and `effort` from `CM_MODEL` and `CM_EFFORT`, `sessi
 commit each citation resolved to. A move is sent with the `adjudicate` token, minted with `cm
 --epoch <epoch> token mint --scope adjudicate` and bound to that epoch.
 
+The loop starts adjudicators for an epoch its settings name:
+
+```toml
+[adjudicate]
+skill = "/path/to/skills/cm-adjudicator/SKILL.md"
+logs = "/path/to/logs/adjudicate"
+sessions = "/path/to/adjudicate"
+
+[adjudicate.epochs.example]
+harness = "claude-print"
+model = "opus"
+effort = "high"
+profile = "example"
+```
+
+Each pass, for each yield `cm yields` lists that has no session running, the loop starts one
+fresh session with the epoch's harness from `[harnesses]`, in its own folder under `sessions`.
+The session gets its own `read` token and an `adjudicate` token for the epoch, both ending an
+hour and ten minutes after the start, and `cm` and `CM_EPOCH` set for that epoch. Its prompt says
+to make one `cm decide` or `cm escalate` and end, and carries the skill file as read and the
+yield's packet. The harness is stopped after an hour, and its tokens are removed when it ends.
+The runner takes no move of its own on the menu: what to escalate is the session's, by the
+skill. Each start writes `<logs>/<launch>.log` and `<launch>.yield.json`, naming the yield, and
+these are all the loop remembers, across restarts too. A session that ends with its yield
+still listed has stalled, and the next pass starts another. After `[run] adjudicate_tries`
+stalls (default 2), the loop escalates the yield itself, with a why naming the stalled starts,
+sent with an `adjudicate` token it mints in its own token folder. Starts count against
+`[run] ceiling` per hour, and a session's account is held by the weekly gauge and the spend
+limit like a lane's.
+
 ## cm-ci in a workflow
 
 `cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci
