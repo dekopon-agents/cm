@@ -48,6 +48,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use common::*;
 use serde_json::{Value, json};
 
+const DOCUMENT: &str = include_str!("../openapi/cm-api.json");
 const DEMAND: &str = "/v1/epochs/demo/demand";
 const BOARD: &str = "/v1/epochs/demo/board";
 const EVENTS: &str = "/v1/epochs/demo/events";
@@ -444,6 +445,7 @@ impl Api {
                 health
             }
             "/v1/copies" => json!({"copy": "copy-1", "at": 1}),
+            "/openapi.json" => return (200, DOCUMENT.to_owned()),
             p if p.ends_with("/starts") => {
                 let body = req.json();
                 let launch = body["launch"].as_str().unwrap();

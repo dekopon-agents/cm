@@ -133,6 +133,32 @@ pub fn problem(code: &str, sentence: &str) -> String {
     serde_json::json!({"code": code, "sentence": sentence}).to_string()
 }
 
+/// An epoch's board with no cards, as `get_board` answers it.
+pub fn empty_board() -> String {
+    let line = serde_json::json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "unknown": 0});
+    serde_json::json!({"cards": [], "lanes": [], "forces": 0, "preflight_rejections": 0,
+        "costs": {"work": line, "gate": line, "preflight": line, "triage": line, "waste": line}})
+    .to_string()
+}
+
+/// Whether `req` reads an epoch's board.
+pub fn board_read(req: &Request) -> bool {
+    req.method == "GET"
+        && req
+            .path
+            .split('?')
+            .next()
+            .is_some_and(|p| p.ends_with("/board"))
+}
+
+/// The card creations the stand-in was sent: what `card create` registered.
+pub fn creations(api: &StandIn) -> Vec<Request> {
+    api.requests()
+        .into_iter()
+        .filter(|r| r.method == "PUT" && r.path.contains("/cards/"))
+        .collect()
+}
+
 pub const HEALTH: &str = r#"{"version":"0.1.0","schema":1,"min_client":"0.20.0"}"#;
 
 /// Runs the built `cm` with the stand-in's address and a token folder.

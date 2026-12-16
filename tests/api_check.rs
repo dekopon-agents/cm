@@ -1,0 +1,143 @@
+//! `cm api check` against a stand-in API serving `/openapi.json`.
+
+#![allow(clippy::disallowed_methods)]
+
+mod common;
+
+use common::{StandIn, cm, text};
+use serde_json::{Value, json};
+
+const DOCUMENT: &str = include_str!("../openapi/cm-api.json");
+
+fn document() -> Value {
+    serde_json::from_str(DOCUMENT).unwrap()
+}
+
+fn claim_view(document: &mut Value) -> &mut Value {
+    &mut document["components"]["schemas"]["StateView_ClaimView"]
+}
+
+/// Runs `cm api check` against a stand-in serving `live`, with no token anywhere.
+fn check(live: Value) -> (bool, String, StandIn) {
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/openapi.json" => (200, live.to_string()),
+        _ => (404, common::problem("no_path", "no such route")),
+    });
+    let tokens = tempfile::tempdir().unwrap();
+    let out = cm(&api.url, tokens.path(), &["api", "check"]);
+    let (stdout, stderr) = text(&out);
+    (out.status.success(), format!("{stdout}{stderr}"), api)
+}
+
+fn accepted(live: Value) {
+    let (ok, said, api) = check(live);
+    assert!(ok, "{said}");
+    let requests = api.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].header("authorization"), None);
+}
+
+/// The one line the check refuses with.
+fn refused(live: Value) -> String {
+    let (ok, said, _) = check(live);
+    assert!(!ok, "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+    said
+}
+
+#[test]
+fn the_same_document_is_accepted() {
+    accepted(document());
+}
+
+#[test]
+fn a_document_that_differs_only_in_its_info_version_is_accepted() {
+    let mut live = document();
+    live["info"]["version"] = json!("99.0.0");
+    accepted(live);
+}
+
+#[test]
+fn a_property_the_client_requires_and_the_api_lacks_is_refused() {
+    let mut live = document();
+    let view = claim_view(&mut live);
+    view["properties"].as_object_mut().unwrap().remove("launch");
+    view["required"] = json!(["kind", "generation", "cut"]);
+    let said = refused(live);
+    assert!(
+        said.contains("StateView_ClaimView: this cm requires `launch`"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_property_the_api_sends_and_the_client_does_not_list_is_refused() {
+    let mut live = document();
+    claim_view(&mut live)["properties"]["unknown_field"] = json!({"type": "string"});
+    let said = refused(live);
+    assert!(
+        said.contains("StateView_ClaimView: the API sends `unknown_field`"),
+        "{said}"
+    );
+}
+
+/// `named` is optional in the client's `StateView_ClaimView`.
+#[test]
+fn a_property_the_client_knows_as_optional_is_accepted_sent_or_not() {
+    let mut lacking = document();
+    let view = claim_view(&mut lacking);
+    assert!(view["properties"].get("named").is_some());
+    assert!(
+        !view["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("named"))
+    );
+    view["properties"].as_object_mut().unwrap().remove("named");
+    accepted(lacking);
+    let mut required = document();
+    let needed = claim_view(&mut required)["required"]
+        .as_array_mut()
+        .unwrap();
+    needed.push(json!("named"));
+    accepted(required);
+}
+
+#[test]
+fn a_path_the_api_lacks_is_refused_by_name() {
+    let mut live = document();
+    live["paths"]
+        .as_object_mut()
+        .unwrap()
+        .remove("/v1/epochs/{epoch}/board");
+    let said = refused(live);
+    assert!(said.contains("GET /v1/epochs/{epoch}/board"), "{said}");
+}
+
+#[test]
+fn several_refusals_name_the_first_sorted_and_count_the_rest() {
+    let mut live = document();
+    claim_view(&mut live)["properties"]["unknown_field"] = json!({"type": "string"});
+    live["paths"]
+        .as_object_mut()
+        .unwrap()
+        .remove("/v1/epochs/{epoch}/board");
+    let said = refused(live);
+    assert!(said.contains("GET /v1/epochs/{epoch}/board"), "{said}");
+    assert!(said.contains("(and 1 more)"), "{said}");
+    assert!(!said.contains("StateView_ClaimView"), "{said}");
+}
+
+#[test]
+fn no_document_is_no_answer() {
+    let api = StandIn::start(|_, _| (404, common::problem("no_path", "no such route")));
+    let tokens = tempfile::tempdir().unwrap();
+    let out = cm(&api.url, tokens.path(), &["api", "check"]);
+    let (_, stderr) = text(&out);
+    assert!(!out.status.success());
+    assert!(stderr.contains("GET /openapi.json"), "{stderr}");
+    let out = cm("http://127.0.0.1:1", tokens.path(), &["api", "check"]);
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("did not answer"), "{:?}", text(&out));
+}

@@ -216,7 +216,7 @@ fn prepare(
     };
     advance(checkout, &tip).map_err(|e| (Failure::Update(tip.clone()), e))?;
     build(checkout, cancelled).map_err(|e| (Failure::Build(tip.clone()), e))?;
-    install(checkout, next, &tip).map_err(|e| (Failure::Install(tip.clone()), e))?;
+    install(checkout, next, &tip, cancelled).map_err(|e| (Failure::Install(tip.clone()), e))?;
     Ok(Some(tip))
 }
 
@@ -266,7 +266,7 @@ fn build(checkout: &Path, cancelled: &AtomicBool) -> Result<(), Error> {
     Ok(())
 }
 
-fn install(checkout: &Path, next: &Path, tip: &Oid) -> Result<(), Error> {
+fn install(checkout: &Path, next: &Path, tip: &Oid, cancelled: &AtomicBool) -> Result<(), Error> {
     copy(&checkout.join("target/release/cm"), next)?;
     // A successful build can still yield an old artifact or a binary with
     // no embedded commit. Neither can take over this loop.
@@ -282,6 +282,25 @@ fn install(checkout: &Path, next: &Path, tip: &Oid) -> Result<(), Error> {
                 reported.trim(),
                 version.status,
                 git::stderr(&version)
+            ),
+        });
+    }
+    // A client that cannot read what the API it calls sends stops every card it reaches.
+    // Keep this version until the API or the client moves.
+    let check = Spec::new(next).args(["api", "check"]).start_until(
+        "cm api check",
+        Mode::run(Class::Probe),
+        cancelled,
+    )?;
+    if !check.status.success() {
+        let stderr = git::stderr(&check);
+        let reason = stderr.lines().last().unwrap_or_default();
+        return Err(Error::Tool {
+            command: "cm api check".to_owned(),
+            why: format!(
+                "{} ({})",
+                reason.strip_prefix("cm: ").unwrap_or(reason),
+                check.status
             ),
         });
     }

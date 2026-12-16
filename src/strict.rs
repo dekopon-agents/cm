@@ -267,4 +267,22 @@ mod tests {
         let health = br#"{"version":"0.1.0","schema":1,"min_client":"0.20.0"}"#;
         assert_eq!(unknown_key("get_health", health), None);
     }
+
+    /// Newer servers send a working card's claim id; older ones leave it out.
+    #[test]
+    fn a_working_claim_reads_with_or_without_its_id() {
+        use crate::api::types::StateView;
+        let read = |given: serde_json::Value| match super::from_value::<StateView>(given) {
+            Ok(StateView::ClaimView(claim)) => claim.claim,
+            other => panic!("not a working claim: {other:?}"),
+        };
+        let with = serde_json::json!(
+            {"kind":"working","claim":"c-1","generation":1,"cut":false,"launch":"l-1"}
+        );
+        let without = serde_json::json!(
+            {"kind":"working","generation":1,"cut":false,"launch":"l-1"}
+        );
+        assert_eq!(read(with).as_deref(), Some("c-1"));
+        assert_eq!(read(without), None);
+    }
 }

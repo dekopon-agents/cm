@@ -363,7 +363,7 @@ impl Scene {
         let work = repository(&root, &files);
         let start = sh(&work, &["rev-parse", "HEAD"]);
         let tokens = root.join("tokens");
-        for scope in ["plan", "admin", "run"] {
+        for scope in ["plan", "read", "admin", "run"] {
             token(&tokens, "demo", scope, None);
         }
         token(&tokens, "demo", "work", Some("lane-a"));
@@ -855,6 +855,9 @@ fn api_failing(claimed: serde_json::Value, first: Option<(u16, String)>, lose: b
         let result = req.path.ends_with("/result");
         if result && lost.compare_exchange(1, 2, SeqCst, SeqCst).is_ok() {
             return (401, problem("token_expired", "the token has expired"));
+        }
+        if board_read(req) {
+            return (200, empty_board());
         }
         let path = req.path.as_str();
         let registration = path.starts_with("/v1/revisions/") && !path.ends_with("/accept");

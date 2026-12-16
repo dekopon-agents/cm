@@ -11,6 +11,7 @@
 
 mod api;
 mod board;
+mod compat;
 mod config;
 mod error;
 mod git;
@@ -229,6 +230,9 @@ Example settings.toml prices in USD per million tokens
     },
     /// The API's version, schema, oldest cm accepted, runner and copy ages (no token).
     Health,
+    /// This cm against the live API.
+    #[command(subcommand)]
+    Api(ApiCommand),
     /// Template, rule and skill revisions.
     #[command(subcommand)]
     Revision(RevisionCommand),
@@ -244,6 +248,14 @@ Example settings.toml prices in USD per million tokens
     Taint(TaintCommand),
     /// Replace this cm with a release: the given version, or the oldest the API accepts.
     Upgrade { version: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum ApiCommand {
+    /// Whether this cm reads every answer the API can send (no token): compares the document
+    /// it was built from with the API's /openapi.json on each route this cm has. Exits
+    /// non-zero, naming the first route or schema it cannot read, when it does not.
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -316,7 +328,15 @@ enum IdeaCommand {
 
 #[derive(Subcommand)]
 enum CardCommand {
-    /// Create a card from its file at a commit on origin/main, on a lane (plan).
+    /// Create a card from its file at a commit on origin/main, on a lane (plan, read).
+    ///
+    /// First, before anything is pushed or registered, it lists the planned cards on the
+    /// lane that the new card could be folded into: in the same repository (the `repo` of
+    /// each one's file, read in this checkout from the new file's folder at the commit its
+    /// reference pins), never submitted, not moved ahead of an older card, not a triage
+    /// child or a takeover, not waiting on a bug card, relied on by no card, and not one the
+    /// new card relies on; none for an owner-question or credential card. With any, it stops,
+    /// changing nothing, and says how to fold them, or to register this card with --alone.
     ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is
@@ -332,6 +352,10 @@ enum CardCommand {
         file: PathBuf,
         #[arg(long)]
         at: Option<String>,
+        /// Register it beside the cards it could fold into, saying why it goes alone. The why
+        /// is printed, and is the body of the commit cm makes without --at.
+        #[arg(long, value_parser = plan::why)]
+        alone: Option<String>,
     },
     /// Move a planned card to another lane, or swap it with a card on its belt (plan, read).
     Edit {
@@ -590,7 +614,11 @@ async fn run(cli: Cli) -> Result<(), Error> {
             lane,
             file,
             at,
-        }) => plan::create_card(&ctx, stem(&file, card)?, &lane, &file, at.as_deref()).await,
+            alone,
+        }) => {
+            let card = stem(&file, card)?;
+            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), alone).await
+        }
         Command::Card(CardCommand::Edit { card, lane, swap }) => {
             plan::edit(&ctx, &card, lane, swap).await
         }
@@ -641,6 +669,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         } => plan::packet(&ctx, &card, generation, lane.zip(claim)).await,
         Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
         Command::Health => plan::health(&ctx).await,
+        Command::Api(ApiCommand::Check) => compat::check(&ctx).await,
         Command::Revision(RevisionCommand::Register {
             kind,
             id,
