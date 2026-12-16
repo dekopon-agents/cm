@@ -126,12 +126,13 @@
         "type": "object"
       },
       "CardKind": {
-        "description": "What a claimed card is: a work card, a preflight gate card, a review or ship gate card\nafter a submit, or a bug card.",
+        "description": "What a claimed card is: a work card, a preflight gate card, a review, ship or check\ngate card after a submit, or a bug card. A check is the script's, before any review:\nits accept says the required checks at the submission's head have passed.",
         "enum": [
           "work",
           "preflight",
           "review",
           "ship",
+          "check",
           "bug"
         ],
         "type": "string"
@@ -220,11 +221,15 @@
           },
           {
             "$ref": "#/components/schemas/ChangeView_SwapOf"
+          },
+          {
+            "$ref": "#/components/schemas/ChangeView_ModelTo"
           }
         ],
         "discriminator": {
           "mapping": {
             "lane": "#/components/schemas/ChangeView_LaneTo",
+            "model": "#/components/schemas/ChangeView_ModelTo",
             "swap": "#/components/schemas/ChangeView_SwapOf"
           },
           "propertyName": "kind"
@@ -251,6 +256,27 @@
           "lane"
         ],
         "title": "ChangeView_LaneTo",
+        "type": "object"
+      },
+      "ChangeView_ModelTo": {
+        "additionalProperties": false,
+        "description": "The model a card was given by the admin, none for its lane's first.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "model"
+            ],
+            "example": "model",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "ChangeView_ModelTo",
         "type": "object"
       },
       "ChangeView_SwapOf": {
@@ -366,7 +392,7 @@
       },
       "ClaimReply_Claimed": {
         "additionalProperties": false,
-        "description": "A claim: its id, which makes the caller its holder and is returned nowhere else,\nand the packet with `hash`, the SHA-256 of its text, which names the claim in a packet\nfault and which a later read of the packet must give again. `card_kind` is what the claimed card is. `lease_until` is none on a\nlane a person works. `judges` is what the submission a review or ship gate card judges\nwas made at: for a pull request its patch id, head commit and address. `target` is\nwhere the work goes, none for a lane's bug card, which has no work card: a worker's\nmachinery and a script take the repository and branch from it, never from a result.",
+        "description": "A claim: its id, which makes the caller its holder and is returned nowhere else,\nand the packet with `hash`, the SHA-256 of its text, which names the claim in a packet\nfault and which a later read of the packet must give again. `card_kind` is what the claimed card is. `lease_until` is none on a\nlane a person works. `judges` is what the submission a review or ship gate card judges\nwas made at: for a pull request its patch id, head commit and address. `target` is\nwhere the work goes, none for a lane's bug card, which has no work card: a worker's\nmachinery and a script take the repository and branch from it, never from a result.\n`engine` is what the claim is started on, given only for a card that names a model:\nthe entry of that model in its lane's kit, or the lane's first where the lane the card\nis on lists no such model. A card that names none is started on its lane's first.",
         "properties": {
           "card": {
             "type": "string"
@@ -376,6 +402,9 @@
           },
           "claim": {
             "type": "string"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineRow"
           },
           "generation": {
             "format": "uint64",
@@ -663,6 +692,28 @@
         "title": "Detail",
         "type": "object"
       },
+      "DraftBody": {
+        "additionalProperties": false,
+        "description": "A draft of a template, rule or skill, which a preview reads in place of the accepted\nrevision of its name.",
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/FileBody"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RecipeKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "file"
+        ],
+        "title": "DraftBody",
+        "type": "object"
+      },
       "EditBody": {
         "anyOf": [
           {
@@ -741,6 +792,28 @@
           "lineage"
         ],
         "title": "EditBody_ToLane",
+        "type": "object"
+      },
+      "EngineRow": {
+        "additionalProperties": false,
+        "description": "One thing a lane's workers run on. A card names it by its `model`.",
+        "properties": {
+          "effort": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "harness",
+          "model",
+          "effort"
+        ],
+        "title": "EngineRow",
         "type": "object"
       },
       "EpochStarted": {
@@ -1613,13 +1686,21 @@
           },
           {
             "$ref": "#/components/schemas/ForceBody_ForceReset"
+          },
+          {
+            "$ref": "#/components/schemas/ForceBody_ForceResume"
+          },
+          {
+            "$ref": "#/components/schemas/ForceBody_ForceContinue"
           }
         ],
         "discriminator": {
           "mapping": {
             "cancel": "#/components/schemas/ForceBody_ForceCancel",
+            "continue": "#/components/schemas/ForceBody_ForceContinue",
             "release": "#/components/schemas/ForceBody_ForceRelease",
             "reset": "#/components/schemas/ForceBody_ForceReset",
+            "resume": "#/components/schemas/ForceBody_ForceResume",
             "ship": "#/components/schemas/ForceBody_ForceShip"
           },
           "propertyName": "form"
@@ -1654,6 +1735,42 @@
           "lineage"
         ],
         "title": "ForceBody_ForceCancel",
+        "type": "object"
+      },
+      "ForceBody_ForceContinue": {
+        "additionalProperties": false,
+        "description": "The card goes on as it stands: a resume, and then its last submission is sent in again\nat the same revision, with an accept supplied for each review that refused it. A\nscript's gate that refused it, the ship gate or a check, runs again. `lineage`,\n`generation` and `submissions` are as a release reads them.",
+        "properties": {
+          "form": {
+            "enum": [
+              "continue"
+            ],
+            "example": "continue",
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "submissions": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "form",
+          "reason",
+          "lineage",
+          "generation",
+          "submissions"
+        ],
+        "title": "ForceBody_ForceContinue",
         "type": "object"
       },
       "ForceBody_ForceRelease": {
@@ -1722,6 +1839,42 @@
         "title": "ForceBody_ForceReset",
         "type": "object"
       },
+      "ForceBody_ForceResume": {
+        "additionalProperties": false,
+        "description": "Back to its builder for another round: every counter of the card at its cap goes to\nzero and every live bug card filed on it ships by force with `resume`, each after the\nbug cards filed on it in turn. `lineage`, `generation` and `submissions` are as a\nrelease reads them.",
+        "properties": {
+          "form": {
+            "enum": [
+              "resume"
+            ],
+            "example": "resume",
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "submissions": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "form",
+          "reason",
+          "lineage",
+          "generation",
+          "submissions"
+        ],
+        "title": "ForceBody_ForceResume",
+        "type": "object"
+      },
       "ForceBody_ForceShip": {
         "additionalProperties": false,
         "description": "A forced ship: a gate card's verdict, a bug card's result, or neither, each left out\nwhere the card takes none and refused where it is wrong. `lineage`, `generation` and\n`submissions` are as a release reads them, and a ship read before any of them moved\nis stale.",
@@ -1777,13 +1930,21 @@
           },
           {
             "$ref": "#/components/schemas/FormView_ResetForm"
+          },
+          {
+            "$ref": "#/components/schemas/FormView_ResumeForm"
+          },
+          {
+            "$ref": "#/components/schemas/FormView_ContinueForm"
           }
         ],
         "discriminator": {
           "mapping": {
             "cancel": "#/components/schemas/FormView_CancelForm",
+            "continue": "#/components/schemas/FormView_ContinueForm",
             "release": "#/components/schemas/FormView_Nothing",
             "reset": "#/components/schemas/FormView_ResetForm",
+            "resume": "#/components/schemas/FormView_ResumeForm",
             "ship": "#/components/schemas/FormView_ShipForm"
           },
           "propertyName": "kind"
@@ -1810,6 +1971,34 @@
           "dependents"
         ],
         "title": "FormView_CancelForm",
+        "type": "object"
+      },
+      "FormView_ContinueForm": {
+        "additionalProperties": false,
+        "description": "A continue: a resume, then the card's last submission sent in again, made at\n`revision` and naming `adopts`, none where the log held no submission of it.",
+        "properties": {
+          "adopts": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "continue"
+            ],
+            "example": "continue",
+            "type": "string"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/RevisionBody"
+          }
+        },
+        "required": [
+          "kind",
+          "adopts"
+        ],
+        "title": "FormView_ContinueForm",
         "type": "object"
       },
       "FormView_Nothing": {
@@ -1850,6 +2039,24 @@
           "counter"
         ],
         "title": "FormView_ResetForm",
+        "type": "object"
+      },
+      "FormView_ResumeForm": {
+        "additionalProperties": false,
+        "description": "A resume: the card's capped counters cleared and its bug cards shipped.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "resume"
+            ],
+            "example": "resume",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "FormView_ResumeForm",
         "type": "object"
       },
       "FormView_ShipForm": {
@@ -1927,10 +2134,221 @@
         "title": "Health",
         "type": "object"
       },
+      "HoldView": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/HoldView_LeasedHold"
+          },
+          {
+            "$ref": "#/components/schemas/HoldView_SubmittedHold"
+          },
+          {
+            "$ref": "#/components/schemas/HoldView_PausedHold"
+          },
+          {
+            "$ref": "#/components/schemas/HoldView_WaitsHold"
+          },
+          {
+            "$ref": "#/components/schemas/HoldView_CappedHold"
+          },
+          {
+            "$ref": "#/components/schemas/HoldView_PreflightHold"
+          },
+          {
+            "$ref": "#/components/schemas/HoldView_LastAttemptHold"
+          },
+          {
+            "$ref": "#/components/schemas/HoldView_FullHold"
+          }
+        ],
+        "description": "What keeps a card from the next claim on its lane, in the order the claim checks.",
+        "discriminator": {
+          "mapping": {
+            "capped": "#/components/schemas/HoldView_CappedHold",
+            "full": "#/components/schemas/HoldView_FullHold",
+            "last_attempt": "#/components/schemas/HoldView_LastAttemptHold",
+            "leased": "#/components/schemas/HoldView_LeasedHold",
+            "paused": "#/components/schemas/HoldView_PausedHold",
+            "preflight": "#/components/schemas/HoldView_PreflightHold",
+            "submitted": "#/components/schemas/HoldView_SubmittedHold",
+            "waits": "#/components/schemas/HoldView_WaitsHold"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "HoldView_CappedHold": {
+        "additionalProperties": false,
+        "description": "The first of its counters at its cap.",
+        "properties": {
+          "counter": {
+            "$ref": "#/components/schemas/CounterWord"
+          },
+          "kind": {
+            "enum": [
+              "capped"
+            ],
+            "example": "capped",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "counter"
+        ],
+        "title": "HoldView_CappedHold",
+        "type": "object"
+      },
+      "HoldView_FullHold": {
+        "additionalProperties": false,
+        "description": "Nothing of its own, but its lane is at capacity: a claim is refused until a lease\nends.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "full"
+            ],
+            "example": "full",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "HoldView_FullHold",
+        "type": "object"
+      },
+      "HoldView_LastAttemptHold": {
+        "additionalProperties": false,
+        "description": "Its lapsed claim is one attempt short of the cap: a claim counts the attempt, files\na cap bug card on it and takes the next card.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "last_attempt"
+            ],
+            "example": "last_attempt",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "HoldView_LastAttemptHold",
+        "type": "object"
+      },
+      "HoldView_LeasedHold": {
+        "additionalProperties": false,
+        "description": "A claim holds it, and its lease has not lapsed.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "leased"
+            ],
+            "example": "leased",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "HoldView_LeasedHold",
+        "type": "object"
+      },
+      "HoldView_PausedHold": {
+        "additionalProperties": false,
+        "description": "The live bug cards filed on its lane, which pause the lane.",
+        "properties": {
+          "bugs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "paused"
+            ],
+            "example": "paused",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "bugs"
+        ],
+        "title": "HoldView_PausedHold",
+        "type": "object"
+      },
+      "HoldView_PreflightHold": {
+        "additionalProperties": false,
+        "description": "Its lane names a preflight, and none has accepted its current revision.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "preflight"
+            ],
+            "example": "preflight",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "HoldView_PreflightHold",
+        "type": "object"
+      },
+      "HoldView_SubmittedHold": {
+        "additionalProperties": false,
+        "description": "It is submitted, and waits on its gates.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "submitted"
+            ],
+            "example": "submitted",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "HoldView_SubmittedHold",
+        "type": "object"
+      },
+      "HoldView_WaitsHold": {
+        "additionalProperties": false,
+        "description": "The cards it waits on that have not shipped.",
+        "properties": {
+          "cards": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "waits"
+            ],
+            "example": "waits",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "cards"
+        ],
+        "title": "HoldView_WaitsHold",
+        "type": "object"
+      },
       "KitRow": {
         "additionalProperties": false,
-        "description": "What a lane's workers run on, and the recipe their packets are compiled from.",
+        "description": "What a lane's workers run on, and the recipe their packets are compiled from. The\nharness, model and effort here are the lane's first, which a card that names no model\nis started on; `also` lists the others a card may name, each model once, and is left\nout for none.",
         "properties": {
+          "also": {
+            "items": {
+              "$ref": "#/components/schemas/EngineRow"
+            },
+            "type": "array"
+          },
           "effort": {
             "type": "string"
           },
@@ -1990,7 +2408,7 @@
       },
       "LaneHead": {
         "additionalProperties": false,
-        "description": "What every lane gives: its name, its cap on asks, the lane of its cards' preflight\ncards (`null` for none), the stages of gates after a submit (`[]` for none), and\nwhether its results adopt revisions. Each changes what reviews a card gets, so none\nmay be left out: a lane that left out `after` would ship its cards unreviewed.\nA table with a post-submit script gate must include a lane named `merge`.",
+        "description": "What every lane gives: its name, its cap on asks, the lane of its cards' preflight\ncards (`null` for none), the stages of gates after a submit (`[]` for none), and\nwhether its results adopt revisions. Each changes what reviews a card gets, so none\nmay be left out: a lane that left out `after` would ship its cards unreviewed.\nA script judges a gate of a lane's last stage, its ship gate, or the one gate of its\nfirst stage with a stage after it, its check, which every submission passes before a\nreview reads it. A table with a ship gate must include a lane named `merge`.\n`direct`, left out for no, says the lane's workers commit straight to the target's\nmain branch.",
         "properties": {
           "adopts": {
             "type": "boolean"
@@ -2007,6 +2425,9 @@
           "asks": {
             "format": "uint32",
             "type": "integer"
+          },
+          "direct": {
+            "type": "boolean"
           },
           "name": {
             "type": "string"
@@ -2046,6 +2467,27 @@
           "paused"
         ],
         "title": "LaneLine",
+        "type": "object"
+      },
+      "LaneQueue": {
+        "additionalProperties": false,
+        "description": "A lane's live cards in the order a claim takes them, read with the code the claim\nruns: the first claimable card is the one a claim naming no card takes. A person\nnaming a card takes the first claimable card among it and the cards under it.",
+        "properties": {
+          "cards": {
+            "items": {
+              "$ref": "#/components/schemas/QueueLine"
+            },
+            "type": "array"
+          },
+          "lane": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "lane",
+          "cards"
+        ],
+        "title": "LaneQueue",
         "type": "object"
       },
       "LaneRow": {
@@ -2106,9 +2548,15 @@
         "properties": {
           "kit": {
             "additionalProperties": false,
-            "description": "What a lane's workers run on, and the recipe their packets are compiled from.",
+            "description": "What a lane's workers run on, and the recipe their packets are compiled from. The\nharness, model and effort here are the lane's first, which a card that names no model\nis started on; `also` lists the others a card may name, each model once, and is left\nout for none.",
             "nullable": true,
             "properties": {
+              "also": {
+                "items": {
+                  "$ref": "#/components/schemas/EngineRow"
+                },
+                "type": "array"
+              },
               "effort": {
                 "type": "string"
               },
@@ -2155,9 +2603,15 @@
         "properties": {
           "kit": {
             "additionalProperties": false,
-            "description": "What a lane's workers run on, and the recipe their packets are compiled from.",
+            "description": "What a lane's workers run on, and the recipe their packets are compiled from. The\nharness, model and effort here are the lane's first, which a card that names no model\nis started on; `also` lists the others a card may name, each model once, and is left\nout for none.",
             "nullable": true,
             "properties": {
+              "also": {
+                "items": {
+                  "$ref": "#/components/schemas/EngineRow"
+                },
+                "type": "array"
+              },
               "effort": {
                 "type": "string"
               },
@@ -2289,6 +2743,114 @@
         "title": "Logged",
         "type": "object"
       },
+      "ModelBody": {
+        "additionalProperties": false,
+        "description": "The model a planned work card is to name, one its lane lists, or `null` for none,\nwhich leaves it to the lane's first; with the card's count of edits the caller read and\nthe lineage it was read in.",
+        "properties": {
+          "edits": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "model": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "edits",
+          "lineage"
+        ],
+        "title": "ModelBody",
+        "type": "object"
+      },
+      "MoveBody": {
+        "additionalProperties": false,
+        "description": "A move on a yield, with its why: a TOML document, kept word for word as the text of\nthe event the move writes.\n\n```toml\nmove = \"drop\"              # escalate, drop or resume\ndependents = \"cancel\"      # a drop's: keep, cancel or drop; no other move names any\nrule = \"ruling 236: \\\"a round-two fix is the operator's\\\"\"\nconfidence = \"medium\"      # high, medium or low\nfalsifier = \"what would prove this wrong, and which check would see it\"\n\n[yield]\nepoch = \"demo\"             # optional: the path's\ncard = \"a~bug~1\"           # the yield\ngeneration = 0             # the yield's generation now\nrevision = 42              # the sequence of the write that opened it (`opened`)\n\n[[evidence]]               # at least one\nkind = \"event\"             # finding, commit, path, test, ci-run, ruling, event or card\nref = \"41\"                 # an event's sequence, or a card's id, which the epoch has\nsays = \"what it shows, in one sentence\"\n\n[[alternatives]]           # every other move the moves read lists; `[]` for none\nmove = \"escalate\"\nwhy_not = \"why not\"\n\n[[alternatives]]\nmove = \"drop\"\ndependents = \"drop\"\nwhy_not = \"why not\"\n\n[provenance]               # optional, kept and not read\n```",
+        "properties": {
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "why"
+        ],
+        "title": "MoveBody",
+        "type": "object"
+      },
+      "MoveLine": {
+        "additionalProperties": false,
+        "description": "A move that would go through now: the move, the route it is made through and the card\nthat route names, the dependents a drop is made with, and what the write would answer\nif it were made now.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "dependents": {
+            "$ref": "#/components/schemas/DependentsWord"
+          },
+          "move": {
+            "$ref": "#/components/schemas/MoveWord"
+          },
+          "step": {
+            "$ref": "#/components/schemas/StepWord"
+          },
+          "writes": {
+            "$ref": "#/components/schemas/Written"
+          }
+        },
+        "required": [
+          "move",
+          "step",
+          "card",
+          "writes"
+        ],
+        "title": "MoveLine",
+        "type": "object"
+      },
+      "MoveWord": {
+        "description": "A move from a yield's menu that has a step.",
+        "enum": [
+          "escalate",
+          "drop",
+          "resume"
+        ],
+        "type": "string"
+      },
+      "Moves": {
+        "additionalProperties": false,
+        "description": "A yield, what it is, the moves from its menu that would go through now, and those that\nwould be refused. A move with no step that works without a claim is in neither list.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/YieldWord"
+          },
+          "moves": {
+            "items": {
+              "$ref": "#/components/schemas/MoveLine"
+            },
+            "type": "array"
+          },
+          "refused": {
+            "items": {
+              "$ref": "#/components/schemas/RefusedMove"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "card",
+          "kind",
+          "moves",
+          "refused"
+        ],
+        "title": "Moves",
+        "type": "object"
+      },
       "NoteBody": {
         "additionalProperties": false,
         "description": "A note for the card's next worker.",
@@ -2343,8 +2905,11 @@
       },
       "Packet": {
         "additionalProperties": false,
-        "description": "The packet a claim was handed, the bytes kept when it was compiled, `hash`, the\nSHA-256 of its text, and the revisions of the card files it holds. None on a lane with\nno recipe.",
+        "description": "The packet a claim was handed, the bytes kept when it was compiled, `hash`, the\nSHA-256 of its text, and the revisions of the card files it holds. None on a lane with\nno recipe. `engine` is what the claim was started on, given only for a card that names\na model.",
         "properties": {
+          "engine": {
+            "$ref": "#/components/schemas/EngineRow"
+          },
           "hash": {
             "type": "string"
           },
@@ -2433,6 +2998,93 @@
         "title": "Pin",
         "type": "object"
       },
+      "Preview": {
+        "additionalProperties": false,
+        "description": "Every claim the previewed card and the cards it opened came to, in the order taken.",
+        "properties": {
+          "claims": {
+            "items": {
+              "$ref": "#/components/schemas/Previewed"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "claims"
+        ],
+        "title": "Preview",
+        "type": "object"
+      },
+      "PreviewBody": {
+        "additionalProperties": false,
+        "description": "What a preview is made from: a lane table, which need not be any epoch's; `drafts`,\nrecipe files to read in place of the accepted ones, `[]` for none; and a card's file\nwith the lane it goes down.",
+        "properties": {
+          "drafts": {
+            "items": {
+              "$ref": "#/components/schemas/DraftBody"
+            },
+            "type": "array"
+          },
+          "file": {
+            "$ref": "#/components/schemas/FileBody"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "lanes": {
+            "items": {
+              "$ref": "#/components/schemas/LaneRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lanes",
+          "drafts",
+          "lane",
+          "file"
+        ],
+        "title": "PreviewBody",
+        "type": "object"
+      },
+      "Previewed": {
+        "additionalProperties": false,
+        "description": "One claim of a preview: the lane it was made on, the card it took and what that card\nis, with the packet it was handed as a claim's answer gives it.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "card_kind": {
+            "$ref": "#/components/schemas/CardKind"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineRow"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lane",
+          "card",
+          "card_kind",
+          "pins"
+        ],
+        "title": "Previewed",
+        "type": "object"
+      },
       "Problem": {
         "anyOf": [
           {
@@ -2450,6 +3102,7 @@
           "mapping": {
             "adoption_not_allowed": "#/components/schemas/Problem_Plain",
             "already_zero": "#/components/schemas/Problem_Plain",
+            "always_ask": "#/components/schemas/Problem_Plain",
             "bad_copy": "#/components/schemas/Problem_Plain",
             "bad_lanes": "#/components/schemas/Problem_Plain",
             "bad_name": "#/components/schemas/Problem_Plain",
@@ -2457,6 +3110,7 @@
             "bad_rubric": "#/components/schemas/Problem_Plain",
             "bad_template": "#/components/schemas/Problem_Plain",
             "bad_token": "#/components/schemas/Problem_Plain",
+            "bad_why": "#/components/schemas/Problem_Plain",
             "blank": "#/components/schemas/Problem_Plain",
             "cap_would_change": "#/components/schemas/Problem_Plain",
             "card_exists": "#/components/schemas/Problem_Plain",
@@ -2479,6 +3133,9 @@
             "lease_open": "#/components/schemas/Problem_Plain",
             "left_behind": "#/components/schemas/Problem_Plain",
             "merge": "#/components/schemas/Problem_Plain",
+            "model_named": "#/components/schemas/Problem_Plain",
+            "model_same": "#/components/schemas/Problem_Plain",
+            "model_unlisted": "#/components/schemas/Problem_Plain",
             "name_mismatch": "#/components/schemas/Problem_Plain",
             "no_base": "#/components/schemas/Problem_Plain",
             "no_expiry": "#/components/schemas/Problem_Plain",
@@ -2502,11 +3159,16 @@
             "not_gate": "#/components/schemas/Problem_Plain",
             "not_held": "#/components/schemas/Problem_Plain",
             "not_holder": "#/components/schemas/Problem_Plain",
+            "not_judged": "#/components/schemas/Problem_Plain",
+            "not_listed": "#/components/schemas/Problem_Plain",
             "not_live": "#/components/schemas/Problem_Plain",
             "not_newer": "#/components/schemas/Problem_Plain",
             "not_planned": "#/components/schemas/Problem_Plain",
+            "not_ready": "#/components/schemas/Problem_Plain",
+            "not_stopped": "#/components/schemas/Problem_Plain",
             "not_utf8": "#/components/schemas/Problem_Plain",
             "not_work": "#/components/schemas/Problem_Plain",
+            "not_yield": "#/components/schemas/Problem_Plain",
             "nothing_claimable": "#/components/schemas/Problem_Plain",
             "nothing_to_hand_on": "#/components/schemas/Problem_Plain",
             "other_belt": "#/components/schemas/Problem_Plain",
@@ -2516,6 +3178,7 @@
             "parent_is_gate": "#/components/schemas/Problem_Plain",
             "pauses_lane": "#/components/schemas/Problem_Plain",
             "person_lane": "#/components/schemas/Problem_Plain",
+            "preview_long": "#/components/schemas/Problem_Plain",
             "relied_on": "#/components/schemas/Problem_Plain",
             "rely_on_cancelled": "#/components/schemas/Problem_Plain",
             "rely_on_child": "#/components/schemas/Problem_Plain",
@@ -2640,11 +3303,17 @@
               "waited_on",
               "pauses_lane",
               "already_zero",
+              "model_unlisted",
+              "model_same",
+              "not_stopped",
+              "not_ready",
+              "not_judged",
               "blank",
               "epoch_closed",
               "epoch_live",
               "no_such_epoch",
               "epoch_exists",
+              "model_named",
               "no_such_claim",
               "no_such_start",
               "no_such_copy",
@@ -2662,6 +3331,10 @@
               "unknown_row",
               "not_closed",
               "stale_accept",
+              "not_yield",
+              "not_listed",
+              "bad_why",
+              "always_ask",
               "bad_copy",
               "no_base",
               "no_token",
@@ -2676,7 +3349,8 @@
               "no_open_epoch",
               "no_receiving_epoch",
               "other_packet",
-              "triaging"
+              "triaging",
+              "preview_long"
             ],
             "type": "string"
           },
@@ -2729,6 +3403,36 @@
           "epoch"
         ],
         "title": "Pruned",
+        "type": "object"
+      },
+      "QueueLine": {
+        "additionalProperties": false,
+        "description": "One card in its lane's claim order: its place from the front, 1 first, its band and\nplace in the band, whether a claim may take it now and, if not, what holds it.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "claimable": {
+            "type": "boolean"
+          },
+          "hold": {
+            "$ref": "#/components/schemas/HoldView"
+          },
+          "position": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "seat": {
+            "$ref": "#/components/schemas/Seat"
+          }
+        },
+        "required": [
+          "position",
+          "card",
+          "seat",
+          "claimable"
+        ],
+        "title": "QueueLine",
         "type": "object"
       },
       "ReadView": {
@@ -3332,6 +4036,35 @@
         "title": "RecipeRow",
         "type": "object"
       },
+      "RefusedMove": {
+        "additionalProperties": false,
+        "description": "A move from a yield's menu that would be refused now: the move, the route, the card\nthat route names, the dependents a drop would be made with, and the refusal's code.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "dependents": {
+            "$ref": "#/components/schemas/DependentsWord"
+          },
+          "move": {
+            "$ref": "#/components/schemas/MoveWord"
+          },
+          "step": {
+            "$ref": "#/components/schemas/StepWord"
+          }
+        },
+        "required": [
+          "move",
+          "step",
+          "card",
+          "code"
+        ],
+        "title": "RefusedMove",
+        "type": "object"
+      },
       "Registered": {
         "additionalProperties": false,
         "description": "A revision the store holds, and for a template, rule or skill `mark`: the accepted\nmark of its name after the call, which an accept names as the mark it replaces, none\nwhile no revision of it is accepted.",
@@ -3767,6 +4500,10 @@
             "example": "work",
             "type": "string"
           },
+          "model": {
+            "description": "The one of its lane's models the card names, left out for none.",
+            "type": "string"
+          },
           "moves": {
             "format": "uint32",
             "type": "integer"
@@ -3798,7 +4535,7 @@
       },
       "Seat": {
         "additionalProperties": false,
-        "description": "A card's place on its belt: review and ship gate cards first, then preflight cards,\nbug cards and work cards, each in the order of `position`.",
+        "description": "A card's place on its belt: review and ship gate cards first, then preflight cards,\nbug cards and work cards, each in the order of `position`. The gate cards of a lane a\nscript works are the exception: it takes the highest `position` first, the first to\nopen. A lane's queue gives its cards in the order claims take them.",
         "properties": {
           "band": {
             "$ref": "#/components/schemas/BandWord"
@@ -4196,6 +4933,15 @@
         ],
         "type": "string"
       },
+      "StepWord": {
+        "description": "The route a move is made through, by its operation id: `file_bug` for an escalation,\n`cancel_card` for a drop, `force_card` shipping with `resume` for a resume.",
+        "enum": [
+          "file_bug",
+          "cancel_card",
+          "force_card"
+        ],
+        "type": "string"
+      },
       "SubmissionView": {
         "additionalProperties": false,
         "description": "A submission: what its gates read, what it was made at, a bug card's result and the\nrevisions it names to adopt. A force of a card never submitted has no revision.",
@@ -4470,7 +5216,7 @@
       },
       "TargetBase_ClientBase": {
         "additionalProperties": false,
-        "description": "A commit a claim's client gave, the one its checkout of the target was at: this\nclaim's, or for a gate or bug card the newest claim's of its work card at its pin.",
+        "description": "A commit a claim's client gave, the one its checkout of the target was at: this\nclaim's; for a gate of a work card's own submission, the claim's that made that\nsubmission, across any continues; for any other gate or bug card, the newest claim's\nof its work card at its pin.",
         "properties": {
           "commit": {
             "type": "string"
@@ -4644,12 +5390,75 @@
         ],
         "title": "Written",
         "type": "object"
+      },
+      "YieldLine": {
+        "additionalProperties": false,
+        "description": "A card waiting on a decision: the bug card, what it is, its lane, the card or the lane\nit is filed on, and the sequence of the write that opened it, which a why names as the\nyield's `revision`, and its age in seconds from that write; both none once that write\nis no longer kept.",
+        "properties": {
+          "age": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "card": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/YieldWord"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "opened": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "subject_lane": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "card",
+          "kind",
+          "lane"
+        ],
+        "title": "YieldLine",
+        "type": "object"
+      },
+      "YieldWord": {
+        "description": "What a yield is: `round_cap`, the bug card a round-two `fix` or a split files at the\nrounds cap; `triage_ask`, a triage worker's ask on the bug card it was triaging;\n`owner`, any other bug card on the owner's lane; `lane_fault`, a lane's bug card.",
+        "enum": [
+          "round_cap",
+          "triage_ask",
+          "owner",
+          "lane_fault"
+        ],
+        "type": "string"
+      },
+      "Yields": {
+        "additionalProperties": false,
+        "description": "The cards waiting on a decision, oldest first.",
+        "properties": {
+          "yields": {
+            "items": {
+              "$ref": "#/components/schemas/YieldLine"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "yields"
+        ],
+        "title": "Yields",
+        "type": "object"
       }
     }
   },
   "info": {
     "title": "cm-api",
-    "version": "0.2.0"
+    "version": "0.2.7"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -4717,6 +5526,7 @@
     },
     "/v1/epochs/{epoch}": {
       "put": {
+        "description": "On a working epoch, an admin may change lane kits (the models a lane lists\nand its recipe) and the capacity of model and script lanes, and add lanes.\nNo lane is lost or changed in anything else, and none named `triage` or\n`merge` is added: `epoch_exists`. No model is taken off a lane while a live\ncard names it: `model_named`, with the cards. Each recipe names files with\nan accepted revision. New claims use the new capacity. Existing\nleases and packets stay intact. A full or overfull lane reports zero capacity\nleft until fewer leases are live than its limit. Applying the same table\nchanges nothing, even on a closed epoch.",
         "operationId": "apply_epoch",
         "parameters": [
           {
@@ -4762,7 +5572,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Start an epoch with its lane table, or apply a table to a working epoch that\nchanges only lanes' harness, model, effort and recipe. Each recipe names files with\nan accepted revision. The same table again changes nothing.",
+        "summary": "Start an epoch or update its lane table.",
         "tags": [
           "Admin"
         ]
@@ -5255,9 +6065,135 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Release, ship, cancel or reset a counter of a card, with a reason and what its\ncaller read of the card. One read before a restore, or a release or ship read\nbefore the card was claimed again or its claim submitted, is `stale_edit`.",
+        "summary": "Release, ship, cancel, reset a counter of, resume or continue a card, with a\nreason and what its caller read of the card. One read before a restore, or a\nrelease, ship, resume or continue read before the card was claimed again or its\nclaim submitted, is `stale_edit`. A resume of a card with no live bug card is\n`not_stopped`. A continue of anything but a planned work card that waits on nothing\nelse, its preflight accepted, is `not_ready`, and one whose last submission no gate\njudged with the card pinned and on the lane where it is now is `not_judged`.",
         "tags": [
           "Admin"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/model": {
+      "post": {
+        "operationId": "name_model",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Give a planned work card another of its lane's models, or none, in place of the\none its file names. The card is neither replaced nor re-pinned, and a re-pin puts\nback the file's.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/cards/{card}/preview": {
+      "post": {
+        "operationId": "preview_packets",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Preview"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "The packets a lane table would hand out as a card goes down one of its lanes, and\nnothing written: the card's preflight's, its own, its bug card's after it asks,\neach gate's of each stage, and the merge worker's after its ship gate's conflict,\nwith the reviews of that merge. The table is the body's and need not be applied,\nthe card and the epoch need not exist, and each draft is read in place of the\naccepted revision of its name. The card is claimed in a store made for the call\nand dropped, which holds the accepted recipes and nothing else of this one. A\nrefusal is the one the table, a draft, the card or a claim would have met.",
+        "tags": [
+          "Read"
         ]
       }
     },
@@ -5854,6 +6790,7 @@
     },
     "/v1/epochs/{epoch}/lanes/{lane}/claims": {
       "post": {
+        "description": "On a person's lane, naming a card limits the search to that card and those\nunder it, in belt order. Models and scripts always start at the front of the\nlane and can only take a card within the requested scope. A refusal writes\nnothing. Returns the claim's id, which is returned nowhere else, and the packet.",
         "operationId": "claim",
         "parameters": [
           {
@@ -5909,7 +6846,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Claim the first claimable card on the lane, or only the named card and the cards\nunder it. Returns the claim's id, which is returned nowhere else, and the packet.",
+        "summary": "Claim the first claimable card on the lane.",
         "tags": [
           "Work"
         ]
@@ -5975,6 +6912,59 @@
         "summary": "Pause the lane and file its bug card on `owner`.",
         "tags": [
           "Run"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/lanes/{lane}/queue": {
+      "get": {
+        "operationId": "get_queue",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "lane",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/LaneQueue"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "A lane's live cards in the order a claim takes them: each with its place, whether\na claim may take it now and, if not, what holds it.",
+        "tags": [
+          "Read"
         ]
       }
     },
@@ -6144,6 +7134,163 @@
         "summary": "Prune a closed epoch's events. A packet read after is the bytes its claim stored,\nas before. Pruned again, nothing changes.",
         "tags": [
           "Admin"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/yields": {
+      "get": {
+        "operationId": "list_yields",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Yields"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "The cards waiting on a decision, oldest first, each with what it is: a rounds cap's\nbug card, a triage worker's ask, another bug card on the owner's lane, or a lane's\nfault. One escalated, asked about, claimed, under review, shipped or cancelled is not\nwaiting.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/yields/{card}/moves": {
+      "get": {
+        "operationId": "list_moves",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Moves"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "The moves from a yield's menu that would go through now, each with the route it is\nmade through, the card that route names and what the write would answer, and those\nrefused now, each with its refusal's code. Each is tried as that write, every check\nwith it, and rolled back: nothing is written. A move with no step that works without\na claim is in neither list.",
+        "tags": [
+          "Read"
+        ]
+      },
+      "post": {
+        "operationId": "take_move",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Take one move the moves read lists for a yield now, or escalate it, with a why\nthe API checks and keeps word for word as the event's text, under the token's\n`sub`. The why names the move: an escalation files a bug card by hand on the\nyield's bug card, which lands on the owner's lane and is never a yield itself; a\ndrop cancels the card the yield is filed on with the dependents it names; a resume\nships the yield by force with `resume`. A card that is not a yield is `not_yield`,\na move not listed now `not_listed`, a why with a field missing or empty, naming\nanother yield, generation or opening write, with alternatives that are not every\nother listed move, or citing a card or an event the epoch lacks `bad_why`, and a\nwhy whose rule cites the constitution's §5 (as `§5`, `section 5` or \"Always ask\",\nwith or without an item) on any move but escalate `always_ask`; each writes\nnothing. The same body sent again on the yield its why names is answered as before.",
+        "tags": [
+          "Adjudicate"
         ]
       }
     },
@@ -6474,6 +7621,10 @@
   },
   "servers": [],
   "tags": [
+    {
+      "description": "A session the owner delegated one decision to.",
+      "name": "Adjudicate"
+    },
     {
       "description": "The owner's.",
       "name": "Admin"

@@ -148,6 +148,15 @@ impl ClaimFile {
                     scratch: true,
                 })
             }
+            // A check gate is judged by a script, and its worker comes with a later cm. Refusing
+            // here stops the claim before a worktree is laid out or a model is started.
+            (CardKind::Check, _) => Err(Error::BadReply {
+                operation: "claim",
+                why: format!(
+                    "cm {} has no worker for a check card; a script check needs a later cm",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            }),
             (CardKind::Review | CardKind::Ship, _) => {
                 let text = match self
                     .judges
@@ -1642,6 +1651,21 @@ mod tests {
             ids.push(patch_id(&work, &base, &id(&work, "HEAD"), false).unwrap());
         }
         assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn a_check_claim_is_refused_before_any_worktree_is_made() {
+        let (_dir, work) = repository();
+        let mut file = claim_file(&work, &[]);
+        file.card_kind = crate::api::types::CardKind::Check;
+        let empty = tempfile::tempdir().unwrap();
+        let refused = super::check_out(empty.path(), &file, true, false, None, &[]).unwrap_err();
+        assert!(
+            matches!(&refused, crate::error::Error::BadReply { operation: "claim", why }
+                if why.contains("no worker for a check card")),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
     }
 
     fn claim_file(work: &std::path::Path, reap: &[&str]) -> ClaimFile {
