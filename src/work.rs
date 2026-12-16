@@ -2494,12 +2494,13 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             cancellation.as_deref(),
             &trace,
             launch,
+            harness::Ends::WithResult,
         )
         .map(|mut run| {
             let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
             if let Held::Worktree { file, .. } = &held
                 && let Err(error) = crate::spend::record(
-                    file,
+                    crate::spend::Whose::from(&**file),
                     plan.kit.clone(),
                     &plan.command,
                     run.meter.take(),

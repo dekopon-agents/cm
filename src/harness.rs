@@ -1,5 +1,6 @@
 //! Runs the worker with the packet, keeps its usage, and reads the result from `.cm/`.
-//! For Codex exec, cm can supply the result path and schema as command-line options.
+//! For Codex exec, cm can supply the result path and schema as command-line options, or,
+//! for a session that ends with its own write, the option to run outside a Git checkout.
 
 mod stream;
 
@@ -71,6 +72,18 @@ impl Run {
     }
 }
 
+/// How the command's run is read when it ends, which decides what cm adds to a Codex exec
+/// command.
+#[derive(Clone, Copy)]
+pub(crate) enum Ends {
+    /// A claim's worker: Codex writes its last message to `.cm/result.json`, held to
+    /// `.cm/result.schema.json`.
+    WithResult,
+    /// A session that ends with a write of its own, in a folder that is no Git checkout:
+    /// Codex is given no result file and skips its checkout check.
+    WithWrite,
+}
+
 /// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
 /// input and its standard output passed through. With ten minutes of the lease left (none on
 /// a person's lane) or on cancellation the group gets TERM and a grace period before KILL.
@@ -86,6 +99,7 @@ pub fn ran(
     cancel: Option<&Path>,
     trace: &Span,
     launch: Launch<'_>,
+    ends: Ends,
 ) -> Result<Run, Error> {
     let [program, args @ ..] = command else {
         return Err(Error::Input("no command to run".to_owned()));
@@ -103,16 +117,25 @@ pub fn ran(
         [exec, options @ ..] if exec == "exec" && executable == Some("codex") => {
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
-            if !options_only().any(|arg| {
-                arg.starts_with("-o")
-                    || arg == "--output-last-message"
-                    || arg.starts_with("--output-last-message=")
-            }) {
-                command.args(["--output-last-message", RESULT]);
-                if !options_only()
-                    .any(|arg| arg == "--output-schema" || arg.starts_with("--output-schema="))
-                {
-                    command.args(["--output-schema", SCHEMA]);
+            match ends {
+                Ends::WithResult => {
+                    if !options_only().any(|arg| {
+                        arg.starts_with("-o")
+                            || arg == "--output-last-message"
+                            || arg.starts_with("--output-last-message=")
+                    }) {
+                        command.args(["--output-last-message", RESULT]);
+                        if !options_only().any(|arg| {
+                            arg == "--output-schema" || arg.starts_with("--output-schema=")
+                        }) {
+                            command.args(["--output-schema", SCHEMA]);
+                        }
+                    }
+                }
+                Ends::WithWrite => {
+                    if !options_only().any(|arg| arg == "--skip-git-repo-check") {
+                        command.arg("--skip-git-repo-check");
+                    }
                 }
             }
             options
