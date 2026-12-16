@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 use std::fs;
+use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -409,6 +410,8 @@ enum Artifact<T> {
     Gone(String),
     /// It is there and does not read.
     Unread(String),
+    /// The forge refused the download.
+    Refused(Failed),
 }
 
 /// A release stopped for the owner: the floor of the commit after the newest release is a
@@ -867,6 +870,11 @@ enum Problem {
     },
     Repository(String),
     Unreached(String),
+    /// The forge refused the download of a successful run's floor.
+    Floor {
+        run: u64,
+        failed: Failed,
+    },
     State {
         path: PathBuf,
         why: String,
@@ -898,6 +906,11 @@ impl fmt::Display for Problem {
                 "neither the newest release's commit {commit} nor its parent is on main's \
                  first-parent line within {} commits",
                 PAGES * 100
+            ),
+            Self::Floor { run, failed } => write!(
+                f,
+                "the forge refused the {FLOOR} of CI run {run}, reading it again next pass: \
+                 {failed}"
             ),
             Self::State { path, why } => write!(f, "{}: {why}", path.display()),
         }
@@ -1099,9 +1112,17 @@ impl Gh<'_> {
     /// that uploaded one. A run that did not succeed counts as none.
     fn floor(&self, sha: &str) -> Result<Floored, Problem> {
         let runs = self.runs_on(sha)?;
+        let mut gone = Vec::new();
         for run in runs.iter().filter(|run| run.ended() == Some("success")) {
             match self.artifact::<FloorFile>(run.id, FLOOR)? {
-                Artifact::Gone(_) => {}
+                Artifact::Gone(why) => gone.push(format!("run {}: {why}", run.id)),
+                // Not a missing floor: one that could say major is read again next pass.
+                Artifact::Refused(failed) => {
+                    return Err(Problem::Floor {
+                        run: run.id,
+                        failed,
+                    });
+                }
                 Artifact::Read(file) => {
                     return Ok(Floored::Read {
                         bump: file.bump,
@@ -1124,10 +1145,14 @@ impl Gh<'_> {
         if !running.is_empty() {
             return Ok(Floored::Running(running));
         }
-        Ok(Floored::Missing(format!(
+        let mut why = format!(
             "no successful run of the {} on {sha} uploaded one",
             runs.len()
-        )))
+        );
+        if !gone.is_empty() {
+            why = format!("{why} ({})", gone.join("; "));
+        }
+        Ok(Floored::Missing(why))
     }
 
     /// The preview run's artifact: `Ok(Err(why))` when the forge has none, or it does not read.
@@ -1135,6 +1160,7 @@ impl Gh<'_> {
         Ok(match self.artifact(run, ARTIFACT)? {
             Artifact::Read(preview) => Ok(preview),
             Artifact::Gone(why) | Artifact::Unread(why) => Err(why),
+            Artifact::Refused(failed) => Err(failed.to_string()),
         })
     }
 
@@ -1159,8 +1185,11 @@ impl Gh<'_> {
             let said = failed.to_string();
             // `gh` says so when the run has no artifact of that name, or it expired.
             let gone = said.contains("no valid artifacts") || said.contains("no artifact matches");
-            if gone || Answer::of(&failed) == Answer::Refused {
+            if gone {
                 return Ok(Artifact::Gone(said));
+            }
+            if Answer::of(&failed) == Answer::Refused {
+                return Ok(Artifact::Refused(failed));
             }
             return Err(failed.into());
         }
@@ -1581,6 +1610,16 @@ impl Releaser {
         if let Some(step) = reconcile(s, gh, store, &named)? {
             return Ok(step);
         }
+        // Before any attempt is adopted: a preview of the held source, by hand or not, is no
+        // release until the owner tags a newer one.
+        match &store.kept.held {
+            Some(held) if newest > held.after => {
+                store.kept.held = None;
+                store.save()?;
+            }
+            Some(held) => return Ok(Step::Held(held.clone())),
+            None => {}
+        }
         // The attempt in flight stands until it ends: a newer run, by hand or not, does not
         // replace it. With none in flight, the loop adopts the newest preview.
         let attempt = match &store.kept.flight {
@@ -1617,15 +1656,6 @@ impl Releaser {
                     store.end(s, attempt.version, attempt.source, &outcome)?;
                 }
             }
-        }
-        match &store.kept.held {
-            Some(held) if held.after == newest => return Ok(Step::Held(held.clone())),
-            Some(_) => {
-                // A newer release is tagged: the owner chose.
-                store.kept.held = None;
-                store.save()?;
-            }
-            None => {}
         }
         let merges = gh.merges(&gh.peel(&newest_tag.object)?, &s.card_prefix)?;
         if let Some(failed) = store
@@ -2085,6 +2115,8 @@ async fn file_owner_card(epoch: &Id, s: &Settings, held: &Held) -> Result<Id, Er
     let folder = s.owner_cards.as_ref().ok_or_else(|| {
         Error::Input("[release] names no owner_cards folder to write the card in".to_owned())
     })?;
+    // The client first: without a plan token, nothing is written or pushed.
+    let plan = with(epoch, "plan")?;
     let card: Id = format!("release-after-{}-is-major", held.after)
         .parse()
         .map_err(Error::Input)?;
@@ -2100,20 +2132,47 @@ async fn file_owner_card(epoch: &Id, s: &Settings, held: &Held) -> Result<Id, Er
          No release of {repo} is cut until a release newer than {tag} is tagged: tag one by \
          hand, and the loop counts from it.\n"
     );
-    fs::write(&file, text).map_err(|e| Error::io(&file, e))?;
+    write_new(&file, &text)?;
     let draft = git::Draft::read(&file)?;
     let body = types::CardBody {
         file: git::publish(&draft, None)?,
         lane: "owner".to_owned(),
     };
-    call!(
-        with(epoch, "plan")?,
-        create_card,
-        epoch.as_str(),
-        card.as_str(),
-        &body
-    )?;
+    call!(plan, create_card, epoch.as_str(), card.as_str(), &body)?;
     Ok(card)
+}
+
+/// Creates `file` holding `text`. A file already there is taken only when it is a regular file
+/// holding the same text, as a pass that was cut short leaves it; any other is left untouched.
+fn write_new(file: &Path, text: &str) -> Result<(), Error> {
+    let io = |e| Error::io(file, e);
+    match fs::File::create_new(file) {
+        Ok(mut made) => {
+            if let Err(e) = made
+                .write_all(text.as_bytes())
+                .and_then(|()| made.sync_all())
+            {
+                // Ours, made just now: a retry writes it whole.
+                drop(made);
+                if let Err(removed) = fs::remove_file(file) {
+                    tracing::info!("cm run: release: {}: {removed}", file.display());
+                }
+                return Err(io(e));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let regular = fs::symlink_metadata(file).map_err(io)?.is_file();
+            if regular && fs::read(file).map_err(io)? == text.as_bytes() {
+                return Ok(());
+            }
+            Err(Error::Input(format!(
+                "{} is already there with other content; left as it is",
+                file.display()
+            )))
+        }
+        Err(e) => Err(io(e)),
+    }
 }
 
 /// Posts each ended attempt's line the webhook has not taken yet; one it refuses is tried
