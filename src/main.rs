@@ -11,6 +11,7 @@
 
 mod api;
 mod board;
+mod compat;
 mod config;
 mod error;
 mod git;
@@ -229,6 +230,9 @@ Example settings.toml prices in USD per million tokens
     },
     /// The API's version, schema, oldest cm accepted, runner and copy ages (no token).
     Health,
+    /// This cm against the live API.
+    #[command(subcommand)]
+    Api(ApiCommand),
     /// Template, rule and skill revisions.
     #[command(subcommand)]
     Revision(RevisionCommand),
@@ -244,6 +248,14 @@ Example settings.toml prices in USD per million tokens
     Taint(TaintCommand),
     /// Replace this cm with a release: the given version, or the oldest the API accepts.
     Upgrade { version: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum ApiCommand {
+    /// Whether this cm reads every answer the API can send (no token): compares the document
+    /// it was built from with the API's /openapi.json on each route this cm has. Exits
+    /// non-zero, naming the first route or schema it cannot read, when it does not.
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -641,6 +653,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         } => plan::packet(&ctx, &card, generation, lane.zip(claim)).await,
         Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
         Command::Health => plan::health(&ctx).await,
+        Command::Api(ApiCommand::Check) => compat::check(&ctx).await,
         Command::Revision(RevisionCommand::Register {
             kind,
             id,

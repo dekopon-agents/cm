@@ -138,6 +138,8 @@ pub enum Error {
     Stale(String),
     /// A report never reached the API and was kept in `.cm/unsent.json`.
     Unsent(String),
+    /// The live API can send an answer this cm cannot read: every reason, sorted.
+    Incompatible(Vec<String>),
     /// A named answer acquired a claim for another card.
     AnswerClaimMismatch {
         expected: String,
@@ -197,6 +199,7 @@ impl Error {
             | Self::Stale(_)
             | Self::Unsent(_)
             | Self::AnswerClaimMismatch { .. }
+            | Self::Incompatible(_)
             | Self::AnswerRelease { .. } => false,
         }
     }
@@ -360,6 +363,14 @@ impl fmt::Display for Error {
                     f,
                     "asked to answer {expected}, but the launch claimed {claimed}"
                 )
+            }
+            Self::Incompatible(reasons) => {
+                f.write_str("this cm cannot read every answer the API can send: ")?;
+                f.write_str(reasons.first().map_or("", String::as_str))?;
+                match reasons.len() {
+                    0 | 1 => Ok(()),
+                    n => write!(f, " (and {} more)", n - 1),
+                }
             }
             Self::AnswerRelease {
                 stopped,
