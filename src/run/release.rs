@@ -30,6 +30,9 @@ use crate::id::Id;
 use crate::plan::{call, with};
 use crate::spawn::Class;
 
+mod deploy;
+mod turn;
+
 const MAIN: &str = "main";
 /// What a tag, a prefix or a workflow's name cannot hold as is in a path or a query.
 const PART: &AsciiSet = &CONTROLS
@@ -83,6 +86,8 @@ pub(super) struct Settings {
     /// A folder in a checkout of the card files' repository, on its `main`: an owner card the
     /// release files is written there, pushed and registered on the `owner` lane.
     owner_cards: Option<PathBuf>,
+    /// `[release.deploy]`: deploys each release once it is ready.
+    deploy: Option<deploy::Settings>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
@@ -1305,7 +1310,7 @@ impl Gh<'_> {
         }
     }
 
-    fn dispatch(&self, workflow: &str, inputs: [(&str, &str); 4]) -> Result<(), Failed> {
+    fn dispatch(&self, workflow: &str, inputs: &[(&str, &str)]) -> Result<(), Failed> {
         let fields: Vec<String> = inputs.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let mut args = vec!["workflow", "run", workflow, "-R", self.repo, "--ref", MAIN];
         for field in &fields {
@@ -1375,6 +1380,9 @@ struct Ended {
     /// Where the version came from, for a release the loop cut.
     #[serde(default)]
     basis: Option<Basis>,
+    /// The core and chart tags of a release, which the deploy reads.
+    #[serde(default)]
+    tags: Option<[String; 2]>,
     /// The line the webhook has not taken yet.
     untold: Option<String>,
 }
@@ -1502,6 +1510,10 @@ impl Store {
                 Outcome::Released { .. } => Ending::Released,
                 Outcome::Failed(_) => Ending::Failed,
             },
+            tags: match outcome {
+                Outcome::Released { tags, .. } => Some(tags.clone()),
+                Outcome::Failed(_) => None,
+            },
             untold: s.webhook_file.is_some().then_some(line),
         });
         let over = self.kept.ended.len().saturating_sub(ENDED);
@@ -1562,15 +1574,18 @@ struct Found<'a> {
     charted: Version,
 }
 
-/// What the loop keeps between passes besides `release.json`: the artifacts read.
+/// What the loop keeps between passes besides `release.json`: the artifacts read, and the
+/// deploy's check in flight.
 #[derive(Default)]
 pub(super) struct Releaser {
     previews: BTreeMap<u64, Preview>,
+    deployer: deploy::Deployer,
 }
 
 impl Releaser {
     /// One pass of the release: reads, at most one write, and a line in the log saying where it
     /// stopped. A finished release is logged once and posted to the webhook until it takes it.
+    /// Then, with `[release.deploy]` enabled, one pass of the deploy of the newest release.
     pub(super) async fn pass(&mut self, epoch: &Id, settings: &Settings, dir: &Path) {
         let repo = &settings.repository;
         let gh = Gh { dir, repo };
@@ -1590,6 +1605,13 @@ impl Releaser {
             Err(problem) => tracing::info!("cm run: release: {repo}: {problem}"),
         }
         tell(settings, &mut store).await;
+        if let Some(deploy) = settings.deploy.as_ref().filter(|d| d.enabled) {
+            // The newest release that was ready: only a release ends with its tags.
+            let released = store.kept.ended.iter().rev().find_map(|e| e.tags.as_ref());
+            self.deployer
+                .pass(epoch, settings, deploy, dir, released)
+                .await;
+        }
     }
 
     fn step(&mut self, s: &Settings, gh: &Gh, store: &mut Store) -> Result<Step, Problem> {
@@ -1726,7 +1748,7 @@ impl Releaser {
             basis: Some(basis.clone()),
         };
         if let Some(failure) =
-            store.write(pending, Some(flight), || gh.dispatch(&s.workflow, inputs))?
+            store.write(pending, Some(flight), || gh.dispatch(&s.workflow, &inputs))?
         {
             store.end(s, next, &merges.head, &Outcome::Failed(failure))?;
             return Ok(Step::Blocked {
@@ -1863,7 +1885,7 @@ impl Releaser {
                     .and_then(|f| f.basis.clone()),
             };
             if let Some(failure) =
-                store.write(pending, Some(flight), || gh.dispatch(&s.workflow, inputs))?
+                store.write(pending, Some(flight), || gh.dispatch(&s.workflow, &inputs))?
             {
                 return failed(failure);
             }

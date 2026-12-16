@@ -390,6 +390,64 @@ answer that the forge still does not show after 30 minutes fails the attempt. A 
 failed release is logged once and posted as one line to the webhook. `release.json` keeps the
 line until the webhook takes it, trying again each pass.
 
+#### Deploying each release
+
+With `[release.deploy]` and `enabled = true`, the loop deploys each release that is ready,
+as soon as it is, with no one approving it. It says the release is deployed only once the new
+version is the one serving; otherwise it names the step that failed and what it saw.
+
+```toml
+[release.deploy]
+enabled = true
+repository = "example-org/example-deploy"
+workflow = "deploy.yml"
+file = "apps/example/pins.yaml"
+branch = "pins/example-{core}"
+lines = ["appVersion: {core}", "chartVersion: {chart}", "image: {digest}"]
+render_check = "render"
+probe_workflow = "probe.yml"
+image = "ghcr.io/example-org/example-app:v{core}"
+argo_url = "https://argo.example.net"
+argo_token_file = "argo-token"
+argo_header_files = ["proxy-id-header"]   # optional: each file holds one `Name: value`
+argo_apps = ["homelab", "example"]        # the parent app, then the deployed app
+check_url = "https://gateway.example.net/webhooks/check"
+check_secret_file = "check-secret"
+check_text = "deploy check: answer with one word"
+```
+
+`{core}` and `{chart}` are the release's versions without their tag prefixes; `{digest}` is
+the `sha256:` digest the GitHub release of the core tag names for `image`, on the line under
+"Container images" whose image tag is exactly `image`.
+
+The deploy repository's workflow makes every write there. It takes `action` (`open`, `update`
+or `merge`), `file`, `branch`, `lines` (a JSON list), `expected_head` and `rollback`, and names
+its runs `deploy <branch> <action> <expected_head>`. The loop dispatches `open` at `main`'s
+head, waits for the pull request and its `render_check` on its head, dispatches `update` first
+if `main` moved, then `merge` at the head. A run already queued or running for the branch is
+waited for, never dispatched again. A failed render check (a release that needs a config change
+in the deploy repository) stops the deploy there.
+
+After the merge, the live check, within 30 minutes:
+
+1. The parent app is Synced at the merge commit; it is refreshed once if not after a minute.
+2. The deployed app is Synced at the merge commit and Healthy, and its last operation succeeded
+   on the new chart version. An operation still running on the old chart while the spec names
+   the new one for 2 minutes is terminated once.
+3. Every image of every pod in the deployed app's resource tree is the pinned digest.
+4. The probe workflow's push run for the merge commit succeeded.
+5. One request to the gateway's check transport, signed with `x-hub-signature-256` over the
+   body `{"text": check_text, "timestamp": <Unix seconds>}`, answers
+   `200 {"outcome":"answered"}` within 10 minutes. Any other answer fails the step, and the
+   notice names the status and the body's `outcome` and `errorType`; the reply's text never
+   comes back. The request runs beside the loop's passes, and a loop stopped while it is open
+   fails the step as `no answer`.
+
+Each pass makes at most one write (a dispatch, the refresh, the terminate or the check) and
+logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,
+each write recorded before it is made, and which releases were deployed or failed: each is tried
+once. The outcome is one line in the log, posted to the release's webhook.
+
 ### Local spend
 
 `cm spend` totals known list prices in US dollars across all epochs on this machine

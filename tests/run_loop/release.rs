@@ -1667,3 +1667,6 @@ fn a_refused_floor_download_is_read_again_not_taken_as_missing() {
     passes(&rig, &api, 1);
     assert_eq!(writes(&rig), vec![dispatch_of(&head, "0.122.1")]);
 }
+
+#[path = "deploy.rs"]
+mod deploy;
