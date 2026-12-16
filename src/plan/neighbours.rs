@@ -17,8 +17,7 @@ use crate::error::Error;
 use crate::git::{self, Oid};
 use crate::id::Id;
 
-/// Cards with one of these classes, the owner's and the Mac lane's, are never checked and
-/// never listed.
+/// Cards with one of these classes are never checked and never listed.
 const NEVER: [&str; 2] = ["owner-question", "credential"];
 
 /// A card a writer could fold the new card into.
@@ -59,7 +58,7 @@ impl fmt::Display for Neighbour {
 
 /// A card file's header, as far as the check reads it: the TOML between its opening `+++`
 /// line and the next.
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct Header {
     title: Option<String>,
     repo: Option<String>,
@@ -104,7 +103,8 @@ struct Planned<'a> {
 /// `path` in the checkout at `root`: each planned card of the lane, in the board's order,
 /// that is in the same repository, never submitted, not moved ahead of an older card, not a
 /// triage child or a takeover, not waiting on a bug card, relied on by no card, and not one
-/// `card` relies on. None for a card of the owner's or the Mac lane's classes.
+/// `card` relies on. None for a card of the `NEVER` classes, and none,
+/// said on stderr, when `text` has no header to read its repository from.
 pub async fn neighbours(
     epoch: &Id,
     read: &Client,
@@ -114,7 +114,14 @@ pub async fn neighbours(
     path: &str,
     text: &str,
 ) -> Result<Vec<Neighbour>, Error> {
-    let own = Header::read(text).unwrap_or_default();
+    let own = match Header::read(text) {
+        Ok(own) => own,
+        Err(why) => {
+            // With no header there is no repository to compare: the check is skipped, saying why.
+            eprintln!("{path}: {why}, so no planned card beside it was checked");
+            return Ok(Vec::new());
+        }
+    };
     if own.never() {
         return Ok(Vec::new());
     }

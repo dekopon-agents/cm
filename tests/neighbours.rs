@@ -265,6 +265,22 @@ fn alone_with_no_neighbours_changes_nothing() {
 }
 
 #[test]
+fn a_new_card_without_a_header_is_checked_against_nothing_and_says_why() {
+    let rig = Rig::new();
+    let pinned = rig.add("other", &file("The other card", "o/r", ""), 1_000);
+    rig.write_new("no header\n");
+    let api = api(vec![card("other", &pinned, 1)]);
+    let out = rig.create(&api, &[]);
+    let (_, err) = text(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("cards/new.md: it opens with no +++ header, so no planned card"),
+        "{err}"
+    );
+    assert_eq!(creations(&api).len(), 1);
+}
+
+#[test]
 fn an_empty_why_is_refused() {
     let rig = Rig::new();
     rig.write_new(&file("The new card", "o/r", ""));
