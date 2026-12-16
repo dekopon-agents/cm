@@ -74,10 +74,10 @@ fn a_property_the_client_requires_and_the_api_lacks_is_refused() {
 #[test]
 fn a_property_the_api_sends_and_the_client_does_not_list_is_refused() {
     let mut live = document();
-    claim_view(&mut live)["properties"]["claim"] = json!({"type": "string"});
+    claim_view(&mut live)["properties"]["unknown_field"] = json!({"type": "string"});
     let said = refused(live);
     assert!(
-        said.contains("StateView_ClaimView: the API sends `claim`"),
+        said.contains("StateView_ClaimView: the API sends `unknown_field`"),
         "{said}"
     );
 }
@@ -118,7 +118,7 @@ fn a_path_the_api_lacks_is_refused_by_name() {
 #[test]
 fn several_refusals_name_the_first_sorted_and_count_the_rest() {
     let mut live = document();
-    claim_view(&mut live)["properties"]["claim"] = json!({"type": "string"});
+    claim_view(&mut live)["properties"]["unknown_field"] = json!({"type": "string"});
     live["paths"]
         .as_object_mut()
         .unwrap()

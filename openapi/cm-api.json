@@ -4033,8 +4033,11 @@
       },
       "StateView_ClaimView": {
         "additionalProperties": false,
-        "description": "A card's open claim, by its launch: its generation, the end of its lease (none on a\nlane a person works), whether a lapse cut it short, and the card the claim named.",
+        "description": "A card's open claim: its id, its launch, its generation, the end of its lease (none on\na lane a person works), whether a lapse cut it short, and the card the claim named.",
         "properties": {
+          "claim": {
+            "type": "string"
+          },
           "cut": {
             "type": "boolean"
           },
