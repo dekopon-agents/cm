@@ -11,6 +11,15 @@
 //! probe workflow's push run for the merge commit succeeded; and one signed turn through the
 //! gateway's check transport answered. Only then is the release deployed.
 //!
+//! A live check that fails puts the previous release back by itself, and tells the owner after
+//! in one line. The previous release is the one whose pin lines the failed deploy's merge
+//! replaced. cm opens and merges a rollback of it through the same workflow, with `rollback`
+//! set, and runs the same live check on the rollback's merge. It opens none when `main` no longer
+//! pins the failed release (the probe or a person put something back first: what `main` pins is
+//! checked instead), or when the two releases do not declare the same store schema: the failed
+//! release stays up and an owner card says why. A rollback that fails is not tried again, and a
+//! release that was rolled back is never deployed again.
+//!
 //! Each pass makes at most one write, a dispatch, a refresh, a terminate or the turn, and reads
 //! the rest back. `deploy.json` in the state directory keeps the deploy in flight, each write
 //! recorded before it is made, and the deploys that ended, with any line the webhook has not
@@ -21,6 +30,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use percent_encoding::utf8_percent_encode;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
@@ -79,6 +90,14 @@ pub(super) struct Settings {
     check_secret_file: PathBuf,
     /// The message the check's turn is asked.
     check_text: String,
+    /// The file in the release repository, at a core tag, naming the store schema that release
+    /// runs on. A rollback crosses no schema move.
+    #[serde(default = "store_schema")]
+    store_schema: String,
+}
+
+fn store_schema() -> String {
+    "crates/dekopon-gatewayd/store-schema".to_owned()
 }
 
 /// What the deploy fills its templates with.
@@ -95,6 +114,128 @@ impl Pins<'_> {
             .replace("{chart}", self.chart)
             .replace("{digest}", self.digest)
     }
+}
+
+/// What a template's holes are filled with, in [`Pins`] order.
+const HOLES: [&str; 3] = ["{core}", "{chart}", "{digest}"];
+
+/// The holes `template` reads off `line`, each with its index in [`HOLES`]: every literal part
+/// of the template matches, and each hole is at least one character, up to the next literal or
+/// the template's end.
+/// None when the line is another, or two holes touch and cannot be told apart.
+fn unfill(template: &str, line: &str) -> Option<Vec<(usize, String)>> {
+    let next = |text: &str| {
+        HOLES
+            .iter()
+            .enumerate()
+            .filter_map(|(i, hole)| Some((text.find(hole)?, i, hole.len())))
+            .min()
+    };
+    let (mut template, mut line) = (template, line);
+    let mut found = Vec::new();
+    while let Some((at, i, len)) = next(template) {
+        line = line.strip_prefix(&template[..at])?;
+        template = &template[at + len..];
+        let after = next(template).map(|(at, ..)| at);
+        let literal = &template[..after.unwrap_or(template.len())];
+        let value = match after {
+            // The last hole runs to the template's end.
+            None => line.strip_suffix(literal)?.len(),
+            Some(_) if literal.is_empty() => return None,
+            Some(_) => line.find(literal)?,
+        };
+        if value == 0 {
+            return None;
+        }
+        found.push((i, line[..value].to_owned()));
+        line = &line[value..];
+    }
+    (line == template).then_some(found)
+}
+
+/// A release a pin file names, read back through the templates that wrote it.
+struct Pinned {
+    /// Its core tag.
+    tag: String,
+    /// What the templates were filled with: the core and chart versions and the digest.
+    holes: [String; 3],
+}
+
+/// The holes the pin file `text` fills through `templates`, in [`HOLES`] order: each template
+/// matches one of its lines, trimmed, and every hole reads the same wherever it is. A template
+/// that matches lines reading two ways takes the ones not also in `unchanged`, the pin file the
+/// other release left: a line both hold is not a pin either of them wrote. None when a template
+/// matches no line, or still reads two ways, or a hole is in none of them, or reads two ways.
+fn pinned(templates: &[String], text: &str, unchanged: &str) -> Option<[String; 3]> {
+    let mut holes: [Option<String>; 3] = Default::default();
+    for template in templates {
+        let matches = |left: Option<&str>| {
+            let mut read: Vec<Vec<(usize, String)>> = text
+                .lines()
+                .filter(|line| left.is_none_or(|other| !holds(other, &[(*line).to_owned()])))
+                .filter_map(|line| unfill(template.trim(), line.trim()))
+                .collect();
+            read.sort();
+            read.dedup();
+            read
+        };
+        let mut read = matches(None);
+        if read.len() > 1 {
+            read = matches(Some(unchanged));
+        }
+        let [found] = <[_; 1]>::try_from(read).ok()?;
+        for (i, value) in found {
+            match &holes[i] {
+                Some(seen) if *seen != value => return None,
+                _ => holes[i] = Some(value),
+            }
+        }
+    }
+    let [Some(core), Some(chart), Some(digest)] = holes else {
+        return None;
+    };
+    Some([core, chart, digest])
+}
+
+impl Pinned {
+    /// The release the pin file `text` pins, as [`pinned`] reads it.
+    fn read(release: &super::Settings, s: &Settings, text: &str, unchanged: &str) -> Option<Self> {
+        let holes = pinned(&s.lines, text, unchanged)?;
+        Some(Self {
+            tag: format!("{}{}", release.tag_prefix, holes[0]),
+            holes,
+        })
+    }
+
+    fn pins(&self) -> Pins<'_> {
+        let [core, chart, digest] = &self.holes;
+        Pins {
+            core,
+            chart,
+            digest,
+        }
+    }
+
+    /// The flight that puts it back after `back`, at `stage`.
+    fn flight(&self, s: &Settings, stage: Stage, back: Back) -> Flight {
+        let pins = self.pins();
+        Flight {
+            core: self.tag.clone(),
+            chart_version: pins.chart.to_owned(),
+            digest: pins.digest.to_owned(),
+            branch: pins.fill(&s.branch),
+            lines: s.lines.iter().map(|line| pins.fill(line)).collect(),
+            stage,
+            back: Some(back),
+        }
+    }
+}
+
+/// Every one of `lines` is a line of `text`, both trimmed.
+fn holds(text: &str, lines: &[String]) -> bool {
+    lines
+        .iter()
+        .all(|line| text.lines().any(|had| had.trim() == line.trim()))
 }
 
 /// The digest the release names for `image` under its "Container images" heading: on the line
@@ -190,6 +331,51 @@ struct Flight {
     branch: String,
     lines: Vec<String>,
     stage: Stage,
+    /// The deploy whose live check failed, when this flight puts the previous release back.
+    #[serde(default)]
+    back: Option<Back>,
+}
+
+/// A deploy whose live check failed, and how the release before it came back.
+#[derive(Clone, Deserialize, Serialize)]
+struct Back {
+    /// The failed release's core tag: it ends with the rollback, and is not deployed again.
+    core: String,
+    /// The failed deploy's merge commit.
+    merge: String,
+    /// Where its live check failed: `at step N (...): what it saw`.
+    failed: String,
+    /// The failed release's pin lines: while `main` holds them, it is what runs.
+    #[serde(default)]
+    lines: Vec<String>,
+    how: How,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum How {
+    /// cm opened and merged a rollback.
+    Rollback,
+    /// `main` no longer pinned the failed release: what it pins is checked, nothing opened.
+    Found,
+}
+
+impl Back {
+    /// The one line the owner is told: what failed, then `outcome`.
+    fn told(&self, repo: &str, outcome: &str) -> String {
+        format!(
+            "{repo}: the deploy of {} failed {}; it merged as {}. {outcome}",
+            self.core, self.failed, self.merge
+        )
+    }
+
+    /// What was put back, for the line.
+    fn put(&self, core: &str, merge: &str) -> String {
+        match self.how {
+            How::Rollback => format!("Rolled back to {core}, merged as {merge}"),
+            How::Found => format!("main had already gone back to {core}, at {merge}"),
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -209,6 +395,12 @@ enum Stage {
         since: u64,
     },
     Live(Live),
+    /// The live check after the merge failed: the next pass puts the previous release back.
+    Failed {
+        merge: String,
+        /// `at step N (...): what it saw`.
+        failed: String,
+    },
 }
 
 /// The live check after the merge.
@@ -225,6 +417,19 @@ struct Live {
     terminated: bool,
     /// When the turn was sent.
     sent: Option<u64>,
+}
+
+impl Live {
+    fn new(merge: String, since: u64) -> Self {
+        Self {
+            merge,
+            since,
+            refreshed: false,
+            stuck: None,
+            terminated: false,
+            sent: None,
+        }
+    }
 }
 
 /// A step of the live check.
@@ -371,6 +576,16 @@ enum Step {
     Answering {
         seconds: u64,
     },
+    /// The live check failed; the next pass puts the previous release back.
+    Failing {
+        tag: String,
+        failed: String,
+    },
+    /// `main` no longer pins the failed release: the release it pins is checked instead.
+    Found {
+        main: String,
+        tag: String,
+    },
     /// The deploy ended, and its line was logged.
     Ended,
 }
@@ -411,6 +626,12 @@ impl fmt::Display for Step {
                     "waiting for the check's answer, sent {seconds} seconds ago"
                 )
             }
+            Self::Failing { tag, failed } => write!(f, "the deploy of {tag} failed {failed}"),
+            Self::Found { main, tag } => write!(
+                f,
+                "main at {main} no longer pins the failed release; checking the release it pins, \
+                 {tag}"
+            ),
             Self::Ended => f.write_str("the deploy ended"),
         }
     }
@@ -461,6 +682,16 @@ struct Kept {
     /// The newest deploys that ended, newest last.
     #[serde(default)]
     ended: Vec<Ended>,
+    /// Owner cards not filed yet, each tried again every pass until it is.
+    #[serde(default)]
+    cards: Vec<OwnerCard>,
+}
+
+/// An owner card to file in `owner_cards`.
+#[derive(Deserialize, Serialize)]
+struct OwnerCard {
+    card: Id,
+    text: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -534,6 +765,9 @@ impl Store {
         Ok(Step::Ended)
     }
 
+    /// Ends the deploy of `tag` as failed. A failed live check is kept for the rollback instead,
+    /// and a rollback that fails ends the release it would have put back after, never tried
+    /// again.
     fn fail(
         &mut self,
         release: &super::Settings,
@@ -541,6 +775,42 @@ impl Store {
         failure: Failure,
     ) -> Result<Step, Problem> {
         let repo = &release.repository;
+        if let Some(flight) = self.kept.flight.clone() {
+            let merged = match &flight.stage {
+                Stage::Live(live) => Some(live.merge.clone()),
+                _ => None,
+            };
+            if let Some(back) = flight.back {
+                // Merged, what was put back is what runs; else the failed release still is.
+                let outcome = match merged {
+                    Some(merge) => format!(
+                        "{}: its live check failed {failure}. Nothing more is tried: the app is \
+                         down and needs the owner.",
+                        back.put(&flight.core, &merge)
+                    ),
+                    None => format!(
+                        "The rollback to {} failed: {failure}. Nothing more is tried: {} stays up \
+                         and needs the owner.",
+                        flight.core, back.core
+                    ),
+                };
+                return self.end(release, &back.core, back.told(repo, &outcome));
+            }
+            if let (Some(merge), Failure::Live { .. }) = (merged, &failure) {
+                let failed = failure.to_string();
+                self.keep(Flight {
+                    stage: Stage::Failed {
+                        merge,
+                        failed: failed.clone(),
+                    },
+                    ..flight
+                })?;
+                return Ok(Step::Failing {
+                    tag: tag.to_owned(),
+                    failed,
+                });
+            }
+        }
         let line = match failure {
             Failure::Live { check, saw } => {
                 format!("{repo}: the deploy of {tag} failed at {check}: {saw}")
@@ -602,6 +872,22 @@ struct Head {
 }
 
 #[derive(Deserialize, Serialize)]
+struct Contents {
+    encoding: String,
+    content: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Commit {
+    parents: Vec<Parent>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Parent {
+    sha: String,
+}
+
+#[derive(Deserialize, Serialize)]
 struct CheckRuns {
     check_runs: Vec<CheckRun>,
 }
@@ -625,6 +911,37 @@ impl Gh<'_> {
     fn main(&self) -> Result<String, Failed> {
         let path = format!("repos/{}/git/ref/heads/{}", self.repo, super::MAIN);
         Ok(self.api::<GitRef>(&path)?.object.sha)
+    }
+
+    /// The text of the file at `path` at the commit, branch or tag `at`; none when the forge has
+    /// no such file there.
+    fn file(&self, path: &str, at: &str) -> Result<Option<String>, Failed> {
+        let at = utf8_percent_encode(at, PART);
+        let path = format!("repos/{}/contents/{path}?ref={at}", self.repo);
+        let contents: Contents = match self.api(&path) {
+            Ok(contents) => contents,
+            Err(Failed::Other(why)) if why.contains("HTTP 404") => return Ok(None),
+            Err(failed) => return Err(failed),
+        };
+        let unread = |why: &dyn fmt::Display| Failed::Other(format!("{path}: {why}"));
+        if contents.encoding != "base64" {
+            return Err(unread(&format!("encoded {}", contents.encoding)));
+        }
+        let packed: String = contents.content.split_whitespace().collect();
+        let bytes = STANDARD.decode(packed).map_err(|e| unread(&e))?;
+        String::from_utf8(bytes).map(Some).map_err(|e| unread(&e))
+    }
+
+    /// The first parent of `sha`: `main` before a pull request's merge.
+    fn parent(&self, sha: &str) -> Result<String, Failed> {
+        let path = format!("repos/{}/commits/{sha}", self.repo);
+        let commit: Commit = self.api(&path)?;
+        commit
+            .parents
+            .into_iter()
+            .next()
+            .map(|parent| parent.sha)
+            .ok_or_else(|| Failed::Other(format!("{path}: the commit has no parent")))
     }
 
     /// The newest pull requests from `branch`, open or not.
@@ -978,6 +1295,7 @@ impl Deployer {
             Err(problem) => tracing::info!("cm run: deploy: {repo}: {problem}"),
         }
         tell(release, &mut store).await;
+        file_cards(epoch, release, &mut store).await;
     }
 
     async fn step(
@@ -992,6 +1310,10 @@ impl Deployer {
             dir,
             repo: &s.repository,
         };
+        let source = Gh {
+            dir,
+            repo: &release.repository,
+        };
         let Some(mut flight) = store.kept.flight.clone() else {
             let Some([core, chart]) = released else {
                 return Ok(None);
@@ -999,10 +1321,6 @@ impl Deployer {
             if store.kept.ended.iter().any(|e| e.tag == *core) {
                 return Ok(None);
             }
-            let source = Gh {
-                dir,
-                repo: &release.repository,
-            };
             return start(release, s, &source, &gh, store, core, chart).map(Some);
         };
         let tag = flight.core.clone();
@@ -1060,14 +1378,7 @@ impl Deployer {
                                 };
                                 return store.fail(release, &tag, failure).map(Some);
                             };
-                            Stage::Live(Live {
-                                merge,
-                                since: merged_since(&s.repository, merged_at),
-                                refreshed: false,
-                                stuck: None,
-                                terminated: false,
-                                sent: None,
-                            })
+                            Stage::Live(Live::new(merge, merged_since(&s.repository, merged_at)))
                         }
                     };
                     store.keep(flight.clone())?;
@@ -1087,6 +1398,22 @@ impl Deployer {
                     let head = pull.head.sha.clone();
                     let main = gh.main()?;
                     if main != base {
+                        // A rollback is brought up to `main` only while `main` still runs the
+                        // failed release: else someone was first, and what it pins is checked.
+                        if let Some(back) = flight.back.clone() {
+                            let pinned = gh.file(&s.file, &main)?.unwrap_or_default();
+                            if !holds(&pinned, &back.lines) {
+                                tracing::info!(
+                                    "cm run: deploy: {}: main moved off {} while the rollback \
+                                     pull request {} was open; leaving it as it is",
+                                    release.repository,
+                                    back.core,
+                                    pull.number
+                                );
+                                return found(release, s, &gh, store, main, &pinned, back)
+                                    .map(Some);
+                            }
+                        }
                         return dispatch(
                             release,
                             s,
@@ -1137,6 +1464,16 @@ impl Deployer {
                         .await
                         .map(Some);
                 }
+                Stage::Failed { merge, failed } => {
+                    let back = Back {
+                        core: tag,
+                        merge,
+                        failed,
+                        lines: flight.lines.clone(),
+                        how: How::Rollback,
+                    };
+                    return roll_back(release, s, &gh, &source, store, flight, back).map(Some);
+                }
             }
         }
     }
@@ -1174,6 +1511,11 @@ impl Deployer {
                     saw: heard.to_string(),
                 };
                 return store.fail(release, &tag, failure);
+            }
+            if let Some(back) = &flight.back {
+                let outcome = format!("{}: its live check passed.", back.put(&tag, &live.merge));
+                let line = back.told(&release.repository, &outcome);
+                return store.end(release, &back.core, line);
             }
             let line = format!(
                 "{}: deployed {tag} (chart {}, {}) at {}",
@@ -1385,6 +1727,7 @@ fn start(
             base: head.clone(),
             at: now(),
         },
+        back: None,
     };
     dispatch(
         release,
@@ -1396,6 +1739,179 @@ fn start(
         head.clone(),
         head,
     )
+}
+
+/// After the live check of `flight` failed as `back` says: puts back the release whose pin
+/// lines the merge replaced, by dispatching `open` of it with `rollback` set at `main`'s head.
+/// Opens nothing when `main` no longer pins the failed release, and checks the release it pins
+/// instead; nor when the two releases do not declare the same store schema, or the replaced
+/// lines do not read as a release, and the failed release stays up. Reads only until the one
+/// write, so a pass cut short decides again.
+fn roll_back(
+    release: &super::Settings,
+    s: &Settings,
+    gh: &Gh<'_>,
+    source: &Gh<'_>,
+    store: &mut Store,
+    flight: Flight,
+    back: Back,
+) -> Result<Step, Problem> {
+    let repo = &release.repository;
+    let main = gh.main()?;
+    let pinned = gh.file(&s.file, &main)?.unwrap_or_default();
+    if !holds(&pinned, &flight.lines) {
+        return found(release, s, gh, store, main, &pinned, back);
+    }
+    let before = gh.parent(&back.merge)?;
+    let replaced = gh.file(&s.file, &before)?.unwrap_or_default();
+    let merged = gh.file(&s.file, &back.merge)?.unwrap_or_default();
+    let Some(previous) = Pinned::read(release, s, &replaced, &merged) else {
+        let line = back.told(
+            repo,
+            &format!(
+                "No rollback: the pins its merge replaced, at {before}, do not read as a release. \
+                 {} stays up and needs the owner.",
+                back.core
+            ),
+        );
+        return store.end(release, &back.core, line);
+    };
+    let was = source.file(&s.store_schema, &previous.tag)?;
+    let is = source.file(&s.store_schema, &back.core)?;
+    if let Some(moved) = schema_move(&previous.tag, was.as_deref(), &back.core, is.as_deref()) {
+        // The deploy ends now and its line goes out; the card is filed on its own, after.
+        let card = match owner_card(release, &back, &moved) {
+            Ok(owner) => {
+                let named = format!("owner card {}", owner.card);
+                store.kept.cards.push(owner);
+                named
+            }
+            Err(why) => format!("no owner card could be named: {why}"),
+        };
+        let line = back.told(
+            repo,
+            &format!(
+                "No rollback: {moved}, and a release refuses a newer store at start. {} stays \
+                 up; {card}.",
+                back.core
+            ),
+        );
+        return store.end(release, &back.core, line);
+    }
+    tracing::info!(
+        "cm run: deploy: {repo}: putting back {} after {}",
+        previous.tag,
+        back.core
+    );
+    let opened = Stage::Run {
+        action: Action::Open,
+        head: main.clone(),
+        base: main.clone(),
+        at: now(),
+    };
+    let rollback = previous.flight(s, opened, back);
+    dispatch(
+        release,
+        s,
+        gh,
+        store,
+        rollback,
+        Action::Open,
+        main.clone(),
+        main,
+    )
+}
+
+/// `main`, at `main` and pinning `pinned`, no longer pins the release that failed as `back`
+/// says: the release it pins is checked from `main`'s head, and nothing is opened.
+fn found(
+    release: &super::Settings,
+    s: &Settings,
+    gh: &Gh<'_>,
+    store: &mut Store,
+    main: String,
+    pinned: &str,
+    back: Back,
+) -> Result<Step, Problem> {
+    let back = Back {
+        how: How::Found,
+        ..back
+    };
+    let merged = gh.file(&s.file, &back.merge)?.unwrap_or_default();
+    let Some(found) = Pinned::read(release, s, pinned, &merged) else {
+        let line = back.told(
+            &release.repository,
+            &format!(
+                "main at {main} no longer pins it, and what it pins does not read as a release: \
+                 nothing was checked, and the app needs the owner."
+            ),
+        );
+        return store.end(release, &back.core, line);
+    };
+    let tag = found.tag.clone();
+    let live = Stage::Live(Live::new(main.clone(), now()));
+    store.keep(found.flight(s, live, back))?;
+    Ok(Step::Found { main, tag })
+}
+
+/// How the store schema moves from the release `was_tag` to `is_tag`, each declared by the text
+/// of its schema file, trimmed; none when both declare the same one. A blank file declares none.
+fn schema_move(was_tag: &str, was: Option<&str>, is_tag: &str, is: Option<&str>) -> Option<String> {
+    let [was, is] = [was, is].map(|text| text.map(str::trim).filter(|text| !text.is_empty()));
+    let declared =
+        |schema: Option<&str>| schema.map_or_else(|| "none".to_owned(), |text| format!("{text:?}"));
+    match (was, is) {
+        (Some(was), Some(is)) if was == is => None,
+        _ => Some(format!(
+            "{was_tag} declares store schema {} and {is_tag} declares {}",
+            declared(was),
+            declared(is)
+        )),
+    }
+}
+
+/// The owner card for a failed release that stays up because its rollback would cross a store
+/// schema move.
+fn owner_card(release: &super::Settings, back: &Back, moved: &str) -> Result<OwnerCard, String> {
+    let repo = &release.repository;
+    let core = &back.core;
+    let card: Id = format!("deploy-of-{core}-stays-up-across-a-schema-move").parse()?;
+    let text = format!(
+        "+++\ntitle = \"Decide what runs after the failed deploy of {repo} {core}\"\n\
+         repo = \"{repo}\"\nclasses = [\"owner-question\"]\n+++\n\n\
+         The deploy of {core} failed its live check {}. It merged as {}.\n\n\
+         cm did not roll it back: {moved}. A release refuses a newer store at start, so putting \
+         the previous one back would stop both. {core} stays up.\n",
+        back.failed, back.merge
+    );
+    Ok(OwnerCard { card, text })
+}
+
+/// Files each owner card not filed yet. One that fails stays for the next pass, and nothing
+/// else waits for it.
+async fn file_cards(epoch: &Id, release: &super::Settings, store: &mut Store) {
+    let repo = &release.repository;
+    if store.kept.cards.is_empty() {
+        return;
+    }
+    let mut left = Vec::new();
+    for owner in std::mem::take(&mut store.kept.cards) {
+        match super::file_card(epoch, release, owner.card.clone(), &owner.text).await {
+            Ok(card) => tracing::info!("cm run: deploy: {repo}: filed the owner card {card}"),
+            Err(error) => {
+                tracing::info!(
+                    "cm run: deploy: {repo}: the owner card {} was not filed, trying again next \
+                     pass: {error}",
+                    owner.card
+                );
+                left.push(owner);
+            }
+        }
+    }
+    store.kept.cards = left;
+    if let Err(problem) = store.save() {
+        tracing::info!("cm run: deploy: {repo}: {problem}");
+    }
 }
 
 /// Dispatches `action` with `head` as `expected_head`, unless a run for the branch is queued or
@@ -1457,6 +1973,11 @@ fn dispatch(
     };
     let (tag, branch) = (flight.core.clone(), flight.branch.clone());
     let lines = serde_json::Value::from(flight.lines.clone()).to_string();
+    let rollback = if flight.back.is_some() {
+        "true"
+    } else {
+        "false"
+    };
     store.keep(flight)?;
     let inputs = [
         ("action", action.as_str()),
@@ -1464,7 +1985,7 @@ fn dispatch(
         ("branch", branch.as_str()),
         ("lines", lines.as_str()),
         ("expected_head", head.as_str()),
-        ("rollback", "false"),
+        ("rollback", rollback),
     ];
     let Err(failed) = gh.dispatch(&s.workflow, &inputs) else {
         return Ok(Step::Dispatched {
@@ -1538,6 +2059,91 @@ mod tests {
             None
         );
         assert_eq!(digest("## Container images\n", image), None);
+    }
+
+    #[test]
+    fn a_pin_line_reads_back_through_its_template() {
+        let found = |template: &str, line: &str| unfill(template, line);
+        let read = |pairs: &[(usize, &str)]| {
+            Some(pairs.iter().map(|(i, v)| (*i, (*v).to_owned())).collect())
+        };
+        assert_eq!(
+            found("appVersion: {core}", "appVersion: 0.122.0"),
+            read(&[(0, "0.122.0")])
+        );
+        assert_eq!(
+            found("image: x@{digest} # {chart}", "image: x@sha256:ab # 1.4.0"),
+            read(&[(2, "sha256:ab"), (1, "1.4.0")])
+        );
+        // The last hole runs to the end, a literal after it matched at the end.
+        assert_eq!(found("v{core}.", "v1.2.3."), read(&[(0, "1.2.3")]));
+        assert_eq!(found("appVersion: {core}", "chartVersion: 1.4.0"), None);
+        assert_eq!(found("appVersion: {core}", "appVersion: "), None);
+        assert_eq!(found("{core}{chart}", "0.1.01.4.0"), None);
+        assert_eq!(found("replicas: 1", "replicas: 1"), read(&[]));
+        let text = "# pins\n  appVersion: 0.123.0\nreplicas: 1\n";
+        assert!(holds(text, &["appVersion: 0.123.0".to_owned()]));
+        assert!(!holds(text, &["appVersion: 0.122.0".to_owned()]));
+    }
+
+    #[test]
+    fn a_template_matching_two_lines_reads_the_one_the_other_release_did_not_leave() {
+        let templates = [
+            "appVersion: {core}",
+            "chartVersion: {chart}",
+            "image: {digest}",
+        ]
+        .map(str::to_owned);
+        // An unchanged nested image line before the app's own, in both pin files.
+        let file = |core: &str, chart: &str, digest: &str| {
+            format!(
+                "sidecar:\n  image: sha256:5c\nappVersion: {core}\nchartVersion: {chart}\n\
+                 image: {digest}\n"
+            )
+        };
+        let (old, new) = (
+            file("0.122.0", "1.4.0", "sha256:01"),
+            file("0.123.0", "1.4.1", "sha256:02"),
+        );
+        let read =
+            |core: &str, chart: &str, digest: &str| Some([core, chart, digest].map(str::to_owned));
+        assert_eq!(
+            pinned(&templates, &old, &new),
+            read("0.122.0", "1.4.0", "sha256:01")
+        );
+        assert_eq!(
+            pinned(&templates, &new, &old),
+            read("0.123.0", "1.4.1", "sha256:02")
+        );
+        // Read against nothing, or a file that leaves both, it reads two ways: no release.
+        assert_eq!(pinned(&templates, &old, ""), None);
+        assert_eq!(pinned(&templates, &old, &old), None);
+        // A pin both releases share, the one line it matches, still reads.
+        let same = file("0.123.0", "1.4.0", "sha256:02");
+        assert_eq!(
+            pinned(&templates, &same, &old),
+            read("0.123.0", "1.4.0", "sha256:02")
+        );
+    }
+
+    #[test]
+    fn a_schema_moves_unless_both_releases_declare_the_same_one() {
+        assert_eq!(schema_move("v1", Some("3\n"), "v2", Some("3")), None);
+        let moved = |was, is| schema_move("v1", was, "v2", is);
+        assert_eq!(
+            moved(Some("3"), Some("4")).as_deref(),
+            Some("v1 declares store schema \"3\" and v2 declares \"4\"")
+        );
+        assert_eq!(
+            moved(None, Some("4")).as_deref(),
+            Some("v1 declares store schema none and v2 declares \"4\"")
+        );
+        assert!(moved(None, None).is_some());
+        // A blank file declares none, so two blank files are a move too.
+        assert_eq!(
+            moved(Some(""), Some("\n")).as_deref(),
+            Some("v1 declares store schema none and v2 declares none")
+        );
     }
 
     #[test]

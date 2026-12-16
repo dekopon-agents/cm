@@ -1,15 +1,21 @@
 //! The deploy of a ready release: the same `gh` as the release's, answering for the deploy
 //! repository too, with Argo CD and the gateway's check transport on the stand-in. The check
-//! transport checks the signature, headers and body as the gateway does.
+//! transport checks the signature, headers and body as the gateway does. A failed live check
+//! puts back the release before it, v0.122.0 on chart 1.4.0 and the old digest, on the branch
+//! `pins/example-0.122.0`.
 
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use super::*;
 
 const DEPLOY: &str = "example-org/example-deploy";
 const BRANCH: &str = "pins/example-0.123.0";
+const BACK: &str = "pins/example-0.122.0";
+const SCHEMA: &str = "crates/dekopon-gatewayd/store-schema";
+const CARD: &str = "deploy-of-v0.123.0-stays-up-across-a-schema-move";
 const IMAGE: &str = "ghcr.io/example-org/example-app:v0.123.0";
 const SECRET: &str = "s3cret";
 const TEXT: &str = "deploy check: answer with one word";
@@ -70,6 +76,18 @@ fn parent(revision: &str) -> Value {
 
 /// The deployed app: the spec names chart 1.4.1, the operation `op_chart`.
 fn app(sync: &str, revision: &str, health: &str, phase: &str, op_chart: &str) -> Value {
+    app_on("1.4.1", sync, revision, health, phase, op_chart)
+}
+
+/// The deployed app, its spec naming chart `spec_chart`.
+fn app_on(
+    spec_chart: &str,
+    sync: &str,
+    revision: &str,
+    health: &str,
+    phase: &str,
+    op_chart: &str,
+) -> Value {
     let sources = |chart: &str| {
         json!([
             {"repoURL": "https://charts.example.net", "chart": "example-app",
@@ -79,7 +97,7 @@ fn app(sync: &str, revision: &str, health: &str, phase: &str, op_chart: &str) ->
         ])
     };
     json!({"metadata": {"name": "example"},
-        "spec": {"sources": sources("1.4.1")},
+        "spec": {"sources": sources(spec_chart)},
         "status": {
             "sync": {"status": sync, "revisions": [op_chart, revision]},
             "health": {"status": health},
@@ -100,6 +118,18 @@ fn tree(digest: &str, init: &str) -> Value {
             format!("ghcr.io/example-org/example-app@{init}"),
             format!("ghcr.io/example-org/example-app@{digest}")]}
     ]})
+}
+
+/// Argo with the previous release, v0.122.0, back at `merge`: chart 1.4.0 and the old digest.
+fn put_back(merge: &str) -> Argo {
+    Argo {
+        parent: parent(merge),
+        refreshed: None,
+        app: app_on("1.4.0", "Synced", merge, "Healthy", "Succeeded", "1.4.0"),
+        terminated: None,
+        tree: tree(&old(), &old()),
+        moved: None,
+    }
 }
 
 /// Argo with everything deployed at `merge`.
@@ -167,6 +197,12 @@ fn serve_deploy(rig: &Rig, argo: Argo) -> (StandIn, Scene) {
         let path = req.path.as_str();
         if path == "/hook" {
             return Reply::Answer(200, "ok".to_owned());
+        }
+        if req.method == "PUT" && path.starts_with("/v1/epochs/demo/cards/") {
+            let card = path.rsplit('/').next().unwrap();
+            let written = json!({"repeated": false, "receipt": {"kind": "created", "card": card},
+                "opened": []});
+            return Reply::Answer(200, written.to_string());
         }
         if path == "/webhooks/check" {
             if let Err(status) = verified(req) {
@@ -282,13 +318,61 @@ impl Forge {
 
     /// The pull request from the branch, open at `head`, or merged as `merge` at `at`.
     fn pull_merged(&self, head: &str, merge: Option<&str>, at: u64) {
-        let pull = json!({"number": 7, "state": if merge.is_some() { "closed" } else { "open" },
+        self.pull_on(BRANCH, 7, head, merge, at);
+    }
+
+    /// Pull request `number` from `branch`, open at `head`, or merged as `merge` at `at`.
+    fn pull_on(&self, branch: &str, number: u64, head: &str, merge: Option<&str>, at: u64) {
+        let pull = json!({"number": number,
+            "state": if merge.is_some() { "closed" } else { "open" },
             "merged_at": merge.map(|_| rfc3339(at)),
             "merge_commit_sha": merge.unwrap_or("0000000000000000000000000000000000000abc"),
-            "head": {"ref": BRANCH, "sha": head}});
+            "head": {"ref": branch, "sha": head}});
         self.answer(
-            &format!("repos/{DEPLOY}/pulls?head=example-org:{BRANCH}&state=all&per_page=10"),
+            &format!("repos/{DEPLOY}/pulls?head=example-org:{branch}&state=all&per_page=10"),
             json!([pull]),
+        );
+    }
+
+    /// The pin file at `at` holds `text`.
+    fn pins_at(&self, at: &str, text: &str) {
+        self.contents(DEPLOY, "apps/example/pins.yaml", at, text);
+    }
+
+    /// The release `tag` declares store schema `schema`; with none, it has no schema file.
+    fn schema(&self, tag: &str, schema: Option<&str>) {
+        let file = self.0.join(format!(
+            "repos_{}_contents_{}_ref_{tag}.json",
+            REPO.replace('/', "_"),
+            SCHEMA.replace('/', "_")
+        ));
+        match schema {
+            Some(schema) => self.contents(REPO, SCHEMA, tag, &format!("{schema}\n")),
+            None => drop(fs::remove_file(file)),
+        }
+    }
+
+    /// What the forge's contents API answers for `path` at `at` in `repo`: `text`, in base64
+    /// wrapped at 60 characters as the forge sends it.
+    fn contents(&self, repo: &str, path: &str, at: &str, text: &str) {
+        let packed = base64::engine::general_purpose::STANDARD.encode(text);
+        let wrapped: Vec<String> = packed
+            .as_bytes()
+            .chunks(60)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect();
+        self.answer(
+            &format!("repos/{repo}/contents/{path}?ref={at}"),
+            json!({"type": "file", "name": path.rsplit('/').next(), "path": path,
+                "encoding": "base64", "content": wrapped.join("\n")}),
+        );
+    }
+
+    /// `sha`'s first parent is `parent`.
+    fn parent_of(&self, sha: &str, parent: &str) {
+        self.answer(
+            &format!("repos/{DEPLOY}/commits/{sha}"),
+            json!({"sha": sha, "parents": [{"sha": parent, "url": "https://api.example.net/x"}]}),
         );
     }
 
@@ -343,9 +427,19 @@ fn advance(forge: &Forge) {
 }
 
 fn deploy_run(id: u64, action: &str, head: &str, conclusion: Option<&str>) -> Value {
+    deploy_run_on(BRANCH, id, action, head, conclusion)
+}
+
+fn deploy_run_on(
+    branch: &str,
+    id: u64,
+    action: &str,
+    head: &str,
+    conclusion: Option<&str>,
+) -> Value {
     run(
         id,
-        &format!("deploy {BRANCH} {action} {head}"),
+        &format!("deploy {branch} {action} {head}"),
         conclusion,
         1,
     )
@@ -358,6 +452,30 @@ fn dispatch(action: &str, head: &str) -> String {
          -f lines=[\"appVersion: 0.123.0\",\"chartVersion: 1.4.1\",\"image: {}\"] \
          -f expected_head={head} -f rollback=false",
         new()
+    )
+}
+
+/// A dispatch of the rollback to v0.122.0.
+fn dispatch_back(action: &str, head: &str) -> String {
+    format!(
+        "workflow run deploy.yml -R {DEPLOY} --ref main -f action={action} \
+         -f file=apps/example/pins.yaml -f branch={BACK} \
+         -f lines=[\"appVersion: 0.122.0\",\"chartVersion: 1.4.0\",\"image: {}\"] \
+         -f expected_head={head} -f rollback=true",
+        old()
+    )
+}
+
+/// The pin file pinning v0.123.0, or v0.122.0 when `old`.
+fn pins(old_release: bool) -> String {
+    let (core, chart, digest) = if old_release {
+        ("0.122.0", "1.4.0", old())
+    } else {
+        ("0.123.0", "1.4.1", new())
+    };
+    format!(
+        "# Pinned by the deploy workflow.\nappVersion: {core}\nchartVersion: {chart}\n\
+         image: {digest}\nreplicas: 1\n"
     )
 }
 
@@ -394,9 +512,10 @@ fn checks(api: &StandIn) -> usize {
 
 /// v0.123.0 and chart-1.4.1 released on the loop's first pass, the GitHub release naming the
 /// image's digest beside a `-debug` image that shares its prefix; the deploy repository's
-/// `main` at `sha(40)`. The open dispatch opens pull request 7 at `sha(41)`, its render check
-/// passing; the merge dispatch merges it as `sha(42)`, its probe passing. Returns the forge as
-/// it is after the open, and the merge commit.
+/// `main` at `sha(40)`, pinning v0.122.0. The open dispatch opens pull request 7 at `sha(41)`,
+/// its render check passing; the merge dispatch merges it as `sha(42)` on `main`, its probe
+/// passing. Both releases declare store schema 3. Returns the forge as it is after the open,
+/// and the merge commit.
 fn ready(rig: &Rig) -> (Forge, Forge, String) {
     let (forge, _) = published(
         rig,
@@ -415,6 +534,11 @@ fn ready(rig: &Rig) -> (Forge, Forge, String) {
     let (main, head, merge) = (sha(40), sha(41), sha(42));
     forge.main_at(&main);
     forge.deploy_runs(&[]);
+    forge.pins_at(&main, &pins(true));
+    forge.pins_at(&merge, &pins(false));
+    forge.parent_of(&merge, &main);
+    forge.schema("v0.122.0", Some("3"));
+    forge.schema("v0.123.0", Some("3"));
     let opened = forge.after();
     opened.deploy_runs(&[deploy_run(501, "open", &main, Some("success"))]);
     opened.pull(&head, None);
@@ -426,6 +550,7 @@ fn ready(rig: &Rig) -> (Forge, Forge, String) {
     ]);
     merged.pull(&head, Some(&merge));
     merged.probe(&merge, "success");
+    merged.main_at(&merge);
     (forge, opened, merge)
 }
 
@@ -733,7 +858,8 @@ fn a_failed_turn_fails_step_5_naming_its_outcome_and_error_type() {
         ),
         "{line}"
     );
-    assert!(told(&api).iter().any(|t| t.contains("errorType model")));
+    // The owner is told once the rollback the failure starts ends, not before.
+    assert!(!told(&api).iter().any(|t| t.contains("errorType model")));
 }
 
 #[test]
@@ -891,7 +1017,7 @@ fn an_unreadable_resource_tree_fails_at_step_3_once_the_30_minutes_pass() {
     let log = passes(&rig, &api, 2);
     let line = format!("{REPO}: the deploy of v0.123.0 failed at step 3 (the pods): {cause}");
     has(&log, &line);
-    assert!(told(&api).contains(&line), "{:?}", told(&api));
+    has(&log, &format!("dispatched open of {BACK} at {merge}"));
     assert_eq!(checks(&api), 0);
 }
 
@@ -944,4 +1070,384 @@ fn the_turn_is_held_no_longer_than_the_minutes_left() {
     );
     assert!(!line.contains("600s"), "{line}");
     assert_eq!(kept.lock().unwrap().len(), 1);
+}
+
+/// The deploy notices the webhook took.
+fn deploy_told(api: &StandIn) -> Vec<String> {
+    told(api)
+        .into_iter()
+        .filter(|t| t.contains("the deploy of v0.123.0"))
+        .collect()
+}
+
+/// After the next write, the rollback's open run and its pull request 8 at `sha(45)`, its render
+/// check passing; after the one after it, its merge run and the pull request merged as `sha(46)`
+/// on `main`, its probe passing. Returns the rollback's merge commit.
+fn rollback(rig: &Rig, merge: &str) -> String {
+    let forge = Forge(rig.path("home/gh"));
+    let (head, back) = (sha(45), sha(46));
+    let opened = forge.after();
+    opened.deploy_runs(&[deploy_run_on(BACK, 511, "open", merge, Some("success"))]);
+    opened.pull_on(BACK, 8, &head, None, unix_now());
+    opened.render(&head, "success");
+    let merged = opened.after();
+    merged.deploy_runs(&[
+        deploy_run_on(BACK, 512, "merge", &head, Some("success")),
+        deploy_run_on(BACK, 511, "open", merge, Some("success")),
+    ]);
+    merged.pull_on(BACK, 8, &head, Some(&back), unix_now());
+    merged.probe(&back, "success");
+    merged.main_at(&back);
+    back
+}
+
+/// A deploy that fails at step 3, its pods' init container on the old digest, and the passes
+/// that fail it.
+fn failing_step_3(rig: &Rig) -> (StandIn, Scene, String) {
+    let (_, _, merge) = ready(rig);
+    let mut argo = live(&merge);
+    argo.tree = tree(&new(), &old());
+    let (api, scene) = serve_deploy(rig, argo);
+    passes(rig, &api, 4);
+    backdate(rig, "since", 31 * 60);
+    (api, scene, merge)
+}
+
+#[test]
+fn a_deploy_failing_step_3_is_rolled_back_once_checked_and_told_once() {
+    let rig = Rig::new();
+    let (api, scene, merge) = failing_step_3(&rig);
+    let back = rollback(&rig, &merge);
+    let log = passes(&rig, &api, 3);
+    has(
+        &log,
+        "the deploy of v0.123.0 failed at step 3 (the pods): pod example-app-7c9d runs",
+    );
+    has(&log, "putting back v0.122.0 after v0.123.0");
+    *scene.argo.lock().unwrap() = put_back(&back);
+    let log = passes(&rig, &api, 6);
+    assert_eq!(
+        deploy_writes(&rig),
+        vec![
+            dispatch("open", &sha(40)),
+            dispatch("merge", &sha(41)),
+            dispatch_back("open", &merge),
+            dispatch_back("merge", &sha(45)),
+        ]
+    );
+    let line = format!(
+        "{REPO}: the deploy of v0.123.0 failed at step 3 (the pods): pod example-app-7c9d runs \
+         ghcr.io/example-org/example-app@{}, not {}; it merged as {merge}. Rolled back to \
+         v0.122.0, merged as {back}: its live check passed.",
+        old(),
+        new()
+    );
+    has(&log, &line);
+    assert_eq!(deploy_told(&api), vec![line]);
+    assert_eq!(checks(&api), 1);
+    // The rolled-back release is not deployed again, nor checked, nor told, across a restart.
+    let log = passes(&rig, &api, 3);
+    assert_eq!(deploy_writes(&rig).len(), 4, "{log}");
+    assert_eq!(checks(&api), 1);
+    assert_eq!(deploy_told(&api).len(), 1);
+    let kept: Value =
+        serde_json::from_str(&fs::read_to_string(rig.path("state/cm/demo/deploy.json")).unwrap())
+            .unwrap();
+    assert_eq!(kept["flight"], Value::Null);
+    assert_eq!(kept["ended"][0]["tag"], "v0.123.0");
+}
+
+#[test]
+fn a_rollback_whose_live_check_fails_stops_and_says_the_app_needs_the_owner() {
+    let rig = Rig::new();
+    let (api, scene, merge) = failing_step_3(&rig);
+    let back = rollback(&rig, &merge);
+    passes(&rig, &api, 3);
+    // The rollback merged, and its pods still run the failed release's image.
+    let mut argo = put_back(&back);
+    argo.tree = tree(&new(), &new());
+    *scene.argo.lock().unwrap() = argo;
+    let log = passes(&rig, &api, 4);
+    has(
+        &log,
+        "waiting at step 3 (the pods): pod example-app-7c9d runs",
+    );
+    backdate(&rig, "since", 31 * 60);
+    let log = passes(&rig, &api, 2);
+    let line = has(
+        &log,
+        &format!(
+            "Rolled back to v0.122.0, merged as {back}: its live check failed at step 3 (the \
+             pods): pod example-app-7c9d runs"
+        ),
+    )
+    .to_owned();
+    assert!(
+        line.ends_with("Nothing more is tried: the app is down and needs the owner."),
+        "{line}"
+    );
+    let told = deploy_told(&api);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(line.ends_with(&told[0]), "{line}");
+    // Nothing more: no second rollback, no deploy forward, on later passes.
+    passes(&rig, &api, 3);
+    assert_eq!(
+        deploy_writes(&rig),
+        vec![
+            dispatch("open", &sha(40)),
+            dispatch("merge", &sha(41)),
+            dispatch_back("open", &merge),
+            dispatch_back("merge", &sha(45)),
+        ]
+    );
+    assert_eq!(checks(&api), 0);
+    assert_eq!(deploy_told(&api).len(), 1);
+}
+
+#[test]
+fn a_probe_revert_already_on_main_is_checked_and_nothing_opened() {
+    let rig = Rig::new();
+    let (_, opened, merge) = ready(&rig);
+    // The probe failed and reverted the pins on main as `sha(47)`, whose own probe passed.
+    let merged = Forge(opened.0.join("after"));
+    let reverted = sha(47);
+    merged.probe(&merge, "failure");
+    merged.main_at(&reverted);
+    merged.pins_at(&reverted, &pins(true));
+    merged.probe(&reverted, "success");
+    let (api, scene) = serve_deploy(&rig, live(&merge));
+    let log = passes(&rig, &api, 4);
+    has(
+        &log,
+        "the deploy of v0.123.0 failed at step 4 (the probe): the probe run 610 ended failure",
+    );
+    has(
+        &log,
+        &format!(
+            "main at {reverted} no longer pins the failed release; checking the release it pins, \
+             v0.122.0"
+        ),
+    );
+    *scene.argo.lock().unwrap() = put_back(&reverted);
+    let log = passes(&rig, &api, 4);
+    let line = format!(
+        "{REPO}: the deploy of v0.123.0 failed at step 4 (the probe): the probe run 610 ended \
+         failure; it merged as {merge}. main had already gone back to v0.122.0, at {reverted}: \
+         its live check passed."
+    );
+    has(&log, &line);
+    assert_eq!(deploy_told(&api), vec![line]);
+    assert_eq!(
+        deploy_writes(&rig),
+        vec![dispatch("open", &sha(40)), dispatch("merge", &sha(41))]
+    );
+    assert_eq!(checks(&api), 1);
+}
+
+/// A deploy failing step 5, its turn failing, with an owner card folder and a plan token, and
+/// the previous release declaring `was`.
+fn across_a_schema_move(was: Option<&str>) -> (Rig, StandIn, String, PathBuf) {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    forge.schema("v0.122.0", was);
+    forge.schema("v0.123.0", Some("4"));
+    let (api, scene) = serve_deploy(&rig, live(&merge));
+    *scene.turn.lock().unwrap() = Turn::Failed;
+    let ledger = repository(&rig.path("ledger"), &[("cards/README", "cards\n")]);
+    token(&rig.path("tokens"), "demo", "plan", None);
+    let cards = ledger.join("cards");
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replace(
+        "webhook_file = \"hook-url\"",
+        &format!(
+            "webhook_file = \"hook-url\"\nowner_cards = \"{}\"",
+            cards.display()
+        ),
+    ));
+    (rig, api, merge, cards)
+}
+
+fn stays_up(was: Option<&str>, declared: &str) {
+    let (rig, api, merge, _) = across_a_schema_move(was);
+    let log = passes(&rig, &api, 6);
+    assert_eq!(
+        deploy_writes(&rig),
+        vec![dispatch("open", &sha(40)), dispatch("merge", &sha(41))]
+    );
+    let created = requests(&api, &format!("/v1/epochs/demo/cards/{CARD}"));
+    assert_eq!(created.len(), 1, "{log}");
+    assert_eq!(created[0].json()["lane"], "owner");
+    let file = sh(
+        &rig.path("ledger/origin.git"),
+        &["show", &format!("main:cards/{CARD}.md")],
+    );
+    let moved = format!("v0.122.0 declares store schema {declared} and v0.123.0 declares \"4\"");
+    for text in [
+        "classes = [\"owner-question\"]",
+        "step 5 (one real turn)",
+        &merge,
+        &moved,
+    ] {
+        assert!(file.contains(text), "{text:?} not in {file}");
+    }
+    let line = format!(
+        "{REPO}: the deploy of v0.123.0 failed at step 5 (one real turn): HTTP 502, outcome \
+         failed, errorType model; it merged as {merge}. No rollback: {moved}, and a release \
+         refuses a newer store at start. v0.123.0 stays up; owner card {CARD}."
+    );
+    has(&log, &line);
+    assert_eq!(deploy_told(&api), vec![line]);
+    // Nothing more on later passes.
+    passes(&rig, &api, 2);
+    assert_eq!(deploy_writes(&rig).len(), 2);
+    assert_eq!(
+        requests(&api, &format!("/v1/epochs/demo/cards/{CARD}")).len(),
+        1
+    );
+    assert_eq!(deploy_told(&api).len(), 1);
+}
+
+#[test]
+fn a_deploy_failing_step_5_across_a_schema_move_stays_up_and_files_one_owner_card() {
+    stays_up(Some("3"), "\"3\"");
+}
+
+#[test]
+fn a_previous_release_with_no_schema_file_is_not_rolled_back_to() {
+    stays_up(None, "none");
+}
+
+#[test]
+fn a_refused_rollback_is_not_tried_again_and_the_failed_release_stays_up() {
+    let rig = Rig::new();
+    let (api, _, merge) = failing_step_3(&rig);
+    fs::write(
+        rig.path("home/gh/write-error"),
+        "could not create workflow dispatch event: HTTP 422: Unexpected inputs provided",
+    )
+    .unwrap();
+    let log = passes(&rig, &api, 4);
+    let line = has(
+        &log,
+        "The rollback to v0.122.0 failed: the forge refused the open dispatch",
+    );
+    assert!(line.contains(&format!("it merged as {merge}.")), "{line}");
+    assert!(
+        line.ends_with("Nothing more is tried: v0.123.0 stays up and needs the owner."),
+        "{line}"
+    );
+    assert_eq!(deploy_told(&api).len(), 1);
+    assert_eq!(
+        deploy_writes(&rig),
+        vec![
+            dispatch("open", &sha(40)),
+            dispatch("merge", &sha(41)),
+            dispatch_back("open", &merge),
+        ]
+    );
+}
+
+#[test]
+fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() {
+    // No `owner_cards` folder and no plan token: the card cannot be filed yet.
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    forge.schema("v0.123.0", Some("4"));
+    let (api, scene) = serve_deploy(&rig, live(&merge));
+    *scene.turn.lock().unwrap() = Turn::Failed;
+    let log = passes(&rig, &api, 6);
+    let line = format!(
+        "{REPO}: the deploy of v0.123.0 failed at step 5 (one real turn): HTTP 502, outcome \
+         failed, errorType model; it merged as {merge}. No rollback: v0.122.0 declares store \
+         schema \"3\" and v0.123.0 declares \"4\", and a release refuses a newer store at start. \
+         v0.123.0 stays up; owner card {CARD}."
+    );
+    has(&log, &line);
+    has(
+        &log,
+        &format!("the owner card {CARD} was not filed, trying again next pass"),
+    );
+    assert_eq!(deploy_told(&api), vec![line]);
+    let card = format!("/v1/epochs/demo/cards/{CARD}");
+    assert_eq!(requests(&api, &card).len(), 0);
+    // The next release, v0.124.0, is deployed while the card waits.
+    let forge = Forge(rig.path("home/gh"));
+    forge.answer(
+        &format!("repos/{REPO}/releases/tags/v0.124.0"),
+        json!({"tag_name": "v0.124.0", "body": format!(
+            "## Container images\n\n- `ghcr.io/example-org/example-app:v0.124.0@{}`\n",
+            digest(0xee))}),
+    );
+    let path = rig.path("state/cm/demo/release.json");
+    let mut kept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let ended = kept["ended"].as_array_mut().unwrap();
+    let mut next = ended.last().unwrap().clone();
+    next["tags"] = json!(["v0.124.0", "chart-1.4.2"]);
+    next["untold"] = Value::Null;
+    ended.push(next);
+    fs::write(&path, kept.to_string()).unwrap();
+    let log = passes(&rig, &api, 1);
+    has(
+        &log,
+        &format!("dispatched open of pins/example-0.124.0 at {merge}"),
+    );
+    let opened = deploy_writes(&rig);
+    assert_eq!(opened.len(), 3, "{opened:?}");
+    assert!(opened[2].contains("-f rollback=false"), "{}", opened[2]);
+    // Once the folder and the token are there, the card is filed, once.
+    let ledger = repository(&rig.path("ledger"), &[("cards/README", "cards\n")]);
+    token(&rig.path("tokens"), "demo", "plan", None);
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replace(
+        "webhook_file = \"hook-url\"",
+        &format!(
+            "webhook_file = \"hook-url\"\nowner_cards = \"{}\"",
+            ledger.join("cards").display()
+        ),
+    ));
+    let log = passes(&rig, &api, 2);
+    has(&log, &format!("filed the owner card {CARD}"));
+    assert_eq!(requests(&api, &card).len(), 1);
+    assert_eq!(deploy_told(&api).len(), 1);
+}
+
+#[test]
+fn main_moving_off_the_failed_release_while_the_rollback_is_open_is_checked_not_updated() {
+    let rig = Rig::new();
+    let (api, scene, merge) = failing_step_3(&rig);
+    // The rollback's pull request opens; before it merges, a person puts v0.122.0 back on main.
+    let reverted = sha(48);
+    let opened = Forge(rig.path("home/gh")).after();
+    opened.deploy_runs(&[deploy_run_on(BACK, 511, "open", &merge, Some("success"))]);
+    opened.pull_on(BACK, 8, &sha(45), None, unix_now());
+    opened.render(&sha(45), "success");
+    opened.main_at(&reverted);
+    opened.pins_at(&reverted, &pins(true));
+    opened.probe(&reverted, "success");
+    let log = passes(&rig, &api, 3);
+    has(
+        &log,
+        "main moved off v0.123.0 while the rollback pull request 8 was open; leaving it as it is",
+    );
+    has(
+        &log,
+        &format!("main at {reverted} no longer pins the failed release"),
+    );
+    *scene.argo.lock().unwrap() = put_back(&reverted);
+    let log = passes(&rig, &api, 4);
+    let line = has(
+        &log,
+        &format!("main had already gone back to v0.122.0, at {reverted}: its live check passed."),
+    )
+    .to_owned();
+    assert_eq!(deploy_told(&api).len(), 1, "{line}");
+    assert_eq!(
+        deploy_writes(&rig),
+        vec![
+            dispatch("open", &sha(40)),
+            dispatch("merge", &sha(41)),
+            dispatch_back("open", &merge),
+        ]
+    );
+    assert_eq!(checks(&api), 1);
 }
