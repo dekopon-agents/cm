@@ -325,13 +325,26 @@ chart_tag_prefix = "chart-"
 jobs = ["attest", "publish-image"]
 card_prefix = "card/"
 webhook_file = "release-webhook"   # optional: a file holding a Slack incoming webhook's address
+owner_cards = "/path/to/cards-checkout/folder"   # optional: where an owner card is written
 ```
 
 The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when
 that is on `main`'s first-parent line, otherwise the commit's parent. A pull request counts
 when its merge commit is on that line after the source and its head branch starts with
-`card_prefix`. Other merges ride along in the release. The next release is the next minor of
-the newest core tag and the next patch of the newest chart tag.
+`card_prefix`. Other merges ride along in the release. The next chart version is the next
+patch of the newest chart tag.
+
+Nobody chooses the core version: it is the bump CI says the released commit needs. The loop
+reads the runs on `main`'s head and takes the newest successful one that uploaded a
+`semver-floor` artifact, one JSON file such as `{"bump": "minor"}`. `patch` and `minor` give
+that bump of the newest core tag; `major` gives a minor before 1.0. A floor from a run that did
+not succeed counts as none. While no successful run has uploaded one and a run on the head is
+still going, the pass waits. With no floor the release is the next minor. From 1.0 on, a
+`major` floor cuts nothing: the loop writes an owner card in `owner_cards`, a folder in a
+checkout of the card files' repository on its `main`, pushes it and creates it on the `owner`
+lane with the plan token, then cuts no release until a newer core tag appears. The cut's log
+line and `release.json` say where the version came from: the floor and its run, or the
+fallback and why.
 
 The workflow takes `sha`, `version`, `chart_version` and `publish_commit` (empty for a preview).
 A preview run uploads a `release-preview` artifact holding one JSON file with `version`,

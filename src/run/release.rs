@@ -1,6 +1,7 @@
 //! The loop's release of one repository: once `every` cards cm shipped have merged into its
 //! `main` since the newest release, it cuts the next one through the repository's dispatch
-//! workflow, a preview and then a publish. Nobody chooses when, which version or whether.
+//! workflow, a preview and then a publish. Nobody chooses when, which version or whether: the
+//! version is the bump the CI on the released commit says it needs, its `semver-floor`.
 //!
 //! Each pass reads where the release stands back from the forge: the workflow's runs, whose
 //! run-name carries the version, the source SHA and `preview` or `publish`, the tags, and the
@@ -21,7 +22,11 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use super::forge::{self, Failed};
+use crate::api::{self, types};
+use crate::error::Error;
+use crate::git;
 use crate::id::Id;
+use crate::plan::{call, with};
 use crate::spawn::Class;
 
 const MAIN: &str = "main";
@@ -35,6 +40,8 @@ const PART: &AsciiSet = &CONTROLS
     .add(b'+')
     .add(b'?');
 const ARTIFACT: &str = "release-preview";
+/// The artifact a CI run on a commit uploads with the least bump a release of it needs.
+const FLOOR: &str = "semver-floor";
 /// A failed listed job is re-run at most this many times: a third attempt that fails ends it.
 const RERUNS: u32 = 2;
 /// The newest dispatches of the workflow, where any release in flight is.
@@ -72,6 +79,9 @@ pub(super) struct Settings {
     card_prefix: String,
     /// A file holding a Slack incoming webhook's address.
     webhook_file: Option<PathBuf>,
+    /// A folder in a checkout of the card files' repository, on its `main`: an owner card the
+    /// release files is written there, pushed and registered on the `owner` lane.
+    owner_cards: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
@@ -263,7 +273,7 @@ struct Attempt<'a> {
 
 impl<'a> Attempt<'a> {
     /// The try with the newest run among those for `versions` that have a preview.
-    fn latest(named: &[Named<'a>], versions: [Version; 2]) -> Option<Self> {
+    fn latest(named: &[Named<'a>], versions: &[Version]) -> Option<Self> {
         let previewed = |n: &Named| {
             versions.contains(&n.version)
                 && named
@@ -304,6 +314,112 @@ struct Preview {
     chart_version: String,
     source: String,
     commit: String,
+}
+
+/// The least bump a release needs, as CI reports it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Bump {
+    Patch,
+    Minor,
+    Major,
+}
+
+impl fmt::Display for Bump {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Patch => "patch",
+            Self::Minor => "minor",
+            Self::Major => "major",
+        })
+    }
+}
+
+/// What a CI run uploaded as `semver-floor`: one JSON file.
+#[derive(Deserialize, Serialize)]
+struct FloorFile {
+    bump: Bump,
+}
+
+/// Where a release's version came from.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", tag = "from")]
+enum Basis {
+    /// The floor a successful CI run on the source uploaded.
+    Floor { bump: Bump, run: u64 },
+    /// No floor to read: the next minor.
+    Fallback { why: String },
+}
+
+/// What the loop does with a basis after the newest release.
+#[derive(Debug, PartialEq, Eq)]
+enum Choice {
+    Release(Version),
+    /// A major floor from 1.0 on, from this CI run: the owner's call.
+    Owner(u64),
+}
+
+impl Basis {
+    /// The release after `newest` this basis gives: a major is a minor before 1.0.
+    fn after(&self, newest: Version) -> Choice {
+        match self {
+            Self::Floor {
+                bump: Bump::Patch, ..
+            } => Choice::Release(newest.next_patch()),
+            Self::Floor {
+                bump: Bump::Major,
+                run,
+            } if newest.major > 0 => Choice::Owner(*run),
+            Self::Floor { .. } | Self::Fallback { .. } => Choice::Release(newest.next_minor()),
+        }
+    }
+}
+
+impl fmt::Display for Basis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Floor {
+                bump: Bump::Major,
+                run,
+            } => write!(
+                f,
+                "the {FLOOR} of CI run {run} says major, a minor before 1.0"
+            ),
+            Self::Floor { bump, run } => write!(f, "the {FLOOR} of CI run {run} says {bump}"),
+            Self::Fallback { why } => write!(f, "the next minor, with no {FLOOR}: {why}"),
+        }
+    }
+}
+
+/// What the CI runs on a commit say of its floor.
+enum Floored {
+    Read {
+        bump: Bump,
+        run: u64,
+    },
+    /// No successful run uploaded it, and these runs have not finished.
+    Running(Vec<u64>),
+    Missing(String),
+}
+
+/// A run's artifact of one name.
+enum Artifact<T> {
+    Read(T),
+    /// The run has none of that name, or it expired.
+    Gone(String),
+    /// It is there and does not read.
+    Unread(String),
+}
+
+/// A release stopped for the owner: the floor of the commit after the newest release is a
+/// major, and the version is 1.0 or above. It holds until a newer release is tagged.
+#[derive(Clone, Deserialize, Serialize)]
+struct Held {
+    after: Version,
+    source: String,
+    run: u64,
+    /// The owner card filed for it, once the API took it.
+    card: Option<String>,
 }
 
 /// A write, made or about to be, that the forge does not show yet. It is kept in the state
@@ -596,6 +712,19 @@ enum Step {
         chart: Version,
         source: String,
     },
+    /// The preview of a new release dispatched, and where its version came from.
+    Cut {
+        version: Version,
+        chart: Version,
+        source: String,
+        basis: Basis,
+    },
+    /// CI on the source is still running and no successful run has uploaded its floor yet.
+    Checking {
+        source: String,
+        runs: Vec<u64>,
+    },
+    Held(Held),
     /// The attempt in flight, which `release.json` keeps, has no run of this kind in the runs
     /// listed: its preview, or the publish the loop dispatched.
     Missing {
@@ -656,6 +785,37 @@ impl fmt::Display for Step {
                 f,
                 "dispatched the {kind} of {version} (chart {chart}) from {source}"
             ),
+            Self::Cut {
+                version,
+                chart,
+                source,
+                basis,
+            } => write!(
+                f,
+                "dispatched the preview of {version} (chart {chart}) from {source}; version: \
+                 {basis}"
+            ),
+            Self::Checking { source, runs } => {
+                let runs: Vec<String> = runs.iter().map(u64::to_string).collect();
+                write!(
+                    f,
+                    "waiting for CI run {} on {source} before reading its {FLOOR}",
+                    runs.join(", ")
+                )
+            }
+            Self::Held(held) => {
+                write!(
+                    f,
+                    "no release after {} from {}: the {FLOOR} of CI run {} says major, and from \
+                     1.0 on that version is the owner's call; nothing more until a newer release \
+                     is tagged",
+                    held.after, held.source, held.run
+                )?;
+                match &held.card {
+                    Some(card) => write!(f, "; owner card {card}"),
+                    None => f.write_str("; no owner card filed yet"),
+                }
+            }
             Self::Missing {
                 kind,
                 version,
@@ -924,8 +1084,66 @@ impl Gh<'_> {
         Ok(pages.into_iter().flat_map(|page| page.jobs).collect())
     }
 
+    /// The runs on `sha`, of any workflow and event, newest first.
+    fn runs_on(&self, sha: &str) -> Result<Vec<Run>, Failed> {
+        let path = format!(
+            "repos/{}/actions/runs?head_sha={sha}&per_page=100",
+            self.repo
+        );
+        let mut runs = self.api::<Runs>(&path)?.workflow_runs;
+        runs.sort_by_key(|run| std::cmp::Reverse(run.id));
+        Ok(runs)
+    }
+
+    /// What the CI on `sha` says its release must bump: the floor of the newest successful run
+    /// that uploaded one. A run that did not succeed counts as none.
+    fn floor(&self, sha: &str) -> Result<Floored, Problem> {
+        let runs = self.runs_on(sha)?;
+        for run in runs.iter().filter(|run| run.ended() == Some("success")) {
+            match self.artifact::<FloorFile>(run.id, FLOOR)? {
+                Artifact::Gone(_) => {}
+                Artifact::Read(file) => {
+                    return Ok(Floored::Read {
+                        bump: file.bump,
+                        run: run.id,
+                    });
+                }
+                Artifact::Unread(why) => {
+                    return Ok(Floored::Missing(format!(
+                        "the {FLOOR} artifact of run {}: {why}",
+                        run.id
+                    )));
+                }
+            }
+        }
+        let running: Vec<u64> = runs
+            .iter()
+            .filter(|run| run.ended().is_none())
+            .map(|run| run.id)
+            .collect();
+        if !running.is_empty() {
+            return Ok(Floored::Running(running));
+        }
+        Ok(Floored::Missing(format!(
+            "no successful run of the {} on {sha} uploaded one",
+            runs.len()
+        )))
+    }
+
     /// The preview run's artifact: `Ok(Err(why))` when the forge has none, or it does not read.
     fn preview(&self, run: u64) -> Result<Result<Preview, String>, Problem> {
+        Ok(match self.artifact(run, ARTIFACT)? {
+            Artifact::Read(preview) => Ok(preview),
+            Artifact::Gone(why) | Artifact::Unread(why) => Err(why),
+        })
+    }
+
+    /// A run's artifact `name`, one JSON file.
+    fn artifact<T: for<'de> Deserialize<'de> + Serialize>(
+        &self,
+        run: u64,
+        name: &str,
+    ) -> Result<Artifact<T>, Problem> {
         let local = |e: std::io::Error| Problem::Forge(Failed::Other(e.to_string()));
         let dir = tempfile::tempdir().map_err(local)?;
         let to = dir.path().to_str().ok_or_else(|| {
@@ -935,14 +1153,14 @@ impl Gh<'_> {
         })?;
         let id = run.to_string();
         let args = [
-            "run", "download", &id, "-R", self.repo, "-n", ARTIFACT, "-D", to,
+            "run", "download", &id, "-R", self.repo, "-n", name, "-D", to,
         ];
         if let Err(failed) = forge::call(self.dir, Class::Local, &args) {
             let said = failed.to_string();
             // `gh` says so when the run has no artifact of that name, or it expired.
             let gone = said.contains("no valid artifacts") || said.contains("no artifact matches");
             if gone || Answer::of(&failed) == Answer::Refused {
-                return Ok(Err(said));
+                return Ok(Artifact::Gone(said));
             }
             return Err(failed.into());
         }
@@ -959,13 +1177,16 @@ impl Gh<'_> {
             }
         }
         let [file] = files.as_slice() else {
-            return Ok(Err(format!(
+            return Ok(Artifact::Unread(format!(
                 "it holds {} files, not one JSON file",
                 files.len()
             )));
         };
         let text = fs::read_to_string(file).map_err(local)?;
-        Ok(forge::read(&text, ARTIFACT).map_err(|e| e.to_string()))
+        Ok(match forge::read(&text, name) {
+            Ok(read) => Artifact::Read(read),
+            Err(e) => Artifact::Unread(e.to_string()),
+        })
     }
 
     /// Walks `main`'s first-parent line down from its head to the release's source, `tag` when
@@ -1082,6 +1303,9 @@ struct Kept {
     pending: Option<Pending>,
     #[serde(default)]
     flight: Option<Flight>,
+    /// The release stopped for the owner, while no newer one is tagged.
+    #[serde(default)]
+    held: Option<Held>,
     /// The newest attempts that ended, newest last.
     ended: Vec<Ended>,
 }
@@ -1101,6 +1325,9 @@ struct Flight {
     /// Each run for the tags that a re-run was seen to take, at the attempt its own read showed.
     #[serde(default)]
     attempts: BTreeMap<u64, u32>,
+    /// Where the version of the loop's cut came from; none for a preview it adopted.
+    #[serde(default)]
+    basis: Option<Basis>,
 }
 
 /// What the loop's publish dispatch sent, and the preview run whose artifact named it. That
@@ -1116,6 +1343,9 @@ struct Ended {
     version: Version,
     source: String,
     ending: Ending,
+    /// Where the version came from, for a release the loop cut.
+    #[serde(default)]
+    basis: Option<Basis>,
     /// The line the webhook has not taken yet.
     untold: Option<String>,
 }
@@ -1208,6 +1438,7 @@ impl Store {
                 chart: None,
                 sent: None,
                 attempts: BTreeMap::new(),
+                basis: None,
             }),
         };
         let kept = flight.attempts.entry(run).or_default();
@@ -1230,12 +1461,14 @@ impl Store {
         }
         .to_string();
         tracing::info!("cm run: release: {line}");
-        if self.flight(version, source).is_some() {
-            self.kept.flight = None;
-        }
+        let basis = match self.flight(version, source) {
+            Some(_) => self.kept.flight.take().and_then(|f| f.basis),
+            None => None,
+        };
         self.kept.ended.push(Ended {
             version,
             source: source.to_owned(),
+            basis,
             ending: match outcome {
                 Outcome::Released { .. } => Ending::Released,
                 Outcome::Failed(_) => Ending::Failed,
@@ -1320,6 +1553,10 @@ impl Releaser {
             }
         };
         match self.step(settings, &gh, &mut store) {
+            Ok(Step::Held(held)) if held.card.is_none() => {
+                let step = Step::Held(owner(epoch, settings, &mut store, held).await);
+                tracing::info!("cm run: release: {repo}: {step}");
+            }
             Ok(step) => tracing::info!("cm run: release: {repo}: {step}"),
             Err(problem) => tracing::info!("cm run: release: {repo}: {problem}"),
         }
@@ -1344,7 +1581,6 @@ impl Releaser {
         if let Some(step) = reconcile(s, gh, store, &named)? {
             return Ok(step);
         }
-        let next = newest.next_minor();
         // The attempt in flight stands until it ends: a newer run, by hand or not, does not
         // replace it. With none in flight, the loop adopts the newest preview.
         let attempt = match &store.kept.flight {
@@ -1365,7 +1601,7 @@ impl Releaser {
                     None => return Ok(missing(Kind::Preview)),
                 }
             }
-            None => Attempt::latest(&named, [newest, next]),
+            None => Attempt::latest(&named, &[newest, newest.next_patch(), newest.next_minor()]),
         };
         if let Some(attempt) = attempt
             && !store.ended(attempt.version, attempt.source)
@@ -1381,6 +1617,15 @@ impl Releaser {
                     store.end(s, attempt.version, attempt.source, &outcome)?;
                 }
             }
+        }
+        match &store.kept.held {
+            Some(held) if held.after == newest => return Ok(Step::Held(held.clone())),
+            Some(_) => {
+                // A newer release is tagged: the owner chose.
+                store.kept.held = None;
+                store.save()?;
+            }
+            None => {}
         }
         let merges = gh.merges(&gh.peel(&newest_tag.object)?, &s.card_prefix)?;
         if let Some(failed) = store
@@ -1403,6 +1648,30 @@ impl Releaser {
                 source: merges.source,
             });
         }
+        let basis = match gh.floor(&merges.head)? {
+            Floored::Running(runs) => {
+                return Ok(Step::Checking {
+                    source: merges.head,
+                    runs,
+                });
+            }
+            Floored::Read { bump, run } => Basis::Floor { bump, run },
+            Floored::Missing(why) => Basis::Fallback { why },
+        };
+        let next = match basis.after(newest) {
+            Choice::Release(next) => next,
+            Choice::Owner(run) => {
+                let held = Held {
+                    after: newest,
+                    source: merges.head,
+                    run,
+                    card: None,
+                };
+                store.kept.held = Some(held.clone());
+                store.save()?;
+                return Ok(Step::Held(held));
+            }
+        };
         let chart_next = charted.next_patch();
         let (version, chart_version) = (next.to_string(), chart_next.to_string());
         let inputs = [
@@ -1424,6 +1693,7 @@ impl Releaser {
             chart: Some(chart_next),
             sent: None,
             attempts: BTreeMap::new(),
+            basis: Some(basis.clone()),
         };
         if let Some(failure) =
             store.write(pending, Some(flight), || gh.dispatch(&s.workflow, inputs))?
@@ -1434,11 +1704,11 @@ impl Releaser {
                 source: merges.head,
             });
         }
-        Ok(Step::Dispatched {
-            kind: Kind::Preview,
+        Ok(Step::Cut {
             version: next,
             chart: chart_next,
             source: merges.head,
+            basis,
         })
     }
 
@@ -1558,6 +1828,9 @@ impl Releaser {
                     preview: preview.id,
                 }),
                 attempts: BTreeMap::new(),
+                basis: store
+                    .flight(version, attempt.source)
+                    .and_then(|f| f.basis.clone()),
             };
             if let Some(failure) =
                 store.write(pending, Some(flight), || gh.dispatch(&s.workflow, inputs))?
@@ -1785,6 +2058,64 @@ fn ready(
     Ok(Progress::Done(Outcome::Released { tags, unpassed }))
 }
 
+/// Files the owner card for a held release and keeps that it did; one not filed is tried again
+/// next pass. The held release, with its card once filed.
+async fn owner(epoch: &Id, s: &Settings, store: &mut Store, mut held: Held) -> Held {
+    let repo = &s.repository;
+    match file_owner_card(epoch, s, &held).await {
+        Ok(card) => {
+            held.card = Some(card.to_string());
+            store.kept.held = Some(held.clone());
+            if let Err(problem) = store.save() {
+                tracing::info!("cm run: release: {repo}: {problem}");
+            }
+        }
+        Err(error) => tracing::info!(
+            "cm run: release: {repo}: the owner card for the release after {} was not filed, \
+             trying again next pass: {error}",
+            held.after
+        ),
+    }
+    held
+}
+
+/// Writes the owner card's file in `owner_cards`, pushes it to its repository's `main` and
+/// creates the card on the `owner` lane.
+async fn file_owner_card(epoch: &Id, s: &Settings, held: &Held) -> Result<Id, Error> {
+    let folder = s.owner_cards.as_ref().ok_or_else(|| {
+        Error::Input("[release] names no owner_cards folder to write the card in".to_owned())
+    })?;
+    let card: Id = format!("release-after-{}-is-major", held.after)
+        .parse()
+        .map_err(Error::Input)?;
+    let file = folder.join(format!("{card}.md"));
+    let (repo, after, source, run) = (&s.repository, held.after, &held.source, held.run);
+    let tag = format!("{}{after}", s.tag_prefix);
+    let text = format!(
+        "+++\ntitle = \"Choose the version of {repo}'s release after {tag}\"\nrepo = \"{repo}\"\n\
+         classes = [\"owner-question\"]\n+++\n\n\
+         The release loop did not cut a release of {repo} after {tag}. The {FLOOR} that CI run \
+         {run} uploaded for {source} says `major`, and from 1.0 on a major version is the \
+         owner's call.\n\n\
+         No release of {repo} is cut until a release newer than {tag} is tagged: tag one by \
+         hand, and the loop counts from it.\n"
+    );
+    fs::write(&file, text).map_err(|e| Error::io(&file, e))?;
+    let draft = git::Draft::read(&file)?;
+    let body = types::CardBody {
+        file: git::publish(&draft, None)?,
+        lane: "owner".to_owned(),
+    };
+    call!(
+        with(epoch, "plan")?,
+        create_card,
+        epoch.as_str(),
+        card.as_str(),
+        &body
+    )?;
+    Ok(card)
+}
+
 /// Posts each ended attempt's line the webhook has not taken yet; one it refuses is tried
 /// again next pass.
 async fn tell(settings: &Settings, store: &mut Store) {
@@ -1858,6 +2189,28 @@ mod tests {
     }
 
     #[test]
+    fn the_floor_gives_the_version_and_a_major_from_1_0_is_the_owners() {
+        let floor = |bump| Basis::Floor { bump, run: 7 };
+        let fallback = Basis::Fallback {
+            why: "none".to_owned(),
+        };
+        let release = |text| Choice::Release(Version::parse(text).unwrap());
+        for (newest, basis, choice) in [
+            ("0.122.3", floor(Bump::Patch), release("0.122.4")),
+            ("0.122.3", floor(Bump::Minor), release("0.123.0")),
+            ("0.122.3", floor(Bump::Major), release("0.123.0")),
+            ("0.122.3", fallback.clone(), release("0.123.0")),
+            ("1.4.2", floor(Bump::Patch), release("1.4.3")),
+            ("1.4.2", floor(Bump::Minor), release("1.5.0")),
+            ("1.4.2", floor(Bump::Major), Choice::Owner(7)),
+            ("1.4.2", fallback.clone(), release("1.5.0")),
+        ] {
+            let newest = Version::parse(newest).unwrap();
+            assert_eq!(basis.after(newest), choice, "{newest} {basis}");
+        }
+    }
+
+    #[test]
     fn a_run_name_gives_kind_version_and_source() {
         let sha = "a".repeat(40);
         let preview = run(1, &format!("Release v0.123.0 (chart 1.4.1) preview {sha}"));
@@ -1890,7 +2243,7 @@ mod tests {
             Version::parse("0.122.0").unwrap(),
             Version::parse("0.123.0").unwrap(),
         ];
-        let attempt = Attempt::latest(&named, versions).unwrap();
+        let attempt = Attempt::latest(&named, &versions).unwrap();
         assert_eq!((attempt.source, attempt.preview.id), (b.as_str(), 3));
         assert!(attempt.publish.is_none());
     }
