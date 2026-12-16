@@ -2131,18 +2131,11 @@ async fn owner(epoch: &Id, s: &Settings, store: &mut Store, mut held: Held) -> H
     held
 }
 
-/// Writes the owner card's file in `owner_cards`, pushes it to its repository's `main` and
-/// creates the card on the `owner` lane.
+/// The owner card for a held release.
 async fn file_owner_card(epoch: &Id, s: &Settings, held: &Held) -> Result<Id, Error> {
-    let folder = s.owner_cards.as_ref().ok_or_else(|| {
-        Error::Input("[release] names no owner_cards folder to write the card in".to_owned())
-    })?;
-    // The client first: without a plan token, nothing is written or pushed.
-    let plan = with(epoch, "plan")?;
     let card: Id = format!("release-after-{}-is-major", held.after)
         .parse()
         .map_err(Error::Input)?;
-    let file = folder.join(format!("{card}.md"));
     let (repo, after, source, run) = (&s.repository, held.after, &held.source, held.run);
     let tag = format!("{}{after}", s.tag_prefix);
     let text = format!(
@@ -2154,7 +2147,19 @@ async fn file_owner_card(epoch: &Id, s: &Settings, held: &Held) -> Result<Id, Er
          No release of {repo} is cut until a release newer than {tag} is tagged: tag one by \
          hand, and the loop counts from it.\n"
     );
-    write_new(&file, &text)?;
+    file_card(epoch, s, card, &text).await
+}
+
+/// Writes `text` as the owner card `card`'s file in `owner_cards`, pushes it to its
+/// repository's `main` and creates the card on the `owner` lane.
+async fn file_card(epoch: &Id, s: &Settings, card: Id, text: &str) -> Result<Id, Error> {
+    let folder = s.owner_cards.as_ref().ok_or_else(|| {
+        Error::Input("[release] names no owner_cards folder to write the card in".to_owned())
+    })?;
+    // The client first: without a plan token, nothing is written or pushed.
+    let plan = with(epoch, "plan")?;
+    let file = folder.join(format!("{card}.md"));
+    write_new(&file, text)?;
     let draft = git::Draft::read(&file)?;
     let body = types::CardBody {
         file: git::publish(&draft, None)?,
