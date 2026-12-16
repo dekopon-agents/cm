@@ -148,23 +148,25 @@ pub async fn create_card(
     // The clients first: without a plan or a read token, nothing is pushed.
     let plan = with(epoch, "plan")?;
     let read = with(epoch, "read")?;
-    let (root, path) = git::locate(file)?;
-    let registered = match at {
-        Some(at) => Some(git::registered(file, at)?),
+    // Read once: the bytes checked here are the bytes pushed.
+    let source = match at {
+        Some(at) => Source::Registered(git::registered(file, at)?),
         None => {
+            let draft = git::Draft::read(file)?;
             // Fetched now, so the files the neighbours pin can be read.
-            git::main_tip(&root)?;
-            None
+            git::main_tip(draft.root())?;
+            Source::Draft(draft)
         }
     };
-    let text = match &registered {
-        Some(body) => body.text.clone(),
-        None => {
-            let bytes = std::fs::read(file).map_err(|e| Error::io(file, e))?;
-            String::from_utf8_lossy(&bytes).into_owned()
-        }
+    let (root, path, text) = match &source {
+        Source::Registered(body) => (git::locate(file)?.0, body.path.clone(), body.text.as_str()),
+        Source::Draft(draft) => (
+            draft.root().to_path_buf(),
+            draft.path().to_owned(),
+            draft.text(),
+        ),
     };
-    let beside = neighbours::neighbours(epoch, &read, &card, lane, &root, &path, &text).await?;
+    let beside = neighbours::neighbours(epoch, &read, &card, lane, &root, &path, text).await?;
     let note = match (beside.is_empty(), alone) {
         (true, _) => None,
         (false, None) => {
@@ -182,9 +184,9 @@ pub async fn create_card(
             ))
         }
     };
-    let file = match registered {
-        Some(body) => body,
-        None => git::publish(file, note.as_deref())?,
+    let file = match source {
+        Source::Registered(body) => body,
+        Source::Draft(draft) => git::publish(&draft, note.as_deref())?,
     };
     let body = types::CardBody {
         file,
@@ -201,6 +203,12 @@ pub async fn create_card(
         eprintln!("{note}");
     }
     Ok(())
+}
+
+/// Where a new card's file comes from: a commit main holds (`--at`), or the checkout.
+enum Source {
+    Registered(types::FileBody),
+    Draft(git::Draft),
 }
 
 /// `--alone`'s why: refused when blank.

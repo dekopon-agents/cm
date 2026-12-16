@@ -733,8 +733,9 @@ pub fn committed_at(root: &Path, commit: &Oid) -> Result<i64, Error> {
         .take_while(|line| !line.is_empty())
         .find_map(|line| line.strip_prefix("committer "))
         .and_then(|committer| committer.rsplit(' ').nth(1))
-        .and_then(|seconds| seconds.parse().ok())
-        .ok_or_else(|| failed(root, &args, "it has no committer time".to_owned()))
+        .ok_or_else(|| failed(root, &args, "it has no committer time".to_owned()))?
+        .parse()
+        .map_err(|e| failed(root, &args, format!("its committer time: {e}")))
 }
 
 /// The commit of `head`'s history that last changed `path`, by plumbing that reads no
@@ -755,62 +756,96 @@ pub fn registered(file: &Path, at: &str) -> Result<FileBody, Error> {
     revision(&root, &path, &commit)
 }
 
-/// A file named on the command line and not yet on `origin/main`, put there and read at the
-/// commit that did it: committed alone on main's fetched tip, pushed without force, and
-/// pushed once more on main's new tip if Git refuses the push because main moved. A file main
-/// already holds as written is read at that tip; one main holds with other bytes is refused,
-/// since a registered file is never edited. The checkout must be on `main`, holding nothing
-/// origin's main lacks. Its `main` moves only by fast-forward: to the new tip before the
-/// retry, and to the pushed commit once that lands. The commit's message is `Add <path>`,
-/// with `body` under it when given.
-pub fn publish(file: &Path, body: Option<&str>) -> Result<FileBody, Error> {
-    let (root, path) = locate(file)?;
-    on_main(&root)?;
-    let shown = file.display();
-    let meta = std::fs::symlink_metadata(file).map_err(|e| Error::io(file, e))?;
-    if !meta.is_file() {
-        return Err(Error::Input(format!("{shown} is not a regular file")));
+/// A card file named on the command line, read once and checked, for `publish`: the
+/// checkout it is in, its path from the root, and its bytes as read. The checkout must be on
+/// `main`, and the file a regular UTF-8 file.
+pub struct Draft {
+    root: PathBuf,
+    path: String,
+    mode: &'static str,
+    text: String,
+}
+
+impl Draft {
+    pub fn read(file: &Path) -> Result<Self, Error> {
+        let (root, path) = locate(file)?;
+        on_main(&root)?;
+        let shown = file.display();
+        let meta = std::fs::symlink_metadata(file).map_err(|e| Error::io(file, e))?;
+        if !meta.is_file() {
+            return Err(Error::Input(format!("{shown} is not a regular file")));
+        }
+        let bytes = std::fs::read(file).map_err(|e| Error::io(file, e))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| Error::Input(format!("{shown} is not UTF-8: {e}")))?;
+        let mode = match meta.permissions().mode() & 0o111 {
+            0 => "100644",
+            _ => "100755",
+        };
+        Ok(Self {
+            root,
+            path,
+            mode,
+            text,
+        })
     }
-    let bytes = std::fs::read(file).map_err(|e| Error::io(file, e))?;
-    if std::str::from_utf8(&bytes).is_err() {
-        return Err(Error::Input(format!("{shown} is not UTF-8")));
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
-    let mode = match meta.permissions().mode() & 0o111 {
-        0 => "100644",
-        _ => "100755",
-    };
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// A draft not yet on `origin/main`, put there and read at the commit that did it: the bytes
+/// read once, committed alone on main's fetched tip, pushed without force, and pushed once
+/// more on main's new tip if Git refuses the push because main moved. A file main already
+/// holds as written is read at that tip; one main holds with other bytes is refused, since a
+/// registered file is never edited. The checkout must hold nothing origin's main lacks. Its
+/// `main` moves only by fast-forward: to the new tip before the retry, and to the pushed
+/// commit once that lands. The commit's message is `Add <path>`, with `body` under it when
+/// given.
+pub fn publish(draft: &Draft, body: Option<&str>) -> Result<FileBody, Error> {
+    let Draft {
+        root,
+        path,
+        mode,
+        text,
+    } = draft;
+    let (root, path, bytes) = (root.as_path(), path.as_str(), text.as_bytes());
     for retry in [false, true] {
-        let tip = main_tip(&root)?;
-        if !literal(
-            &root,
-            &["ls-tree", "--full-tree", tip.as_str(), "--", &path],
-        )?
-        .is_empty()
-        {
-            let held = revision(&root, &path, &tip)?;
-            return match held.hash == sha256(&bytes) {
+        let tip = main_tip(root)?;
+        if !literal(root, &["ls-tree", "--full-tree", tip.as_str(), "--", path])?.is_empty() {
+            let held = revision(root, path, &tip)?;
+            return match held.hash == sha256(bytes) {
                 true => Ok(held),
                 false => Err(Error::Input(format!(
                     "origin's main {tip} already holds {path} with other content, and a registered file is never edited: register it as main has it (--at {tip}), or write the change as a new file"
                 ))),
             };
         }
-        let local = head(&root)?;
-        if !ancestor(&root, &local, &tip)? {
+        let local = head(root)?;
+        if !ancestor(root, &local, &tip)? {
             return Err(Error::Input(format!(
                 "this checkout's main {local} holds commits origin's main {tip} lacks: push or drop them, then register"
             )));
         }
         if retry {
-            fast_forward(&root, &tip)?;
+            fast_forward(root, &tip)?;
         }
-        let blob = blob(&root, &bytes)?;
+        let blob = blob(root, bytes)?;
         let entry = format!("{mode},{blob},{path}");
-        let commit = one_file(&root, &tip, &path, &entry, body)?;
-        match push_main(&root, &commit) {
+        let commit = one_file(root, &tip, path, &entry, body)?;
+        match push_main(root, &commit) {
             Ok(Pushed::Landed) => {
-                follow(&root, &entry, &commit);
-                return revision(&root, &path, &commit);
+                follow(root, &entry, &commit);
+                return revision(root, path, &commit);
             }
             Ok(Pushed::Moved) => {}
             Err(error) => {

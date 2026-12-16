@@ -25,6 +25,8 @@ struct Card {
     waits_on: Vec<(&'static str, &'static str)>,
     /// The commit its file reference pins; none for a bug card.
     commit: Option<String>,
+    /// Claimed since the board was read: its view says working.
+    claimed: bool,
 }
 
 fn card(id: &'static str, commit: &str, position: u64) -> Card {
@@ -38,6 +40,7 @@ fn card(id: &'static str, commit: &str, position: u64) -> Card {
         parent: None,
         waits_on: Vec::new(),
         commit: Some(commit.to_owned()),
+        claimed: false,
     }
 }
 
@@ -71,7 +74,13 @@ fn view(c: &Card) -> Value {
             "work",
         ),
     };
-    let standing = match c.state {
+    let state = match c.claimed {
+        true => "working",
+        false => c.state,
+    };
+    let mut seen = line(c);
+    seen["state"] = json!(state);
+    let standing = match state {
         "working" => {
             json!({"kind": "working", "cut": false, "generation": 1, "launch": "launch-1"})
         }
@@ -81,7 +90,7 @@ fn view(c: &Card) -> Value {
         "edits": c.edits, "generation": 1, "notes": [], "role": role,
         "seat": {"band": band, "position": c.position},
         "standing": standing, "submissions": c.submissions},
-        "history": [], "line": line(c), "lineage": "l-1"})
+        "history": [], "line": seen, "lineage": "l-1"})
 }
 
 /// Serves `cards` on the board and by view, and creates any card.
@@ -157,6 +166,10 @@ impl Rig {
     }
 
     fn create(&self, api: &StandIn, more: &[&str]) -> Output {
+        self.create_on("lane-a", api, more)
+    }
+
+    fn create_on(&self, lane: &str, api: &StandIn, more: &[&str]) -> Output {
         let file = self.work.join("cards/new.md");
         let mut args = vec![
             "--epoch",
@@ -164,7 +177,7 @@ impl Rig {
             "card",
             "create",
             "--lane",
-            "lane-a",
+            lane,
             "--file",
             file.to_str().unwrap(),
         ];
@@ -347,7 +360,7 @@ fn a_card_that_card_first_passed_is_still_listed_and_the_one_it_moved_is_not() {
 #[test]
 fn none_of_these_is_a_neighbour() {
     type Case = (&'static str, &'static str, fn(&Rig) -> Vec<Card>);
-    let cases: [Case; 12] = [
+    let cases: [Case; 17] = [
         ("another repository", "", |rig| {
             vec![card(
                 "x",
@@ -404,6 +417,40 @@ fn none_of_these_is_a_neighbour() {
             "relies_on = [\"cmrn:demo:card/x\"]\n",
             |rig| vec![card("x", &rig.add("x", &file("X", "o/r", ""), 1_000), 1)],
         ),
+        ("relied on by another card, in other case", "", |rig| {
+            let x = card("x", &rig.add("x", &file("X", "o/r", ""), 1_000), 1);
+            let mut w = card("w", &rig.add("w", &file("W", "o/r", ""), 1_000), 1);
+            w.lane = "lane-b";
+            w.waits_on = vec![("X", "lane-a")];
+            vec![x, w]
+        }),
+        (
+            "one the new card relies on, in other case",
+            "relies_on = [\"cmrn:DEMO:card/X@0123\"]\n",
+            |rig| vec![card("x", &rig.add("x", &file("X", "o/r", ""), 1_000), 1)],
+        ),
+        ("waiting on a bug card, in other case", "", |rig| {
+            let mut x = card("x", &rig.add("x", &file("X", "o/r", ""), 1_000), 2);
+            x.waits_on = vec![("x~BUG~1", "lane-a")];
+            vec![x, bug("x~BUG~1", 1)]
+        }),
+        ("claimed since the board was read", "", |rig| {
+            let mut x = card("x", &rig.add("x", &file("X", "o/r", ""), 1_000), 1);
+            x.claimed = true;
+            vec![x]
+        }),
+        (
+            "seated ahead of an older card whose file is missing",
+            "",
+            |rig| {
+                // An older triage child, its file not at its pin, that `card first` passed.
+                let older = rig.add("unrelated", "x\n", 1_000);
+                let mut child = card("child", &older, 2);
+                child.parent = Some("p");
+                let x = card("x", &rig.add("x", &file("X", "o/r", ""), 2_000), 1);
+                vec![x, child]
+            },
+        ),
         ("a credential card", "", |rig| {
             let x = file("X", "o/r", "").replace("\"change\"", "\"credential\"");
             vec![card("x", &rig.add("x", &x, 1_000), 1)]
@@ -426,5 +473,51 @@ fn none_of_these_is_a_neighbour() {
         let checked = !case.contains("owner-question");
         assert_eq!(api.requests().iter().any(board_read), checked, "{case}");
         assert_eq!(message(&rig.origin(), "main"), "Add cards/new.md", "{case}");
+    }
+}
+
+/// Ids, lanes and repositories name the same thing in any ASCII case, as the API and GitHub
+/// compare them.
+#[test]
+fn a_neighbour_is_found_whatever_the_case() {
+    type Case = (&'static str, &'static str, &'static str, &'static str);
+    let cases: [Case; 3] = [
+        ("the lane", "LANE-A", "o/r", ""),
+        ("the repository", "lane-a", "O/R", ""),
+        (
+            "a relied-on card of another epoch",
+            "lane-a",
+            "o/r",
+            "relies_on = [\"cmrn:prior:card/other@0123\"]\n",
+        ),
+    ];
+    for (case, lane, repo, more) in cases {
+        let rig = Rig::new();
+        let pinned = rig.add("other", &file("The other card", "o/r", ""), 1_000);
+        let before = rig.origin_main();
+        rig.write_new(&file("The new card", repo, more));
+        let api = api(vec![card("other", &pinned, 1)]);
+        let out = rig.create_on(lane, &api, &[]);
+        let (_, err) = text(&out);
+        assert!(!out.status.success(), "{case}: {err}");
+        assert!(err.contains("other: The other card"), "{case}: {err}");
+        assert!(creations(&api).is_empty(), "{case}");
+        assert_eq!(rig.origin_main(), before, "{case}");
+    }
+}
+
+#[test]
+fn a_new_card_whose_header_cannot_be_read_is_refused_changing_nothing() {
+    for broken in ["+++\ntitle = \n+++\nbody\n", "+++\ntitle = \"T\"\n"] {
+        let rig = Rig::new();
+        let before = rig.origin_main();
+        rig.write_new(broken);
+        let api = api(Vec::new());
+        let out = rig.create(&api, &[]);
+        let (_, err) = text(&out);
+        assert!(!out.status.success(), "{broken:?}: {err}");
+        assert!(err.contains("nothing was pushed or registered"), "{err}");
+        assert!(api.requests().is_empty(), "{broken:?}");
+        assert_eq!(rig.origin_main(), before);
     }
 }
