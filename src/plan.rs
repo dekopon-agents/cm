@@ -4,6 +4,7 @@
 mod first;
 mod neighbours;
 pub use first::first;
+pub(crate) use neighbours::Header;
 pub use neighbours::Neighbour;
 
 use std::path::Path;
@@ -316,21 +317,23 @@ pub async fn cancel(
 ) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let read = with(epoch, "read")?;
+    // The board too: it may show a claim newer than a card's own view.
+    let board = call!(read, get_board, epoch.as_str(), None)?;
     let mut ending = vec![card.to_string()];
     if matches!(dependents, Dependents::Cancel) {
-        let board = call!(read, get_board, epoch.as_str(), None)?;
         ending.extend(waiting_on(&board.cards, card.as_str()));
     }
     let mut cards = Vec::new();
     for name in &ending {
         let seen = call!(read, get_card, epoch.as_str(), name)?;
-        let built = match seen.line.state {
+        let state = newest(&board, &seen);
+        let built = match state {
             StateWord::Working | StateWord::Submitted => true,
             StateWord::Planned => seen.detail.submissions > 0,
             StateWord::Shipped | StateWord::Cancelled => false,
         };
         if built {
-            cards.push(Busy::of(&seen));
+            cards.push(Busy::of(&seen, state));
         }
     }
     if !cards.is_empty() {
@@ -343,7 +346,7 @@ pub async fn cancel(
             command: "cancel",
             cards,
             forced: vec![format!(
-                "cm force --card {card} cancel --reason {} --dependents {word} --epoch {epoch}",
+                "cm force --card {card} cancel --reason={} --dependents {word} --epoch {epoch}",
                 shell_word(&reason)
             )],
         }));
@@ -390,35 +393,38 @@ pub async fn bug(ctx: &Ctx, card: &Id, reason: String) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let read = with(epoch, "read")?;
     let seen = call!(read, get_card, epoch.as_str(), card.as_str())?;
-    let mut cards = Vec::new();
-    if seen.line.state == StateWord::Working {
-        cards.push(Busy::of(&seen));
-    }
+    // The board too: it may show a claim newer than the card's own view.
     let board = call!(read, get_board, epoch.as_str(), None)?;
+    let mut cards = Vec::new();
+    let state = newest(&board, &seen);
+    if state == StateWord::Working {
+        cards.push(Busy::of(&seen, state));
+    }
+    // Its gate cards: each card made on it that is not one of its bug cards.
     for line in board.cards.iter().filter(|line| {
         line.state == StateWord::Working
             && line
                 .subject
                 .as_deref()
                 .is_some_and(|s| same(s, card.as_str()))
-            && !line.card.to_ascii_lowercase().contains("~bug~")
+            && !crate::line::bug_subject(&line.card).is_some_and(|s| same(&s, card.as_str()))
     }) {
         let gate = call!(read, get_card, epoch.as_str(), &line.card)?;
-        cards.push(Busy::of(&gate));
+        cards.push(Busy::of(&gate, line.state));
     }
     if !cards.is_empty() {
         let mut forced: Vec<String> = cards
             .iter()
             .map(|busy| {
                 format!(
-                    "cm force --card {} release --reason {} --epoch {epoch}",
+                    "cm force --card {} release --reason={} --epoch {epoch}",
                     busy.card,
                     shell_word(&reason)
                 )
             })
             .collect();
         forced.push(format!(
-            "cm card bug --card {card} --reason {} --epoch {epoch}",
+            "cm card bug --card {card} --reason={} --epoch {epoch}",
             shell_word(&reason)
         ));
         return Err(Error::InProgress(InProgress {
@@ -455,8 +461,23 @@ struct Busy {
     claimed: Option<u64>,
 }
 
+/// A card's state as the newer of its view and the board shows it: a claim either shows is
+/// working.
+fn newest(board: &types::Board, seen: &types::CardView) -> StateWord {
+    let listed = board
+        .cards
+        .iter()
+        .find(|line| same(&line.card, &seen.line.card))
+        .map(|line| line.state);
+    match (seen.line.state, listed) {
+        (StateWord::Working, _) | (_, Some(StateWord::Working)) => StateWord::Working,
+        (StateWord::Submitted, _) | (_, Some(StateWord::Submitted)) => StateWord::Submitted,
+        (state, _) => state,
+    }
+}
+
 impl Busy {
-    fn of(seen: &types::CardView) -> Self {
+    fn of(seen: &types::CardView, state: StateWord) -> Self {
         let claimed = seen
             .history
             .iter()
@@ -465,7 +486,7 @@ impl Busy {
             .map(|e| e.at);
         Self {
             card: seen.line.card.clone(),
-            state: seen.line.state,
+            state,
             submissions: seen.detail.submissions,
             claimed,
         }

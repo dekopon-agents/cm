@@ -401,10 +401,12 @@ so you can look up its work separately.
 A card line is every work card whose id, less one trailing `-<digits>`, is the same
 (`topic`, `topic-2`, `topic-4`), with the children written under their bug cards. Before
 `cm card create` or `cm child` registers a card off the `owner` and `mac` lanes, it reads the
-line in every epoch beside the card file's epoch folder and every epoch with a read token, and
-counts its refusals since it last shipped or the owner last answered for it. A refusal is a
-preflight's `fix` or a review that spent the round cap; asks, stalls, faults, releases and the
-merge lane's cap are not. At two, nothing is registered or pushed: cm prints the line's history,
+line in its own epoch, every epoch with a read token, and, when the card file's folder names an
+epoch, every folder beside it that the API knows as one. An epoch that can't be read, or whose
+events were pruned, stops the registration. It counts the line's refusals since it last shipped
+or the owner last answered its stop card, in each epoch's own order. A refusal is a preflight's
+`fix`, forced or not, or a review that spent the round cap; asks, stalls, faults, releases and
+the merge lane's cap are not. At two, nothing is registered or pushed: cm prints the line's history,
 and files one stop card, `<line>-stopped`, on `owner` in the epoch of the newest version, alone on
 origin's main without moving the checkout. If a stop card is already waiting, cm names it and files
 nothing; if it can't file one, it prints the card's text and why. Once the stop card ships, the

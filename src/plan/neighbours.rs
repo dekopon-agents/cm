@@ -103,18 +103,18 @@ impl fmt::Display for Neighbour {
 /// A card file's header, as far as the check reads it: the TOML between its opening `+++`
 /// line and the next.
 #[derive(Deserialize)]
-struct Header {
-    title: Option<String>,
-    repo: Option<String>,
+pub(crate) struct Header {
+    pub(crate) title: Option<String>,
+    pub(crate) repo: Option<String>,
     #[serde(default)]
-    classes: Vec<String>,
+    pub(crate) classes: Vec<String>,
     #[serde(default)]
     relies_on: Vec<String>,
     adopt: Option<serde::de::IgnoredAny>,
 }
 
 impl Header {
-    fn read(text: &str) -> Result<Self, Unheaded> {
+    pub(crate) fn read(text: &str) -> Result<Self, Unheaded> {
         let mut lines = text.split_inclusive('\n');
         if lines.next().map(str::trim_end) != Some("+++") {
             return Err(Unheaded::Missing);

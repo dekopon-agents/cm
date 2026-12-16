@@ -380,8 +380,9 @@ enum CardCommand {
     /// its own, and the children of their bug cards. Once the line was refused twice (a
     /// preflight's fix, or a review's round cap) since it last shipped or the owner answered
     /// its stop card, nothing is registered: the line's history is printed, and its stop card
-    /// `<line>-stopped` is filed on owner unless one is waiting. Every epoch beside the file's
-    /// epoch folder and each with a read token is read.
+    /// `<line>-stopped` is filed on owner unless one is waiting. Its own epoch, each with a
+    /// read token, and, when the file's folder names an epoch, each folder beside it that the
+    /// API knows as one is read.
     ///
     /// Next, before anything is pushed or registered, it lists the planned cards on the
     /// lane that the new card could be folded into: in the same repository (the `repo` of

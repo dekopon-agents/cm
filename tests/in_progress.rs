@@ -19,6 +19,8 @@ struct Card {
     submissions: u32,
     subject: Option<&'static str>,
     waits_on: Vec<&'static str>,
+    /// The state the board shows, when it is newer than the card's own view.
+    listed: Option<&'static str>,
 }
 
 fn card(state: &'static str, submissions: u32) -> Card {
@@ -27,6 +29,7 @@ fn card(state: &'static str, submissions: u32) -> Card {
         submissions,
         subject: None,
         waits_on: Vec::new(),
+        listed: None,
     }
 }
 
@@ -82,7 +85,16 @@ fn api(cards: &Cards) -> StandIn {
         match (req.method.as_str(), parts.as_slice()) {
             ("GET", ["board"]) => {
                 let mut board: Value = serde_json::from_str(&empty_board()).unwrap();
-                board["cards"] = cards.iter().map(|(id, c)| line(id, c)).collect();
+                board["cards"] = cards
+                    .iter()
+                    .map(|(id, c)| {
+                        let mut line = line(id, c);
+                        if let Some(state) = c.listed {
+                            line["state"] = json!(state);
+                        }
+                        line
+                    })
+                    .collect();
                 (200, board.to_string())
             }
             ("GET", ["cards", id]) => (200, view(id, &cards[id]).to_string()),
@@ -140,13 +152,17 @@ impl Rig {
     }
 
     fn cancel(&self, card: &str, dependents: &str) -> Output {
+        self.cancel_for(card, dependents, "not needed")
+    }
+
+    fn cancel_for(&self, card: &str, dependents: &str, reason: &str) -> Output {
+        let reason = format!("--reason={reason}");
         self.cm(&[
             "card",
             "cancel",
             "--card",
             card,
-            "--reason",
-            "not needed",
+            &reason,
             "--dependents",
             dependents,
         ])
@@ -227,7 +243,7 @@ fn a_cancel_of_a_card_being_built_is_refused_and_prints_the_force() {
         );
         assert!(
             stderr.contains(
-                "cm force --card card-1 cancel --reason 'not needed' --dependents keep --epoch demo"
+                "cm force --card card-1 cancel --reason='not needed' --dependents keep --epoch demo"
             ),
             "{state}: {stderr}"
         );
@@ -275,7 +291,7 @@ fn a_cancel_that_would_end_a_working_dependent_is_refused_naming_it() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("cm force --card card-1 cancel --reason 'not needed' --dependents cancel"),
+        stderr.contains("cm force --card card-1 cancel --reason='not needed' --dependents cancel"),
         "{stderr}"
     );
     assert!(rig.writes().is_empty());
@@ -291,7 +307,7 @@ fn a_bug_on_a_working_card_is_refused_and_files_after_the_release_it_prints() {
         let stderr = refusal(&rig.bug("card-1"));
         assert!(stderr.contains("  card-1: working"), "{stderr}");
         assert!(
-            stderr.contains("cm force --card card-1 release --reason broken --epoch demo"),
+            stderr.contains("cm force --card card-1 release --reason=broken --epoch demo"),
             "{stderr}"
         );
         assert!(rig.writes().is_empty());
@@ -340,7 +356,7 @@ fn a_bug_on_a_card_never_submitted_with_its_preflight_working_prints_the_preflig
     assert!(stderr.contains("  card-1~pre~1: working"), "{stderr}");
     assert!(!stderr.contains("card-1~bug~1"), "{stderr}");
     assert!(
-        stderr.contains("cm force --card card-1~pre~1 release --reason broken --epoch demo"),
+        stderr.contains("cm force --card card-1~pre~1 release --reason=broken --epoch demo"),
         "{stderr}"
     );
     assert!(rig.writes().is_empty());
@@ -381,4 +397,62 @@ fn a_forced_cancel_of_a_working_card_still_cancels_it() {
     let out = rig.cm(&args);
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(rig.writes(), ["card-1/force"]);
+}
+
+#[test]
+fn a_bug_on_a_bug_card_counts_the_gates_on_it_and_a_tilde_bug_name_is_no_bug_card() {
+    // A review of a bug card's result is a gate of the bug card, though its id holds ~bug~.
+    let rig = Rig::new(&[
+        ("x~bug~1", card("submitted", 1)),
+        ("x~bug~1~review~1", gate("x~bug~1", "working")),
+    ]);
+    let stderr = refusal(&rig.bug("x~bug~1"));
+    assert!(stderr.contains("  x~bug~1~review~1: working"), "{stderr}");
+    assert!(rig.writes().is_empty());
+    // A work card whose name holds ~bug~ is not a bug card: its working preflight counts.
+    let rig = Rig::new(&[
+        ("fix~bug~report", card("planned", 0)),
+        ("fix~bug~report~pre~1", gate("fix~bug~report", "working")),
+    ]);
+    let stderr = refusal(&rig.bug("fix~bug~report"));
+    assert!(
+        stderr.contains("  fix~bug~report~pre~1: working"),
+        "{stderr}"
+    );
+    assert!(rig.writes().is_empty());
+}
+
+#[test]
+fn a_claim_the_board_shows_and_the_cards_view_does_not_yet_is_working() {
+    let mut newer = card("planned", 0);
+    newer.listed = Some("working");
+    let rig = Rig::new(&[("card-1", newer.clone())]);
+    let stderr = refusal(&rig.bug("card-1"));
+    assert!(stderr.contains("  card-1: working"), "{stderr}");
+    let stderr = refusal(&rig.cancel("card-1", "keep"));
+    assert!(stderr.contains("  card-1: working"), "{stderr}");
+    assert!(rig.writes().is_empty());
+}
+
+#[test]
+fn a_reason_that_opens_with_a_dash_stays_one_argument_in_the_printed_commands() {
+    let rig = Rig::new(&[("card-1", card("working", 1))]);
+    let stderr = refusal(&rig.cancel_for("card-1", "keep", "-break"));
+    assert!(
+        stderr.contains("cancel --reason=-break --dependents keep"),
+        "{stderr}"
+    );
+    let outs = rig.forced(&stderr, "cancel");
+    assert_eq!(outs.len(), 1);
+    assert!(outs[0].status.success(), "{:?}", text(&outs[0]));
+    let out = rig.cm(&["card", "bug", "--card", "card-1", "--reason=-break"]);
+    let stderr = refusal(&out);
+    assert!(
+        stderr.contains("release --reason=-break --epoch demo"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("cm card bug --card card-1 --reason=-break"),
+        "{stderr}"
+    );
 }

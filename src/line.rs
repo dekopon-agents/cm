@@ -4,20 +4,21 @@
 //! one question to the owner instead: a stop card on the `owner` lane holding the line's
 //! history. Nobody writes another version until the owner answers it.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::api;
 use crate::api::types::{
-    self, Board, CardView, EventView, FormView, Logged, Receipt, RemedyWord, RoleView, StateView,
-    StateWord, VerbWord, VerdictWord, WhyWord,
+    self, Board, CardView, EventView, FormView, Logged, Problem, ProblemPlainCode, Receipt,
+    RemedyWord, RoleView, StateView, StateWord, VerbWord, VerdictWord, WhyWord,
 };
 use crate::board::PEOPLE;
 use crate::error::Error;
-use crate::git;
+use crate::git::{self, Oid};
 use crate::id::{Id, same};
-use crate::plan::{call, with};
+use crate::plan::{Header, call, with};
 use crate::spend::{Charged, charged};
 use crate::tokens;
 
@@ -40,49 +41,50 @@ pub struct New<'a> {
 /// the line has one and returns; at two, files the line's stop card unless one is live, and
 /// refuses the version.
 pub async fn check(new: New<'_>) -> Result<(), Error> {
-    if PEOPLE.iter().any(|lane| same(lane, new.lane.as_str())) {
+    if person(new.lane.as_str()) {
         return Ok(());
     }
     let epochs = read(new.file, new.epoch).await?;
     let line = Line::find(&epochs, new.card.as_str(), new.under);
     let versions = line.versions(new.epoch, &epochs).await?;
-    let stops = line.stops(new.epoch, &epochs).await?;
-    let since = versions
+    let mut checkout = Checkout::of(new.file)?;
+    let stops = line.stops(new.epoch, &epochs, &mut checkout).await?;
+    // What starts the count again: each shipped version, and each answered stop card.
+    let resets: Vec<(Mark, Option<(&str, &str)>)> = versions
         .iter()
-        .filter_map(|v| v.shipped)
+        .filter_map(|v| v.shipped.map(|at| (at, None)))
         .chain(stops.iter().filter_map(|s| match &s.standing {
-            Standing::Answered { at, .. } => Some(*at),
+            Standing::Answered { at, answer } => {
+                Some((*at, Some((s.card.as_str(), answer.as_str()))))
+            }
             Standing::Live | Standing::Dropped => None,
         }))
-        .max()
-        .unwrap_or(0);
+        .collect();
     let refusals = versions
         .iter()
         .flat_map(|v| &v.refusals)
-        .filter(|r| r.at() > since)
+        .filter(|r| resets.iter().all(|(reset, _)| r.at().after(reset)))
         .count();
     if refusals < STOPS_AT {
-        let answered = stops.iter().rev().find_map(|s| match &s.standing {
-            Standing::Answered { at, answer } if *at == since => Some((&s.card, answer)),
-            Standing::Answered { .. } | Standing::Live | Standing::Dropped => None,
-        });
-        if let Some((card, answer)) = answered {
+        let latest = resets.iter().max_by(|a, b| a.0.order(&b.0));
+        if let Some((_, Some((card, answer)))) = latest {
             eprintln!("The owner answered {card}, the stop card of this line: {answer}");
         }
         return Ok(());
     }
-    let history = rows(&versions);
     let stop = match stops.iter().find(|s| matches!(s.standing, Standing::Live)) {
-        Some(live) => Stop::Live(live.card.clone()),
-        None => file(&new, &epochs, &versions, refusals, &history).await,
+        Some(live) => Stop::Live {
+            card: live.card.clone(),
+            history: rows(&versions, None),
+        },
+        None => file(&new, &epochs, &versions, refusals, &mut checkout).await,
     };
-    Err(Error::LineStopped(Box::new(Stopped { history, stop })))
+    Err(Error::LineStopped(Box::new(Stopped { stop })))
 }
 
-/// The line was refused twice: its history, and its stop card.
+/// The line was refused twice: its stop card, with the line's history.
 #[derive(Debug)]
 pub struct Stopped {
-    history: String,
     stop: Stop,
 }
 
@@ -90,12 +92,17 @@ pub struct Stopped {
 #[derive(Debug)]
 pub enum Stop {
     /// Filed now, on `owner` in that epoch.
-    Filed { card: String, epoch: Id },
+    Filed {
+        card: String,
+        epoch: Id,
+        history: String,
+    },
     /// Already waiting for the owner: nothing filed.
-    Live(String),
+    Live { card: String, history: String },
     /// Written but not filed: its text, and why.
     Unfiled {
         card: String,
+        history: String,
         text: String,
         why: Box<Error>,
     },
@@ -103,20 +110,24 @@ pub enum Stop {
 
 impl fmt::Display for Stopped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let card = match &self.stop {
-            Stop::Filed { card, .. } | Stop::Live(card) | Stop::Unfiled { card, .. } => card,
+        let (card, history) = match &self.stop {
+            Stop::Filed { card, history, .. }
+            | Stop::Live { card, history }
+            | Stop::Unfiled { card, history, .. } => (card, history),
         };
-        writeln!(f, "the card line's versions:\n{}", self.history)?;
+        writeln!(f, "the card line's versions:\n{history}")?;
         write!(
             f,
             "This line has been refused twice. It is the owner's: nobody writes another version until the owner answers {card}."
         )?;
         match &self.stop {
-            Stop::Filed { card, epoch } => {
+            Stop::Filed { card, epoch, .. } => {
                 write!(f, "\nfiled {card} on owner in epoch {epoch}")
             }
-            Stop::Live(card) => write!(f, "\n{card} is already waiting: nothing filed"),
-            Stop::Unfiled { card, text, why } => write!(
+            Stop::Live { card, .. } => write!(f, "\n{card} is already waiting: nothing filed"),
+            Stop::Unfiled {
+                card, text, why, ..
+            } => write!(
                 f,
                 "\ncould not file {card}: {why}\nits text, to file by hand:\n{text}"
             ),
@@ -131,59 +142,145 @@ struct Epoch {
     board: Board,
 }
 
-/// Every epoch cm reads for a line: each folder beside the new card's folder that names one,
-/// each with a read token in the token folder, and the command's. One read token reads
-/// them all. One that can't be read stops the registration; one whose events were pruned
-/// is read as holding no versions, and said.
-async fn read(file: &Path, epoch: &Id) -> Result<Vec<Epoch>, Error> {
-    let mut names: BTreeMap<String, Id> = BTreeMap::new();
-    names.insert(epoch.as_str().to_ascii_lowercase(), epoch.clone());
-    if let Some(cards) = cards_folder(file)? {
-        for entry in std::fs::read_dir(&cards).map_err(|e| Error::io(&cards, e))? {
-            let entry = entry.map_err(|e| Error::io(&cards, e))?;
-            let is_dir = entry
-                .file_type()
-                .map_err(|e| Error::io(&cards, e))?
-                .is_dir();
-            if let (true, Some(Ok(name))) = (is_dir, entry.file_name().to_str().map(str::parse)) {
-                let name: Id = name;
-                names.insert(name.as_str().to_ascii_lowercase(), name);
-            }
+/// Where an event stands in time: its epoch's sequence orders it within the epoch, and only
+/// its time across epochs.
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    epoch: usize,
+    seq: u64,
+    at: u64,
+}
+
+impl Mark {
+    fn of(epoch: usize, row: &Logged) -> Self {
+        Self {
+            epoch,
+            seq: row.seq,
+            at: row.at,
         }
     }
-    for name in tokens::readable()? {
-        names.insert(name.as_str().to_ascii_lowercase(), name);
+
+    /// Whether this came after `other`: by sequence in one epoch; across two, by time, and
+    /// an event in the same second counts as after.
+    fn after(&self, other: &Self) -> bool {
+        match self.epoch == other.epoch {
+            true => self.seq > other.seq,
+            false => self.at >= other.at,
+        }
     }
+
+    /// Time first, then sequence within one epoch.
+    fn order(&self, other: &Self) -> Ordering {
+        self.at
+            .cmp(&other.at)
+            .then(match self.epoch == other.epoch {
+                true => self.seq.cmp(&other.seq),
+                false => Ordering::Equal,
+            })
+    }
+}
+
+/// Every epoch cm reads for a line: the command's, each with a read token in the token
+/// folder, and, when the new card's folder names an epoch, each folder beside it that names
+/// one. One read token reads them all. A folder or token folder the API knows no epoch by
+/// is not one; any other epoch that can't be read, or whose events were pruned, stops the
+/// registration.
+async fn read(file: &Path, epoch: &Id) -> Result<Vec<Epoch>, Error> {
     let client = with(epoch, "read")?;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut epochs = Vec::new();
-    for name in names.into_values() {
-        let unread = |why: Error| {
-            Error::Input(format!(
-                "epoch {name} can't be read, so this card line's refusals can't be counted: {why}"
-            ))
-        };
-        let events = call!(client, list_events, name.as_str(), None, None).map_err(unread)?;
-        let board = call!(client, get_board, name.as_str(), None).map_err(unread)?;
-        let events = match events.entries.iter().any(|e| e.verb == VerbWord::Prune) {
-            true => {
-                eprintln!("cm: epoch {name}'s events were pruned: none of its cards is counted");
-                Vec::new()
-            }
-            false => events.entries,
-        };
-        epochs.push(Epoch {
-            name,
-            events,
-            board,
-        });
+    seen.insert(epoch.as_str().to_ascii_lowercase());
+    match one(&client, epoch).await? {
+        Some(own) => epochs.push(own),
+        None => return Err(unread(epoch, Error::Input("no such epoch".to_owned()))),
+    }
+    for name in tokens::readable()? {
+        if seen.insert(name.as_str().to_ascii_lowercase()) {
+            take(one(&client, &name).await?, &mut epochs);
+        }
+    }
+    let (folder, cards) = epoch_folders(file)?;
+    let Some(folder) = folder else {
+        return Ok(epochs);
+    };
+    let named = match seen.insert(folder.as_str().to_ascii_lowercase()) {
+        true => take(one(&client, &folder).await?, &mut epochs),
+        false => epochs
+            .iter()
+            .any(|e| same(e.name.as_str(), folder.as_str())),
+    };
+    if !named {
+        return Ok(epochs);
+    }
+    for name in beside(&cards)? {
+        if seen.insert(name.as_str().to_ascii_lowercase()) {
+            take(one(&client, &name).await?, &mut epochs);
+        }
     }
     Ok(epochs)
 }
 
-/// The folder that holds the epochs' card folders: the parent of the file's folder.
-fn cards_folder(file: &Path) -> Result<Option<PathBuf>, Error> {
+/// Keeps an epoch read, `None` when the API knows no such epoch; whether it was one.
+fn take(read: Option<Epoch>, epochs: &mut Vec<Epoch>) -> bool {
+    read.map(|one| epochs.push(one)).is_some()
+}
+
+/// One epoch's events and board, read; `None` when the API knows no such epoch: a folder
+/// that names none, or a token folder left over.
+async fn one(client: &api::Client, name: &Id) -> Result<Option<Epoch>, Error> {
+    let events = match call!(client, list_events, name.as_str(), None, None) {
+        Ok(events) => events,
+        Err(error) if no_such_epoch(&error) => return Ok(None),
+        Err(error) => return Err(unread(name, error)),
+    };
+    if events.entries.iter().any(|e| e.verb == VerbWord::Prune) {
+        return Err(unread(
+            name,
+            Error::Input("its events were pruned".to_owned()),
+        ));
+    }
+    let board = call!(client, get_board, name.as_str(), None).map_err(|e| unread(name, e))?;
+    Ok(Some(Epoch {
+        name: name.clone(),
+        events: events.entries,
+        board,
+    }))
+}
+
+fn unread(name: &Id, why: Error) -> Error {
+    Error::Input(format!(
+        "epoch {name} can't be read, so this card line's refusals can't be counted: {why}"
+    ))
+}
+
+/// Whether the API answered that it knows no such epoch.
+fn no_such_epoch(error: &Error) -> bool {
+    matches!(error, Error::Refused(Problem::Plain(p)) if p.code == ProblemPlainCode::NoSuchEpoch)
+}
+
+/// The name of the folder the file is in, if it can name an epoch, and the folder above it.
+fn epoch_folders(file: &Path) -> Result<(Option<Id>, PathBuf), Error> {
     let file = std::path::absolute(file).map_err(|e| Error::io(file, e))?;
-    Ok(file.parent().and_then(Path::parent).map(Path::to_path_buf))
+    let folder = file.parent().unwrap_or(Path::new("/"));
+    let name = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.parse::<Id>().ok());
+    let cards = folder.parent().unwrap_or(folder).to_path_buf();
+    Ok((name, cards))
+}
+
+/// Each folder in `cards` whose name can name an epoch.
+fn beside(cards: &Path) -> Result<Vec<Id>, Error> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(cards).map_err(|e| Error::io(cards, e))? {
+        let entry = entry.map_err(|e| Error::io(cards, e))?;
+        let is_dir = entry.file_type().map_err(|e| Error::io(cards, e))?.is_dir();
+        if let (true, Some(Ok(name))) = (is_dir, entry.file_name().to_str().map(str::parse)) {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 /// `id` with one trailing `-<digits>` removed, lowercased: the line's name.
@@ -211,7 +308,7 @@ fn digits(text: &str) -> bool {
 }
 
 /// The subject of a bug card `<card>~bug~N`.
-fn bug_subject(card: &str) -> Option<String> {
+pub(crate) fn bug_subject(card: &str) -> Option<String> {
     let lower = card.to_ascii_lowercase();
     let (subject, n) = lower.rsplit_once("~bug~")?;
     (!subject.is_empty() && digits(n)).then(|| subject.to_owned())
@@ -230,17 +327,20 @@ fn gate_of(gate: &str, card: &str, name: Option<&str>) -> bool {
     }
 }
 
-/// A work card's create event.
+/// A card's create event.
 struct Created {
     epoch: usize,
     card: String,
+    /// Its lane now, as its epoch's board shows it, or as it was created.
     lane: String,
-    at: u64,
+    mark: Mark,
     actor: String,
     parent: Option<String>,
+    /// The reference its file was registered at.
+    file: String,
 }
 
-/// The work cards the epochs' events created, in order.
+/// The cards the epochs' events created, in order.
 fn created(epochs: &[Epoch]) -> Vec<Created> {
     let mut made = Vec::new();
     for (index, epoch) in epochs.iter().enumerate() {
@@ -248,13 +348,20 @@ fn created(epochs: &[Epoch]) -> Vec<Created> {
             if let (Some(EventView::CreateView(event)), Some(Receipt::Created(receipt))) =
                 (&row.event, &row.receipt)
             {
+                let lane = epoch
+                    .board
+                    .cards
+                    .iter()
+                    .find(|l| same(&l.card, &receipt.card))
+                    .map_or(&event.lane, |l| &l.lane);
                 made.push(Created {
                     epoch: index,
                     card: receipt.card.clone(),
-                    lane: event.lane.clone(),
-                    at: row.at,
+                    lane: lane.clone(),
+                    mark: Mark::of(index, row),
                     actor: row.actor.clone(),
                     parent: event.parent.as_ref().map(|p| p.card.clone()),
+                    file: event.file.reference.clone(),
                 });
             }
         }
@@ -262,7 +369,7 @@ fn created(epochs: &[Epoch]) -> Vec<Created> {
     made
 }
 
-/// The line: the stems of its versions' ids, and every work card created in the epochs.
+/// The line: the stems of its versions' ids, and every card created in the epochs.
 struct Line {
     stems: BTreeSet<String>,
     created: Vec<Created>,
@@ -271,17 +378,23 @@ struct Line {
 impl Line {
     /// The line of `card`, and for a child, of the bug card's subject it is written under.
     /// A child under a bug card on a version joins the line, and the line of a version
-    /// written as such a child joins too, until nothing more does.
+    /// written as such a child joins too, until nothing more does. A bug card's subject joins
+    /// only when it is a card the epochs created: a fault's bug card is on a lane.
     fn find(epochs: &[Epoch], card: &str, under: Option<&str>) -> Self {
         let created = created(epochs);
+        let cards: BTreeSet<String> = created
+            .iter()
+            .map(|c| c.card.to_ascii_lowercase())
+            .collect();
+        let subject_of = |bug: &str| bug_subject(bug).filter(|s| cards.contains(s));
         let mut stems = BTreeSet::from([stem(card)]);
-        if let Some(subject) = under.and_then(bug_subject) {
+        if let Some(subject) = under.and_then(subject_of) {
             stems.insert(stem(&subject));
         }
         loop {
             let before = stems.len();
             for made in created.iter().filter(|c| !person(&c.lane)) {
-                let Some(subject) = made.parent.as_deref().and_then(bug_subject) else {
+                let Some(subject) = made.parent.as_deref().and_then(subject_of) else {
                     continue;
                 };
                 let (child, subject) = (stem(&made.card), stem(&subject));
@@ -298,101 +411,107 @@ impl Line {
 
     /// Every version: each work card off the people's lanes whose stem is the line's, read.
     async fn versions(&self, token: &Id, epochs: &[Epoch]) -> Result<Vec<Version>, Error> {
+        let client = with(token, "read")?;
         let mut versions = Vec::new();
-        let members: Vec<&Created> = self
+        for made in self
             .created
             .iter()
             .filter(|c| !person(&c.lane) && self.stems.contains(&stem(&c.card)))
-            .collect();
-        let client = with(token, "read")?;
-        let mut costs = BTreeMap::new();
-        for (index, epoch) in epochs.iter().enumerate() {
-            let cards: Vec<&str> = members
-                .iter()
-                .filter(|c| c.epoch == index)
-                .map(|c| c.card.as_str())
-                .collect();
-            if !cards.is_empty() {
-                let found = charged(&epoch.name, &epoch.board.cards, &epoch.events, &cards)?;
-                costs.insert(index, found);
-            }
-        }
-        for made in members {
+        {
             let epoch = &epochs[made.epoch];
-            let view: CardView = call!(client, get_card, epoch.name.as_str(), &made.card)?;
+            let view = read_card(&client, epoch, &made.card).await?;
+            if person(&view.line.lane) {
+                continue;
+            }
             let mut refusals = Vec::new();
             for row in &epoch.events {
-                let Some(EventView::VerdictView(verdict)) = &row.event else {
+                let Some((gate, verdict, why)) = judged(row) else {
                     continue;
                 };
-                if !gate_of(&verdict.card, &made.card, None) {
+                if !gate_of(gate, &made.card, None) {
                     continue;
                 }
-                if gate_of(&verdict.card, &made.card, Some("pre"))
-                    && verdict.verdict == VerdictWord::Fix
-                {
+                let at = Mark::of(made.epoch, row);
+                if gate_of(gate, &made.card, Some("pre")) && verdict == Some(VerdictWord::Fix) {
                     refusals.push(Refusal::Preflight {
-                        at: row.at,
-                        verdict: verdict.card.clone(),
-                        fizzle: fizzle(&verdict.findings),
+                        at,
+                        verdict: gate.to_owned(),
+                        fizzle: why,
                     });
                 }
-                for bug in row.opened.iter().filter(|b| bug_subject(b).is_some()) {
-                    let seen: CardView = call!(client, get_card, epoch.name.as_str(), bug)?;
+                let on = |b: &&String| bug_subject(b).is_some_and(|s| same(&s, &made.card));
+                for bug in row.opened.iter().filter(on) {
+                    let seen = read_card(&client, epoch, bug).await?;
                     if let RoleView::BugView(role) = &seen.detail.role
                         && role.why == WhyWord::CapRounds
                     {
                         refusals.push(Refusal::RoundCap {
-                            at: row.at,
-                            verdict: verdict.card.clone(),
+                            at,
+                            verdict: gate.to_owned(),
                             bug: bug.clone(),
                         });
                     }
                 }
             }
-            let shipped = (view.line.state == StateWord::Shipped).then(|| last(&view));
-            let ending = ending(&epoch.events, &made.card, view.line.state);
-            let cost = costs
-                .get_mut(&made.epoch)
-                .and_then(|c| c.remove(&made.card.to_ascii_lowercase()));
+            let shipped = (view.line.state == StateWord::Shipped).then(|| last(made, &view));
             versions.push(Version {
                 epoch: epoch.name.clone(),
+                index: made.epoch,
                 card: made.card.clone(),
-                at: made.at,
+                created: made.mark,
                 actor: made.actor.clone(),
+                file: made.file.clone(),
                 refusals,
-                ending,
+                ending: ending(&epoch.events, &made.card, view.line.state),
                 shipped,
-                charged: cost,
                 open_bug: open_bug(&epoch.board, &made.card),
             });
         }
-        versions.sort_by_key(|v| v.at);
+        versions.sort_by(|a, b| a.created.order(&b.created));
         Ok(versions)
     }
 
-    /// Every stop card of the line: an `owner` card `<stem>-stopped` or
-    /// `<stem>-stopped-<n>`, read.
-    async fn stops(&self, token: &Id, epochs: &[Epoch]) -> Result<Vec<StopCard>, Error> {
+    /// Every stop card of the line: an `owner` card `<stem>-stopped` or `<stem>-stopped-<n>`
+    /// whose file, at the commit it was registered at, is a stop card of the line, read.
+    async fn stops(
+        &self,
+        token: &Id,
+        epochs: &[Epoch],
+        checkout: &mut Checkout,
+    ) -> Result<Vec<StopCard>, Error> {
         let client = with(token, "read")?;
         let mut stops = Vec::new();
-        for made in self.created.iter().filter(|c| same(&c.lane, "owner")) {
+        for made in &self.created {
             let card = made.card.to_ascii_lowercase();
-            let named = self.stems.iter().any(|stem| {
+            let Some(stem) = self.stems.iter().find(|stem| {
                 after(&card, &format!("{stem}-stopped")).is_some_and(|rest| {
                     rest.is_empty() || rest.strip_prefix('-').is_some_and(digits)
                 })
-            });
-            if !named {
+            }) else {
+                continue;
+            };
+            let epoch = &epochs[made.epoch];
+            let view = read_card(&client, epoch, &made.card).await?;
+            if !same(&view.line.lane, "owner") {
                 continue;
             }
-            let epoch = &epochs[made.epoch];
-            let view: CardView = call!(client, get_card, epoch.name.as_str(), &made.card)?;
+            let header = checkout
+                .pinned(&epoch.name, &made.card, &made.file)
+                .and_then(|text| Header::read(&text).map_err(|why| Error::Input(format!("{why}"))))
+                .map_err(|why| {
+                    Error::Input(format!(
+                        "can't tell whether {} in epoch {} is this line's stop card: {why}",
+                        made.card, epoch.name
+                    ))
+                })?;
+            if !stop_header(&header, stem) {
+                continue;
+            }
             let standing = match view.line.state {
                 StateWord::Planned | StateWord::Working | StateWord::Submitted => Standing::Live,
                 StateWord::Cancelled => Standing::Dropped,
                 StateWord::Shipped => Standing::Answered {
-                    at: last(&view),
+                    at: last(made, &view),
                     answer: answer(&view),
                 },
             };
@@ -405,21 +524,72 @@ impl Line {
     }
 }
 
+/// A card's view, read with its epoch and id named if it can't be.
+async fn read_card(client: &api::Client, epoch: &Epoch, card: &str) -> Result<CardView, Error> {
+    call!(client, get_card, epoch.name.as_str(), card).map_err(|why| {
+        Error::Input(format!(
+            "card {card} in epoch {} can't be read, so this card line's refusals can't be counted: {why}",
+            epoch.name
+        ))
+    })
+}
+
+/// Whether a card file's header is the stop card's of the line `stem`, as [`text`] writes it.
+fn stop_header(header: &Header, stem: &str) -> bool {
+    let asks = header
+        .classes
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("owner-question"));
+    let titled = header
+        .title
+        .as_deref()
+        .and_then(|t| after(t, &format!("The card line {stem} stopped after ")))
+        .is_some();
+    asks && titled
+}
+
+/// A gate's judgement in a row: the gate, its verdict, and its first `fizzle:` line. A
+/// verdict, or a forced ship of the gate, which carries a verdict of its own and its reason.
+fn judged(row: &Logged) -> Option<(&str, Option<VerdictWord>, String)> {
+    match &row.event {
+        Some(EventView::VerdictView(verdict)) => Some((
+            verdict.card.as_str(),
+            Some(verdict.verdict),
+            fizzle(&verdict.findings),
+        )),
+        Some(EventView::ForceView(force)) => match &force.form {
+            FormView::ShipForm(ship) => Some((
+                force.card.as_str(),
+                ship.verdict,
+                format!("forced: {}", force.reason.lines().next().unwrap_or("")),
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether a person works the lane.
 fn person(lane: &str) -> bool {
     PEOPLE.iter().any(|p| same(p, lane))
 }
 
-/// The time of a card's last event: when a shipped card shipped.
-fn last(view: &CardView) -> u64 {
-    view.history.iter().map(|e| e.at).max().unwrap_or(0)
+/// When a shipped card shipped: its last event, by sequence; its creation if its history
+/// holds none.
+fn last(made: &Created, view: &CardView) -> Mark {
+    view.history
+        .iter()
+        .max_by_key(|e| e.seq)
+        .map_or(made.mark, |e| Mark::of(made.epoch, e))
 }
 
 /// The owner's answer as a shipped stop card's history holds it: the last note, or a
 /// forced ship's reason, whichever came last.
 fn answer(view: &CardView) -> String {
     let mut answer = view.detail.notes.last().map(|n| n.note.clone());
-    for row in &view.history {
+    let mut rows: Vec<&Logged> = view.history.iter().collect();
+    rows.sort_by_key(|e| e.seq);
+    for row in rows {
         match &row.event {
             Some(EventView::NoteEvent(note)) => answer = Some(note.note.clone()),
             Some(EventView::ForceView(force)) if matches!(force.form, FormView::ShipForm(_)) => {
@@ -443,38 +613,44 @@ fn fizzle(findings: &[types::FindingView]) -> String {
         .map_or_else(|| "(no findings)".to_owned(), ToOwned::to_owned)
 }
 
-/// How a version ended, as the events and its board state say: a replace before a cancel,
-/// since a replace cancels it too.
+/// How a cancelled version ended, as the last event that ended it says: a bug card's
+/// `replace`, which cancels it once it ships, or a cancel and its reason. Any other version
+/// stands in its board state.
 fn ending(events: &[Logged], card: &str, state: StateWord) -> Ending {
+    if state != StateWord::Cancelled {
+        return Ending::Stands(state);
+    }
     let on = |bug: &str| bug_subject(bug).is_some_and(|s| same(&s, card));
-    let mut cancelled = None;
-    for row in events {
+    let mut rows: Vec<&Logged> = events.iter().collect();
+    rows.sort_by_key(|e| e.seq);
+    let mut ended = Ending::Stands(state);
+    for row in rows {
         match (&row.event, &row.receipt) {
             (Some(EventView::SubmitView(submit)), _)
                 if submit.result == Some(RemedyWord::Replace) && on(&submit.card) =>
             {
-                return Ending::Replaced;
+                ended = Ending::Replaced;
             }
             (Some(EventView::ForceView(force)), _) => match &force.form {
                 FormView::ShipForm(ship)
                     if ship.result == Some(RemedyWord::Replace) && on(&force.card) =>
                 {
-                    return Ending::Replaced;
+                    ended = Ending::Replaced;
                 }
                 FormView::CancelForm(_) if same(&force.card, card) => {
-                    cancelled = Some(force.reason.clone());
+                    ended = Ending::Cancelled(force.reason.clone());
                 }
                 _ => {}
             },
             (Some(EventView::CancelView(cancel)), Some(Receipt::Cancelled(receipt)))
                 if receipt.cards.iter().any(|c| same(c, card)) =>
             {
-                cancelled = Some(cancel.reason.clone());
+                ended = Ending::Cancelled(cancel.reason.clone());
             }
             _ => {}
         }
     }
-    cancelled.map_or(Ending::Stands(state), Ending::Cancelled)
+    ended
 }
 
 /// A live bug card on `card`, as its epoch's board shows it.
@@ -484,7 +660,7 @@ fn open_bug(board: &Board, card: &str) -> Option<String> {
         .iter()
         .find(|line| {
             line.subject.as_deref().is_some_and(|s| same(s, card))
-                && bug_subject(&line.card).is_some()
+                && bug_subject(&line.card).is_some_and(|s| same(&s, card))
         })
         .map(|line| line.card.clone())
 }
@@ -492,14 +668,16 @@ fn open_bug(board: &Board, card: &str) -> Option<String> {
 /// One version of the line, as read.
 struct Version {
     epoch: Id,
+    index: usize,
     card: String,
-    at: u64,
+    created: Mark,
     actor: String,
+    /// The reference its file was registered at.
+    file: String,
     refusals: Vec<Refusal>,
     ending: Ending,
     /// When it shipped, if it did.
-    shipped: Option<u64>,
-    charged: Option<Charged>,
+    shipped: Option<Mark>,
     open_bug: Option<String>,
 }
 
@@ -507,22 +685,22 @@ struct Version {
 enum Refusal {
     /// A preflight's `fix`: its verdict card and the `fizzle:` line of its findings.
     Preflight {
-        at: u64,
+        at: Mark,
         verdict: String,
         fizzle: String,
     },
     /// A review verdict that opened a bug card for the round cap.
     RoundCap {
-        at: u64,
+        at: Mark,
         verdict: String,
         bug: String,
     },
 }
 
 impl Refusal {
-    fn at(&self) -> u64 {
+    fn at(&self) -> &Mark {
         match self {
-            Self::Preflight { at, .. } | Self::RoundCap { at, .. } => *at,
+            Self::Preflight { at, .. } | Self::RoundCap { at, .. } => at,
         }
     }
 }
@@ -547,7 +725,7 @@ enum Standing {
     /// Planned, working or submitted: waiting for the owner.
     Live,
     /// Shipped: answered, then, with what.
-    Answered { at: u64, answer: String },
+    Answered { at: Mark, answer: String },
     /// Cancelled unanswered.
     Dropped,
 }
@@ -560,12 +738,34 @@ pub fn utc(at: u64) -> String {
     }
 }
 
-/// A row per version, oldest first.
-fn rows(versions: &[Version]) -> String {
+/// What `cm card work` charges each version, by epoch and card, or why it can't be said.
+type Costs = Result<BTreeMap<(usize, String), Charged>, Error>;
+
+/// The versions' costs from this machine's run records.
+fn costs(epochs: &[Epoch], versions: &[Version]) -> Costs {
+    let mut costs = BTreeMap::new();
+    for (index, epoch) in epochs.iter().enumerate() {
+        let cards: Vec<&str> = versions
+            .iter()
+            .filter(|v| v.index == index)
+            .map(|v| v.card.as_str())
+            .collect();
+        if cards.is_empty() {
+            continue;
+        }
+        for (card, cost) in charged(&epoch.name, &epoch.board.cards, &epoch.events, &cards)? {
+            costs.insert((index, card), cost);
+        }
+    }
+    Ok(costs)
+}
+
+/// A row per version, oldest first, priced from `costs` when given.
+fn rows(versions: &[Version], costs: Option<&Costs>) -> String {
     let rows: Vec<String> = versions
         .iter()
         .map(|v| {
-            let mut parts = vec![format!("registered {} by {}", utc(v.at), v.actor)];
+            let mut parts = vec![format!("registered {} by {}", utc(v.created.at), v.actor)];
             for refusal in &v.refusals {
                 parts.push(match refusal {
                     Refusal::Preflight {
@@ -581,16 +781,21 @@ fn rows(versions: &[Version]) -> String {
                 Ending::Cancelled(reason) => format!("cancelled: {reason}"),
                 Ending::Stands(state) => state.to_string(),
             });
-            parts.push(match &v.charged {
-                Some(Charged {
-                    runs,
-                    cost_usd: Some(cost),
-                }) => match runs {
-                    1 => format!("${cost:.2} over 1 run"),
-                    runs => format!("${cost:.2} over {runs} runs"),
-                },
-                Some(Charged { cost_usd: None, .. }) | None => "unpriced".to_owned(),
-            });
+            let key = (v.index, v.card.to_ascii_lowercase());
+            match costs {
+                None => {}
+                Some(Err(why)) => parts.push(format!("unpriced ({why})")),
+                Some(Ok(costs)) => parts.push(match costs.get(&key) {
+                    Some(Charged {
+                        runs,
+                        cost_usd: Some(cost),
+                    }) => match runs {
+                        1 => format!("${cost:.2} over 1 run"),
+                        runs => format!("${cost:.2} over {runs} runs"),
+                    },
+                    Some(Charged { cost_usd: None, .. }) | None => "unpriced".to_owned(),
+                }),
+            }
             format!("- {} (epoch {}): {}", v.card, v.epoch, parts.join("; "))
         })
         .collect();
@@ -626,13 +831,79 @@ fn toml_string(text: &str) -> String {
     toml::Value::String(text.to_owned()).to_string()
 }
 
-/// The `repo` a card file's `+++` header names.
-fn repo_of(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let header = text.strip_prefix("+++\n")?;
-    let (header, _) = header.split_once("\n+++")?;
-    let table: toml::Table = toml::from_str(header).ok()?;
-    table.get("repo")?.as_str().map(ToOwned::to_owned)
+/// The checkout the new card's file is in: where the epochs' card folders are, and origin's
+/// main, fetched once when a file there is read.
+struct Checkout {
+    root: PathBuf,
+    /// The cards folder, from the checkout's root: the parent of the new file's folder.
+    cards: PathBuf,
+    tip: Option<Oid>,
+}
+
+impl Checkout {
+    fn of(file: &Path) -> Result<Self, Error> {
+        let (root, path) = git::locate(file)?;
+        let cards = Path::new(&path)
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new(""))
+            .to_path_buf();
+        Ok(Self {
+            root,
+            cards,
+            tip: None,
+        })
+    }
+
+    /// `<cards>/<epoch>/<card>.md` from the checkout's root.
+    fn path(&self, epoch: &Id, card: &str) -> Result<String, Error> {
+        let path = self.cards.join(epoch.as_str()).join(format!("{card}.md"));
+        path.to_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| Error::Input(format!("{} is not UTF-8", path.display())))
+    }
+
+    /// Origin's main, fetched on the first call.
+    fn tip(&mut self) -> Result<Oid, Error> {
+        match &self.tip {
+            Some(tip) => Ok(tip.clone()),
+            None => {
+                let tip = git::main_tip(&self.root)?;
+                self.tip = Some(tip.clone());
+                Ok(tip)
+            }
+        }
+    }
+
+    /// A card's file at the commit its reference (`…@<commit>`) pins, main fetched first so
+    /// a commit another checkout pushed is here.
+    fn pinned(&mut self, epoch: &Id, card: &str, reference: &str) -> Result<String, Error> {
+        self.tip()?;
+        let commit = reference
+            .rsplit_once('@')
+            .ok_or_else(|| format!("its file reference {reference} pins no commit"))
+            .and_then(|(_, commit)| {
+                Oid::parse(commit)
+                    .map_err(|why| format!("its file reference {reference} pins no commit: {why}"))
+            })
+            .map_err(Error::Input)?;
+        let path = self.path(epoch, card)?;
+        Ok(git::revision(&self.root, &path, &commit)?.text)
+    }
+
+    /// What origin's main holds at `<cards>/<epoch>/<card>.md`, if anything.
+    fn on_main(&mut self, epoch: &Id, card: &str) -> Result<Option<String>, Error> {
+        let tip = self.tip()?;
+        let path = self.path(epoch, card)?;
+        let listed = git::literal(
+            &self.root,
+            &["ls-tree", "--full-tree", tip.as_str(), "--", &path],
+        )?;
+        match listed.is_empty() {
+            true => Ok(None),
+            false => Ok(Some(git::revision(&self.root, &path, &tip)?.text)),
+        }
+    }
 }
 
 /// Writes the line's stop card and files it on `owner` in the epoch of its newest version,
@@ -642,77 +913,114 @@ async fn file(
     epochs: &[Epoch],
     versions: &[Version],
     refusals: usize,
-    history: &str,
+    checkout: &mut Checkout,
 ) -> Stop {
+    let history = rows(versions, Some(&costs(epochs, versions)));
     let (Some(oldest), Some(newest)) = (versions.first(), versions.last()) else {
         return Stop::Unfiled {
             card: "(none)".to_owned(),
+            history,
             text: String::new(),
             why: Box::new(Error::Input("the line has no version".to_owned())),
         };
     };
     let stem = stem(&oldest.card);
-    let cards = match cards_folder(new.file) {
-        Ok(Some(cards)) => cards,
-        Ok(None) => PathBuf::from("."),
-        Err(error) => {
-            return Stop::Unfiled {
-                card: format!("{stem}-stopped"),
-                text: String::new(),
-                why: Box::new(error),
-            };
-        }
+    let repo = checkout
+        .pinned(&newest.epoch, &newest.card, &newest.file)
+        .and_then(|text| Header::read(&text).map_err(|why| Error::Input(why.to_string())))
+        .and_then(|header| {
+            header
+                .repo
+                .ok_or_else(|| Error::Input("its header names no repo".to_owned()))
+        })
+        .map_err(|why| {
+            Error::Input(format!(
+                "the newest version {}'s file, as registered, gives no repo: {why}",
+                newest.card
+            ))
+        });
+    let text = text(
+        &stem,
+        repo.as_deref().unwrap_or("(unknown)"),
+        refusals,
+        versions,
+        &history,
+    );
+    let unfiled = |card: String, why: Error| Stop::Unfiled {
+        card,
+        history: history.clone(),
+        text: text.clone(),
+        why: Box::new(why),
     };
+    let card = match free_id(&stem, &newest.epoch, epochs, checkout, &text) {
+        Ok(card) => card,
+        Err(why) => return unfiled(format!("{stem}-stopped"), why),
+    };
+    if let Err(why) = repo {
+        return unfiled(card, why);
+    }
+    match register(new, &newest.epoch, &card, &text, checkout) {
+        Ok(file) => match create(new, &newest.epoch, &card, file).await {
+            Ok(()) => Stop::Filed {
+                card,
+                epoch: newest.epoch.clone(),
+                history,
+            },
+            Err(why) => unfiled(card, why),
+        },
+        Err(why) => unfiled(card, why),
+    }
+}
+
+/// The first of `<stem>-stopped`, `<stem>-stopped-2`, … that no epoch created and origin's
+/// main holds no other file for: one it holds as `text` is a retry of the same filing.
+fn free_id(
+    stem: &str,
+    epoch: &Id,
+    epochs: &[Epoch],
+    checkout: &mut Checkout,
+    text: &str,
+) -> Result<String, Error> {
     let taken: BTreeSet<String> = created(epochs)
         .into_iter()
         .map(|c| c.card.to_ascii_lowercase())
         .collect();
-    let folder = cards.join(newest.epoch.as_str());
-    let card = std::iter::once(format!("{stem}-stopped"))
-        .chain((2u32..).map(|n| format!("{stem}-stopped-{n}")))
-        .find(|id| !taken.contains(id) && !folder.join(format!("{id}.md")).exists())
-        .unwrap_or_else(|| format!("{stem}-stopped"));
-    let newest_file = folder.join(format!("{}.md", newest.card));
-    let Some(repo) = repo_of(&newest_file).or_else(|| repo_of(new.file)) else {
-        return Stop::Unfiled {
-            card,
-            text: String::new(),
-            why: Box::new(Error::Input(format!(
-                "neither {} nor {} names a repo",
-                newest_file.display(),
-                new.file.display()
-            ))),
-        };
-    };
-    let text = text(&stem, &repo, refusals, versions, history);
-    match register(new, &newest.epoch, &card, &text).await {
-        Ok(()) => Stop::Filed {
-            card,
-            epoch: newest.epoch.clone(),
-        },
-        Err(why) => Stop::Unfiled {
-            card,
-            text,
-            why: Box::new(why),
-        },
+    for id in std::iter::once(format!("{stem}-stopped"))
+        .chain((2u32..1000).map(|n| format!("{stem}-stopped-{n}")))
+    {
+        if taken.contains(&id) {
+            continue;
+        }
+        match checkout.on_main(epoch, &id)? {
+            None => return Ok(id),
+            Some(held) if held == text => return Ok(id),
+            Some(_) => {}
+        }
     }
+    Err(Error::Input(format!(
+        "every id from {stem}-stopped to {stem}-stopped-999 is taken"
+    )))
 }
 
 /// Puts the stop card's file alone on origin's main, in `<cards folder>/<epoch>/`, without
-/// moving the checkout, and creates it on `owner` with the plan token.
-async fn register(new: &New<'_>, epoch: &Id, card: &str, text: &str) -> Result<(), Error> {
+/// moving the checkout.
+fn register(
+    new: &New<'_>,
+    epoch: &Id,
+    card: &str,
+    text: &str,
+    checkout: &Checkout,
+) -> Result<types::FileBody, Error> {
+    // Without a plan token, nothing is pushed.
+    with(new.epoch, "plan")?;
+    let path = checkout.path(epoch, card)?;
+    git::put_on_main(&checkout.root, &path, text)
+}
+
+/// Creates the stop card on `owner` with the plan token.
+async fn create(new: &New<'_>, epoch: &Id, card: &str, file: types::FileBody) -> Result<(), Error> {
     let plan = with(new.epoch, "plan")?;
     let id: Id = card.parse().map_err(Error::Input)?;
-    let (root, path) = git::locate(new.file)?;
-    let cards = Path::new(&path)
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or(Path::new(""));
-    let path = cards.join(epoch.as_str()).join(format!("{id}.md"));
-    let path = path
-        .to_str()
-        .ok_or_else(|| Error::Input(format!("{} is not UTF-8", path.display())))?;
-    let file = git::put_on_main(&root, path, text)?;
     let body = types::CardBody {
         file,
         lane: "owner".to_owned(),
@@ -721,29 +1029,40 @@ async fn register(new: &New<'_>, epoch: &Id, card: &str, text: &str) -> Result<(
     Ok(())
 }
 
-/// The card a bare claim holds, when it is a working bug card: found on the board by its
-/// open claim. `None` when no working bug card names it.
-pub async fn claimed_bug(epoch: &Id, claim: &str) -> Result<Option<String>, Error> {
+/// The card a bare claim on `lane` holds, when it is a working bug card: found on the board
+/// by its open claim. `None` when no working bug card on the lane holds it. A working bug
+/// card on the lane whose view gives no claim id could be the one: the child is refused, so
+/// it can't join or miss a line unseen.
+pub async fn claimed_bug(epoch: &Id, lane: &Id, claim: &str) -> Result<Option<String>, Error> {
     let client = with(epoch, "read")?;
     let board = call!(client, get_board, epoch.as_str(), None)?;
-    for line in board
-        .cards
-        .iter()
-        .filter(|l| l.state == StateWord::Working && bug_subject(&l.card).is_some())
-    {
+    let mut unnamed = Vec::new();
+    for line in board.cards.iter().filter(|l| {
+        l.state == StateWord::Working
+            && same(&l.lane, lane.as_str())
+            && bug_subject(&l.card).is_some()
+    }) {
         let view: CardView = call!(client, get_card, epoch.as_str(), &line.card)?;
-        if let StateView::ClaimView(held) = &view.detail.standing
-            && held.claim.as_deref() == Some(claim)
-        {
-            return Ok(Some(line.card.clone()));
+        if let StateView::ClaimView(held) = &view.detail.standing {
+            match held.claim.as_deref() {
+                Some(id) if id == claim => return Ok(Some(line.card.clone())),
+                Some(_) => {}
+                None => unnamed.push(line.card.clone()),
+            }
         }
     }
-    Ok(None)
+    match unnamed.is_empty() {
+        true => Ok(None),
+        false => Err(Error::Input(format!(
+            "the API gives no claim id for the working bug card {} on {lane}, so cm can't tell whether claim {claim} is written under it and joins its subject's card line: nothing was registered",
+            unnamed.join(", ")
+        ))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{bug_subject, gate_of, stem};
+    use super::{Mark, bug_subject, gate_of, stem};
 
     #[test]
     fn a_line_is_named_without_one_trailing_number() {
@@ -763,5 +1082,16 @@ mod tests {
         assert!(!gate_of("x~pre~", "x", None));
         assert_eq!(bug_subject("x-2~bug~1").as_deref(), Some("x-2"));
         assert_eq!(bug_subject("x~pre~1"), None);
+    }
+
+    #[test]
+    fn events_order_by_sequence_in_an_epoch_and_by_time_across() {
+        let mark = |epoch, seq, at| Mark { epoch, seq, at };
+        // One second, one epoch: the sequence decides.
+        assert!(mark(0, 5, 10).after(&mark(0, 4, 10)));
+        assert!(!mark(0, 4, 10).after(&mark(0, 5, 10)));
+        // Two epochs: time decides, and the same second counts as after.
+        assert!(mark(1, 1, 10).after(&mark(0, 9, 10)));
+        assert!(!mark(1, 9, 9).after(&mark(0, 1, 10)));
     }
 }
