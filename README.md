@@ -309,6 +309,62 @@ counting unclaimed starts for the watchdog. At ten consecutive failures, the loo
 alert that `cm board` shows on the runner host, including failures before a claim. When the
 API has the history, the board also shows each lane's total setup releases.
 
+### Releases every N cards
+
+With a `[release]` table in the runner settings, the loop cuts a release of one repository
+each time `every` cards cm shipped have merged into its `main` since the newest release. It
+reads the table each pass, after the pass's starts, through the `gh` on `PATH`.
+
+```toml
+[release]
+repository = "example-org/example-app"
+every = 6
+workflow = "release.yml"
+tag_prefix = "v"
+chart_tag_prefix = "chart-"
+jobs = ["attest", "publish-image"]
+card_prefix = "card/"
+webhook_file = "release-webhook"   # optional: a file holding a Slack incoming webhook's address
+```
+
+The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when
+that is on `main`'s first-parent line, otherwise the commit's parent. A pull request counts
+when its merge commit is on that line after the source and its head branch starts with
+`card_prefix`. Other merges ride along in the release. The next release is the next minor of
+the newest core tag and the next patch of the newest chart tag.
+
+The workflow takes `sha`, `version`, `chart_version` and `publish_commit` (empty for a preview).
+A preview run uploads a `release-preview` artifact holding one JSON file with `version`,
+`chart_version`, `source` and `commit`. Each run's `run-name` holds the word `preview` or
+`publish`, the version as its first `X.Y.Z`, and the 40-character `sha`, such as
+`Release ${{ inputs.version }} ${{ inputs.publish_commit == '' && 'preview' || 'publish' }} ${{ inputs.sha }}`.
+
+The loop dispatches a preview of `main`'s head, then a publish of the artifact's `commit`,
+once the artifact names the version, source and chart version asked for and a full commit SHA.
+The publish is ready when both tags peel to that commit and each job named in `jobs` succeeded
+in the runs for the tags. A failed listed job is re-run, at most twice. Any other job that did
+not pass is named in the notice. Existing tags for the version, a failed run, a missing or
+mismatched artifact, a write the forge refuses (an HTTP 4xx other than credentials or rate) or
+a listed job still failing ends the release as failed. Nothing more is tried until `main` moves
+past the failed attempt's source.
+
+Each pass makes at most one write and logs a `cm run: release:` line saying where it stopped.
+It reads the release's state back from the workflow's runs, the tags and the runs for them,
+so a restarted loop carries on. `release.json` in the state directory records each write
+before it is made, and no loop makes another until the forge shows it. It also keeps the
+attempt in flight until it ends: a newer preview, dispatched by hand or not, does not replace
+it, and a listing without its preview, or without the publish the loop dispatched, makes the
+pass wait. It keeps the chart version its preview dispatch asked for, which the artifact must
+name, a publish already listed included. Its publish dispatch, of a preview it adopted too,
+keeps the chart version and commit it sends and the preview run that named them: from then on
+that preview stands for the attempt, a newer one of the same version and source included, and
+both tags must peel to that commit. It
+keeps the attempt a re-run was seen to reach: runs for the tags listed at an older attempt make
+the pass wait. A write with no clear
+answer that the forge still does not show after 30 minutes fails the attempt. A finished or
+failed release is logged once and posted as one line to the webhook. `release.json` keeps the
+line until the webhook takes it, trying again each pass.
+
 ### Local spend
 
 `cm spend` totals known list prices in US dollars across all epochs on this machine

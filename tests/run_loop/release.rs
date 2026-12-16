@@ -1,0 +1,1376 @@
+//! The loop's release, against a `gh` that answers from files: each file is the forge's
+//! answer to one read, and a write (a dispatch or a re-run) moves the files staged in
+//! `after/` into place, as the forge would show the write on the next read. A write while
+//! `write-error` exists fails with its text instead, and shows nothing. A run's artifact is
+//! `preview-<run>.json`, else `preview.json`.
+
+use super::*;
+
+const REPO: &str = "example-org/example-app";
+
+const GH: &str = r#"
+printf '%s\n' "$*" >> "$HOME/gh-calls"
+d="$HOME/gh"
+if [ ! -f "$HOME/gh-order" ]; then
+    if ls "$HOME"/../logs/build/*.log >/dev/null 2>&1; then
+        echo after-start > "$HOME/gh-order"
+    else
+        echo before-start > "$HOME/gh-order"
+    fi
+fi
+case "$1 $2" in
+"workflow run"|"run rerun")
+    if [ -f "$d/write-error" ]; then
+        cat "$d/write-error" >&2
+        exit 1
+    fi
+    if [ -d "$d/after" ]; then
+        mv "$d/after" "$d/.next" && cp -R "$d/.next/." "$d/" && rm -r "$d/.next"
+    fi
+    exit 0 ;;
+"run download")
+    from="$d/preview-$3.json"
+    [ -f "$from" ] || from="$d/preview.json"
+    while [ $# -gt 0 ]; do
+        if [ "$1" = -D ]; then to="$2"; fi
+        shift
+    done
+    cp "$from" "$to/preview.json"
+    exit 0 ;;
+"api graphql")
+    page=""
+    for a in "$@"; do
+        case "$a" in cursor=*) page="-${a#cursor=}" ;; esac
+    done
+    cat "$d/graphql$page.json"
+    exit 0 ;;
+"api "*)
+    f="$d/$(printf '%s' "$2" | tr -c 'A-Za-z0-9.-' '_').json"
+    if [ -f "$f" ]; then
+        cat "$f"
+        exit 0
+    fi
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1 ;;
+esac
+echo "unexpected gh $*" >&2
+exit 1
+"#;
+
+fn sha(n: u32) -> String {
+    format!("{n:040x}")
+}
+
+fn run(id: u64, title: &str, conclusion: Option<&str>, attempt: u32) -> Value {
+    let status = if conclusion.is_some() {
+        "completed"
+    } else {
+        "in_progress"
+    };
+    json!({"id": id, "display_title": title, "status": status, "conclusion": conclusion,
+        "run_attempt": attempt})
+}
+
+fn preview_run(id: u64, source: &str, conclusion: Option<&str>) -> Value {
+    run(
+        id,
+        &format!("Release v0.123.0 preview {source}"),
+        conclusion,
+        1,
+    )
+}
+
+fn publish_run(id: u64, source: &str, conclusion: Option<&str>) -> Value {
+    run(
+        id,
+        &format!("Release v0.123.0 publish {source}"),
+        conclusion,
+        1,
+    )
+}
+
+/// Main's first-parent line from its head down: each commit merged one pull request from the
+/// branch beside it, and its parent is the next, the last's `below`.
+fn line(commits: &[(String, &str)], below: &str) -> Vec<Value> {
+    commits
+        .iter()
+        .enumerate()
+        .map(|(i, (oid, branch))| {
+            let parent = commits.get(i + 1).map_or(below, |(p, _)| p.as_str());
+            let number = u64::from_str_radix(&oid[32..], 16).unwrap();
+            json!({"oid": oid, "parents": {"nodes": [{"oid": parent}]},
+                "associatedPullRequests": {"nodes": [{"number": number, "headRefName": branch,
+                    "baseRefName": "main", "mergeCommit": {"oid": oid}}]}})
+        })
+        .collect()
+}
+
+/// `n` commits from `from` up, each merging the branch `branch(i)`.
+fn merges(from: u32, branches: &[&'static str]) -> Vec<(String, &'static str)> {
+    branches
+        .iter()
+        .enumerate()
+        .map(|(i, branch)| (sha(from + branches.len() as u32 - i as u32), *branch))
+        .collect()
+}
+
+struct Forge(PathBuf);
+
+impl Forge {
+    fn new(rig: &Rig) -> Self {
+        tool(&rig.path("bin"), "gh", GH);
+        let dir = rig.path("home/gh");
+        create(&dir);
+        Self(dir)
+    }
+
+    /// What the forge shows once the next write is made.
+    fn after(&self) -> Self {
+        let dir = self.0.join("after");
+        create(&dir);
+        Self(dir)
+    }
+
+    fn answer(&self, path: &str, body: Value) {
+        let name: String = path
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        fs::write(self.0.join(format!("{name}.json")), body.to_string()).unwrap();
+    }
+
+    fn tags(&self, prefix: &str, tags: &[(&str, &str)]) {
+        let refs: Vec<Value> = tags
+            .iter()
+            .map(|(name, sha)| {
+                json!({"ref": format!("refs/tags/{name}"), "object": {"sha": sha, "type": "commit"}})
+            })
+            .collect();
+        self.answer(
+            &format!("repos/{REPO}/git/matching-refs/tags/{prefix}"),
+            json!([refs]),
+        );
+    }
+
+    fn runs(&self, runs: &[Value]) {
+        self.answer(
+            &format!(
+                "repos/{REPO}/actions/workflows/release.yml/runs?event=workflow_dispatch&per_page=50"
+            ),
+            json!({"total_count": runs.len(), "workflow_runs": runs}),
+        );
+    }
+
+    fn preview(&self, source: &str, commit: &str) {
+        let body = json!({"version": "0.123.0", "chart_version": "1.4.1", "source": source,
+            "commit": commit});
+        fs::write(self.0.join("preview.json"), body.to_string()).unwrap();
+    }
+
+    /// The runs for `tag`, each also answering a read of its own.
+    fn tag_runs(&self, tag: &str, runs: &[Value]) {
+        for run in runs {
+            self.answer(
+                &format!("repos/{REPO}/actions/runs/{}", run["id"]),
+                run.clone(),
+            );
+        }
+        self.answer(
+            &format!("repos/{REPO}/actions/runs?branch={tag}&per_page=100"),
+            json!({"total_count": runs.len(), "workflow_runs": runs}),
+        );
+    }
+
+    fn jobs(&self, run: u64, jobs: &[(&str, Option<&str>)]) {
+        let jobs: Vec<Value> = jobs
+            .iter()
+            .enumerate()
+            .map(|(i, (name, conclusion))| {
+                let status = if conclusion.is_some() {
+                    "completed"
+                } else {
+                    "in_progress"
+                };
+                json!({"id": i, "name": name, "status": status, "conclusion": conclusion})
+            })
+            .collect();
+        self.answer(
+            &format!("repos/{REPO}/actions/runs/{run}/jobs?per_page=100"),
+            json!([{"total_count": jobs.len(), "jobs": jobs}]),
+        );
+    }
+
+    /// A page of main's history, with the first parent of the newest release's commit.
+    fn history(&self, page: &str, tag_parent: &str, nodes: Vec<Value>, next: Option<&str>) {
+        let body = json!({"data": {"repository": {
+            "tag": {"parents": {"nodes": [{"oid": tag_parent}]}},
+            "main": {"target": {"history": {
+                "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
+                "nodes": nodes}}}}}});
+        fs::write(self.0.join(format!("graphql{page}.json")), body.to_string()).unwrap();
+    }
+
+    /// The newest release, v0.122.0 and chart-1.4.0, tagged on `main` at `commit`.
+    fn released(&self, commit: &str) {
+        self.tags("v", &[("v0.121.0", &sha(1)), ("v0.122.0", commit)]);
+        self.tags(
+            "chart-",
+            &[("chart-1.3.9", &sha(1)), ("chart-1.4.0", commit)],
+        );
+    }
+}
+
+fn configure(rig: &Rig, every: u32) {
+    configure_with(rig, every, "webhook_file = \"hook-url\"");
+}
+
+fn configure_with(rig: &Rig, every: u32, webhook: &str) {
+    let mut text = default_harnesses();
+    text.push_str(&rig.lane_settings("build", ""));
+    text.push_str(&format!(
+        r#"
+[release]
+repository = "{REPO}"
+every = {every}
+workflow = "release.yml"
+tag_prefix = "v"
+chart_tag_prefix = "chart-"
+jobs = ["attest", "publish-image"]
+card_prefix = "card/"
+{webhook}
+"#
+    ));
+    rig.settings(&text);
+}
+
+fn serve(rig: &Rig, lanes: Vec<Value>) -> StandIn {
+    serve_hook(rig, lanes, 0)
+}
+
+/// The webhook answers 503 to its first `refusals` posts.
+fn serve_hook(rig: &Rig, lanes: Vec<Value>, refusals: usize) -> StandIn {
+    let state = rig.basic(lanes);
+    let posts = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == "/hook" {
+            posts.set(posts.get() + 1);
+            if posts.get() <= refusals {
+                return (503, "busy".to_owned());
+            }
+            return (200, "ok".to_owned());
+        }
+        state.answer(req)
+    });
+    fs::write(rig.path("hook-url"), format!("{}/hook\n", api.url)).unwrap();
+    api
+}
+
+/// At least `n` whole passes of a loop, then its log.
+fn passes(rig: &Rig, api: &StandIn, n: usize) -> String {
+    let before = requests(api, DEMAND).len();
+    let runner = rig.run(api, "1");
+    calls(api, DEMAND, before + n + 1);
+    text(&runner.stop()).1
+}
+
+fn release_lines(log: &str) -> Vec<&str> {
+    messages(log)
+        .filter(|line| line.starts_with("cm run: release: "))
+        .collect()
+}
+
+fn has_line<'a>(log: &'a str, text: &str) -> &'a str {
+    release_lines(log)
+        .into_iter()
+        .find(|line| line.contains(text))
+        .unwrap_or_else(|| panic!("no release line with {text:?} in:\n{log}"))
+}
+
+/// The writes `gh` was asked for, in order.
+fn writes(rig: &Rig) -> Vec<String> {
+    fs::read_to_string(rig.path("home/gh-calls"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("workflow ") || line.starts_with("run rerun"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn told(api: &StandIn) -> Vec<String> {
+    requests(api, "/hook")
+        .iter()
+        .map(|req| req.json()["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn preview_dispatch(head: &str) -> String {
+    format!(
+        "workflow run release.yml -R {REPO} --ref main -f sha={head} -f version=0.123.0 \
+         -f chart_version=1.4.1 -f publish_commit="
+    )
+}
+
+fn publish_dispatch(source: &str, commit: &str) -> String {
+    format!(
+        "workflow run release.yml -R {REPO} --ref main -f sha={source} -f version=0.123.0 \
+         -f chart_version=1.4.1 -f publish_commit={commit}"
+    )
+}
+
+/// A rig whose newest release is tagged on main at `sha(10)`, with `branches` merged above it
+/// (newest first) and two older card merges below it.
+fn counted(every: u32, branches: &[&'static str]) -> (Rig, Forge, String) {
+    let rig = Rig::new();
+    configure(&rig, every);
+    let forge = Forge::new(&rig);
+    let tag = sha(10);
+    forge.released(&tag);
+    forge.runs(&[]);
+    let above = merges(100, branches);
+    let mut nodes = line(&above, &tag);
+    nodes.extend(line(
+        &[
+            (tag.clone(), "card/demo/released"),
+            (sha(9), "card/demo/older"),
+        ],
+        &sha(8),
+    ));
+    forge.history("", &sha(9), nodes, None);
+    let head = above.first().map_or(tag, |(oid, _)| oid.clone());
+    (rig, forge, head)
+}
+
+const SIX: [&str; 6] = [
+    "card/demo/f",
+    "card/demo/e",
+    "card/demo/d",
+    "card/demo/c",
+    "card/demo/b",
+    "card/demo/a",
+];
+
+#[test]
+fn a_tag_on_main_counts_from_its_own_commit_across_pages() {
+    let rig = Rig::new();
+    configure(&rig, 6);
+    let forge = Forge::new(&rig);
+    let tag = sha(10);
+    forge.released(&tag);
+    forge.runs(&[]);
+    // Five cards above the tag; the tag's own commit merged a card too, which counts toward the
+    // release before it, not this one.
+    let above = merges(100, &SIX[..5]);
+    let nodes = line(&above, &tag);
+    let (first, second) = nodes.split_at(3);
+    forge.history("", &sha(9), first.to_vec(), Some("c2"));
+    let mut rest = second.to_vec();
+    rest.extend(line(&[(tag.clone(), "card/demo/released")], &sha(9)));
+    forge.history("-c2", &sha(9), rest, None);
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(
+        &log,
+        &format!("cm run: release: {REPO}: 5 of 6 card merges since v0.122.0 (source {tag})"),
+    );
+    assert_eq!(writes(&rig), Vec::<String>::new());
+}
+
+#[test]
+fn a_release_only_child_counts_from_its_parent() {
+    let rig = Rig::new();
+    configure(&rig, 6);
+    let forge = Forge::new(&rig);
+    // v0.122.0 tags a commit only the release has, whose parent is on main.
+    let (tag, parent) = (sha(11), sha(10));
+    forge.released(&tag);
+    forge.runs(&[]);
+    let above = merges(100, &SIX[..5]);
+    let mut nodes = line(&above, &parent);
+    nodes.extend(line(&[(parent.clone(), "card/demo/released")], &sha(9)));
+    forge.history("", &parent, nodes, None);
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 1);
+    has_line(
+        &log,
+        &format!("5 of 6 card merges since v0.122.0 (source {parent})"),
+    );
+    assert_eq!(writes(&rig), Vec::<String>::new());
+}
+
+#[test]
+fn six_card_merges_start_one_preview() {
+    let (rig, _forge, head) = counted(6, &SIX);
+    let api = serve(&rig, vec![]);
+    // The forge never lists the run: the loop waits rather than dispatching again.
+    let log = passes(&rig, &api, 3);
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+    has_line(
+        &log,
+        &format!("dispatched the preview of 0.123.0 (chart 1.4.1) from {head}"),
+    );
+    has_line(&log, "and the forge does not show it yet");
+    assert_eq!(told(&api), Vec::<String>::new());
+}
+
+#[test]
+fn hand_pulls_and_dependency_bumps_between_five_cards_do_not_count() {
+    let (rig, _forge, _) = counted(
+        6,
+        &[
+            "card/demo/e",
+            "fix-the-readme",
+            "card/demo/d",
+            "card/demo/c",
+            "dependabot/cargo/serde-1.0.300",
+            "card/demo/b",
+            "card/demo/a",
+        ],
+    );
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "5 of 6 card merges since v0.122.0");
+    assert_eq!(writes(&rig), Vec::<String>::new());
+}
+
+#[test]
+fn every_one_starts_on_one_card() {
+    let (rig, _forge, head) = counted(1, &["card/demo/a"]);
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+}
+
+#[test]
+fn the_release_waits_for_the_pass_starts() {
+    let (rig, _forge, _) = counted(1, &["card/demo/a"]);
+    let api = serve(&rig, vec![lane("build", &["card-1"], 1, 0)]);
+    passes(&rig, &api, 1);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    assert_eq!(
+        fs::read_to_string(rig.path("home/gh-order")).unwrap(),
+        "after-start\n"
+    );
+}
+
+#[test]
+fn no_release_table_reads_nothing_from_the_forge() {
+    let rig = Rig::new();
+    Forge::new(&rig);
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 1);
+    assert!(!rig.path("home/gh-calls").exists());
+    assert_eq!(release_lines(&log), Vec::<&str>::new());
+}
+
+/// v0.123.0 previewed from `sha(20)`, its artifact naming `sha(30)`, main still at `sha(20)`.
+fn previewed(rig: &Rig) -> (Forge, String, String) {
+    configure(rig, 6);
+    let forge = Forge::new(rig);
+    let (source, commit) = (sha(20), sha(30));
+    forge.released(&sha(10));
+    forge.runs(&[preview_run(801, &source, Some("success"))]);
+    forge.preview(&source, &commit);
+    let mut nodes = line(&[(source.clone(), "card/demo/z")], &sha(19));
+    nodes.extend(line(&merges(14, &SIX[..5]), &sha(10)));
+    forge.history("", &sha(9), nodes, None);
+    (forge, source, commit)
+}
+
+#[test]
+fn a_loop_restarted_between_preview_and_publish_publishes_once() {
+    let rig = Rig::new();
+    let (forge, source, commit) = previewed(&rig);
+    forge.after().runs(&[
+        preview_run(801, &source, Some("success")),
+        publish_run(802, &source, None),
+    ]);
+    let api = serve(&rig, vec![]);
+    let first = passes(&rig, &api, 2);
+    has_line(
+        &first,
+        &format!("dispatched the publish of 0.123.0 (chart 1.4.1) from {source}"),
+    );
+    has_line(&first, "waiting for the publish run 802 of 0.123.0");
+    let second = passes(&rig, &api, 2);
+    has_line(&second, "waiting for the publish run 802 of 0.123.0");
+    assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
+}
+
+#[test]
+fn tags_that_exist_for_the_version_fail_it_with_nothing_dispatched() {
+    for (core, chart, taken) in [
+        ("v0.123.0", "chart-1.4.0", "v0.123.0"),
+        ("v0.122.0", "chart-1.4.1", "chart-1.4.1"),
+    ] {
+        let rig = Rig::new();
+        let (forge, source, _) = previewed(&rig);
+        forge.tags("v", &[("v0.122.0", &sha(10)), (core, &sha(10))]);
+        forge.tags("chart-", &[("chart-1.4.0", &sha(10)), (chart, &sha(10))]);
+        let api = serve(&rig, vec![]);
+        let log = passes(&rig, &api, 2);
+        assert_eq!(writes(&rig), Vec::<String>::new());
+        let failed =
+            format!("{REPO}: the release of 0.123.0 from {source} failed: {taken} already exist");
+        has_line(&log, &failed);
+        assert_eq!(told(&api), vec![failed]);
+        has_line(
+            &log,
+            &format!("the release of 0.123.0 failed from {source}; nothing more until main moves"),
+        );
+    }
+}
+
+/// v0.123.0 published from `sha(20)` at `sha(30)`; the tag's run 900 has these jobs.
+fn published(rig: &Rig, attempt: u32, jobs: &[(&str, Option<&str>)]) -> (Forge, String) {
+    let (forge, source, commit) = previewed(rig);
+    forge.tags(
+        "v",
+        &[("v0.122.0", &sha(10)), ("v0.123.0", commit.as_str())],
+    );
+    forge.tags(
+        "chart-",
+        &[("chart-1.4.0", &sha(10)), ("chart-1.4.1", commit.as_str())],
+    );
+    forge.runs(&[
+        preview_run(801, &source, Some("success")),
+        publish_run(802, &source, Some("success")),
+    ]);
+    let concluded = if jobs.iter().any(|(_, c)| c.is_none()) {
+        None
+    } else {
+        Some("failure")
+    };
+    forge.tag_runs("v0.123.0", &[run(900, "Build", concluded, attempt)]);
+    forge.tag_runs("chart-1.4.1", &[]);
+    forge.jobs(900, jobs);
+    // Main has not moved since the release's source.
+    forge.history(
+        "",
+        &source,
+        line(&[(source.clone(), "card/demo/z")], &sha(19)),
+        None,
+    );
+    (forge, source)
+}
+
+#[test]
+fn a_cancelled_macos_build_beside_passing_listed_jobs_is_ready_and_named() {
+    let rig = Rig::new();
+    published(
+        &rig,
+        1,
+        &[
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+            ("macos", Some("cancelled")),
+        ],
+    );
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 3);
+    let line = format!(
+        "{REPO}: released v0.123.0 and chart-1.4.1 from {}; not passed, not required: macos cancelled",
+        sha(20)
+    );
+    has_line(&log, &line);
+    assert_eq!(told(&api), vec![line]);
+    assert_eq!(writes(&rig), Vec::<String>::new());
+    has_line(&log, "0 of 6 card merges since v0.123.0");
+    // A restarted loop does not tell it again.
+    passes(&rig, &api, 1);
+    assert_eq!(told(&api).len(), 1);
+}
+
+#[test]
+fn an_attestation_failing_three_times_is_rerun_twice_then_failed() {
+    let rig = Rig::new();
+    let red = [
+        ("attest", Some("failure")),
+        ("publish-image", Some("success")),
+    ];
+    let (forge, source) = published(&rig, 1, &red);
+    let second = forge.after();
+    second.tag_runs("v0.123.0", &[run(900, "Build", Some("failure"), 2)]);
+    // The fourth attempt would pass; no third re-run reaches it.
+    let third = second.after();
+    third.tag_runs("v0.123.0", &[run(900, "Build", Some("failure"), 3)]);
+    third.after().jobs(
+        900,
+        &[
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 5);
+    let rerun = format!("run rerun 900 -R {REPO} --failed");
+    assert_eq!(writes(&rig), vec![rerun.clone(), rerun]);
+    has_line(
+        &log,
+        "re-ran the failed jobs of run 900 after attempt 1: attest",
+    );
+    has_line(
+        &log,
+        "re-ran the failed jobs of run 900 after attempt 2: attest",
+    );
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {source} failed: attest still failed in run 900 after 3 attempts"
+    );
+    has_line(&log, &failed);
+    assert_eq!(told(&api), vec![failed]);
+}
+
+#[test]
+fn a_rerun_the_forge_has_not_shown_is_not_made_again() {
+    let rig = Rig::new();
+    published(
+        &rig,
+        1,
+        &[
+            ("attest", Some("failure")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 3);
+    assert_eq!(
+        writes(&rig),
+        vec![format!("run rerun 900 -R {REPO} --failed")]
+    );
+    has_line(
+        &log,
+        "made the re-run of run 900 after attempt 1 of 0.123.0 from",
+    );
+}
+
+#[test]
+fn a_failure_holds_until_main_moves_past_its_source() {
+    let rig = Rig::new();
+    let (forge, source, _) = previewed(&rig);
+    forge.runs(&[preview_run(801, &source, Some("failure"))]);
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {source} failed: the preview run 801 ended failure"
+    );
+    has_line(&log, &failed);
+    has_line(&log, "nothing more until main moves past it");
+    assert_eq!(writes(&rig), Vec::<String>::new());
+
+    // A dependency bump lands: main has moved, and the six cards still stand.
+    let head = sha(21);
+    let mut nodes = line(&[(head.clone(), "dependabot/cargo/serde")], &source);
+    nodes.extend(line(&[(source.clone(), "card/demo/z")], &sha(19)));
+    nodes.extend(line(&merges(14, &SIX[..5]), &sha(10)));
+    forge.history("", &sha(9), nodes, None);
+    let log = passes(&rig, &api, 2);
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)], "{log}");
+    assert_eq!(told(&api), vec![failed]);
+}
+
+/// Main moved to `sha(21)` by a dependency bump above the six cards of `counted`.
+fn moved(forge: &Forge) -> String {
+    let head = sha(21);
+    let mut nodes = line(&[(head.clone(), "dependabot/cargo/serde")], &sha(106));
+    nodes.extend(line(&merges(100, &SIX), &sha(10)));
+    nodes.extend(line(&[(sha(10), "card/demo/released")], &sha(9)));
+    forge.history("", &sha(9), nodes, None);
+    head
+}
+
+#[test]
+fn a_refused_preview_is_told_and_holds_until_main_moves_even_across_a_restart() {
+    let (rig, forge, head) = counted(6, &SIX);
+    fs::write(
+        forge.0.join("write-error"),
+        "could not create workflow dispatch event: HTTP 422: Unexpected inputs provided",
+    )
+    .unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {head} failed: the forge refused the preview \
+         dispatch: "
+    );
+    has_line(&log, &failed);
+    has_line(&log, "nothing more until main moves past it");
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+    let notices = told(&api);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].starts_with(&failed) && notices[0].contains("HTTP 422"));
+
+    fs::remove_file(forge.0.join("write-error")).unwrap();
+    let head = moved(&forge);
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig)[1..], [preview_dispatch(&head)]);
+}
+
+#[test]
+fn a_write_not_made_for_credentials_or_rate_is_made_again() {
+    let (rig, forge, head) = counted(6, &SIX);
+    fs::write(forge.0.join("write-error"), "HTTP 429: too many requests").unwrap();
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 2);
+    let made = writes(&rig);
+    assert!(made.len() >= 2, "{made:?}");
+    assert!(made.iter().all(|w| *w == preview_dispatch(&head)));
+    assert_eq!(told(&api), Vec::<String>::new());
+}
+
+/// `release.json`'s pending write, made `ago` seconds earlier.
+fn backdate(rig: &Rig, ago: u64) {
+    let path = rig.path("state/cm/demo/release.json");
+    let mut kept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let at = kept["pending"]["at"].as_u64().unwrap();
+    kept["pending"]["at"] = json!(at - ago);
+    fs::write(&path, kept.to_string()).unwrap();
+}
+
+#[test]
+fn a_dispatch_with_no_clear_answer_waits_for_the_forge_then_fails() {
+    let (rig, forge, head) = counted(6, &SIX);
+    fs::write(forge.0.join("write-error"), "HTTP 502: Bad Gateway").unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "the preview dispatch got no clear answer");
+    has_line(&log, "made the preview dispatch of 0.123.0 from");
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+
+    backdate(&rig, 31 * 60);
+    let log = passes(&rig, &api, 2);
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {head} failed: the preview dispatch got no clear \
+         answer, and the forge did not show it in 31 minutes"
+    );
+    has_line(&log, &failed);
+    has_line(&log, "nothing more until main moves past it");
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+    assert_eq!(told(&api), vec![failed]);
+}
+
+#[test]
+fn a_loop_restarted_before_the_forge_shows_a_write_does_not_make_it_again() {
+    // A preview, a publish and a re-run, each made and never shown.
+    let cases: Vec<(Rig, Vec<String>)> = vec![
+        {
+            let (rig, _forge, head) = counted(6, &SIX);
+            (rig, vec![preview_dispatch(&head)])
+        },
+        {
+            let rig = Rig::new();
+            let (_forge, source, commit) = previewed(&rig);
+            (rig, vec![publish_dispatch(&source, &commit)])
+        },
+        {
+            let rig = Rig::new();
+            published(
+                &rig,
+                1,
+                &[
+                    ("attest", Some("failure")),
+                    ("publish-image", Some("success")),
+                ],
+            );
+            (rig, vec![format!("run rerun 900 -R {REPO} --failed")])
+        },
+    ];
+    for (rig, once) in cases {
+        let api = serve(&rig, vec![]);
+        passes(&rig, &api, 1);
+        let log = passes(&rig, &api, 2);
+        has_line(&log, "and the forge does not show it yet");
+        assert_eq!(writes(&rig), once);
+    }
+}
+
+#[test]
+fn a_refused_rerun_fails_the_release() {
+    let rig = Rig::new();
+    let (forge, source) = published(
+        &rig,
+        1,
+        &[
+            ("attest", Some("failure")),
+            ("publish-image", Some("success")),
+            ("macos", Some("cancelled")),
+        ],
+    );
+    fs::write(
+        forge.0.join("write-error"),
+        "HTTP 403: run cannot be rerun; its workflow file may be broken",
+    )
+    .unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 3);
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {source} failed: the forge refused the re-run of \
+         run 900 after attempt 1: "
+    );
+    has_line(&log, &failed);
+    assert_eq!(
+        writes(&rig),
+        vec![format!("run rerun 900 -R {REPO} --failed")]
+    );
+    assert_eq!(told(&api).len(), 1);
+}
+
+#[test]
+fn a_red_listed_job_names_the_other_jobs_that_did_not_pass() {
+    let rig = Rig::new();
+    let (_forge, source) = published(
+        &rig,
+        3,
+        &[
+            ("attest", Some("failure")),
+            ("publish-image", Some("success")),
+            ("macos", Some("cancelled")),
+        ],
+    );
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 2);
+    assert_eq!(
+        told(&api),
+        vec![format!(
+            "{REPO}: the release of 0.123.0 from {source} failed: attest still failed in run 900 \
+             after 3 attempts; not passed, not required: macos cancelled"
+        )]
+    );
+}
+
+#[test]
+fn a_preview_artifact_that_differs_from_what_was_asked_publishes_nothing() {
+    for (chart, commit, why) in [
+        (
+            "7.0.0",
+            sha(30),
+            "uploaded chart_version \"7.0.0\", not 1.4.1".to_owned(),
+        ),
+        (
+            "1.4.1",
+            String::new(),
+            "uploaded commit \"\", not a 40-character commit SHA".to_owned(),
+        ),
+        (
+            "1.4",
+            sha(30),
+            "uploaded chart_version \"1.4\", not X.Y.Z".to_owned(),
+        ),
+    ] {
+        let rig = Rig::new();
+        let (forge, source, _) = previewed(&rig);
+        let body = json!({"version": "0.123.0", "chart_version": chart, "source": source,
+            "commit": commit});
+        fs::write(forge.0.join("preview.json"), body.to_string()).unwrap();
+        let api = serve(&rig, vec![]);
+        let log = passes(&rig, &api, 2);
+        let failed = format!(
+            "{REPO}: the release of 0.123.0 from {source} failed: the preview run 801 {why}"
+        );
+        has_line(&log, &failed);
+        assert_eq!(writes(&rig), Vec::<String>::new());
+        assert_eq!(told(&api), vec![failed]);
+    }
+}
+
+#[test]
+fn a_preview_without_its_artifact_fails_it() {
+    let rig = Rig::new();
+    let (forge, source, _) = previewed(&rig);
+    // The run's artifact holds an empty file.
+    fs::write(forge.0.join("preview.json"), "").unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(
+        &log,
+        &format!(
+            "{REPO}: the release of 0.123.0 from {source} failed: the release-preview artifact of run 801: "
+        ),
+    );
+    assert_eq!(writes(&rig), Vec::<String>::new());
+}
+
+#[test]
+fn a_tag_at_another_commit_fails_it_through_an_annotated_tag() {
+    let rig = Rig::new();
+    let (forge, source) = published(
+        &rig,
+        1,
+        &[
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    let annotated = sha(40);
+    forge.answer(
+        &format!("repos/{REPO}/git/matching-refs/tags/v"),
+        json!([[
+            {"ref": "refs/tags/v0.122.0", "object": {"sha": sha(10), "type": "commit"}},
+            {"ref": "refs/tags/v0.123.0", "object": {"sha": annotated, "type": "tag"}},
+        ]]),
+    );
+    forge.answer(
+        &format!("repos/{REPO}/git/tags/{annotated}"),
+        json!({"object": {"sha": sha(31), "type": "commit"}}),
+    );
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(
+        &log,
+        &format!(
+            "{REPO}: the release of 0.123.0 from {source} failed: v0.123.0 is at {}, not the \
+             preview's commit {}",
+            sha(31),
+            sha(30)
+        ),
+    );
+}
+
+#[test]
+fn a_listed_job_that_never_ran_fails_it() {
+    let rig = Rig::new();
+    let (_forge, source) = published(&rig, 1, &[("attest", Some("success"))]);
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(
+        &log,
+        &format!(
+            "{REPO}: the release of 0.123.0 from {source} failed: no run for the tags had a job \
+             named publish-image"
+        ),
+    );
+}
+
+#[test]
+fn a_webhook_that_refuses_is_told_again_next_pass_and_then_not_again() {
+    let rig = Rig::new();
+    published(
+        &rig,
+        1,
+        &[
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    let api = serve_hook(&rig, vec![], 1);
+    let log = passes(&rig, &api, 3);
+    has_line(&log, "the webhook was not told, trying again next pass");
+    passes(&rig, &api, 1);
+    let posts = told(&api);
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert_eq!(posts[0], posts[1]);
+    assert!(!log.contains("hook-url") && !log.contains(&format!("{}/hook", api.url)));
+}
+
+#[test]
+fn no_webhook_file_logs_the_release_and_posts_nothing() {
+    let rig = Rig::new();
+    published(
+        &rig,
+        1,
+        &[
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    configure_with(&rig, 6, "");
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(&log, &format!("{REPO}: released v0.123.0 and chart-1.4.1"));
+    assert_eq!(told(&api), Vec::<String>::new());
+}
+
+#[test]
+fn every_is_read_again_on_each_pass() {
+    let (rig, _forge, head) = counted(7, &SIX);
+    let api = serve(&rig, vec![]);
+    let runner = rig.run(&api, "1");
+    let before = requests(&api, DEMAND).len();
+    calls(&api, DEMAND, before + 2);
+    assert_eq!(writes(&rig), Vec::<String>::new());
+    configure(&rig, 6);
+    let now = requests(&api, DEMAND).len();
+    calls(&api, DEMAND, now + 2);
+    let log = text(&runner.stop()).1;
+    has_line(&log, "6 of 7 card merges");
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+}
+
+/// Run 900 failed its first attempt on attest; once re-run, its own read shows attempt 2 in
+/// progress while the runs for the tags still list attempt 1 failed.
+fn rerun_listed_behind(rig: &Rig) -> (Forge, String) {
+    let (forge, source) = published(
+        rig,
+        1,
+        &[
+            ("attest", Some("failure")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    forge.after().answer(
+        &format!("repos/{REPO}/actions/runs/900"),
+        run(900, "Build", None, 2),
+    );
+    (forge, source)
+}
+
+#[test]
+fn a_tag_run_listing_behind_a_rerun_waits_and_makes_no_second_write() {
+    let rig = Rig::new();
+    let (forge, source) = rerun_listed_behind(&rig);
+    // Any write past the first would be refused while attempt 2 runs.
+    fs::write(
+        forge.after().0.join("write-error"),
+        "HTTP 403: This workflow is already running",
+    )
+    .unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 4);
+    has_line(
+        &log,
+        "the runs for the tags list run 900 at attempt 1, and its own read showed attempt 2; \
+         waiting for the listing to catch up",
+    );
+    // A restarted loop keeps the attempt it saw.
+    let log = passes(&rig, &api, 2);
+    has_line(
+        &log,
+        "list run 900 at attempt 1, and its own read showed attempt 2",
+    );
+    let rerun = format!("run rerun 900 -R {REPO} --failed");
+    assert_eq!(writes(&rig), vec![rerun.clone()]);
+    assert_eq!(told(&api), Vec::<String>::new());
+
+    // The listing catches up: attempt 2 passed.
+    forge.tag_runs("v0.123.0", &[run(900, "Build", Some("success"), 2)]);
+    forge.jobs(
+        900,
+        &[
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    let log = passes(&rig, &api, 2);
+    let released = format!("{REPO}: released v0.123.0 and chart-1.4.1 from {source}");
+    has_line(&log, &released);
+    passes(&rig, &api, 1);
+    assert_eq!(told(&api), vec![released]);
+    assert_eq!(writes(&rig), vec![rerun]);
+}
+
+#[test]
+fn a_tag_run_listing_that_stays_behind_gets_exactly_one_rerun() {
+    let rig = Rig::new();
+    rerun_listed_behind(&rig);
+    let api = serve(&rig, vec![]);
+    passes(&rig, &api, 5);
+    assert_eq!(
+        writes(&rig),
+        vec![format!("run rerun 900 -R {REPO} --failed")]
+    );
+    assert_eq!(told(&api), Vec::<String>::new());
+}
+
+#[test]
+fn a_preview_the_loop_dispatched_publishes_only_the_chart_version_it_asked_for() {
+    let (rig, forge, head) = counted(6, &SIX);
+    // Meanwhile chart-1.4.1 is tagged at another commit, and the preview names chart 1.4.2.
+    let shown = forge.after();
+    shown.runs(&[preview_run(801, &head, None)]);
+    shown.tags(
+        "chart-",
+        &[
+            ("chart-1.3.9", &sha(1)),
+            ("chart-1.4.0", &sha(10)),
+            ("chart-1.4.1", &sha(50)),
+        ],
+    );
+    let body = json!({"version": "0.123.0", "chart_version": "1.4.2", "source": head,
+        "commit": sha(30)});
+    fs::write(shown.0.join("preview.json"), body.to_string()).unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "waiting for the preview run 801 of 0.123.0");
+
+    // The preview finishes while no loop runs; the next one reads what was asked from its state.
+    forge.runs(&[preview_run(801, &head, Some("success"))]);
+    let log = passes(&rig, &api, 2);
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {head} failed: the preview run 801 uploaded \
+         chart_version \"1.4.2\", not 1.4.1"
+    );
+    has_line(&log, &failed);
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+    assert_eq!(told(&api), vec![failed]);
+}
+
+#[test]
+fn a_newer_hand_preview_does_not_replace_the_attempt_in_flight() {
+    let (rig, forge, head) = counted(6, &SIX);
+    // The loop's preview 801 runs; meanwhile chart-1.4.1 is tagged at another commit, and a
+    // preview dispatched by hand from another source finished naming chart 1.4.2.
+    let other = sha(60);
+    let shown = forge.after();
+    shown.runs(&[
+        preview_run(801, &head, None),
+        preview_run(802, &other, Some("success")),
+    ]);
+    shown.tags(
+        "chart-",
+        &[
+            ("chart-1.3.9", &sha(1)),
+            ("chart-1.4.0", &sha(10)),
+            ("chart-1.4.1", &sha(50)),
+        ],
+    );
+    let body = json!({"version": "0.123.0", "chart_version": "1.4.2", "source": other,
+        "commit": sha(30)});
+    fs::write(shown.0.join("preview.json"), body.to_string()).unwrap();
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "waiting for the preview run 801 of 0.123.0");
+    // A restarted loop keeps the attempt in flight too.
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "waiting for the preview run 801 of 0.123.0");
+    // A listing that drops the loop's preview makes it wait, not adopt the other.
+    forge.runs(&[preview_run(802, &other, Some("success"))]);
+    let log = passes(&rig, &api, 2);
+    has_line(
+        &log,
+        &format!("the runs do not list the preview of 0.123.0 from {head}, the attempt in flight"),
+    );
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+    assert_eq!(told(&api), Vec::<String>::new());
+}
+
+#[test]
+fn a_listed_publish_releases_only_the_chart_version_the_loop_asked_for() {
+    let (rig, forge, head) = counted(6, &SIX);
+    forge.after().runs(&[preview_run(801, &head, None)]);
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 2);
+    has_line(&log, "waiting for the preview run 801 of 0.123.0");
+
+    // While no loop runs, the preview finishes naming chart 1.4.2, and a publish dispatched by
+    // hand for the same version and source tags v0.123.0 and chart-1.4.2; attest failed.
+    let commit = sha(30);
+    forge.runs(&[
+        preview_run(801, &head, Some("success")),
+        publish_run(802, &head, Some("success")),
+    ]);
+    let body = json!({"version": "0.123.0", "chart_version": "1.4.2", "source": head,
+        "commit": commit});
+    fs::write(forge.0.join("preview.json"), body.to_string()).unwrap();
+    forge.tags(
+        "v",
+        &[("v0.122.0", &sha(10)), ("v0.123.0", commit.as_str())],
+    );
+    forge.tags(
+        "chart-",
+        &[("chart-1.4.0", &sha(10)), ("chart-1.4.2", commit.as_str())],
+    );
+    forge.tag_runs("v0.123.0", &[run(900, "Build", Some("failure"), 1)]);
+    forge.tag_runs("chart-1.4.2", &[]);
+    forge.jobs(
+        900,
+        &[
+            ("attest", Some("failure")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    let log = passes(&rig, &api, 2);
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {head} failed: the preview run 801 uploaded \
+         chart_version \"1.4.2\", not 1.4.1"
+    );
+    has_line(&log, &failed);
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+    assert_eq!(told(&api), vec![failed]);
+}
+
+/// The loop adopts preview 801 of `previewed` and dispatches publish 802, which the forge then
+/// lists running.
+fn publish_sent(rig: &Rig, api: &StandIn, forge: &Forge, source: &str) {
+    forge.after().runs(&[
+        preview_run(801, source, Some("success")),
+        publish_run(802, source, None),
+    ]);
+    let log = passes(rig, api, 2);
+    has_line(
+        &log,
+        &format!("dispatched the publish of 0.123.0 (chart 1.4.1) from {source}"),
+    );
+    has_line(&log, "waiting for the publish run 802 of 0.123.0");
+}
+
+/// A preview of 0.123.0 run `run` uploaded.
+fn artifact(forge: &Forge, run: u64, chart: &str, source: &str, commit: &str) {
+    let body = json!({"version": "0.123.0", "chart_version": chart, "source": source,
+        "commit": commit});
+    fs::write(
+        forge.0.join(format!("preview-{run}.json")),
+        body.to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_newer_hand_preview_does_not_replace_a_publish_the_loop_sent_from_an_adopted_one() {
+    // The hand preview names chart 1.4.1; or chart-1.4.1 was tagged meanwhile, and it names 1.4.2.
+    for (tagged, chart) in [(false, "1.4.1"), (true, "1.4.2")] {
+        let rig = Rig::new();
+        let (forge, source, commit) = previewed(&rig);
+        let api = serve(&rig, vec![]);
+        publish_sent(&rig, &api, &forge, &source);
+
+        // While 802 runs and no loop does, a preview dispatched by hand from another source
+        // finishes.
+        let other = sha(60);
+        forge.runs(&[
+            preview_run(801, &source, Some("success")),
+            publish_run(802, &source, None),
+            preview_run(803, &other, Some("success")),
+        ]);
+        artifact(&forge, 803, chart, &other, &sha(31));
+        if tagged {
+            forge.tags(
+                "chart-",
+                &[
+                    ("chart-1.3.9", &sha(1)),
+                    ("chart-1.4.0", &sha(10)),
+                    ("chart-1.4.1", &sha(50)),
+                ],
+            );
+        }
+        let log = passes(&rig, &api, 2);
+        has_line(&log, "waiting for the publish run 802 of 0.123.0");
+        // A listing that drops 802 makes it wait, not publish again.
+        forge.runs(&[
+            preview_run(801, &source, Some("success")),
+            preview_run(803, &other, Some("success")),
+        ]);
+        let log = passes(&rig, &api, 2);
+        has_line(
+            &log,
+            &format!(
+                "the runs do not list the publish of 0.123.0 from {source}, the attempt in flight"
+            ),
+        );
+        assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
+        assert_eq!(told(&api), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn tags_at_a_newer_previews_commit_fail_a_publish_the_loop_sent() {
+    let rig = Rig::new();
+    let (forge, source, commit) = previewed(&rig);
+    let api = serve(&rig, vec![]);
+    publish_sent(&rig, &api, &forge, &source);
+
+    // While no loop runs, a second preview of the same version and source names another
+    // commit, 802 succeeds, and both tags are at that commit; their jobs passed.
+    let other = sha(31);
+    forge.runs(&[
+        preview_run(801, &source, Some("success")),
+        publish_run(802, &source, Some("success")),
+        preview_run(803, &source, Some("success")),
+    ]);
+    artifact(&forge, 803, "1.4.1", &source, &other);
+    forge.tags("v", &[("v0.122.0", &sha(10)), ("v0.123.0", other.as_str())]);
+    forge.tags(
+        "chart-",
+        &[("chart-1.4.0", &sha(10)), ("chart-1.4.1", other.as_str())],
+    );
+    forge.tag_runs("v0.123.0", &[run(900, "Build", Some("success"), 1)]);
+    forge.tag_runs("chart-1.4.1", &[]);
+    forge.jobs(
+        900,
+        &[
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    forge.history(
+        "",
+        &source,
+        line(&[(source.clone(), "card/demo/z")], &sha(19)),
+        None,
+    );
+    let log = passes(&rig, &api, 2);
+    let failed = format!(
+        "{REPO}: the release of 0.123.0 from {source} failed: v0.123.0 is at {other}, not the \
+         commit the publish dispatch sent {commit}"
+    );
+    has_line(&log, &failed);
+    passes(&rig, &api, 1);
+    assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
+    assert_eq!(told(&api), vec![failed]);
+}
+
+#[test]
+fn a_newer_preview_of_the_same_source_does_not_end_a_publish_the_loop_sent() {
+    // The newer preview was cancelled, or still runs.
+    for ended in [Some("cancelled"), None] {
+        let rig = Rig::new();
+        let (forge, source, commit) = previewed(&rig);
+        let api = serve(&rig, vec![]);
+        publish_sent(&rig, &api, &forge, &source);
+
+        // While 802 runs and no loop does, a second preview of the same version and source
+        // starts, and main moves one card merge ahead.
+        forge.runs(&[
+            preview_run(801, &source, Some("success")),
+            publish_run(802, &source, None),
+            preview_run(803, &source, ended),
+        ]);
+        artifact(&forge, 803, "1.4.1", &source, &sha(31));
+        let head = sha(21);
+        let mut nodes = line(&[(head.clone(), "card/demo/y")], &source);
+        nodes.extend(line(&[(source.clone(), "card/demo/z")], &sha(19)));
+        nodes.extend(line(&merges(14, &SIX[..5]), &sha(10)));
+        forge.history("", &sha(9), nodes, None);
+        let log = passes(&rig, &api, 2);
+        has_line(&log, "waiting for the publish run 802 of 0.123.0");
+        assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
+        assert_eq!(told(&api), Vec::<String>::new());
+
+        // 802 succeeds with both tags at the commit sent: released, from 801's artifact.
+        forge.runs(&[
+            preview_run(801, &source, Some("success")),
+            publish_run(802, &source, Some("success")),
+            preview_run(803, &source, ended),
+        ]);
+        forge.tags(
+            "v",
+            &[("v0.122.0", &sha(10)), ("v0.123.0", commit.as_str())],
+        );
+        forge.tags(
+            "chart-",
+            &[("chart-1.4.0", &sha(10)), ("chart-1.4.1", commit.as_str())],
+        );
+        forge.tag_runs("v0.123.0", &[run(900, "Build", Some("success"), 1)]);
+        forge.tag_runs("chart-1.4.1", &[]);
+        forge.jobs(
+            900,
+            &[
+                ("attest", Some("success")),
+                ("publish-image", Some("success")),
+            ],
+        );
+        let log = passes(&rig, &api, 2);
+        has_line(
+            &log,
+            &format!("{REPO}: released v0.123.0 and chart-1.4.1 from {source}"),
+        );
+        assert_eq!(writes(&rig), vec![publish_dispatch(&source, &commit)]);
+        assert_eq!(told(&api).len(), 1);
+    }
+}

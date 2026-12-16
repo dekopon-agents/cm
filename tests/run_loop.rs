@@ -17,6 +17,8 @@ mod logging;
 mod merge;
 #[path = "run_loop/recovery.rs"]
 mod recovery;
+#[path = "run_loop/release.rs"]
+mod release;
 #[path = "run_loop/reload.rs"]
 mod reload;
 #[path = "run_loop/repositories.rs"]
