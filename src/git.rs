@@ -723,6 +723,20 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
     })
 }
 
+/// When `commit` was committed, in seconds since 1970, as its committer line says: read by
+/// plumbing, so no `log.*` setting changes it.
+pub fn committed_at(root: &Path, commit: &Oid) -> Result<i64, Error> {
+    let args = ["cat-file", "commit", commit.as_str()];
+    let object = git(root, &args)?;
+    object
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix("committer "))
+        .and_then(|committer| committer.rsplit(' ').nth(1))
+        .and_then(|seconds| seconds.parse().ok())
+        .ok_or_else(|| failed(root, &args, "it has no committer time".to_owned()))
+}
+
 /// The commit of `head`'s history that last changed `path`, by plumbing that reads no
 /// `log.*` setting. The only way cm names it.
 pub fn last_change(root: &Path, head: &Oid, path: &str) -> Result<Oid, Error> {
@@ -747,8 +761,9 @@ pub fn registered(file: &Path, at: &str) -> Result<FileBody, Error> {
 /// already holds as written is read at that tip; one main holds with other bytes is refused,
 /// since a registered file is never edited. The checkout must be on `main`, holding nothing
 /// origin's main lacks. Its `main` moves only by fast-forward: to the new tip before the
-/// retry, and to the pushed commit once that lands.
-pub fn publish(file: &Path) -> Result<FileBody, Error> {
+/// retry, and to the pushed commit once that lands. The commit's message is `Add <path>`,
+/// with `body` under it when given.
+pub fn publish(file: &Path, body: Option<&str>) -> Result<FileBody, Error> {
     let (root, path) = locate(file)?;
     on_main(&root)?;
     let shown = file.display();
@@ -791,7 +806,7 @@ pub fn publish(file: &Path) -> Result<FileBody, Error> {
         }
         let blob = blob(&root, &bytes)?;
         let entry = format!("{mode},{blob},{path}");
-        let commit = one_file(&root, &tip, &path, &entry)?;
+        let commit = one_file(&root, &tip, &path, &entry, body)?;
         match push_main(&root, &commit) {
             Ok(Pushed::Landed) => {
                 follow(&root, &entry, &commit);
@@ -854,7 +869,13 @@ fn on_main(root: &Path) -> Result<(), Error> {
 
 /// A commit on `tip` that adds `entry` (`<mode>,<blob>,<path>`) and changes nothing else,
 /// built in an index of its own, so neither the checkout's index nor its `main` moves.
-fn one_file(root: &Path, tip: &Oid, path: &str, entry: &str) -> Result<Oid, Error> {
+fn one_file(
+    root: &Path,
+    tip: &Oid,
+    path: &str,
+    entry: &str,
+    body: Option<&str>,
+) -> Result<Oid, Error> {
     let scratch = tempfile::Builder::new()
         .prefix("cm-publish-")
         .tempdir()
@@ -870,11 +891,12 @@ fn one_file(root: &Path, tip: &Oid, path: &str, entry: &str) -> Result<Oid, Erro
     indexed(&["read-tree", tip.as_str()])?;
     indexed(&["update-index", "--add", "--cacheinfo", entry])?;
     let tree = indexed(&["write-tree"])?;
-    let message = format!("Add {path}");
-    let made = git(
-        root,
-        &["commit-tree", &tree, "-p", tip.as_str(), "-m", &message],
-    )?;
+    let subject = format!("Add {path}");
+    let mut args = vec!["commit-tree", &tree, "-p", tip.as_str(), "-m", &subject];
+    if let Some(body) = body {
+        args.extend(["-m", body]);
+    }
+    let made = git(root, &args)?;
     Oid::parse(&made).map_err(|why| failed(root, &["commit-tree"], why))
 }
 

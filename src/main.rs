@@ -316,7 +316,15 @@ enum IdeaCommand {
 
 #[derive(Subcommand)]
 enum CardCommand {
-    /// Create a card from its file at a commit on origin/main, on a lane (plan).
+    /// Create a card from its file at a commit on origin/main, on a lane (plan, read).
+    ///
+    /// First, before anything is pushed or registered, it lists the planned cards on the
+    /// lane that the new card could be folded into: in the same repository (the `repo` of
+    /// each one's file, read in this checkout from the new file's folder at the commit its
+    /// reference pins), never submitted, not moved ahead of an older card, not a triage
+    /// child or a takeover, not waiting on a bug card, relied on by no card, and not one the
+    /// new card relies on; none for an owner-question or credential card. With any, it stops,
+    /// changing nothing, and says how to fold them, or to register this card with --alone.
     ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is
@@ -332,6 +340,10 @@ enum CardCommand {
         file: PathBuf,
         #[arg(long)]
         at: Option<String>,
+        /// Register it beside the cards it could fold into, saying why it goes alone. The why
+        /// is printed, and is the body of the commit cm makes without --at.
+        #[arg(long, value_parser = plan::why)]
+        alone: Option<String>,
     },
     /// Move a planned card to another lane, or swap it with a card on its belt (plan, read).
     Edit {
@@ -590,7 +602,11 @@ async fn run(cli: Cli) -> Result<(), Error> {
             lane,
             file,
             at,
-        }) => plan::create_card(&ctx, stem(&file, card)?, &lane, &file, at.as_deref()).await,
+            alone,
+        }) => {
+            let card = stem(&file, card)?;
+            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), alone).await
+        }
         Command::Card(CardCommand::Edit { card, lane, swap }) => {
             plan::edit(&ctx, &card, lane, swap).await
         }

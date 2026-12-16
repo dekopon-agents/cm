@@ -528,12 +528,16 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
     sh(&work, &["commit", "-q", "-am", "unpushed"]);
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "plan", None);
-    let api = StandIn::start(|_, _| {
-        (
+    token(&tokens, "demo", "read", None);
+    let api = StandIn::start(|req, _| {
+        match board_read(req) {
+        true => (200, empty_board()),
+        false => (
             200,
             json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"}, "opened": []})
                 .to_string(),
-        )
+        ),
+    }
     });
     let file = work.join("cards/card-1.md");
     let out = cm(
@@ -579,7 +583,7 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
         text(&out).0.trim(),
         "opened=[] receipt.card=card-1 receipt.kind=created repeated=false"
     );
-    let sent = api.requests()[0].clone();
+    let sent = creations(&api)[0].clone();
     assert_eq!(sent.path, "/v1/epochs/demo/cards/card-1");
     assert_eq!(sent.json()["file"]["text"], "one\n");
     assert_eq!(sent.json()["file"]["path"], "cards/card-1.md");
@@ -600,12 +604,16 @@ impl Publish {
         let work = repository(dir.path(), &[("cards/card-1.md", "one\n")]);
         let tokens = dir.path().join("tokens");
         token(&tokens, "demo", "plan", None);
-        let api = StandIn::start(|_, _| {
-            (
+        token(&tokens, "demo", "read", None);
+        let api = StandIn::start(|req, _| {
+            match board_read(req) {
+            true => (200, empty_board()),
+            false => (
                 200,
                 json!({"repeated": false, "receipt": {"kind": "created", "card": "card"}, "opened": []})
                     .to_string(),
-            )
+            ),
+        }
         });
         Self {
             dir,
@@ -613,6 +621,11 @@ impl Publish {
             tokens,
             api,
         }
+    }
+
+    /// The card creations sent: an empty board read is no registration.
+    fn created(&self) -> Vec<Request> {
+        creations(&self.api)
     }
 
     fn origin_main(&self) -> String {
@@ -726,7 +739,7 @@ fn a_new_card_file_is_committed_alone_pushed_and_registered_at_the_pushed_commit
         ),
         "cards/card-2.md"
     );
-    let sent = rig.api.requests();
+    let sent = rig.created();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].path, "/v1/epochs/demo/cards/card-2");
     let file = &sent[0].json()["file"];
@@ -748,7 +761,7 @@ fn a_card_file_main_holds_unchanged_registers_at_mains_tip_and_pushes_nothing() 
     let out = rig.create("cards/card-1.md", None);
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(rig.origin_main(), before);
-    let file = &rig.api.requests()[0].json()["file"];
+    let file = &rig.created()[0].json()["file"];
     assert_eq!(file["commit"], before.as_str());
     assert_eq!(file["text"], "one\n");
 }
@@ -767,7 +780,7 @@ fn a_changed_registered_card_file_is_refused_and_nothing_moves() {
         sh(&rig.work, &["status", "--porcelain"]),
         "M cards/card-1.md"
     );
-    assert!(rig.api.requests().is_empty());
+    assert!(rig.created().is_empty());
 }
 
 #[test]
@@ -793,7 +806,7 @@ fn a_new_card_file_is_refused_off_main_or_ahead_of_origin() {
     let out = rig.create("cards/card-2.md", None);
     assert!(text(&out).1.contains("lacks"), "{:?}", text(&out));
     assert_eq!(rig.origin_main(), before);
-    assert!(rig.api.requests().is_empty());
+    assert!(rig.created().is_empty());
 }
 
 #[test]
@@ -817,10 +830,7 @@ fn a_main_that_moved_is_pulled_and_the_push_tried_once_more() {
         ),
         "cards/card-2.md"
     );
-    assert_eq!(
-        rig.api.requests()[0].json()["file"]["commit"],
-        pushed.as_str()
-    );
+    assert_eq!(rig.created()[0].json()["file"]["commit"], pushed.as_str());
     assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), pushed);
     assert_eq!(sh(&rig.work, &["status", "--porcelain"]), "");
 }
@@ -841,7 +851,7 @@ fn a_pull_before_the_retry_keeps_an_ignored_file_main_gained() {
     );
     assert_eq!(rig.pushes(), 1);
     assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), before);
-    assert!(rig.api.requests().is_empty());
+    assert!(rig.created().is_empty());
 }
 
 #[test]
@@ -863,10 +873,7 @@ fn main_following_the_push_keeps_an_ignored_file_main_gained() {
         "mine\n"
     );
     let pushed = rig.origin_main();
-    assert_eq!(
-        rig.api.requests()[0].json()["file"]["commit"],
-        pushed.as_str()
-    );
+    assert_eq!(rig.created()[0].json()["file"]["commit"], pushed.as_str());
     assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), before);
 }
 
@@ -880,7 +887,7 @@ fn a_new_card_file_without_a_plan_token_pushes_nothing() {
     let out = rig.create("cards/card-2.md", None);
     assert!(!out.status.success());
     assert_eq!(rig.origin_main(), before);
-    assert!(rig.api.requests().is_empty());
+    assert!(rig.created().is_empty());
 }
 
 #[test]
@@ -901,7 +908,7 @@ fn a_main_that_moves_on_both_pushes_registers_nothing() {
         sh(&origin, &["log", "--format=%s", "-3", "main"]),
         "moved\nmoved\nstart"
     );
-    assert!(rig.api.requests().is_empty());
+    assert!(rig.created().is_empty());
 }
 
 #[test]

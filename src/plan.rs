@@ -2,7 +2,9 @@
 //! steps, on the generated client.
 
 mod first;
+mod neighbours;
 pub use first::first;
+pub use neighbours::Neighbour;
 
 use std::path::Path;
 
@@ -131,19 +133,58 @@ pub async fn register_idea(ctx: &Ctx, idea: Id, file: &Path, at: &str) -> Result
     ctx.answer(&call!(plan, register_idea, idea.as_str(), &body)?)
 }
 
+/// A card's registration: first the cards beside it it could fold into, and with any, a
+/// stop unless `alone` says why it goes alone; then its file pushed, or read at `at`; then
+/// the card created.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
     lane: &Id,
     file: &Path,
     at: Option<&str>,
+    alone: Option<String>,
 ) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
-    // The client first: without a plan token, nothing is pushed.
+    // The clients first: without a plan or a read token, nothing is pushed.
     let plan = with(epoch, "plan")?;
-    let file = match at {
-        Some(at) => git::registered(file, at)?,
-        None => git::publish(file)?,
+    let read = with(epoch, "read")?;
+    let (root, path) = git::locate(file)?;
+    let registered = match at {
+        Some(at) => Some(git::registered(file, at)?),
+        None => {
+            // Fetched now, so the files the neighbours pin can be read.
+            git::main_tip(&root)?;
+            None
+        }
+    };
+    let text = match &registered {
+        Some(body) => body.text.clone(),
+        None => {
+            let bytes = std::fs::read(file).map_err(|e| Error::io(file, e))?;
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    };
+    let beside = neighbours::neighbours(epoch, &read, &card, lane, &root, &path, &text).await?;
+    let note = match (beside.is_empty(), alone) {
+        (true, _) => None,
+        (false, None) => {
+            return Err(Error::Neighbours {
+                card,
+                lane: lane.clone(),
+                beside,
+            });
+        }
+        (false, Some(why)) => {
+            let cards: Vec<&str> = beside.iter().map(|n| n.card.as_str()).collect();
+            Some(format!(
+                "Registered alone beside {}:\n{why}",
+                cards.join(", ")
+            ))
+        }
+    };
+    let file = match registered {
+        Some(body) => body,
+        None => git::publish(file, note.as_deref())?,
     };
     let body = types::CardBody {
         file,
@@ -155,7 +196,19 @@ pub async fn create_card(
         epoch.as_str(),
         card.as_str(),
         &body
-    )?)
+    )?)?;
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    Ok(())
+}
+
+/// `--alone`'s why: refused when blank.
+pub fn why(text: &str) -> Result<String, String> {
+    match text.trim().is_empty() {
+        true => Err("say why the card goes alone".to_owned()),
+        false => Ok(text.to_owned()),
+    }
 }
 
 pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error> {
