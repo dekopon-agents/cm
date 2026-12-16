@@ -460,9 +460,14 @@ its own pins name, and runs the same live check on the rollback's merge commit. 
 - when `main` no longer holds the failed release's pin lines (the probe workflow reverted them,
   or a person did). The live check runs on `main`'s head and the release its pins name instead.
 - when the two releases do not declare the same store schema, the text of `store_schema` in the
-  release repository at each core tag (a tag without the file declares none). A release refuses a
-  newer store at start, so a rollback would stop both. The failed release stays up, and an owner
-  card in `owner_cards` names it, the failed step and the schema move.
+  release repository at each core tag (a tag without the file, or with a blank one, declares
+  none). A release refuses a newer store at start, so a rollback would stop both. The failed
+  release stays up, and an owner card in `owner_cards` names it, the failed step and the schema
+  move. The line goes out at once; the card is filed after it, tried again each pass until it is,
+  and the next release does not wait for it.
+
+A rollback still open when `main` moves off the failed release's pin lines is left as it is, not
+updated: the live check runs on `main`'s head instead.
 
 A rollback that fails, before its merge or at its live check, is not tried again, and nothing more
 is deployed for that release. A release that was rolled back is never deployed again; the next

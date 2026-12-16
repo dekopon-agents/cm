@@ -1346,3 +1346,108 @@ fn a_refused_rollback_is_not_tried_again_and_the_failed_release_stays_up() {
         ]
     );
 }
+
+#[test]
+fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() {
+    // No `owner_cards` folder and no plan token: the card cannot be filed yet.
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    forge.schema("v0.123.0", Some("4"));
+    let (api, scene) = serve_deploy(&rig, live(&merge));
+    *scene.turn.lock().unwrap() = Turn::Failed;
+    let log = passes(&rig, &api, 6);
+    let line = format!(
+        "{REPO}: the deploy of v0.123.0 failed at step 5 (one real turn): HTTP 502, outcome \
+         failed, errorType model; it merged as {merge}. No rollback: v0.122.0 declares store \
+         schema \"3\" and v0.123.0 declares \"4\", and a release refuses a newer store at start. \
+         v0.123.0 stays up; owner card {CARD}."
+    );
+    has(&log, &line);
+    has(
+        &log,
+        &format!("the owner card {CARD} was not filed, trying again next pass"),
+    );
+    assert_eq!(deploy_told(&api), vec![line]);
+    let card = format!("/v1/epochs/demo/cards/{CARD}");
+    assert_eq!(requests(&api, &card).len(), 0);
+    // The next release, v0.124.0, is deployed while the card waits.
+    let forge = Forge(rig.path("home/gh"));
+    forge.answer(
+        &format!("repos/{REPO}/releases/tags/v0.124.0"),
+        json!({"tag_name": "v0.124.0", "body": format!(
+            "## Container images\n\n- `ghcr.io/example-org/example-app:v0.124.0@{}`\n",
+            digest(0xee))}),
+    );
+    let path = rig.path("state/cm/demo/release.json");
+    let mut kept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let ended = kept["ended"].as_array_mut().unwrap();
+    let mut next = ended.last().unwrap().clone();
+    next["tags"] = json!(["v0.124.0", "chart-1.4.2"]);
+    next["untold"] = Value::Null;
+    ended.push(next);
+    fs::write(&path, kept.to_string()).unwrap();
+    let log = passes(&rig, &api, 1);
+    has(
+        &log,
+        &format!("dispatched open of pins/example-0.124.0 at {merge}"),
+    );
+    let opened = deploy_writes(&rig);
+    assert_eq!(opened.len(), 3, "{opened:?}");
+    assert!(opened[2].contains("-f rollback=false"), "{}", opened[2]);
+    // Once the folder and the token are there, the card is filed, once.
+    let ledger = repository(&rig.path("ledger"), &[("cards/README", "cards\n")]);
+    token(&rig.path("tokens"), "demo", "plan", None);
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replace(
+        "webhook_file = \"hook-url\"",
+        &format!(
+            "webhook_file = \"hook-url\"\nowner_cards = \"{}\"",
+            ledger.join("cards").display()
+        ),
+    ));
+    let log = passes(&rig, &api, 2);
+    has(&log, &format!("filed the owner card {CARD}"));
+    assert_eq!(requests(&api, &card).len(), 1);
+    assert_eq!(deploy_told(&api).len(), 1);
+}
+
+#[test]
+fn main_moving_off_the_failed_release_while_the_rollback_is_open_is_checked_not_updated() {
+    let rig = Rig::new();
+    let (api, scene, merge) = failing_step_3(&rig);
+    // The rollback's pull request opens; before it merges, a person puts v0.122.0 back on main.
+    let reverted = sha(48);
+    let opened = Forge(rig.path("home/gh")).after();
+    opened.deploy_runs(&[deploy_run_on(BACK, 511, "open", &merge, Some("success"))]);
+    opened.pull_on(BACK, 8, &sha(45), None, unix_now());
+    opened.render(&sha(45), "success");
+    opened.main_at(&reverted);
+    opened.pins_at(&reverted, &pins(true));
+    opened.probe(&reverted, "success");
+    let log = passes(&rig, &api, 3);
+    has(
+        &log,
+        "main moved off v0.123.0 while the rollback pull request 8 was open; leaving it as it is",
+    );
+    has(
+        &log,
+        &format!("main at {reverted} no longer pins the failed release"),
+    );
+    *scene.argo.lock().unwrap() = put_back(&reverted);
+    let log = passes(&rig, &api, 4);
+    let line = has(
+        &log,
+        &format!("main had already gone back to v0.122.0, at {reverted}: its live check passed."),
+    )
+    .to_owned();
+    assert_eq!(deploy_told(&api).len(), 1, "{line}");
+    assert_eq!(
+        deploy_writes(&rig),
+        vec![
+            dispatch("open", &sha(40)),
+            dispatch("merge", &sha(41)),
+            dispatch_back("open", &merge),
+        ]
+    );
+    assert_eq!(checks(&api), 1);
+}
