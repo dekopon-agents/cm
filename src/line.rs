@@ -484,8 +484,9 @@ impl Line {
             }
             let header = checkout
                 .pinned(&epoch.name, &made.card, &made.file)
-                .map(|body| body.text)
-                .and_then(|text| Header::read(&text).map_err(|why| Error::Input(format!("{why}"))))
+                .and_then(|(_, body)| {
+                    Header::read(&body.text).map_err(|why| Error::Input(format!("{why}")))
+                })
                 .map_err(|why| {
                     Error::Input(format!(
                         "can't tell whether {} in epoch {} is this line's stop card: {why}",
@@ -891,10 +892,16 @@ impl Checkout {
     }
 
     /// A card's file at the commit its pin's reference (`…@<commit>`) names, main fetched
-    /// first so a commit another checkout pushed is here: the file at
-    /// `<cards>/<epoch>/<card>.md`, `<new file's folder>/<card>.md` or `<cards>/<card>.md`
-    /// whose bytes hash to the pin's hash. Bytes that don't are not that card's.
-    fn pinned(&mut self, epoch: &Id, card: &str, pin: &types::Pin) -> Result<FileBody, Error> {
+    /// first so a commit another checkout pushed is here, and its path: the first of
+    /// `<cards>/<epoch>/<card>.md`, `<new file's folder>/<epoch>/<card>.md`,
+    /// `<new file's folder>/<card>.md` and `<cards>/<card>.md` whose bytes hash to the pin's
+    /// hash. Bytes that don't are not that card's.
+    fn pinned(
+        &mut self,
+        epoch: &Id,
+        card: &str,
+        pin: &types::Pin,
+    ) -> Result<(String, FileBody), Error> {
         self.tip()?;
         let reference = &pin.reference;
         let commit = reference
@@ -909,6 +916,7 @@ impl Checkout {
         let mut paths: Vec<String> = Vec::new();
         for path in [
             self.path(epoch, card)?,
+            utf8(self.folder.join(epoch.as_str()).join(&name))?,
             utf8(self.folder.join(&name))?,
             utf8(self.cards.join(&name))?,
         ] {
@@ -917,9 +925,9 @@ impl Checkout {
             }
         }
         let mut misses = Vec::new();
-        for path in &paths {
-            match git::revision(&self.root, path, &commit) {
-                Ok(body) if body.hash.eq_ignore_ascii_case(&pin.hash) => return Ok(body),
+        for path in paths {
+            match git::revision(&self.root, &path, &commit) {
+                Ok(body) if body.hash.eq_ignore_ascii_case(&pin.hash) => return Ok((path, body)),
                 Ok(body) => misses.push(format!("{path} hashes to {}", body.hash)),
                 Err(why) => misses.push(why.to_string()),
             }
@@ -931,17 +939,16 @@ impl Checkout {
         )))
     }
 
-    /// What origin's main holds at `<cards>/<epoch>/<card>.md`, if anything.
-    fn on_main(&mut self, epoch: &Id, card: &str) -> Result<Option<String>, Error> {
+    /// What origin's main holds at `path`, if anything.
+    fn on_main(&mut self, path: &str) -> Result<Option<String>, Error> {
         let tip = self.tip()?;
-        let path = self.path(epoch, card)?;
         let listed = git::literal(
             &self.root,
-            &["ls-tree", "--full-tree", tip.as_str(), "--", &path],
+            &["ls-tree", "--full-tree", tip.as_str(), "--", path],
         )?;
         match listed.is_empty() {
             true => Ok(None),
-            false => Ok(Some(git::revision(&self.root, &path, &tip)?.text)),
+            false => Ok(Some(git::revision(&self.root, path, &tip)?.text)),
         }
     }
 }
@@ -954,7 +961,9 @@ fn utf8(path: PathBuf) -> Result<String, Error> {
 }
 
 /// Writes the line's stop card and files it on `owner` in the epoch of its newest version,
-/// with the plan token. Whatever stops the filing is said, with the card's text.
+/// with the plan token, its file beside the newest version's file at its current pin, so
+/// whatever finds that version finds its stop card. Whatever stops the filing is said, with
+/// the card's text.
 async fn file(
     new: &New<'_>,
     epochs: &[Epoch],
@@ -972,9 +981,18 @@ async fn file(
         };
     };
     let stem = stem(&oldest.card);
-    let repo = checkout
-        .pinned(&newest.epoch, &newest.card, &newest.file)
-        .and_then(|body| Header::read(&body.text).map_err(|why| Error::Input(why.to_string())))
+    let found = checkout.pinned(&newest.epoch, &newest.card, &newest.file);
+    // Where the newest version's file can't be found, nothing is filed: the folder only names
+    // the card the text would be filed as.
+    let folder = match &found {
+        Ok((path, _)) => Path::new(path)
+            .parent()
+            .unwrap_or(Path::new(""))
+            .to_path_buf(),
+        Err(_) => checkout.cards.join(newest.epoch.as_str()),
+    };
+    let repo = found
+        .and_then(|(_, body)| Header::read(&body.text).map_err(|why| Error::Input(why.to_string())))
         .and_then(|header| {
             header
                 .repo
@@ -999,14 +1017,14 @@ async fn file(
         text: text.clone(),
         why: Box::new(why),
     };
-    let card = match free_id(&stem, &newest.epoch, epochs, checkout, &text) {
-        Ok(card) => card,
+    let (card, path) = match free_id(&stem, &folder, epochs, checkout, &text) {
+        Ok(free) => free,
         Err(why) => return unfiled(format!("{stem}-stopped"), why),
     };
     if let Err(why) = repo {
         return unfiled(card, why);
     }
-    match register(new, &newest.epoch, &card, &text, checkout) {
+    match register(new, &path, &text, checkout) {
         Ok(file) => match create(new, &newest.epoch, &card, file).await {
             Ok(()) => Stop::Filed {
                 card,
@@ -1020,14 +1038,15 @@ async fn file(
 }
 
 /// The first of `<stem>-stopped`, `<stem>-stopped-2`, … that no epoch created and origin's
-/// main holds no other file for: one it holds as `text` is a retry of the same filing.
+/// main holds no other file for in `folder`: one it holds as `text` is a retry of the same
+/// filing. With its file's path.
 fn free_id(
     stem: &str,
-    epoch: &Id,
+    folder: &Path,
     epochs: &[Epoch],
     checkout: &mut Checkout,
     text: &str,
-) -> Result<String, Error> {
+) -> Result<(String, String), Error> {
     let taken: BTreeSet<String> = created(epochs)
         .into_iter()
         .map(|c| c.card.to_ascii_lowercase())
@@ -1038,9 +1057,10 @@ fn free_id(
         if taken.contains(&id) {
             continue;
         }
-        match checkout.on_main(epoch, &id)? {
-            None => return Ok(id),
-            Some(held) if held == text => return Ok(id),
+        let path = utf8(folder.join(format!("{id}.md")))?;
+        match checkout.on_main(&path)? {
+            None => return Ok((id, path)),
+            Some(held) if held == text => return Ok((id, path)),
             Some(_) => {}
         }
     }
@@ -1049,19 +1069,16 @@ fn free_id(
     )))
 }
 
-/// Puts the stop card's file alone on origin's main, in `<cards folder>/<epoch>/`, without
-/// moving the checkout.
+/// Puts the stop card's file alone on origin's main at `path`, without moving the checkout.
 fn register(
     new: &New<'_>,
-    epoch: &Id,
-    card: &str,
+    path: &str,
     text: &str,
     checkout: &Checkout,
 ) -> Result<types::FileBody, Error> {
     // Without a plan token, nothing is pushed.
     with(new.epoch, "plan")?;
-    let path = checkout.path(epoch, card)?;
-    git::put_on_main(&checkout.root, &path, text)
+    git::put_on_main(&checkout.root, path, text)
 }
 
 /// Creates the stop card on `owner` with the plan token.
