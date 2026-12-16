@@ -5,6 +5,7 @@ mod forge;
 mod gauge;
 mod history;
 pub(crate) mod logging;
+mod release;
 mod repeat;
 mod reviews;
 mod setup;

@@ -2776,3 +2776,30 @@ fn spend_never_borrows_the_kit_for_a_handwritten_command() {
         assert_eq!(record.get(field), Some(&Value::Null), "{field}: {record}");
     }
 }
+
+/// A manual `cm work` that claims a check card gives it back before cloning its repository.
+#[test]
+fn manual_work_refuses_a_check_card_before_cloning() {
+    for args in MANUAL_ARGS {
+        let op = Operator::new(false, FILES);
+        let other = repository(&op.path("other"), &[("src.txt", "other\n")]);
+        let origin = op.path("other/origin.git");
+        op.settings_prefix(&format!("[repositories]\n'O/R' = {origin:?}"));
+        let tip = sh(&other, &["rev-parse", "HEAD"]);
+        let mut claim = reply("check", "claim-operator", &tip, FAR);
+        claim["target"]["base"] = json!({"from": "preflight", "commit": tip});
+        let api = work_api(claim);
+        let out = op.work(&api).args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}: {:?}", text(&out));
+        let seen = api.requests();
+        let claimed = seen
+            .iter()
+            .find(|req| req.path.ends_with("/claims"))
+            .unwrap();
+        assert!(!op.clone_of(claimed).exists(), "{args:?}: cloned");
+        let release = seen.last().unwrap();
+        assert!(release.path.ends_with("/release"), "{}", release.path);
+        let reason = release.json()["reason"].as_str().unwrap().to_owned();
+        assert!(reason.contains("no worker for a check card"), "{reason}");
+    }
+}

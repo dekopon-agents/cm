@@ -83,9 +83,11 @@ impl History {
                         FormView::Nothing(_) => Outcome::Wasted,
                         FormView::CancelForm(_) => Outcome::Cancelled,
                         FormView::ShipForm(_) => Outcome::Reported,
-                        FormView::ContinueForm(_) => Outcome::Reported,
-                        FormView::ResetForm(_) => continue,
-                        FormView::ResumeForm(_) => continue,
+                        // Resume and continue act on a card held at a gate or a cap, never on
+                        // a working generation, so neither closes a Working entry.
+                        FormView::ResetForm(_)
+                        | FormView::ResumeForm(_)
+                        | FormView::ContinueForm(_) => continue,
                     };
                     history.close_current(&e.card, outcome);
                     continue;
@@ -472,6 +474,31 @@ mod tests {
         let events: Vec<types::Logged> = serde_json::from_value(json!(events)).unwrap();
         let history = History::read(&events);
         assert_eq!(history.cancelled().collect::<Vec<_>>(), ["current"]);
+    }
+
+    #[test]
+    fn a_forced_resume_or_continue_leaves_a_working_generation_working() {
+        let mut events = vec![json!({
+            "seq": 1, "at": 100, "actor": "worker", "verb": "claim",
+            "event": {"verb": "claim", "lane": "build", "launch": "current"},
+            "receipt": {"kind": "claimed", "card": "a", "generation": 1}
+        })];
+        for form in [
+            json!({"kind": "resume"}),
+            json!({"kind": "continue", "adopts": []}),
+        ] {
+            events.push(json!({
+                "seq": events.len() + 1, "at": 101, "actor": "owner", "verb": "force",
+                "event": {"verb": "force", "card": "a", "form": form, "reason": "held"}
+            }));
+        }
+        let events: Vec<types::Logged> = serde_json::from_value(json!(events)).unwrap();
+        let history = History::read(&events);
+        assert_eq!(history.cancelled().count(), 0);
+        assert!(matches!(
+            history.outcomes.get(&("a".to_owned(), 1)),
+            Some(Outcome::Working)
+        ));
     }
 
     #[test]

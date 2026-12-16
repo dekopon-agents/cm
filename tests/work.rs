@@ -3168,3 +3168,93 @@ fn spend_empty_and_malformed_local_history() {
         text(&out)
     );
 }
+
+/// This cm has no worker for a check card: a bare claim of one gives the claim back at once,
+/// saying why, and fails.
+#[test]
+fn a_bare_claim_of_a_check_card_is_given_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("check", "claim-1", &base, FAR), |_, _| None);
+    let out = cm(
+        &api.url,
+        &tokens,
+        &[
+            "--epoch", "demo", "claim", "--lane", "lane-a", "--launch", "launch-1",
+        ],
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("no worker for a check card"),
+        "{:?}",
+        text(&out)
+    );
+    let seen = api.requests();
+    let [claim, release] = seen.as_slice() else {
+        panic!("expected a claim and a release: {seen:?}");
+    };
+    assert!(claim.path.ends_with("/claims"));
+    assert!(
+        release.path.ends_with("/claims/claim-1/release"),
+        "{}",
+        release.path
+    );
+    let reason = release.json()["reason"].as_str().unwrap().to_owned();
+    assert!(reason.contains("no worker for a check card"), "{reason}");
+}
+
+/// A worktree already laid out for the claim the API hands back again is reused without
+/// setup, so a check card is refused at the claim itself: its worker never starts.
+#[test]
+fn a_cached_check_claim_never_starts_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let review = api(reply("review", "claim-1", &base, FAR), |_, _| None);
+    let w = work.to_str().unwrap();
+    let out = cm(
+        &review.url,
+        &tokens,
+        &[
+            "--epoch",
+            "demo",
+            "claim",
+            "--lane",
+            "lane-a",
+            "--launch",
+            "launch-1",
+            "--card",
+            "card-1",
+            "--worktree",
+            w,
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let path = work.join(".cm/claim.json");
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    file["card_kind"] = json!("check");
+    std::fs::write(&path, file.to_string()).unwrap();
+    let mut check = reply("check", "claim-1", &base, FAR);
+    check["card"] = json!("card-1~review~1");
+    check["repeated"] = json!(true);
+    let api = api(check, |_, _| None);
+    let ran = dir.path().join("ran");
+    let script = format!("touch {}", ran.display());
+    let out = run(
+        (&api.url, &tokens),
+        &work,
+        "lane-a",
+        &[],
+        &script,
+        &[],
+        None,
+    );
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(!ran.exists(), "the worker started");
+    let seen = api.requests();
+    let [claim, release] = seen.as_slice() else {
+        panic!("expected a claim and a release: {seen:?}");
+    };
+    assert!(claim.path.ends_with("/claims"));
+    let reason = release.json()["reason"].as_str().unwrap().to_owned();
+    assert!(reason.contains("no worker for a check card"), "{reason}");
+}

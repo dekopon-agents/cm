@@ -383,9 +383,21 @@ pub struct Forge<'a> {
     pub number: u64,
 }
 
-fn read<T: DeserializeOwned + Serialize>(text: &str, what: &str) -> Result<T, Failed> {
+pub(super) fn read<T: DeserializeOwned + Serialize>(text: &str, what: &str) -> Result<T, Failed> {
     crate::strict::subset(text.as_bytes())
         .map_err(|e| Failed::Other(format!("{what} answered what does not read: {e}")))
+}
+
+/// `gh` with `args`, run in `dir`: its standard output when it exits 0.
+pub(super) fn call(dir: &Path, class: Class, args: &[&str]) -> Result<String, Failed> {
+    let (command, out) = gh_output(dir, class, args).map_err(|e| Failed::Other(e.to_string()))?;
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    match out.status.code() {
+        Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Some(4) => Err(Failed::Auth(format!("{command}: {said}"))),
+        _ if said.contains("HTTP 401") => Err(Failed::Auth(format!("{command}: {said}"))),
+        _ => Err(Failed::Other(format!("{command}: {said}"))),
+    }
 }
 
 impl Forge<'_> {
@@ -395,15 +407,7 @@ impl Forge<'_> {
 
     /// `gh` with `args`: its standard output when it exits 0.
     fn gh(&self, class: Class, args: &[&str]) -> Result<String, Failed> {
-        let (command, out) =
-            gh_output(self.dir, class, args).map_err(|e| Failed::Other(e.to_string()))?;
-        let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        match out.status.code() {
-            Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-            Some(4) => Err(Failed::Auth(format!("{command}: {said}"))),
-            _ if said.contains("HTTP 401") => Err(Failed::Auth(format!("{command}: {said}"))),
-            _ => Err(Failed::Other(format!("{command}: {said}"))),
-        }
+        call(self.dir, class, args)
     }
 
     fn graphql(&self, class: Class, query: &str, vars: &[(&str, &str)]) -> Result<String, Failed> {

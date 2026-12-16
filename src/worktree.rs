@@ -112,7 +112,7 @@ impl ClaimFile {
 
     /// Where the card's kind puts the worktree: a work card on its target's branch, or at
     /// main's tip with `--direct`; a preflight at the target's base or at main's tip when
-    /// claimed before cloning without a base; a review, ship or check card at
+    /// claimed before cloning without a base; a review or ship card at
     /// the head it judges; a bug card at main's tip.
     pub fn place(&self) -> Result<Place<'_>, Error> {
         let lacks = |what: &str| Error::BadReply {
@@ -148,7 +148,9 @@ impl ClaimFile {
                     scratch: true,
                 })
             }
-            (CardKind::Review | CardKind::Ship | CardKind::Check, _) => {
+            // The claim's intake refuses a check card before this is reached.
+            (CardKind::Check, _) => Err(no_check_worker()),
+            (CardKind::Review | CardKind::Ship, _) => {
                 let text = match self
                     .judges
                     .as_ref()
@@ -163,6 +165,18 @@ impl ClaimFile {
                 })
             }
         }
+    }
+}
+
+/// A check gate is judged by a script, and its worker comes with a later cm: this one refuses
+/// a check card's claim as soon as the reply names one.
+pub(crate) fn no_check_worker() -> Error {
+    Error::BadReply {
+        operation: "claim",
+        why: format!(
+            "cm {} has no worker for a check card; a script check needs a later cm",
+            env!("CARGO_PKG_VERSION")
+        ),
     }
 }
 
@@ -1642,6 +1656,21 @@ mod tests {
             ids.push(patch_id(&work, &base, &id(&work, "HEAD"), false).unwrap());
         }
         assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn a_check_claim_is_refused_before_any_worktree_is_made() {
+        let (_dir, work) = repository();
+        let mut file = claim_file(&work, &[]);
+        file.card_kind = crate::api::types::CardKind::Check;
+        let empty = tempfile::tempdir().unwrap();
+        let refused = super::check_out(empty.path(), &file, true, false, None, &[]).unwrap_err();
+        assert!(
+            matches!(&refused, crate::error::Error::BadReply { operation: "claim", why }
+                if why.contains("no worker for a check card")),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
     }
 
     fn claim_file(work: &std::path::Path, reap: &[&str]) -> ClaimFile {

@@ -17,6 +17,8 @@ mod logging;
 mod merge;
 #[path = "run_loop/recovery.rs"]
 mod recovery;
+#[path = "run_loop/release.rs"]
+mod release;
 #[path = "run_loop/reload.rs"]
 mod reload;
 #[path = "run_loop/repositories.rs"]
@@ -2976,7 +2978,7 @@ fn expired_view(launch: &Value, lease_until: u64) -> Value {
             "role": {"kind": "work", "file": {"reference": "cmrn:demo:card/older@0", "hash": "00"},
                 "pin": 1, "moves": 0, "commits": [], "relies_on": []},
             "seat": {"band": "gate", "position": 1},
-            "standing": {"kind": "working", "generation": 3, "cut": false, "launch": launch,
+            "standing": {"kind": "working", "claim": "claim-1", "generation": 3, "cut": false, "launch": launch,
                 "lease_until": lease_until}
         },
         "line": {"card": "older", "lane": "expired", "stale": [], "state": "working", "waits_on": []},
