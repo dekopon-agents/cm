@@ -360,7 +360,9 @@ impl Pass<'_> {
             if gate.is_none() {
                 let profile_dir = duty.profile.as_ref().map(|p| p.path.as_path());
                 let wait = self.interrupt.wait(Duration::ZERO);
-                let Some(read) = Gate::read(account, profile_dir, self.notices, wait).await else {
+                let gauge_override = config.gauge_override.get(&account.to_string());
+                let read = Gate::read(account, profile_dir, gauge_override, self.notices, wait);
+                let Some(read) = read.await else {
                     return Ok(());
                 };
                 gate = Some(read);
@@ -380,7 +382,7 @@ impl Pass<'_> {
             };
             let until = config.push_through.get(&account.to_string());
             match gauge.permission(account, until, OffsetDateTime::now_utc()) {
-                Permission::Start => {}
+                Permission::Start | Permission::Override(_) => {}
                 Permission::PushThrough(until) => gauge.announce(account, until),
                 Permission::Hold => {
                     hold = gauge.hold().map(|detail| Hold::Weekly(detail.to_owned()));

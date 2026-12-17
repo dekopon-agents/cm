@@ -113,6 +113,10 @@ impl ResetTime {
         now > self.instant || (now == self.instant && self.fraction().len() <= 9)
     }
 
+    pub(super) fn is_after(&self, limit: OffsetDateTime) -> bool {
+        self.instant > limit
+    }
+
     fn too_far_from(&self, reset: &Self) -> bool {
         let difference = self.instant - reset.instant;
         match difference.abs().cmp(&RESET_TOLERANCE) {
@@ -138,6 +142,39 @@ impl fmt::Display for ResetTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.text)
     }
+}
+
+/// An owner's own reading of a weekly gauge, for when codexbar cannot read it.
+pub(super) struct Override {
+    pub(super) used: f64,
+    pub(super) until: ResetTime,
+}
+
+impl Override {
+    fn standing(&self, account: Account<'_>, now: OffsetDateTime) -> Standing<'_> {
+        if self.until.reached(now) {
+            Standing::Ended(self)
+        } else if self.used < account.ceiling() {
+            Standing::BelowCeiling(self)
+        } else {
+            Standing::AtCeiling(self)
+        }
+    }
+}
+
+impl fmt::Display for Override {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}% until {}", self.used, self.until)
+    }
+}
+
+/// What an account's `gauge_override` is worth now. Only `BelowCeiling` allows a start.
+#[derive(Clone, Copy)]
+pub(super) enum Standing<'a> {
+    Absent,
+    BelowCeiling(&'a Override),
+    AtCeiling(&'a Override),
+    Ended(&'a Override),
 }
 
 #[derive(Debug)]
@@ -363,13 +400,17 @@ impl fmt::Display for Unread {
     }
 }
 
-pub(super) struct Gate {
+pub(super) struct Gate<'o> {
     state: State,
+    // Consulted only while the gauge is unread.
+    gauge_override: Option<&'o Override>,
     command: &'static str,
 }
 
-pub(super) enum Permission<'a> {
+pub(super) enum Permission<'a, 'o> {
     Start,
+    /// Below the ceiling by the owner's reading, with the gauge unread.
+    Override(&'o Override),
     PushThrough(&'a ResetTime),
     Hold,
 }
@@ -383,10 +424,11 @@ enum State {
     Held(String),
 }
 
-impl Gate {
+impl<'o> Gate<'o> {
     pub(super) async fn read(
         account: Account<'_>,
         profile_dir: Option<&Path>,
+        gauge_override: Option<&'o Override>,
         notices: &mut Notices,
         interrupted: impl Future<Output = bool>,
     ) -> Option<Self> {
@@ -398,13 +440,22 @@ impl Gate {
             return None;
         }
         let reading = Self::retry(account, profile_dir, first);
-        notices.gauge(account, &reading);
-        Some(Self::new("cm run", account, reading))
+        let gate = Self::new("cm run", account, reading, gauge_override);
+        notices.gauge(
+            account,
+            gate.unread()
+                .map(|error| (error, gate.standing(account, OffsetDateTime::now_utc()))),
+        );
+        Some(gate)
     }
 
-    pub(super) fn manual(account: Account<'_>, profile_dir: Option<&Path>) -> Self {
+    pub(super) fn manual(
+        account: Account<'_>,
+        profile_dir: Option<&Path>,
+        gauge_override: Option<&'o Override>,
+    ) -> Self {
         let reading = Self::retry(account, profile_dir, read(profile_dir));
-        Self::new("cm work", account, reading)
+        Self::new("cm work", account, reading, gauge_override)
     }
 
     fn retry(
@@ -422,6 +473,7 @@ impl Gate {
         command: &'static str,
         account: Account<'_>,
         reading: Result<Reading, Box<Unread>>,
+        gauge_override: Option<&'o Override>,
     ) -> Self {
         tracing::debug!(
             account = %account,
@@ -433,6 +485,7 @@ impl Gate {
         );
         Self {
             command,
+            gauge_override,
             state: if reading
                 .as_ref()
                 .is_ok_and(|reading| reading.used < account.ceiling())
@@ -447,6 +500,21 @@ impl Gate {
         }
     }
 
+    fn unread(&self) -> Option<&Unread> {
+        match &self.state {
+            State::AtCeiling {
+                reading: Err(error),
+                ..
+            } => Some(error),
+            _ => None,
+        }
+    }
+
+    fn standing(&self, account: Account<'_>, now: OffsetDateTime) -> Standing<'o> {
+        self.gauge_override
+            .map_or(Standing::Absent, |owner| owner.standing(account, now))
+    }
+
     pub(super) fn hold(&self) -> Option<&str> {
         match &self.state {
             State::Held(detail) => Some(detail),
@@ -459,11 +527,28 @@ impl Gate {
         account: Account<'_>,
         until: Option<&'a ResetTime>,
         now: OffsetDateTime,
-    ) -> Permission<'a> {
+    ) -> Permission<'a, 'o> {
         let reading = match &self.state {
             State::BelowCeiling => return Permission::Start,
             State::AtCeiling { reading, .. } => reading,
             State::Held(_) => return Permission::Hold,
+        };
+        let usage = match reading {
+            Ok(value) => match &value.reset {
+                Ok(reset) => format!("{}% weekly, reset {reset}", value.used),
+                Err(why) => format!("{}% weekly, {why}", value.used),
+            },
+            Err(error) => {
+                let refused = match self.standing(account, now) {
+                    Standing::BelowCeiling(owner) => return Permission::Override(owner),
+                    Standing::Absent => String::new(),
+                    Standing::AtCeiling(owner) => format!(", gauge_override {owner}"),
+                    Standing::Ended(owner) => {
+                        format!(", gauge_override ended at {}", owner.until)
+                    }
+                };
+                format!("weekly gauge unread: {error}{refused}")
+            }
         };
         let refusal = match until {
             Some(until) => match check(account, until, reading, now) {
@@ -471,13 +556,6 @@ impl Gate {
                 Err(reason) => format!(". push_through until {until} refused ({reason})"),
             },
             None => String::new(),
-        };
-        let usage = match reading {
-            Ok(value) => match &value.reset {
-                Ok(reset) => format!("{}% weekly, reset {reset}", value.used),
-                Err(why) => format!("{}% weekly, {why}", value.used),
-            },
-            Err(error) => format!("weekly gauge unread: {error}"),
         };
         let ceiling = account.ceiling();
         self.state = State::Held(format!("{usage}, ceiling {ceiling}%{refusal}"));
@@ -518,13 +596,56 @@ mod tests {
                     used: 99.0,
                     reset: Err(NoReset::Missing),
                 };
-                let mut gate = Gate::new("cm run", account, Ok(reading));
+                let mut gate = Gate::new("cm run", account, Ok(reading), None);
                 let permission = gate.permission(account, Some(&until), now);
                 if now < boundary {
                     assert!(matches!(permission, Permission::PushThrough(_)), "{text}");
                 } else {
                     assert!(matches!(permission, Permission::Hold), "{text}");
                     assert!(gate.hold().unwrap().contains("entry lapsed"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_override_stands_in_below_the_ceiling_and_before_until_only() {
+        let unread = || Failure::Answer {
+            why: ReadError::MissingPercentage,
+            stderr: Vec::new(),
+        };
+        let tick = time::Duration::nanoseconds(1);
+        for (account, ceiling) in [
+            (Account::Codex, CODEX_CEILING),
+            (Account::Claude("example"), CLAUDE_CEILING),
+        ] {
+            for (used, ticks, starts) in [
+                (0.0, -1, true),
+                (ceiling - 0.01, -1, true),
+                (ceiling, -1, false),
+                (100.0, -1, false),
+                (0.0, 0, false),
+                (0.0, 1, false),
+            ] {
+                let owner = Override {
+                    used,
+                    until: ResetTime::parse("2026-12-14T12:00:00Z").unwrap(),
+                };
+                let pushed = ResetTime::parse("2026-12-14T13:00:00Z").unwrap();
+                let now = owner.until.instant + tick * ticks;
+                let reading = Err(Box::new(Unread {
+                    first: unread(),
+                    retry: unread(),
+                }));
+                let mut gate = Gate::new("cm run", account, reading, Some(&owner));
+                let permission = gate.permission(account, Some(&pushed), now);
+                if starts {
+                    assert!(matches!(permission, Permission::Override(_)), "{used}");
+                } else {
+                    assert!(matches!(permission, Permission::Hold), "{used} {ticks}");
+                    let hold = gate.hold().unwrap();
+                    assert!(hold.contains("gauge_override"), "{hold}");
+                    assert!(hold.contains("push_through"), "{hold}");
                 }
             }
         }

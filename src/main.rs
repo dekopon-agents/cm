@@ -154,11 +154,11 @@ enum Command {
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
     /// Check whether an account may start work under its weekly limit (no token or API).
-    /// Exit non-zero if held or if both attempts to read codexbar fail.
+    /// Exit non-zero if held or if both attempts to read codexbar fail with no gauge_override.
     Usage {
         /// codex or claude:<profile>.
         account: String,
-        /// Honor push_through entries from this runner settings file.
+        /// Honor push_through and gauge_override entries from this runner settings file.
         #[arg(long, value_name = "FILE")]
         settings: Option<PathBuf>,
     },

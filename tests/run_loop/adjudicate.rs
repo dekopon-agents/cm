@@ -418,6 +418,8 @@ fn a_stalled_session_s_spend_holds_the_next_start() {
     logging::has(&log, &["cm run: owner note:", "$2.00", "limit $1.00"]);
 }
 
+const WEEKLY_AT_CEILING: &str = r#"printf '[{"usage":{"secondary":{"usedPercent":95}}}]\n'"#;
+
 /// A gauge read that takes over a second, and notes when it ended.
 fn slow_gauge(rig: &Rig, also: &str) {
     tool(
@@ -449,6 +451,28 @@ fn a_start_is_timed_from_after_the_gauge_read() {
         "started at {at}, the gauge read ended at {read}: {log}"
     );
     fs::write(rig.path("home/end-session"), b"").unwrap();
+}
+
+#[test]
+fn an_adjudicator_starts_on_an_override_only_while_the_gauge_is_unread() {
+    let hour_away = time::OffsetDateTime::now_utc().unix_timestamp() as u64 + 3600;
+    let until = gauges::stamp(hour_away);
+    for (read, starts) in [("exit 17", true), (WEEKLY_AT_CEILING, false)] {
+        let rig = Rig::new();
+        rig.adjudicating("");
+        tool(&rig.path("bin"), "codexbar", read);
+        let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+        rig.settings(&format!(
+            "gauge_override = [{{ account = 'codex', used = 71, until = '{until}' }}]\n{settings}"
+        ));
+        let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let log = text(&runner.stop()).1;
+        assert_eq!(rig.sessions().len(), usize::from(starts), "{log}");
+        let note = format!("gauge_override stands in: codex starts as if at 71% until {until}");
+        assert_eq!(log.matches(&note).count(), usize::from(starts), "{log}");
+    }
 }
 
 #[test]

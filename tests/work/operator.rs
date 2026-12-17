@@ -506,6 +506,49 @@ fn direct_commands_honor_explicit_push_through_without_a_kit_or_lane_table() {
 }
 
 #[test]
+fn manual_starts_honor_a_gauge_override_only_while_the_gauge_is_unread() {
+    for direct in [false, true] {
+        let op = Operator::new(false, FILES);
+        let profile = op.claude();
+        tool(&op.path("bin"), "claude", ASK);
+        let until = stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
+        let entry = format!(
+            "gauge_override = [{{ account = 'claude:testing', used = 71, until = '{until}' }}]"
+        );
+        let api = work_api(op.claim());
+        let mut cmd = op.work(&api);
+        if direct {
+            let settings = op.path("override.toml");
+            std::fs::write(&settings, entry).unwrap();
+            cmd.env("CLAUDE_CONFIG_DIR", &profile)
+                .args(["--launch", "recorded", "--worktree"])
+                .arg(&op.work)
+                .arg("--settings")
+                .arg(settings)
+                .args(["--", "claude"]);
+        } else {
+            op.settings_prefix(&entry);
+        }
+        op.gauge("claude:testing", Some(&profile), &weekly(95, None));
+        let held = cmd.output().unwrap();
+        let err = text(&held).1;
+        assert!(!held.status.success(), "{err}");
+        assert!(err.contains("95% weekly"), "{err}");
+        assert!(!err.contains("gauge_override"), "{err}");
+        assert!(api.requests().is_empty());
+
+        op.gauge("claude:testing", Some(&profile), "exit 17");
+        let out = cmd.output().unwrap();
+        let err = text(&out).1;
+        assert!(out.status.success(), "{err}");
+        let said = format!("gauge_override 71% until {until} stands in");
+        assert_eq!(err.matches(&said).count(), 1, "{err}");
+        let first = if direct { "/claims" } else { "/starts" };
+        assert!(api.requests()[0].path.ends_with(first));
+    }
+}
+
+#[test]
 fn a_weekly_hold_removes_only_the_clone_made_for_this_start_or_resume() {
     let op = Operator::new(false, FILES);
     op.gauge("codex", None, &weekly(99, None));

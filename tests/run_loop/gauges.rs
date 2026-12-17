@@ -82,6 +82,243 @@ fn entry(account: &str, until: &str) -> String {
     format!("push_through = [{{ account = {account:?}, until = {until:?} }}]\n")
 }
 
+fn override_entry(account: &str, used: f64, until: &str) -> String {
+    format!("gauge_override = [{{ account = {account:?}, used = {used}, until = {until:?} }}]\n")
+}
+
+/// Two passes with demand on one Claude lane, with `gauge` as codexbar's answer, or an
+/// unreadable one without it. Returns the lanes started and the log.
+fn two_claude_passes(entries: &str, gauge: Option<f64>) -> (Vec<String>, String) {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example")]);
+    match gauge {
+        Some(used) => rig.gauge("claude:example", used, None),
+        None => fs::write(rig.path("home/gauge-claude:example.json"), "bad JSON").unwrap(),
+    }
+    rig.settings(&(entries.to_owned() + &settings(&rig)));
+    let cards = vec![lane("review", &["one", "two", "three"], 1, 0)];
+    let api = two_passes_with_demand(rig.basic(cards), |_| {});
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 2);
+    let started = start_lanes(&api);
+    calls(&api, "/asks", started.len());
+    let log = text(&runner.stop()).1;
+    let reads = if gauge.is_some() { 2 } else { 4 };
+    assert_eq!(
+        rig.gauge_calls(),
+        vec![rig.claude_args("example"); reads],
+        "{log}"
+    );
+    (started, log)
+}
+
+fn owner_notes(log: &str) -> Vec<&str> {
+    run_lines(log)
+        .filter(|line| line.starts_with("cm run: owner note:"))
+        .collect()
+}
+
+#[test]
+fn an_unread_gauge_with_a_live_override_starts_and_says_so_once() {
+    let until = stamp(wall_seconds() + 3600);
+    let (started, log) = two_claude_passes(&override_entry("claude:example", 71.0, &until), None);
+    assert_eq!(started, ["review", "review"], "{log}");
+    let notes = owner_notes(&log);
+    assert_eq!(notes.len(), 1, "{log}");
+    for detail in ["gauge_override", "claude:example", "71%", &until] {
+        assert!(notes[0].contains(detail), "{detail}: {log}");
+    }
+    assert!(!log.contains("No new starts"), "{log}");
+    assert!(hold_lines(&log, "claude:example").is_empty(), "{log}");
+}
+
+#[test]
+fn an_unread_gauge_without_its_own_override_holds() {
+    let until = stamp(wall_seconds() + 3600);
+    for entries in [String::new(), override_entry("codex", 1.0, &until)] {
+        let (started, log) = two_claude_passes(&entries, None);
+        assert!(started.is_empty(), "{log}");
+        let notes = owner_notes(&log);
+        assert_eq!(notes.len(), 1, "{log}");
+        assert!(
+            notes[0].contains(
+                "No new starts on claude:example until the gauge reads again, even with push_through."
+            ),
+            "{log}"
+        );
+        assert!(!log.contains("gauge_override"), "{log}");
+    }
+}
+
+#[test]
+fn a_real_reading_wins_over_an_override_on_either_side_of_the_ceiling() {
+    let until = stamp(wall_seconds() + 3600);
+    let (started, log) =
+        two_claude_passes(&override_entry("claude:example", 71.0, &until), Some(95.0));
+    assert!(started.is_empty(), "{log}");
+    let holds = hold_lines(&log, "claude:example");
+    assert_eq!(holds.len(), 1, "{log}");
+    assert!(
+        holds[0].contains(
+            "(claude:example weekly gauge: 95% weekly, codexbar gave no resetsAt, ceiling 90%)"
+        ),
+        "{log}"
+    );
+    assert!(owner_notes(&log).is_empty(), "{log}");
+    assert!(!log.contains("gauge_override"), "{log}");
+
+    let (started, log) =
+        two_claude_passes(&override_entry("claude:example", 95.0, &until), Some(71.0));
+    assert_eq!(started, ["review", "review"], "{log}");
+    assert!(!log.contains("gauge_override"), "{log}");
+}
+
+#[test]
+fn an_expired_override_or_one_at_the_ceiling_holds_with_one_note() {
+    let now = wall_seconds();
+    let (past, future) = (stamp(now - 60), stamp(now + 3600));
+    for (used, until, said) in [
+        (71.0, &past, format!("gauge_override ended at {past}")),
+        (
+            90.0,
+            &future,
+            format!("gauge_override 90% until {future} is not below the ceiling"),
+        ),
+    ] {
+        let entries =
+            entry("claude:example", &future) + &override_entry("claude:example", used, until);
+        let (started, log) = two_claude_passes(&entries, None);
+        assert!(started.is_empty(), "{log}");
+        let notes = owner_notes(&log);
+        assert_eq!(notes.len(), 1, "{log}");
+        for detail in [&said, "claude:example", "No new starts"] {
+            assert!(notes[0].contains(detail), "{detail}: {log}");
+        }
+        let holds = hold_lines(&log, "claude:example");
+        assert_eq!(holds.len(), 1, "{log}");
+        assert!(holds[0].contains("weekly gauge unread"), "{log}");
+        assert!(holds[0].contains("the gauge was not read"), "{log}");
+    }
+}
+
+#[test]
+fn an_override_ending_during_a_stretch_is_said_once_and_holds_the_next_pass() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example")]);
+    let gauge = rig.path("home/gauge-claude:example.json");
+    fs::write(&gauge, "bad JSON").unwrap();
+    let base = settings(&rig);
+    let now = wall_seconds();
+    let (live, ended) = (stamp(now + 3600), stamp(now - 60));
+    rig.settings(&(override_entry("claude:example", 71.0, &live) + &base));
+    let api = rig.basic(vec![lane("review", &["one", "two", "three"], 1, 0)]);
+    let file = rig.path("settings.toml");
+    let expired = override_entry("claude:example", 71.0, &ended) + &base;
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == "/health" {
+            pass.set(pass.get() + 1);
+            match pass.get() {
+                2 => fs::write(&file, &expired).unwrap(),
+                4 => fs::write(&gauge, r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#).unwrap(),
+                _ => {}
+            }
+        }
+        api.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 5);
+    calls(&api, "/asks", 2);
+    let log = text(&runner.stop()).1;
+    assert_eq!(start_lanes(&api), ["review", "review"], "{log}");
+    let notes = owner_notes(&log);
+    assert_eq!(notes.len(), 2, "{log}");
+    assert!(notes[0].contains(&format!("71% until {live}")), "{log}");
+    assert!(notes[1].contains(&format!("ended at {ended}")), "{log}");
+    let again = "cm run: claude:example weekly gauge reads again";
+    assert_eq!(log.matches(again).count(), 1, "{log}");
+}
+
+#[test]
+fn malformed_gauge_override_entries_refuse_all_starts_by_name() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example")]);
+    let base = settings(&rig);
+    let until = stamp(wall_seconds() + 3600);
+    let eight_days = stamp(wall_seconds() + 8 * 86_400);
+    let good = format!(r#"account = "claude:example", until = {until:?}"#);
+    for (entries, details) in [
+        (
+            r#""claude:example""#.to_owned(),
+            &["entry 1", "expected a table"][..],
+        ),
+        (
+            format!("{{ {good} }}"),
+            &["entry 1", "claude:example", "used is required"],
+        ),
+        (
+            format!("{{ {good}, used = 120 }}"),
+            &["claude:example", "used 120 must be a number from 0 to 100"],
+        ),
+        (
+            format!("{{ {good}, used = -1 }}"),
+            &["used -1 must be a number from 0 to 100"],
+        ),
+        (
+            format!("{{ {good}, used = nan }}"),
+            &["used nan must be a number from 0 to 100"],
+        ),
+        (
+            format!(r#"{{ {good}, used = "71" }}"#),
+            &["used \"71\" must be a number from 0 to 100"],
+        ),
+        (
+            format!("{{ {good}, used = 71, ceiling = 99 }}"),
+            &["claude:example", "unknown key", "ceiling"],
+        ),
+        (
+            format!("{{ {good}, used = 71 }}, {{ {good}, used = 72 }}"),
+            &["entry 2", "named twice"],
+        ),
+        (
+            format!(r#"{{ account = "claude:unknown", used = 71, until = {until:?} }}"#),
+            &["claude:unknown", "no lane in the lane table"],
+        ),
+        (
+            format!(r#"{{ account = "claude:example", used = 71, until = {eight_days:?} }}"#),
+            &["claude:example", &eight_days, "more than seven days"],
+        ),
+        (
+            r#"{ account = "other", used = 120, until = "soon", extra = 1 }"#.to_owned(),
+            &["no lane in the lane table", "used 120", "RFC 3339", "extra"],
+        ),
+    ] {
+        // Problems in both lists are reported together.
+        rig.settings(&format!(
+            "push_through = ['codex']\ngauge_override = [{entries}]\n{base}"
+        ));
+        let api = rig
+            .basic(vec![lane_demand("build", 1), lane_demand("review", 1)])
+            .serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let stderr = text(&runner.stop()).1;
+        for detail in [
+            &[
+                "settings: settings.toml: push_through entry 1",
+                "gauge_override entry",
+            ],
+            details,
+        ]
+        .concat()
+        {
+            assert!(stderr.contains(detail), "{detail}: {stderr}");
+        }
+        assert!(start_lanes(&api).is_empty());
+        assert!(rig.gauge_calls().is_empty());
+    }
+}
+
 fn start_lanes(api: &StandIn) -> Vec<String> {
     requests(api, "/starts")
         .iter()

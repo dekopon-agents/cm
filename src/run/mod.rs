@@ -104,6 +104,11 @@ pub struct RunArgs {
     /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
     /// For claude:<profile>, set until to your RFC 3339 cutoff. Starts are allowed
     /// only before that time, even if the week resets earlier.
+    ///
+    /// To start while codexbar cannot read an account's weekly gauge, give your own reading:
+    /// gauge_override = [{ account = "claude:<profile>", used = <percent used>, until = "<RFC 3339>" }].
+    /// Set until no later than the account's next weekly reset, at most seven days away. A
+    /// real reading always wins, and an override at or over the ceiling allows no start.
     #[arg(long)]
     settings: Option<PathBuf>,
     /// A checkout of the card's repository, where the ship script reads commits. Without it
