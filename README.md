@@ -414,6 +414,7 @@ argo_apps = ["example-parent", "example"]        # the parent app, then the depl
 check_url = "https://gateway.example.net/webhooks/check"
 check_secret_file = "check-secret"
 check_text = "deploy check: answer with one word"
+store_schema = "crates/dekopon-gatewayd/store-schema"   # the default
 ```
 
 `{core}` and `{chart}` are the release's versions without their tag prefixes; `{digest}` is
@@ -450,6 +451,28 @@ Each pass makes at most one write (a dispatch, the refresh, the terminate or the
 logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,
 each write recorded before it is made, and which releases were deployed or failed: each is tried
 once. The outcome is one line in the log, posted to the release's webhook.
+
+A failed live check puts the previous release back by itself, and the owner is told after: the
+release whose pin lines the deploy's merge replaced, read from the pin file at the merge's first
+parent. The loop dispatches `open` and then `merge` of it with `rollback = true`, on the branch
+its own pins name, and runs the same live check on the rollback's merge commit. It opens nothing:
+
+- when `main` no longer holds the failed release's pin lines (the probe workflow reverted them,
+  or a person did). The live check runs on `main`'s head and the release its pins name instead.
+- when the two releases do not declare the same store schema, the text of `store_schema` in the
+  release repository at each core tag (a tag without the file, or with a blank one, declares
+  none). A release refuses a newer store at start, so a rollback would stop both. The failed
+  release stays up, and an owner card in `owner_cards` names it, the failed step and the schema
+  move. The line goes out at once; the card is filed after it, tried again each pass until it is,
+  and the next release does not wait for it.
+
+A rollback still open when `main` moves off the failed release's pin lines is left as it is, not
+updated: the live check runs on `main`'s head instead.
+
+A rollback that fails, before its merge or at its live check, is not tried again, and nothing more
+is deployed for that release. A release that was rolled back is never deployed again; the next
+release supersedes it. The one line posted names the failed release and step, the release put back,
+the rollback's live check result and both merge commits.
 
 ### Local spend
 
@@ -543,14 +566,16 @@ so you can look up its work separately.
 A card line is every work card whose id, less one trailing `-<digits>`, is the same
 (`topic`, `topic-2`, `topic-4`), with the children written under their bug cards. Before
 `cm card create` or `cm child` registers a card off the `owner` and `mac` lanes, it reads the
-line in its own epoch, every epoch with a read token, and, when the card file's folder names an
-epoch, every folder beside it that the API knows as one. An epoch that can't be read, or whose
-events were pruned, stops the registration. It counts the line's refusals since it last shipped
+line in its own epoch, every epoch with a read token, and the card file's folder and every folder
+beside it that the API knows as an epoch, whatever the card file's own folder is called. An epoch
+that can't be read, or whose events were pruned, stops the registration, a closed one beside a
+drafts folder included. A card file is read at its pin, in the epoch's folder or the new file's,
+and trusted only when its bytes hash to the registered hash. It counts the line's refusals since it last shipped
 or the owner last answered its stop card, in each epoch's own order. A refusal is a preflight's
 `fix`, forced or not, or a review that spent the round cap; asks, stalls, faults, releases and
 the merge lane's cap are not. At two, nothing is registered or pushed: cm prints the line's history,
-and files one stop card, `<line>-stopped`, on `owner` in the epoch of the newest version, alone on
-origin's main without moving the checkout. If a stop card is already waiting, cm names it and files
+and files one stop card, `<line>-stopped`, on `owner` in the epoch of the newest version, its file
+beside that version's, alone on origin's main without moving the checkout. If a stop card is already waiting, cm names it and files
 nothing; if it can't file one, it prints the card's text and why. Once the stop card ships, the
 next version registers, and the owner's answer is printed above its output.
 

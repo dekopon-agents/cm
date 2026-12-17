@@ -388,8 +388,8 @@ enum CardCommand {
     /// preflight's fix, or a review's round cap) since it last shipped or the owner answered
     /// its stop card, nothing is registered: the line's history is printed, and its stop card
     /// `<line>-stopped` is filed on owner unless one is waiting. Its own epoch, each with a
-    /// read token, and, when the file's folder names an epoch, each folder beside it that the
-    /// API knows as one is read.
+    /// read token, and the file's folder and each folder beside it that the API knows as an
+    /// epoch are read.
     ///
     /// Next, before anything is pushed or registered, it lists every live work card of the
     /// new card's repository (the `repo` of each one's file, read in this checkout at the
