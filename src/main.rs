@@ -391,13 +391,14 @@ enum CardCommand {
     /// read token, and the file's folder and each folder beside it that the API knows as an
     /// epoch are read.
     ///
-    /// Next, before anything is pushed or registered, it lists the planned cards on the
-    /// lane that the new card could be folded into: in the same repository (the `repo` of
-    /// each one's file, read in this checkout from the new file's folder at the commit its
-    /// reference pins), never submitted, not moved ahead of an older card, not a triage
-    /// child or a takeover, not waiting on a bug card, relied on by no card, and not one the
-    /// new card relies on; none for an owner-question or credential card. With any, it stops,
-    /// changing nothing, and says how to fold them, or to register this card with --alone.
+    /// Next, before anything is pushed or registered, it lists every live work card of the
+    /// new card's repository (the `repo` of each one's file, read in this checkout at the
+    /// commit its reference pins, from `<cards folder>/<its epoch>/<card>.md`) in every lane of
+    /// those epochs; none for an owner-question or credential card, and no gate or bug card.
+    /// Each planned card never submitted, off the owner and mac lanes, is to answer: folded,
+    /// named in the new card's relies_on, or given --alone. Working and submitted cards,
+    /// planned ones with a pull request in flight, and owner and mac lane cards are shown for
+    /// information. While one is unanswered it stops, changing nothing, and says the ways on.
     ///
     /// Without `--at`, from a checkout on main: a file main lacks is committed alone,
     /// pushed to main and registered at that commit; one main holds as written is
@@ -413,10 +414,12 @@ enum CardCommand {
         file: PathBuf,
         #[arg(long)]
         at: Option<String>,
-        /// Register it beside the cards it could fold into, saying why it goes alone. The why
-        /// is printed, and is the body of the commit cm makes without --at.
-        #[arg(long, value_parser = plan::why)]
-        alone: Option<String>,
+        /// `<id>="<why>"`, or `<id>,<id>="<why>"`: register it beside these cards to answer,
+        /// saying why it goes alone. An id is `<card>`, or `<epoch>:<card>` for a card of
+        /// another epoch. Each answer is printed, and is in the body of the commit cm makes
+        /// without --at.
+        #[arg(long, value_parser = plan::alone)]
+        alone: Vec<plan::Alone>,
     },
     /// Move a planned card to another lane, or swap it with a card on its belt (plan, read).
     Edit {
@@ -685,7 +688,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             alone,
         }) => {
             let card = stem(&file, card)?;
-            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), alone).await
+            plan::create_card(&ctx, card, &lane, &file, at.as_deref(), &alone).await
         }
         Command::Card(CardCommand::Edit { card, lane, swap }) => {
             plan::edit(&ctx, &card, lane, swap).await

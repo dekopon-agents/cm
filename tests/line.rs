@@ -393,8 +393,8 @@ impl Rig {
         }
     }
 
-    fn with(&self, change: impl FnOnce(&mut World)) {
-        change(&mut self.world.lock().unwrap());
+    fn with<T>(&self, change: impl FnOnce(&mut World) -> T) -> T {
+        change(&mut self.world.lock().unwrap())
     }
 
     fn origin_main(&self) -> String {
@@ -453,9 +453,32 @@ impl Rig {
         self.create_in("demo", id, &self.tokens, &[])
     }
 
-    /// As `create`, past the neighbour check: the line's planned versions are neighbours.
+    /// As `create`, past the neighbour check: each planned work card off the people's lanes,
+    /// the line's versions among them, is a card to answer, its file at no pinned commit.
     fn register(&self, id: &str) -> Output {
-        self.create_in("demo", id, &self.tokens, &["--alone", "a new version"])
+        let given = self.alone(id);
+        let more: Vec<&str> = given.iter().flat_map(|g| ["--alone", g.as_str()]).collect();
+        self.create_in("demo", id, &self.tokens, &more)
+    }
+
+    /// The `--alone` that answers each card the neighbour check of `demo`'s `id` asks about,
+    /// if any.
+    fn alone(&self, id: &str) -> Option<String> {
+        let answer: Vec<String> = self.with(|w| {
+            w.epochs
+                .iter()
+                .flat_map(|(epoch, e)| e.cards.values().map(move |c| (epoch, c)))
+                .filter(|(epoch, c)| {
+                    c.why.is_none()
+                        && c.subject.is_none()
+                        && c.state == "planned"
+                        && !matches!(c.lane.as_str(), "owner" | "mac")
+                        && !(epoch.as_str() == "demo" && c.id.eq_ignore_ascii_case(id))
+                })
+                .map(|(epoch, c)| format!("{epoch}:{}", c.id))
+                .collect()
+        });
+        (!answer.is_empty()).then(|| format!("{}=a new version", answer.join(",")))
     }
 
     /// The cards the stand-in was asked to create, as `<epoch>/<card> on <lane>`.
@@ -734,6 +757,9 @@ fn a_card_on_a_persons_lane_is_not_a_version_and_is_not_checked() {
         "owner",
         "--file",
         file.to_str().unwrap(),
+        // The neighbour check reads every lane: x-2 is a card to answer.
+        "--alone",
+        "x-2=not a version",
     ];
     let out = rig.run(&rig.tokens, &args);
     assert!(out.status.success(), "{:?}", text(&out));
@@ -1129,7 +1155,9 @@ fn a_flat_card_file_finds_the_line_and_its_stop_card_in_the_epochs_folder_under_
     assert_eq!(rig.created(), ["demo/x-stopped on owner"]);
     // Answered, the flat file registers and the answer is printed.
     rig.with(|w| w.answer("demo", "x-stopped", "try once more"));
-    let out = flat(&["--alone", "a new version"]);
+    let given = rig.alone("x-3");
+    let more: Vec<&str> = given.iter().flat_map(|g| ["--alone", g.as_str()]).collect();
+    let out = flat(&more);
     let (_, stderr) = text(&out);
     assert!(out.status.success(), "{stderr}");
     assert!(

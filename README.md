@@ -585,6 +585,25 @@ it, is working, submitted, or planned with an earlier submission; a bug, which c
 claims on its card and the card's gates, when either is working. The refusal prints the
 `cm force` command that ends it.
 
+### The cards beside a new card
+
+Before `cm card create` pushes or registers anything, it lists every live work card of the new
+card's repository, in every lane of every epoch the line check above reads. An epoch whose
+board can't be read stops the registration. Each card's repository is the `repo` of its file,
+read at the commit its reference pins from `<cards folder>/<its epoch>/<card>.md`; a file that
+can't be read lists the card as "repository unknown". Gate and bug cards are not listed, and an
+`owner-question` or `credential` card is not checked.
+
+A planned card that was never submitted, off the `owner` and `mac` lanes, is one to answer,
+marked with the facts that usually decide it (another epoch or lane, waits on a bug card, moved
+ahead, a triage child, a takeover, relied on by other cards). Fold it, name it in the new card's
+`relies_on`, or answer it with `--alone <id>="<why>"` (`--alone <id>,<id>="<why>"` for several,
+`<epoch>:<card>` for a card of another epoch). Working and submitted cards, planned cards with a
+pull request in flight, and `owner` and `mac` lane cards are shown and need no answer. While one
+card to answer is unanswered, or an `--alone` names none of them, nothing is registered. A
+registration that goes ahead prints both groups in full first, and the commit cm makes lists
+each answer and the ids of the cards shown.
+
 ### Traces
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to turn on OTLP

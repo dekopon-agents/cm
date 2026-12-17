@@ -45,7 +45,7 @@ pub async fn check(new: New<'_>) -> Result<(), Error> {
         return Ok(());
     }
     let mut checkout = Checkout::of(new.file)?;
-    let epochs = read(&checkout, new.epoch).await?;
+    let epochs = read(&checkout, new.epoch, Purpose::Line).await?;
     let line = Line::find(&epochs, new.card.as_str(), new.under);
     let versions = line.versions(new.epoch, &epochs).await?;
     let stops = line.stops(new.epoch, &epochs, &mut checkout).await?;
@@ -180,23 +180,45 @@ impl Mark {
     }
 }
 
+/// What the epochs are read for: a line's refusals need each epoch's events and board; the
+/// neighbour check, its board alone.
+#[derive(Clone, Copy)]
+enum Purpose {
+    Line,
+    Neighbours,
+}
+
+/// Every epoch the line check reads, each epoch's name and board, for the neighbour check of
+/// `cm card create`: an epoch that can't be read stops it, named.
+pub(crate) async fn boards(file: &Path, epoch: &Id) -> Result<Vec<(Id, Board)>, Error> {
+    let checkout = Checkout::of(file)?;
+    let epochs = read(&checkout, epoch, Purpose::Neighbours).await?;
+    Ok(epochs.into_iter().map(|e| (e.name, e.board)).collect())
+}
+
 /// Every epoch cm reads for a line: the command's, each with a read token in the token
 /// folder, and the new card's folder and each folder beside it, whatever the new card's own
 /// folder is called. One read token reads them all. A folder or token folder the API knows
-/// no epoch by is not one; any other epoch that can't be read, or whose events were pruned,
+/// no epoch by is not one; any other epoch that can't be read, or, for a line, whose events were pruned,
 /// stops the registration. A file at the checkout's root has no folder, and nothing beside.
-async fn read(checkout: &Checkout, epoch: &Id) -> Result<Vec<Epoch>, Error> {
+async fn read(checkout: &Checkout, epoch: &Id, purpose: Purpose) -> Result<Vec<Epoch>, Error> {
     let client = with(epoch, "read")?;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut epochs = Vec::new();
     seen.insert(epoch.as_str().to_ascii_lowercase());
-    match one(&client, epoch).await? {
+    match one(&client, epoch, purpose).await? {
         Some(own) => epochs.push(own),
-        None => return Err(unread(epoch, Error::Input("no such epoch".to_owned()))),
+        None => {
+            return Err(unread(
+                epoch,
+                purpose,
+                Error::Input("no such epoch".to_owned()),
+            ));
+        }
     }
     for name in tokens::readable()? {
         if seen.insert(name.as_str().to_ascii_lowercase()) {
-            take(one(&client, &name).await?, &mut epochs);
+            take(one(&client, &name, purpose).await?, &mut epochs);
         }
     }
     if checkout.folder.as_os_str().is_empty() {
@@ -204,7 +226,7 @@ async fn read(checkout: &Checkout, epoch: &Id) -> Result<Vec<Epoch>, Error> {
     }
     for name in beside(&checkout.root.join(&checkout.cards))? {
         if seen.insert(name.as_str().to_ascii_lowercase()) {
-            take(one(&client, &name).await?, &mut epochs);
+            take(one(&client, &name, purpose).await?, &mut epochs);
         }
     }
     Ok(epochs)
@@ -215,32 +237,44 @@ fn take(read: Option<Epoch>, epochs: &mut Vec<Epoch>) {
     epochs.extend(read);
 }
 
-/// One epoch's events and board, read; `None` when the API knows no such epoch: a folder
-/// that names none, or a token folder left over.
-async fn one(client: &api::Client, name: &Id) -> Result<Option<Epoch>, Error> {
-    let events = match call!(client, list_events, name.as_str(), None, None) {
-        Ok(events) => events,
-        Err(error) if no_such_epoch(&error) => return Ok(None),
-        Err(error) => return Err(unread(name, error)),
+/// One epoch's board, and for a line its events, read; `None` when the API knows no such
+/// epoch: a folder that names none, or a token folder left over.
+async fn one(client: &api::Client, name: &Id, purpose: Purpose) -> Result<Option<Epoch>, Error> {
+    let events = match purpose {
+        Purpose::Neighbours => Vec::new(),
+        Purpose::Line => match call!(client, list_events, name.as_str(), None, None) {
+            Ok(events) => events.entries,
+            Err(error) if no_such_epoch(&error) => return Ok(None),
+            Err(error) => return Err(unread(name, purpose, error)),
+        },
     };
-    if events.entries.iter().any(|e| e.verb == VerbWord::Prune) {
+    if events.iter().any(|e| e.verb == VerbWord::Prune) {
         return Err(unread(
             name,
+            purpose,
             Error::Input("its events were pruned".to_owned()),
         ));
     }
-    let board = call!(client, get_board, name.as_str(), None).map_err(|e| unread(name, e))?;
+    let board = match call!(client, get_board, name.as_str(), None) {
+        Ok(board) => board,
+        Err(error) if matches!(purpose, Purpose::Neighbours) && no_such_epoch(&error) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(unread(name, purpose, error)),
+    };
     Ok(Some(Epoch {
         name: name.clone(),
-        events: events.entries,
+        events,
         board,
     }))
 }
 
-fn unread(name: &Id, why: Error) -> Error {
-    Error::Input(format!(
-        "epoch {name} can't be read, so this card line's refusals can't be counted: {why}"
-    ))
+fn unread(name: &Id, purpose: Purpose, why: Error) -> Error {
+    let lost = match purpose {
+        Purpose::Line => "this card line's refusals can't be counted",
+        Purpose::Neighbours => "the live cards beside the new one can't be listed",
+    };
+    Error::Input(format!("epoch {name} can't be read, so {lost}: {why}"))
 }
 
 /// Whether the API answered that it knows no such epoch.
@@ -248,7 +282,7 @@ fn no_such_epoch(error: &Error) -> bool {
     matches!(error, Error::Refused(Problem::Plain(p)) if p.code == ProblemPlainCode::NoSuchEpoch)
 }
 
-/// Each folder in `cards` whose name can name an epoch.
+/// Each folder in `cards` whose name can name an epoch, in order.
 fn beside(cards: &Path) -> Result<Vec<Id>, Error> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(cards).map_err(|e| Error::io(cards, e))? {
@@ -258,6 +292,7 @@ fn beside(cards: &Path) -> Result<Vec<Id>, Error> {
             names.push(name);
         }
     }
+    names.sort_by(|a: &Id, b: &Id| a.as_str().cmp(b.as_str()));
     Ok(names)
 }
 
@@ -559,7 +594,7 @@ fn judged(row: &Logged) -> Option<(&str, Option<VerdictWord>, String)> {
 }
 
 /// Whether a person works the lane.
-fn person(lane: &str) -> bool {
+pub(crate) fn person(lane: &str) -> bool {
     PEOPLE.iter().any(|p| same(p, lane))
 }
 
