@@ -80,13 +80,10 @@ pub enum Error {
         path: PathBuf,
         why: std::io::Error,
     },
-    /// `card create` found planned cards beside the new one that it could fold into, and
-    /// was not told to register it alone: nothing was pushed or registered.
-    Neighbours {
-        card: Id,
-        lane: Id,
-        beside: Vec<crate::plan::Neighbour>,
-    },
+    /// `card create` found a planned card of the new card's repository beside it that is
+    /// unanswered, or an `--alone` that names no card to answer: nothing was pushed or
+    /// registered.
+    Neighbours(Box<crate::plan::Check>),
     /// `card first` was given a card that is not a waiting work card.
     Unmovable {
         card: String,
@@ -210,7 +207,7 @@ impl Error {
             | Self::SecretExists(_)
             | Self::SecretNotKept { .. }
             | Self::SecretNotDeleted { .. }
-            | Self::Neighbours { .. }
+            | Self::Neighbours(_)
             | Self::Unmovable { .. }
             | Self::MissingEpoch
             | Self::EpochEnvironment(_)
@@ -309,19 +306,7 @@ impl fmt::Display for Error {
                 "connector {connector} is revoked, and its secret file {} was not deleted: {why}",
                 path.display()
             ),
-            Self::Neighbours { card, lane, beside } => {
-                writeln!(
-                    f,
-                    "{card} was not registered, and nothing was pushed: these planned cards on {lane}, in the same repository, could take it"
-                )?;
-                for neighbour in beside {
-                    writeln!(f, "  {neighbour}")?;
-                }
-                write!(
-                    f,
-                    "Two ways on:\n  1. Fold: write one file that declares the parts, its body opening with `A declared combo of <N> parts.`, each part with its own outcome and acceptance; cancel each folded card with `cm card cancel --card <id> --dependents keep --reason \"folded into <new id>\"`; register the combo.\n  2. Register this card alone: run the same command with --alone \"<why>\"."
-                )
-            }
+            Self::Neighbours(check) => write!(f, "{check}"),
             Self::Unmovable { card, why } => match why {
                 Unmovable::MadeByCm(kind) => write!(
                     f,

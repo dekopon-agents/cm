@@ -5,7 +5,7 @@ mod first;
 mod neighbours;
 pub use first::first;
 pub(crate) use neighbours::Header;
-pub use neighbours::Neighbour;
+pub use neighbours::{Alone, Check, alone};
 
 use std::path::Path;
 
@@ -135,16 +135,16 @@ pub async fn register_idea(ctx: &Ctx, idea: Id, file: &Path, at: &str) -> Result
     ctx.answer(&call!(plan, register_idea, idea.as_str(), &body)?)
 }
 
-/// A card's registration: first the cards beside it it could fold into, and with any, a
-/// stop unless `alone` says why it goes alone; then its file pushed, or read at `at`; then
-/// the card created.
+/// A card's registration: first the live cards of its repository beside it, and a stop
+/// while a planned one is unanswered, by its `relies_on` or by `alone`; then its file pushed,
+/// or read at `at`; then the card created.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
     lane: &Id,
     file: &Path,
     at: Option<&str>,
-    alone: Option<String>,
+    alone: &[Alone],
 ) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     // The line first, before the neighbours: a line refused twice registers nothing, and its
@@ -178,24 +178,22 @@ pub async fn create_card(
             draft.text(),
         ),
     };
-    let beside = neighbours::neighbours(epoch, &read, &card, lane, &root, &path, text).await?;
-    let note = match (beside.is_empty(), alone) {
-        (true, _) => None,
-        (false, None) => {
-            return Err(Error::Neighbours {
-                card,
-                lane: lane.clone(),
-                beside,
-            });
-        }
-        (false, Some(why)) => {
-            let cards: Vec<&str> = beside.iter().map(|n| n.card.as_str()).collect();
-            Some(format!(
-                "Registered alone beside {}:\n{why}",
-                cards.join(", ")
-            ))
-        }
-    };
+    let beside = neighbours::check(
+        epoch,
+        &read,
+        card.clone(),
+        lane,
+        file,
+        &root,
+        &path,
+        text,
+        alone,
+    )
+    .await?;
+    if beside.stops() {
+        return Err(Error::Neighbours(Box::new(beside)));
+    }
+    let note = beside.note();
     let file = match source {
         Source::Registered(body) => body,
         Source::Draft(draft) => git::publish(&draft, note.as_deref())?,
@@ -221,14 +219,6 @@ pub async fn create_card(
 enum Source {
     Registered(types::FileBody),
     Draft(git::Draft),
-}
-
-/// `--alone`'s why: refused when blank.
-pub fn why(text: &str) -> Result<String, String> {
-    match text.trim().is_empty() {
-        true => Err("say why the card goes alone".to_owned()),
-        false => Ok(text.to_owned()),
-    }
 }
 
 pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error> {
