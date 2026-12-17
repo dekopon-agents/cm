@@ -600,8 +600,9 @@ ahead, a triage child, a takeover, relied on by other cards). Fold it, name it i
 `relies_on`, or answer it with `--alone <id>="<why>"` (`--alone <id>,<id>="<why>"` for several,
 `<epoch>:<card>` for a card of another epoch). Working and submitted cards, planned cards with a
 pull request in flight, and `owner` and `mac` lane cards are shown and need no answer. While one
-card to answer is unanswered, or an `--alone` names none of them, nothing is registered. The
-commit cm makes lists each answer and the ids of the cards shown.
+card to answer is unanswered, or an `--alone` names none of them, nothing is registered. A
+registration that goes ahead prints both groups in full first, and the commit cm makes lists
+each answer and the ids of the cards shown.
 
 ### Traces
 

@@ -229,14 +229,17 @@ struct Live<'a> {
     at: Result<i64, Unread>,
     /// Its file at that commit.
     file: Result<Header, Unread>,
-    /// The work cards of its epoch that wait on it.
-    waiters: Vec<String>,
 }
 
-/// Whether a board line is a gate or bug card, made on a subject: it is never listed, and its
-/// subject is listed with what it waits on.
+/// Whether a board line is a gate or bug card, made on a subject (the board gives each one's
+/// card or lane): it is never listed, and its subject is listed with what it waits on.
 fn made(line: &types::CardLine) -> bool {
-    line.subject.is_some() || line.subject_lane.is_some() || bug_subject(&line.card).is_some()
+    line.subject.is_some() || line.subject_lane.is_some()
+}
+
+/// Whether a board line is a bug card: a lane's, or one made on a card and named for it.
+fn bug(line: &types::CardLine) -> bool {
+    line.subject_lane.is_some() || (line.subject.is_some() && bug_subject(&line.card).is_some())
 }
 
 /// The live cards beside `card`, a card to be registered on `lane` from `text`, the file at
@@ -288,15 +291,11 @@ pub async fn check(
         .and_then(Path::to_str)
         .unwrap_or("");
     let mut live = Vec::new();
+    // The bug cards of every board, by epoch and card.
+    let mut bugs = HashSet::new();
     for (at, board) in &boards {
-        let mut waiters: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for line in board.cards.iter().filter(|line| !made(line)) {
-            for wait in &line.waits_on {
-                waiters
-                    .entry(wait.card.to_ascii_lowercase())
-                    .or_default()
-                    .push(line.card.clone());
-            }
+        for line in board.cards.iter().filter(|line| bug(line)) {
+            bugs.insert(key(at.as_str(), &line.card));
         }
         for line in board.cards.iter().filter(|line| {
             matches!(
@@ -324,12 +323,28 @@ pub async fn check(
                 line,
                 at: committed,
                 file: header,
-                waiters: waiters
-                    .get(&line.card.to_ascii_lowercase())
-                    .cloned()
-                    .unwrap_or_default(),
                 view,
             });
+        }
+    }
+    // The live work cards that rely on each card, by the epoch and card each one's pins name:
+    // a card of one id in two epochs is two cards.
+    let mut waiters: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for this in &live {
+        let types::RoleView::WorkView(work) = &this.view.detail.role else {
+            continue;
+        };
+        for pin in &work.relies_on {
+            if let Some((on_epoch, on_card)) = card_pin(&pin.reference) {
+                let name = match id::same(this.epoch.as_str(), epoch.as_str()) {
+                    true => this.line.card.clone(),
+                    false => format!("{}:{}", this.epoch, this.line.card),
+                };
+                waiters
+                    .entry(key(on_epoch, on_card))
+                    .or_default()
+                    .push(name);
+            }
         }
     }
     let planned = |this: &Live| this.view.line.state == StateWord::Planned;
@@ -369,7 +384,7 @@ pub async fn check(
             if line
                 .waits_on
                 .iter()
-                .any(|w| w.card.to_ascii_lowercase().contains("~bug~"))
+                .any(|w| bugs.contains(&key(this.epoch.as_str(), &w.card)))
             {
                 marks.push(Mark::Sits);
             }
@@ -382,8 +397,8 @@ pub async fn check(
             if matches!(&this.file, Ok(header) if header.adopt.is_some()) {
                 marks.push(Mark::Takeover);
             }
-            if !this.waiters.is_empty() {
-                marks.push(Mark::ReliedOnBy(this.waiters.clone()));
+            if let Some(by) = waiters.get(&key(this.epoch.as_str(), &line.card)) {
+                marks.push(Mark::ReliedOnBy(by.clone()));
             }
             Some(Kind::ToAnswer(marks))
         })
@@ -417,18 +432,13 @@ pub async fn check(
         .relies_on
         .iter()
         .map(|entry| relied_on(entry, epoch))
-        .map(|(epoch, card)| (epoch.to_ascii_lowercase(), card.to_ascii_lowercase()))
+        .map(|(epoch, card)| key(epoch, card))
         .collect();
     let answers = to_answer
         .into_iter()
         .map(|n| {
-            let at = n
-                .epoch
-                .as_ref()
-                .unwrap_or(epoch)
-                .as_str()
-                .to_ascii_lowercase();
-            let by_header = relied.contains(&(at, n.card.to_ascii_lowercase()));
+            let at = n.epoch.as_ref().unwrap_or(epoch);
+            let by_header = relied.contains(&key(at.as_str(), &n.card));
             let answer = by_header.then_some(Answer::ReliedOn);
             (n, answer)
         })
@@ -443,6 +453,8 @@ pub enum Answer {
     ReliedOn,
     /// `--alone` gave why the new card goes alone beside it.
     Alone(String),
+    /// Relied on, and `--alone` gave a why as well.
+    ReliedOnAlone(String),
 }
 
 impl fmt::Display for Answer {
@@ -450,6 +462,7 @@ impl fmt::Display for Answer {
         match self {
             Self::ReliedOn => f.write_str("relied on"),
             Self::Alone(why) => write!(f, "alone: {why}"),
+            Self::ReliedOnAlone(why) => write!(f, "relied on; alone: {why}"),
         }
     }
 }
@@ -535,10 +548,16 @@ impl Check {
                     }
                 };
                 let answer = &mut to_answer[index].1;
-                *answer = Some(Answer::Alone(match answer.take() {
-                    Some(Answer::Alone(earlier)) => format!("{earlier}; {}", given.why),
-                    Some(Answer::ReliedOn) | None => given.why.clone(),
-                }));
+                *answer = Some(match answer.take() {
+                    Some(Answer::Alone(earlier)) => {
+                        Answer::Alone(format!("{earlier}; {}", given.why))
+                    }
+                    Some(Answer::ReliedOnAlone(earlier)) => {
+                        Answer::ReliedOnAlone(format!("{earlier}; {}", given.why))
+                    }
+                    Some(Answer::ReliedOn) => Answer::ReliedOnAlone(given.why.clone()),
+                    None => Answer::Alone(given.why.clone()),
+                });
             }
         }
         Self {
@@ -587,6 +606,45 @@ impl Check {
         }
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
+
+    /// What a registration that goes ahead says before it pushes or registers anything: both
+    /// groups in full, as a stop lists them; none when nothing is beside the new card.
+    pub fn listing(&self) -> Option<String> {
+        if self.to_answer.is_empty() && self.shown.is_empty() {
+            return None;
+        }
+        let listing = format!(
+            "{} goes ahead beside these live cards of its repository:\n{}",
+            self.card,
+            Groups(self)
+        );
+        Some(listing.trim_end().to_owned())
+    }
+}
+
+/// Both groups of a check: each card to answer with its marks and answer, then each card shown.
+struct Groups<'a>(&'a Check);
+
+impl fmt::Display for Groups<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(check) = self;
+        if !check.to_answer.is_empty() {
+            writeln!(f, "To answer, planned and never submitted:")?;
+            for (neighbour, answer) in &check.to_answer {
+                match answer {
+                    Some(answer) => writeln!(f, "  {neighbour}\n    answered: {answer}")?,
+                    None => writeln!(f, "  {neighbour}")?,
+                }
+            }
+        }
+        if !check.shown.is_empty() {
+            writeln!(f, "For information, nothing to answer:")?;
+            for neighbour in &check.shown {
+                writeln!(f, "  {neighbour}")?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Display for Check {
@@ -596,21 +654,7 @@ impl fmt::Display for Check {
             "{} was not registered, and nothing was pushed: these live cards of its repository are beside it",
             self.card
         )?;
-        if !self.to_answer.is_empty() {
-            writeln!(f, "To answer, planned and never submitted:")?;
-            for (neighbour, answer) in &self.to_answer {
-                match answer {
-                    Some(answer) => writeln!(f, "  {neighbour}\n    answered: {answer}")?,
-                    None => writeln!(f, "  {neighbour}")?,
-                }
-            }
-        }
-        if !self.shown.is_empty() {
-            writeln!(f, "For information, nothing to answer:")?;
-            for neighbour in &self.shown {
-                writeln!(f, "  {neighbour}")?;
-            }
-        }
+        write!(f, "{}", Groups(self))?;
         for misnamed in &self.misnamed {
             writeln!(f, "{misnamed}")?;
         }
@@ -620,7 +664,22 @@ impl fmt::Display for Check {
         }
         write!(
             f,
-            "Two ways on, for each card to answer:\n  1. Fold: write one file that declares the parts, its body opening with `A declared combo of <N> parts.`, each part with its own outcome and acceptance; cancel each folded card with `cm card cancel --card <id> --dependents keep --reason \"folded into <new id>\"`; register the combo.\n  2. Register this card beside it: run the same command with --alone <id>=\"<why>\" for each, or --alone <id>,<id>=\"<why>\" for several with one reason. A card the new card names in relies_on needs none."
+            "Two ways on, for each card to answer:\n  1. Fold: write one file that declares the parts, its body opening with `A declared combo of <N> parts.`, each part with its own outcome and acceptance; cancel each folded card with `cm card cancel --card <id> --dependents keep --reason \"folded into <new id>\"`; register the combo."
+        )?;
+        // A card of another epoch is cancelled in its epoch, by its bare id.
+        for (n, _) in self.to_answer.iter().filter(|(_, a)| a.is_none()) {
+            if let Some(at) = &n.epoch {
+                write!(
+                    f,
+                    "\n     {}: `cm --epoch {at} card cancel --card {} --dependents keep --reason \"folded into <new id>\"`",
+                    n.name(),
+                    n.card
+                )?;
+            }
+        }
+        write!(
+            f,
+            "\n  2. Register this card beside it: run the same command with --alone <id>=\"<why>\" for each, or --alone <id>,<id>=\"<why>\" for several with one reason. A card the new card names in relies_on needs none."
         )
     }
 }
@@ -717,17 +776,28 @@ fn pinned(
 /// with or without its commit; or `card/<card>` or the card's id alone, in the new card's
 /// `epoch`.
 fn relied_on<'a>(entry: &'a str, epoch: &'a Id) -> (&'a str, &'a str) {
-    let (in_epoch, card) = match entry
-        .strip_prefix("cmrn:")
-        .and_then(|rest| rest.split_once(":card/"))
-    {
-        Some((in_epoch, card)) => (in_epoch, card),
-        None => (epoch.as_str(), entry.strip_prefix("card/").unwrap_or(entry)),
-    };
-    (
+    card_pin(entry).unwrap_or_else(|| {
+        let card = entry.strip_prefix("card/").unwrap_or(entry);
+        (
+            epoch.as_str(),
+            card.split_once('@').map_or(card, |(card, _)| card),
+        )
+    })
+}
+
+/// The epoch and card a reference names, `cmrn:<epoch>:card/<card>`, with or without its
+/// `@<commit>`; none when it names no card.
+fn card_pin(reference: &str) -> Option<(&str, &str)> {
+    let (in_epoch, card) = reference.strip_prefix("cmrn:")?.split_once(":card/")?;
+    Some((
         in_epoch,
         card.split_once('@').map_or(card, |(card, _)| card),
-    )
+    ))
+}
+
+/// A card's epoch and id, compared without regard to ASCII case.
+fn key(epoch: &str, card: &str) -> (String, String) {
+    (epoch.to_ascii_lowercase(), card.to_ascii_lowercase())
 }
 
 #[cfg(test)]

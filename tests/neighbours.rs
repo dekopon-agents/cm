@@ -27,6 +27,8 @@ struct Card {
     /// A gate or bug card's subject, as the board shows it.
     subject: Option<&'static str>,
     waits_on: Vec<(&'static str, &'static str)>,
+    /// The epoch and card of each card its view says it relies on.
+    relies_on: Vec<(&'static str, &'static str)>,
     /// The commit its file reference pins; none for a gate or bug card.
     commit: Option<String>,
     /// Claimed since the board was read: its view says working.
@@ -45,14 +47,17 @@ fn card(id: &'static str, commit: &str, position: u64) -> Card {
         parent: None,
         subject: None,
         waits_on: Vec::new(),
+        relies_on: Vec::new(),
         commit: Some(commit.to_owned()),
         claimed: false,
     }
 }
 
+/// A card with no file: a bug card, its subject on the board when its id is `<card>~bug~N`.
 fn bug(id: &'static str, position: u64) -> Card {
     Card {
         commit: None,
+        subject: id.rsplit_once("~bug~").map(|(subject, _)| subject),
         ..card(id, "", position)
     }
 }
@@ -79,7 +84,9 @@ fn view(c: &Card) -> Value {
         None => (json!({"kind": "bug", "why": "hand"}), "bug"),
         Some(commit) => (
             json!({"kind": "work", "file": {"reference": format!("cmrn:{}:card/{}@{commit}", c.epoch, c.id), "hash": "00"},
-                "pin": 1, "moves": 0, "commits": [commit], "relies_on": []}),
+                "pin": 1, "moves": 0, "commits": [commit],
+                "relies_on": c.relies_on.iter().map(|(epoch, card)| json!({
+                    "reference": format!("cmrn:{epoch}:card/{card}@{commit}"), "hash": "00"})).collect::<Vec<Value>>()}),
             "work",
         ),
     };
@@ -482,6 +489,7 @@ fn every_kind(rig: &Rig) -> (Vec<Card>, Vec<(&'static str, &'static str)>) {
     );
     waiter.lane = "lane-b";
     waiter.waits_on = vec![("relied", "lane-a")];
+    waiter.relies_on = vec![("demo", "relied")];
     let cards = vec![
         lane, far, sits, sits_bug, child, takeover, behind, ahead, relied, waiter,
     ];
@@ -872,4 +880,172 @@ fn an_epoch_whose_board_cannot_be_read_stops_the_registration_and_is_named() {
     std::fs::create_dir_all(rig.work.join("cards/ghost")).unwrap();
     let out = rig.create_on("owner", &api, &[]);
     assert!(out.status.success(), "{:?}", text(&out));
+}
+
+/// A registration that goes ahead lists both groups in full on stderr before it pushes, from
+/// the checkout and from a commit main holds: the marks, states and unread files the commit
+/// body leaves out.
+#[test]
+fn a_registration_that_goes_ahead_lists_both_groups_in_full() {
+    let rig = Rig::new();
+    let start = rig.origin_main();
+    // Its file is not at its pin.
+    let mut busy = card("busy", &start, 1);
+    busy.state = "working";
+    let question = file("Question", "o/r", "").replace("\"change\"", "\"owner-question\"");
+    let mut asked = card("asked", &rig.add("asked", &question, 1_000), 2);
+    asked.lane = "owner";
+    asked.waits_on = vec![("asked~bug~1", "owner")];
+    let mut beside = card(
+        "beside",
+        &rig.add("beside", &file("B", "o/r", ""), 1_000),
+        3,
+    );
+    beside.lane = "lane-b";
+    beside.waits_on = vec![("beside~bug~1", "lane-b")];
+    let cards = vec![
+        busy,
+        asked,
+        bug("asked~bug~1", 4),
+        beside,
+        bug("beside~bug~1", 5),
+    ];
+    rig.write_new(&file("The new card", "o/r", ""));
+    sh(&rig.work, &["add", "cards/demo/new.md"]);
+    let at = commit(&rig.work, &[], "the new card");
+    for more in [&[][..], &["--at", at.as_str()][..]] {
+        let api = api(cards.clone());
+        let mut args = vec!["--alone", "beside=apart"];
+        args.extend_from_slice(more);
+        let out = rig.create(&api, &args);
+        let (_, err) = text(&out);
+        assert!(out.status.success(), "{more:?}: {err}");
+        assert_eq!(creations(&api).len(), 1);
+        let listed = "new goes ahead beside these live cards of its repository:\nTo answer, planned and never submitted:\n  beside (on lane lane-b; waits on a bug card (it sits)): B; waits on beside~bug~1\n    answered: alone: apart\nFor information, nothing to answer:\n  busy (working, on lane lane-a): repository unknown";
+        assert!(err.contains(listed), "{more:?}: {err}");
+        assert!(
+            err.contains("  asked (planned, on lane owner): Question; waits on asked~bug~1"),
+            "{more:?}: {err}"
+        );
+    }
+}
+
+/// `relied on by` follows each waiter's own pins: with a card of one id in two epochs, it marks
+/// the one the waiter relies on, and names a waiter of another epoch with its epoch.
+#[test]
+fn relied_on_by_marks_the_card_the_waiter_pins() {
+    let rig = Rig::new();
+    let here = card("x", &rig.add("x", &file("X here", "o/r", ""), 1_000), 1);
+    let mut there = card(
+        "x",
+        &rig.add_in("prior", "x", &file("X there", "o/r", ""), 1_000),
+        1,
+    );
+    there.epoch = "prior";
+    // In this epoch, waiting on `x` by its bare id, but pinned to the other epoch's.
+    let mut waiter = card(
+        "waiter",
+        &rig.add("waiter", &file("Waiter", "o/other", ""), 1_000),
+        2,
+    );
+    waiter.waits_on = vec![("x", "lane-a")];
+    waiter.relies_on = vec![("prior", "x")];
+    // In the other epoch, pinned to this epoch's.
+    let mut far = card(
+        "far",
+        &rig.add_in("prior", "far", &file("Far", "o/other", ""), 1_000),
+        2,
+    );
+    far.epoch = "prior";
+    far.relies_on = vec![("demo", "x")];
+    let before = rig.origin_main();
+    rig.write_new(&file("The new card", "o/r", ""));
+    let api = api(vec![here, there, waiter, far]);
+    let out = rig.create(&api, &[]);
+    let err = refused(&rig, &api, &before, &out);
+    assert!(
+        err.contains("\n  x (relied on by prior:far): X here\n"),
+        "{err}"
+    );
+    assert!(
+        err.contains("\n  prior:x (in epoch prior; relied on by waiter): X there\n"),
+        "{err}"
+    );
+}
+
+/// A bug card is one the board gives a subject: a work card whose id has `~bug~` in it is
+/// listed, and waiting on one does not make a card sit.
+#[test]
+fn a_work_card_named_like_a_bug_card_is_listed_and_does_not_sit() {
+    let rig = Rig::new();
+    let named = card(
+        "x~bug~1",
+        &rig.add("x~bug~1", &file("Named", "o/r", ""), 1_000),
+        1,
+    );
+    let report = card(
+        "fix~bug~report",
+        &rig.add("fix~bug~report", &file("Report", "o/other", ""), 1_000),
+        2,
+    );
+    let mut waits = card(
+        "waits",
+        &rig.add("waits", &file("Waits", "o/r", ""), 1_000),
+        3,
+    );
+    waits.waits_on = vec![("fix~bug~report", "lane-a")];
+    let before = rig.origin_main();
+    rig.write_new(&file("The new card", "o/r", ""));
+    let api = api(vec![named, report, waits]);
+    let out = rig.create(&api, &[]);
+    let err = refused(&rig, &api, &before, &out);
+    assert!(err.contains("\n  x~bug~1: Named\n"), "{err}");
+    assert!(
+        err.contains("\n  waits: Waits; waits on fix~bug~report\n"),
+        "{err}"
+    );
+    assert!(err.contains("Unanswered: x~bug~1, waits\n"), "{err}");
+}
+
+/// An `--alone` on a card the header relies on keeps both answers.
+#[test]
+fn an_alone_on_a_relied_on_card_keeps_relied_on() {
+    let rig = Rig::new();
+    let x = card("x", &rig.add("x", &file("X", "o/r", ""), 1_000), 1);
+    rig.write_new(&file("The new card", "o/r", "relies_on = [\"x\"]\n"));
+    let api = api(vec![x]);
+    let out = rig.create(&api, &["--alone", "x=independent"]);
+    let (_, err) = text(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("answered: relied on; alone: independent"),
+        "{err}"
+    );
+    assert_eq!(
+        message(&rig.origin(), "main"),
+        "Add cards/demo/new.md\n\nRegistered beside these planned cards:\nx: relied on; alone: independent"
+    );
+}
+
+/// The fold's cancel for a card of another epoch names that epoch, and the card by its bare id.
+#[test]
+fn the_fold_for_a_card_of_another_epoch_cancels_it_in_its_epoch() {
+    let rig = Rig::new();
+    let mut far = card(
+        "far",
+        &rig.add_in("prior", "far", &file("Far", "o/r", ""), 1_000),
+        1,
+    );
+    far.epoch = "prior";
+    let before = rig.origin_main();
+    rig.write_new(&file("The new card", "o/r", ""));
+    let api = api(vec![far]);
+    let out = rig.create(&api, &[]);
+    let err = refused(&rig, &api, &before, &out);
+    assert!(
+        err.contains(
+            "prior:far: `cm --epoch prior card cancel --card far --dependents keep --reason \"folded into <new id>\"`"
+        ),
+        "{err}"
+    );
 }

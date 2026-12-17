@@ -193,6 +193,10 @@ pub async fn create_card(
     if beside.stops() {
         return Err(Error::Neighbours(Box::new(beside)));
     }
+    // Both groups in full, before anything is pushed or registered.
+    if let Some(listing) = beside.listing() {
+        eprintln!("{listing}");
+    }
     let note = beside.note();
     let file = match source {
         Source::Registered(body) => body,
@@ -208,11 +212,7 @@ pub async fn create_card(
         epoch.as_str(),
         card.as_str(),
         &body
-    )?)?;
-    if let Some(note) = note {
-        eprintln!("{note}");
-    }
-    Ok(())
+    )?)
 }
 
 /// Where a new card's file comes from: a commit main holds (`--at`), or the checkout.
