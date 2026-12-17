@@ -1580,21 +1580,27 @@ pub(crate) struct WorkerGate<'a> {
     gate: Gate<'a>,
 }
 
+/// What to tell the operator about an authorized request.
+pub(crate) type Announce<'a> = Box<dyn FnOnce() + 'a>;
+
 impl<'a> WorkerGate<'a> {
-    pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<impl FnOnce() + 'a>, Error> {
+    /// Terminal output can block past the end of the authorization, so nothing is printed for an
+    /// allowed request here. The caller sends it, then runs the announcement.
+    pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<Announce<'a>>, Error> {
         let account = self.account;
         match self
             .gate
             .permission(account, self.until, OffsetDateTime::now_utc())
         {
             Permission::Start => Ok(None),
-            Permission::Override(owner) => {
+            Permission::Override(owner) => Ok(Some(Box::new(move || {
                 eprintln!(
                     "cm work: {account} weekly gauge unread, gauge_override {owner} stands in, lane {lane}"
                 );
-                Ok(None)
-            }
-            Permission::PushThrough(until) => Ok(Some(move || self.gate.announce(account, until))),
+            }))),
+            Permission::PushThrough(until) => Ok(Some(Box::new(move || {
+                self.gate.announce(account, until);
+            }))),
             Permission::Hold => {
                 if let Some(detail) = self.gate.hold() {
                     eprintln!("cm work: {account} held ({detail}), lane {lane}");

@@ -240,6 +240,47 @@ fn an_override_ending_during_a_stretch_is_said_once_and_holds_the_next_pass() {
 }
 
 #[test]
+fn an_override_ending_during_client_setup_holds_the_first_start() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example")]);
+    fs::write(rig.path("home/gauge-claude:example.json"), "bad JSON").unwrap();
+    let api = rig.basic(vec![lane_demand("review", 2)]);
+    let (release, held) = mpsc::channel();
+    let api = StandIn::start(move |req, _| {
+        if req.path == EVENTS {
+            held.recv_timeout(WAIT).unwrap();
+        }
+        api.answer(req)
+    });
+    let boundary = wall_seconds() + 5;
+    let end = stamp(boundary);
+    rig.settings(&(override_entry("claude:example", 71.0, &end) + &settings(&rig)));
+    let runner = rig.run(&api, "60");
+    calls(&api, EVENTS, 1);
+
+    during_client_setup(&rig, release, || {
+        assert!(
+            wall_seconds() < boundary,
+            "client setup must start before the override ends"
+        );
+        until_passes(boundary);
+    });
+
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert!(start_lanes(&api).is_empty(), "{log}");
+    let notes = owner_notes(&log);
+    assert_eq!(notes.len(), 1, "{log}");
+    assert!(notes[0].contains("gauge_override stands in"), "{log}");
+    let holds = hold_lines(&log, "claude:example");
+    assert_eq!(holds.len(), 1, "{log}");
+    assert!(
+        holds[0].contains(&format!("gauge_override ended at {end}")),
+        "{log}"
+    );
+}
+
+#[test]
 fn malformed_gauge_override_entries_refuse_all_starts_by_name() {
     let rig = Rig::new();
     rig.profiles(&[("review", "example")]);
@@ -293,30 +334,37 @@ fn malformed_gauge_override_entries_refuse_all_starts_by_name() {
             &["no lane in the lane table", "used 120", "RFC 3339", "extra"],
         ),
     ] {
-        // Problems in both lists are reported together.
-        rig.settings(&format!(
-            "push_through = ['codex']\ngauge_override = [{entries}]\n{base}"
-        ));
-        let api = rig
-            .basic(vec![lane_demand("build", 1), lane_demand("review", 1)])
-            .serve();
-        let runner = rig.run(&api, "60");
-        calls(&api, "/health", 1);
-        let stderr = text(&runner.stop()).1;
-        for detail in [
-            &[
-                "settings: settings.toml: push_through entry 1",
-                "gauge_override entry",
-            ],
-            details,
-        ]
-        .concat()
-        {
-            assert!(stderr.contains(detail), "{detail}: {stderr}");
-        }
-        assert!(start_lanes(&api).is_empty());
-        assert!(rig.gauge_calls().is_empty());
+        let details = [&["settings: settings.toml: gauge_override entry"], details].concat();
+        refuses_all_starts(
+            &rig,
+            &format!("gauge_override = [{entries}]\n{base}"),
+            &details,
+        );
     }
+    // Problems in both lists are reported together.
+    refuses_all_starts(
+        &rig,
+        &format!("push_through = ['codex']\ngauge_override = ['codex']\n{base}"),
+        &[
+            "settings: settings.toml: push_through entry 1",
+            "gauge_override entry 1",
+        ],
+    );
+}
+
+fn refuses_all_starts(rig: &Rig, settings: &str, details: &[&str]) {
+    rig.settings(settings);
+    let api = rig
+        .basic(vec![lane_demand("build", 1), lane_demand("review", 1)])
+        .serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    for detail in details {
+        assert!(stderr.contains(detail), "{detail}: {stderr}");
+    }
+    assert!(start_lanes(&api).is_empty(), "{stderr}");
+    assert!(rig.gauge_calls().is_empty(), "{stderr}");
 }
 
 fn start_lanes(api: &StandIn) -> Vec<String> {
@@ -717,13 +765,18 @@ pub(super) fn during_client_setup(rig: &Rig, release: mpsc::Sender<()>, action: 
             .success()
     );
     release.send(()).unwrap();
-    let writer = until(
-        || match open(&token, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+    // A child another test starts meanwhile must not hold the FIFO open past our close.
+    let writer = until(|| {
+        match open(
+            &token,
+            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
             Ok(writer) => Some(writer),
             Err(rustix::io::Errno::NXIO) => None,
             Err(error) => panic!("opening test FIFO: {error}"),
-        },
-    );
+        }
+    });
     action();
     let contents = fs::read(&saved).unwrap();
     fs::rename(saved, token).unwrap();
