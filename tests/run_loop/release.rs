@@ -4,7 +4,8 @@
 //! `write-error` exists fails with its text instead, and shows nothing. A run's
 //! `release-preview` artifact is `preview-<run>.json`, else `preview.json`; its `semver-floor`
 //! is `floor-<run>.json`, and without one the run has none; with `floor-<run>.error` its
-//! download fails with that text.
+//! download fails with that text. A read whose answer file has a `.slow` file beside it, naming
+//! seconds, is answered that much later.
 
 use super::*;
 
@@ -64,6 +65,9 @@ case "$1 $2" in
     exit 0 ;;
 "api "*)
     f="$d/$(printf '%s' "$2" | tr -c 'A-Za-z0-9.-' '_').json"
+    if [ -f "${f%.json}.slow" ]; then
+        sleep "$(cat "${f%.json}.slow")"
+    fi
     if [ -f "$f" ]; then
         cat "$f"
         exit 0
@@ -149,7 +153,8 @@ impl Forge {
         Self(dir)
     }
 
-    fn answer(&self, path: &str, body: Value) {
+    /// The file the read of `path` answers from, with `extension`.
+    fn file(&self, path: &str, extension: &str) -> PathBuf {
         let name: String = path
             .chars()
             .map(|c| {
@@ -160,7 +165,16 @@ impl Forge {
                 }
             })
             .collect();
-        fs::write(self.0.join(format!("{name}.json")), body.to_string()).unwrap();
+        self.0.join(format!("{name}.{extension}"))
+    }
+
+    fn answer(&self, path: &str, body: Value) {
+        fs::write(self.file(path, "json"), body.to_string()).unwrap();
+    }
+
+    /// The read of `path` answers `seconds` late.
+    fn slow(&self, path: &str, seconds: u64) {
+        fs::write(self.file(path, "slow"), seconds.to_string()).unwrap();
     }
 
     fn tags(&self, prefix: &str, tags: &[(&str, &str)]) {
