@@ -386,12 +386,17 @@ impl Forge {
 
     fn probe(&self, merge: &str, conclusion: &str) {
         self.answer(
-            &format!(
-                "repos/{DEPLOY}/actions/workflows/probe.yml/runs?event=push&head_sha={merge}&per_page=10"
-            ),
+            &probe_runs(merge),
             json!({"total_count": 1, "workflow_runs": [run(610, "probe", Some(conclusion), 1)]}),
         );
     }
+}
+
+/// The read of the probe's push runs for `merge`.
+fn probe_runs(merge: &str) -> String {
+    format!(
+        "repos/{DEPLOY}/actions/workflows/probe.yml/runs?event=push&head_sha={merge}&per_page=10"
+    )
 }
 
 fn unix_now() -> u64 {
@@ -554,15 +559,25 @@ fn ready(rig: &Rig) -> (Forge, Forge, String) {
     (forge, opened, merge)
 }
 
-/// Moves `seconds` back the deploy's `field` in `deploy.json`, in the stage in flight.
-fn backdate(rig: &Rig, field: &str, seconds: u64) {
+/// Sets the deploy's `field` in `deploy.json`, in the stage in flight, to `to` of what it was.
+fn restage(rig: &Rig, field: &str, to: impl FnOnce(u64) -> u64) {
     let path = rig.path("state/cm/demo/deploy.json");
     let mut kept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let stage = kept["flight"]["stage"].as_object_mut().unwrap();
     let (_, inner) = stage.iter_mut().next().unwrap();
     let at = inner[field].as_u64().unwrap();
-    inner[field] = json!(at - seconds);
+    inner[field] = json!(to(at));
     fs::write(&path, kept.to_string()).unwrap();
+}
+
+/// Moves `seconds` back the deploy's `field` in `deploy.json`, in the stage in flight.
+fn backdate(rig: &Rig, field: &str, seconds: u64) {
+    restage(rig, field, |at| at - seconds);
+}
+
+/// Leaves `seconds` of the live check's 30 minutes, counted from now.
+fn ends_in(rig: &Rig, seconds: u64) {
+    restage(rig, "since", |_| unix_now() + seconds - 30 * 60);
 }
 
 #[test]
@@ -671,6 +686,30 @@ fn an_open_run_already_made_for_the_head_is_followed_not_made_again() {
     let log = passes(&rig, &api, 5);
     has(&log, "the open run 499 was already made; following it");
     assert_eq!(deploy_writes(&rig), vec![dispatch("merge", &sha(41))]);
+    has(&log, &format!("{REPO}: deployed v0.123.0"));
+}
+
+#[test]
+fn a_finished_open_and_a_running_merge_for_the_branch_follow_the_merge() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    // The open at main's head succeeded and the merge of its pull request is running.
+    forge.deploy_runs(&[
+        deploy_run(502, "merge", &sha(41), None),
+        deploy_run(501, "open", &sha(40), Some("success")),
+    ]);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    let log = passes(&rig, &api, 3);
+    has(
+        &log,
+        &format!("deploy run 502 for {BRANCH} is queued or running; waiting for it"),
+    );
+    // The merge completes before the next pass.
+    advance(&forge);
+    advance(&forge);
+    let log = passes(&rig, &api, 4);
+    assert_eq!(deploy_writes(&rig), Vec::<String>::new());
+    assert_eq!(checks(&api), 1);
     has(&log, &format!("{REPO}: deployed v0.123.0"));
 }
 
@@ -1070,6 +1109,29 @@ fn the_turn_is_held_no_longer_than_the_minutes_left() {
     );
     assert!(!line.contains("600s"), "{line}");
     assert_eq!(kept.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_slow_probe_read_with_seconds_left_sends_no_turn() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let mut argo = live(&merge);
+    argo.tree = tree(&old(), &old());
+    let (api, scene) = serve_deploy(&rig, argo);
+    let log = passes(&rig, &api, 4);
+    has(&log, "waiting at step 3 (the pods)");
+    // Steps 1 to 4 hold with 4 seconds left, and the probe takes 6 seconds to read.
+    scene.argo.lock().unwrap().tree = tree(&new(), &new());
+    forge.slow(&probe_runs(&merge), 6);
+    ends_in(&rig, 4);
+    let log = passes(&rig, &api, 2);
+    has(
+        &log,
+        "the deploy of v0.123.0 failed at step 5 (one real turn): not sent: the 30 minutes from \
+         the merge ran out",
+    );
+    assert!(!log.contains("deployed v0.123.0"), "{log}");
+    assert_eq!(checks(&api), 0);
 }
 
 /// The deploy notices the webhook took.

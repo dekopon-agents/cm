@@ -1523,17 +1523,17 @@ impl Deployer {
             );
             return store.end(release, &tag, line);
         }
-        let waited = now().saturating_sub(live.since);
-        let left = DEADLINE.saturating_sub(Duration::from_secs(waited));
-        let late = left.is_zero();
+        // The minutes left are read again at each write and at each step that does not hold:
+        // a slow read must not carry a write past them.
+        let since = live.since;
         let unmet = |store: &mut Store, check, saw| {
-            if late {
+            if left(since).is_zero() {
                 store.fail(release, &tag, Failure::Live { check, saw })
             } else {
                 Ok(Step::Waiting { check, saw })
             }
         };
-        match Self::steps(s, gh, store, &mut flight, &mut live, waited, late).await {
+        match Self::steps(s, gh, store, &mut flight, &mut live).await {
             Ok(()) => {}
             Err(Unheld::Unmet { check, saw }) => return unmet(store, check, saw),
             Err(Unheld::Failed { check, saw }) => {
@@ -1543,14 +1543,16 @@ impl Deployer {
             Err(Unheld::State(problem)) => return Err(problem),
         }
 
-        // Steps 1 to 4 hold: the one turn, held no longer than the minutes left.
-        let key = if late {
+        // Steps 1 to 4 hold: the one turn, held no longer than the minutes left as it is sent.
+        let key = key(&s.check_secret_file).map_err(|problem| problem.to_string());
+        let left = left(since);
+        let key = if left.is_zero() {
             Err(format!(
                 "not sent: the {} minutes from the merge ran out before steps 1 to 4 held",
                 DEADLINE.as_secs() / 60
             ))
         } else {
-            key(&s.check_secret_file).map_err(|problem| problem.to_string())
+            key
         };
         let key = match key {
             Ok(key) => key,
@@ -1573,22 +1575,24 @@ impl Deployer {
 
     /// Steps 1 to 4, read again each pass. Stops at the first that does not hold, with what it
     /// showed or why it could not be read, or at the pass's one write: the parent's refresh or
-    /// the stuck operation's terminate, neither made once the minutes ran out.
+    /// the stuck operation's terminate, neither made once the minutes ran out by the time it
+    /// would be.
     async fn steps(
         s: &Settings,
         gh: &Gh<'_>,
         store: &mut Store,
         flight: &mut Flight,
         live: &mut Live,
-        waited: u64,
-        late: bool,
     ) -> Result<(), Unheld> {
         let [parent_app, app_name] = &s.argo_apps;
         let argo = Argo::new(s).map_err(at(Check::Parent))?;
 
         let parent = argo.app(parent_app).await.map_err(at(Check::Parent))?;
         if !parent.synced_at(&live.merge) {
-            if !late && !live.refreshed && waited >= REFRESH.as_secs() {
+            if !live.refreshed
+                && now().saturating_sub(live.since) >= REFRESH.as_secs()
+                && !left(live.since).is_zero()
+            {
                 live.refreshed = true;
                 keep(store, flight, live)?;
                 argo.refresh(parent_app)
@@ -1607,9 +1611,9 @@ impl Deployer {
             keep(store, flight, live)?;
         }
         if let (Some(chart), Some(since)) = (stuck, since)
-            && !late
             && !live.terminated
             && now().saturating_sub(since) >= STUCK.as_secs()
+            && !left(live.since).is_zero()
         {
             live.terminated = true;
             keep(store, flight, live)?;
@@ -1652,6 +1656,11 @@ impl Deployer {
             }),
         }
     }
+}
+
+/// What is left now of the [`DEADLINE`] from `since`, the merge.
+fn left(since: u64) -> Duration {
+    DEADLINE.saturating_sub(Duration::from_secs(now().saturating_sub(since)))
 }
 
 /// Why steps 1 to 4 do not all hold this pass, or the write the pass made instead.
@@ -1928,14 +1937,16 @@ fn dispatch(
     base: String,
 ) -> Result<Step, Problem> {
     let runs = gh.runs(&s.workflow)?;
-    // A run already made for this dispatch, else any run queued or running for the branch, is
-    // followed instead: its stage is kept, and the next pass reads it.
+    // A run queued or running for the branch, else one already made for this dispatch, is
+    // followed instead: its stage is kept, and the next pass reads it. A running run comes
+    // first: one made earlier and ended may be behind it.
     let wanted = (flight.branch.as_str(), action.as_str(), head.as_str());
-    let made = runs
-        .iter()
-        .filter(|run| titled(run) == Some(wanted))
-        .max_by_key(|run| run.id);
-    if let Some(run) = made.or_else(|| in_flight(&runs, &flight.branch)) {
+    let made = || {
+        runs.iter()
+            .filter(|run| titled(run) == Some(wanted))
+            .max_by_key(|run| run.id)
+    };
+    if let Some(run) = in_flight(&runs, &flight.branch).or_else(made) {
         let step = match run.ended() {
             None => Step::InFlight {
                 run: run.id,
