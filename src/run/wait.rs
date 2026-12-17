@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 
-use super::{gauge::Account, stamp};
+use super::gauge::{Account, Standing};
+use super::stamp;
 use crate::api::types;
 use crate::id::same;
 
@@ -28,7 +29,8 @@ pub(super) enum Read {
 pub(super) struct Notices {
     lanes: BTreeMap<String, Reason>,
     failed: BTreeSet<Read>,
-    unread: BTreeSet<String>,
+    // What we last announced about the gauge_override of each account with an unread gauge.
+    unread: BTreeMap<String, String>,
     // The reset position for which we already announced the hold.
     held_since_reset: Option<u64>,
     // What last held the adjudication duty, as said.
@@ -91,22 +93,45 @@ impl Notices {
         self.held_since_reset.is_some() || self.failed.contains(&Read::Spend)
     }
 
-    pub(super) fn gauge<T, E: Display>(&mut self, account: Account<'_>, reading: &Result<T, E>) {
+    /// An unread gauge, with the error and the account's override, is said once until the
+    /// override's standing changes or the gauge reads again.
+    pub(super) fn gauge(
+        &mut self,
+        account: Account<'_>,
+        unread: Option<(impl Display, Standing<'_>)>,
+    ) {
         let account = account.to_string();
-        match reading {
-            Err(error) if self.unread.insert(account.clone()) => {
-                tracing::info!(
-                    account,
-                    "cm run: owner note: codexbar failed to read the {account} weekly gauge twice ({}). \
-                     No new starts on {account} until the gauge reads again, even with push_through.",
-                    one_line(error)
-                );
-            }
-            Ok(_) if self.unread.remove(&account) => {
+        let Some((error, standing)) = unread else {
+            if self.unread.remove(&account).is_some() {
                 tracing::info!(account, "cm run: {account} weekly gauge reads again");
             }
-            _ => {}
+            return;
+        };
+        let owner = match standing {
+            Standing::Absent => String::new(),
+            Standing::BelowCeiling(owner) => format!(
+                " gauge_override stands in: {account} starts as if at {owner}, or until the gauge reads again."
+            ),
+            Standing::AtCeiling(owner) => {
+                format!(" gauge_override {owner} is not below the ceiling.")
+            }
+            Standing::Ended(owner) => format!(" gauge_override ended at {}.", owner.until),
+        };
+        if self.unread.get(&account) == Some(&owner) {
+            return;
         }
+        let held = match standing {
+            Standing::BelowCeiling(_) => String::new(),
+            Standing::Absent | Standing::AtCeiling(_) | Standing::Ended(_) => format!(
+                " No new starts on {account} until the gauge reads again, even with push_through."
+            ),
+        };
+        tracing::info!(
+            account,
+            "cm run: owner note: codexbar failed to read the {account} weekly gauge twice ({}).{owner}{held}",
+            one_line(error)
+        );
+        self.unread.insert(account, owner);
     }
 
     pub(super) fn demand(&mut self, rows: &[types::LaneDemand]) {

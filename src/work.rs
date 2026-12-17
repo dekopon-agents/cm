@@ -2356,7 +2356,7 @@ fn plan(
     {
         let mut plan = WorkerPlan::explicit(dir.clone(), worker.command.clone());
         plan.meter_supplied_command(worker.settings.as_deref())?;
-        // Only a model command can use --settings for push_through without a table.
+        // Only a model command can use --settings for push_through or gauge_override without a table.
         if worker.settings.is_none() || plan.configured_account().is_some() {
             return Ok((plan, None));
         }

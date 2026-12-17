@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::Instrument;
 
-use super::gauge::{Account, Gate, Permission, ResetTime};
+use super::gauge::{Account, Gate, Override, Permission, ResetTime};
 use super::history::{self, Budget, Targets};
 use super::release;
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
@@ -229,6 +229,7 @@ struct Config {
     directs: Directs,
     repositories: Option<BTreeMap<String, String>>,
     push_through: BTreeMap<String, ResetTime>,
+    gauge_override: BTreeMap<String, Override>,
 }
 
 impl Config {
@@ -266,14 +267,15 @@ impl Config {
                 "the merge lane requires [repositories] so cm can claim before cloning".to_owned(),
             )));
         }
-        let push_through = runner.push_through(&table).map_err(invalid)?;
+        let accounts = runner.account_entries(&table).map_err(invalid)?;
         let directs = runner.directs().map_err(invalid)?;
         Ok(Self {
             table,
             directs,
             runner,
             repositories,
-            push_through,
+            push_through: accounts.push_through,
+            gauge_override: accounts.gauge_override,
         })
     }
 }
@@ -595,6 +597,7 @@ impl Pass<'_> {
                 let Some(gate) = Gate::read(
                     account,
                     profile_dir,
+                    config.gauge_override.get(&account.to_string()),
                     self.notices,
                     self.interrupt.wait(Duration::ZERO),
                 )
@@ -680,7 +683,7 @@ impl Pass<'_> {
                         let now = OffsetDateTime::now_utc();
                         let at = now.unix_timestamp().max(0) as u64;
                         match permission(now) {
-                            Permission::Start => Some(at),
+                            Permission::Start | Permission::Override(_) => Some(at),
                             Permission::PushThrough(until) => {
                                 pushed_through = Some(until);
                                 Some(at)
@@ -776,6 +779,8 @@ struct Settings {
     lanes: BTreeMap<String, Lane>,
     #[serde(default)]
     push_through: Vec<toml::Value>,
+    #[serde(default)]
+    gauge_override: Vec<toml::Value>,
     adjudicate: Option<adjudicate::Table>,
     repositories: Option<BTreeMap<String, toml::Value>>,
     release: Option<release::Settings>,
@@ -976,12 +981,9 @@ impl Settings {
         }
     }
 
-    fn push_through(
-        &self,
-        table: &crate::lanes::Lanes,
-    ) -> Result<BTreeMap<String, ResetTime>, Error> {
-        if self.push_through.is_empty() {
-            return Ok(BTreeMap::new());
+    fn account_entries(&self, table: &crate::lanes::Lanes) -> Result<AccountEntries, Error> {
+        if self.push_through.is_empty() && self.gauge_override.is_empty() {
+            return Ok(AccountEntries::default());
         }
         let mut accounts = BTreeSet::new();
         let mut unassigned = Vec::new();
@@ -1006,7 +1008,7 @@ impl Settings {
                 Err(error) => unassigned.push((lane, error)),
             }
         }
-        self.push_through_entries(|name| {
+        self.read_account_entries(|name| {
             if accounts.contains(name) {
                 Ok(())
             } else {
@@ -1024,66 +1026,140 @@ impl Settings {
         })
     }
 
-    fn push_through_entries(
+    fn read_account_entries(
         &self,
         check_account: impl Fn(&str) -> Result<(), String>,
-    ) -> Result<BTreeMap<String, ResetTime>, Vec<String>> {
-        let mut entries = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        let mut problems = Vec::new();
-        for (index, entry) in self.push_through.iter().enumerate() {
-            let label = format!("push_through entry {}", index + 1);
-            let Some(fields) = entry.as_table() else {
-                problems.push(format!(
-                    "{label} {entry}: expected a table with account and until"
-                ));
-                continue;
-            };
-            let name = fields.get("account").and_then(toml::Value::as_str);
-            let label = match name {
-                Some(name) => format!("{label} ({name:?})"),
-                None => label,
-            };
-            let mut problem = |why| problems.push(format!("{label}: {why}"));
-            for field in fields
-                .keys()
-                .filter(|key| !matches!(key.as_str(), "account" | "until"))
-            {
-                problem(format!("unknown key {field:?}"));
-            }
-            match name {
-                Some(name) => {
-                    if let Err(reason) = check_account(name) {
-                        problem(reason);
+    ) -> Result<AccountEntries, Vec<String>> {
+        let push_through = read_entries(
+            "push_through",
+            &["account", "until"],
+            &self.push_through,
+            &check_account,
+            |_, until, _| until,
+        );
+        // No weekly reset is further away, so a later end could outlast the owner's reading.
+        let latest = OffsetDateTime::now_utc() + time::Duration::days(7);
+        let gauge_override = read_entries(
+            "gauge_override",
+            &["account", "used", "until"],
+            &self.gauge_override,
+            &check_account,
+            |fields, until, problem| {
+                let used = match fields.get("used") {
+                    Some(value) => {
+                        let used = percentage(value);
+                        if used.is_none() {
+                            problem(format!("used {value} must be a number from 0 to 100"));
+                        }
+                        used
                     }
-                    if !seen.insert(name) {
-                        problem(format!("account {name:?} is named twice"));
-                    }
-                }
-                None => problem("account is required and must be a string".to_owned()),
-            }
-            let until = match fields.get("until").and_then(toml::Value::as_str) {
-                Some(value) => match ResetTime::parse(value) {
-                    Ok(until) => Some(until),
-                    Err(error) => {
-                        problem(format!("until {value:?} must be an RFC 3339 time: {error}"));
+                    None => {
+                        problem("used is required and must be a number from 0 to 100".to_owned());
                         None
                     }
-                },
-                None => {
-                    problem("until is required and must be an RFC 3339 time string".to_owned());
+                };
+                if let Some(until) = until.as_ref().filter(|until| until.is_after(latest)) {
+                    problem(format!(
+                        "until {until} is more than seven days away, past the next weekly reset"
+                    ));
+                }
+                Some(Override {
+                    used: used?,
+                    until: until?,
+                })
+            },
+        );
+        match (push_through, gauge_override) {
+            (Ok(push_through), Ok(gauge_override)) => Ok(AccountEntries {
+                push_through,
+                gauge_override,
+            }),
+            (push_through, gauge_override) => Err([push_through.err(), gauge_override.err()]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect()),
+        }
+    }
+}
+
+/// What the settings file says of each account's weekly gauge.
+#[derive(Default)]
+struct AccountEntries {
+    push_through: BTreeMap<String, ResetTime>,
+    gauge_override: BTreeMap<String, Override>,
+}
+
+fn percentage(value: &toml::Value) -> Option<f64> {
+    value
+        .as_float()
+        .or_else(|| value.as_integer().map(|used| used as f64))
+        .filter(|used| (0.0..=100.0).contains(used))
+}
+
+/// The `setting` list's entries by account, or every problem in it. Each entry is a table of
+/// `keys`, and `read` takes what it holds beyond the account and the end time.
+fn read_entries<T>(
+    setting: &str,
+    keys: &[&str],
+    entries: &[toml::Value],
+    check_account: impl Fn(&str) -> Result<(), String>,
+    read: impl Fn(&toml::Table, Option<ResetTime>, &mut dyn FnMut(String)) -> Option<T>,
+) -> Result<BTreeMap<String, T>, Vec<String>> {
+    let mut accounts = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut problems = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let label = format!("{setting} entry {}", index + 1);
+        let Some(fields) = entry.as_table() else {
+            problems.push(format!(
+                "{label} {entry}: expected a table with {}",
+                keys.join(" and ")
+            ));
+            continue;
+        };
+        let name = fields.get("account").and_then(toml::Value::as_str);
+        let label = match name {
+            Some(name) => format!("{label} ({name:?})"),
+            None => label,
+        };
+        let mut problem = |why| problems.push(format!("{label}: {why}"));
+        for field in fields.keys().filter(|key| !keys.contains(&key.as_str())) {
+            problem(format!("unknown key {field:?}"));
+        }
+        match name {
+            Some(name) => {
+                if let Err(reason) = check_account(name) {
+                    problem(reason);
+                }
+                if !seen.insert(name) {
+                    problem(format!("account {name:?} is named twice"));
+                }
+            }
+            None => problem("account is required and must be a string".to_owned()),
+        }
+        let until = match fields.get("until").and_then(toml::Value::as_str) {
+            Some(value) => match ResetTime::parse(value) {
+                Ok(until) => Some(until),
+                Err(error) => {
+                    problem(format!("until {value:?} must be an RFC 3339 time: {error}"));
                     None
                 }
-            };
-            if let (Some(name), Some(until)) = (name, until) {
-                entries.insert(name.to_owned(), until);
+            },
+            None => {
+                problem("until is required and must be an RFC 3339 time string".to_owned());
+                None
             }
+        };
+        let value = read(fields, until, &mut problem);
+        if let (Some(name), Some(value)) = (name, value) {
+            accounts.insert(name.to_owned(), value);
         }
-        if problems.is_empty() {
-            Ok(entries)
-        } else {
-            Err(problems)
-        }
+    }
+    if problems.is_empty() {
+        Ok(accounts)
+    } else {
+        Err(problems)
     }
 }
 
@@ -1346,23 +1422,30 @@ fn account_for(profile: Option<&Profile<String>>) -> Account<'_> {
 }
 
 // A supplied command and cm usage can both name an account outside the lane table.
-fn account_overrides(settings: Option<&Path>) -> Result<BTreeMap<String, ResetTime>, Error> {
+fn account_overrides(settings: Option<&Path>) -> Result<AccountEntries, Error> {
     let Some(path) = settings else {
-        return Ok(BTreeMap::new());
+        return Ok(AccountEntries::default());
     };
     read_settings(path)?
-        .push_through_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
+        .read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
         .map_err(|problems| Error::Input(format!("{}: {}", path.display(), problems.join(". "))))
 }
 
 /// A standalone check has no lane table. Only the requested profile needs to exist locally.
 pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<(), Error> {
     let account = Account::parse(name).map_err(|error| Error::Input(error.to_string()))?;
-    let until = account_overrides(settings)?.remove(name);
+    let mut entries = account_overrides(settings)?;
+    let until = entries.push_through.remove(name);
+    let gauge_override = entries.gauge_override.remove(name);
     let profile = profile::<&str>(account)?;
-    let mut gate = Gate::manual(account, profile.as_ref().map(|p| p.path.as_path()));
+    let mut gate = Gate::manual(
+        account,
+        profile.as_ref().map(|p| p.path.as_path()),
+        gauge_override.as_ref(),
+    );
     let reason = match gate.permission(account, until.as_ref(), OffsetDateTime::now_utc()) {
         Permission::Start => "below weekly ceiling".to_owned(),
+        Permission::Override(owner) => format!("gauge override {owner}"),
         Permission::PushThrough(until) => format!("push_through until {until}"),
         Permission::Hold => {
             return Err(Error::UsageHeld {
@@ -1391,6 +1474,7 @@ enum ManualStart {
     Metered {
         profile: Option<Profile<String>>,
         until: Option<ResetTime>,
+        gauge_override: Option<Override>,
     },
 }
 
@@ -1445,8 +1529,10 @@ impl WorkerPlan {
             }
             (Err(error), _) | (_, Err(error)) => return Err(error),
         };
+        let account = account_for(profile.as_ref()).to_string();
         self.start = ManualStart::Metered {
-            until: overrides.remove(&account_for(profile.as_ref()).to_string()),
+            until: overrides.push_through.remove(&account),
+            gauge_override: overrides.gauge_override.remove(&account),
             profile,
         };
         Ok(())
@@ -1470,11 +1556,16 @@ impl WorkerPlan {
     }
 
     pub(crate) fn start_gate(&self) -> Option<WorkerGate<'_>> {
-        let ManualStart::Metered { profile, until } = &self.start else {
+        let ManualStart::Metered {
+            profile,
+            until,
+            gauge_override,
+        } = &self.start
+        else {
             return None;
         };
         let account = account_for(profile.as_ref());
-        let gate = Gate::manual(account, self.profile_dir());
+        let gate = Gate::manual(account, self.profile_dir(), gauge_override.as_ref());
         Some(WorkerGate {
             account,
             until: until.as_ref(),
@@ -1486,18 +1577,30 @@ impl WorkerPlan {
 pub(crate) struct WorkerGate<'a> {
     account: Account<'a>,
     until: Option<&'a ResetTime>,
-    gate: Gate,
+    gate: Gate<'a>,
 }
 
+/// What to tell the operator about an authorized request.
+pub(crate) type Announce<'a> = Box<dyn FnOnce() + 'a>;
+
 impl<'a> WorkerGate<'a> {
-    pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<impl FnOnce() + 'a>, Error> {
+    /// Terminal output can block past the end of the authorization, so nothing is printed for an
+    /// allowed request here. The caller sends it, then runs the announcement.
+    pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<Announce<'a>>, Error> {
         let account = self.account;
         match self
             .gate
             .permission(account, self.until, OffsetDateTime::now_utc())
         {
             Permission::Start => Ok(None),
-            Permission::PushThrough(until) => Ok(Some(move || self.gate.announce(account, until))),
+            Permission::Override(owner) => Ok(Some(Box::new(move || {
+                eprintln!(
+                    "cm work: {account} weekly gauge unread, gauge_override {owner} stands in, lane {lane}"
+                );
+            }))),
+            Permission::PushThrough(until) => Ok(Some(Box::new(move || {
+                self.gate.announce(account, until);
+            }))),
             Permission::Hold => {
                 if let Some(detail) = self.gate.hold() {
                     eprintln!("cm work: {account} held ({detail}), lane {lane}");
@@ -1575,7 +1678,7 @@ pub(crate) fn manual(
         Checkout::Missing(dir) => (Ok(dir), fallback()),
         Checkout::Default => (Err("no worktrees in settings. Give --worktree"), fallback()),
     };
-    let (command, profile, push_through) = match configured {
+    let (command, profile, accounts) = match configured {
         Some((harness, model, effort)) => {
             let command = runner
                 .as_ref()
@@ -1586,18 +1689,19 @@ pub(crate) fn manual(
             let profile = Account::for_harness(harness, name)
                 .map_err(|error| error.to_string())
                 .and_then(|account| profile(account).map_err(|error| error.to_string()));
-            let push_through = match runner.as_ref().zip(settings) {
+            let accounts = match runner.as_ref().zip(settings) {
                 Some((runner, path)) => runner
-                    .push_through(table)
+                    .account_entries(table)
                     .map_err(|error| format!("{}: {error}", path.display())),
-                None => Ok(BTreeMap::new()),
+                None => Ok(AccountEntries::default()),
             };
-            (command, profile, push_through)
+            (command, profile, accounts)
         }
-        None => (Ok(command), Ok(None), Ok(BTreeMap::new())),
+        None => (Ok(command), Ok(None), Ok(AccountEntries::default())),
     };
-    match (dir, origin, repositories, command, profile, push_through) {
-        (Ok(dir), Ok(origin), Ok(repositories), Ok(command), Ok(profile), Ok(mut push_through)) => {
+    match (dir, origin, repositories, command, profile, accounts) {
+        (Ok(dir), Ok(origin), Ok(repositories), Ok(command), Ok(profile), Ok(mut accounts)) => {
+            let account = account_for(profile.as_ref()).to_string();
             Ok(WorkerPlan {
                 clone: match (origin, repositories) {
                     (Some(fallback), Some(repositories)) => {
@@ -1628,7 +1732,8 @@ pub(crate) fn manual(
                 adopts: head.adopts,
                 start: if configured.is_some() {
                     ManualStart::Metered {
-                        until: push_through.remove(&account_for(profile.as_ref()).to_string()),
+                        until: accounts.push_through.remove(&account),
+                        gauge_override: accounts.gauge_override.remove(&account),
                         profile,
                     }
                 } else {
@@ -1636,7 +1741,7 @@ pub(crate) fn manual(
                 },
             })
         }
-        (dir, origin, repositories, command, profile, push_through) => Err(Error::WorkerSettings {
+        (dir, origin, repositories, command, profile, accounts) => Err(Error::WorkerSettings {
             lane: lane.clone(),
             problems: [
                 dir.err().map(str::to_owned),
@@ -1644,7 +1749,7 @@ pub(crate) fn manual(
                 repositories.err().map(|error| error.to_string()),
                 command.err(),
                 profile.err(),
-                push_through.err(),
+                accounts.err(),
             ]
             .into_iter()
             .flatten()

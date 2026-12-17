@@ -2377,6 +2377,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
     for detail in [
         "weekly usage gauge before starts",
         r#"push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }]"#,
+        r#"gauge_override = [{ account = "claude:<profile>", used = <percent used>, until = "<RFC 3339>" }]"#,
         "claude:<profile>",
     ] {
         assert!(help.contains(detail), "{detail}: {help}");

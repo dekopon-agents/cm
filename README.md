@@ -42,16 +42,16 @@ recording the start.
 
 A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
 the command, including on `--launch <id>` without a command, it resolves the harness and
-account from the current files. It checks that account's weekly gauge and `push_through`
-once, just before the first start or claim request. API retries reuse that decision.
+account from the current files. It checks that account's weekly gauge, `push_through` and
+`gauge_override` once, just before the first start or claim request. API retries reuse that decision.
 
 To supply your own command, use `--launch <id> -- <command>` with a recorded launch.
 This also works on a lane without a kit. Before claiming, cm checks the weekly gauge for
 `codex` or `claude` when you run either program directly. It matches the executable's
 file name ignoring ASCII case, including when you give a path. For `claude`,
 set `CLAUDE_CONFIG_DIR` to an existing `~/.claude-<profile>` directory. Without that
-profile, cm refuses the launch. Pass `--settings <file>` to honor `push_through` for the
-command's account. Other programs run without a gauge check.
+profile, cm refuses the launch. Pass `--settings <file>` to honor `push_through` and
+`gauge_override` for the command's account. Other programs run without a gauge check.
 
 If a claim supplies no base and cm needs to create a branch, it starts that branch at
 the fetched tip of `origin/main`.
@@ -198,7 +198,8 @@ that lane receive the profile through `CLAUDE_CONFIG_DIR`.
 Before the pass sends any starts, it reads each account needed for those starts with
 `codexbar`. The weekly ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
 Both the loop and manual `cm work` retry a failed read once immediately. If both
-attempts fail, the account starts no new work even with `push_through`. Running
+attempts fail, the account starts no new work even with `push_through`, unless a
+`gauge_override` described below stands in for the reading. Running
 workers and other accounts continue. The loop logs one owner note per affected
 account and logs the first successful read, even if usage is still at the ceiling.
 
@@ -206,7 +207,8 @@ For a standalone start, use `cm usage codex && codex exec …` or check a Claude
 with `cm usage claude:example`. The command prints one line and exits zero only when
 the account may start. It uses the same weekly limits and retries a failed read once.
 It needs no cm token, epoch, API or lane table. By default only the limits apply.
-Pass `--settings <file>` to honor the file's `push_through` entries described below.
+Pass `--settings <file>` to honor the file's `push_through` and `gauge_override` entries
+described below.
 
 The loop logs one event per line to stderr at `info` by default. It records pass
 starts and durations, worker PIDs and log paths, token renewals, faults and stalls.
@@ -250,6 +252,21 @@ part, so a late cutoff carries the exception into the next week.
 For `codex`, use the weekly `resetsAt` from `codexbar` as `until`. The reported reset must be
 within one hour of `until`. The earlier time ends the authorization, even during a pass.
 If the gauge supplies no reset, Codex stays held at the ceiling.
+
+When `codexbar` cannot read an account's weekly gauge but you can see the number elsewhere,
+add a top-level `gauge_override` entry with the percentage used:
+
+```toml
+gauge_override = [
+  { account = "claude:example", used = 40, until = "2026-12-13T18:00:00-05:00" },
+]
+```
+
+It stands in only after both attempts to read the gauge fail, and only before `until`. Set
+`until` no later than the account's next weekly reset: cm cannot see that reset while the
+gauge is unread, and refuses an `until` more than seven days away. A real reading always
+wins. An override at or over the account's ceiling allows no start, even with `push_through`.
+The loop logs one owner note when an override starts standing in and one when it has ended.
 
 With `[repositories]`, a model worker claims without a base commit, then clones the origin
 mapped to the claim's target repository. It uses the lane's origin if the repository is

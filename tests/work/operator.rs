@@ -506,6 +506,49 @@ fn direct_commands_honor_explicit_push_through_without_a_kit_or_lane_table() {
 }
 
 #[test]
+fn manual_starts_honor_a_gauge_override_only_while_the_gauge_is_unread() {
+    for direct in [false, true] {
+        let op = Operator::new(false, FILES);
+        let profile = op.claude();
+        tool(&op.path("bin"), "claude", ASK);
+        let until = stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
+        let entry = format!(
+            "gauge_override = [{{ account = 'claude:testing', used = 71, until = '{until}' }}]"
+        );
+        let api = work_api(op.claim());
+        let mut cmd = op.work(&api);
+        if direct {
+            let settings = op.path("override.toml");
+            std::fs::write(&settings, entry).unwrap();
+            cmd.env("CLAUDE_CONFIG_DIR", &profile)
+                .args(["--launch", "recorded", "--worktree"])
+                .arg(&op.work)
+                .arg("--settings")
+                .arg(settings)
+                .args(["--", "claude"]);
+        } else {
+            op.settings_prefix(&entry);
+        }
+        op.gauge("claude:testing", Some(&profile), &weekly(95, None));
+        let held = cmd.output().unwrap();
+        let err = text(&held).1;
+        assert!(!held.status.success(), "{err}");
+        assert!(err.contains("95% weekly"), "{err}");
+        assert!(!err.contains("gauge_override"), "{err}");
+        assert!(api.requests().is_empty());
+
+        op.gauge("claude:testing", Some(&profile), "exit 17");
+        let out = cmd.output().unwrap();
+        let err = text(&out).1;
+        assert!(out.status.success(), "{err}");
+        let said = format!("gauge_override 71% until {until} stands in");
+        assert_eq!(err.matches(&said).count(), 1, "{err}");
+        let first = if direct { "/claims" } else { "/starts" };
+        assert!(api.requests()[0].path.ends_with(first));
+    }
+}
+
+#[test]
 fn a_weekly_hold_removes_only_the_clone_made_for_this_start_or_resume() {
     let op = Operator::new(false, FILES);
     op.gauge("codex", None, &weekly(99, None));
@@ -667,10 +710,77 @@ fn manual_push_through_rechecks_the_weekly_reset_after_retry_output_blocks() {
     start_blocked_at_push_through_boundary(true);
 }
 
-fn start_blocked_at_push_through_boundary(reset_first: bool) {
-    use std::io::{Read, Write};
+/// A stderr with no room left, its reader, and how many bytes already fill it.
+fn full_stderr() -> (std::process::Stdio, std::os::unix::net::UnixStream, usize) {
+    use std::io::Write;
     use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
+
+    let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let padding = [b'x'; 4096];
+    let mut written = 0;
+    loop {
+        match writer.write(&padding) {
+            Ok(n) => written += n,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("filling test stderr: {error}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+    (OwnedFd::from(writer).into(), reader, written)
+}
+
+#[test]
+fn a_claim_on_a_gauge_override_is_sent_before_the_override_is_announced() {
+    use std::io::Read;
+
+    let op = Operator::new(false, FILES);
+    let profile = op.claude();
+    tool(&op.path("bin"), "claude", ASK);
+    let until = stamp(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
+    let settings = op.path("override.toml");
+    std::fs::write(
+        &settings,
+        format!(
+            "gauge_override = [{{ account = 'claude:testing', used = 71, until = '{until}' }}]"
+        ),
+    )
+    .unwrap();
+    op.gauge("claude:testing", Some(&profile), "exit 17");
+    let api = work_api(op.claim());
+    let (stderr, mut reader, written) = full_stderr();
+    let child = op
+        .work(&api)
+        .env("CLAUDE_CONFIG_DIR", &profile)
+        .args(["--launch", "recorded", "--worktree"])
+        .arg(&op.work)
+        .arg("--settings")
+        .arg(settings)
+        .args(["--", "claude"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    // Nothing reads stderr yet, so a line printed before the claim would hold the claim back.
+    let claimed = wait_for(20, || !api.requests().is_empty());
+    std::thread::scope(|scope| {
+        let drain = scope.spawn(|| {
+            let mut stderr = Vec::new();
+            reader.read_to_end(&mut stderr).unwrap();
+            String::from_utf8(stderr.split_off(written)).unwrap()
+        });
+        let out = child.wait_with_output().unwrap();
+        let stderr = drain.join().unwrap();
+        assert!(claimed, "blocked stderr held the claim back: {stderr}");
+        assert!(out.status.success(), "{stderr}");
+        assert!(api.requests()[0].path.ends_with("/claims"), "{stderr}");
+        let said = format!("gauge_override 71% until {until} stands in");
+        assert_eq!(stderr.matches(&said).count(), 1, "{stderr}");
+    });
+}
+
+fn start_blocked_at_push_through_boundary(reset_first: bool) {
+    use std::io::Read;
     use std::process::Stdio;
 
     let op = Operator::new(false, FILES);
@@ -696,22 +806,11 @@ fn start_blocked_at_push_through_boundary(reset_first: bool) {
         &weekly(99, Some(&stamp(reset))),
     );
     let api = work_api(op.claim());
-    let (mut reader, mut writer) = UnixStream::pair().unwrap();
-    writer.set_nonblocking(true).unwrap();
-    let padding = [b'x'; 4096];
-    let mut written = 0;
-    loop {
-        match writer.write(&padding) {
-            Ok(n) => written += n,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(error) => panic!("filling test stderr: {error}"),
-        }
-    }
-    writer.set_nonblocking(false).unwrap();
+    let (stderr, mut reader, written) = full_stderr();
     let child = op
         .work(&api)
         .stdout(Stdio::piped())
-        .stderr(Stdio::from(OwnedFd::from(writer)))
+        .stderr(stderr)
         .spawn()
         .unwrap();
     let read_in_time = wait_for(3, || op.path("gauge-calls").is_file());

@@ -147,6 +147,44 @@ fn overrides_must_match_the_account_and_reset_and_still_be_live() {
 }
 
 #[test]
+fn a_gauge_override_stands_in_for_two_failed_reads_until_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "claude:example");
+    cmd.args(SETTINGS).env("USED", "null");
+    let file = dir.path().join("cm/settings.toml");
+    let write = |used: u32, hours: i64| {
+        let at = time::OffsetDateTime::now_utc() + time::Duration::hours(hours);
+        let (hour, minute, second) = at.to_hms();
+        let until = format!("{}T{hour:02}:{minute:02}:{second:02}Z", at.date());
+        let entry = format!("{{ account = 'claude:example', used = {used}, until = '{until}' }}");
+        fs::write(&file, format!("gauge_override = [{entry}]")).unwrap();
+        until
+    };
+    let until = write(71, 1);
+    let allowed = check(&mut cmd, true, 2);
+    let reason = format!("claude:example may start (gauge override 71% until {until})");
+    assert!(allowed.contains(&reason), "{allowed}");
+    // A real reading wins.
+    let held = check(cmd.env("USED", "95"), false, 1);
+    assert!(
+        held.contains("95% weekly") && !held.contains("override"),
+        "{held}"
+    );
+    cmd.env("USED", "null");
+    write(90, 1);
+    let held = check(&mut cmd, false, 2);
+    assert!(held.contains("gauge_override 90%"), "{held}");
+    let until = write(71, -1);
+    let held = check(&mut cmd, false, 2);
+    for reason in ["gauge unread", &format!("gauge_override ended at {until}")] {
+        assert!(held.contains(reason), "{held}");
+    }
+    write(71, 8 * 24);
+    let refused = check(&mut cmd, false, 0);
+    assert!(refused.contains("more than seven days"), "{refused}");
+}
+
+#[test]
 fn bad_accounts_and_invalid_settings_fail_before_the_read() {
     for (name, reason) in [
         ("claude", "expected codex or claude:<profile>"),
