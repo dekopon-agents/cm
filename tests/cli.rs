@@ -37,7 +37,8 @@ fn an_answer_with_one_extra_key_is_an_error_naming_it() {
     let api = StandIn::start(|_, _| {
         (
             200,
-            r#"{"version":"0.1.0","schema":1,"min_client":"0.20.0","added":true}"#.to_owned(),
+            r#"{"version":"0.1.0","schema":1,"open":[],"min_client":"0.20.0","added":true}"#
+                .to_owned(),
         )
     });
     let dir = tempfile::tempdir().unwrap();

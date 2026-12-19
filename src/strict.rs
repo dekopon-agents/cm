@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn an_extra_key_is_named_with_its_path() {
-        let health = br#"{"version":"0.1.0","schema":1,"min_client":"0.20.0","extra":1}"#;
+        let health = br#"{"version":"0.1.0","schema":1,"open":[],"min_client":"0.20.0","extra":1}"#;
         assert_eq!(
             unknown_key("get_health", health).as_deref(),
             Some("$.extra")
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn a_known_answer_names_nothing() {
-        let health = br#"{"version":"0.1.0","schema":1,"min_client":"0.20.0"}"#;
+        let health = br#"{"version":"0.1.0","schema":1,"open":[],"min_client":"0.20.0"}"#;
         assert_eq!(unknown_key("get_health", health), None);
     }
 

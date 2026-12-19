@@ -185,7 +185,7 @@ pub fn creations(api: &StandIn) -> Vec<Request> {
         .collect()
 }
 
-pub const HEALTH: &str = r#"{"version":"0.1.0","schema":1,"min_client":"0.20.0"}"#;
+pub const HEALTH: &str = r#"{"version":"0.1.0","schema":1,"open":[],"min_client":"0.20.0"}"#;
 
 /// Runs the built `cm` with the stand-in's address and a token folder.
 pub fn cm(url: &str, tokens: &Path, args: &[&str]) -> Output {
