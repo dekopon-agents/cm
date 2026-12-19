@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::env;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
@@ -51,10 +52,162 @@ const CARD: &str = "cm.card";
 const REQUESTED_CARD: &str = "cm.requested_card";
 const LANE: &str = "cm.lane";
 const ACCOUNT_KEY: &str = "cm.account";
+/// The loop's `[telemetry]`, passed to the cm processes it starts: the endpoint, and the path of
+/// the headers file, never its contents.
+const SETTINGS_ENDPOINT: &str = "CM_TRACES_ENDPOINT";
+const SETTINGS_HEADERS: &str = "CM_TRACES_HEADERS_FILE";
 
 struct Target {
     endpoint: Uri,
     transport: Transport,
+    source: Source,
+}
+
+/// Where the exporter's endpoint and headers came from.
+enum Source {
+    /// The `OTEL_*` variables, whose headers the SDK and the relay read.
+    Environment,
+    /// The runner settings' `[telemetry]`.
+    Settings {
+        headers_file: Option<PathBuf>,
+        headers: HeaderMap,
+    },
+}
+
+/// `[telemetry]` in the runner settings: where traces go when no `OTEL_*` endpoint is set.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    traces_endpoint: String,
+    /// A file only its owner can read, holding one `Name=value` header per line.
+    headers_file: Option<PathBuf>,
+}
+
+/// `[telemetry]` with its headers file read.
+pub struct Configured {
+    endpoint: String,
+    headers: Option<(PathBuf, HeaderMap)>,
+}
+
+impl Settings {
+    /// Reads the headers file, a relative path starting at `base`, the settings file's folder.
+    pub fn load(self, base: &Path) -> Result<Configured, Error> {
+        let headers = match self.headers_file {
+            Some(file) => {
+                // The workers the loop starts run in other folders.
+                let file = base.join(file);
+                let file = std::path::absolute(&file).map_err(|e| Error::io(&file, e))?;
+                let headers = read_headers(&file).map_err(|problems| {
+                    Error::Input(format!(
+                        "[telemetry] headers_file {}: {}",
+                        file.display(),
+                        listed(&problems)
+                    ))
+                })?;
+                Some((file, headers))
+            }
+            None => None,
+        };
+        Ok(Configured {
+            endpoint: self.traces_endpoint,
+            headers,
+        })
+    }
+}
+
+impl Configured {
+    /// What the loop that started this process passed on.
+    fn inherited() -> Result<Option<Self>, ConfigError> {
+        let Some(endpoint) = setting(SETTINGS_ENDPOINT)? else {
+            return Ok(None);
+        };
+        let headers = match env::var_os(SETTINGS_HEADERS).filter(|path| !path.is_empty()) {
+            Some(file) => {
+                let file = PathBuf::from(file);
+                let headers = read_headers(&file)
+                    .map_err(|problems| ConfigError::Headers(file.clone(), problems))?;
+                Some((file, headers))
+            }
+            None => None,
+        };
+        Ok(Some(Self { endpoint, headers }))
+    }
+}
+
+/// What is wrong with a headers file. None of them carries a header's value.
+#[derive(Debug)]
+pub enum HeadersProblem {
+    Read(std::io::Error),
+    /// Its mode lets someone other than its owner read it, or anyone run it.
+    Mode(u32),
+    NoEquals(usize),
+    Name(usize),
+    Value(usize),
+}
+
+impl std::fmt::Display for HeadersProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(error) => write!(f, "{error}"),
+            Self::Mode(mode) => write!(f, "mode {mode:04o} is wider than 0600"),
+            Self::NoEquals(line) => write!(f, "line {line}: not Name=value"),
+            Self::Name(line) => write!(f, "line {line}: not a header name"),
+            Self::Value(line) => write!(f, "line {line}: not a header value"),
+        }
+    }
+}
+
+fn listed(problems: &[HeadersProblem]) -> String {
+    let problems: Vec<_> = problems.iter().map(ToString::to_string).collect();
+    problems.join(", ")
+}
+
+/// One `Name=value` header per line, blank lines skipped, from a file whose mode is at most
+/// 0600. Every problem is reported, by line number.
+fn read_headers(path: &Path) -> Result<HeaderMap, Vec<HeadersProblem>> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let mut file = std::fs::File::open(path).map_err(|e| vec![HeadersProblem::Read(e)])?;
+    let mode = file
+        .metadata()
+        .map_err(|e| vec![HeadersProblem::Read(e)])?
+        .permissions()
+        .mode()
+        & 0o7777;
+    let mut problems = Vec::new();
+    if mode & !0o600 != 0 {
+        problems.push(HeadersProblem::Mode(mode));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| vec![HeadersProblem::Read(e)])?;
+    let mut headers = HeaderMap::new();
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            problems.push(HeadersProblem::NoEquals(number));
+            continue;
+        };
+        let name = http::HeaderName::from_bytes(name.trim().as_bytes());
+        let value = HeaderValue::from_str(value.trim());
+        // Their errors say only which part failed to parse, which the problem names.
+        match (name, value) {
+            (Ok(name), Ok(mut value)) => {
+                value.set_sensitive(true);
+                headers.append(name, value);
+            }
+            (Err(_), _) => problems.push(HeadersProblem::Name(number)),
+            (_, Err(_)) => problems.push(HeadersProblem::Value(number)),
+        }
+    }
+    match problems.is_empty() {
+        true => Ok(headers),
+        false => Err(problems),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +230,7 @@ enum ConfigError {
     GrpcClient(tonic::transport::Error),
     Listener(std::io::Error),
     Exporter(ExporterBuildError),
+    Headers(PathBuf, Vec<HeadersProblem>),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -99,6 +253,14 @@ impl std::fmt::Display for ConfigError {
                 f.write_str("invalid OTLP exporter configuration")
             }
             Self::Exporter(ExporterBuildError::InternalFailure(reason)) => f.write_str(reason),
+            Self::Headers(path, problems) => {
+                write!(
+                    f,
+                    "{SETTINGS_HEADERS} {}: {}",
+                    path.display(),
+                    listed(problems)
+                )
+            }
         }
     }
 }
@@ -126,13 +288,28 @@ fn inherited(name: &str) -> Option<String> {
 }
 
 impl Target {
-    fn read() -> Result<Option<Self>, ConfigError> {
+    /// From the `OTEL_*` variables, else from `configured`, else from what the loop passed on.
+    fn read(configured: Option<Configured>) -> Result<Option<Self>, ConfigError> {
         let specific = setting("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")?;
-        let (endpoint, common) = match specific {
-            Some(endpoint) => (endpoint, false),
+        let (endpoint, common, source) = match specific {
+            Some(endpoint) => (endpoint, false, Source::Environment),
             None => match setting("OTEL_EXPORTER_OTLP_ENDPOINT")? {
-                Some(endpoint) => (endpoint, true),
-                None => return Ok(None),
+                Some(endpoint) => (endpoint, true, Source::Environment),
+                None => {
+                    let configured = match configured {
+                        Some(configured) => configured,
+                        None => match Configured::inherited()? {
+                            Some(configured) => configured,
+                            None => return Ok(None),
+                        },
+                    };
+                    let (headers_file, headers) = configured.headers.unzip();
+                    let source = Source::Settings {
+                        headers_file,
+                        headers: headers.unwrap_or_default(),
+                    };
+                    (configured.endpoint, false, source)
+                }
             },
         };
         if setting("OTEL_SDK_DISABLED")?.is_some_and(|value| value.eq_ignore_ascii_case("true"))
@@ -175,7 +352,17 @@ impl Target {
         Ok(Some(Self {
             endpoint,
             transport,
+            source,
         }))
+    }
+
+    /// The headers this process sends with each export: none of its own when the SDK and
+    /// the relay read them from the environment.
+    fn headers(&self) -> HeaderMap {
+        match &self.source {
+            Source::Environment => HeaderMap::new(),
+            Source::Settings { headers, .. } => headers.clone(),
+        }
     }
 
     fn exporter(&self) -> Result<SpanExporter, ConfigError> {
@@ -184,6 +371,7 @@ impl Target {
             Transport::Grpc => {
                 let builder = builder
                     .with_tonic()
+                    .with_metadata(tonic::metadata::MetadataMap::from_headers(self.headers()))
                     .with_endpoint(self.endpoint.to_string());
                 if self.endpoint.scheme_str() == Some("https") {
                     builder
@@ -198,7 +386,7 @@ impl Target {
                 // configured headers to the collector the operator configured.
                 builder
                     .with_http()
-                    .with_http_client(http_client()?)
+                    .with_http_client(http_client(self.headers())?)
                     .with_protocol(if transport == Transport::HttpJson {
                         Protocol::HttpJson
                     } else {
@@ -222,8 +410,10 @@ fn timeout() -> Duration {
     .unwrap_or(OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT)
 }
 
-fn http_client() -> Result<reqwest::Client, ConfigError> {
+/// `headers` go with every request the client sends.
+fn http_client(headers: HeaderMap) -> Result<reqwest::Client, ConfigError> {
     reqwest::Client::builder()
+        .default_headers(headers)
         .timeout(timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -309,8 +499,8 @@ struct Export {
     provider: SdkTracerProvider,
 }
 
-fn tracing() -> Result<Option<(Tracing, Export)>, ConfigError> {
-    let Some(target) = Target::read()? else {
+fn tracing(configured: Option<Configured>) -> Result<Option<(Tracing, Export)>, ConfigError> {
+    let Some(target) = Target::read(configured)? else {
         return Ok(None);
     };
     // Git and the harness wait synchronously. Keep the exporter and its timers
@@ -355,8 +545,10 @@ fn tracing() -> Result<Option<(Tracing, Export)>, ConfigError> {
     )))
 }
 
-pub async fn run<T>(future: impl Future<Output = T>) -> T {
-    let (tracing, export) = match tracing() {
+/// Runs `future` traced when the `OTEL_*` variables, `configured` or the loop that started this
+/// process name a collector.
+pub async fn run<T>(configured: Option<Configured>, future: impl Future<Output = T>) -> T {
+    let (tracing, export) = match tracing(configured) {
         Ok(Some(tracing)) => tracing,
         Ok(None) => return future.await,
         Err(error) => {
@@ -930,9 +1122,13 @@ impl Span {
         args: &[String],
         launch: Launch<'_>,
     ) -> Option<relay::Relay> {
-        command.env_remove(ACCOUNT).env_remove(START);
+        command
+            .env_remove(ACCOUNT)
+            .env_remove(START)
+            .env_remove(SETTINGS_ENDPOINT)
+            .env_remove(SETTINGS_HEADERS);
         // Strip all runner exporter settings even if tracing failed to start.
-        let mut configured = false;
+        let mut configured = enabled() || env::var_os(SETTINGS_ENDPOINT).is_some();
         for (key, _) in env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"OTEL_") {
                 configured = true;
@@ -1038,6 +1234,15 @@ impl Span {
 
 pub fn runner_child(command: &mut Spec, account: Option<&str>) {
     let context = Context::current();
+    if let Some(tracing) = context.get::<Tracing>()
+        && let Source::Settings { headers_file, .. } = &tracing.target.source
+    {
+        command.env(SETTINGS_ENDPOINT, tracing.target.endpoint.to_string());
+        match headers_file {
+            Some(file) => command.env(SETTINGS_HEADERS, file),
+            None => command.env_remove(SETTINGS_HEADERS),
+        };
+    }
     if context.get::<Tracing>().is_some()
         && let Some(start) = context.get::<Start>()
     {
@@ -1073,5 +1278,104 @@ fn inject(context: &Context, command: &mut Spec) {
         } else {
             command.env_remove(variable);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{HeadersProblem, Settings, read_headers};
+
+    fn file(dir: &tempfile::TempDir, text: &str, mode: u32) -> std::path::PathBuf {
+        let path = dir.path().join("headers");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_headers_file_gives_each_line_as_a_sensitive_header() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [0o600, 0o400] {
+            let path = file(
+                &dir,
+                "Authorization=Basic a2V5Og==\n\n x-stream = cm \n",
+                mode,
+            );
+            let headers = read_headers(&path).unwrap();
+            assert_eq!(headers["authorization"], "Basic a2V5Og==");
+            assert!(headers["authorization"].is_sensitive());
+            assert_eq!(headers["x-stream"], "cm");
+            assert_eq!(headers.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_headers_file_with_a_bad_line_refuses_the_settings_naming_each_line_not_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(
+            &dir,
+            "Authorization=Basic secret-one\nsecret-two\nbad name=secret-three\nx=secret\u{7}four\n",
+            0o600,
+        );
+        let problems = read_headers(&path).unwrap_err();
+        assert!(matches!(
+            problems[..],
+            [
+                HeadersProblem::NoEquals(2),
+                HeadersProblem::Name(3),
+                HeadersProblem::Value(4)
+            ]
+        ));
+        let error = Settings {
+            traces_endpoint: "https://collector.invalid/v1/traces".to_owned(),
+            headers_file: Some(path.clone()),
+        }
+        .load(dir.path())
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "[telemetry] headers_file {}: line 2: not Name=value, line 3: not a header name, \
+                 line 4: not a header value",
+                path.display()
+            )
+        );
+        assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[test]
+    fn a_headers_file_wider_than_0600_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [0o644, 0o640, 0o700, 0o604] {
+            let path = file(&dir, "Authorization=Basic secret\n", mode);
+            let problems = read_headers(&path).unwrap_err();
+            assert!(
+                matches!(problems[..], [HeadersProblem::Mode(found)] if found == mode),
+                "{mode:o}: {problems:?}"
+            );
+            assert_eq!(
+                problems[0].to_string(),
+                format!("mode {mode:04o} is wider than 0600")
+            );
+        }
+    }
+
+    #[test]
+    fn a_relative_headers_file_starts_at_the_settings_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        file(&dir, "x=y\n", 0o600);
+        let configured = Settings {
+            traces_endpoint: "http://collector.invalid".to_owned(),
+            headers_file: Some("headers".into()),
+        }
+        .load(dir.path())
+        .unwrap();
+        let (path, headers) = configured.headers.unwrap();
+        assert_eq!(path, dir.path().join("headers"));
+        assert_eq!(headers["x"], "y");
     }
 }

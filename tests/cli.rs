@@ -170,6 +170,42 @@ fn a_refusal_names_its_code_and_a_missing_token_names_its_file() {
 }
 
 #[test]
+fn the_api_address_comes_from_the_config_unless_cm_api_is_set() {
+    let configured = StandIn::start(|_, _| (404, problem("no_such_card", "no card")));
+    let given = StandIn::start(|_, _| (404, problem("no_such_card", "no card")));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    std::fs::create_dir_all(dir.path().join("cm")).unwrap();
+    let show = |api: Option<&str>| {
+        let mut command = cm_command();
+        command
+            .env_remove("CM_API")
+            .env("CM_TOKEN_DIR", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(["--epoch", "demo", "card", "show", "--card", "card-9"]);
+        if let Some(api) = api {
+            command.env("CM_API", api);
+        }
+        text(&command.output().unwrap()).1
+    };
+    let missing = show(None);
+    assert!(
+        missing.contains("set CM_API or api in the user's cm config"),
+        "{missing}"
+    );
+    std::fs::write(
+        dir.path().join("cm/config.toml"),
+        format!("api = {:?}\n", format!("{}/", configured.url)),
+    )
+    .unwrap();
+    assert!(show(None).contains("refused no_such_card"));
+    assert_eq!(configured.requests().len(), 1);
+    assert!(show(Some(&given.url)).contains("refused no_such_card"));
+    assert_eq!(given.requests().len(), 1);
+    assert_eq!(configured.requests().len(), 1);
+}
+
+#[test]
 fn a_command_on_a_route_with_no_epoch_still_needs_one() {
     let api = StandIn::start(|_, _| (200, "{}".to_owned()));
     let dir = tempfile::tempdir().unwrap();
