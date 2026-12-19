@@ -277,6 +277,56 @@ fn five_consecutive_failures_report_the_last_error_and_recovery_rearms() {
 }
 
 #[test]
+fn a_successful_board_breaks_the_failure_streak_even_if_events_fail() {
+    let dir = rig();
+    let api = StandIn::start(|req, n| {
+        if (4..6).contains(&n) {
+            quiet(req)
+        } else {
+            (503, problem("store", &format!("failure {n}")))
+        }
+    });
+    // Four failures, board and yields succeed, then events and four boards fail.
+    let out = wake(dir.path(), &api, &["--log", "actions"]);
+    assert!(
+        out.contains("kind=api_down") && out.contains("failure 10"),
+        "{out}"
+    );
+    assert_eq!(api.requests().len(), 11);
+}
+
+#[test]
+fn a_reported_outage_does_not_hide_a_later_epoch_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b", "c", "d", "e", "f", "g"] {
+        token(&dir.path().join("tokens"), name, "read", None);
+    }
+    let api = StandIn::start(|req, _| match req.path.split('/').nth(3).unwrap() {
+        "g" if req.path.ends_with("/yields") => (
+            200,
+            json!({"yields":[{"card":"waiting","lane":"owner","kind":"round_cap",
+                    "opened":1,"age":1801}]})
+            .to_string(),
+        ),
+        "a" | "g" => quiet(req),
+        name => (
+            401,
+            problem("token_expired", &format!("expired for {name}")),
+        ),
+    });
+    let down = wake(dir.path(), &api, &[]);
+    assert!(
+        down.contains("kind=api_down") && down.contains("expired for f"),
+        "{down}"
+    );
+    let next = wake(dir.path(), &api, &[]);
+    assert!(
+        next.contains("kind=yield") && next.contains("card=waiting"),
+        "{next}"
+    );
+}
+
+#[test]
 fn discovery_and_repeated_epoch_selection_read_only_the_right_epochs() {
     let dir = rig();
     for name in ["two", "three"] {

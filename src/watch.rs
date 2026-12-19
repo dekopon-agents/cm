@@ -80,7 +80,8 @@ struct State {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Epoch {
-    cards: Vec<Cause>,
+    #[serde(alias = "cards")]
+    reported: Vec<Cause>,
     loops: BTreeMap<PathBuf, Vec<Cause>>,
     noted: BTreeSet<String>,
     live: BTreeSet<String>,
@@ -96,7 +97,7 @@ enum Api {
 }
 
 impl Api {
-    /// One API shared by all epochs. Report one outage even across restarts.
+    /// Count consecutive failures across epochs, independently of what was reported.
     fn failed(&mut self) -> bool {
         *self = match self {
             Self::Up => Self::Failing(1),
@@ -267,9 +268,11 @@ impl Args {
             .entry(epoch.as_str().to_ascii_lowercase())
             .or_default();
         let mut read = Read::default();
-        match self.read(epoch, seen, loops, &mut read).await {
+        match self
+            .read(epoch, seen, loops, &mut read, &mut state.api)
+            .await
+        {
             Ok(()) => {
-                state.api = Api::Up;
                 for line in read.log {
                     self.log(format!("{epoch} {line}"))?;
                 }
@@ -278,24 +281,27 @@ impl Args {
                     seen.live = read.live;
                     seen.read_to = read.read_to;
                 }
-                if let Some(cause) = first_new(&mut seen.cards, read.cards) {
+                if let Some(cause) = first_new(&mut seen.reported, read.cards) {
                     return Ok(Some(wake(cause)));
                 }
             }
             Err(error @ (Error::Io { .. } | Error::Input(_))) => return Err(error),
             Err(error) => {
                 tracing::debug!(%epoch, %error, "watch read failed");
-                // An error later in the poll (for example, reading a ship) cannot
-                // hide a decision already found, or clear an earlier notice.
-                if let Some(cause) = read.cards.into_iter().find(|c| !seen.cards.contains(c)) {
-                    seen.cards.push(cause.clone());
-                    return Ok(Some(wake(cause)));
-                }
-                if state.api.failed() {
+                // A healthy neighbour breaks the streak but cannot clear this epoch's
+                // notice. Only a successful poll here retires it through first_new.
+                if state.api.failed() && !seen.reported.contains(&Cause::ApiDown) {
+                    seen.reported.push(Cause::ApiDown);
                     return Ok(Some(Wake {
                         error: Some(error.to_string().lines().collect::<Vec<_>>().join(" ")),
                         ..wake(Cause::ApiDown)
                     }));
+                }
+                // An error later in the poll (for example, reading a ship) cannot
+                // hide a decision already found, or clear an earlier notice.
+                if let Some(cause) = read.cards.into_iter().find(|c| !seen.reported.contains(c)) {
+                    seen.reported.push(cause.clone());
+                    return Ok(Some(wake(cause)));
                 }
             }
         }
@@ -314,10 +320,14 @@ impl Args {
         seen: &Epoch,
         loops: &[&Local],
         read: &mut Read,
+        api: &mut Api,
     ) -> Result<(), Error> {
         let name = epoch.as_str();
         // Read the board first so a newly opened round cap can't slip past the yield rule.
         let board = call!(with(epoch, "read")?, get_board, name, None)?;
+        // Every poll stops at its first failed call. The first success therefore
+        // breaks any streak, even if a later call in this poll fails.
+        *api = Api::Up;
         let listed = call!(with(epoch, "read")?, list_yields, name)?;
         for line in &listed.yields {
             if line.age.is_some_and(|age| age > self.yield_grace)
