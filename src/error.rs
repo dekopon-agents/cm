@@ -80,6 +80,12 @@ pub enum Error {
         path: PathBuf,
         why: std::io::Error,
     },
+    /// Registration stopped after the API confirmed the preceding ideas.
+    IdeaRegistration {
+        path: String,
+        registered: Vec<String>,
+        why: Box<Error>,
+    },
     /// `card create` found a planned card of the new card's repository beside it that is
     /// unanswered, or an `--alone` that names no card to answer: nothing was pushed or
     /// registered.
@@ -207,6 +213,7 @@ impl Error {
             | Self::SecretExists(_)
             | Self::SecretNotKept { .. }
             | Self::SecretNotDeleted { .. }
+            | Self::IdeaRegistration { .. }
             | Self::Neighbours(_)
             | Self::Unmovable { .. }
             | Self::MissingEpoch
@@ -453,6 +460,18 @@ impl fmt::Display for Error {
                 f.write_str("the why was not sent: ")?;
                 let named: Vec<String> = problems.iter().map(ToString::to_string).collect();
                 f.write_str(&named.join("; "))
+            }
+            Self::IdeaRegistration {
+                path,
+                registered,
+                why,
+            } => {
+                write!(f, "{path}: {why}\nalready registered: ")?;
+                if registered.is_empty() {
+                    f.write_str("none")
+                } else {
+                    f.write_str(&registered.join(", "))
+                }
             }
             Self::PacketCard { card, why } => {
                 write!(f, "the packet's card {card} was not read: {why}")

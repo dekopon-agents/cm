@@ -2449,6 +2449,124 @@
         "title": "HoldView_WaitsHold",
         "type": "object"
       },
+      "IdeaCard": {
+        "additionalProperties": false,
+        "description": "A card carded from an idea, and where it stands.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/StateWord"
+          }
+        },
+        "required": [
+          "epoch",
+          "card",
+          "state"
+        ],
+        "title": "IdeaCard",
+        "type": "object"
+      },
+      "IdeaLine": {
+        "additionalProperties": false,
+        "description": "An idea as its newest revision says it, with every card carded from it, `[]` for none.\n`title`, `summary` and `maturity` are left out together for an idea last registered\nbefore its file was read.",
+        "properties": {
+          "cards": {
+            "items": {
+              "$ref": "#/components/schemas/IdeaCard"
+            },
+            "type": "array"
+          },
+          "idea": {
+            "type": "string"
+          },
+          "maturity": {
+            "$ref": "#/components/schemas/MaturityView"
+          },
+          "newest": {
+            "$ref": "#/components/schemas/IdeaRevision"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "idea",
+          "newest",
+          "cards"
+        ],
+        "title": "IdeaLine",
+        "type": "object"
+      },
+      "IdeaRevision": {
+        "additionalProperties": false,
+        "description": "One revision of an idea: the commit and path that hold its file, the `sub` of the token\nthat registered it and when. `by` and `at` are left out of one registered before the\nstore kept them.",
+        "properties": {
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "by": {
+            "type": "string"
+          },
+          "commit": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "commit",
+          "path"
+        ],
+        "title": "IdeaRevision",
+        "type": "object"
+      },
+      "IdeaView": {
+        "additionalProperties": false,
+        "description": "One idea, and every revision of it, the newest last.",
+        "properties": {
+          "line": {
+            "$ref": "#/components/schemas/IdeaLine"
+          },
+          "revisions": {
+            "items": {
+              "$ref": "#/components/schemas/IdeaRevision"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "line",
+          "revisions"
+        ],
+        "title": "IdeaView",
+        "type": "object"
+      },
+      "Ideas": {
+        "additionalProperties": false,
+        "properties": {
+          "ideas": {
+            "items": {
+              "$ref": "#/components/schemas/IdeaLine"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ideas"
+        ],
+        "title": "Ideas",
+        "type": "object"
+      },
       "KitRow": {
         "additionalProperties": false,
         "description": "What a lane's workers run on, and the recipe their packets are compiled from. The\nharness, model and effort here are the lane's first, which a card that names no model\nis started on; `also` lists the others a card may name, each model once, and is left\nout for none.",
@@ -2853,6 +2971,173 @@
         "title": "Logged",
         "type": "object"
       },
+      "MaturityView": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/MaturityView_CapturedIdea"
+          },
+          {
+            "$ref": "#/components/schemas/MaturityView_BuildIdea"
+          },
+          {
+            "$ref": "#/components/schemas/MaturityView_WaitingIdea"
+          },
+          {
+            "$ref": "#/components/schemas/MaturityView_FinishedIdea"
+          },
+          {
+            "$ref": "#/components/schemas/MaturityView_FoldedIdea"
+          },
+          {
+            "$ref": "#/components/schemas/MaturityView_DroppedIdea"
+          }
+        ],
+        "description": "Where an idea stands.",
+        "discriminator": {
+          "mapping": {
+            "build": "#/components/schemas/MaturityView_BuildIdea",
+            "captured": "#/components/schemas/MaturityView_CapturedIdea",
+            "dropped": "#/components/schemas/MaturityView_DroppedIdea",
+            "finished": "#/components/schemas/MaturityView_FinishedIdea",
+            "folded": "#/components/schemas/MaturityView_FoldedIdea",
+            "waiting": "#/components/schemas/MaturityView_WaitingIdea"
+          },
+          "propertyName": "kind"
+        },
+        "type": "object"
+      },
+      "MaturityView_BuildIdea": {
+        "additionalProperties": false,
+        "description": "The verdict is build: cards may be written.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "build"
+            ],
+            "example": "build",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "MaturityView_BuildIdea",
+        "type": "object"
+      },
+      "MaturityView_CapturedIdea": {
+        "additionalProperties": false,
+        "description": "Written down, with no verdict yet.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "captured"
+            ],
+            "example": "captured",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "MaturityView_CapturedIdea",
+        "type": "object"
+      },
+      "MaturityView_DroppedIdea": {
+        "additionalProperties": false,
+        "description": "Dropped, and why.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "dropped"
+            ],
+            "example": "dropped",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "reason"
+        ],
+        "title": "MaturityView_DroppedIdea",
+        "type": "object"
+      },
+      "MaturityView_FinishedIdea": {
+        "additionalProperties": false,
+        "description": "The work landed or the question was answered.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "finished"
+            ],
+            "example": "finished",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "MaturityView_FinishedIdea",
+        "type": "object"
+      },
+      "MaturityView_FoldedIdea": {
+        "additionalProperties": false,
+        "description": "What is left lives in the idea `into`.",
+        "properties": {
+          "into": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "folded"
+            ],
+            "example": "folded",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "into"
+        ],
+        "title": "MaturityView_FoldedIdea",
+        "type": "object"
+      },
+      "MaturityView_WaitingIdea": {
+        "additionalProperties": false,
+        "description": "The verdict is not yet, and what it waits for.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "waiting"
+            ],
+            "example": "waiting",
+            "type": "string"
+          },
+          "waits_for": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "waits_for"
+        ],
+        "title": "MaturityView_WaitingIdea",
+        "type": "object"
+      },
+      "MaturityWord": {
+        "description": "Where an idea stands, as its file's `maturity` says it.",
+        "enum": [
+          "captured",
+          "build",
+          "waiting",
+          "finished",
+          "folded",
+          "dropped"
+        ],
+        "type": "string"
+      },
       "ModelBody": {
         "additionalProperties": false,
         "description": "The model a planned work card is to name, one its lane lists, or `null` for none,\nwhich leaves it to the lane's first; with the card's count of edits the caller read and\nthe lineage it was read in.",
@@ -3214,6 +3499,7 @@
             "already_zero": "#/components/schemas/Problem_Plain",
             "always_ask": "#/components/schemas/Problem_Plain",
             "bad_copy": "#/components/schemas/Problem_Plain",
+            "bad_idea": "#/components/schemas/Problem_Plain",
             "bad_lanes": "#/components/schemas/Problem_Plain",
             "bad_name": "#/components/schemas/Problem_Plain",
             "bad_request": "#/components/schemas/Problem_Plain",
@@ -3238,6 +3524,8 @@
             "header_fields": "#/components/schemas/Problem_Plain",
             "header_pinned": "#/components/schemas/Problem_Plain",
             "idea_changed": "#/components/schemas/Problem_Plain",
+            "idea_closed": "#/components/schemas/Problem_Plain",
+            "idea_in_use": "#/components/schemas/Problem_Plain",
             "key_reused": "#/components/schemas/Problem_Plain",
             "lane_full": "#/components/schemas/Problem_Plain",
             "last_in_front": "#/components/schemas/Problem_Plain",
@@ -3440,6 +3728,9 @@
               "store",
               "bad_template",
               "bad_rubric",
+              "bad_idea",
+              "idea_closed",
+              "idea_in_use",
               "unaccepted",
               "unknown_class",
               "other_lane",
@@ -5588,7 +5879,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.2.7"
+    "version": "0.2.9"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -7561,7 +7852,91 @@
         ]
       }
     },
+    "/v1/ideas": {
+      "get": {
+        "operationId": "list_ideas",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "maturity",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MaturityWord"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ideas"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Every idea by id, or those of one `maturity`: what its newest revision says, who\nregistered that and when, and the cards carded from it in every epoch.",
+        "tags": [
+          "Read"
+        ]
+      }
+    },
     "/v1/ideas/{idea}": {
+      "get": {
+        "operationId": "get_idea",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "idea",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdeaView"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "One idea, with every revision of it in the order they were registered. An idea the\nstore was not given is `unregistered`.",
+        "tags": [
+          "Read"
+        ]
+      },
       "put": {
         "operationId": "register_idea",
         "parameters": [
@@ -7608,7 +7983,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Register an idea's revision. The newest registered is the idea's newest.",
+        "summary": "Register an idea's revision. The newest registered is the idea's newest. Its file\nstarts with a TOML header between two `+++` lines: `id`, the idea's in the path;\n`title`; `summary`; `maturity`, one of `captured`, `build`, `waiting`, `finished`,\n`folded` and `dropped`; `sources`; `depends_on`, a list of ideas; and `waits_for`,\n`into` or `reason` for a waiting, folded or dropped idea. A header that is not so\nis `bad_idea`; an idea it names and the store was not given is `unregistered`; one\nthat would wait on itself is `cycle`. A fold into a folded or dropped idea, and\nthe folding or dropping of an idea another is folded into, is `idea_closed`.\nFinishing, folding or dropping an idea with a live card is `idea_in_use`.",
         "tags": [
           "Plan"
         ]

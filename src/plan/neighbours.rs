@@ -123,7 +123,7 @@ impl fmt::Display for Unread {
     }
 }
 
-/// Why a card file's header could not be read.
+/// Why a file's header could not be read.
 #[derive(Debug)]
 pub enum Unheaded {
     /// The file does not open with a `+++` line.
@@ -187,20 +187,25 @@ pub(crate) struct Header {
     adopt: Option<serde::de::IgnoredAny>,
 }
 
+/// The opening TOML header shared by cards and ideas.
+pub(super) fn read_header<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Unheaded> {
+    let mut lines = text.split_inclusive('\n');
+    if lines.next().map(str::trim_end) != Some("+++") {
+        return Err(Unheaded::Missing);
+    }
+    let mut toml = String::new();
+    for line in lines {
+        if line.trim_end() == "+++" {
+            return toml::from_str(&toml).map_err(Unheaded::Toml);
+        }
+        toml.push_str(line);
+    }
+    Err(Unheaded::Unclosed)
+}
+
 impl Header {
     pub(crate) fn read(text: &str) -> Result<Self, Unheaded> {
-        let mut lines = text.split_inclusive('\n');
-        if lines.next().map(str::trim_end) != Some("+++") {
-            return Err(Unheaded::Missing);
-        }
-        let mut toml = String::new();
-        for line in lines {
-            if line.trim_end() == "+++" {
-                return toml::from_str(&toml).map_err(Unheaded::Toml);
-            }
-            toml.push_str(line);
-        }
-        Err(Unheaded::Unclosed)
+        read_header(text)
     }
 
     fn never(&self) -> bool {

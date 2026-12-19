@@ -23,6 +23,20 @@ the epoch recorded with the claim when `--epoch` is omitted.
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
 `main` merges through a merge queue.
 
+## Ideas
+
+`cm idea register --at <commit> <file>...` reads the files at a commit on `origin/main` with
+each idea's `id` from the TOML header between `+++` lines. It checks for cycles before sending
+anything, then uses the plan token to register each idea after its `depends_on` and `into`
+targets in the batch. If the API refuses a file, cm stops and names the ideas already registered.
+For one file, `--file <file>` still works. An explicit `--idea <id>` must match the header.
+
+With the read token, `cm idea list` shows each idea's maturity, title and live card count across
+epochs. Use `--maturity build --without-live-card` to find build ideas with no planned, working
+or submitted card. `--json` keeps the API response shape. `cm idea show <id>` includes every
+revision and card. `cm idea standing` prints a Markdown page with links relative to the idea
+files. It names ideas without a checked header on stderr and omits them from the page.
+
 ## Manual work
 
 `cm work --lane <name>` starts a launch with the lane's work token and claims its head. Use a
