@@ -715,12 +715,16 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
     let blob = bytes(root, &["cat-file", "blob", &id]).map_err(|_| missing())?;
     let text = String::from_utf8(blob)
         .map_err(|_| Error::Input(format!("{path} at {commit} is not UTF-8")))?;
-    Ok(FileBody {
+    Ok(file_body(path.to_owned(), commit, text))
+}
+
+fn file_body(path: String, commit: &Oid, text: String) -> FileBody {
+    FileBody {
         commit: commit.to_string(),
         hash: sha256(text.as_bytes()),
-        path: path.to_owned(),
+        path,
         text,
-    })
+    }
 }
 
 /// Read a registered file from its commit, accepting only the bytes the pin names.
@@ -786,6 +790,29 @@ pub fn registered(file: &Path, at: &str) -> Result<FileBody, Error> {
     revision(&root, &path, &commit)
 }
 
+/// A check names the supplied commit but judges the bytes on disk, even on a draft branch.
+pub(crate) fn draft_body(file: &Path, at: &Oid) -> Result<FileBody, Error> {
+    let (_, path) = locate(file)?;
+    let (_, text) = read_draft(file)?;
+    Ok(file_body(path, at, text))
+}
+
+fn read_draft(file: &Path) -> Result<(&'static str, String), Error> {
+    let shown = file.display();
+    let meta = std::fs::symlink_metadata(file).map_err(|e| Error::io(file, e))?;
+    if !meta.is_file() {
+        return Err(Error::Input(format!("{shown} is not a regular file")));
+    }
+    let bytes = std::fs::read(file).map_err(|e| Error::io(file, e))?;
+    let text =
+        String::from_utf8(bytes).map_err(|e| Error::Input(format!("{shown} is not UTF-8: {e}")))?;
+    let mode = match meta.permissions().mode() & 0o111 {
+        0 => "100644",
+        _ => "100755",
+    };
+    Ok((mode, text))
+}
+
 /// A card file named on the command line, read once and checked, for `publish`: the
 /// checkout it is in, its path from the root, and its bytes as read. The checkout must be on
 /// `main`, and the file a regular UTF-8 file.
@@ -800,18 +827,7 @@ impl Draft {
     pub fn read(file: &Path) -> Result<Self, Error> {
         let (root, path) = locate(file)?;
         on_main(&root)?;
-        let shown = file.display();
-        let meta = std::fs::symlink_metadata(file).map_err(|e| Error::io(file, e))?;
-        if !meta.is_file() {
-            return Err(Error::Input(format!("{shown} is not a regular file")));
-        }
-        let bytes = std::fs::read(file).map_err(|e| Error::io(file, e))?;
-        let text = String::from_utf8(bytes)
-            .map_err(|e| Error::Input(format!("{shown} is not UTF-8: {e}")))?;
-        let mode = match meta.permissions().mode() & 0o111 {
-            0 => "100644",
-            _ => "100755",
-        };
+        let (mode, text) = read_draft(file)?;
         Ok(Self {
             root,
             path,
