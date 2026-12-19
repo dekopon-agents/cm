@@ -12,6 +12,7 @@
 mod adjudicate;
 mod api;
 mod board;
+mod clobber;
 mod compat;
 mod config;
 mod connector;
@@ -67,7 +68,7 @@ pub fn hex(bytes: &[u8]) -> String {
     after_help = "The API's address is CM_API, else api in the user's cm config \
 (~/.config/cm/config.toml). A token is read, on every call, from \
 <folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
-the lane for a work command and otherwise the scope (plan, run, read, admin, adjudicate).\n\n\
+the lane for a work command and otherwise the scope (plan, run, read, admin, adjudicate, label).\n\n\
 cm wraps Git for a card: `cm claim --worktree` checks the card out, and `cm submit --worktree` \
 commits, rebases onto main, pushes and registers. Run `cm submit` rather than committing, \
 rebasing and pushing by hand. Use Git by hand only for what cm stops on, as the line it prints \
@@ -103,6 +104,9 @@ enum Command {
     /// Ideas.
     #[command(subcommand)]
     Idea(IdeaCommand),
+    /// Inspect and judge changes to landed work.
+    #[command(subcommand)]
+    Clobber(clobber::Command),
     /// Cards.
     #[command(subcommand)]
     Card(CardCommand),
@@ -745,6 +749,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             generation: None,
             ..
         } => adjudicate::packet(&ctx, &card).await,
+        Command::Clobber(command) => command.run(&ctx).await,
         Command::Yields => adjudicate::yields(&ctx).await,
         Command::Moves { card } => adjudicate::moves(&ctx, &card).await,
         Command::Queue { lane } => adjudicate::queue(&ctx, &lane).await,

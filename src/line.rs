@@ -938,15 +938,6 @@ impl Checkout {
         pin: &types::Pin,
     ) -> Result<(String, FileBody), Error> {
         self.tip()?;
-        let reference = &pin.reference;
-        let commit = reference
-            .rsplit_once('@')
-            .ok_or_else(|| format!("its file reference {reference} pins no commit"))
-            .and_then(|(_, commit)| {
-                Oid::parse(commit)
-                    .map_err(|why| format!("its file reference {reference} pins no commit: {why}"))
-            })
-            .map_err(Error::Input)?;
         let name = format!("{card}.md");
         let mut paths: Vec<String> = Vec::new();
         for path in [
@@ -959,19 +950,7 @@ impl Checkout {
                 paths.push(path);
             }
         }
-        let mut misses = Vec::new();
-        for path in paths {
-            match git::revision(&self.root, &path, &commit) {
-                Ok(body) if body.hash.eq_ignore_ascii_case(&pin.hash) => return Ok((path, body)),
-                Ok(body) => misses.push(format!("{path} hashes to {}", body.hash)),
-                Err(why) => misses.push(why.to_string()),
-            }
-        }
-        Err(Error::Input(format!(
-            "no file at {commit} hashes to its registered hash {}: {}",
-            pin.hash,
-            misses.join("; ")
-        )))
+        git::pinned(&self.root, pin, paths)
     }
 
     /// What origin's main holds at `path`, if anything.

@@ -797,6 +797,70 @@ sent with an `adjudicate` token it mints in its own token folder. Starts count a
 `[run] ceiling` per hour, counting every start under `logs`, and a session's account is held
 by the weekly gauge and the spend limit like a lane's.
 
+## Reviewing rewrites
+
+`cm clobber list --epoch demo` shows each candidate and its current verdict. Add
+`--unjudged` for just the candidates awaiting a verdict, or `--json` to see the full
+records. Both list and packet use the read token.
+
+Set `CM_CARDS_DIR` to the cards folder in a local checkout, or pass `--cards <folder>`.
+It contains `<epoch>/<card>.md`. Run in the candidate repository with a matching origin,
+or give its checkout explicitly. Both checkouts must have the relevant Git history.
+
+```sh
+cm clobber packet --epoch demo --id 7 --checkout owner/project=/path/to/project
+```
+
+The packet includes the card files at their registered commits, checked against their
+hashes. It shows where the rewritten lines came from and where they were just before
+the later change, the corresponding diff hunks, the later commit message and the PR
+body (read with `gh` when a PR is recorded). Its last line gives the SHA-256 of all
+preceding bytes. With `--json` the fields are `packet` and `hash`.
+
+For a verdict, use the hash and candidate in a TOML file such as this one, replacing
+the example references with the commits and lines you checked.
+
+```toml
+verdict = "clobber"
+code = "superseded"
+packet = "<64 hex digits>"
+rule = "The replacement handles a different input format."
+confidence = "medium"
+falsifier = "A caller still uses the old format."
+
+[candidate]
+epoch = "demo"
+id = 7
+
+[[evidence]]
+kind = "path"
+ref = "owner/project:src/input.rs:2-8@abc1234"
+says = "The parser for the old format was removed."
+
+[[alternatives]]
+verdict = "not-clobber"
+kind = "refactor"
+why_not = "The new parser rejects the old format."
+```
+
+Use `alternatives = []` before the first table if there were none. Set `CM_MODEL`
+and `CM_SKILL_REVISION` or supply `--model` and `--skill-revision`. Mint the epoch's
+label token with `cm token mint` using `--scope label`. Judge also needs the read
+token to rebuild the packet. Give the same checkout options as for packet, plus
+any other checkouts cited in the why.
+
+```sh
+cm clobber judge --epoch demo --id 7 --why why.toml --checkout owner/project=/path/to/project
+cm clobber correct --epoch demo --id 7 --verdict not-clobber --kind rollback --reason "We reverted to restore service."
+```
+
+Judge resolves evidence as for `cm decide` before contacting the API. It sends the
+original TOML once if the packet still matches. The API checks the full why and
+accepts only one verdict. An admin correction appends the owner's reason verbatim.
+For either command, `clobber` takes a code (`wrong-problem`, `wrong-shape`,
+`over-built`, `taste`, `superseded`) and `not-clobber` takes a kind (`follow-on`,
+`own-fix`, `refactor`, `mechanical`, `rollback`).
+
 ## cm-ci in a workflow
 
 `cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci
