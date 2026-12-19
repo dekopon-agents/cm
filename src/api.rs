@@ -101,10 +101,19 @@ impl ClientHooks for Client {
     }
 }
 
-/// The API's address, `CM_API`.
+/// The API's address: `CM_API`, else `api` in the user's cm config.
 pub fn base() -> Result<String, Error> {
-    let base = std::env::var("CM_API")
-        .map_err(|_| Error::Input("CM_API is not set: the API's address".to_owned()))?;
+    let base = match std::env::var("CM_API") {
+        Ok(base) => base,
+        Err(std::env::VarError::NotPresent) => {
+            crate::config::Config::read()?.api.ok_or_else(|| {
+                Error::Input(
+                    "the API's address: set CM_API or api in the user's cm config".to_owned(),
+                )
+            })?
+        }
+        Err(error) => return Err(Error::Input(format!("CM_API: {error}"))),
+    };
     Ok(base.trim_end_matches('/').to_owned())
 }
 

@@ -499,6 +499,7 @@ mod tests {
             refusals(&ours(), &live),
             [
                 "Health: this cm requires `min_client`, which the API may leave out",
+                "Health: this cm requires `open`, which the API may leave out",
                 "Health: this cm requires `schema`, which the API may leave out",
                 "Health: this cm requires `version`, which the API may leave out",
             ]

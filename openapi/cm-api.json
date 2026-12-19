@@ -301,6 +301,286 @@
         "title": "ChangeView_SwapOf",
         "type": "object"
       },
+      "CheckBody": {
+        "additionalProperties": false,
+        "description": "A draft to check: its file, whose header names the card; the commit of the target\nrepository its judge reads, 40 hex characters; and the lane the card would go down.",
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "file": {
+            "$ref": "#/components/schemas/FileBody"
+          },
+          "lane": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "base",
+          "lane"
+        ],
+        "title": "CheckBody",
+        "type": "object"
+      },
+      "CheckJudged": {
+        "additionalProperties": false,
+        "description": "A check's verdict, who sent it and when.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/CheckVerdictView"
+          }
+        },
+        "required": [
+          "at",
+          "actor",
+          "verdict"
+        ],
+        "title": "CheckJudged",
+        "type": "object"
+      },
+      "CheckLine": {
+        "additionalProperties": false,
+        "description": "A line of drafts, which is a card id less one trailing `-` and digits: its checks,\noldest first, how many judged `fix` count since its last reset, and how many may\nbefore it is refused another check.",
+        "properties": {
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/CheckRow"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "line": {
+            "type": "string"
+          },
+          "refusals": {
+            "format": "uint32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "line",
+          "refusals",
+          "limit",
+          "checks"
+        ],
+        "title": "CheckLine",
+        "type": "object"
+      },
+      "CheckLines": {
+        "additionalProperties": false,
+        "description": "The epoch's lines of checked drafts, by name.",
+        "properties": {
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/CheckLine"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lines"
+        ],
+        "title": "CheckLines",
+        "type": "object"
+      },
+      "CheckMade": {
+        "additionalProperties": false,
+        "description": "A check just made: its id, which its verdict names, the packet its judge is handed,\nthe packet's hash, every recipe revision it carries, and what the judge is started on.",
+        "properties": {
+          "check": {
+            "type": "string"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineRow"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "check",
+          "packet",
+          "hash",
+          "pins",
+          "engine"
+        ],
+        "title": "CheckMade",
+        "type": "object"
+      },
+      "CheckRow": {
+        "additionalProperties": false,
+        "description": "One check as it stands: who made it and when, what it compiled, its verdict once it\nhas one, and the reset that took it out of its line's count, if one did.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "judged": {
+            "$ref": "#/components/schemas/CheckJudged"
+          },
+          "made": {
+            "$ref": "#/components/schemas/CheckView"
+          },
+          "reset": {
+            "$ref": "#/components/schemas/LineReset"
+          }
+        },
+        "required": [
+          "at",
+          "actor",
+          "made"
+        ],
+        "title": "CheckRow",
+        "type": "object"
+      },
+      "CheckVerdictBody": {
+        "additionalProperties": false,
+        "description": "A check's one verdict. `verdict` and `findings` read as a preflight's do, and a `fix`\ngives at least one finding; or `blocked` says why the judge could read nothing, with no\nverdict and `[]` for findings. One of `verdict` and `blocked` is sent. `session` is the\nsession the judge ran in, and `usage` as a submission's.",
+        "properties": {
+          "blocked": {
+            "type": "string"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/FindingBody"
+            },
+            "type": "array"
+          },
+          "session": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/CheckWord"
+          }
+        },
+        "required": [
+          "findings",
+          "session"
+        ],
+        "title": "CheckVerdictBody",
+        "type": "object"
+      },
+      "CheckVerdictView": {
+        "additionalProperties": false,
+        "description": "The verdict on a check: a verdict with its findings, or why the judge was blocked;\nwhat its run used; and the session it ran in.",
+        "properties": {
+          "blocked": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "check": {
+            "type": "string"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/FindingView"
+            },
+            "type": "array"
+          },
+          "session": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/CheckWord"
+          }
+        },
+        "required": [
+          "check",
+          "card",
+          "findings",
+          "session"
+        ],
+        "title": "CheckVerdictView",
+        "type": "object"
+      },
+      "CheckView": {
+        "additionalProperties": false,
+        "description": "A draft's preflight compiled before its card is registered: the check's id; the\ncard's, and the line of drafts it is on; the hash of its file; the lane it would go\ndown; the commit its judge reads; the packet's hash; every recipe revision the\npacket carries; and what the judge is started on.",
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "check": {
+            "type": "string"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineRow"
+          },
+          "file": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "line": {
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "check",
+          "card",
+          "line",
+          "file",
+          "lane",
+          "base",
+          "packet",
+          "pins",
+          "engine"
+        ],
+        "title": "CheckView",
+        "type": "object"
+      },
+      "CheckWord": {
+        "description": "The verdict of a check's judge.",
+        "enum": [
+          "accept",
+          "fix"
+        ],
+        "type": "string"
+      },
       "ChildBody": {
         "additionalProperties": false,
         "description": "A child card under the claim's card. `front` puts it in front of a bug card's subject.",
@@ -455,6 +735,223 @@
         "title": "ClaimReply_Claimed",
         "type": "object"
       },
+      "ClobberCandidate": {
+        "additionalProperties": false,
+        "description": "Commits are 40 hex digits, pr is an HTTPS pull URL, scanned_at is Unix seconds.\nThe card is its shipped id within the epoch. The scanner resolves forced ships.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "card_lines": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "clobbering_card": {
+            "type": "string"
+          },
+          "clobbering_commit": {
+            "type": "string"
+          },
+          "days_after_merge": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "extent": {
+            "$ref": "#/components/schemas/Extent"
+          },
+          "merge_commit": {
+            "type": "string"
+          },
+          "moved_lines": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "pr": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "rewritten_lines": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "scanned_at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "scanner_version": {
+            "type": "string"
+          },
+          "who": {
+            "$ref": "#/components/schemas/ClobberWho"
+          }
+        },
+        "required": [
+          "card",
+          "merge_commit",
+          "repo",
+          "clobbering_commit",
+          "who",
+          "rewritten_lines",
+          "moved_lines",
+          "card_lines",
+          "extent",
+          "days_after_merge",
+          "scanner_version",
+          "scanned_at"
+        ],
+        "title": "ClobberCandidate",
+        "type": "object"
+      },
+      "ClobberCode": {
+        "enum": [
+          "wrong-problem",
+          "wrong-shape",
+          "over-built",
+          "taste",
+          "superseded"
+        ],
+        "type": "string"
+      },
+      "ClobberReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "held": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "held"
+        ],
+        "title": "ClobberReceipt",
+        "type": "object"
+      },
+      "ClobberRecord": {
+        "additionalProperties": false,
+        "description": "The current verdict and, oldest first, the rows it superseded.",
+        "properties": {
+          "candidate": {
+            "$ref": "#/components/schemas/ClobberCandidate"
+          },
+          "epoch": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "previous": {
+            "items": {
+              "$ref": "#/components/schemas/ClobberVerdict"
+            },
+            "type": "array"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/ClobberVerdict"
+          }
+        },
+        "required": [
+          "id",
+          "epoch",
+          "candidate",
+          "previous"
+        ],
+        "title": "ClobberRecord",
+        "type": "object"
+      },
+      "ClobberState": {
+        "enum": [
+          "unjudged",
+          "judged"
+        ],
+        "type": "string"
+      },
+      "ClobberVerdict": {
+        "additionalProperties": false,
+        "description": "The original carries the judge's provenance. A correction has a reason and\nthe id it overrides. The actor always comes from the authenticated caller.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "code": {
+            "$ref": "#/components/schemas/ClobberCode"
+          },
+          "confidence": {
+            "$ref": "#/components/schemas/Confidence"
+          },
+          "id": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotClobberKind"
+          },
+          "labelled_at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "overrides": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "skill_revision": {
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictName"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "actor",
+          "labelled_at",
+          "verdict"
+        ],
+        "title": "ClobberVerdict",
+        "type": "object"
+      },
+      "ClobberWho": {
+        "enum": [
+          "card",
+          "session",
+          "revert"
+        ],
+        "type": "string"
+      },
+      "Clobbers": {
+        "additionalProperties": false,
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/ClobberRecord"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "candidates"
+        ],
+        "title": "Clobbers",
+        "type": "object"
+      },
       "Closed": {
         "additionalProperties": false,
         "description": "An epoch closed, and when.",
@@ -490,6 +987,14 @@
         ],
         "title": "Closing",
         "type": "object"
+      },
+      "Confidence": {
+        "enum": [
+          "high",
+          "medium",
+          "low"
+        ],
+        "type": "string"
       },
       "ConnectorBody": {
         "additionalProperties": false,
@@ -619,6 +1124,74 @@
         "title": "Copied",
         "type": "object"
       },
+      "CorrectionBody": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/CorrectionBody_CorrectClobber"
+          },
+          {
+            "$ref": "#/components/schemas/CorrectionBody_CorrectOther"
+          }
+        ],
+        "discriminator": {
+          "mapping": {
+            "clobber": "#/components/schemas/CorrectionBody_CorrectClobber",
+            "not-clobber": "#/components/schemas/CorrectionBody_CorrectOther"
+          },
+          "propertyName": "verdict"
+        },
+        "type": "object"
+      },
+      "CorrectionBody_CorrectClobber": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ClobberCode"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "clobber"
+            ],
+            "example": "clobber",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict",
+          "code",
+          "reason"
+        ],
+        "title": "CorrectionBody_CorrectClobber",
+        "type": "object"
+      },
+      "CorrectionBody_CorrectOther": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/NotClobberKind"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "not-clobber"
+            ],
+            "example": "not-clobber",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict",
+          "kind",
+          "reason"
+        ],
+        "title": "CorrectionBody_CorrectOther",
+        "type": "object"
+      },
       "Cost": {
         "additionalProperties": false,
         "description": "The usage the line's claims reported, and how many claims reported none.",
@@ -725,6 +1298,31 @@
           "replaced"
         ],
         "title": "Counts",
+        "type": "object"
+      },
+      "CoveredBy": {
+        "additionalProperties": false,
+        "description": "The accepted check a create found for its draft: the card's preflight card is made\nwith its accept, at `base`.",
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "check": {
+            "type": "string"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/FindingView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "check",
+          "base",
+          "findings"
+        ],
+        "title": "CoveredBy",
         "type": "object"
       },
       "Demand": {
@@ -989,13 +1587,21 @@
           },
           {
             "$ref": "#/components/schemas/EventView_Nothing"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_CheckView"
+          },
+          {
+            "$ref": "#/components/schemas/EventView_CheckVerdictView"
           }
         ],
-        "description": "A write as `step` applied it, a variant for each verb.",
+        "description": "A write as `step` applied it, a variant for each verb; or a draft's check or its\nverdict, which change no card.",
         "discriminator": {
           "mapping": {
             "ask": "#/components/schemas/EventView_AskView",
             "cancel": "#/components/schemas/EventView_CancelView",
+            "check": "#/components/schemas/EventView_CheckView",
+            "check_verdict": "#/components/schemas/EventView_CheckVerdictView",
             "claim": "#/components/schemas/EventView_ClaimEvent",
             "create": "#/components/schemas/EventView_CreateView",
             "edit": "#/components/schemas/EventView_EditView",
@@ -1077,6 +1683,109 @@
         "title": "EventView_CancelView",
         "type": "object"
       },
+      "EventView_CheckVerdictView": {
+        "additionalProperties": false,
+        "description": "The verdict on a check: a verdict with its findings, or why the judge was blocked;\nwhat its run used; and the session it ran in.",
+        "properties": {
+          "blocked": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "check": {
+            "type": "string"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/FindingView"
+            },
+            "type": "array"
+          },
+          "session": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "verb": {
+            "enum": [
+              "check_verdict"
+            ],
+            "example": "check_verdict",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/CheckWord"
+          }
+        },
+        "required": [
+          "verb",
+          "check",
+          "card",
+          "findings",
+          "session"
+        ],
+        "title": "EventView_CheckVerdictView",
+        "type": "object"
+      },
+      "EventView_CheckView": {
+        "additionalProperties": false,
+        "description": "A draft's preflight compiled before its card is registered: the check's id; the\ncard's, and the line of drafts it is on; the hash of its file; the lane it would go\ndown; the commit its judge reads; the packet's hash; every recipe revision the\npacket carries; and what the judge is started on.",
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string"
+          },
+          "check": {
+            "type": "string"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineRow"
+          },
+          "file": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "line": {
+            "type": "string"
+          },
+          "packet": {
+            "type": "string"
+          },
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "type": "array"
+          },
+          "verb": {
+            "enum": [
+              "check"
+            ],
+            "example": "check",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb",
+          "check",
+          "card",
+          "line",
+          "file",
+          "lane",
+          "base",
+          "packet",
+          "pins",
+          "engine"
+        ],
+        "title": "EventView_CheckView",
+        "type": "object"
+      },
       "EventView_ClaimEvent": {
         "additionalProperties": false,
         "description": "A claim on a lane from a start, narrowed to a card if it named one.",
@@ -1108,10 +1817,13 @@
       },
       "EventView_CreateView": {
         "additionalProperties": false,
-        "description": "A card made from its file, on a lane.",
+        "description": "A card made from its file, on a lane; `checked` is the accepted check that covered\nits draft, if one did.",
         "properties": {
           "carded_from": {
             "$ref": "#/components/schemas/Pin"
+          },
+          "checked": {
+            "$ref": "#/components/schemas/CoveredBy"
           },
           "file": {
             "$ref": "#/components/schemas/Pin"
@@ -1476,6 +2188,14 @@
         ],
         "title": "Events",
         "type": "object"
+      },
+      "Extent": {
+        "enum": [
+          "some",
+          "most",
+          "all"
+        ],
+        "type": "string"
       },
       "FaultReported": {
         "additionalProperties": false,
@@ -2223,6 +2943,13 @@
             "description": "The oldest `cm` the API accepts, `major.minor.patch`: an older one is refused\n`upgrade_required`, told to run `cm upgrade` with this version.",
             "type": "string"
           },
+          "open": {
+            "description": "The epochs that have not closed, by name. A new epoch is started only while\nthis is empty.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "runner_polled_ago": {
             "description": "Seconds since the runner last read demand, none since the API started.",
             "format": "uint64",
@@ -2239,7 +2966,8 @@
         "required": [
           "version",
           "schema",
-          "min_client"
+          "min_client",
+          "open"
         ],
         "title": "Health",
         "type": "object"
@@ -2567,6 +3295,28 @@
         "title": "Ideas",
         "type": "object"
       },
+      "JudgeBody": {
+        "additionalProperties": false,
+        "description": "The why is TOML. Use verdict = \"clobber\" with code (wrong-problem,\nwrong-shape, over-built, taste, superseded), or \"not-clobber\" with kind\n(follow-on, own-fix, refactor, mechanical, rollback). Give packet (64 hex\nSHA-256), rule, confidence (high, medium, low), falsifier, [candidate]\nwith epoch and numeric id, and [[evidence]] as for a move. Each\n[[alternatives]] gives another verdict with code or kind and why_not.\nGive alternatives = [] at the top level when none were considered.",
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "skill_revision": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "why",
+          "model",
+          "skill_revision"
+        ],
+        "title": "JudgeBody",
+        "type": "object"
+      },
       "KitRow": {
         "additionalProperties": false,
         "description": "What a lane's workers run on, and the recipe their packets are compiled from. The\nharness, model and effort here are the lane's first, which a card that names no model\nis started on; `also` lists the others a card may name, each model once, and is left\nout for none.",
@@ -2636,7 +3386,7 @@
       },
       "LaneHead": {
         "additionalProperties": false,
-        "description": "What every lane gives: its name, its cap on asks, the lane of its cards' preflight\ncards (`null` for none), the stages of gates after a submit (`[]` for none), and\nwhether its results adopt revisions. Each changes what reviews a card gets, so none\nmay be left out: a lane that left out `after` would ship its cards unreviewed.\nA script judges a gate of a lane's last stage, its ship gate, or the one gate of its\nfirst stage with a stage after it, its check, which every submission passes before a\nreview reads it. A table with a ship gate must include a lane named `merge`.\n`direct`, left out for no, says the lane's workers commit straight to the target's\nmain branch.",
+        "description": "What every lane gives: its name, its cap on asks, the lane of its cards' preflight\ncards (`null` for none), the stages of gates after a submit (`[]` for none), and\nwhether its results adopt revisions. Each changes what reviews a card gets, so none\nmay be left out: a lane that left out `after` would ship its cards unreviewed.\nA script judges a gate of a lane's last stage, its ship gate, or the one gate of its\nfirst stage with a stage after it, its check, which every submission passes before a\nreview reads it. A table with a ship gate must include a lane named `merge`.\n`direct`, left out for no, says the lane's workers commit straight to the target's\nmain branch. `repos`, left out for any, lists the repositories, each `owner/name`\nonce without ASCII case, whose work cards the lane takes: a create, a move onto it\nor a re-pin of a card whose header names another is refused `repo_unlisted`.",
         "properties": {
           "adopts": {
             "type": "boolean"
@@ -2663,6 +3413,12 @@
           "preflight": {
             "nullable": true,
             "type": "string"
+          },
+          "repos": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -2923,6 +3679,43 @@
           "attempts"
         ],
         "title": "LimitsRow",
+        "type": "object"
+      },
+      "LineReset": {
+        "additionalProperties": false,
+        "description": "The reset that took a check out of its line's count: who, when and why.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "actor",
+          "reason"
+        ],
+        "title": "LineReset",
+        "type": "object"
+      },
+      "LineResetBody": {
+        "additionalProperties": false,
+        "description": "Why a line's count of `fix` checks starts over.",
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "LineResetBody",
         "type": "object"
       },
       "Logged": {
@@ -3246,6 +4039,16 @@
         "title": "Moves",
         "type": "object"
       },
+      "NotClobberKind": {
+        "enum": [
+          "follow-on",
+          "own-fix",
+          "refactor",
+          "mechanical",
+          "rollback"
+        ],
+        "type": "string"
+      },
       "NoteBody": {
         "additionalProperties": false,
         "description": "A note for the card's next worker.",
@@ -3498,6 +4301,7 @@
             "adoption_not_allowed": "#/components/schemas/Problem_Plain",
             "already_zero": "#/components/schemas/Problem_Plain",
             "always_ask": "#/components/schemas/Problem_Plain",
+            "bad_candidate": "#/components/schemas/Problem_Plain",
             "bad_copy": "#/components/schemas/Problem_Plain",
             "bad_idea": "#/components/schemas/Problem_Plain",
             "bad_lanes": "#/components/schemas/Problem_Plain",
@@ -3510,6 +4314,8 @@
             "blank": "#/components/schemas/Problem_Plain",
             "cap_would_change": "#/components/schemas/Problem_Plain",
             "card_exists": "#/components/schemas/Problem_Plain",
+            "check_judged": "#/components/schemas/Problem_Plain",
+            "check_limit": "#/components/schemas/Problem_Plain",
             "child_of_taken": "#/components/schemas/Problem_Plain",
             "claim_closed": "#/components/schemas/Problem_ClaimClosed",
             "conflict_ship": "#/components/schemas/Problem_Plain",
@@ -3518,6 +4324,7 @@
             "epoch_closed": "#/components/schemas/Problem_Plain",
             "epoch_exists": "#/components/schemas/Problem_Plain",
             "epoch_live": "#/components/schemas/Problem_Plain",
+            "epoch_open": "#/components/schemas/Problem_Plain",
             "front_needs_subject": "#/components/schemas/Problem_Plain",
             "gate_submits": "#/components/schemas/Problem_Plain",
             "hash_mismatch": "#/components/schemas/Problem_Plain",
@@ -3545,8 +4352,11 @@
             "no_open_claim": "#/components/schemas/Problem_Plain",
             "no_open_epoch": "#/components/schemas/Problem_Plain",
             "no_path": "#/components/schemas/Problem_Plain",
+            "no_preflight": "#/components/schemas/Problem_Plain",
             "no_receiving_epoch": "#/components/schemas/Problem_Plain",
+            "no_such_candidate": "#/components/schemas/Problem_Plain",
             "no_such_card": "#/components/schemas/Problem_Plain",
+            "no_such_check": "#/components/schemas/Problem_Plain",
             "no_such_claim": "#/components/schemas/Problem_Plain",
             "no_such_connector": "#/components/schemas/Problem_Plain",
             "no_such_copy": "#/components/schemas/Problem_Plain",
@@ -3554,6 +4364,7 @@
             "no_such_lane": "#/components/schemas/Problem_Plain",
             "no_such_start": "#/components/schemas/Problem_Plain",
             "no_token": "#/components/schemas/Problem_Plain",
+            "no_verdict": "#/components/schemas/Problem_Plain",
             "not_claimable": "#/components/schemas/Problem_Plain",
             "not_closed": "#/components/schemas/Problem_Plain",
             "not_gate": "#/components/schemas/Problem_Plain",
@@ -3584,6 +4395,8 @@
             "rely_on_child": "#/components/schemas/Problem_Plain",
             "rely_on_missing": "#/components/schemas/Problem_Plain",
             "rely_on_work": "#/components/schemas/Problem_Plain",
+            "repo_named": "#/components/schemas/Problem_Plain",
+            "repo_unlisted": "#/components/schemas/Problem_Plain",
             "result_word": "#/components/schemas/Problem_Plain",
             "ring": "#/components/schemas/Problem_Plain",
             "ship_in_flight": "#/components/schemas/Problem_Plain",
@@ -3604,6 +4417,7 @@
             "unregistered": "#/components/schemas/Problem_Plain",
             "unsigned_token": "#/components/schemas/Problem_Plain",
             "upgrade_required": "#/components/schemas/Problem_UpgradeRequired",
+            "verdict_exists": "#/components/schemas/Problem_Plain",
             "verdict_needed": "#/components/schemas/Problem_Plain",
             "waited_on": "#/components/schemas/Problem_Plain",
             "wrong_epoch": "#/components/schemas/Problem_Plain",
@@ -3706,6 +4520,7 @@
               "already_zero",
               "model_unlisted",
               "model_same",
+              "repo_unlisted",
               "not_stopped",
               "not_ready",
               "not_judged",
@@ -3715,9 +4530,19 @@
               "no_such_epoch",
               "epoch_exists",
               "model_named",
+              "repo_named",
+              "epoch_open",
               "no_such_claim",
               "no_such_start",
+              "no_such_check",
+              "check_judged",
+              "check_limit",
+              "no_preflight",
               "no_such_copy",
+              "bad_candidate",
+              "no_such_candidate",
+              "verdict_exists",
+              "no_verdict",
               "no_such_connector",
               "connector_exists",
               "unregistered",
@@ -4954,6 +5779,39 @@
         "title": "RoleView_WorkView",
         "type": "object"
       },
+      "ScanBody": {
+        "additionalProperties": false,
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/ClobberCandidate"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "candidates"
+        ],
+        "title": "ScanBody",
+        "type": "object"
+      },
+      "ScanReply": {
+        "additionalProperties": false,
+        "description": "In input order. A held pair keeps its id and all original observations.",
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/ClobberReceipt"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "candidates"
+        ],
+        "title": "ScanReply",
+        "type": "object"
+      },
       "Seat": {
         "additionalProperties": false,
         "description": "A card's place on its belt: review and ship gate cards first, then preflight cards,\nbug cards and work cards, each in the order of `position`. The gate cards of a lane a\nscript works are the exception: it takes the highest `position` first, the first to\nopen. A lane's queue gives its cards in the order claims take them.",
@@ -5723,7 +6581,7 @@
         "type": "object"
       },
       "VerbWord": {
-        "description": "A write's verb, or `start` for a worker start.",
+        "description": "A write's verb; or `start` for a worker start, `check` for a draft's check and\n`check_verdict` for its verdict.",
         "enum": [
           "create",
           "claim",
@@ -5741,7 +6599,16 @@
           "restore",
           "start",
           "close",
-          "prune"
+          "prune",
+          "check",
+          "check_verdict"
+        ],
+        "type": "string"
+      },
+      "VerdictName": {
+        "enum": [
+          "clobber",
+          "not-clobber"
         ],
         "type": "string"
       },
@@ -5908,7 +6775,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The version, the store's schema, the oldest `cm` accepted, the seconds since the\nrunner last polled and the age of the newest copy. 200 whenever the store opens.",
+        "summary": "The version, the store's schema, the oldest `cm` accepted, the seconds since the\nrunner last polled, the age of the newest copy and the epochs that have not\nclosed. 200 whenever the store opens.",
         "tags": [
           "Open"
         ]
@@ -6084,7 +6951,7 @@
     },
     "/v1/epochs/{epoch}": {
       "put": {
-        "description": "On a working epoch, an admin may change lane kits (the models a lane lists\nand its recipe) and the capacity of model and script lanes, and add lanes.\nNo lane is lost or changed in anything else, and none named `triage` or\n`merge` is added: `epoch_exists`. No model is taken off a lane while a live\ncard names it: `model_named`, with the cards. Each recipe names files with\nan accepted revision. New claims use the new capacity. Existing\nleases and packets stay intact. A full or overfull lane reports zero capacity\nleft until fewer leases are live than its limit. Applying the same table\nchanges nothing, even on a closed epoch.",
+        "description": "A new epoch is started only once every other has closed: while one is open,\n`epoch_open`, naming the open ones.\n\nOn a working epoch, an admin may change lane kits (the models a lane lists\nand its recipe), the capacity of model and script lanes and the repositories a\nlane lists, and add lanes. No lane is lost or changed in anything else, and none\nnamed `triage` or `merge` is added: `epoch_exists`. No model is taken off a lane\nwhile a live card names it: `model_named`, with the cards. No lane's\nrepositories leave out one a live work card on it names: `repo_named`, with the\ncards. Each recipe names files with an accepted revision. New claims use the\nnew capacity. Existing leases and packets stay intact. A full or overfull lane\nreports zero capacity left until fewer leases are live than its limit. Applying\nthe same table changes nothing, even on a closed epoch.",
         "operationId": "apply_epoch",
         "parameters": [
           {
@@ -6297,7 +7164,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Create a card from its file, on a lane. The file is registered first.",
+        "summary": "Create a card from its file, on a lane. The file is registered first. A card whose\ndraft an accepted check covers is made past its preflight (`check_draft`).",
         "tags": [
           "Plan"
         ]
@@ -6818,6 +7685,236 @@
         ]
       }
     },
+    "/v1/epochs/{epoch}/checks": {
+      "get": {
+        "operationId": "list_checks",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "line",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckLines"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Every check of the epoch's drafts in its line, or those of one line, with their\nverdicts and findings.",
+        "tags": [
+          "Read"
+        ]
+      },
+      "post": {
+        "operationId": "check_draft",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckMade"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Compile the preflight packet a draft's card would be handed going down `lane` of the\nepoch's applied table, with `base` as its claim's base, and keep the check. The card\nis not registered, and a refusal is the one its create would meet. A line with as\nmany checks judged `fix` as the API allows is refused `check_limit`, naming them. A\nlater create of the card with the same bytes, on the same lane, while its newest\ncheck is accepted and every recipe revision the packet carried is still the accepted\none, makes the card past its preflight, with the check's base and findings.",
+        "tags": [
+          "Plan"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/checks/lines/{line}/reset": {
+      "post": {
+        "operationId": "reset_check_line",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "line",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/LineResetBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckLine"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Start a line's count of checks judged `fix` over, with the reason. A line with none\ncounted is `already_zero`.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/checks/{check}/verdict": {
+      "post": {
+        "operationId": "judge_check",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "check",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckVerdictBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckLine"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Send a check its judge's verdict, once. Answers with the check's line as it then\nstands.",
+        "tags": [
+          "Plan"
+        ]
+      }
+    },
     "/v1/epochs/{epoch}/claims/{claim}/asks": {
       "post": {
         "operationId": "ask",
@@ -7193,6 +8290,248 @@
         "summary": "A work card's submission, a gate card's verdict, or a bug card's result.",
         "tags": [
           "Work"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/clobbers": {
+      "get": {
+        "operationId": "list_clobbers",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "card",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ClobberState"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Clobbers"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "List candidates in id order, optionally by card and judgment state. A\nlabel token sees only unjudged candidates, even without a state filter.\nWith state=judged that token gets an empty list.",
+        "tags": [
+          "Read"
+        ]
+      },
+      "put": {
+        "operationId": "put_clobbers",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ScanBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScanReply"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Record a scan atomically. A repeat of (epoch, card, clobbering_commit)\nreturns held with the original id and changes nothing. A card other than\nshipped work of this epoch is bad_candidate.",
+        "tags": [
+          "Run"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/clobbers/{id}/correction": {
+      "post": {
+        "operationId": "correct_clobber",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/CorrectionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClobberVerdict"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Append a reasoned correction overriding the current verdict. Refuses\nno_such_candidate for an unknown id, no_verdict before the first judgment\nand blank for an empty reason.",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/clobbers/{id}/verdict": {
+      "post": {
+        "operationId": "judge_clobber",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/JudgeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClobberVerdict"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Label one candidate. Refuses bad_why for an incomplete why or one naming\nanother candidate, no_such_candidate for an unknown id in this epoch and\nverdict_exists if a verdict is already held.",
+        "tags": [
+          "Label"
         ]
       }
     },
@@ -8270,6 +9609,10 @@
     {
       "description": "The owner's.",
       "name": "Admin"
+    },
+    {
+      "description": "An epoch-bound clobber judge.",
+      "name": "Label"
     },
     {
       "description": "No token.",

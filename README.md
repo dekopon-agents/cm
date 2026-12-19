@@ -3,8 +3,9 @@
 `cm` is the command line of the cm API. It makes API calls through a client generated at build
 time from the API's OpenAPI document, vendored as [`openapi/cm-api.json`](openapi/cm-api.json), so
 a route the two sides disagree on does not compile, and an answer with a key the document does not
-give is an error naming it. `cm --help` lists the commands. The API's address is `CM_API`; tokens
-are minted locally from an Ed25519 key (`cm key new`, `cm token mint`, `cm token renew`) and read
+give is an error naming it. `cm --help` lists the commands. The API's address is `CM_API`, else
+`api = "<url>"` in the user's `config.toml` (below). Tokens are minted locally from an Ed25519
+key (`cm key new`, `cm token mint`, `cm token renew`) and read
 on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`. `cm upgrade` puts
 the release the API asks for in place of this binary, after checking its sha256 file.
 
@@ -88,6 +89,10 @@ copy. Add `--worktree <dir>` to work the ship lane. `--checkout` is an alias.
 
 Start the runner with
 `cm --epoch <epoch> run --loop --every <seconds> --key <file> --lanes <table> --settings <file>`.
+For launchd, put the absolute path to `cm` and its arguments in `ProgramArguments`, set
+`WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
+`StandardErrorPath` at the same absolute path to `loop.log`.
+
 Each pass rereads both configuration files and renews tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship
 script in the table. New and renewed tokens last 24 hours. The loop skips `owner`, `mac`,
@@ -224,8 +229,9 @@ It needs no cm token, epoch, API or lane table. By default only the limits apply
 Pass `--settings <file>` to honor the file's `push_through` and `gauge_override` entries
 described below.
 
-The loop logs one event per line to stderr at `info` by default. It records pass
-starts and durations, worker PIDs and log paths, token renewals, faults and stalls.
+The loop logs one event per line to stderr at `info` by default. Its first line,
+`cm run: start, cm <version> (commit <sha>)`, names the build, and a reload starts with its own.
+It records pass starts and durations, worker PIDs and log paths, token renewals, faults and stalls.
 Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand,
 event counts, gauge readings and starts blocked by capacity or pending launches.
 Only the loop uses this filter. Harness output still goes to the worker's launch log.
@@ -642,6 +648,24 @@ traces. The traces-specific setting takes precedence. The default protocol is HT
 Set `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` to select
 `http/protobuf`, `http/json`, or `grpc`. A general HTTP endpoint gets `/v1/traces` appended.
 
+When neither endpoint variable is set, `cm run --loop` uses the exact trace URL in its runner
+settings. Only an endpoint from the environment uses `OTEL_EXPORTER_OTLP_HEADERS` or
+`OTEL_EXPORTER_OTLP_TRACES_HEADERS`. A settings endpoint uses only its optional headers file.
+
+```toml
+[telemetry]
+traces_endpoint = "https://collector.example/v1/traces"
+headers_file = "otlp-headers"   # optional; relative to the settings file
+```
+
+The headers file holds one `Name=value` header per line and its mode must be at most 0600.
+cm skips blank lines, trims whitespace around the name and value, and keeps the last value
+for each name (case insensitive). Everything after the first `=` is part of the value.
+A bad line or a wider mode stops the loop at startup. The error names the file and each
+bad line without printing values. The loop reads `[telemetry]` at startup and on reload.
+Workers receive the endpoint and file path and read the file again. If it has become
+unusable, the worker reports the error and continues without traces.
+
 Search `cm.work_card` for a work card across loops. A child keeps its full work
 ID. For example, the build of `parent~child` and its gate `parent~child~review~1`
 both carry `cm.work_card=parent~child`. Each span records the full claimed piece in
@@ -722,10 +746,10 @@ overlap the worker's own spans, so leave them out when adding up its time. The s
 include prompts, tool input or tool output. The worker's log does hold them, because cm
 passes on everything the harness prints.
 
-When any `OTEL_*` variable is present, the runner turns off prompt logging and OTLP log
-export even if tracing is disabled or misconfigured. With none set, the harness arguments
-and environment stay unchanged. Packets go to the worker on standard input. Use the final
-collector URL because cm's HTTP exporter follows no redirects.
+When any `OTEL_*` variable or a `[telemetry]` endpoint is present, the runner turns off
+prompt logging and OTLP log export even if tracing is disabled or misconfigured. With none
+set, the harness arguments and environment stay unchanged. Packets go to the worker on
+standard input. Use the final collector URL because cm's HTTP exporter follows no redirects.
 
 ## Adjudication
 
@@ -786,6 +810,70 @@ stalls (default 2), the loop escalates the yield itself, with a why naming the s
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
 `[run] ceiling` per hour, counting every start under `logs`, and a session's account is held
 by the weekly gauge and the spend limit like a lane's.
+
+## Reviewing rewrites
+
+`cm clobber list --epoch demo` shows each candidate and its current verdict. Add
+`--unjudged` for just the candidates awaiting a verdict, or `--json` to see the full
+records. Both list and packet use the read token.
+
+Set `CM_CARDS_DIR` to the cards folder in a local checkout, or pass `--cards <folder>`.
+It contains `<epoch>/<card>.md`. Run in the candidate repository with a matching origin,
+or give its checkout explicitly. Both checkouts must have the relevant Git history.
+
+```sh
+cm clobber packet --epoch demo --id 7 --checkout owner/project=/path/to/project
+```
+
+The packet includes the card files at their registered commits, checked against their
+hashes. It shows where the rewritten lines came from and where they were just before
+the later change, the corresponding diff hunks, the later commit message and the PR
+body (read with `gh` when a PR is recorded). Its last line gives the SHA-256 of all
+preceding bytes. With `--json` the fields are `packet` and `hash`.
+
+For a verdict, use the hash and candidate in a TOML file such as this one, replacing
+the example references with the commits and lines you checked.
+
+```toml
+verdict = "clobber"
+code = "superseded"
+packet = "<64 hex digits>"
+rule = "The replacement handles a different input format."
+confidence = "medium"
+falsifier = "A caller still uses the old format."
+
+[candidate]
+epoch = "demo"
+id = 7
+
+[[evidence]]
+kind = "path"
+ref = "owner/project:src/input.rs:2-8@abc1234"
+says = "The parser for the old format was removed."
+
+[[alternatives]]
+verdict = "not-clobber"
+kind = "refactor"
+why_not = "The new parser rejects the old format."
+```
+
+Use `alternatives = []` before the first table if there were none. Set `CM_MODEL`
+and `CM_SKILL_REVISION` or supply `--model` and `--skill-revision`. Mint the epoch's
+label token with `cm token mint` using `--scope label`. Judge also needs the read
+token to rebuild the packet. Give the same checkout options as for packet, plus
+any other checkouts cited in the why.
+
+```sh
+cm clobber judge --epoch demo --id 7 --why why.toml --checkout owner/project=/path/to/project
+cm clobber correct --epoch demo --id 7 --verdict not-clobber --kind rollback --reason "We reverted to restore service."
+```
+
+Judge resolves evidence as for `cm decide` before contacting the API. It sends the
+original TOML once if the packet still matches. The API checks the full why and
+accepts only one verdict. An admin correction appends the owner's reason verbatim.
+For either command, `clobber` takes a code (`wrong-problem`, `wrong-shape`,
+`over-built`, `taste`, `superseded`) and `not-clobber` takes a kind (`follow-on`,
+`own-fix`, `refactor`, `mechanical`, `rollback`).
 
 ## cm-ci in a workflow
 

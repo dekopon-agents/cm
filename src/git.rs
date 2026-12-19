@@ -723,6 +723,36 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
     })
 }
 
+/// Read a registered file from its commit, accepting only the bytes the pin names.
+pub(crate) fn pinned(
+    root: &Path,
+    pin: &crate::api::types::Pin,
+    paths: Vec<String>,
+) -> Result<(String, FileBody), Error> {
+    let reference = &pin.reference;
+    let commit = reference
+        .rsplit_once('@')
+        .ok_or_else(|| format!("its file reference {reference} pins no commit"))
+        .and_then(|(_, commit)| {
+            Oid::parse(commit)
+                .map_err(|why| format!("its file reference {reference} pins no commit: {why}"))
+        })
+        .map_err(Error::Input)?;
+    let mut misses = Vec::new();
+    for path in paths {
+        match revision(root, &path, &commit) {
+            Ok(body) if body.hash.eq_ignore_ascii_case(&pin.hash) => return Ok((path, body)),
+            Ok(body) => misses.push(format!("{path} hashes to {}", body.hash)),
+            Err(why) => misses.push(why.to_string()),
+        }
+    }
+    Err(Error::Input(format!(
+        "no file at {commit} hashes to its registered hash {}: {}",
+        pin.hash,
+        misses.join("; ")
+    )))
+}
+
 /// When `commit` was committed, in seconds since 1970, as its committer line says: read by
 /// plumbing, so no `log.*` setting changes it.
 pub fn committed_at(root: &Path, commit: &Oid) -> Result<i64, Error> {

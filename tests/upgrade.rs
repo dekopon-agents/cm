@@ -113,7 +113,7 @@ fn with_no_version_the_api_names_the_oldest_it_accepts() {
     let api = StandIn::start(|_, _| {
         (
             200,
-            r#"{"version":"0.1.3","schema":1,"min_client":"0.20.4"}"#.to_owned(),
+            r#"{"version":"0.1.3","schema":1,"open":[],"min_client":"0.20.4"}"#.to_owned(),
         )
     });
     let (_dir, binary) = installed();
