@@ -784,6 +784,8 @@ struct Settings {
     adjudicate: Option<adjudicate::Table>,
     repositories: Option<BTreeMap<String, toml::Value>>,
     release: Option<release::Settings>,
+    /// Read once, as the loop starts: [`telemetry`].
+    telemetry: Option<crate::telemetry::Settings>,
     /// The `[repositories]` entry holding the card files. A review of a bug card's
     /// `replace` is cloned from it, since the replace's commit holds the successor's file.
     ledger: Option<String>,
@@ -1240,6 +1242,24 @@ fn ceiling_value(value: &toml::Value) -> Result<NonZeroUsize, Error> {
             "ceiling must be a positive integer".to_owned(),
         )),
     }
+}
+
+/// The settings' `[telemetry]`, read once as the loop starts. Settings that cannot be read leave
+/// traces off, and each pass says why; a headers file that cannot be used stops the loop.
+pub(super) fn telemetry(path: &Path) -> Result<Option<crate::telemetry::Configured>, Error> {
+    let settings = match read_settings(path) {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::info!("cm run: traces from the settings are off: settings: {error}");
+            return Ok(None);
+        }
+    };
+    let base = path.parent().unwrap_or(Path::new(""));
+    settings
+        .telemetry
+        .map(|telemetry| telemetry.load(base))
+        .transpose()
+        .map_err(|error| Error::Input(format!("settings: {}: {error}", path.display())))
 }
 
 fn read_settings(path: &Path) -> Result<Settings, Error> {
