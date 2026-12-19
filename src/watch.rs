@@ -1,0 +1,429 @@
+//! The operator's watch. A poll observes all the current conditions, but only the one
+//! printed is remembered as said. A failed read is no evidence that a condition cleared.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::time::{Instant, sleep_until};
+
+use crate::Ctx;
+use crate::api::{self, types::StateWord};
+use crate::error::Error;
+use crate::id::{Id, same};
+use crate::plan::{call, view, with};
+use crate::run::Status;
+use crate::{setup, tokens};
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    /// A local runner's settings file. Repeat for each loop.
+    #[arg(long = "loop", value_name = "SETTINGS")]
+    loops: Vec<PathBuf>,
+    /// Append ships, routine owner work and heartbeats here.
+    #[arg(long, value_name = "FILE")]
+    log: Option<PathBuf>,
+    /// How long to give an unattended yield, in seconds.
+    #[arg(long, default_value_t = 1800)]
+    yield_grace: u64,
+    /// How long a loop may go without a successful demand read, in seconds.
+    #[arg(long, default_value_t = 900)]
+    stale: u64,
+    /// Seconds between log heartbeats.
+    #[arg(long, default_value_t = 10800)]
+    heartbeat: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Cause {
+    Yield {
+        card: String,
+        opened: Option<u64>,
+    },
+    Owner {
+        card: String,
+    },
+    Stale {
+        settings: PathBuf,
+        demand_at: Option<u64>,
+    },
+    SpendLimit {
+        settings: PathBuf,
+        reset: u64,
+    },
+    GaugeUnread {
+        settings: PathBuf,
+        account: String,
+    },
+    ApiDown,
+}
+
+#[derive(Serialize)]
+struct Wake<'a> {
+    epoch: &'a Id,
+    #[serde(flatten)]
+    cause: Cause,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    epochs: BTreeMap<String, Epoch>,
+    heartbeat: Option<u64>,
+    api: Api,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Epoch {
+    cards: Vec<Cause>,
+    loops: BTreeMap<PathBuf, Vec<Cause>>,
+    noted: BTreeSet<String>,
+    live: BTreeSet<String>,
+    read_to: Option<(String, u64)>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+enum Api {
+    #[default]
+    Up,
+    Failing(u8),
+    Down,
+}
+
+impl Api {
+    /// One API shared by all epochs. Report one outage even across restarts.
+    fn failed(&mut self) -> bool {
+        *self = match self {
+            Self::Up => Self::Failing(1),
+            Self::Failing(4..) => Self::Down,
+            Self::Failing(n) => Self::Failing(*n + 1),
+            Self::Down => return false,
+        };
+        matches!(self, Self::Down)
+    }
+}
+
+fn first_new(said: &mut Vec<Cause>, active: Vec<Cause>) -> Option<Cause> {
+    said.retain(|cause| active.contains(cause));
+    let first = active.into_iter().find(|cause| !said.contains(cause))?;
+    said.push(first.clone());
+    Some(first)
+}
+
+struct Local {
+    settings: PathBuf,
+    status: Status,
+}
+
+impl Local {
+    fn read(settings: &Path) -> Result<Self, Error> {
+        let path = Status::path(settings);
+        let (_, status) = setup::read(&path)?.ok_or_else(|| {
+            Error::Input(format!(
+                "{} is missing. Has the loop run a pass?",
+                path.display()
+            ))
+        })?;
+        Ok(Self {
+            settings: std::path::absolute(settings).map_err(|e| Error::io(settings, e))?,
+            status,
+        })
+    }
+
+    fn active(&self, stale: u64) -> Vec<Cause> {
+        let mut active = Vec::new();
+        let settings = &self.settings;
+        let status = &self.status;
+        if tokens::now().saturating_sub(status.demand_at.unwrap_or(status.since)) > stale {
+            active.push(Cause::Stale {
+                settings: settings.clone(),
+                demand_at: status.demand_at,
+            });
+        }
+        if let Some(reset) = status.held_since_reset {
+            active.push(Cause::SpendLimit {
+                settings: settings.clone(),
+                reset,
+            });
+        }
+        for account in &status.unread {
+            active.push(Cause::GaugeUnread {
+                settings: settings.clone(),
+                account: account.clone(),
+            });
+        }
+        active
+    }
+}
+
+/// Test binaries can exercise several polls without waiting minutes.
+fn interval() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("CM_WATCH_POLL_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(60)
+}
+
+impl Args {
+    pub async fn run(&self, ctx: &Ctx, mut epochs: Vec<Id>) -> Result<(), Error> {
+        if epochs.is_empty() {
+            epochs = tokens::readable()?;
+        }
+        let mut names = BTreeSet::new();
+        epochs.retain(|e| names.insert(e.as_str().to_ascii_lowercase()));
+        if epochs.is_empty() {
+            return Err(Error::Input("no epoch has a read token".into()));
+        }
+        let root = tokens::root()?;
+        let path = root
+            .canonicalize()
+            .map_err(|e| Error::io(&root, e))?
+            .with_added_extension("watch.json");
+        let mut state = setup::read::<State>(&path)?
+            .map(|(_, s)| s)
+            .unwrap_or_default();
+        loop {
+            let next = Instant::now() + interval();
+            let loops = self
+                .loops
+                .iter()
+                .map(|p| Local::read(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            for epoch in &epochs {
+                let local: Vec<_> = loops.iter().filter(|l| l.status.epoch == *epoch).collect();
+                if let Some(wake) = self.poll(epoch, &mut state, &local).await? {
+                    setup::write(&path, &state)?;
+                    return ctx.answer(&wake);
+                }
+            }
+            self.wait(&path, &mut state, &epochs, next).await?;
+        }
+    }
+
+    /// Short heartbeats don't change the API polling interval.
+    async fn wait(
+        &self,
+        path: &Path,
+        state: &mut State,
+        epochs: &[Id],
+        next: Instant,
+    ) -> Result<(), Error> {
+        loop {
+            let now = tokens::now();
+            let elapsed = now.saturating_sub(*state.heartbeat.get_or_insert(now));
+            let mut left = self.heartbeat.saturating_sub(elapsed);
+            if self.log.is_some() && left == 0 {
+                self.log(format!(
+                    "heartbeat watching {}",
+                    epochs.iter().map(Id::as_str).collect::<Vec<_>>().join(" ")
+                ))?;
+                state.heartbeat = Some(now);
+                left = self.heartbeat;
+            }
+            setup::write(path, state)?;
+            let until = next.saturating_duration_since(Instant::now());
+            if self.log.is_none() || left == 0 || Duration::from_secs(left) >= until {
+                sleep_until(next).await;
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(left)).await;
+        }
+    }
+
+    fn log(&self, message: String) -> Result<(), Error> {
+        if let Some(path) = &self.log {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| Error::io(path, e))?;
+            writeln!(file, "{} {message}", tokens::now()).map_err(|e| Error::io(path, e))?;
+        }
+        Ok(())
+    }
+
+    async fn poll<'a>(
+        &self,
+        epoch: &'a Id,
+        state: &mut State,
+        loops: &[&Local],
+    ) -> Result<Option<Wake<'a>>, Error> {
+        let wake = |cause| Wake {
+            epoch,
+            cause,
+            error: None,
+        };
+        let seen = state
+            .epochs
+            .entry(epoch.as_str().to_ascii_lowercase())
+            .or_default();
+        let mut read = Read::default();
+        match self.read(epoch, seen, loops, &mut read).await {
+            Ok(()) => {
+                state.api = Api::Up;
+                for line in read.log {
+                    self.log(format!("{epoch} {line}"))?;
+                }
+                seen.noted = read.noted;
+                if self.log.is_some() {
+                    seen.live = read.live;
+                    seen.read_to = read.read_to;
+                }
+                if let Some(cause) = first_new(&mut seen.cards, read.cards) {
+                    return Ok(Some(wake(cause)));
+                }
+            }
+            Err(error @ (Error::Io { .. } | Error::Input(_))) => return Err(error),
+            Err(error) => {
+                tracing::debug!(%epoch, %error, "watch read failed");
+                // An error later in the poll (for example, reading a ship) cannot
+                // hide a decision already found, or clear an earlier notice.
+                if let Some(cause) = read.cards.into_iter().find(|c| !seen.cards.contains(c)) {
+                    seen.cards.push(cause.clone());
+                    return Ok(Some(wake(cause)));
+                }
+                if state.api.failed() {
+                    return Ok(Some(Wake {
+                        error: Some(error.to_string().lines().collect::<Vec<_>>().join(" ")),
+                        ..wake(Cause::ApiDown)
+                    }));
+                }
+            }
+        }
+        for local in loops {
+            let said = seen.loops.entry(local.settings.clone()).or_default();
+            if let Some(cause) = first_new(said, local.active(self.stale)) {
+                return Ok(Some(wake(cause)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn read(
+        &self,
+        epoch: &Id,
+        seen: &Epoch,
+        loops: &[&Local],
+        read: &mut Read,
+    ) -> Result<(), Error> {
+        let name = epoch.as_str();
+        // Read the board first so a newly opened round cap can't slip past the yield rule.
+        let board = call!(with(epoch, "read")?, get_board, name, None)?;
+        let listed = call!(with(epoch, "read")?, list_yields, name)?;
+        for line in &listed.yields {
+            if line.age.is_some_and(|age| age > self.yield_grace)
+                && !loops.iter().any(|l| {
+                    l.status
+                        .running
+                        .iter()
+                        .any(|r| same(&r.card, &line.card) && r.opened == line.opened)
+                })
+            {
+                read.cards.push(Cause::Yield {
+                    card: line.card.clone(),
+                    opened: line.opened,
+                });
+            }
+        }
+        for line in &board.cards {
+            // The filing actor and role stay the same even through a claim
+            // and release. Keep the note until the card leaves the board.
+            if seen.noted.contains(&line.card) {
+                read.noted.insert(line.card.clone());
+                continue;
+            }
+            if line.state != StateWord::Planned
+                || !same(&line.lane, "owner")
+                || listed.yields.iter().any(|y| same(&line.card, &y.card))
+            {
+                continue;
+            }
+            let card = line.card.parse().map_err(Error::Input)?;
+            let shown = view(epoch, &card).await?;
+            if shown.line.state != StateWord::Planned || !same(&shown.line.lane, "owner") {
+                continue;
+            }
+            if matches!(shown.detail.role, api::types::RoleView::WorkView(_))
+                && let Some(by) = shown.history.first().map(|row| &row.actor)
+                && (same(by, "triage") || same(by, "plan"))
+            {
+                if self.log.is_some() {
+                    read.noted.insert(line.card.clone());
+                    read.log.push(format!("owner work {card} filed by {by}"));
+                }
+            } else {
+                read.cards.push(Cause::Owner {
+                    card: line.card.clone(),
+                });
+            }
+        }
+        if self.log.is_some() {
+            read.ships(epoch, seen, &board).await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Read {
+    cards: Vec<Cause>,
+    noted: BTreeSet<String>,
+    live: BTreeSet<String>,
+    read_to: Option<(String, u64)>,
+    log: Vec<String>,
+}
+
+impl Read {
+    /// A card that left the live board may have shipped or been cancelled. Include cards
+    /// opened between polls too. The first page establishes a baseline, as does a restore.
+    async fn ships(
+        &mut self,
+        epoch: &Id,
+        seen: &Epoch,
+        board: &api::types::Board,
+    ) -> Result<(), Error> {
+        let (lineage, after) = seen
+            .read_to
+            .as_ref()
+            .map_or((None, None), |(l, n)| (Some(l.as_str()), Some(*n)));
+        let events = call!(
+            with(epoch, "read")?,
+            list_events,
+            epoch.as_str(),
+            after,
+            lineage
+        )?;
+        let last = events.entries.iter().map(|e| e.seq).max();
+        self.live = board.cards.iter().map(|line| line.card.clone()).collect();
+        let same_history = lineage == Some(&events.lineage);
+        self.read_to = Some((
+            events.lineage,
+            last.or(after.filter(|_| same_history)).unwrap_or(0),
+        ));
+        if same_history {
+            let mut previous = seen.live.clone();
+            previous.extend(events.entries.into_iter().flat_map(|e| e.opened));
+            previous.retain(|card| !self.live.contains(card));
+            for card in previous {
+                let shown = view(epoch, &card.parse().map_err(Error::Input)?).await?;
+                match shown.line.state {
+                    StateWord::Shipped => self.log.push(format!("shipped {card}")),
+                    StateWord::Cancelled => {}
+                    _ => {
+                        self.live.insert(card);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

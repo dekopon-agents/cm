@@ -3,11 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
-use super::gauge::{Account, Standing};
+use serde::{Deserialize, Serialize};
+
+use super::gauge::{Account, Override, Standing};
 use super::stamp;
 use crate::api::types;
-use crate::id::same;
+use crate::error::Error;
+use crate::id::{Id, same};
+use crate::{setup, tokens};
 
 #[derive(PartialEq, Eq)]
 enum Reason {
@@ -25,14 +30,36 @@ pub(super) enum Read {
     Spend,
 }
 
-#[derive(Default)]
+/// One loop serves one epoch. Keep its last successful read across restarts,
+/// including the beginning of the wait if it has never reached the API.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Status {
+    pub epoch: Id,
+    pub since: u64,
+    pub demand_at: Option<u64>,
+    pub running: Vec<Running>,
+    pub held_since_reset: Option<u64>,
+    pub unread: BTreeSet<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Running {
+    pub card: String,
+    pub opened: Option<u64>,
+}
+
+impl Status {
+    pub fn path(settings: &Path) -> PathBuf {
+        settings.with_added_extension("status.json")
+    }
+}
+
 pub(super) struct Notices {
+    pub status: Status,
     lanes: BTreeMap<String, Reason>,
     failed: BTreeSet<Read>,
     // What we last announced about the gauge_override of each account with an unread gauge.
     unread: BTreeMap<String, String>,
-    // The reset position for which we already announced the hold.
-    held_since_reset: Option<u64>,
     // What last held the adjudication duty, as said.
     adjudication: Option<String>,
 }
@@ -47,9 +74,55 @@ fn one_line(detail: impl Display) -> String {
 }
 
 impl Notices {
+    pub(super) fn new(epoch: &Id, path: &Path) -> Result<Self, Error> {
+        let previous = setup::read::<Status>(path)?.filter(|(_, s)| s.epoch == *epoch);
+        let (since, demand_at) = match previous {
+            Some((_, s)) => (s.since, s.demand_at),
+            None => (tokens::now(), None),
+        };
+        Ok(Self {
+            status: Status {
+                epoch: epoch.clone(),
+                since,
+                demand_at,
+                running: Vec::new(),
+                held_since_reset: None,
+                unread: BTreeSet::new(),
+            },
+            unread: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            failed: BTreeSet::new(),
+            adjudication: None,
+        })
+    }
+
+    /// An override can expire during a pass, even between a gauge read and
+    /// the start it was to allow. Use the same standing as the start check.
+    pub(super) fn publish(
+        &mut self,
+        path: &Path,
+        overrides: Option<&BTreeMap<String, Override>>,
+    ) -> Result<(), Error> {
+        let now = time::OffsetDateTime::now_utc();
+        self.status.unread.clear();
+        for name in self.unread.keys() {
+            if let Some(owner) = overrides.and_then(|table| table.get(name)) {
+                let account = Account::parse(name).map_err(|e| Error::Input(e.to_string()))?;
+                if matches!(owner.standing(account, now), Standing::BelowCeiling(_)) {
+                    continue;
+                }
+            }
+            self.status.unread.insert(name.clone());
+        }
+        setup::write(path, &self.status)
+    }
+
     pub(super) fn read<T, E: Display>(&mut self, read: Read, result: &Result<T, E>) {
         match result {
             Ok(_) => {
+                if read == Read::Demand {
+                    self.status.demand_at = Some(tokens::now());
+                }
                 self.failed.remove(&read);
             }
             Err(error) if self.failed.insert(read) => {
@@ -67,7 +140,7 @@ impl Notices {
 
     pub(super) fn refresh_spend(&mut self, limit: Option<f64>) {
         let Some(limit) = limit else {
-            self.held_since_reset = None;
+            self.status.held_since_reset = None;
             self.failed.remove(&Read::Spend);
             return;
         };
@@ -77,9 +150,9 @@ impl Notices {
             return;
         };
         if amount < limit {
-            self.held_since_reset = None;
-        } else if self.held_since_reset != Some(reset) {
-            self.held_since_reset = Some(reset);
+            self.status.held_since_reset = None;
+        } else if self.status.held_since_reset != Some(reset) {
+            self.status.held_since_reset = Some(reset);
             // Keep the literal prefix while respecting the loop's log filter.
             if tracing::enabled!(tracing::Level::INFO) {
                 eprintln!(
@@ -90,7 +163,7 @@ impl Notices {
     }
 
     pub(super) fn spend_held(&self) -> bool {
-        self.held_since_reset.is_some() || self.failed.contains(&Read::Spend)
+        self.status.held_since_reset.is_some() || self.failed.contains(&Read::Spend)
     }
 
     /// An unread gauge, with the error and the account's override, is said once until the

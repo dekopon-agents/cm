@@ -210,6 +210,10 @@ fn a_yield_starts_one_session_with_its_own_adjudicate_token_and_the_skill_as_rea
     until(|| folder.join("session-ready").exists().then_some(()));
     // Passes while the session runs start no other for its yield.
     passes(&api, 3);
+    assert_eq!(
+        rig.status()["running"],
+        json!([{"card": YIELD, "opened": 41}])
+    );
     let log = text(&runner.stop()).1;
     let sessions = rig.sessions();
     assert_eq!(sessions.len(), 1, "{log}");
@@ -269,6 +273,7 @@ fn sessions_that_end_without_a_move_are_tried_again_then_escalated_by_the_loop()
     });
     passes(&api, 2);
     let log = text(&runner.stop()).1;
+    assert_eq!(rig.status()["running"], json!([]));
     assert!(listed.lock().unwrap().is_empty());
     let sessions = rig.sessions();
     let launches: Vec<&str> = sessions.iter().map(|(l, _)| l.as_str()).collect();

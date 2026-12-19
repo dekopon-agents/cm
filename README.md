@@ -545,6 +545,39 @@ If hits and writes together exceed input, or usage or a price is missing, the co
 is unknown. Claude reports uncached input separately. The file keeps each harness's
 original input count. Changing prices affects future launches only.
 
+### Watch for operator actions
+
+`cm watch` polls immediately and every 60 seconds. It prints one line and exits
+successfully on the first new condition. Use `--json` for one object with `epoch`,
+`kind` and the details of that condition.
+
+```sh
+cm watch --loop first/settings.toml --loop second/settings.toml --log actions.log
+```
+
+Repeat `--epoch <name>` to select epochs. Omit it to watch every epoch with a
+read token, regardless of the configured default. Give each local loop its own
+settings file and pass it with `--loop`. Each pass of `cm run --loop` replaces
+`<settings>.status.json` beside that file. Wait for the first pass before watching.
+Without `--loop`, the watch has no local holds, runner ages or running sessions to consult.
+
+- A listed yield wakes only when its age exceeds `--yield-grace` (1800 seconds)
+  and no watched loop is adjudicating that opening of the yield. This includes
+  round caps on `owner`.
+- Other planned cards on `owner`, including escalations, wake immediately.
+  Work filed by `triage` or `plan` goes to the log once instead.
+- A loop wakes when its last successful demand read is older than `--stale`
+  (900 seconds). Until the first success, time runs from the loop's first pass.
+  Each loop also reports its spend limit and each account held after two failed
+  gauge reads. A live override below the ceiling clears that hold. The watch
+  uses these reports without checking gauges itself.
+- Five consecutive failed epoch reads wake with the last error.
+
+`--log` appends ships and a heartbeat every `--heartbeat` seconds (10800 by
+default). Neither ends the watch. Run the command again after a wake. It keeps
+the conditions already reported and the ship cursor beside the token folder
+in `<token-folder>.watch.json`. A condition can wake again once it clears.
+
 ### Every epoch on one page
 
 `cm board --web` prints an address such as `http://127.0.0.1:52814/` and serves a page there until

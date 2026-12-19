@@ -14,6 +14,7 @@ mod wait;
 
 pub(crate) use repeat::{AdjudicateWorker, WorkerPlan, manual, read_lanes, usage};
 pub(crate) use setup::wait_for_claims;
+pub(crate) use wait::Status;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

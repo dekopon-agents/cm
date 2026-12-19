@@ -30,6 +30,7 @@ mod strict;
 mod telemetry;
 mod tokens;
 mod upgrade;
+mod watch;
 mod work;
 mod worktree;
 
@@ -75,9 +76,9 @@ says. Git runs as you: a commit, checkout, fetch or push cm makes in a worktree 
 repository's hooks and uses your identity, signing, filters and credentials."
 )]
 struct Cli {
-    /// The epoch and its token folder. Defaults to CM_EPOCH, then the user's cm config.
+    /// The epoch and its token folder. Except for watch, defaults to CM_EPOCH, then the user's cm config.
     #[arg(long, global = true)]
-    epoch: Option<Id>,
+    epoch: Vec<Id>,
     /// Print one JSON object.
     #[arg(long, global = true)]
     json: bool,
@@ -211,6 +212,9 @@ Example settings.toml prices in USD per million tokens
     /// can wait two hours. Run that pass in the background or allow enough time for it
     /// to finish. Both shipping modes need the ship token.
     Run(run::RunArgs),
+    /// Wait for an operator decision, silent loop, start hold or API outage (read tokens).
+    /// Repeat --epoch to select epochs. Without it, watch every epoch with a read token.
+    Watch(watch::Args),
     #[command(hide = true)]
     ShipWorker(run::ShipWorker),
     #[command(hide = true)]
@@ -639,8 +643,13 @@ pub fn stem(file: &std::path::Path, given: Option<Id>) -> Result<Id, Error> {
 }
 
 async fn run(cli: Cli) -> Result<(), Error> {
+    if cli.epoch.len() > 1 && !matches!(cli.command, Command::Watch(_)) {
+        return Err(Error::Input(
+            "only watch accepts more than one --epoch".into(),
+        ));
+    }
     let ctx = Ctx {
-        epoch: cli.epoch,
+        epoch: cli.epoch.first().cloned(),
         default_epoch: OnceCell::new(),
         config: OnceCell::new(),
         json: cli.json,
@@ -732,6 +741,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Run(args) => run::run(&ctx, args).await,
         Command::ShipWorker(worker) => worker.run(&ctx).await,
         Command::AdjudicateWorker(worker) => worker.run(&ctx).await,
+        Command::Watch(args) => args.run(&ctx, cli.epoch).await,
         Command::Board { web: false } => plan::board(&ctx).await,
         Command::Board { web: true } => board::serve::serve(&ctx).await,
         Command::Packet {
