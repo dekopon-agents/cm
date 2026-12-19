@@ -2036,3 +2036,130 @@ esac
         assert_eq!(attribute(report, "cm.outcome")["stringValue"], "sent");
     }
 }
+
+/// One review lane whose worker asks, with `extra` appended to the settings.
+fn settings_rig(extra: &str) -> (Rig, StandIn) {
+    let rig = Rig::new();
+    rig.configure(&[("review", "claude-print", "model-b", "low")]);
+    create(&rig.path("home/.claude-blue"));
+    rig.settings(
+        &[
+            default_harnesses(),
+            rig.lane_settings("review", r#"profile = "blue""#),
+            extra.to_owned(),
+        ]
+        .concat(),
+    );
+    fixture(&rig);
+    let api = rig.basic(vec![lane("review", &["work-1"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let mut claim = claimed(req, &api.base);
+            claim["packet"] = json!(PACKET);
+            (200, claim.to_string())
+        } else {
+            api.answer(req)
+        }
+    });
+    (rig, api)
+}
+
+fn headers_file(rig: &Rig, text: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    // The harness fails if a value of its environment or argv holds `runner-only-`, so
+    // neither the path nor the header reaches it.
+    let path = rig.path("runner-only-headers");
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn loop_exports_to_its_settings_endpoint_with_the_headers_file_and_no_otel_variables() {
+    let otlp = collector();
+    let (rig, api) = settings_rig(&format!(
+        "\n[telemetry]\ntraces_endpoint = \"{}{TRACE_PATH}\"\nheaders_file = \"runner-only-headers\"\n",
+        otlp.url
+    ));
+    headers_file(&rig, "x-otel-test=runner-only-from-file\n", 0o600);
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let bodies = until(|| {
+        let bodies: Vec<String> = otlp
+            .requests()
+            .iter()
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .collect();
+        let sent = |name| bodies.iter().any(|body| body.contains(name));
+        (sent("cm.claim") && sent("cm.worker") && sent("worker.interaction")).then_some(bodies)
+    });
+    assert!(bodies.iter().all(|body| !body.contains(PACKET)));
+    for request in otlp.requests() {
+        assert_eq!(request.path, TRACE_PATH);
+        assert_eq!(request.header("x-otel-test"), Some("runner-only-from-file"));
+        assert_eq!(
+            request.header("content-type"),
+            Some("application/x-protobuf")
+        );
+        assert_scrubbed(&request);
+    }
+    assert!(requests(&api, "/claims")[0].header("traceparent").is_some());
+    let launch = requests(&api, "/review/claims")[0].json()["launch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let env = json_file(&worker_tree(&rig, "review", &launch), "trace-env.json");
+    assert_eq!(env["OTEL_TRACES_EXPORTER"], "otlp");
+    assert_eq!(env["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
+    assert_eq!(env["OTEL_LOG_USER_PROMPTS"], "0");
+}
+
+#[test]
+fn loop_without_otel_variables_or_telemetry_settings_sends_no_trace() {
+    let (rig, api) = settings_rig("");
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    for request in api.requests() {
+        untraced(&request);
+    }
+    let launch = requests(&api, "/review/claims")[0].json()["launch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let env = json_file(&worker_tree(&rig, "review", &launch), "trace-env.json");
+    assert_eq!(env, json!({}), "the harness's environment stays as it was");
+}
+
+#[test]
+fn a_headers_file_too_open_or_with_a_bad_line_stops_the_loop_before_any_call() {
+    let (rig, api) = settings_rig(
+        "\n[telemetry]\ntraces_endpoint = \"http://127.0.0.1:1/v1/traces\"\nheaders_file = \"runner-only-headers\"\n",
+    );
+    headers_file(&rig, "Authorization=Basic secret-one\nsecret-two\n", 0o644);
+    let out = rig.run(&api, "60").output();
+    let (_, log) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    let refusal = log
+        .split_once("cm: settings: settings.toml: [telemetry] headers_file /")
+        .unwrap_or_else(|| panic!("{log}"))
+        .1;
+    assert!(
+        refusal.starts_with(&format!(
+            "{}: mode 0644 is wider than 0600, line 2: not Name=value\n",
+            rig.path("runner-only-headers")
+                .canonicalize()
+                .unwrap()
+                .display()
+                .to_string()
+                .trim_start_matches('/')
+        )),
+        "{log}"
+    );
+    assert!(!log.contains("secret"), "{log}");
+    assert!(
+        log.lines().next().unwrap().contains("cm run: start, cm "),
+        "{log}"
+    );
+    assert!(api.requests().is_empty());
+}

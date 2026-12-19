@@ -28,7 +28,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tonic::transport::{Channel, ClientTlsConfig};
 
-use super::{ConfigError, Target, Tracing, Transport, http_client, setting, timeout};
+use super::{ConfigError, Source, Target, Tracing, Transport, http_client, setting, timeout};
 
 const PATH: &str = "/v1/traces";
 const GRPC_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
@@ -307,7 +307,7 @@ impl Collector {
                 Destination::Grpc(TraceServiceClient::new(endpoint.connect_lazy()))
             }
             transport => Destination::Http {
-                client: http_client()?,
+                client: http_client(HeaderMap::new())?,
                 endpoint: target.endpoint.to_string(),
                 protocol: if transport == Transport::HttpJson {
                     Protocol::Json
@@ -316,7 +316,10 @@ impl Collector {
                 },
             },
         };
-        let headers = runner_headers()?;
+        let headers = match &target.source {
+            Source::Environment => runner_headers()?,
+            Source::Settings { headers, .. } => headers.clone(),
+        };
         let resource = runner_resource(attributes, service);
         Ok(Self {
             destination,

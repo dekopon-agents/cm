@@ -109,6 +109,9 @@ pub struct RunArgs {
     /// gauge_override = [{ account = "claude:<profile>", used = <percent used>, until = "<RFC 3339>" }].
     /// Set until no later than the account's next weekly reset, at most seven days away. A
     /// real reading always wins, and an override at or over the ceiling allows no start.
+    ///
+    /// Without OTEL_* exporter variables, [telemetry] traces_endpoint and headers_file (a
+    /// file of mode 0600 with one Name=value header per line) send the loop's traces there.
     #[arg(long)]
     settings: Option<PathBuf>,
     /// A checkout of the card's repository, where the ship script reads commits. Without it
@@ -120,6 +123,14 @@ pub struct RunArgs {
     /// Every duty but the script lanes, given a checkout or not.
     #[arg(long, conflicts_with = "loop")]
     no_ship: bool,
+}
+
+/// Where the loop sends traces when no `OTEL_*` endpoint is set: its settings' `[telemetry]`.
+pub(crate) fn traces(args: &RunArgs) -> Result<Option<telemetry::Configured>, Error> {
+    match &args.settings {
+        Some(settings) if args.loop_mode => repeat::telemetry(settings),
+        _ => Ok(None),
+    }
 }
 
 pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {

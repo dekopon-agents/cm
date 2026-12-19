@@ -28,6 +28,9 @@ pub(crate) async fn run<T>(command: impl Future<Output = T>) -> T {
                 .with_filter(filter.or(filter_fn(|meta| meta.is_span()))),
         )
         .set_default();
+    // The first line of each run, the loop's own and each one it reloads into, before the
+    // epoch is known.
+    tracing::info!("cm run: start, cm {}", crate::CLI_VERSION);
     command
         .instrument(tracing::info_span!(
             "command",

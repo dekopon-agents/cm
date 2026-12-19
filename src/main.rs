@@ -64,7 +64,8 @@ pub fn hex(bytes: &[u8]) -> String {
     max_term_width = 100
 )]
 #[command(
-    after_help = "The API's address is CM_API. A token is read, on every call, from \
+    after_help = "The API's address is CM_API, else api in the user's cm config \
+(~/.config/cm/config.toml). A token is read, on every call, from \
 <folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
 the lane for a work command and otherwise the scope (plan, run, read, admin, adjudicate).\n\n\
 cm wraps Git for a card: `cm claim --worktree` checks the card out, and `cm submit --worktree` \
@@ -822,7 +823,14 @@ async fn execute(cli: Cli) -> ExitCode {
             | Command::Release(_)
             | Command::Verdict(_)
     ) {
-        telemetry::run(run(cli)).await
+        let configured = match &cli.command {
+            Command::Run(args) => run::traces(args),
+            _ => Ok(None),
+        };
+        match configured {
+            Ok(configured) => telemetry::run(configured, run(cli)).await,
+            Err(error) => Err(error),
+        }
     } else {
         run(cli).await
     };
