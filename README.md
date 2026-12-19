@@ -67,6 +67,40 @@ Preflight, review and ship harnesses must include `blocked` alongside `verdict` 
 set it to a string explaining why. cm then ignores the verdict and findings and
 releases the claim. The attempt still counts, and no round is spent.
 
+## Standalone reviews
+
+Use `cm review` to check a pull request or a commit range without claiming work.
+Supply a local brief and a fresh output directory for each run.
+
+```sh
+cm review --repo owner/project --pull 42 --brief brief.md --out first
+cm review --repo owner/project --range main~2..main --brief brief.md --out range
+cm review --repo owner/project --pull 42 --brief brief.md --out second \
+  --round 2 --prev-head "$(jq -r .head first/receipt.json)" --findings first/result.json
+```
+
+The command reads the same epoch, lane table and runner settings as manual work.
+Use `--lane` to select a model kit (default `review-gpt`), or `--lanes` and
+`--settings` to select the files. It checks the kit's account as `cm usage` does
+with those settings before cloning. A mapped repository uses its configured
+origin. Otherwise cm clones the named GitHub repository. Pull requests need
+`gh` to read the base and head commits.
+
+The reviewer runs in a temporary detached checkout. Codex gets a read-only
+sandbox and Claude gets only Read, Grep and Glob. Configured wrappers must
+honor those options. The packet includes the brief, the diff and whole numbered
+files at the head under a 120,000-byte limit for the diff and files together.
+Files that do not fit are listed. An empty, oversized or non-text diff stops
+the review. Rounds above one need the previous full head and findings, and
+show the diff since that head first.
+
+`result.json` holds the gate verdict, findings and a null `blocked` field.
+`receipt.json` identifies the repository, pull request or resolved range, base,
+head, round and the exact record appended to local spend. A successful command
+can report either `ACCEPT` or `FIX REQUIRED`. For a merge, require `ACCEPT`,
+`gating: true`, the intended repository and the exact current head. A blocked
+or failed run produces no receipt. `--json` prints the receipt.
+
 ## Runner
 
 `cm run --once` prints model lane start counts, files faults and stalls, and checks the daily

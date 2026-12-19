@@ -64,6 +64,7 @@ pub enum Error {
     },
     /// What the command was given does not hold.
     Input(String),
+    Review(crate::review::Failure),
     /// `connector add` found a file where it would write the secret: nothing was sent.
     SecretExists(PathBuf),
     /// The API made the connector and handed its secret back, and the secret is not at
@@ -203,6 +204,7 @@ impl Error {
             | Self::BadReply { .. }
             | Self::Tool { .. }
             | Self::Io { .. }
+            | Self::Review(_)
             | Self::Input(_)
             | Self::SecretExists(_)
             | Self::SecretNotKept { .. }
@@ -254,6 +256,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Review(why) => write!(f, "review: {why}"),
             Self::Refused(p) | Self::Token(p) => write!(f, "refused {p}"),
             Self::Upgrade { min, sentence } => {
                 write!(f, "refused upgrade_required: {sentence}\ncm upgrade {min}")

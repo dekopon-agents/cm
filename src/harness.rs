@@ -38,7 +38,7 @@ pub struct Run {
     pub meter: Option<Meter>,
     /// The last `session_id` it printed, which Claude puts on every message.
     pub session_id: Option<String>,
-    last_line: Vec<u8>,
+    pub(crate) last_line: Vec<u8>,
 }
 
 impl Run {
@@ -79,6 +79,8 @@ pub(crate) enum Ends {
     /// A claim's worker, cut with ten minutes of its lease left (never on a person's lane):
     /// Codex writes its last message to `.cm/result.json`, held to `.cm/result.schema.json`.
     WithResult { lease_until: Option<u64> },
+    /// A standalone review has no lease. Reserve stdout for its receipt.
+    Review,
     /// A session that ends with a write of its own, cut ten minutes before `until`, in a
     /// folder that is no Git checkout: Codex is given no result file and skips its checkout
     /// check.
@@ -118,7 +120,7 @@ pub fn ran(
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
             match ends {
-                Ends::WithResult { .. } => {
+                Ends::WithResult { .. } | Ends::Review => {
                     if !options_only().any(|arg| {
                         arg.starts_with("-o")
                             || arg == "--output-last-message"
@@ -168,6 +170,7 @@ pub fn ran(
     let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
     let lease_until = match ends {
         Ends::WithResult { lease_until } => lease_until,
+        Ends::Review => None,
         Ends::WithWrite { until } => Some(until),
     };
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
@@ -184,7 +187,9 @@ pub fn ran(
     let waited = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => cut = true,
         HarnessOutput::Bytes(bytes) => {
-            if let Err(cause) = pass.send(bytes.to_vec()) {
+            if !matches!(ends, Ends::Review)
+                && let Err(cause) = pass.send(bytes.to_vec())
+            {
                 eprintln!("cm work: passing on the worker's stdout: {cause}");
             }
             if cut {
@@ -485,12 +490,12 @@ struct Worked {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Judged {
-    verdict: VerdictWord,
-    findings: Vec<FindingBody>,
+pub(crate) struct Judged {
+    pub(crate) verdict: VerdictWord,
+    pub(crate) findings: Vec<FindingBody>,
     // Require the key even when null. Serde otherwise defaults a missing Option to None.
     #[serde(deserialize_with = "Option::deserialize")]
-    blocked: Option<String>,
+    pub(crate) blocked: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]

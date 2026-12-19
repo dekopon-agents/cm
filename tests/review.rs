@@ -1,0 +1,365 @@
+//! Standalone reviews need a model kit and a gauge, but no claim, API or work token.
+
+#![allow(clippy::disallowed_methods)]
+mod common;
+
+use std::fs;
+use std::process::Command;
+
+use common::{cm_command, commit, repository, sh, text, tool};
+use serde_json::{Value, json};
+
+struct Review {
+    home: tempfile::TempDir,
+    base: String,
+    previous: String,
+    head: String,
+}
+
+impl Review {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let work = repository(root, &[("a", "old\n")]);
+        let base = sh(&work, &["rev-parse", "HEAD"]);
+        let previous = commit(&work, &[("a", "early\n")], "first");
+        let head = commit(&work, &[("b", "first line\nnew line\n")], "second");
+        // The PR need not be at the clone's initial HEAD.
+        commit(&work, &[("later", "unrelated")], "later");
+        let config = root.join("cm");
+        fs::create_dir(&config).unwrap();
+        fs::create_dir(root.join(".claude-test")).unwrap();
+        fs::write(config.join("config.toml"), "epoch = 'example'").unwrap();
+        let mut table = String::from("[files]\n\"template/review\" = 'review.md'\n");
+        for (lane, harness) in [("review-gpt", "codex-exec"), ("other", "claude-print")] {
+            table.push_str(&format!(r#"
+[[lanes]]
+worker = "model"
+kit = {{ harness = "{harness}", model = "sample", effort = "high", recipe = {{ template = "review", rules = [], skills = [] }} }}
+limits = {{ capacity = 1, lease = 3600, attempts = 3 }}
+lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = false }}
+"#));
+        }
+        fs::write(config.join("lanes.toml"), table).unwrap();
+        fs::write(config.join("settings.toml"), format!(r#"
+[repositories]
+"O/R" = {:?}
+[harnesses]
+codex-exec = ["codex", "exec", "-o", "stale", "--sandbox=workspace-write", "--dangerously-bypass-approvals-and-sandbox", "{{model}}", "{{effort}}", "-"]
+claude-print = ["claude", "-p", "--dangerously-skip-permissions", "{{model}}", "{{effort}}"]
+[lanes.other]
+profile = "test"
+[prices.sample]
+input = 1.0
+cached_input = 0.5
+cache_write = 1.5
+output = 2.0
+"#, root.join("origin.git"))).unwrap();
+        fs::write(root.join("brief"), "Check the new line.").unwrap();
+        fs::write(root.join("prior"), "Earlier finding.").unwrap();
+        let bin = root.join("bin");
+        tool(
+            &bin,
+            "codexbar",
+            r#"set -eu
+echo "$*" >> "$HOME/gauges"
+printf '[{"usage":{"secondary":{"usedPercent":%s}}}]\n' "${USED:-1}"
+"#,
+        );
+        tool(
+            &bin,
+            "gh",
+            r#"set -eu
+test "$*" = "pr view 7 -R o/r --json baseRefOid,headRefOid"
+printf '{"baseRefOid":"%s","headRefOid":"%s"}\n' "$BASE" "$HEAD"
+"#,
+        );
+        for name in ["codex", "claude"] {
+            tool(
+                &bin,
+                name,
+                r#"set -eu
+test "$(git rev-parse HEAD)" = "$HEAD"
+test ! -e later
+test ! -e .cm/claim.json
+test -s .cm/result.schema.json
+pwd >> "$HOME/dirs"
+echo "$*" > "$HOME/args"
+cat > "$HOME/packet"
+case "$0" in
+    *claude)
+        test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-test"
+        echo '{"type":"result","session_id":"session-a","result":"{\"verdict\":\"fix\",\"findings\":[{\"row\":\"new\",\"text\":\"missing test\"}],\"blocked\":null}","usage":{"input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":1,"output_tokens":3},"total_cost_usd":0.25}'
+        ;;
+    *)
+        echo '{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":4,"output_tokens":10}}'
+        printf '%s\n' "$RESULT" > .cm/result.json
+        if [ -n "${EDIT:-}" ]; then echo edited >> a; fi
+        exit "${EXIT:-0}"
+        ;;
+esac
+"#,
+            );
+        }
+        Self {
+            home,
+            base,
+            previous,
+            head,
+        }
+    }
+
+    fn command(&self, out: &str) -> Command {
+        let root = self.home.path();
+        let mut cmd = cm_command();
+        cmd.env_clear()
+            .current_dir(root)
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root)
+            .env("XDG_STATE_HOME", root)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    root.join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("BASE", &self.base)
+            .env("HEAD", &self.head)
+            .env(
+                "RESULT",
+                r#"{"verdict":"accept","findings":[],"blocked":null}"#,
+            )
+            .args([
+                "review", "--json", "--repo", "o/r", "--brief", "brief", "--out", out,
+            ]);
+        cmd
+    }
+
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.home.path().join(path)).unwrap()
+    }
+
+    fn json(&self, path: &str) -> Value {
+        serde_json::from_str(&self.read(path)).unwrap()
+    }
+
+    fn success(&self, folder: &str, args: &[&str]) -> Value {
+        let out = self.command(folder).args(args).output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let receipt = self.json(&format!("{folder}/receipt.json"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            receipt
+        );
+        assert_eq!(receipt["repo"], "o/r");
+        assert_eq!(receipt["base"], self.base);
+        assert_eq!(receipt["head"], self.head);
+        assert_eq!(receipt["gating"], true);
+        let spend = self.read("cm/spend.jsonl");
+        let last: Value = serde_json::from_str(spend.lines().last().unwrap()).unwrap();
+        assert_eq!(receipt["spend"], last);
+        assert_eq!(last["epoch"], "example");
+        assert_eq!(last["card"], format!("review:o/r@{}", &self.head[..12]));
+        assert_eq!(last["model"], "sample");
+        assert_eq!(last["effort"], "high");
+        assert!(self.read("args").contains("sample high"));
+        assert!(!self.read("args").contains("dangerously"));
+        receipt
+    }
+}
+
+#[test]
+fn range_and_pull_pin_the_review_and_embed_the_appended_spend() {
+    let r = Review::new();
+    let range = r.success("range", &["--range", "main~3..main~1"]);
+    assert_eq!(range["range"], format!("{}..{}", r.base, r.head));
+    assert_eq!(range["verdict"], "ACCEPT");
+    assert_eq!(range["spend"]["lane"], "review-gpt");
+    assert_eq!(range["spend"]["harness"], "codex-exec");
+    assert_eq!(range["spend"]["usage"]["cached_input_tokens"], 4);
+    assert_eq!(range["spend"]["cost_usd"], 0.000038);
+    assert_eq!(range["spend"]["session_id"], Value::Null);
+    assert_eq!(
+        r.json("range/result.json"),
+        json!({"verdict":"accept","findings":[],"blocked":null})
+    );
+    for arg in [
+        "--sandbox read-only",
+        "--json",
+        "--output-schema .cm/result.schema.json",
+        "--output-last-message .cm/result.json",
+    ] {
+        assert!(r.read("args").contains(arg));
+    }
+    for part in [
+        "Check the new line.",
+        "diff --git a/a",
+        "+new line",
+        "     2\tnew line",
+    ] {
+        assert!(r.read("packet").contains(part), "{part}");
+    }
+    let pull = r.success(
+        "pr",
+        &[
+            "--pull",
+            "7",
+            "--lane",
+            "other",
+            "--round",
+            "2",
+            "--prev-head",
+            &r.previous,
+            "--findings",
+            "prior",
+        ],
+    );
+    assert_eq!(
+        pull.as_object().unwrap().keys().collect::<Vec<_>>(),
+        range.as_object().unwrap().keys().collect::<Vec<_>>()
+    );
+    assert_eq!(pull["pull"], 7);
+    assert_eq!(pull["prev_head"], r.previous);
+    assert_eq!(pull["verdict"], "FIX REQUIRED");
+    assert_eq!(pull["spend"]["session_id"], "session-a");
+    assert_eq!(pull["spend"]["cost_usd"], 0.25);
+    assert_eq!(pull["spend"]["usage"]["cache_write_input_tokens"], 2);
+    assert_ne!(pull["spend"]["launch"], range["spend"]["launch"]);
+    assert_eq!(
+        r.json("pr/result.json")["findings"],
+        json!([{"row":"new","text":"missing test"}])
+    );
+    assert!(r.read("args").contains("--tools Read,Grep,Glob"));
+    let packet = r.read("packet");
+    assert!(packet.contains("Earlier finding.") && packet.contains(&r.previous));
+    assert!(!packet.contains("diff --git a/a"));
+    assert!(packet.find("`b` at the head").unwrap() < packet.find("`a` at the head").unwrap());
+    assert_eq!(r.read("cm/spend.jsonl").lines().count(), 2);
+    let dirs = r.read("dirs");
+    let paths: Vec<_> = dirs.lines().collect();
+    assert_ne!(paths[0], paths[1]);
+    assert!(paths.iter().all(|p| !std::path::Path::new(p).exists()));
+    let retry = r.command("range").args(["--pull", "7"]).output().unwrap();
+    assert!(!retry.status.success());
+    assert_eq!(r.json("range/receipt.json"), range);
+}
+
+#[test]
+fn round_inputs_and_ceiling_are_checked_before_clone() {
+    let r = Review::new();
+    tool(
+        &r.home.path().join("bin"),
+        "git",
+        "touch \"$HOME/git-called\"; exit 1",
+    );
+    for extra in [
+        &[][..],
+        &["--findings", "prior"],
+        &["--prev-head", &r.previous],
+    ] {
+        let out = r
+            .command("out")
+            .args(["--pull", "7", "--round", "2"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(text(&out).1.contains("--prev-head and --findings"));
+    }
+    for (lane, ceiling) in [("review-gpt", "95"), ("other", "90")] {
+        let out = r
+            .command("out")
+            .args(["--pull", "7", "--lane", lane])
+            .env("USED", ceiling)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            text(&out).1.contains(&format!("ceiling {ceiling}%")),
+            "{:?}",
+            text(&out)
+        );
+    }
+    assert!(!r.home.path().join("git-called").exists());
+    assert!(!r.home.path().join("out").exists());
+    assert_eq!(r.read("gauges").lines().count(), 2);
+}
+
+#[test]
+fn failed_blocked_invalid_or_editing_runs_are_charged_without_a_receipt() {
+    let r = Review::new();
+    for (key, value, why) in [
+        ("EXIT", "2", "harness ended"),
+        ("EDIT", "true", "changed HEAD"),
+        ("RESULT", "{}", "invalid review result"),
+        (
+            "RESULT",
+            r#"{"verdict":"fix","findings":[],"blocked":null}"#,
+            "at least one finding",
+        ),
+        (
+            "RESULT",
+            r#"{"verdict":"accept","findings":[],"blocked":"no tools"}"#,
+            "no tools",
+        ),
+        (
+            "RESULT",
+            r#"{"verdict":"conflict","findings":[],"blocked":null}"#,
+            "only a ship",
+        ),
+    ] {
+        let out = r
+            .command("out")
+            .args(["--pull", "7"])
+            .env(key, value)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(text(&out).1.contains(why), "{:?}", text(&out));
+        assert!(!r.home.path().join("out/receipt.json").exists());
+    }
+    assert_eq!(r.read("cm/spend.jsonl").lines().count(), 6);
+}
+
+#[test]
+fn owner_settings_apply_to_the_selected_account() {
+    let r = Review::new();
+    let tomorrow = (time::OffsetDateTime::now_utc() + time::Duration::days(1)).date();
+    let settings = r.home.path().join("cm/settings.toml");
+    fs::write(
+        &settings,
+        format!(
+            r#"
+gauge_override = [{{account="codex", used=30, until="{tomorrow}T23:59:00Z"}}]
+push_through = [{{account="claude:test", until="2099-01-01T00:00:00Z"}}]
+{}"#,
+            r.read("cm/settings.toml")
+        ),
+    )
+    .unwrap();
+    let out = r
+        .command("override")
+        .args(["--pull", "7"])
+        .env("USED", "null")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && text(&out).1.contains("gauge override"),
+        "{:?}",
+        text(&out)
+    );
+    let out = r
+        .command("through")
+        .args(["--pull", "7", "--lane", "other"])
+        .env("USED", "91")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && text(&out).1.contains("push_through"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(r.read("gauges").lines().count(), 3);
+}

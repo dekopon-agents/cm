@@ -824,6 +824,13 @@ fn detach(dir: &Path, commit: &Oid, scratch: bool) -> Result<(), Error> {
 /// earlier cm wrote hides new files under a repository's own `.cm/` folders, and is replaced,
 /// every other line kept, by a rename, so no Git reading the file sees it part written.
 pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> {
+    prepare_packet(dir, file.card_kind, packet)?;
+    // Last, since a claim skips the setup when this file names it.
+    let path = dir.join(CLAIM);
+    std::fs::write(&path, pretty(file)?).map_err(|e| Error::io(&path, e))
+}
+
+pub(crate) fn prepare_packet(dir: &Path, kind: CardKind, packet: &str) -> Result<(), Error> {
     let exclude = PathBuf::from(git(
         dir,
         &[
@@ -864,15 +871,13 @@ pub fn lay_out(dir: &Path, file: &ClaimFile, packet: &str) -> Result<(), Error> 
         std::fs::write(&path, text).map_err(|e| Error::io(&path, e))
     };
     put(PACKET, packet.to_owned())?;
-    put(SCHEMA, pretty(&crate::harness::schema(file.card_kind))?)?;
+    put(SCHEMA, pretty(&crate::harness::schema(kind))?)?;
     let result = dir.join(RESULT);
     match std::fs::remove_file(&result) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::io(&result, e)),
-    }?;
-    // Last, since a claim skips the setup when this file names it.
-    put(CLAIM, pretty(file)?)
+    }
 }
 
 fn pretty(value: &impl Serialize) -> Result<String, Error> {

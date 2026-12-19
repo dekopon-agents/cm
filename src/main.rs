@@ -22,6 +22,7 @@ mod id;
 mod lanes;
 mod line;
 mod plan;
+mod review;
 mod run;
 mod setup;
 mod spawn;
@@ -153,6 +154,8 @@ enum Command {
     /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
+    /// Review a pull request or commit range in a fresh clone, without a claim.
+    Review(review::Args),
     /// Check whether an account may start work under its weekly limit (no token or API).
     /// Exit non-zero if held or if both attempts to read codexbar fail with no gauge_override.
     Usage {
@@ -714,6 +717,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             command: Some(SpendCommand::Reset),
         } => spend::reset(&ctx),
         Command::Work(args) => work::work(&ctx, args).await,
+        Command::Review(args) => review::run(&ctx, args),
         Command::Usage { account, settings } => run::usage(&ctx, &account, settings.as_deref()),
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
