@@ -110,8 +110,8 @@ pub struct RunArgs {
     /// Set until no later than the account's next weekly reset, at most seven days away. A
     /// real reading always wins, and an override at or over the ceiling allows no start.
     ///
-    /// Without OTEL_* exporter variables, [telemetry] traces_endpoint and headers_file (a
-    /// file of mode 0600 with one Name=value header per line) send the loop's traces there.
+    /// If no OTLP trace or common endpoint is set in the environment, [telemetry] can
+    /// supply traces_endpoint and an optional headers_file (mode 0600, one Name=value per line).
     #[arg(long)]
     settings: Option<PathBuf>,
     /// A checkout of the card's repository, where the ship script reads commits. Without it

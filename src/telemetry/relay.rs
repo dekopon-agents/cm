@@ -21,7 +21,10 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::ResourceSpans;
-use opentelemetry_proto::transform::common::tonic::Attributes;
+use opentelemetry_proto::transform::common::tonic::{Attributes, ResourceAttributesWithSchema};
+use opentelemetry_proto::transform::trace::tonic::group_spans_by_resource_and_scope;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
+use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use percent_encoding::percent_decode_str;
 use prost::Message;
 use tokio::net::{TcpListener, TcpStream};
@@ -121,7 +124,10 @@ impl Relay {
         // The harness blocks the command runtime in wait(). Serve on the
         // export runtime, whose reactor is alive throughout the launch.
         let _guard = tracing.runtime.enter();
-        let collector = Arc::new(Collector::new(&tracing.target, attributes, service)?);
+        let collector = Arc::new(Collector::new(
+            &tracing.target,
+            runner_resource(attributes, service),
+        )?);
         let socket =
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(ConfigError::Listener)?;
         socket
@@ -288,14 +294,41 @@ enum Protocol {
     Protobuf,
 }
 
-struct Collector {
+// Worker batches have a replacement OTLP resource. cm's own spans arrive
+// from the SDK with the resource used to group them into an OTLP batch.
+struct Collector<R = Resource> {
     destination: Destination,
     headers: HeaderMap,
-    resource: Resource,
+    resource: R,
 }
 
-impl Collector {
-    fn new(target: &Target, attributes: &str, service: &'static str) -> Result<Self, ConfigError> {
+pub(super) fn settings_exporter(
+    target: &Target,
+) -> Result<impl SpanExporter + 'static, ConfigError> {
+    Collector::new(target, ResourceAttributesWithSchema::default())
+}
+
+impl std::fmt::Debug for Collector<ResourceAttributesWithSchema> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OTLP trace collector")
+    }
+}
+
+impl SpanExporter for Collector<ResourceAttributesWithSchema> {
+    fn set_resource(&mut self, resource: &opentelemetry_sdk::Resource) {
+        self.resource = resource.into();
+    }
+
+    async fn export(&self, spans: Vec<SpanData>) -> OTelSdkResult {
+        self.send(Batch {
+            resource_spans: group_spans_by_resource_and_scope(spans, &self.resource),
+        })
+        .await
+    }
+}
+
+impl<R> Collector<R> {
+    fn new(target: &Target, resource: R) -> Result<Self, ConfigError> {
         let destination = match target.transport {
             Transport::Grpc => {
                 let mut endpoint = Channel::builder(target.endpoint.clone()).timeout(timeout());
@@ -307,7 +340,7 @@ impl Collector {
                 Destination::Grpc(TraceServiceClient::new(endpoint.connect_lazy()))
             }
             transport => Destination::Http {
-                client: http_client(HeaderMap::new())?,
+                client: http_client()?,
                 endpoint: target.endpoint.to_string(),
                 protocol: if transport == Transport::HttpJson {
                     Protocol::Json
@@ -320,7 +353,6 @@ impl Collector {
             Source::Environment => runner_headers()?,
             Source::Settings { headers, .. } => headers.clone(),
         };
-        let resource = runner_resource(attributes, service);
         Ok(Self {
             destination,
             headers,
@@ -328,6 +360,44 @@ impl Collector {
         })
     }
 
+    async fn send(&self, batch: Batch) -> OTelSdkResult {
+        match &self.destination {
+            Destination::Http {
+                client,
+                endpoint,
+                protocol,
+            } => {
+                let request = client.post(endpoint).headers(self.headers.clone());
+                let request = match protocol {
+                    Protocol::Json => request.json(&batch),
+                    Protocol::Protobuf => request
+                        .header(header::CONTENT_TYPE, PROTO)
+                        .body(batch.encode_to_vec()),
+                };
+                match request.send().await {
+                    Ok(response) if response.status().is_success() => Ok(()),
+                    Ok(response) => {
+                        Err(OTelSdkError::InternalFailure(response.status().to_string()))
+                    }
+                    Err(error) => Err(OTelSdkError::InternalFailure(
+                        error.without_url().to_string(),
+                    )),
+                }
+            }
+            Destination::Grpc(client) => {
+                let mut request = tonic::Request::new(batch);
+                *request.metadata_mut() =
+                    tonic::metadata::MetadataMap::from_headers(self.headers.clone());
+                match client.clone().export(request).await {
+                    Ok(_) => Ok(()),
+                    Err(status) => Err(OTelSdkError::InternalFailure(status.code().to_string())),
+                }
+            }
+        }
+    }
+}
+
+impl Collector {
     fn sanitize(&self, batch: Batch) -> Option<Batch> {
         let mut scope_spans: Vec<_> = batch
             .resource_spans
@@ -372,36 +442,13 @@ impl Collector {
         let Some(batch) = self.sanitize(batch) else {
             return StatusCode::BAD_REQUEST;
         };
-        match &self.destination {
-            Destination::Http {
-                client,
-                endpoint,
-                protocol,
-            } => {
-                let request = client.post(endpoint).headers(self.headers.clone());
-                let request = match protocol {
-                    Protocol::Json => request.json(&batch),
-                    Protocol::Protobuf => request
-                        .header(header::CONTENT_TYPE, PROTO)
-                        .body(batch.encode_to_vec()),
-                };
-                match request.send().await {
-                    Ok(response) if response.status().is_success() => return StatusCode::OK,
-                    Ok(response) => eprintln!("cm: worker trace export: {}", response.status()),
-                    Err(error) => eprintln!("cm: worker trace export: {}", error.without_url()),
-                }
-            }
-            Destination::Grpc(client) => {
-                let mut request = tonic::Request::new(batch);
-                *request.metadata_mut() =
-                    tonic::metadata::MetadataMap::from_headers(self.headers.clone());
-                match client.clone().export(request).await {
-                    Ok(_) => return StatusCode::OK,
-                    Err(status) => eprintln!("cm: worker trace export: {:?}", status.code()),
-                }
+        match self.send(batch).await {
+            Ok(()) => StatusCode::OK,
+            Err(error) => {
+                eprintln!("cm: worker trace export: {error}");
+                StatusCode::BAD_GATEWAY
             }
         }
-        StatusCode::BAD_GATEWAY
     }
 }
 

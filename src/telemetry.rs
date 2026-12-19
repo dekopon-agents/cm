@@ -198,7 +198,7 @@ fn read_headers(path: &Path) -> Result<HeaderMap, Vec<HeadersProblem>> {
         match (name, value) {
             (Ok(name), Ok(mut value)) => {
                 value.set_sensitive(true);
-                headers.append(name, value);
+                headers.insert(name, value);
             }
             (Err(_), _) => problems.push(HeadersProblem::Name(number)),
             (_, Err(_)) => problems.push(HeadersProblem::Value(number)),
@@ -356,22 +356,18 @@ impl Target {
         }))
     }
 
-    /// The headers this process sends with each export: none of its own when the SDK and
-    /// the relay read them from the environment.
-    fn headers(&self) -> HeaderMap {
-        match &self.source {
-            Source::Environment => HeaderMap::new(),
-            Source::Settings { headers, .. } => headers.clone(),
+    fn provider(&self) -> Result<SdkTracerProvider, ConfigError> {
+        // Both SDK builders import OTLP headers from the environment, even with
+        // explicit metadata or client defaults. Use the relay's transport for a
+        // settings endpoint so that only its file can supply headers.
+        if let Source::Settings { .. } = self.source {
+            return relay::settings_exporter(self).map(tracer_provider);
         }
-    }
-
-    fn exporter(&self) -> Result<SpanExporter, ConfigError> {
         let builder = SpanExporter::builder();
         match self.transport {
             Transport::Grpc => {
                 let builder = builder
                     .with_tonic()
-                    .with_metadata(tonic::metadata::MetadataMap::from_headers(self.headers()))
                     .with_endpoint(self.endpoint.to_string());
                 if self.endpoint.scheme_str() == Some("https") {
                     builder
@@ -386,7 +382,7 @@ impl Target {
                 // configured headers to the collector the operator configured.
                 builder
                     .with_http()
-                    .with_http_client(http_client(self.headers())?)
+                    .with_http_client(http_client()?)
                     .with_protocol(if transport == Transport::HttpJson {
                         Protocol::HttpJson
                     } else {
@@ -396,6 +392,7 @@ impl Target {
                     .build()
             }
         }
+        .map(tracer_provider)
         .map_err(ConfigError::Exporter)
     }
 }
@@ -410,10 +407,8 @@ fn timeout() -> Duration {
     .unwrap_or(OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT)
 }
 
-/// `headers` go with every request the client sends.
-fn http_client(headers: HeaderMap) -> Result<reqwest::Client, ConfigError> {
+fn http_client() -> Result<reqwest::Client, ConfigError> {
     reqwest::Client::builder()
-        .default_headers(headers)
         .timeout(timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -499,6 +494,21 @@ struct Export {
     provider: SdkTracerProvider,
 }
 
+fn tracer_provider(
+    exporter: impl opentelemetry_sdk::trace::SpanExporter + 'static,
+) -> SdkTracerProvider {
+    SdkTracerProvider::builder()
+        .with_resource(
+            Resource::builder_empty()
+                .with_service_name("cm")
+                .with_attribute(KeyValue::new("service.version", crate::CLI_VERSION))
+                .build(),
+        )
+        .with_id_generator(ReservedIds::default())
+        .with_span_processor(BatchSpanProcessor::builder(exporter, Tokio).build())
+        .build()
+}
+
 fn tracing(configured: Option<Configured>) -> Result<Option<(Tracing, Export)>, ConfigError> {
     let Some(target) = Target::read(configured)? else {
         return Ok(None);
@@ -512,18 +522,7 @@ fn tracing(configured: Option<Configured>) -> Result<Option<(Tracing, Export)>, 
         .map_err(ConfigError::Runtime)?;
     let provider = {
         let _runtime = runtime.enter();
-        target.exporter().map(|exporter| {
-            SdkTracerProvider::builder()
-                .with_resource(
-                    Resource::builder_empty()
-                        .with_service_name("cm")
-                        .with_attribute(KeyValue::new("service.version", crate::CLI_VERSION))
-                        .build(),
-                )
-                .with_id_generator(ReservedIds::default())
-                .with_span_processor(BatchSpanProcessor::builder(exporter, Tokio).build())
-                .build()
-        })
+        target.provider()
     };
     let provider = match provider {
         Ok(provider) => provider,
@@ -545,6 +544,9 @@ fn tracing(configured: Option<Configured>) -> Result<Option<(Tracing, Export)>, 
     )))
 }
 
+// Even if the configured exporter failed, workers must still suppress harness logging.
+struct TracesDisabled;
+
 /// Runs `future` traced when the `OTEL_*` variables, `configured` or the loop that started this
 /// process name a collector.
 pub async fn run<T>(configured: Option<Configured>, future: impl Future<Output = T>) -> T {
@@ -553,7 +555,9 @@ pub async fn run<T>(configured: Option<Configured>, future: impl Future<Output =
         Ok(None) => return future.await,
         Err(error) => {
             crate::run::logging::diagnostic!("cm: OTLP traces disabled: {error}");
-            return future.await;
+            return future
+                .with_context(Context::current_with_value(TracesDisabled))
+                .await;
         }
     };
     let parent = Carrier::inherited().context(&Context::new());
@@ -1234,7 +1238,9 @@ impl Span {
 
 pub fn runner_child(command: &mut Spec, account: Option<&str>) {
     let context = Context::current();
-    if let Some(tracing) = context.get::<Tracing>()
+    if context.get::<TracesDisabled>().is_some() {
+        command.env("OTEL_TRACES_EXPORTER", "none");
+    } else if let Some(tracing) = context.get::<Tracing>()
         && let Source::Settings { headers_file, .. } = &tracing.target.source
     {
         command.env(SETTINGS_ENDPOINT, tracing.target.endpoint.to_string());
@@ -1300,7 +1306,7 @@ mod tests {
         for mode in [0o600, 0o400] {
             let path = file(
                 &dir,
-                "Authorization=Basic a2V5Og==\n\n x-stream = cm \n",
+                "Authorization=Basic a2V5Og==\nX-Stream=old\n\n x-stream = cm \n",
                 mode,
             );
             let headers = read_headers(&path).unwrap();

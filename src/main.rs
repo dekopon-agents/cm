@@ -828,7 +828,8 @@ async fn execute(cli: Cli) -> ExitCode {
             _ => Ok(None),
         };
         match configured {
-            Ok(configured) => telemetry::run(configured, run(cli)).await,
+            // Keep the large loop future off the stack as the trace context wraps it.
+            Ok(configured) => telemetry::run(configured, Box::pin(run(cli))).await,
             Err(error) => Err(error),
         }
     } else {
