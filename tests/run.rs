@@ -538,7 +538,16 @@ fn run_command(world: &World, url: &str, args: &[&str]) -> Command {
         .env("CM_API", url)
         .env("CM_TOKEN_DIR", world.path("tokens"))
         .env("CM_PATIENCE_SECONDS", "1")
-        .env("CM_SHIP_MINUTE_MS", "40")
+        // On a busy Mac the summary and retry can spend the entire 4.8 s
+        // deadline launching the Python stand-in. Use the loop tests' clock.
+        .env(
+            "CM_SHIP_MINUTE_MS",
+            if cfg!(target_os = "macos") {
+                "200"
+            } else {
+                "40"
+            },
+        )
         .env("GH_STANDIN", world.path("gh"))
         .env("GIT_AUTHOR_NAME", "t")
         .env("GIT_AUTHOR_EMAIL", "t@example.invalid")

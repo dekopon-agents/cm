@@ -34,7 +34,7 @@ mod deploy;
 mod state;
 mod turn;
 
-pub(super) use state::prepare;
+pub(super) use state::{PrepareError, prepare};
 
 const MAIN: &str = "main";
 /// What a tag, a prefix or a workflow's name cannot hold as is in a path or a query.
@@ -124,7 +124,10 @@ fn settings(table: Settings, problems: &mut Vec<String>) -> Vec<Release> {
         let mut s = match value.try_into::<Release>() {
             Ok(s) => s,
             Err(e) => {
-                problems.push(format!("[release.{name}]: {}", e.message()));
+                problems.push(format!(
+                    "[release.{name}]: {}",
+                    super::repeat::settings_detail(e.message())
+                ));
                 continue;
             }
         };
@@ -1689,11 +1692,13 @@ impl Releaser {
             Err(problem) => tracing::info!("cm run: release: {repo}: {problem}"),
         }
         tell(settings, &mut store).await;
-        if let Some(deploy) = settings.deploy.as_ref().filter(|d| d.enabled) {
+        if let Some(deploy) = settings.deploy.as_ref().filter(|d| d.enabled)
+            && let Some(file) = &mut files.deploys
+        {
             // The newest release that was ready: only a release ends with its tags.
             let released = store.kept.ended.iter().rev().find_map(|e| e.tags.as_ref());
             self.deployer
-                .pass(epoch, settings, deploy, dir, released, &mut files.deploys)
+                .pass(epoch, settings, deploy, dir, released, file)
                 .await;
         }
     }
@@ -1906,11 +1911,13 @@ impl Releaser {
         let core = format!("{}{version}", s.tag_prefix);
         let mut wanted = vec![(found.core, version)];
         let (tags, chart_version) = if let Some(prefix) = &s.chart_tag_prefix {
-            let text = read
-                .chart_version
-                .as_ref()
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
+            let text = match &read.chart_version {
+                Some(serde_json::Value::String(text)) => text.as_str(),
+                Some(other) => {
+                    return uploaded(Field::ChartVersion, &other.to_string(), "X.Y.Z".to_owned());
+                }
+                None => return uploaded(Field::ChartVersion, "missing", "X.Y.Z".to_owned()),
+            };
             let Some(chart) = Version::loose(text, prefix) else {
                 return uploaded(Field::ChartVersion, text, "X.Y.Z".to_owned());
             };

@@ -1679,7 +1679,9 @@ fn legacy_journals_resume_the_pending_publish_and_open_deploy() {
     release["flight"] = json!({"version":"0.124.0","source":sha(25),"chart":"1.4.2","sent":{"commit":sha(31),"preview":803}});
     write_journal(&rig, "release", &release);
     let mut deploy = journal(&rig, "deploy")["dekopon"].take();
-    deploy["cards"] = json!([{"card":"deploy-of-v0.121.0-stays-up-across-a-schema-move","text":"waiting for owner_cards"}]);
+    let old = "deploy-of-v0.121.0-stays-up-across-a-schema-move";
+    deploy["cards"] = json!([{"card":old,"text":"waiting for owner_cards"}]);
+    deploy["ended"] = json!([{"tag":"v0.121.0","untold":format!("owner card {old}.")}]);
     write_journal(&rig, "deploy", &deploy);
     let log = passes(&rig, &api, 4);
     has_line(&log, "made the publish dispatch of 0.124.0");
@@ -1690,13 +1692,15 @@ fn legacy_journals_resume_the_pending_publish_and_open_deploy() {
         [dispatch("open", &sha(40)), dispatch("merge", &sha(41))]
     );
     assert_eq!(
-        journal(&rig, "deploy")["dekopon"]["ended"][0]["tag"],
+        journal(&rig, "deploy")["dekopon"]["ended"][1]["tag"],
         "v0.123.0"
     );
+    let renamed = "deploy-dekopon.v0.121.0-stays-up-across-a-schema-move";
     assert_eq!(
         journal(&rig, "deploy")["dekopon"]["cards"][0]["card"],
-        "deploy-dekopon.v0.121.0-stays-up-across-a-schema-move"
+        renamed
     );
+    assert!(told(&api).contains(&format!("owner card {renamed}.")));
 
     // The publish is now visible. Resume the bound preview without dispatching again.
     let source = sha(25);
@@ -1747,6 +1751,10 @@ fn ambiguous_legacy_ownership_refuses_boot_before_either_file_changes() {
     let no_deploy = same.split_once("[release.other.deploy]").unwrap().0;
     for (settings, file) in [
         (format!("{one}[release.other]{no_deploy}"), "release.json"),
+        (
+            two.replacen("enabled = true", "enabled = false", 1),
+            "deploy.json",
+        ),
         (two, "deploy.json"),
     ] {
         rig.settings(&settings);

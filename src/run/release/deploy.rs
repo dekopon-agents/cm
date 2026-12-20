@@ -708,6 +708,11 @@ pub(super) fn rename_cards(old: &mut Kept, name: &str) -> Result<(), Error> {
             .card
             .as_str()
             .replacen("deploy-of-", &format!("deploy-{name}."), 1);
+        for ended in &mut old.ended {
+            if let Some(line) = &mut ended.untold {
+                *line = line.replace(pending.card.as_str(), &id);
+            }
+        }
         pending.card = id.parse().map_err(Error::Input)?;
     }
     Ok(())
@@ -1875,17 +1880,25 @@ fn schema_move(was_tag: &str, was: Option<&str>, is_tag: &str, is: Option<&str>)
     }
 }
 
+// The dot separates the release name from the tag. Escape bytes such as
+// '/' with '~' and two hex digits. Git refs cannot contain a literal '~'.
+fn schema_card_id(name: &str, tag: &str) -> Result<Id, String> {
+    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.');
+    let tag = utf8_percent_encode(tag, ESCAPE)
+        .to_string()
+        .replace('%', "~");
+    format!("deploy-{name}.{tag}-stays-up-across-a-schema-move").parse()
+}
+
 /// The owner card for a failed release that stays up because its rollback would cross a store
 /// schema move.
 fn owner_card(release: &super::Release, back: &Back, moved: &str) -> Result<OwnerCard, String> {
     let repo = &release.repository;
     let core = &back.core;
-    // Names cannot contain a dot, so even tags containing "-of-" have an unambiguous owner.
-    let card: Id = format!(
-        "deploy-{}.{core}-stays-up-across-a-schema-move",
-        release.name
-    )
-    .parse()?;
+    let card = schema_card_id(&release.name, core)?;
     let text = format!(
         "+++\ntitle = \"Decide what runs after the failed deploy of {repo} {core}\"\n\
          repo = \"{repo}\"\nclasses = [\"owner-question\"]\n+++\n\n\
@@ -2048,6 +2061,16 @@ async fn tell(release: &super::Release, store: &mut Store<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_cards_escape_tag_paths_without_colliding_with_flat_tags() {
+        let nested = schema_card_id("app", "service/v1.2.3").unwrap();
+        assert_eq!(
+            nested.as_str(),
+            "deploy-app.service~2Fv1.2.3-stays-up-across-a-schema-move"
+        );
+        assert_ne!(nested, schema_card_id("app", "service-v1.2.3").unwrap());
+    }
 
     #[test]
     fn the_digest_is_the_one_for_the_whole_image_tag() {

@@ -113,27 +113,57 @@ impl<T: Default + DeserializeOwned + Serialize> File<T> {
 
 pub(in crate::run) struct Files {
     pub(super) releases: File<Kept>,
-    pub(super) deploys: File<deploy::Kept>,
+    pub(super) deploys: Option<File<deploy::Kept>>,
 }
 
-pub(in crate::run) fn prepare(epoch: &Id, table: Settings) -> Result<(Vec<Release>, Files), Error> {
+pub(in crate::run) enum PrepareError {
+    Invalid(Error),
+    Journal(Error),
+}
+
+impl From<Error> for PrepareError {
+    fn from(error: Error) -> Self {
+        Self::Journal(error)
+    }
+}
+
+pub(in crate::run) fn prepare(
+    epoch: &Id,
+    table: Settings,
+) -> Result<(Vec<Release>, Files), PrepareError> {
     let mut problems = Vec::new();
     let settings = super::settings(table, &mut problems);
+    if !problems.is_empty() {
+        return Err(PrepareError::Invalid(Error::Input(problems.join(". "))));
+    }
     let dir = crate::setup::state_dir(epoch)?;
     let mut releases = File::read(dir.join("release.json"))?;
-    let mut deploys = File::read(dir.join("deploy.json"))?;
+    // A broken deploy journal must never be replaced with an empty one. Keep
+    // cutting releases that have no deploy to resume.
+    let mut deploys = match File::read(dir.join("deploy.json")) {
+        Ok(file) => Some(file),
+        Err(error) if settings.iter().all(|s| s.deploy.is_none()) => {
+            tracing::info!("cm run: deploy: {error}, trying again next pass");
+            None
+        }
+        Err(error) => return Err(error.into()),
+    };
     let release = releases.adopt(
         &settings,
         |s, old: &Kept| s.repository.eq_ignore_ascii_case(&old.repository),
         |_, _| Ok(()),
         &mut problems,
     )?;
-    let deploy = deploys.adopt(
-        &settings,
-        |s, _| s.deploy.is_some(),
-        deploy::rename_cards,
-        &mut problems,
-    )?;
+    let deploy = if let Some(file) = &mut deploys {
+        file.adopt(
+            &settings,
+            |s, _| s.deploy.is_some(),
+            deploy::rename_cards,
+            &mut problems,
+        )?
+    } else {
+        false
+    };
     for s in &settings {
         if let Some(kept) = releases.get(&s.name)
             && !s.repository.eq_ignore_ascii_case(&kept.repository)
@@ -145,13 +175,13 @@ pub(in crate::run) fn prepare(epoch: &Id, table: Settings) -> Result<(Vec<Releas
         }
     }
     if !problems.is_empty() {
-        return Err(Error::Input(problems.join(". ")));
+        return Err(PrepareError::Invalid(Error::Input(problems.join(". "))));
     }
     if release {
         releases.save()?;
     }
-    if deploy {
-        deploys.save()?;
+    if deploy && let Some(file) = &deploys {
+        file.save()?;
     }
     Ok((settings, Files { releases, deploys }))
 }

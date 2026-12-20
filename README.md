@@ -373,9 +373,14 @@ to `[release.<name>.deploy]`. The bare form is refused. For Dekopon use the rele
 and ship entries above and set `store_schema` explicitly as below. Keep names stable.
 On the first pass, `release.json` assigns old state to the one release naming its
 repository and `deploy.json` assigns old state to the one release with a deploy table.
+A disabled deploy table still counts because the old file has no repository identifier.
 If either choice is ambiguous, the loop names the file and stops before changing
 either file. Start with just the original release to migrate it before adding another.
 Both files keep entries by release name, including ones removed from the settings.
+
+After startup, a bad release table or an unreadable journal needed for a cut pauses
+release work. The loop logs the error, keeps renewing tokens and retries on the next
+pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
 
 The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when
 that is on `main`'s first-parent line, otherwise the commit's parent. A pull request counts

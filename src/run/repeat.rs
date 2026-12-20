@@ -20,7 +20,7 @@ use tracing::Instrument;
 
 use super::gauge::{Account, Gate, Override, Permission, ResetTime};
 use super::history::{self, Budget, Targets};
-use super::release;
+use super::release::{self, PrepareError};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
 use super::ship::{Directs, Source};
 use super::wait::{Idle, Notices, Read};
@@ -94,22 +94,31 @@ pub(super) async fn run(
     let mut registered = BTreeSet::new();
     let mut clean = BTreeSet::new();
     let mut releasers = BTreeMap::<String, release::Releaser>::new();
+    let mut boot = true;
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
         tracing::info!("cm run: pass at {}", stamp(tokens::now()));
-        // Resolve both journals before renewing tokens or starting any work.
+        // Refuse ambiguous settings or upgrades before any work at boot. A bad
+        // edit after startup must not stop token renewal or unrelated workers.
         let mut runner =
             read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")));
-        let releases = match &mut runner {
-            Ok(runner) => runner
-                .release
-                .take()
-                .map(|table| release::prepare(epoch, table))
-                .transpose()?,
-            Err(_) => None,
+        let releases = match runner
+            .as_mut()
+            .ok()
+            .and_then(|runner| runner.release.take())
+            .map(|table| release::prepare(epoch, table))
+            .transpose()
+        {
+            Ok(prepared) => prepared,
+            Err(PrepareError::Invalid(error)) if boot => return Err(error),
+            Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) => {
+                tracing::info!("cm run: release: {error}, trying again next pass");
+                None
+            }
         };
+        boot = false;
         if let Some(checkout) = reload_from.take() {
             reload = Some(reload::Reload::start(checkout));
         }
@@ -1267,6 +1276,18 @@ fn ceiling_value(value: &toml::Value) -> Result<NonZeroUsize, Error> {
     }
 }
 
+pub(super) fn settings_detail(message: &str) -> String {
+    if let Some(detail) = message.strip_prefix("invalid type: ") {
+        // Serde's type errors can quote the unexpected value even without the source line.
+        match detail.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("invalid type, expected {expected}"),
+            None => "invalid type".to_owned(),
+        }
+    } else {
+        message.to_owned()
+    }
+}
+
 fn read_settings(path: &Path) -> Result<Settings, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
     let settings = parse_settings(text).map_err(|(text, error)| {
@@ -1276,14 +1297,8 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
             && let Some(key) = error.span().and_then(|span| text.get(span))
         {
             format!("{message} {key}")
-        } else if let Some(detail) = message.strip_prefix("invalid type: ") {
-            // Serde's type errors can quote the unexpected value even without the source line.
-            match detail.rsplit_once(", expected ") {
-                Some((_, expected)) => format!("invalid type, expected {expected}"),
-                None => "invalid type".to_owned(),
-            }
         } else {
-            message.to_owned()
+            settings_detail(message)
         };
 
         // Count characters up to the byte span, starting at 1:1 for a file-wide error.
