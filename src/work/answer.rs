@@ -17,7 +17,8 @@ pub(crate) struct Args {
     /// Resume or replace a card's bug, or ship a work card.
     #[arg(value_enum)]
     word: Word,
-    /// The commit at which the answer is recorded.
+    /// The commit at which the answer is recorded. For replace it must match the newest
+    /// front child's registered commit.
     #[arg(long)]
     commit: String,
     /// Keep the answer as a claim note. Required with ship.
@@ -128,6 +129,13 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
     let seen = plan::view(epoch, &args.card).await?;
     let lane: Id = "owner".parse().map_err(Error::Input)?;
     let card = selector(epoch, &lane, &args, &seen)?;
+    let body = match args.word {
+        Word::Resume => bug_report(Some(types::RemedyWord::Resume), args.commit, None),
+        Word::Replace => {
+            super::replacement(epoch, args.card.as_str(), Some(&args.commit), None).await?
+        }
+        Word::Ship => submission(commit_revision(args.commit), Vec::new(), None),
+    };
     if let Some(launch) = &args.launch {
         eprintln!("cm: claiming as launch {launch}");
     }
@@ -182,11 +190,6 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         true
     } else {
         false
-    };
-    let body = match args.word {
-        Word::Resume => bug_report(Some(types::RemedyWord::Resume), args.commit, None),
-        Word::Replace => bug_report(Some(types::RemedyWord::Replace), args.commit, None),
-        Word::Ship => submission(commit_revision(args.commit), Vec::new(), None),
     };
     match send_report(&held, launch, Report::result(body)).await {
         Ok(receipt) => ctx.answer(&receipt),
