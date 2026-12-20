@@ -301,8 +301,14 @@ failures after claiming spend no attempt (API 0.2.2). If Git leaves a
 new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
 `cm work --resend --worktree <clone>`, even if Git failed to check out files.
 
-A review of a bug card's `replace` judges the commit holding the successor's card file, so the
-worker clones the repository the top-level `ledger` setting names instead of the card's.
+A bug card's `replace` names the commit where its most recently created child in front was
+registered with `cm child --front`, even under an earlier claim. `cm` reads that commit from
+the child's create event because the review needs the successor's card file in the ledger.
+`cm bug-result replace` needs no `--commit`. If supplied there or to `cm answer replace`,
+it must match the registered commit. A `resume` or a lane bug's result still defaults to
+the worktree's `HEAD`.
+
+For a `replace` review the worker clones the repository the top-level `ledger` setting names.
 `ledger` must name a `[repositories]` entry; without it, such a review clones the lane's
 origin. When a worker lays out a review's, ship gate's or preflight's worktree and origin
 refuses the commit as an object it does not hold (Git's `not our ref`), the worker gives the

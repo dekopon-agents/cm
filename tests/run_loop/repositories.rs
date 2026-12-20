@@ -225,6 +225,126 @@ fn review_view(card: &str, read: Value) -> Value {
 }
 
 #[test]
+fn a_replace_posts_the_registered_child_commit_for_review_in_the_ledger() {
+    const BUG: &str = "x~bug~1";
+    const REVIEW: &str = "x~bug~1~review~1";
+    let rig = Rig::new();
+    let subject = repository(&rig.path("x"), &[("source", "in x\n")]);
+    let ledger = repository(&rig.path("ledger"), &[("cards/demo/new.md", "new\n")]);
+    let registered = sh(&ledger, &["rev-parse", "HEAD"]);
+    commit(&ledger, &[("later", "later\n")], "advance the ledger");
+    let origin = rig.path("ledger/origin.git");
+    rig.settings(&format!(
+        "ledger = 'a/ledger'\n{}{}\n[repositories]\n\"a/x\" = {:?}\n\"a/ledger\" = {origin:?}",
+        default_harnesses(),
+        rig.lane_settings("build", ""),
+        rig.path("x/origin.git")
+    ));
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+set -e
+case "$(cat)" in
+    bug)
+        "$TEST_CM" child --worktree . --launch "${PWD##*/}" --on build --front \
+            --file "$CHILD_FILE" --at "$CHILD_COMMIT"
+        printf '{"result":"replace"}' > .cm/result.json ;;
+    review)
+        printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json ;;
+esac
+"#,
+    );
+    let state = RefCell::new(rig.basic(vec![lane("build", &[BUG], 1, 0)]));
+    let submitted = RefCell::new(None::<String>);
+    let api = StandIn::start(move |req, _| {
+        let mut state = state.borrow_mut();
+        match req.path.as_str() {
+            "/v1/epochs/demo/lanes/build/claims" => {
+                let body = req.json();
+                let card = body["card"].as_str().unwrap();
+                let target = Some(target(card, "a/x"));
+                let reply = if card == BUG {
+                    reply(BUG, "bug", target, None)
+                } else {
+                    assert_eq!(card, REVIEW);
+                    reply(REVIEW, "review", target, submitted.borrow().as_deref())
+                };
+                (200, reply.to_string())
+            }
+            "/v1/epochs/demo/claims/claim-x~bug~1/children/new" => {
+                let body = req.json();
+                let at = body["file"]["commit"].as_str().unwrap();
+                let receipt = json!({"kind":"created","card":"new"});
+                let now = state.events[0]["at"].clone();
+                state.events.push(json!({
+                    "seq":2, "at":now, "actor":"t", "verb":"create", "receipt":receipt, "opened":[],
+                    "event":{"verb":"create","lane":body["lane"],
+                        "parent":{"card":BUG,"generation":1,"front":body["front"]},
+                        "file":{"reference":format!("cmrn:demo:card/new@{at}"),"hash":body["file"]["hash"]}}
+                }));
+                (
+                    200,
+                    json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
+                )
+            }
+            "/v1/epochs/demo/claims/claim-x~bug~1/result" => {
+                submitted.replace(Some(
+                    req.json()["revision"]["commit"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                ));
+                state.demand["lanes"][0] = lane("build", &[BUG, REVIEW], 1, 0);
+                state.answer(req)
+            }
+            "/v1/epochs/demo/cards/x~bug~1~review~1" => {
+                (200, reviews_result(REVIEW, "replace").to_string())
+            }
+            "/v1/epochs/demo/claims/claim-x~bug~1~review~1/result" => {
+                let receipt = json!({"kind":"judged","card":REVIEW,"verdict":"accept"});
+                (
+                    200,
+                    json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
+                )
+            }
+            _ => state.answer(req),
+        }
+    });
+    let mut command = rig.cmd(&api);
+    command
+        .env("TEST_CM", env!("CARGO_BIN_EXE_cm"))
+        .env("CHILD_FILE", ledger.join("cards/demo/new.md"))
+        .env("CHILD_COMMIT", &registered);
+    let runner = rig.run_with(command, "1");
+    let result = calls(&api, "/result", 1)[0].json();
+    assert_eq!(result["result"], "replace");
+    assert_eq!(result["revision"]["commit"], registered);
+    let children = requests(&api, "/children/new");
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].json()["front"], true);
+    assert_eq!(children[0].json()["file"]["commit"], registered);
+    let verdict = calls(&api, "/result", 2)[1].json();
+    runner.stop();
+    assert_eq!(verdict["verdict"], "accept");
+    assert!(requests(&api, "/release").is_empty());
+    assert!(requests(&api, "/faults").is_empty());
+    let claims = requests(&api, "/claims");
+    let trees = rig.path("trees/build");
+    let bug = clone_path(&trees, &claims[0].json());
+    assert_eq!(
+        sh(&bug, &["rev-parse", "HEAD"]),
+        sh(&subject, &["rev-parse", "HEAD"])
+    );
+    let review = clone_path(&trees, &claims[1].json());
+    assert_eq!(
+        sh(&review, &["remote", "get-url", "origin"]),
+        origin.to_str().unwrap()
+    );
+    assert_eq!(sh(&review, &["rev-parse", "HEAD"]), registered);
+}
+
+#[test]
 fn a_replace_is_reviewed_from_the_ledger_and_a_resume_from_the_cards_repository() {
     let rig = Rig::new();
     let x = repository(&rig.path("x"), &[("source", "in x\n")]);

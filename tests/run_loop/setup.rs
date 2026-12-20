@@ -299,10 +299,10 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
     let state = rig.basic(Vec::new());
     let events = RefCell::new(state.events.clone());
     let served = judged.clone();
-    let reviewed = Cell::new(false);
+    let claimable = Cell::new(true);
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
-            let cards: &[&str] = if reviewed.get() { &[] } else { &["review"] };
+            let cards: &[&str] = if claimable.get() { &["review"] } else { &[] };
             return (
                 200,
                 json!({"lanes": [lane("build", cards, 1, 0)]}).to_string(),
@@ -315,9 +315,14 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
             return event_page(&events);
         }
         if req.path.ends_with("/claims") {
+            // A slow checkout can span another pass. Only a release offers the review again.
+            claimable.set(false);
             let target = repositories::target("review", "a/x");
             let claimed = repositories::reply("review", "review", Some(target), Some(&served));
             return (200, claimed.to_string());
+        }
+        if req.path.ends_with("/claim-review/release") {
+            claimable.set(true);
         }
         if req.path == "/v1/epochs/demo/cards/review" {
             return (
@@ -326,7 +331,6 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
             );
         }
         if req.path.ends_with("/claim-review/result") {
-            reviewed.set(true);
             let receipt = json!({"kind": "judged", "card": "review", "verdict": "accept"});
             return (
                 200,

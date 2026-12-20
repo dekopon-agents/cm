@@ -142,6 +142,15 @@ impl Held {
         }
     }
 
+    async fn claimed_bug(&self) -> Result<Option<String>, Error> {
+        match self {
+            Self::Worktree { file, .. } => Ok(Some(file.card.clone())),
+            Self::Bare {
+                epoch, lane, claim, ..
+            } => crate::line::claimed_bug(epoch, lane, claim).await,
+        }
+    }
+
     fn client(&self, signer: Signer) -> Result<Client, Error> {
         match signer {
             Signer::Lane => with(self.epoch(), self.lane().as_str()),
@@ -2012,21 +2021,52 @@ pub struct BugResultArgs {
     /// `resume` or `replace`; neither for a lane's bug card.
     #[arg(value_enum)]
     result: Option<Remedy>,
-    /// The commit the result was made at; in a worktree, its HEAD by default, and refused
-    /// unless origin/main holds it after a fetch, since the gate that judges it fetches it.
+    /// For replace, optional and must match the newest front child's registered commit.
+    /// Otherwise defaults to HEAD in a worktree, where origin/main must hold it.
     #[arg(long)]
     commit: Option<String>,
     #[arg(long)]
     usage: Option<String>,
 }
 
-/// A bug card's result to post, at a commit origin's main holds.
-fn remedied(
+/// A replace is reviewed in the ledger, even when the bug worker ran in another repository.
+async fn replacement(
+    epoch: &Id,
+    bug: &str,
+    supplied: Option<&str>,
+    usage: Option<types::Usage>,
+) -> Result<types::ResultBody, Error> {
+    let commit = crate::line::front_commit(epoch, bug).await?;
+    if let Some(given) = supplied
+        && given != commit.as_str()
+    {
+        return Err(Error::Input(format!(
+            "--commit {given} differs from the newest front child's registered commit {commit}"
+        )));
+    }
+    Ok(bug_report(
+        Some(types::RemedyWord::Replace),
+        commit.into(),
+        usage,
+    ))
+}
+
+async fn remedied(
     held: &Held,
     result: Option<types::RemedyWord>,
     commit: Option<String>,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
+    if result == Some(types::RemedyWord::Replace) {
+        let bug = held.claimed_bug().await?.ok_or_else(|| {
+            Error::Input(format!(
+                "no working bug card on {} holds claim {}",
+                held.lane(),
+                held.claim()
+            ))
+        })?;
+        return replacement(held.epoch(), &bug, commit.as_deref(), usage).await;
+    }
     let commit = match (held, commit) {
         (Held::Worktree { dir, .. }, commit) => {
             crate::git::published(dir, commit.as_deref().unwrap_or("HEAD"))?.to_string()
@@ -2058,7 +2098,7 @@ fn bug_report(
 pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
-    let body = remedied(&held, args.result.map(Into::into), args.commit, usage)?;
+    let body = remedied(&held, args.result.map(Into::into), args.commit, usage).await?;
     ctx.answer(&deliver(&held, Signer::Lane, Report::result(body)).await?)
 }
 
@@ -2158,12 +2198,7 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
         .any(|p| same(p, args.on.as_str()))
     {
         // The card it is written under: a bug card's subject's line is the child's too.
-        let under = match &held {
-            Held::Worktree { file, .. } => Some(file.card.clone()),
-            Held::Bare {
-                epoch, lane, claim, ..
-            } => crate::line::claimed_bug(epoch, lane, claim).await?,
-        };
+        let under = held.claimed_bug().await?;
         crate::line::check(crate::line::New {
             card: &card,
             lane: &args.on,
@@ -2671,7 +2706,9 @@ async fn report_worker(
         Outcome::Verdict { verdict, findings } => {
             judged(held, verdict, findings, None, None, usage.clone()).map(Report::result)
         }
-        Outcome::Result(result) => remedied(held, result, None, usage.clone()).map(Report::result),
+        Outcome::Result(result) => remedied(held, result, None, usage.clone())
+            .await
+            .map(Report::result),
     };
     match report {
         Ok(report) => delivered(held, Signer::Lane, report, Error::unfinal)
