@@ -1453,9 +1453,17 @@ fn account_overrides(settings: Option<&Path>) -> Result<AccountEntries, Error> {
     let Some(path) = settings else {
         return Ok(AccountEntries::default());
     };
-    read_settings(path)?
-        .read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
-        .map_err(|problems| Error::Input(format!("{}: {}", path.display(), problems.join(". "))))
+    read_settings(path)?.overrides(path)
+}
+
+impl Settings {
+    // Without the loop's full lane table, validate the names directly.
+    fn overrides(&self, path: &Path) -> Result<AccountEntries, Error> {
+        self.read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
+            .map_err(|problems| {
+                Error::Input(format!("{}: {}", path.display(), problems.join(". ")))
+            })
+    }
 }
 
 /// A standalone check has no lane table. Only the requested profile needs to exist locally.

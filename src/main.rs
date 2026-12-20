@@ -388,8 +388,16 @@ enum CardCommand {
     /// Run preflight on a draft from disk without registering it (plan).
     ///
     /// The API compiles a packet for the destination lane. cm runs the preflight judge in a
-    /// temporary checkout detached at the base, sends its result with usage and session, then
-    /// removes the checkout. It prints the verdict, each finding and the line's refusals and limit.
+    /// temporary checkout detached at the base, saves the result, removes the checkout
+    /// and sends the verdict with usage and session. It prints the verdict, each finding
+    /// and the line's refusals and limit.
+    ///
+    /// The runner's weekly gauge, push_through and gauge_override apply. For Claude, cm
+    /// looks up the destination's preflight in the configured lane table and uses that
+    /// judge's profile in settings. Without a lane table it uses [lanes.preflight].profile.
+    ///
+    /// If delivery fails, cm prints where to find the result and how to retry the verdict
+    /// without running the judge again. An incomplete run can leave findings there too.
     ///
     /// Exit 0 on accept. `cm card create` skips preflight only if this is the card's newest
     /// check, the bytes and lane are the same, and every recipe revision in the packet is

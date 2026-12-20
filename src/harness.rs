@@ -42,9 +42,7 @@ pub struct Run {
 }
 
 impl Run {
-    /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
-    /// leave the event stream incomplete. Keep the original line for the operator.
-    pub fn codex_refusal(&self) -> Option<&str> {
+    pub(crate) fn turn_failure(&self) -> Option<String> {
         #[derive(Deserialize, Serialize)]
         struct Event {
             #[serde(rename = "type")]
@@ -57,12 +55,15 @@ impl Run {
             message: String,
         }
 
-        if !matches!(self.status, Ran::Exited(status) if status.code().is_some()) {
-            return None;
-        }
         let event: Event = crate::strict::subset(&self.last_line).ok()?;
-        if event.kind != "turn.failed"
-            || !event.error.message.starts_with(
+        (event.kind == "turn.failed").then_some(event.error.message)
+    }
+
+    /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
+    /// leave the event stream incomplete. Keep the original line for the operator.
+    pub fn codex_refusal(&self) -> Option<&str> {
+        if !matches!(self.status, Ran::Exited(status) if status.code().is_some())
+            || !self.turn_failure()?.starts_with(
                 "Invalid prompt: your prompt was flagged as potentially violating our usage policy",
             )
         {

@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -15,6 +16,8 @@ const DRAFT: &str = "+++\nname = 'cmrn:demo:card/topic-2'\ntitle = 'Draft'\nclas
 const PACKET: &str = "Read the target.\nGive a verdict.\n";
 const USAGE: &str = r#"{"input_tokens":21,"cached_input_tokens":8,"output_tokens":4}"#;
 const ACCEPT: &str = r#"{"verdict":"accept","findings":[],"blocked":null}"#;
+const FIX: &str =
+    r#"{"verdict":"fix","findings":[{"row":"one","text":"revise this"}],"blocked":null}"#;
 const CHECKS: &str = "/v1/epochs/demo/checks";
 
 fn hash(text: &str) -> String {
@@ -31,8 +34,12 @@ fn made() -> String {
 }
 
 fn api() -> StandIn {
-    StandIn::start(|_, n| match n {
-        0 => (200, made()),
+    engine_api("codex-exec")
+}
+
+fn engine_api(harness: &'static str) -> StandIn {
+    StandIn::start(move |_, n| match n {
+        0 => (200, made().replace("codex-exec", harness)),
         1 => (
             200,
             json!({"line":"topic","refusals":2,"limit":5,"checks":[]}).to_string(),
@@ -70,11 +77,33 @@ ledger = 'o/cards'
 'o/r' = '{0}/target/origin.git'
 [harnesses]
 codex-exec = ['{0}/codex', 'exec', '--json', '--model={{model}}', 'effort={{effort}}', '-']
+claude-print = ['{0}/claude', '-p', '--model={{model}}', '--effort={{effort}}']
+[lanes.destination]
+profile = 'wrong'
+[lanes.preflight]
+profile = 'judge'
 "#,
                 dir.display()
             ),
         )
         .unwrap();
+        tool(
+            dir,
+            "codexbar",
+            r#"
+echo "$* ${CLAUDE_CONFIG_DIR:-}" >> "$OUT/gauge"
+printf '[{"usage":{"secondary":{"usedPercent":%s,"resetsAt":"2099-01-01T00:00:00Z"}}}]\n' "${USED:-10}"
+"#,
+        );
+        fs::create_dir(dir.join(".claude-judge")).unwrap();
+        tool(
+            dir,
+            "claude",
+            r#"
+echo "$CLAUDE_CONFIG_DIR" > "$OUT/profile"
+exec "$OUT/codex" "$@"
+"#,
+        );
         tool(
             dir,
             "codex",
@@ -98,6 +127,19 @@ echo "$@" > "$OUT/args"
 if test -n "$RESULT"; then echo "$RESULT" > .cm/result.json; fi
 echo "$SESSION"
 echo "$COUNTS"
+if test "${INTERRUPT:-}" = after; then
+    kill -TERM "$PPID"
+    sleep 10
+fi
+if test "${LOSE_PLAN:-}" = yes; then mv "$OUT/demo/plan.jwt" "$OUT/aside"; fi
+if test "${DENY_CLEANUP:-}" = yes; then
+    mkdir locked
+    touch locked/file
+    chmod 500 locked
+fi
+if test "${STATUS:-0}" != 0; then
+    echo '{"type":"turn.failed","error":{"message":"provider refused"}}'
+fi
 exit "${STATUS:-0}"
 "#,
         );
@@ -108,6 +150,14 @@ exit "${STATUS:-0}"
         let dir = self.root.path();
         let mut cmd = cm_command();
         cmd.current_dir(dir)
+            .env("HOME", dir)
+            .env(
+                "PATH",
+                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("CLAUDE_CONFIG_DIR", "inherited")
             .env("CM_API", &api.url)
             .env("CM_TOKEN_DIR", dir)
             .env("TMPDIR", dir.join("scratch"))
@@ -150,6 +200,29 @@ exit "${STATUS:-0}"
         assert_eq!(self.read("work/drafts/topic.md"), DRAFT);
     }
 
+    fn saved(&self, out: &std::process::Output) -> Value {
+        self.cleaned();
+        let error = text(out).1;
+        let entries = fs::read_dir(self.root.path().join("state/cm/demo/checks"))
+            .unwrap_or_else(|e| panic!("{e}: {error}"))
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1, "{error}");
+        let path = &entries[0];
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("check1"), "{error}");
+        let report: Value =
+            serde_json::from_slice(&fs::read(path.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["epoch"], "demo");
+        assert_eq!(report["check"], "check1");
+        assert_eq!(
+            fs::read_to_string(path.join("result.json")).unwrap().trim(),
+            FIX
+        );
+        report
+    }
+
     fn sent(&self, api: &StandIn, base: &str) -> Value {
         self.cleaned();
         let requests = api.requests();
@@ -182,6 +255,13 @@ fn accepts_disk_bytes_at_the_requested_base() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(draft.read("gauge").trim(), "usage --provider codex --json");
+    assert_eq!(
+        fs::read_dir(draft.root.path().join("state/cm/demo/checks"))
+            .unwrap()
+            .count(),
+        0
+    );
     assert_eq!(text(&out).0, "accept\ntopic: 2/5 refusals\n");
     assert_eq!(
         draft.sent(&api, &draft.old),
@@ -222,7 +302,7 @@ fn fix_at_main_prints_every_finding_and_the_returned_count() {
 
 #[test]
 fn blocked_sends_only_the_reason_with_claude_session_and_usage() {
-    let (draft, api) = (Draft::new(), api());
+    let (draft, api) = (Draft::new(), engine_api("claude-print"));
     let result =
         json!({"verdict":"fix","findings":[{"row":"new","text":"ignored"}],"blocked":"no tools"});
     let counts = json!({"usage":{"input_tokens":3,"cache_creation_input_tokens":10,
@@ -235,6 +315,19 @@ fn blocked_sends_only_the_reason_with_claude_session_and_usage() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+    let profile = draft.root.path().join(".claude-judge");
+    assert_eq!(draft.read("profile").trim(), profile.to_str().unwrap());
+    assert_eq!(
+        draft.read("gauge").trim(),
+        format!(
+            "usage --provider claude --source cli --json {}",
+            profile.display()
+        )
+    );
+    assert_eq!(
+        draft.read("args").trim(),
+        "-p --model=test-model --effort=high"
+    );
     assert_eq!(
         draft.sent(&api, &draft.tip),
         json!({"blocked":"no tools","findings":[],
@@ -299,6 +392,7 @@ fn check_limit_stops_before_the_judge() {
     );
     assert_eq!(api.requests().len(), 1);
     assert_eq!(api.requests()[0].path, CHECKS);
+    assert!(!draft.root.path().join("gauge").exists());
     assert!(!draft.root.path().join("checkout").exists());
     draft.cleaned();
 }
@@ -318,11 +412,18 @@ fn refuses_a_changed_packet_and_does_not_repeat_a_failed_write() {
         0 => (200, made()),
         _ => (503, problem("store", "try later")),
     });
-    let out = draft.command(&failed, ACCEPT).output().unwrap();
+    let out = draft.command(&failed, FIX).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out).1.contains("try later"), "{:?}", text(&out));
     assert!(out.stdout.is_empty());
-    assert_eq!(draft.sent(&failed, &draft.tip)["verdict"], "accept");
+    let report = draft.saved(&out);
+    assert_eq!(report["body"], draft.sent(&failed, &draft.tip));
+    assert_eq!(report["body"]["verdict"], "fix");
+    assert!(
+        text(&out)
+            .1
+            .contains("/v1/epochs/demo/checks/check1/verdict")
+    );
 }
 
 #[test]
@@ -358,10 +459,171 @@ fn help_explains_the_required_destination_and_reuse() {
         "recipe revision",
         "skips preflight",
         "check_limit",
+        "weekly gauge",
+        "profile",
+        "retry the verdict",
         "Exit 0",
         "Exit 1",
         "Exit 2",
     ] {
         assert!(help.contains(phrase), "{phrase} missing in {help}");
     }
+}
+
+#[test]
+fn weekly_hold_prevents_launch_unless_owner_allows_it() {
+    let draft = Draft::new();
+    let dir = draft.root.path();
+    let settings = draft.read("settings.toml");
+    for (harness, used, reason) in [
+        ("codex-exec", "99", "ceiling 95%"),
+        ("claude-print", "90", "ceiling 90%"),
+        ("codex-exec", "null", "weekly gauge unread"),
+    ] {
+        let api = engine_api(harness);
+        let out = draft
+            .command(&api, ACCEPT)
+            .env("USED", used)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+        assert!(text(&out).1.contains(reason), "{:?}", text(&out));
+        assert!(!dir.join("checkout").exists());
+        assert_eq!(api.requests().len(), 1);
+        draft.cleaned();
+    }
+    let at = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let (hour, minute, second) = at.to_hms();
+    let until = format!("{}T{hour:02}:{minute:02}:{second:02}Z", at.date());
+    for (used, entry) in [
+        (
+            "99",
+            "push_through = [{ account = 'codex', until = '2099-01-01T00:00:00Z' }]".to_owned(),
+        ),
+        (
+            "null",
+            format!("gauge_override = [{{ account = 'codex', used = 70, until = '{until}' }}]"),
+        ),
+    ] {
+        fs::write(dir.join("settings.toml"), format!("{entry}\n{settings}")).unwrap();
+        let api = api();
+        let out = draft
+            .command(&api, ACCEPT)
+            .env("USED", used)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        draft.sent(&api, &draft.tip);
+    }
+    assert_eq!(draft.read("gauge").lines().count(), 7);
+}
+
+#[test]
+fn claude_uses_the_destination_preflight_mapping_and_requires_its_profile() {
+    let draft = Draft::new();
+    let dir = draft.root.path();
+    fs::create_dir_all(dir.join("config/cm")).unwrap();
+    fs::write(dir.join("config/cm/config.toml"), "lanes = 'custom.toml'").unwrap();
+    let missing = engine_api("claude-print");
+    let out = draft.command(&missing, ACCEPT).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+    assert!(text(&out).1.contains("custom.toml"), "{:?}", text(&out));
+    assert!(!dir.join("checkout").exists());
+    draft.cleaned();
+
+    fs::write(
+        dir.join("config/cm/custom.toml"),
+        r#"
+[files]
+[[lanes]]
+worker = "person"
+kit = false
+lane = { name = "destination", asks = 1, preflight = "inspect", after = [], adopts = false }
+"#,
+    )
+    .unwrap();
+    let api = engine_api("claude-print");
+    let out = draft.command(&api, ACCEPT).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+    assert!(
+        text(&out).1.contains("no Claude profile"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(!dir.join("checkout").exists());
+    assert!(!dir.join("gauge").exists());
+    draft.cleaned();
+
+    let settings = draft
+        .read("settings.toml")
+        .replace("lanes.preflight", "lanes.inspect");
+    fs::write(dir.join("settings.toml"), settings).unwrap();
+    let api = engine_api("claude-print");
+    let out = draft.command(&api, ACCEPT).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        draft.read("profile").trim(),
+        dir.join(".claude-judge").to_str().unwrap()
+    );
+    draft.sent(&api, &draft.tip);
+}
+
+#[test]
+fn keeps_completed_findings_on_interrupt_exit_missing_session_or_token() {
+    for (key, value, why) in [
+        ("INTERRUPT", "after", "interrupted"),
+        ("STATUS", "7", "provider refused"),
+        ("SESSION", "{}", "no session"),
+        ("LOSE_PLAN", "yes", "plan.jwt"),
+    ] {
+        let (draft, api) = (Draft::new(), api());
+        let out = draft.command(&api, FIX).env(key, value).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+        assert!(out.stdout.is_empty());
+        assert!(text(&out).1.contains(why), "{:?}", text(&out));
+        assert_eq!(api.requests().len(), 1);
+        let report = draft.saved(&out);
+        let fields = report.get("body").unwrap_or(&report);
+        assert_eq!(
+            fields["usage"],
+            serde_json::from_str::<Value>(USAGE).unwrap()
+        );
+        if key == "SESSION" {
+            assert!(fields["session"].is_null());
+        } else {
+            assert_eq!(fields["session"], "thread-1");
+        }
+        assert_eq!(report.get("body").is_some(), key == "LOSE_PLAN");
+    }
+}
+
+#[test]
+fn failed_cleanup_names_the_checkout_and_keeps_the_judge_error() {
+    let (draft, api) = (Draft::new(), api());
+    let out = draft
+        .command(&api, "")
+        .env("STATUS", "7")
+        .env("DENY_CLEANUP", "yes")
+        .output()
+        .unwrap();
+    let path = fs::read_dir(draft.root.path().join("scratch"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let locked = path.join("locked");
+    fs::set_permissions(locked, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = text(&out).1;
+    assert_eq!(out.status.code(), Some(2), "{error}");
+    for reason in [
+        "could not remove draft checkout",
+        path.to_str().unwrap(),
+        "Permission denied",
+        "exit status: 7",
+        "provider refused",
+    ] {
+        assert!(error.contains(reason), "{error}");
+    }
+    assert_eq!(api.requests().len(), 1);
 }

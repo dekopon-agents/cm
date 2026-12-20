@@ -1,24 +1,27 @@
 //! A draft's preflight uses the runner's settings and harness, without a start or claim.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tokio::signal::unix::{SignalKind, signal};
 
-use super::read_settings;
+use super::{
+    Account, AccountEntries, Gate, Profile, WorkerGate, profile, read_lanes, read_settings,
+};
 use crate::api::{
     self,
     types::{
-        CardKind, CheckBody, CheckLine, CheckVerdictBody, CheckWord, Problem, ProblemPlainCode,
-        VerdictWord,
+        CardKind, CheckBody, CheckLine, CheckVerdictBody, CheckWord, LaneRow, Problem,
+        ProblemPlainCode, VerdictWord,
     },
 };
 use crate::git::{self, Oid};
 use crate::harness::{self, Ends, Outcome, Ran};
 use crate::plan::{Header, call, with};
 use crate::telemetry::{Launch, Span};
-use crate::{Ctx, Error, Id, worktree};
+use crate::{Ctx, Error, Id, setup, worktree};
 
 #[derive(clap::Args)]
 pub(crate) struct CheckDraft {
@@ -39,9 +42,91 @@ pub(crate) struct CheckDraft {
     settings: PathBuf,
 }
 
+struct Judge {
+    lane: Id,
+    command: Vec<String>,
+    profile: Option<Profile<String>>,
+    overrides: AccountEntries,
+}
+
+struct Attempt {
+    check: String,
+    run: Result<harness::Run, Error>,
+}
+
 impl CheckDraft {
     pub(crate) async fn run(self, ctx: &Ctx) -> Result<ExitCode, Error> {
         let epoch = ctx.epoch()?;
+        let scratch = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
+        let Attempt { check, run } = match self.launch(ctx, epoch, scratch.path()).await {
+            Ok(attempt) => attempt,
+            Err(error) => {
+                close(scratch);
+                return Err(error);
+            }
+        };
+        let mut report = serde_json::json!({"epoch": epoch, "check": check});
+        let body = run.and_then(|run| {
+            let body = verdict(scratch.path(), &run);
+            match &body {
+                Ok(body) => report["body"] = serde_json::json!(body),
+                Err(_) => {
+                    report["session"] = serde_json::json!(run.session_id);
+                    report["usage"] = serde_json::json!(run.meter.as_ref().and_then(|m| m.api()));
+                }
+            }
+            body
+        });
+        let saved = match save(epoch, scratch.path(), &report) {
+            Ok(saved) => saved,
+            Err(error) => {
+                // A failed copy must not destroy the only result.
+                eprintln!(
+                    "cm: could not save check {check}: {error}. Kept checkout at {}",
+                    scratch.keep().display()
+                );
+                return Err(body.err().unwrap_or(error));
+            }
+        };
+        close(scratch);
+        let body = body.inspect_err(|_| {
+            if let Some(path) = &saved {
+                eprintln!(
+                    "cm: check {check} was not sent. Inspect result.json and report.json in {}",
+                    path.display()
+                );
+            }
+        })?;
+        let sent = async {
+            call!(
+                with(epoch, "plan")?,
+                judge_check,
+                epoch.as_str(),
+                &check,
+                &body
+            )
+        }
+        .await;
+        let line = sent.inspect_err(|_| {
+            if let Some(path) = &saved {
+                eprintln!(
+                    "cm: delivery of check {check} unconfirmed. Inspect result.json in {}. To retry, POST the body from report.json to /v1/epochs/{epoch}/checks/{check}/verdict with plan access.",
+                    path.display()
+                );
+            }
+        })?;
+        if let Some(path) = saved
+            && let Err(error) = fs::remove_dir_all(&path)
+        {
+            eprintln!(
+                "cm: could not remove delivered check {}: {error}",
+                path.display()
+            );
+        }
+        show(ctx, &body, &line)
+    }
+
+    async fn launch(self, ctx: &Ctx, epoch: &Id, dir: &Path) -> Result<Attempt, Error> {
         let plan = with(epoch, "plan")?;
         let settings = read_settings(&self.settings)?;
         let file = git::draft_body(&self.file, &self.at)?;
@@ -64,8 +149,6 @@ impl CheckDraft {
             }
         };
         tokio::pin!(stopped);
-        let scratch = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
-        let dir = scratch.path();
         let base = worktree::draft_checkout(dir, &origin, self.base.as_ref())?;
         let request = CheckBody {
             file,
@@ -85,86 +168,195 @@ impl CheckDraft {
             }
         })?;
         let engine = made.engine;
-        let command = settings
-            .command(&engine.harness, &engine.model, &engine.effort)
-            .ok_or_else(|| {
-                Error::Input(format!(
-                    "harness {} has no command in settings",
-                    engine.harness
-                ))
-            })?;
         if !git::sha256(made.packet.as_bytes()).eq_ignore_ascii_case(&made.hash) {
             return Err(Error::BadReply {
                 operation: "check_draft",
                 why: format!("packet does not match its sha256 {}", made.hash),
             });
         }
+        let lane = if engine.harness == "claude-print" {
+            self.preflight(ctx)?
+        } else {
+            "preflight".parse().map_err(Error::Input)?
+        };
+        let name = settings
+            .lane(lane.as_str())
+            .and_then(|l| l.profile.as_deref());
+        let command = settings.command(&engine.harness, &engine.model, &engine.effort);
+        let profile = Account::for_harness(&engine.harness, name)
+            .map_err(|error| Error::Input(error.to_string()))
+            .and_then(profile::<String>);
+        let overrides = settings.overrides(&self.settings);
+        let (command, profile, overrides) = match (command, profile, overrides) {
+            (Some(command), Ok(profile), Ok(overrides)) => (command, profile, overrides),
+            (command, profile, overrides) => {
+                return Err(Error::WorkerSettings {
+                    lane,
+                    problems: [
+                        command.is_none().then(|| {
+                            format!("harness {} has no command in settings", engine.harness)
+                        }),
+                        profile.err().map(|e| e.to_string()),
+                        overrides.err().map(|e| e.to_string()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                });
+            }
+        };
+        let judge = Judge {
+            lane,
+            command,
+            profile,
+            overrides,
+        };
         worktree::lay_out_packet(dir, CardKind::Preflight, &made.packet)?;
         // Let the supervisor stop and reap the judge before removing its checkout.
         let cancel = dir.join(".git/cm-check-cancel");
         let mut task = tokio::task::spawn_blocking({
             let (dir, epoch, cancel) = (dir.to_owned(), epoch.clone(), cancel.clone());
-            move || judge(&dir, &command, &epoch, &self.lane, &cancel)
+            move || judge.run(&dir, &epoch, &cancel)
         });
-        let body = tokio::select! {
+        let run = tokio::select! {
             biased;
+            run = &mut task => run,
             _ = &mut stopped => {
                 if let Err(error) = fs::write(&cancel, []) {
                     eprintln!("cm: cannot stop judge: {}", Error::io(&cancel, error));
                 }
-                match task.await {
-                    Ok(Ok(_)) => return Err(Error::Input("draft check interrupted".into())),
-                    other => other,
-                }
+                task.await
             }
-            body = &mut task => body,
         }
-        .map_err(|cause| Error::Input(format!("preflight judge: {cause}")))??;
-        if let Err(error) = scratch.close() {
-            eprintln!("cm: could not remove draft checkout: {error}");
-        }
-        let line = call!(
-            with(epoch, "plan")?,
-            judge_check,
-            epoch.as_str(),
-            &made.check,
-            &body
-        )?;
-        show(ctx, &body, &line)
+        .map_err(|cause| Error::Input(format!("preflight judge: {cause}")))
+        .and_then(|run| run);
+        Ok(Attempt {
+            check: made.check,
+            run,
+        })
+    }
+
+    // CheckMade names the engine but not its lane. Only Claude needs a lane-specific account.
+    fn preflight(&self, ctx: &Ctx) -> Result<Id, Error> {
+        let config = ctx.config()?;
+        let path = config.lanes()?;
+        let table = match read_lanes(&path) {
+            Err(Error::Io { why, .. })
+                if config.lanes.is_none() && why.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return "preflight".parse().map_err(Error::Input);
+            }
+            other => other?,
+        };
+        let head = table
+            .body
+            .lanes
+            .into_iter()
+            .map(|row| match row {
+                LaneRow::ModelLane(row) => row.lane,
+                LaneRow::ScriptLane(row) => row.lane,
+                LaneRow::PersonLane(row) => row.lane,
+            })
+            .find(|head| super::same(&head.name, self.lane.as_str()))
+            .ok_or_else(|| Error::UnknownWorkerLane(self.lane.clone()))?;
+        head.preflight
+            .ok_or_else(|| {
+                Error::Input(format!(
+                    "no preflight for {} in {}",
+                    self.lane,
+                    path.display()
+                ))
+            })?
+            .parse()
+            .map_err(Error::Input)
     }
 }
 
-fn judge(
-    dir: &Path,
-    command: &[String],
-    epoch: &Id,
-    lane: &Id,
-    cancel: &Path,
-) -> Result<CheckVerdictBody, Error> {
-    let launch = Launch {
-        epoch: epoch.as_str(),
-        lane: lane.as_str(),
-        card_kind: Some(CardKind::Preflight),
-        id: None,
-        card: None,
-        account: None,
-    };
-    let trace = Span::new("cm.card.check", launch);
-    let run = harness::ran(
-        dir,
-        command,
-        None,
-        Some(cancel),
-        &trace,
-        launch,
-        Ends::Draft,
-    )?;
+impl Judge {
+    fn run(self, dir: &Path, epoch: &Id, cancel: &Path) -> Result<harness::Run, Error> {
+        let Self {
+            lane,
+            command,
+            profile,
+            overrides,
+        } = self;
+        let account = super::account_for(profile.as_ref());
+        let key = account.to_string();
+        let path = profile.as_ref().map(|p| p.path.as_path());
+        let launch = Launch {
+            epoch: epoch.as_str(),
+            lane: lane.as_str(),
+            card_kind: Some(CardKind::Preflight),
+            id: None,
+            card: None,
+            account: Some(&key),
+        };
+        let trace = Span::new("cm.card.check", launch);
+        let gate = WorkerGate {
+            account,
+            until: overrides.push_through.get(&key),
+            gate: Gate::manual(account, path, overrides.gauge_override.get(&key)),
+        };
+        if cancel.try_exists().map_err(|e| Error::io(cancel, e))? {
+            return Err(Error::Input("draft check interrupted".into()));
+        }
+        let announce = gate.authorize(&lane)?;
+        let run = harness::ran(
+            dir,
+            &command,
+            path,
+            Some(cancel),
+            &trace,
+            launch,
+            Ends::Draft,
+        );
+        if let Some(announce) = announce {
+            announce();
+        }
+        run
+    }
+}
+
+fn close(dir: tempfile::TempDir) {
+    let path = dir.path().to_owned();
+    if let Err(error) = dir.close() {
+        eprintln!(
+            "cm: could not remove draft checkout {}: {error}",
+            path.display()
+        );
+    }
+}
+
+/// Keep the raw result even when it cannot be sent. Only a successful judge with a
+/// session has a ready-to-send body. Never store the plan token.
+fn save(epoch: &Id, dir: &Path, report: &serde_json::Value) -> Result<Option<PathBuf>, Error> {
+    let result = dir.join(worktree::RESULT);
+    if !result.try_exists().map_err(|e| Error::io(&result, e))? {
+        return Ok(None);
+    }
+    let root = setup::state_dir(epoch)?.join("checks");
+    fs::create_dir_all(&root).map_err(|e| Error::io(&root, e))?;
+    let saved = tempfile::Builder::new()
+        .prefix("check-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(&root)
+        .map_err(|e| Error::io(&root, e))?;
+    let copy = saved.path().join("result.json");
+    fs::copy(&result, &copy).map_err(|e| Error::io(&copy, e))?;
+    let path = saved.path().join("report.json");
+    fs::write(&path, report.to_string()).map_err(|e| Error::io(&path, e))?;
+    Ok(Some(saved.keep()))
+}
+
+fn verdict(dir: &Path, run: &harness::Run) -> Result<CheckVerdictBody, Error> {
     match run.status {
         Ran::Exited(status) if status.success() => {}
         Ran::Exited(status) => {
             return Err(Error::Tool {
                 command: "preflight judge".into(),
-                why: status.to_string(),
+                why: run
+                    .turn_failure()
+                    .map_or_else(|| status.to_string(), |why| format!("{status}: {why}")),
             });
         }
         Ran::Cancelled | Ran::Cut { .. } => {
@@ -186,6 +378,7 @@ fn judge(
     };
     let session = run
         .session_id
+        .as_ref()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             Error::Input(
@@ -196,8 +389,8 @@ fn judge(
         verdict,
         findings,
         blocked,
-        session,
-        usage: run.meter.and_then(|meter| meter.api()),
+        session: session.clone(),
+        usage: run.meter.as_ref().and_then(|meter| meter.api()),
     })
 }
 
