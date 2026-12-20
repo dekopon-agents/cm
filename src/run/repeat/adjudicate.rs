@@ -64,6 +64,14 @@ pub(super) struct Table {
     epochs: BTreeMap<String, EpochKit>,
 }
 
+impl Table {
+    pub(super) fn kit(&self, epoch: &Id) -> Option<&EpochKit> {
+        self.epochs
+            .iter()
+            .find_map(|(name, kit)| same(name, epoch.as_str()).then_some(kit))
+    }
+}
+
 /// `[adjudicate.epochs.<epoch>]`: as a model lane's kit, with the Claude profile a
 /// `claude-print` harness needs.
 #[derive(Deserialize)]
@@ -94,10 +102,7 @@ impl<'a> Duty<'a> {
     /// when they start some but say too little to.
     fn read(config: &'a Config, epoch: &Id) -> Option<Result<Self, String>> {
         let table = config.runner.adjudicate.as_ref()?;
-        let kit = table
-            .epochs
-            .iter()
-            .find_map(|(name, kit)| same(name, epoch.as_str()).then_some(kit))?;
+        let kit = table.kit(epoch)?;
         let given = |path: &'a Option<PathBuf>, key: &str| {
             path.as_deref()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -341,7 +346,7 @@ impl Pass<'_> {
                 }
                 continue;
             }
-            if self.spend_held() {
+            if self.spend_held().await {
                 break;
             }
             let now = tokens::now();
@@ -372,7 +377,7 @@ impl Pass<'_> {
             if self.interrupt.wait(Duration::ZERO).await {
                 return Ok(());
             }
-            if self.spend_held() {
+            if self.spend_held().await {
                 break;
             }
             // Later than the ceiling's reading, so the hour it holds a slot starts no early.
@@ -695,16 +700,12 @@ impl AdjudicateWorker {
             card: self.card.as_str(),
             lane: &lane,
             launch: &self.launch,
+            generation: built.seen.detail.generation,
+            packet_hash: &built.hash,
+            pins: None,
         };
         let kit = Some((*self.kit).clone());
-        if let Err(error) = spend::record(
-            whose,
-            kit,
-            &self.command,
-            run.meter.take(),
-            run.session_id.take(),
-            &trace,
-        ) {
+        if let Err(error) = spend::record(whose, kit, &self.command, &mut run, &trace).await {
             eprintln!("cm adjudicate-worker: could not record spend: {error}");
         }
         match run.status {

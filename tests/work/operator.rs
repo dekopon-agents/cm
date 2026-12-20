@@ -656,7 +656,7 @@ fn manual_push_through_authorizes_the_start_once_across_api_retries() {
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stdout}\n{stderr}");
     assert!(stderr.contains("codex pushed through"), "{stderr}");
-    let seen = api.requests();
+    let seen = api.workflow();
     assert_eq!(seen.len(), 4);
     assert!(seen[0].path.ends_with("/starts"));
     assert_eq!(seen[0].json(), seen[1].json());
@@ -850,7 +850,7 @@ fn lane_only_work_starts_and_claims_the_head_in_a_new_worktree() {
     let api = work_api(claim);
     let out = op.work(&api).output().unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
-    let seen = api.requests();
+    let seen = api.workflow();
     assert_eq!(seen.len(), 3);
     let [start, claim, ask] = seen.as_slice() else {
         unreachable!()
@@ -1182,7 +1182,7 @@ printf '{"ask":"Written by Codex"}\n' > "$output"
         let api = work_api(op.claim());
         let out = op.work(&api).output().unwrap();
         assert!(out.status.success(), "{:?}", text(&out));
-        let seen = api.requests();
+        let seen = api.workflow();
         assert_eq!(seen.len(), 3);
         assert!(seen[2].path.ends_with("/asks"), "{:?}", text(&out));
         assert_eq!(seen[2].json()["reason"], "Written by Codex");
@@ -1212,7 +1212,7 @@ exit 1"#
     let api = work_api(op.claim());
     let out = op.work(&api).output().unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
-    let [start, claim, report]: [Request; 3] = api.requests().try_into().unwrap();
+    let [start, claim, report]: [Request; 3] = api.workflow().try_into().unwrap();
     assert!(start.path.ends_with("/starts"));
     assert!(claim.path.ends_with("/claims"));
     let work = op.clone_of(&start);
@@ -1222,6 +1222,13 @@ exit 1"#
         .count();
     let spend = records(&op.tokens);
     assert_eq!(spend.len(), runs);
+    let ids: std::collections::BTreeSet<_> = api
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.ends_with("/runs"))
+        .map(|request| request.json()["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids.len(), runs);
     assert!(spend.iter().all(|r| r["launch"] == start.json()["launch"]));
     (work, report, runs)
 }
@@ -1299,7 +1306,7 @@ fn a_codex_refusal_event_from_another_harness_releases() {
     let out = op.work(&api).output().unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(records(&op.tokens).len(), 1);
-    assert!(api.requests()[2].path.ends_with("/claim-operator/release"));
+    assert!(api.workflow()[2].path.ends_with("/claim-operator/release"));
 }
 
 #[test]
@@ -1363,7 +1370,7 @@ fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() 
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
-    let seen = api.requests();
+    let seen = api.workflow();
     assert_eq!(seen.len(), 5);
     assert_eq!(seen[2].path, seen[3].path);
     assert_eq!(seen[2].json()["launch"], seen[3].json()["launch"]);
@@ -1539,7 +1546,7 @@ fn printed_retry_checks_the_current_profile_harness_and_push_through() {
     let out = op.retry(&api, &retry);
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(text(&out).1.contains("claude:testing pushed through"));
-    let seen = api.requests();
+    let seen = api.workflow();
     assert_eq!(seen.len(), 4);
     assert_eq!(seen[2].path, seen[1].path);
     assert_eq!(seen[2].json(), seen[1].json());
@@ -1652,7 +1659,7 @@ fn a_loop_worker_can_still_land_direct_when_the_claim_names_a_pull() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
-    let seen = api.requests();
+    let seen = api.workflow();
     assert_eq!(seen.len(), 2);
     assert!(seen[1].path.ends_with("/result"));
     assert_eq!(seen[1].json()["revision"]["commit"], origin_main(&op.work));
@@ -2293,7 +2300,7 @@ fn manual_clones_follow_the_claimed_repository() {
         let api = work_api(claim);
         let out = op.work(&api).args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {:?}", text(&out));
-        let seen = api.requests();
+        let seen = api.workflow();
         let request = &seen[seen.len() - 2];
         assert!(request.path.ends_with("/claims"));
         assert!(request.json().get("base").is_none());
@@ -2431,7 +2438,7 @@ fn kitless_work_creates_an_unpinned_branch_at_fetched_main() {
                 "{lane} {repeated} {missing}: {:?}",
                 text(&out)
             );
-            let seen = api.requests();
+            let seen = api.workflow();
             assert_eq!(seen[0].json().get("base").is_none(), missing);
             assert!(seen[1].path.ends_with("/asks"));
             assert_eq!(sh(&dir, &["branch", "--show-current"]), "card/demo/card-1");
@@ -2502,7 +2509,7 @@ PATH="${PATH#*:}" exec git "$@"
         }
         let out = op.retry(&api, &retry);
         assert!(out.status.success(), "{:?}", text(&out));
-        let seen = api.requests();
+        let seen = api.workflow();
         assert_eq!(seen.len(), 4, "{:?}", text(&out));
         assert_eq!(seen[1].json()["launch"], seen[2].json()["launch"]);
         assert_eq!(seen[2].json()["base"], tip);
@@ -2543,7 +2550,7 @@ fn kitless_replay_uses_fetched_main_for_unpinned_direct_work() {
         assert!(sh(&dir, &["branch", "--show-current"]).is_empty());
         assert_eq!(std::fs::read(dir.join(".cm/packet-seen")).unwrap(), b"");
         assert!(!op.path("gauge-calls").exists());
-        assert!(api.requests()[1].path.ends_with("/asks"));
+        assert!(api.workflow()[1].path.ends_with("/asks"));
     }
 }
 
@@ -2706,7 +2713,11 @@ fn spend_totals_claude_cached_codex_and_unpriced_runs() {
             "harness",
             &format!("echo '{CLAUDE}'; printf '%s' '{line}'"),
         );
-        let api = work_api(op.claim());
+        let api = api(op.claim(), |req, _| {
+            req.path
+                .ends_with("/runs")
+                .then(|| (503, problem("store", "down")))
+        });
         let before = now();
         let out = op
             .work(&api)
@@ -2754,6 +2765,8 @@ fn spend_totals_claude_cached_codex_and_unpriced_runs() {
     let spend = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_cm"))
             .env("XDG_STATE_HOME", history.path().join("state"))
+            .env("HOME", history.path())
+            .env("CM_TOKEN_DIR", history.path().join("tokens"))
             .env_remove("CM_API")
             .arg("spend")
             .args(args)
@@ -2813,7 +2826,11 @@ fn a_claude_session_joins_lines_written_before_it_was_kept() {
         "harness",
         &format!("echo '{result}'\n{ASK}"),
     );
-    let api = work_api(op.claim());
+    let api = api(op.claim(), |req, _| {
+        req.path
+            .ends_with("/runs")
+            .then(|| (503, problem("store", "down")))
+    });
     let out = op
         .work(&api)
         .args(["--launch", "new", "--worktree"])
@@ -2824,7 +2841,8 @@ fn a_claude_session_joins_lines_written_before_it_was_kept() {
     let [_, new]: [Value; 2] = records(&op.tokens).try_into().unwrap();
     assert_eq!(new["session_id"], SESSION);
     assert_eq!(new["cost_usd"], 0.25);
-    let out = Command::new(env!("CARGO_BIN_EXE_cm"))
+    let out = op
+        .cmd(&api)
         .env("XDG_STATE_HOME", op.tokens.join("state"))
         .args(["spend", "--json"])
         .output()

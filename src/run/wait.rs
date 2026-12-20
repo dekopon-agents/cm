@@ -65,17 +65,18 @@ impl Notices {
         }
     }
 
-    pub(super) fn refresh_spend(&mut self, limit: Option<f64>) {
+    pub(super) async fn refresh_spend(&mut self, limit: Option<f64>) {
         let Some(limit) = limit else {
             self.held_since_reset = None;
             self.failed.remove(&Read::Spend);
             return;
         };
-        let reading = crate::spend::current();
+        let reading = crate::spend::current().await;
         self.read(Read::Spend, &reading);
-        let Ok((reset, amount)) = reading else {
+        let Ok((reset, amount, sources)) = reading else {
             return;
         };
+        tracing::debug!("cm run: spent ${amount:.2} ({sources})");
         if amount < limit {
             self.held_since_reset = None;
         } else if self.held_since_reset != Some(reset) {
@@ -83,7 +84,7 @@ impl Notices {
             // Keep the literal prefix while respecting the loop's log filter.
             if tracing::enabled!(tracing::Level::INFO) {
                 eprintln!(
-                    "cm run: owner note: spent ${amount:.2} (limit ${limit:.2}). No new starts. Run cm spend to inspect and cm spend reset to resume."
+                    "cm run: owner note: spent ${amount:.2} (limit ${limit:.2}). No new starts. Run cm spend to inspect and cm spend reset to resume. {sources}."
                 );
             }
         }

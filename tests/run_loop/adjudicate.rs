@@ -388,6 +388,18 @@ fn a_codex_exec_session_runs_outside_a_checkout_and_its_spend_is_recorded() {
     assert!(!args.contains("--output"), "{args}");
     assert!(read(&folder, "prompt-seen").contains(SKILL));
 
+    let run = requests(&api, "/runs")
+        .into_iter()
+        .find(|req| req.method == "POST")
+        .unwrap();
+    assert_eq!(bearer(&run), token.trim());
+    let why: toml::Table = toml::from_str(posted.json()["why"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        run.json()["packet_hash"],
+        why["provenance"]["packet_sha256"].as_str().unwrap()
+    );
+    assert_eq!(run.json()["generation"], 3);
+    assert_eq!(run.json()["record"], record["record"]);
     assert_eq!(record["epoch"], "demo");
     assert_eq!(record["card"], YIELD);
     assert_eq!(record["lane"], "adjudicate");
@@ -569,4 +581,30 @@ fn sha256(text: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+#[test]
+fn a_retry_after_session_cleanup_still_uses_the_adjudication_grant() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    let state = rig.basic(vec![]);
+    let file = rig.path("state/cm/spend.jsonl");
+    create(file.parent().unwrap());
+    let line = json!({"epoch":"demo","card":YIELD,"lane":"adjudicate","launch":"previous","ended_at":42,
+        "delivery":{"id":"1234567890abcdef1234567890abcdef","generation":1,"client_version":"previous","packet_hash":"hash"}});
+    fs::write(file, format!("{line}\n")).unwrap();
+    let api = StandIn::start(move |req, _| {
+        if req.path == YIELDS {
+            return (200, json!({"yields":[]}).to_string());
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    let sent = calls(&api, "/runs", 1);
+    calls(&api, "/health", 1);
+    runner.stop();
+    let grant = claims(&bearer(&sent[0]));
+    assert_eq!(grant["scope"], "adjudicate");
+    assert_eq!(grant["epoch"], "demo");
+    assert!(!rig.path("tokens/demo/adjudicate.jwt").exists());
 }

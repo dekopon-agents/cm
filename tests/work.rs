@@ -59,6 +59,9 @@ fn api(
         if let Some(answer) = report(req, n) {
             return answer;
         }
+        if req.path.ends_with("/runs") {
+            return (200, json!({"id":req.json()["id"]}).to_string());
+        }
         if let Some(answer) = store.lock().unwrap().answer(req) {
             return answer;
         }
@@ -299,7 +302,7 @@ fn log_grant_reads(dir: &Path, bin: &Path) {
 }
 
 fn results(api: &StandIn) -> Vec<Request> {
-    api.requests()
+    api.workflow()
         .into_iter()
         .filter(|r| !r.path.ends_with("/claims"))
         .collect()
@@ -448,6 +451,17 @@ printf '{"summary":"Change src"}' > .cm/result.json"#;
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let stored = api
+        .requests()
+        .into_iter()
+        .find(|r| r.path.ends_with("/runs"))
+        .unwrap()
+        .json();
+    assert_eq!(stored["pins"], reply("work", "claim-1", &base, FAR)["pins"]);
+    assert_eq!(stored["record"], line);
+    assert_eq!(stored["input_tokens"], 19780);
+    assert_eq!(stored["cached_input_tokens"], 12003);
+    assert_eq!(stored["cache_write_input_tokens"], 7775);
     let sent = results(&api);
     assert_eq!(sent.len(), 1);
     let body = sent[0].json();
@@ -790,6 +804,7 @@ fn a_blocked_reader_spends_an_attempt_but_no_round() {
             let attempts = attempts.clone();
             let rounds = rounds.clone();
             StandIn::start(move |req, _| match req.path.rsplit('/').next() {
+                Some("runs") => (200, json!({"id":req.json()["id"]}).to_string()),
                 Some("claims") if attempts.load(Relaxed) >= 3 => (
                     200,
                     json!({"kind":"capped","repeated":false,"bugs":[]}).to_string(),
@@ -979,9 +994,11 @@ fn a_replace_without_a_front_child_gives_the_claim_back() {
     let out = run((&api.url, &tokens), &work, "triage", &[], script, &[], None);
     assert!(!out.status.success(), "{:?}", text(&out));
     let writes = api.writes();
-    assert_eq!(writes.len(), 2);
-    assert_eq!(writes[1].path, "/v1/epochs/demo/claims/claim-1/release");
-    let release = writes[1].json();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[1].path, "/v1/epochs/demo/runs");
+    assert_eq!(writes[1].json()["stage"], "triage");
+    assert_eq!(writes[2].path, "/v1/epochs/demo/claims/claim-1/release");
+    let release = writes[2].json();
     assert_ne!(release["setup"], true);
     let reason = release["reason"].as_str().unwrap();
     assert!(reason.contains("cm child --front"), "{reason}");
@@ -3166,6 +3183,7 @@ fn spend_empty_and_malformed_local_history() {
         Command::new(env!("CARGO_BIN_EXE_cm"))
             .env("HOME", home.path())
             .env_remove("XDG_STATE_HOME")
+            .env_remove("CM_TOKEN_DIR")
             .env_remove("CM_API")
             .args(["spend", "--json"])
             .output()

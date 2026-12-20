@@ -503,13 +503,14 @@ is deployed for that release. A release that was rolled back is never deployed a
 release supersedes it. The one line posted names the failed release and step, the release put back,
 the rollback's live check result and both merge commits.
 
-### Local spend
+### Spend
 
-`cm spend` totals known list prices in US dollars across all epochs on this machine
-since the last reset.
-It shows the number of runs and how many had unknown costs, then breaks those totals
-down by model, lane and card (epoch/card) in descending order of cost. Use
-`cm spend --json` for unrounded amounts. Neither command needs the API.
+`cm spend` reads runs from every epoch with a `read` token on this machine and adds
+unsent runs from the local outbox. It counts each run ID once, even if the API stored
+a run and the reply was lost. It shows how many runs came from each source, known
+list prices in US dollars since the last reset, and how many costs were unknown.
+The breakdowns by model, lane and card (epoch/card) are in descending order of cost.
+Use `cm spend --json` for unrounded amounts. A failed API read stops the report.
 
 Set `spend_limit_usd = 5000` under `[run]` in the runner settings to have
 `cm run --loop` hold new starts, including ship, at $5,000. The limit is optional
@@ -519,22 +520,45 @@ the limit. Unknown costs do not count. If the history is unreadable, the loop
 holds starts until it can read it again. The loop skips stall filing during either hold.
 
 Run `cm spend reset` and type `reset` on a terminal to start counting from zero.
-The command saves the current byte position in `spend.reset` beside the history
-without erasing any records. Workers that finish later count toward the new total.
+The command saves the current Unix time in `spend.reset` on this machine without
+erasing any records. Runs ending in that second or later count toward the new
+total, including runs from other machines. A reset from an older version keeps
+excluding the same local lines, even after import.
 The loop checks again on the next pass. The limit does not apply to `cm run --once`
 or manual `cm work`.
 
-When a harness ends, `cm work` appends one JSON line to `$XDG_STATE_HOME/cm/spend.jsonl`
+When a worker or adjudicator ends, cm appends one JSON line to `$XDG_STATE_HOME/cm/spend.jsonl`
 (default `~/.local/state/cm/spend.jsonl`). Each line records the end time in Unix
 seconds, epoch, card, lane, launch, harness, model, effort, `session_id`, last usage and
 `cost_usd`. Missing values are `null`. An explicit command supplies only the program name
 for the harness. A retry that runs the harness again adds another line. Resending a
 report adds none. If `cm work` is killed, the run can be missing.
 
-`session_id` is the one Claude prints. It names the transcript, `<session_id>.jsonl` under
-`projects/` in the worker's Claude profile. With `--output-format json` Claude prints it only
-with its result, so a run stopped before then has `null`. With `stream-json` every message
-carries it. Codex runs have `null`, and lines written by older versions lack the field.
+The line also keeps the run ID chosen before launch, the packet hash and any pins,
+the client version and the harness's own JSON in `record`. For Claude this is the
+whole last line that supplied usage, which can include the result text.
+`session_id` names the transcript, `<session_id>.jsonl` under `projects/` in the
+worker's Claude profile. With `stream-json` it can be available even if the run
+stops before the result. For Codex, when `thread.started` is
+present, `record` is an array with that event followed by the last usage event
+if any, and `session_id` is the thread ID.
+
+cm sends the run to the API after appending it. `spend.delivery` beside the outbox
+keeps acknowledgements. A failed send leaves the run for the next loop pass or
+`cm spend`, which retry outstanding sends in file order. A request over the API's
+1 MiB limit stays whole and counted locally. Later runs can still go through.
+A worker sends with its work token and an adjudicator with its session token.
+For retries cm looks for the same grant and falls back to the run token.
+A loop configured to adjudicate can sign a short-lived retry for its own epoch
+after session cleanup, without keeping another token file.
+
+After upgrading, run `cm spend push` once to import older lines. Compare the
+stored and unsent counts with the old line count. Old lines have no harness JSON.
+If an old cost is unknown and the model now has a price, cm uses it at import.
+Use `cm spend push --settings <file>` to select the runner settings explicitly.
+The first import fixes that price and version for retries. A second push skips
+acknowledged lines. Keep the file in order because the ID of an old run includes
+its byte position.
 
 Claude supplies `total_cost_usd` alongside usage. Codex needs `exec --json` and a
 `[prices]` entry in the runner's `settings.toml` for the exact model name. These
@@ -575,14 +599,15 @@ answers only a GET whose `Host` is the address it printed, so `localhost` doesn'
 `cm card work --card X` shows the card total and a breakdown by preflight,
 build, review, merge and bug triage. Omit `--card` to compare shipped work cards
 in the selected epoch, highest known cost first, with a median for each numeric
-column. Both forms accept `--json`. They use the API's read token, the full local
-spend history (including runs before a reset) and `gh pr view` for pull requests.
+column. Both forms accept `--json`. They use the API and the local outbox,
+including runs before a reset, and `gh pr view` for pull requests. The source counts
+cover the runs charged to the displayed cards.
 
 Each run contributes its recorded output tokens and list price. The unpriced
 count accompanies the known dollar subtotal. If there are no known prices, the
 cost is unknown (`null` in JSON). Medians skip missing values.
 
-Worked minutes sum claim-to-report intervals for launches with local runs.
+Worked minutes sum claim-to-report intervals for launches with recorded runs.
 Retries count as separate runs but share the interval. With no closing event,
 the last recorded run end is used. Elapsed minutes span the first claim through
 the pull request's merge, including waiting. Lines changed are additions plus

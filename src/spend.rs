@@ -1,19 +1,26 @@
-//! Machine-local list prices and one immutable observation per harness execution.
+//! One observation per harness execution. The local outbox precedes every send.
+
+mod outbox;
+pub(crate) use outbox::{push, retry};
 
 mod card_work;
 pub(crate) use card_work::show as card_work;
 pub(crate) use card_work::{Charged, charged};
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, ErrorKind, IsTerminal, Seek, SeekFrom, Write};
+use std::fs;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::types::Usage;
+use crate::api::{
+    self,
+    types::{Pin, Run, RunId, Usage},
+};
 use crate::worktree::ClaimFile;
 use crate::{Ctx, Error, Id, setup, tokens};
+use outbox::{Sources, runs};
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -104,11 +111,34 @@ struct Record {
     harness: Option<String>,
     model: Option<String>,
     effort: Option<String>,
-    /// Claude's. Null when the run printed none, and absent from older lines.
+    /// Claude session or Codex thread. Absent from older lines.
     session_id: Option<String>,
     ended_at: u64,
     usage: Option<Counts>,
     cost_usd: Option<f64>,
+    #[serde(default)]
+    record: serde_json::Value,
+    /// Absent on lines written before cm sent runs.
+    delivery: Option<Delivery>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Delivery {
+    id: RunId,
+    client_version: String,
+    generation: u64,
+    packet_hash: String,
+    pins: Option<Vec<Pin>>,
+    /// The reader knows the input convention even for a handwritten command.
+    input_tokens: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Reset {
+    Time { since: u64 },
+    // Honor a reset from an older binary through import.
+    Offset(u64),
 }
 
 fn path() -> Result<PathBuf, Error> {
@@ -133,18 +163,14 @@ pub(crate) fn reset(ctx: &Ctx) -> Result<(), Error> {
         return Err(Error::SpendResetCancelled);
     }
 
-    // The append position orders simultaneous finishes even in the same second.
-    // Publish it atomically without moving the file under a running worker.
     let path = path()?;
-    let offset = match fs::metadata(&path) {
-        Ok(meta) => meta.len(),
-        Err(e) if e.kind() == ErrorKind::NotFound => 0,
-        Err(e) => return Err(Error::io(&path, e)),
+    let reset = Reset::Time {
+        since: tokens::now(),
     };
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
     }
-    setup::write(&path.with_extension("reset"), &offset)?;
+    setup::write(&path.with_extension("reset"), &reset)?;
     ctx.show(&serde_json::json!({"reset": true}), || {
         "Local spend reset.".into()
     })
@@ -156,27 +182,34 @@ pub(crate) struct Whose<'a> {
     pub(crate) card: &'a str,
     pub(crate) lane: &'a Id,
     pub(crate) launch: &'a Id,
+    pub(crate) generation: u64,
+    pub(crate) pins: Option<&'a [Pin]>,
+    pub(crate) packet_hash: &'a str,
 }
 
-impl<'a> From<&'a ClaimFile> for Whose<'a> {
-    fn from(file: &'a ClaimFile) -> Self {
+impl<'a> Whose<'a> {
+    pub(crate) fn claimed(file: &'a ClaimFile, packet_hash: &'a str) -> Self {
         Self {
             epoch: &file.epoch,
             card: &file.card,
             lane: &file.lane,
             launch: &file.launch,
+            generation: file.generation,
+            pins: Some(&file.pins),
+            packet_hash,
         }
     }
 }
 
-pub(crate) fn record(
+pub(crate) async fn record(
     whose: Whose<'_>,
     kit: Option<Kit>,
     command: &[String],
-    last: Option<Meter>,
-    session_id: Option<String>,
+    run: &mut crate::harness::Run,
     trace: &crate::telemetry::Span,
 ) -> Result<(), Error> {
+    let last = run.meter.take();
+    let session_id = run.session_id.take();
     let inclusive = last.as_ref().and_then(Meter::api);
     let (usage, cost_usd) = match last {
         Some(Meter::Claude(counts, cost)) => (Some(counts), cost),
@@ -221,27 +254,22 @@ pub(crate) fn record(
         ended_at: tokens::now(),
         usage,
         cost_usd,
+        record: run.record.take(),
+        delivery: Some(Delivery {
+            id: run
+                .id
+                .as_str()
+                .try_into()
+                .map_err(|e| Error::Input(format!("run id: {e}")))?,
+            generation: whose.generation,
+            pins: whose.pins.map(<[Pin]>::to_vec),
+            packet_hash: whose.packet_hash.to_owned(),
+            client_version: api::VERSION.into(),
+            input_tokens: inclusive.map(|u| u.input_tokens),
+        }),
     }
-    .append(&path()?)
-}
-
-impl Record {
-    fn append(&self, path: &Path) -> Result<(), Error> {
-        // Serialize the whole line before appending so concurrent workers do not
-        // interleave individual JSON fields.
-        let mut line = serde_json::to_vec(self)
-            .map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
-        line.push(b'\n');
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-        }
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut file| file.write_all(&line))
-            .map_err(|e| Error::io(path, e))
-    }
+    .enqueue()
+    .await
 }
 
 #[derive(Default, Serialize)]
@@ -289,6 +317,7 @@ fn ranked(groups: Groups) -> Vec<Row> {
 
 #[derive(Serialize)]
 struct Report {
+    sources: Sources,
     since: Option<u64>,
     total: Total,
     by_model: Vec<Row>,
@@ -296,67 +325,41 @@ struct Report {
     by_card: Vec<Row>,
 }
 
-fn records(path: &Path, visit: impl FnMut(Record)) -> Result<u64, Error> {
-    let offset = setup::read::<u64>(&path.with_extension("reset"))?.map_or(0, |(_, n)| n);
-    records_from(path, offset, visit)?;
-    Ok(offset)
-}
-
-fn records_from(path: &Path, offset: u64, mut visit: impl FnMut(Record)) -> Result<(), Error> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound && offset == 0 => return Ok(()),
-        Err(e) => return Err(Error::io(path, e)),
-    };
-    if offset != 0 {
-        let length = file.metadata().map_err(|e| Error::io(path, e))?.len();
-        if offset > length {
-            return Err(Error::SpendResetPastEnd {
-                path: path.to_owned(),
-                offset,
-                length,
-            });
-        }
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| Error::io(path, e))?;
-    }
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(|e| Error::io(path, e))?;
-        visit(serde_json::from_str(&line).map_err(|e| {
-            let since = if offset == 0 { "" } else { " since reset" };
-            Error::Input(format!(
-                "{}: line {}{since}: {e}",
-                path.display(),
-                index + 1
-            ))
-        })?);
-    }
-    Ok(())
-}
-
-pub(crate) fn current() -> Result<(u64, f64), Error> {
+pub(crate) async fn current() -> Result<(u64, f64, Sources), Error> {
     let mut total = Total::default();
-    let offset = records(&path()?, |record| total.add(record.cost_usd))?;
-    Ok((offset, total.cost_usd))
+    let mut sources = Sources::default();
+    let reset = runs(&path()?, &outbox::epochs()?, true, |run, source| {
+        sources.add(source);
+        total.add(run.cost_usd);
+    })
+    .await?;
+    Ok((reset, total.cost_usd, sources))
 }
 
 impl Report {
-    fn read(path: &Path) -> Result<Self, Error> {
+    async fn read(path: &Path, epochs: &[Id]) -> Result<Self, Error> {
+        let mut sources = Sources::default();
         let mut since = None;
         let mut total = Total::default();
         let (mut models, mut lanes, mut cards) = (Groups::new(), Groups::new(), Groups::new());
-        records(path, |r| {
-            since = Some(r.ended_at.min(since.unwrap_or(r.ended_at)));
+        runs(path, epochs, true, |r, source| {
+            sources.add(source);
+            since = Some(r.ended.min(since.unwrap_or(r.ended)));
             let card = format!("{}/{}", r.epoch, r.card).to_ascii_lowercase();
             total.add(r.cost_usd);
-            models.entry(r.model).or_default().add(r.cost_usd);
+            models
+                .entry((!r.model.is_empty()).then_some(r.model))
+                .or_default()
+                .add(r.cost_usd);
             lanes
-                .entry(Some(r.lane.as_str().to_ascii_lowercase()))
+                .entry(Some(r.stage.to_ascii_lowercase()))
                 .or_default()
                 .add(r.cost_usd);
             cards.entry(Some(card)).or_default().add(r.cost_usd);
-        })?;
+        })
+        .await?;
         Ok(Self {
+            sources,
             since,
             total,
             by_model: ranked(models),
@@ -366,7 +369,7 @@ impl Report {
     }
 
     fn plain(&self) -> String {
-        let mut lines = vec![self.total.plain("Total")];
+        let mut lines = vec![self.total.plain("Total"), self.sources.to_string()];
         if let Some(since) = self.since {
             lines.push(format!("Since {since} (Unix seconds)"));
         }
@@ -384,8 +387,10 @@ impl Report {
     }
 }
 
-pub(crate) fn show(ctx: &Ctx) -> Result<(), Error> {
-    let report = Report::read(&path()?)?;
+pub(crate) async fn show(ctx: &Ctx) -> Result<(), Error> {
+    let path = path()?;
+    retry(None).await?;
+    let report = Report::read(&path, &outbox::epochs()?).await?;
     ctx.show(&report, || report.plain())
 }
 
@@ -436,8 +441,8 @@ mod tests {
         assert_eq!(price.cost(&counts), None);
     }
 
-    #[test]
-    fn groups_fold_id_case_and_keep_the_same_card_in_different_epochs_separate() {
+    #[tokio::test]
+    async fn groups_fold_id_case_and_keep_the_same_card_in_different_epochs_separate() {
         let state = tempfile::tempdir().unwrap();
         let path = state.path().join("spend.jsonl");
         for (epoch, lane, cost_usd) in [
@@ -454,6 +459,8 @@ mod tests {
                 model: None,
                 effort: None,
                 session_id: None,
+                record: serde_json::Value::Null,
+                delivery: None,
                 ended_at: 10,
                 usage: None,
                 cost_usd,
@@ -461,7 +468,7 @@ mod tests {
             .append(&path)
             .unwrap();
         }
-        let report = Report::read(&path).unwrap();
+        let report = Report::read(&path, &[]).await.unwrap();
         assert!(
             report
                 .plain()
@@ -477,8 +484,8 @@ mod tests {
         assert_eq!(report.by_card[0].total.unknown, 1);
     }
 
-    #[test]
-    fn interrupted_reset_leaves_the_previous_boundary_in_force() {
+    #[tokio::test]
+    async fn interrupted_reset_leaves_the_previous_boundary_in_force() {
         let state = tempfile::tempdir().unwrap();
         let path = state.path().join("spend.jsonl");
         let marker = path.with_extension("reset");
@@ -492,18 +499,18 @@ mod tests {
             (2 * line.len()).to_string(),
         )
         .unwrap();
-        let report = Report::read(&path).unwrap();
+        let report = Report::read(&path, &[]).await.unwrap();
         assert_eq!(report.total.cost_usd, 1.25);
         assert_eq!(report.by_card[0].total.runs, 1);
         fs::write(&path, "").unwrap();
         assert!(matches!(
-            Report::read(&path),
+            Report::read(&path, &[]).await,
             Err(Error::SpendResetPastEnd { .. })
         ));
     }
 
-    #[test]
-    fn simultaneous_finishes_of_the_same_launch_append_two_whole_records() {
+    #[tokio::test]
+    async fn simultaneous_finishes_of_the_same_launch_append_two_whole_records() {
         let state = tempfile::tempdir().unwrap();
         let path = state.path().join("spend.jsonl");
         let barrier = std::sync::Barrier::new(2);
@@ -521,6 +528,8 @@ mod tests {
                         model: None,
                         effort: None,
                         session_id: None,
+                        record: serde_json::Value::Null,
+                        delivery: None,
                         ended_at: 77,
                         usage: Some(Counts {
                             input_tokens: 1,
@@ -535,7 +544,7 @@ mod tests {
                 });
             }
         });
-        let report = Report::read(&path).unwrap();
+        let report = Report::read(&path, &[]).await.unwrap();
         assert_eq!(report.since, Some(77));
         assert_eq!(report.total.runs, 2);
         assert_eq!(report.total.cost_usd, 3.75);

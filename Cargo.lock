@@ -311,6 +311,7 @@ dependencies = [
  "progenitor",
  "progenitor-client",
  "prost",
+ "regress",
  "reqwest",
  "rustix",
  "serde",

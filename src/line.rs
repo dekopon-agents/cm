@@ -792,8 +792,8 @@ pub fn utc(at: u64) -> String {
 /// What `cm card work` charges each version, by epoch and card, or why it can't be said.
 type Costs = Result<BTreeMap<(usize, String), Charged>, Error>;
 
-/// The versions' costs from this machine's run records.
-fn costs(epochs: &[Epoch], versions: &[Version]) -> Costs {
+/// The versions' costs from the runs charged by cm card work.
+async fn costs(epochs: &[Epoch], versions: &[Version]) -> Costs {
     let mut costs = BTreeMap::new();
     for (index, epoch) in epochs.iter().enumerate() {
         let cards: Vec<&str> = versions
@@ -804,7 +804,7 @@ fn costs(epochs: &[Epoch], versions: &[Version]) -> Costs {
         if cards.is_empty() {
             continue;
         }
-        for (card, cost) in charged(&epoch.name, &epoch.board.cards, &epoch.events, &cards)? {
+        for (card, cost) in charged(&epoch.name, &epoch.board.cards, &epoch.events, &cards).await? {
             costs.insert((index, card), cost);
         }
     }
@@ -985,7 +985,7 @@ async fn file(
     refusals: usize,
     checkout: &mut Checkout,
 ) -> Stop {
-    let history = rows(versions, Some(&costs(epochs, versions)));
+    let history = rows(versions, Some(&costs(epochs, versions).await));
     let (Some(oldest), Some(newest)) = (versions.first(), versions.last()) else {
         return Stop::Unfiled {
             card: "(none)".to_owned(),

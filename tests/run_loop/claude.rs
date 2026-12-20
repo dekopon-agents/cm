@@ -56,6 +56,15 @@ fn work(output: &str, end: &str, traced: bool) -> Ran {
     let line = fs::read_to_string(rig.path("state/cm/spend.jsonl")).unwrap();
     let mut spend: Value = serde_json::from_str(&line).unwrap();
     assert!(spend.as_object_mut().unwrap().remove("ended_at").is_some());
+    let run = sent
+        .iter()
+        .find(|r| r.path.ends_with("/runs"))
+        .unwrap()
+        .json();
+    let delivery = spend.as_object_mut().unwrap().remove("delivery").unwrap();
+    assert_eq!(run["id"], delivery["id"]);
+    assert_eq!(run["record"], spend["record"]);
+    assert_eq!(run["session"], spend["session_id"]);
     for request in otlp.requests() {
         let body = String::from_utf8(request.body).unwrap();
         for words in PRIVATE {
@@ -115,6 +124,10 @@ fn a_recorded_stream_gives_its_spans_and_the_json_forms_report_and_spend() {
     assert_eq!(stream.spend, json.spend);
     assert_eq!(stream.spend["cost_usd"], 0.0060512000000000005);
     assert_eq!(stream.spend["usage"]["output_tokens"], 158);
+    assert_eq!(
+        stream.spend["record"],
+        serde_json::from_str::<Value>(TWO_CALLS.lines().last().unwrap()).unwrap()
+    );
     assert!(stream.stdout.contains(TWO_CALLS));
 
     let all = &stream.spans;

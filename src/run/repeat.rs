@@ -96,6 +96,7 @@ pub(super) async fn run(
     let mut registered = BTreeSet::new();
     let mut clean = BTreeSet::new();
     let mut releaser = release::Releaser::default();
+    let mut outbox_unreadable = false;
     while !interrupt.wait(Duration::ZERO).await {
         let began = Instant::now();
         let timer = PassTimer(began);
@@ -111,13 +112,32 @@ pub(super) async fn run(
             break;
         }
         let config = table.and_then(|table| Config::read(table, settings));
+        let adjudicator = config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.runner.adjudicate.as_ref())
+            .and_then(|table| table.kit(epoch))
+            .map(|_| (epoch, key));
+        let retry = crate::spend::retry(adjudicator).await;
+        // The limit's read below already announces an unreadable file and holds starts.
+        if let Err(error) = &retry
+            && !outbox_unreadable
+            && !config
+                .as_ref()
+                .is_ok_and(|c| c.runner.run.spend_limit_usd.is_some())
+        {
+            tracing::info!("cm run: cannot retry spend: {error}");
+        }
+        outbox_unreadable = retry.is_err();
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
         // A temporary settings error, or a new log directory, does not make
         // previously observed clone failures eligible for the watchdog.
         if let Ok(config) = &config {
-            notices.refresh_spend(config.runner.run.spend_limit_usd);
+            notices
+                .refresh_spend(config.runner.run.spend_limit_usd)
+                .await;
             for (lane, settings) in &config.runner.lanes {
                 if let Some(logs) = settings.logs() {
                     let location = (lane.to_ascii_lowercase(), logs.to_owned());
@@ -394,7 +414,7 @@ impl Pass<'_> {
             return Ok(());
         }
         // A worker may have finished during the pass, even if the board failed.
-        if self.spend_held() {
+        if self.spend_held().await {
             return Ok(());
         }
         // A retry can succeed after this pass has already held the lane.
@@ -444,14 +464,15 @@ impl Pass<'_> {
         }
     }
 
-    fn spend_held(&mut self) -> bool {
+    async fn spend_held(&mut self) -> bool {
         // Once a pass skips work, keep the exemption from stalls for that pass.
         if self.notices.spend_held() {
             return true;
         }
         if let Ok(config) = self.config {
             self.notices
-                .refresh_spend(config.runner.run.spend_limit_usd);
+                .refresh_spend(config.runner.run.spend_limit_usd)
+                .await;
         }
         self.notices.spend_held()
     }
@@ -674,12 +695,12 @@ impl Pass<'_> {
                 let trace = telemetry::Reserved::new();
                 let start = tracing::info_span!("start", lane, card, %launch, account = account_name.as_deref());
                 let started = async {
-                    let authorize = || {
+                    let authorize = async || {
                         setup = self.refresh_starts(lane);
                         if matches!(setup, Starts::Hold) {
                             return None;
                         }
-                        if self.spend_held() {
+                        if self.spend_held().await {
                             return None;
                         }
                         let now = OffsetDateTime::now_utc();
@@ -1267,6 +1288,20 @@ pub(super) fn telemetry(path: &Path) -> Result<Option<crate::telemetry::Configur
         .map(|telemetry| telemetry.load(base))
         .transpose()
         .map_err(|error| Error::Input(format!("settings: {}: {error}", path.display())))
+}
+
+pub(crate) fn prices(path: Option<&Path>) -> Result<BTreeMap<String, Price>, Error> {
+    if let Some(path) = path {
+        return Ok(read_settings(path)?.prices);
+    }
+    let path = crate::config::Config::read()?.settings()?;
+    match read_settings(&path) {
+        Ok(settings) => Ok(settings.prices),
+        Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => {
+            Ok(BTreeMap::new())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn read_settings(path: &Path) -> Result<Settings, Error> {
@@ -2082,7 +2117,7 @@ async fn confirm_start(
     lane: &str,
     launch: &Id,
     reserve: impl FnOnce(u64),
-    authorize: impl FnOnce() -> Option<u64>,
+    authorize: impl AsyncFnOnce() -> Option<u64>,
     start: &tracing::Span,
 ) -> Result<bool, Error> {
     let body = types::StartBody {
@@ -2090,8 +2125,8 @@ async fn confirm_start(
     };
     let mut sent_at = None;
     let mut retried = false;
-    let mut authorize = Some(|| {
-        sent_at = authorize();
+    let mut authorize = Some(async || {
+        sent_at = authorize().await;
         sent_at.is_some()
     });
     let attempt = || {
@@ -2103,7 +2138,7 @@ async fn confirm_start(
             // the first send. A later failure holds the next start while this
             // launch keeps its retries.
             if let Some(authorize) = authorize
-                && !authorize()
+                && !authorize().await
             {
                 return Ok(None);
             }

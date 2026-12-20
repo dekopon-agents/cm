@@ -12,7 +12,9 @@ mod setup;
 mod ship;
 mod wait;
 
-pub(crate) use repeat::{AdjudicateWorker, CheckDraft, WorkerPlan, manual, read_lanes, usage};
+pub(crate) use repeat::{
+    AdjudicateWorker, CheckDraft, WorkerPlan, manual, prices, read_lanes, usage,
+};
 pub(crate) use setup::wait_for_claims;
 
 use std::collections::{BTreeMap, BTreeSet};

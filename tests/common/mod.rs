@@ -128,6 +128,14 @@ impl StandIn {
         self.seen.lock().unwrap().clone()
     }
 
+    /// The start, claim and report sequence apart from independent spend delivery.
+    pub fn workflow(&self) -> Vec<Request> {
+        self.requests()
+            .into_iter()
+            .filter(|r| !r.path.ends_with("/runs"))
+            .collect()
+    }
+
     /// Every request but a read.
     pub fn writes(&self) -> Vec<Request> {
         let seen = self.seen.lock().unwrap();

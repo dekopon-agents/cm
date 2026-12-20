@@ -15,6 +15,7 @@ struct Fixture {
     events: Vec<Value>,
     board: Vec<Value>,
     spend: String,
+    remote: Vec<Value>,
 }
 
 fn line(card: &str, state: &str) -> Value {
@@ -68,9 +69,11 @@ echo '{"additions":70,"deletions":11,"mergedAt":"1970-01-01T01:01:00Z"}'"#,
         let board = json!({"cards":self.board, "lanes":[], "forces":0, "preflight_rejections":0,
             "costs":{"work":cost,"gate":cost,"preflight":cost,"triage":cost,"waste":cost}});
         let events = json!({"entries":self.events, "page":"all", "lineage":"one"});
+        let remote = self.remote.clone();
         let api = StandIn::start(move |req, _| {
             assert_eq!(req.method, "GET");
             let reply = match req.path.as_str() {
+                "/v1/epochs/demo/runs" => json!({"runs":remote,"by_model":{},"by_stage":{}}),
                 "/v1/epochs/demo/events" => events.clone(),
                 "/v1/epochs/demo/board" => board.clone(),
                 // Shipped work has disappeared from the live board.
@@ -190,7 +193,7 @@ fn eight_runs_include_claims_across_reset_and_exclude_other_epochs() {
         );
     }
     let plain = f.show(&args);
-    assert_eq!(plain.lines().count(), 5);
+    assert_eq!(plain.lines().count(), 6);
     assert!(plain.starts_with("item  8 runs  16.00 min  800 tokens  $9.00"));
     assert!(plain.contains("shipped  PR from before"));
     assert!(plain.contains("review  4 runs  8.00 min  400 tokens  $5.50"));
@@ -224,7 +227,7 @@ fn shipped_cards_rank_known_cost_and_take_each_columns_median() {
         json!({"runs":2,"minutes":1.,"output_tokens":200,"cost_usd":1.,"unknown":1})
     );
     let plain = f.show(&[]);
-    assert_eq!(plain.lines().count(), 3);
+    assert_eq!(plain.lines().count(), 4);
     assert!(plain.contains("\nsmall  2 runs  1.00 min  200 tokens  $1.00  1 unpriced"));
     assert!(plain.contains("\nMedian  5 runs  8.50 min  500 tokens  $5.00"));
 }
@@ -253,7 +256,10 @@ fn unpriced_runs_are_never_free_and_cancelled_claims_stop_at_cancellation() {
     let plain = f.show(&args);
     assert!(plain.contains("unknown  1 unpriced"));
     assert!(!plain.contains("$0.00"));
-    assert_eq!(f.json(&[]), json!({"cards":[],"median":null}));
+    assert_eq!(
+        f.json(&[]),
+        json!({"cards":[],"median":null,"sources":{"api":0,"outbox":0}})
+    );
 }
 
 #[test]
@@ -280,8 +286,14 @@ fn interrupted_claim_ends_at_last_run_and_new_generations_count_separately() {
     );
     f.events.last_mut().unwrap()["receipt"] = json!({"kind":"filed","bug":"ticket"});
     f.claim(1200, "ticket", 1, "triage", "d");
-    f.run("ticket", "triage", "d", 1230, Some(2.));
+    f.remote.push(
+        json!({"id":"0123456789abcdef0123456789abcdef","epoch":"demo","card":"ticket",
+        "stage":"triage","launch":"d","ended":1230,"output_tokens":17,"cost_usd":2.,
+        "model":"example","effort":"high","harness":"test","client_version":"old","record":null}),
+    );
     let row = f.json(&["--card", id]);
+    assert_eq!(row["sources"], json!({"api":1,"outbox":4}));
+    assert_eq!(row["by_kind"]["triage"]["output_tokens"], 17);
     assert_eq!(
         row["by_kind"]["build"],
         json!({"runs":4,"minutes":4.5,"cost_usd":1.,"unknown":2,"output_tokens":400})

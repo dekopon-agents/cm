@@ -368,6 +368,10 @@ wait
         json!({"input_tokens":21,"cached_input_tokens":8,"cache_write_input_tokens":0,"output_tokens":4})
     );
     assert_eq!(record["session_id"], "early");
+    assert_eq!(
+        record["record"],
+        serde_json::from_str::<Value>(usage).unwrap()
+    );
     let reason = body["reason"].as_str().unwrap();
     assert!(reason.starts_with("the claim's lease had ten minutes left, so cm killed the worker's command, and the worker left no result"), "{reason}");
     assert!(
@@ -464,6 +468,13 @@ wait
     assert!(work.join(".cm/result.json").exists());
     assert!(work.join("target/debug").is_dir());
     assert!(results(&api).is_empty());
+    assert_eq!(
+        api.requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/runs"))
+            .count(),
+        1
+    );
 }
 
 #[cfg(debug_assertions)]

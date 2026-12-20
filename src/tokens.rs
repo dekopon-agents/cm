@@ -172,7 +172,7 @@ struct Head {
     typ: String,
 }
 
-/// A token read from its file.
+/// A token and its source for diagnostics.
 pub struct Token {
     path: PathBuf,
     secret: String,
@@ -192,6 +192,19 @@ impl Token {
         Ok(Self {
             secret: secret.trim().to_owned(),
             path,
+        })
+    }
+
+    /// A loop retry after the adjudicator removed its session directory. Use
+    /// the same epoch grant for this request alone, without another token file.
+    pub(crate) fn adjudication_retry(epoch: &Id, key: &Path) -> Result<Self, Error> {
+        let grant = Grant::Adjudicate {
+            epoch: epoch.clone(),
+        };
+        let claims = Claims::new(&grant, grant.name(), ends(now(), 300)?);
+        Ok(Self {
+            path: key.to_owned(),
+            secret: sign(&read_key(key)?, &claims)?,
         })
     }
 
@@ -225,10 +238,18 @@ pub fn readable() -> Result<Vec<Id>, Error> {
     let mut epochs = Vec::new();
     for entry in std::fs::read_dir(&root).map_err(|e| Error::io(&root, e))? {
         let entry = entry.map_err(|e| Error::io(&root, e))?;
-        if let Some(Ok(epoch)) = entry.file_name().to_str().map(str::parse::<Id>)
-            && entry.path().join("read.jwt").is_file()
-        {
-            epochs.push(epoch);
+        if let Some(Ok(epoch)) = entry.file_name().to_str().map(str::parse::<Id>) {
+            let path = entry.path().join("read.jwt");
+            match path.metadata() {
+                Ok(meta) if meta.is_file() => epochs.push(epoch),
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => return Err(Error::io(&path, error)),
+            }
         }
     }
     epochs.sort_by(|a, b| a.as_str().cmp(b.as_str()));

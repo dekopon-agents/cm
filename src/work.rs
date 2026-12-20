@@ -2550,23 +2550,27 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             &trace,
             launch,
             harness::Ends::WithResult { lease_until },
-        )
-        .map(|mut run| {
-            let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
-            if let Held::Worktree { file, .. } = &held
-                && let Err(error) = crate::spend::record(
-                    crate::spend::Whose::from(&**file),
-                    plan.kit.clone(),
-                    &plan.command,
-                    run.meter.take(),
-                    run.session_id.take(),
-                    &trace,
-                )
-            {
-                eprintln!("cm work: could not record spend: {error}");
+        );
+        let ran = match ran {
+            Ok(mut run) => {
+                let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
+                let hash = run.packet_hash.clone();
+                if let Held::Worktree { file, .. } = &held
+                    && let Err(error) = crate::spend::record(
+                        crate::spend::Whose::claimed(file, &hash),
+                        plan.kit.clone(),
+                        &plan.command,
+                        &mut run,
+                        &trace,
+                    )
+                    .await
+                {
+                    eprintln!("cm work: could not record spend: {error}");
+                }
+                Ok((run, usage))
             }
-            (run, usage)
-        });
+            Err(error) => Err(error),
+        };
         // A cancellation during lease grace or output draining also rules
         // out a retry or report, including a release after a command failure.
         let cancelled = cancelled()?;

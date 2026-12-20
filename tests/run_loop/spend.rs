@@ -36,6 +36,7 @@ sys.exit(subprocess.run([sys.argv[1], 'spend', 'reset'], stdin=slave, timeout=10
         ])
         .env("XDG_STATE_HOME", rig.path("state"))
         .env("HOME", rig.path("home"))
+        .env_remove("CM_TOKEN_DIR")
         .output()
         .unwrap()
 }
@@ -44,6 +45,7 @@ fn total(rig: &Rig) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_cm"))
         .env("XDG_STATE_HOME", rig.path("state"))
         .env("HOME", rig.path("home"))
+        .env_remove("CM_TOKEN_DIR")
         .args(["spend", "--json"])
         .output()
         .unwrap();
@@ -98,10 +100,16 @@ fn spend_holds_all_starts_and_stalls_once_until_terminal_reset() {
     let note = logging::has(&log, &["$5000.00", "cm spend to inspect", "cm spend reset"]);
     assert!(note.starts_with("cm run: owner note:"), "{note}");
     assert_eq!(total(&rig), json!({"cost_usd":0.0,"unknown":0,"runs":0}));
-    // Same timestamp and launch as before the reset, but a new finish.
-    record(&path, Some(0.25));
+    // A late import from before reset stays excluded. A new finish counts.
+    record(&path, Some(10.));
+    let reset: Value =
+        serde_json::from_slice(&fs::read(path.with_extension("reset")).unwrap()).unwrap();
+    let since = reset["since"].as_u64().unwrap();
+    assert!(since >= rig.now);
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file,"{}",json!({"epoch":"other","card":"item","lane":"review","launch":"one","ended_at":since+1,"cost_usd":0.25})).unwrap();
     assert_eq!(total(&rig), json!({"cost_usd":0.25,"unknown":0,"runs":1}));
-    assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 5);
+    assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 6);
 }
 
 #[test]
@@ -126,6 +134,7 @@ fn spend_reset_refuses_pipes_wrong_answers_and_eof() {
     let out = Command::new(env!("CARGO_BIN_EXE_cm"))
         .env("XDG_STATE_HOME", rig.path("state"))
         .env("HOME", rig.path("home"))
+        .env_remove("CM_TOKEN_DIR")
         .args(["spend", "reset"])
         .stdin(reader)
         .output()
@@ -204,4 +213,248 @@ fn unreadable_spend_holds_only_a_configured_loop() {
     let log = text(&runner.stop()).1;
     assert_eq!(log.matches("spend.jsonl: line 1").count(), 1, "{log}");
     assert_eq!(requests(&api, "/starts").len(), 1);
+}
+
+fn spend_json(rig: &Rig, api: &StandIn, args: &[&str]) -> Value {
+    let out = rig
+        .cmd(api)
+        .args(["spend", "--json"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn posts(api: &StandIn) -> Vec<Request> {
+    requests(api, "/runs")
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .collect()
+}
+
+#[test]
+fn codex_report_survives_an_outage_and_the_next_pass_sends_the_whole_run() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let started = json!({"type":"thread.started","thread_id":"session-1","extra":true});
+    let completed = json!({"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":7,
+        "output_tokens":9,"reasoning_output_tokens":3}});
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!("echo '{started}'\necho '{completed}'\necho end\n{HARNESS}"),
+    );
+    let first = Cell::new(true);
+    let file = rig.path("state/cm/spend.jsonl");
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/runs") && first.replace(false) {
+            let line: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(line["delivery"]["id"], req.json()["id"]);
+            assert_eq!(line["record"], req.json()["record"]);
+            return (503, problem("store", "offline"));
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/asks", 1);
+    calls(&api, "/runs", 2);
+    calls(&api, "/health", 3);
+    runner.stop();
+    let sent = posts(&api);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].body, sent[1].body);
+    assert_eq!(
+        sent[0].header("authorization"),
+        requests(&api, "/claims")[0].header("authorization")
+    );
+    let body = sent[0].json();
+    assert_eq!(body["record"], json!([started, completed]));
+    assert_eq!(body["session"], "session-1");
+    assert_eq!(body["input_tokens"], 20);
+    assert_eq!(body["stage"], "build");
+    assert_eq!(body["client_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(body["generation"], 1);
+    assert_eq!(body["pins"], json!([]));
+    assert_eq!(
+        body["packet_hash"],
+        "464b478d3db18d687d94b65f62adef44daf8514787360b7e83bb2923f060bb6d"
+    );
+    assert_eq!(
+        spend_json(&rig, &api, &[])["sources"],
+        json!({"api":1,"outbox":0})
+    );
+    assert_eq!(posts(&api).len(), 2);
+}
+
+#[test]
+fn push_imports_once_and_keeps_the_price_across_a_lost_reply() {
+    let rig = Rig::new();
+    create(&rig.path("state/cm"));
+    let path = rig.path("state/cm/spend.jsonl");
+    let old = json!({"epoch":"demo","card":"item","lane":"build","launch":"same","ended_at":42,
+        "harness":"claude-print","model":"example","cost_usd":null,
+        "usage":{"input_tokens":1000000,"cached_input_tokens":1000000,"cache_write_input_tokens":1000000,"output_tokens":1000000}});
+    fs::write(&path, format!("{old}\n{old}\n")).unwrap();
+    let price = |input| {
+        rig.settings(&format!(
+            "[prices.example]\ninput = {input}\ncached_input = 1\ncache_write = 3\noutput = 4\n"
+        ))
+    };
+    price(2);
+    let state = rig.basic(vec![]);
+    let first = Cell::new(true);
+    let api = StandIn::start(move |req, _| {
+        let answer = state.answer(req);
+        if req.method == "POST" && first.replace(false) {
+            return (503, problem("store", "lost receipt"));
+        }
+        answer
+    });
+    let push = || spend_json(&rig, &api, &["push", "--settings", "settings.toml"]);
+    assert_eq!(push(), json!({"stored":1,"unsent":1}));
+    price(999);
+    assert_eq!(push(), json!({"stored":1,"unsent":0}));
+    assert_eq!(push(), json!({"stored":0,"unsent":0}));
+    let sent = posts(&api);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].body, sent[2].body);
+    assert_ne!(sent[0].json()["id"], sent[1].json()["id"]);
+    for request in sent {
+        let run = request.json();
+        assert_eq!(run["input_tokens"], 3_000_000);
+        assert_eq!(run["cost_usd"], 10.);
+        assert_eq!(run.get("record"), Some(&Value::Null));
+    }
+    // The same report is available on a machine with no outbox.
+    fs::rename(&path, rig.path("archive")).unwrap();
+    assert_eq!(
+        spend_json(&rig, &api, &[])["total"],
+        json!({"cost_usd":20.,"runs":2,"unknown":0})
+    );
+    fs::write(path.with_extension("reset"), r#"{"since":43}"#).unwrap();
+    assert_eq!(spend_json(&rig, &api, &[])["total"]["runs"], 0);
+    assert!(
+        api.requests()
+            .last()
+            .unwrap()
+            .path
+            .ends_with("/runs?since=43")
+    );
+}
+
+#[test]
+fn spend_and_limit_count_an_unacknowledged_run_once_from_the_api_or_file() {
+    let rig = Rig::new();
+    limit(&rig, "5");
+    create(&rig.path("state/cm"));
+    let path = rig.path("state/cm/spend.jsonl");
+    let old = json!({"epoch":"demo","card":"item","lane":"build","launch":"same","ended_at":42,"cost_usd":5.});
+    fs::write(&path, format!("{old}\n")).unwrap();
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        let answer = state.answer(req);
+        if req.method == "POST" && req.path.ends_with("/runs") {
+            return (200, json!({"id":"another"}).to_string());
+        }
+        answer
+    });
+    let local = spend_json(&rig, &api, &[]);
+    assert_eq!(local["sources"], json!({"api":0,"outbox":1}));
+    for source in ["0 from API, 1 from outbox", "1 from API, 0 from outbox"] {
+        let health = requests(&api, "/health").len();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", health + 1);
+        let log = text(&runner.stop()).1;
+        logging::has(&log, &["$5.00", source]);
+        assert!(requests(&api, "/starts").is_empty());
+        assert_eq!(spend_json(&rig, &api, &["push"])["unsent"], 1);
+    }
+    let remote = spend_json(&rig, &api, &[]);
+    assert_eq!(remote["sources"], json!({"api":1,"outbox":0}));
+    for field in ["total", "by_card", "by_lane", "by_model", "since"] {
+        assert_eq!(local[field], remote[field]);
+    }
+    assert!(posts(&api).len() >= 4);
+}
+
+#[test]
+fn spend_pages_all_readable_epochs_and_a_failed_page_holds_starts() {
+    let rig = Rig::new();
+    limit(&rig, "100");
+    token(&rig.path("tokens"), "another", "read", None);
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let fail = rig.path("fail");
+    let api = StandIn::start(move |req, _| {
+        if req.path.contains("/runs") {
+            let epoch = req.path.split('/').nth(3).unwrap();
+            let second = req.path.ends_with("?after=more");
+            if second && fail.exists() {
+                return (503, problem("store", "missing page"));
+            }
+            let id = match (epoch, second) {
+                ("demo", _) => 1,
+                (_, false) => 2,
+                (_, true) => 3,
+            };
+            let run = json!({"id":format!("{id:032x}"),"epoch":epoch,"stage":"build","card":"item","client_version":"old",
+                "harness":"test","model":"example","effort":"high","record":null,"cost_usd":2.,"ended":12});
+            let mut page = json!({"runs":[run],"by_model":{},"by_stage":{}});
+            if epoch == "another" && !second {
+                page["next"] = json!("more");
+            }
+            return (200, page.to_string());
+        }
+        state.answer(req)
+    });
+    let report = spend_json(&rig, &api, &[]);
+    assert_eq!(report["total"]["cost_usd"], 6.);
+    assert_eq!(report["sources"]["api"], 3);
+    fs::write(rig.path("fail"), "").unwrap();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert!(log.contains("missing page"), "{log}");
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn oversized_record_stays_whole_and_does_not_block_later_runs() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![]);
+    let api = StandIn::start(move |req, _| {
+        if req.body.len() > 1024 * 1024 {
+            return (413, "too large".to_owned());
+        }
+        state.answer(req)
+    });
+    let file = rig.path("state/cm/spend.jsonl");
+    create(file.parent().unwrap());
+    let big = "x".repeat(1024 * 1024);
+    let mut lines = String::new();
+    for (id, record) in [(1, &big[..]), (2, &big[..]), (3, "short")] {
+        lines.push_str(&format!("{}\n",json!({"epoch":"demo","card":"item","lane":"build",
+            "launch":"same","ended_at":id,"cost_usd":1.,"record":{"result":record},
+            "delivery":{"id":format!("{id:032x}"),"generation":1,"client_version":"previous","packet_hash":"a"}})));
+    }
+    fs::write(&file, &lines).unwrap();
+    let out = rig.cmd(&api).args(["spend", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["total"]["cost_usd"], 3.);
+    assert_eq!(report["sources"], json!({"api":1,"outbox":2}));
+    assert_eq!(text(&out).1.matches("kept in outbox").count(), 1);
+    let sent = posts(&api);
+    assert_eq!(
+        sent.iter()
+            .map(|req| req.json()["ended"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        sent[0].json()["record"]["result"].as_str().unwrap().len(),
+        big.len()
+    );
+    assert_eq!(sent[0].json()["client_version"], "previous");
+    assert_eq!(fs::read_to_string(file).unwrap(), lines);
 }

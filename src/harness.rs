@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::Id;
 use crate::api::types::{CardKind, FindingBody, RemedyWord, VerdictWord};
 use crate::error::Error;
 pub(crate) use crate::spawn::Ran;
@@ -36,7 +38,10 @@ const LINE: usize = 16 * 1024 * 1024;
 pub struct Run {
     pub status: Ran,
     pub meter: Option<Meter>,
-    /// Claude's `session_id` or the thread id from Codex's `thread.started`.
+    pub id: Id,
+    pub packet_hash: String,
+    pub record: Value,
+    /// Codex's thread or the last session Claude printed.
     pub session_id: Option<String>,
     last_line: Vec<u8>,
 }
@@ -147,6 +152,8 @@ pub fn ran(
     };
     let relay = trace.harness_child(&mut command, executable, options, launch);
     let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
+    let id = Id::random().map_err(|e| Error::Input(format!("no run randomness: {e}")))?;
+    let packet_hash = crate::git::sha256(&packet);
     let mut child = command.current_dir(dir).supervised(program)?;
     if let Some(mut stdin) = child.take_stdin() {
         std::thread::spawn(move || {
@@ -176,14 +183,23 @@ pub fn ran(
     };
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let mut session_id = None;
+    let mut thread = None;
     let mut read = |line: &[u8]| {
         if let Some(stream) = &mut stream {
             stream.read(line);
         }
-        if let Some(id) = session(line, ends) {
-            session_id = Some(id);
+        if let Ok(text) = std::str::from_utf8(line)
+            && let Ok(event) = whole::<Session>(text)
+        {
+            if event.kind.as_deref() == Some("thread.started")
+                && let Some(id) = event.thread_id
+            {
+                thread = Some((id, json_line(line)));
+            } else if let Some(id) = event.session_id {
+                session_id = Some(id);
+            }
         }
-        usage(line)
+        usage(line).map(|meter| (meter, json_line(line)))
     };
     let waited = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => cut = true,
@@ -225,9 +241,19 @@ pub fn ran(
     drop(pass);
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
     let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
+    let (meter, mut record) = last.unzip();
+    if let Some((id, started)) = thread {
+        session_id = Some(id);
+        record = Some(Value::Array(
+            std::iter::once(started).chain(record).collect(),
+        ));
+    }
     Ok(Run {
         status: ran,
-        meter: last,
+        id,
+        packet_hash,
+        record: record.unwrap_or_default(),
+        meter,
         session_id,
         last_line: line,
     })
@@ -278,21 +304,20 @@ fn usage(line: &[u8]) -> Option<Meter> {
     Some(meter)
 }
 
-/// Read apart from [`usage`], since Claude names the session from its first streamed message
-/// and a stopped run may never print its counts.
-fn session(line: &[u8], ends: Ends) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Line {
-        session_id: Option<String>,
-        r#type: Option<String>,
-        thread_id: Option<String>,
-    }
+/// A stopped run may have named its session without printing any counts.
+#[derive(Deserialize)]
+struct Session {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    session_id: Option<String>,
+    thread_id: Option<String>,
+}
 
-    let line = whole::<Line>(std::str::from_utf8(line).ok()?).ok()?;
-    match line.r#type.as_deref() {
-        Some("thread.started") if matches!(ends, Ends::Draft) => line.thread_id,
-        _ => line.session_id,
-    }
+fn json_line(line: &[u8]) -> Value {
+    serde_json::from_slice(line).unwrap_or_else(|error| {
+        eprintln!("cm: could not keep harness JSON: {error}");
+        Value::Null
+    })
 }
 
 /// A line that is one JSON object and nothing else.
@@ -338,6 +363,9 @@ mod tests {
         let raw = format!("  {event}  ");
         let mut run = Run {
             status: Ran::Exited(ExitStatus::from_raw(0)),
+            id: "test".parse().unwrap(),
+            packet_hash: String::new(),
+            record: serde_json::Value::Null,
             meter: None,
             session_id: None,
             last_line: format!("{raw}\r\n").into_bytes(),

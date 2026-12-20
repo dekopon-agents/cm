@@ -4399,6 +4399,7 @@
             "repo_unlisted": "#/components/schemas/Problem_Plain",
             "result_word": "#/components/schemas/Problem_Plain",
             "ring": "#/components/schemas/Problem_Plain",
+            "run_exists": "#/components/schemas/Problem_Plain",
             "ship_in_flight": "#/components/schemas/Problem_Plain",
             "slot_kind": "#/components/schemas/Problem_Plain",
             "stale_accept": "#/components/schemas/Problem_Plain",
@@ -4533,6 +4534,7 @@
               "repo_named",
               "epoch_open",
               "no_such_claim",
+              "run_exists",
               "no_such_start",
               "no_such_check",
               "check_judged",
@@ -5779,6 +5781,193 @@
         "title": "RoleView_WorkView",
         "type": "object"
       },
+      "Run": {
+        "additionalProperties": false,
+        "description": "One harness run. Omit unknown counts or send null.",
+        "properties": {
+          "cache_write_input_tokens": {
+            "format": "uint64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "cached_input_tokens": {
+            "format": "uint64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "card": {
+            "type": "string"
+          },
+          "client_version": {
+            "type": "string"
+          },
+          "cost_usd": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "effort": {
+            "type": "string"
+          },
+          "ended": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "type": "integer"
+          },
+          "epoch": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "id": {
+            "description": "The client's 32 hex digits, unique across epochs.",
+            "pattern": "^[0-9a-fA-F]{32}$",
+            "type": "string"
+          },
+          "input_tokens": {
+            "description": "Includes cached input.",
+            "format": "uint64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "launch": {
+            "nullable": true,
+            "type": "string"
+          },
+          "model": {
+            "description": "The model the kit requested.",
+            "type": "string"
+          },
+          "output_tokens": {
+            "format": "uint64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "packet_hash": {
+            "nullable": true,
+            "type": "string"
+          },
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/Pin"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "record": {
+            "description": "The harness's own JSON value, including null for an old line without one."
+          },
+          "session": {
+            "description": "Harness session or thread id.",
+            "nullable": true,
+            "type": "string"
+          },
+          "shape": {
+            "additionalProperties": {},
+            "description": "The client's observations. Keys and values are opaque.",
+            "nullable": true,
+            "type": "object"
+          },
+          "stage": {
+            "description": "The lane for a claim, otherwise a stage named by the caller.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "epoch",
+          "card",
+          "stage",
+          "harness",
+          "model",
+          "effort",
+          "ended",
+          "client_version",
+          "record"
+        ],
+        "title": "Run",
+        "type": "object"
+      },
+      "RunPage": {
+        "additionalProperties": false,
+        "properties": {
+          "by_model": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RunTotals"
+            },
+            "type": "object"
+          },
+          "by_stage": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RunTotals"
+            },
+            "type": "object"
+          },
+          "next": {
+            "description": "Pass as after for the next page. Absent on the last page.",
+            "type": "string"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "runs",
+          "by_stage",
+          "by_model"
+        ],
+        "title": "RunPage",
+        "type": "object"
+      },
+      "RunTotals": {
+        "additionalProperties": false,
+        "description": "Sum of reported values, null when no run reported that field.",
+        "properties": {
+          "cache_write_input_tokens": {
+            "format": "uint64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "cached_input_tokens": {
+            "format": "uint64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "cost_usd": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "input_tokens": {
+            "format": "uint64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "output_tokens": {
+            "format": "uint64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "runs": {
+            "format": "uint64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "runs"
+        ],
+        "title": "RunTotals",
+        "type": "object"
+      },
       "ScanBody": {
         "additionalProperties": false,
         "properties": {
@@ -6220,6 +6409,19 @@
           "force_card"
         ],
         "type": "string"
+      },
+      "Stored": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "Stored",
+        "type": "object"
       },
       "SubmissionView": {
         "additionalProperties": false,
@@ -6746,7 +6948,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.2.9"
+    "version": "0.2.10"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -9031,6 +9233,141 @@
         "summary": "Prune a closed epoch's events. A packet read after is the bytes its claim stored,\nas before. Pruned again, nothing changes.",
         "tags": [
           "Admin"
+        ]
+      }
+    },
+    "/v1/epochs/{epoch}/runs": {
+      "get": {
+        "operationId": "list_runs",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "card",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "stage",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "type": "integer"
+            }
+          },
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunPage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "summary": "Up to 32 runs ordered by end time then id. Filter by card, stage and\ninclusive Unix seconds since. Pass next as after to continue. Totals\ncover all matching runs across pages, grouped by stage and requested model.",
+        "tags": [
+          "Read"
+        ]
+      },
+      "post": {
+        "operationId": "record_run",
+        "parameters": [
+          {
+            "deprecated": false,
+            "explode": true,
+            "in": "path",
+            "name": "epoch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/Run"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stored"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused: nothing was written. The status follows the code."
+          }
+        },
+        "summary": "Store one run of up to 1 MiB. Work records its own lane, run its own starts,\nadjudicate the adjudicate stage, and admin any run. Retrying the same run\nreturns its id again. A different body under that id is run_exists.",
+        "tags": [
+          "Work"
         ]
       }
     },

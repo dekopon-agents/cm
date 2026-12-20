@@ -167,9 +167,9 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         settings: Option<PathBuf>,
     },
-    /// Show local list-price USD totals across all epochs since the last reset.
+    /// Show list-price USD totals across all epochs since the last reset.
     #[command(
-        after_help = r#"Records are in $XDG_STATE_HOME/cm/spend.jsonl (default ~/.local/state/cm/spend.jsonl).
+        after_help = r#"Unsent runs are in $XDG_STATE_HOME/cm/spend.jsonl (default ~/.local/state/cm/spend.jsonl).
 
 Example settings.toml prices in USD per million tokens
 [prices]
@@ -317,6 +317,12 @@ enum ApiCommand {
 
 #[derive(Subcommand)]
 enum SpendCommand {
+    /// Import old spend lines and retry outstanding sends.
+    Push {
+        /// Runner settings for pricing old runs with unknown cost.
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
     /// Start counting from zero without deleting history. Type reset on a terminal to confirm.
     Reset,
 }
@@ -737,7 +743,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Card(CardCommand::Work { card }) => spend::card_work(&ctx, card.as_ref()).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
         Command::Answer(args) => work::answer::run(&ctx, args).await,
-        Command::Spend { command: None } => spend::show(&ctx),
+        Command::Spend { command: None } => spend::show(&ctx).await,
+        Command::Spend {
+            command: Some(SpendCommand::Push { settings }),
+        } => spend::push(&ctx, settings.as_deref()).await,
         Command::Spend {
             command: Some(SpendCommand::Reset),
         } => spend::reset(&ctx),

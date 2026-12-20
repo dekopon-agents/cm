@@ -295,6 +295,10 @@ impl World {
             return unknown();
         }
         match (req.method.as_str(), &parts[1..]) {
+            ("GET", ["runs"]) => (
+                200,
+                json!({"runs":[],"by_model":{},"by_stage":{}}).to_string(),
+            ),
             ("GET", ["events"]) => {
                 let entries = self.epochs[&name].events.clone();
                 (
