@@ -98,7 +98,12 @@ pub struct RunArgs {
     /// To land a repository's reviewed cards as one commit on main instead of through a merge
     /// queue, set [lanes.ship.repositories."owner/name"] with direct = true and workflows = [the
     /// workflow names whose runs on that commit to wait for]; direct_wait_minutes under
-    /// [lanes.ship] bounds the wait (default: 45). With --once, only these are read.
+    /// [lanes.ship] bounds the wait (default: 45). For a queued repository, set summary to
+    /// the check whose failure reports other jobs. With --once, only ship settings apply.
+    ///
+    /// Give each asset its own [release.<name>] with repository, every, workflow, tag_prefix,
+    /// card_prefix and jobs. Set floor to change its CI artifact name. Add chart_tag_prefix
+    /// for a chart and [release.<name>.deploy] to configure deployment.
     ///
     /// To allow starts past the Codex weekly ceiling until reset, set
     /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
@@ -133,7 +138,18 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
                 "--loop requires --every, --key, --lanes and --settings".to_owned(),
             ));
         };
-        return repeat::run(ctx, epoch, every, &key, &lanes, &settings, args.reload_from).await;
+        // The loop carries the worker and release passes. Keep its future off the
+        // command's stack, which also holds the tracing context in debug builds.
+        return Box::pin(repeat::run(
+            ctx,
+            epoch,
+            every,
+            &key,
+            &lanes,
+            &settings,
+            args.reload_from,
+        ))
+        .await;
     }
     let directs = match &args.settings {
         Some(settings) => repeat::directs(settings)?,
@@ -768,7 +784,7 @@ pub(crate) struct ShipWorker {
     repositories: Option<BTreeMap<String, String>>,
     #[arg(long)]
     setup_status: PathBuf,
-    /// The repositories landed directly, as [lanes.ship] names them, in JSON.
+    /// Direct landings and queue summaries from [lanes.ship], in JSON.
     #[arg(long, value_parser = |arg: &str| serde_json::from_str::<ship::Directs>(arg))]
     direct: Option<ship::Directs>,
 }

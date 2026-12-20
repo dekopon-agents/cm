@@ -15,7 +15,7 @@ const DEPLOY: &str = "example-org/example-deploy";
 const BRANCH: &str = "pins/example-0.123.0";
 const BACK: &str = "pins/example-0.122.0";
 const SCHEMA: &str = "crates/dekopon-gatewayd/store-schema";
-const CARD: &str = "deploy-of-v0.123.0-stays-up-across-a-schema-move";
+const CARD: &str = "deploy-dekopon.v0.123.0-stays-up-across-a-schema-move";
 const IMAGE: &str = "ghcr.io/example-org/example-app:v0.123.0";
 const SECRET: &str = "s3cret";
 const TEXT: &str = "deploy check: answer with one word";
@@ -269,7 +269,7 @@ fn serve_deploy(rig: &Rig, argo: Argo) -> (StandIn, Scene) {
         &format!(
             r#"webhook_file = "hook-url"
 
-[release.deploy]
+[release.dekopon.deploy]
 enabled = true
 repository = "{DEPLOY}"
 workflow = "deploy.yml"
@@ -286,6 +286,7 @@ argo_apps = ["example-parent", "example"]
 check_url = "{url}/webhooks/check"
 check_secret_file = "check-secret"
 check_text = "{TEXT}"
+store_schema = "{SCHEMA}"
 "#,
             url = api.url
         ),
@@ -563,7 +564,9 @@ fn ready(rig: &Rig) -> (Forge, Forge, String) {
 fn restage(rig: &Rig, field: &str, to: impl FnOnce(u64) -> u64) {
     let path = rig.path("state/cm/demo/deploy.json");
     let mut kept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    let stage = kept["flight"]["stage"].as_object_mut().unwrap();
+    let stage = kept["releases"]["dekopon"]["flight"]["stage"]
+        .as_object_mut()
+        .unwrap();
     let (_, inner) = stage.iter_mut().next().unwrap();
     let at = inner[field].as_u64().unwrap();
     inner[field] = json!(to(at));
@@ -1146,7 +1149,10 @@ fn deploy_told(api: &StandIn) -> Vec<String> {
 /// check passing; after the one after it, its merge run and the pull request merged as `sha(46)`
 /// on `main`, its probe passing. Returns the rollback's merge commit.
 fn rollback(rig: &Rig, merge: &str) -> String {
-    let forge = Forge(rig.path("home/gh"));
+    stage_rollback(&Forge(rig.path("home/gh")), merge)
+}
+
+fn stage_rollback(forge: &Forge, merge: &str) -> String {
     let (head, back) = (sha(45), sha(46));
     let opened = forge.after();
     opened.deploy_runs(&[deploy_run_on(BACK, 511, "open", merge, Some("success"))]);
@@ -1212,9 +1218,7 @@ fn a_deploy_failing_step_3_is_rolled_back_once_checked_and_told_once() {
     assert_eq!(deploy_writes(&rig).len(), 4, "{log}");
     assert_eq!(checks(&api), 1);
     assert_eq!(deploy_told(&api).len(), 1);
-    let kept: Value =
-        serde_json::from_str(&fs::read_to_string(rig.path("state/cm/demo/deploy.json")).unwrap())
-            .unwrap();
+    let kept = &journal(&rig, "deploy")["dekopon"];
     assert_eq!(kept["flight"], Value::Null);
     assert_eq!(kept["ended"][0]["tag"], "v0.123.0");
 }
@@ -1442,7 +1446,7 @@ fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() 
     );
     let path = rig.path("state/cm/demo/release.json");
     let mut kept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    let ended = kept["ended"].as_array_mut().unwrap();
+    let ended = kept["releases"]["dekopon"]["ended"].as_array_mut().unwrap();
     let mut next = ended.last().unwrap().clone();
     next["tags"] = json!(["v0.124.0", "chart-1.4.2"]);
     next["untold"] = Value::Null;
@@ -1512,4 +1516,251 @@ fn main_moving_off_the_failed_release_while_the_rollback_is_open_is_checked_not_
         ]
     );
     assert_eq!(checks(&api), 1);
+}
+
+fn no_chart(merge: &str, digest: &str) -> Argo {
+    let mut argo = live(merge);
+    argo.app = json!({"spec": {}, "status": {
+        "sync": {"status": "Synced", "revision": merge},
+        "health": {"status": "Healthy"},
+        "operationState": {"phase": "Succeeded"}
+    }});
+    argo.tree = tree(digest, digest);
+    argo
+}
+
+#[test]
+fn chartless_deploy_checks_and_rolls_back_without_a_schema_read() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let (api, scene) = serve_deploy(&rig, no_chart(&merge, &new()));
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(
+        &text
+            .replace("chart_tag_prefix = \"chart-\"", "")
+            .replace("\"chartVersion: {chart}\", ", "")
+            .replace(&format!("store_schema = \"{SCHEMA}\""), ""),
+    );
+    forge.pins_at(&sha(40), &format!("appVersion: 0.122.0\nimage: {}", old()));
+    forge.pins_at(&merge, &format!("appVersion: 0.123.0\nimage: {}", new()));
+    forge.schema("v0.123.0", Some("4"));
+    let back = stage_rollback(&forge.after().after(), &merge);
+    *scene.turn.lock().unwrap() = Turn::Failed;
+    let log = passes(&rig, &api, 6);
+    assert_eq!(checks(&api), 1, "{log}");
+    *scene.turn.lock().unwrap() = Turn::Answered;
+    *scene.argo.lock().unwrap() = no_chart(&back, &old());
+    let log = passes(&rig, &api, 5);
+    has(
+        &log,
+        &format!("Rolled back to v0.122.0, merged as {back}: its live check passed"),
+    );
+    assert_eq!(checks(&api), 2);
+    let expected = [
+        dispatch("open", &sha(40)),
+        dispatch("merge", &sha(41)),
+        dispatch_back("open", &merge),
+        dispatch_back("merge", &sha(45)),
+    ]
+    .map(|line| {
+        line.replace("\"chartVersion: 1.4.1\",", "")
+            .replace("\"chartVersion: 1.4.0\",", "")
+    });
+    assert_eq!(deploy_writes(&rig), expected);
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert!(
+        !calls.contains("chart") && !calls.contains(SCHEMA),
+        "{calls}"
+    );
+}
+
+fn another_deploy(rig: &Rig) -> String {
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let (_, table) = text.split_once("[release.dekopon]").unwrap();
+    format!(
+        "{text}\n[release.other]{}",
+        table
+            .replace("[release.dekopon.deploy]", "[release.other.deploy]")
+            .replace(REPO, OTHER)
+    )
+}
+
+fn write_journal(rig: &Rig, file: &str, value: &Value) {
+    fs::write(
+        rig.path(&format!("state/cm/demo/{file}.json")),
+        value.to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn identical_tags_have_separate_live_checks_and_ended_deploys() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    // Hold at the pods until both deploys are ready to send their turns.
+    let mut stale = live(&merge);
+    stale.tree = tree(&old(), &old());
+    let (api, scene) = serve_deploy(&rig, stale);
+    passes(&rig, &api, 3);
+    *scene.argo.lock().unwrap() = live(&merge);
+    let mut releases = journal(&rig, "release");
+    releases["other"] = releases["dekopon"].clone();
+    releases["other"]["repository"] = json!(OTHER);
+    write_journal(&rig, "release", &json!({"releases": releases}));
+    let mut deploys = journal(&rig, "deploy");
+    deploys["other"] = deploys["dekopon"].clone();
+    write_journal(&rig, "deploy", &json!({"releases": deploys}));
+    let settings = another_deploy(&rig);
+    rig.settings(&settings);
+    let log = passes(&rig, &api, 3);
+    for repo in [REPO, OTHER] {
+        has(&log, &format!("{repo}: deployed v0.123.0"));
+    }
+    assert_eq!(checks(&api), 2);
+    let mut deploys = journal(&rig, "deploy");
+    for name in ["dekopon", "other"] {
+        assert_eq!(deploys[name]["ended"][0]["tag"], "v0.123.0");
+    }
+
+    // Only the first release has deployed this tag in this restart.
+    deploys.as_object_mut().unwrap().remove("other");
+    write_journal(&rig, "deploy", &json!({"releases": deploys}));
+    forge.answer(&format!("repos/{OTHER}/releases/tags/v0.123.0"),
+        json!({"body":format!("## Container images\n- `{}@{}`\n", IMAGE.replace(REPO, OTHER), new())}));
+    rig.settings(&settings.replace("pins/example-", "pins/another-"));
+    let log = passes(&rig, &api, 1);
+    has(&log, "dispatched open of pins/another-0.123.0");
+    let state = journal(&rig, "deploy");
+    assert_eq!(state["dekopon"], deploys["dekopon"]);
+    assert_eq!(state["other"]["flight"]["core"], "v0.123.0");
+}
+
+#[test]
+fn same_tag_schema_moves_file_separate_owner_cards() {
+    let (rig, api, merge, _) = across_a_schema_move(Some("3"));
+    let forge = Forge(rig.path("home/gh"));
+    // Let both deploys see the same failed probe on the next pass.
+    forge
+        .after()
+        .after()
+        .answer(&probe_runs(&merge), json!({"workflow_runs":[]}));
+    passes(&rig, &api, 3);
+    forge.probe(&merge, "failure");
+    let mut deploys = journal(&rig, "deploy");
+    deploys["other"] = deploys["dekopon"].clone();
+    write_journal(&rig, "deploy", &json!({"releases":deploys}));
+    forge.contents(OTHER, SCHEMA, "v0.122.0", "3");
+    forge.contents(OTHER, SCHEMA, "v0.123.0", "4");
+    rig.settings(&another_deploy(&rig));
+    let log = passes(&rig, &api, 3);
+    for name in ["dekopon", "other"] {
+        let id = CARD.replace("dekopon", name);
+        let file = sh(
+            &rig.path("ledger/origin.git"),
+            &["show", &format!("main:cards/{id}.md")],
+        );
+        assert!(file.contains("step 4 (the probe)"), "{file}");
+        assert_eq!(
+            requests(&api, &format!("/v1/epochs/demo/cards/{id}")).len(),
+            1,
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn legacy_journals_resume_the_pending_publish_and_open_deploy() {
+    let rig = Rig::new();
+    let (forge, _, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    passes(&rig, &api, 1);
+    let mut release = kept(&rig);
+    release["pending"] = json!({"write":{"dispatch":"publish"}, "version":"0.124.0","source":sha(25),"at":unix_now()});
+    release["flight"] = json!({"version":"0.124.0","source":sha(25),"chart":"1.4.2","sent":{"commit":sha(31),"preview":803}});
+    write_journal(&rig, "release", &release);
+    let mut deploy = journal(&rig, "deploy")["dekopon"].take();
+    deploy["cards"] = json!([{"card":"deploy-of-v0.121.0-stays-up-across-a-schema-move","text":"waiting for owner_cards"}]);
+    write_journal(&rig, "deploy", &deploy);
+    let log = passes(&rig, &api, 4);
+    has_line(&log, "made the publish dispatch of 0.124.0");
+    assert_eq!(kept(&rig)["flight"]["sent"]["preview"], 803);
+    assert_eq!(kept(&rig)["pending"], release["pending"]);
+    assert_eq!(
+        writes(&rig),
+        [dispatch("open", &sha(40)), dispatch("merge", &sha(41))]
+    );
+    assert_eq!(
+        journal(&rig, "deploy")["dekopon"]["ended"][0]["tag"],
+        "v0.123.0"
+    );
+    assert_eq!(
+        journal(&rig, "deploy")["dekopon"]["cards"][0]["card"],
+        "deploy-dekopon.v0.121.0-stays-up-across-a-schema-move"
+    );
+
+    // The publish is now visible. Resume the bound preview without dispatching again.
+    let source = sha(25);
+    forge.runs(&[
+        run(
+            803,
+            &format!("0.124.0 preview {source}"),
+            Some("success"),
+            1,
+        ),
+        run(804, &format!("0.124.0 publish {source}"), None, 1),
+    ]);
+    fs::write(
+        forge.0.join("preview-803.json"),
+        json!({
+            "version":"0.124.0", "source":source, "chart_version":"1.4.2", "commit":sha(31)
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let log = passes(&rig, &api, 1);
+    has_line(&log, "waiting for the publish run 804 of 0.124.0");
+    assert_eq!(kept(&rig)["pending"], Value::Null);
+    assert_eq!(writes(&rig).len(), 2);
+}
+
+#[test]
+fn ambiguous_legacy_ownership_refuses_boot_before_either_file_changes() {
+    let rig = Rig::new();
+    let (_, _, merge) = ready(&rig);
+    let (api, _) = serve_deploy(&rig, live(&merge));
+    passes(&rig, &api, 1);
+    let before = writes(&rig);
+    let releases = kept(&rig);
+    let deploys = journal(&rig, "deploy")["dekopon"].take();
+    write_journal(&rig, "release", &releases);
+    write_journal(&rig, "deploy", &deploys);
+    let two = another_deploy(&rig);
+    let (one, second) = two.split_once("[release.other]").unwrap();
+    let same = second
+        .replace(OTHER, REPO)
+        .replace(
+            "workflow = \"release.yml\"",
+            "workflow = \"ci.yml\"\nfloor = \"ci-floor\"",
+        )
+        .replace("tag_prefix = \"v\"", "tag_prefix = \"other-\"")
+        .replace("chart_tag_prefix = \"chart-\"", "");
+    let no_deploy = same.split_once("[release.other.deploy]").unwrap().0;
+    for (settings, file) in [
+        (format!("{one}[release.other]{no_deploy}"), "release.json"),
+        (two, "deploy.json"),
+    ] {
+        rig.settings(&settings);
+        let why = boot_error(&rig, &api);
+        assert!(
+            why.contains(file) && why.contains("dekopon") && why.contains("other"),
+            "{why}"
+        );
+        for (name, value) in [("release", &releases), ("deploy", &deploys)] {
+            assert_eq!(
+                fs::read_to_string(rig.path(&format!("state/cm/demo/{name}.json"))).unwrap(),
+                value.to_string()
+            );
+        }
+        assert_eq!(writes(&rig), before);
+    }
 }

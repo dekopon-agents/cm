@@ -40,6 +40,10 @@ case "$1 $2" in
         esac
         shift
     done
+    if [ "$name" = ci-floor ]; then
+        cp "$d/ci-floor-$run.json" "$to/ci-floor.json"
+        exit $?
+    fi
     if [ "$name" = semver-floor ]; then
         if [ -f "$d/floor-$run.error" ]; then
             cat "$d/floor-$run.error" >&2
@@ -281,7 +285,7 @@ fn configure_with(rig: &Rig, every: u32, webhook: &str) {
     text.push_str(&rig.lane_settings("build", ""));
     text.push_str(&format!(
         r#"
-[release]
+[release.dekopon]
 repository = "{REPO}"
 every = {every}
 workflow = "release.yml"
@@ -781,8 +785,10 @@ fn a_write_not_made_for_credentials_or_rate_is_made_again() {
 fn backdate(rig: &Rig, ago: u64) {
     let path = rig.path("state/cm/demo/release.json");
     let mut kept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    let at = kept["pending"]["at"].as_u64().unwrap();
-    kept["pending"]["at"] = json!(at - ago);
+    let at = kept["releases"]["dekopon"]["pending"]["at"]
+        .as_u64()
+        .unwrap();
+    kept["releases"]["dekopon"]["pending"]["at"] = json!(at - ago);
     fs::write(&path, kept.to_string()).unwrap();
 }
 
@@ -1431,8 +1437,12 @@ fn a_newer_preview_of_the_same_source_does_not_end_a_publish_the_loop_sent() {
 
 /// What `release.json` keeps.
 fn kept(rig: &Rig) -> Value {
-    let text = fs::read_to_string(rig.path("state/cm/demo/release.json")).unwrap();
-    serde_json::from_str(&text).unwrap()
+    journal(rig, "release")["dekopon"].take()
+}
+
+fn journal(rig: &Rig, file: &str) -> Value {
+    let text = fs::read_to_string(rig.path(&format!("state/cm/demo/{file}.json"))).unwrap();
+    serde_json::from_str::<Value>(&text).unwrap()["releases"].take()
 }
 
 #[test]
@@ -1570,7 +1580,7 @@ fn major_from_1_0(refusals: usize) -> (Rig, Forge, String, PathBuf, StandIn) {
     (rig, forge, head, owner_cards, api)
 }
 
-const OWNER_CARD: &str = "release-after-1.4.0-is-major";
+const OWNER_CARD: &str = "release-dekopon-after-1.4.0-is-major";
 
 #[test]
 fn a_major_floor_from_1_0_cuts_nothing_and_files_one_owner_card() {
@@ -1680,6 +1690,224 @@ fn a_refused_floor_download_is_read_again_not_taken_as_missing() {
     fs::remove_file(&refused).unwrap();
     passes(&rig, &api, 1);
     assert_eq!(writes(&rig), vec![dispatch_of(&head, "0.122.1")]);
+}
+
+const OTHER: &str = "example-org/other";
+
+fn pair(rig: &Rig, second: &str, cards: Option<&Path>) {
+    let first = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let (base, _) = first.split_once("[release.dekopon]").unwrap();
+    let owner = cards
+        .map(|p| format!("owner_cards = {p:?}"))
+        .unwrap_or_default();
+    rig.settings(&format!(
+        r#"{base}
+[release.cm]
+repository = "{REPO}"
+workflow = "release.yml"
+tag_prefix = "cm-"
+every = 6
+card_prefix = "card/"
+jobs = ["build"]
+{owner}
+
+[release.cm-ci]
+repository = "{second}"
+workflow = "ci.yml"
+tag_prefix = "cm-ci-"
+floor = "ci-floor"
+every = 5
+card_prefix = "card/"
+jobs = ["build"]
+{owner}
+"#
+    ));
+}
+
+fn pair_tags(forge: &Forge, second: &str, version: &str, ci_version: &str, ci_tag: &str) {
+    // The forge's prefix search for cm- also returns cm-ci-.
+    forge.tags(
+        "cm-",
+        &[
+            (&format!("cm-{version}"), &sha(10)),
+            (&format!("cm-ci-{ci_version}"), ci_tag),
+        ],
+    );
+    forge.answer(&format!("repos/{second}/git/matching-refs/tags/cm-ci-"),
+        json!([[{"ref":format!("refs/tags/cm-ci-{ci_version}"),"object":{"sha":ci_tag,"type":"commit"}}]]));
+    forge.answer(
+        &format!(
+            "repos/{second}/actions/workflows/ci.yml/runs?event=workflow_dispatch&per_page=50"
+        ),
+        json!({"workflow_runs":[]}),
+    );
+}
+
+fn ci_floor(forge: &Forge, second: &str, head: &str, bump: &str) {
+    forge.answer(
+        &format!("repos/{second}/actions/runs?head_sha={head}&per_page=100"),
+        json!({"workflow_runs":[run(900, "CI", Some("success"), 1)]}),
+    );
+    fs::write(
+        forge.0.join("ci-floor-900.json"),
+        json!({"bump": bump}).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn independent_counts_and_floors_in_one_or_two_repositories() {
+    for second in [REPO, OTHER] {
+        let (rig, forge, head) = counted(6, &SIX);
+        pair(&rig, second, None);
+        pair_tags(&forge, second, "0.1.2", "0.4.2", &sha(102));
+        forge.ci(&head, &[run(900, "CI", Some("success"), 1)]);
+        forge.floor(900, "patch");
+        ci_floor(&forge, second, &head, "minor");
+        let api = serve(&rig, vec![]);
+        let log = passes(&rig, &api, 1);
+        has_line(&log, "4 of 5 card merges since cm-ci-0.4.2");
+        let first = format!(
+            "workflow run release.yml -R {REPO} --ref main -f sha={head} -f version=0.1.3 -f publish_commit="
+        );
+        assert_eq!(writes(&rig).as_slice(), std::slice::from_ref(&first));
+        let flight = journal(&rig, "release")["cm"].clone();
+
+        let next = sha(107);
+        let mut nodes = line(&[(next.clone(), "card/demo/g")], &head);
+        nodes.extend(line(&merges(100, &SIX), &sha(10)));
+        forge.history("", &sha(9), nodes, None);
+        ci_floor(&forge, second, &next, "minor");
+        let log = passes(&rig, &api, 2);
+        has_line(&log, "ci-floor of CI run 900 says minor");
+        assert_eq!(
+            writes(&rig),
+            [
+                first,
+                format!(
+                    "workflow run ci.yml -R {second} --ref main -f sha={next} -f version=0.5.0 -f publish_commit="
+                )
+            ]
+        );
+        let state = journal(&rig, "release");
+        assert_eq!(state["cm"], flight);
+        assert_eq!(state["cm-ci"]["flight"]["version"], "0.5.0");
+        assert_eq!(state["cm-ci"]["flight"]["basis"]["bump"], "minor");
+    }
+}
+
+#[test]
+fn equal_major_versions_file_distinct_cards_in_one_or_two_repositories() {
+    for second in [REPO, OTHER] {
+        let (rig, forge, head, cards, api) = major_from_1_0(0);
+        pair(&rig, second, Some(&cards));
+        pair_tags(&forge, second, "1.4.0", "1.4.0", &sha(10));
+        ci_floor(&forge, second, &head, "major");
+        passes(&rig, &api, 2);
+        let state = journal(&rig, "release");
+        for name in ["cm", "cm-ci"] {
+            let id = format!("release-{name}-after-1.4.0-is-major");
+            assert_eq!(state[name]["held"]["card"], id);
+            assert_eq!(
+                requests(&api, &format!("/v1/epochs/demo/cards/{id}")).len(),
+                1
+            );
+        }
+        assert!(writes(&rig).is_empty());
+    }
+}
+
+#[test]
+fn chartless_cut_sends_and_checks_only_the_core_tag_and_never_deploys() {
+    let (rig, forge, head) = counted(6, &SIX);
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replace("chart_tag_prefix = \"chart-\"", ""));
+    let commit = sha(30);
+    let preview = forge.after();
+    preview.runs(&[preview_run(801, &head, Some("success"))]);
+    fs::write(
+        preview.0.join("preview.json"),
+        json!({"version":"0.123.0", "source":head, "commit":commit}).to_string(),
+    )
+    .unwrap();
+    let published = preview.after();
+    published.runs(&[
+        preview_run(801, &head, Some("success")),
+        publish_run(802, &head, Some("success")),
+    ]);
+    published.tags("v", &[("v0.123.0", &commit)]);
+    published.tag_runs("v0.123.0", &[run(900, "build", Some("success"), 1)]);
+    published.jobs(
+        900,
+        &[
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    published.history(
+        "",
+        &head,
+        line(&[(head.clone(), "card/demo/a")], &sha(105)),
+        None,
+    );
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 4);
+    has_line(&log, &format!("released v0.123.0 from {head}"));
+    let dispatch = format!(
+        "workflow run release.yml -R {REPO} --ref main -f sha={head} -f version=0.123.0 -f publish_commit="
+    );
+    assert_eq!(
+        writes(&rig),
+        [dispatch.clone(), format!("{dispatch}{commit}")]
+    );
+    assert_eq!(kept(&rig)["ended"][0]["tags"], json!(["v0.123.0"]));
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert!(
+        !calls.contains("chart") && !calls.contains("/releases/tags/"),
+        "{calls}"
+    );
+    assert!(!rig.path("state/cm/demo/deploy.json").exists());
+}
+
+fn boot_error(rig: &Rig, api: &StandIn) -> String {
+    let before = api.requests().len();
+    let out = rig.run(api, "1").output();
+    assert!(!out.status.success());
+    assert_eq!(before, api.requests().len());
+    text(&out).1
+}
+
+#[test]
+fn boot_refuses_bare_release_bad_names_and_all_shared_selectors() {
+    let (rig, _, _) = counted(6, &SIX);
+    let api = serve(&rig, vec![]);
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replace("[release.dekopon]", "[release]"));
+    let why = boot_error(&rig, &api);
+    assert!(
+        why.contains("[release]") && why.contains("[release.<name>]"),
+        "{why}"
+    );
+    for name in ["Bad", "a_b", "a.b", ""] {
+        rig.settings(&text.replace("[release.dekopon]", &format!("[release.'{name}']")));
+        let why = boot_error(&rig, &api);
+        assert!(why.contains("invalid release name"), "{why}");
+    }
+    let (_, rest) = text.split_once("[release.dekopon]").unwrap();
+    rig.settings(&format!(
+        "{text}\n[release.another-2]{}",
+        rest.replace(REPO, &REPO.to_ascii_uppercase())
+    ));
+    let why = boot_error(&rig, &api);
+    for field in ["workflow", "tag_prefix", "chart_tag_prefix", "floor"] {
+        assert!(
+            why.contains(&format!(
+                "[release.another-2] and [release.dekopon] share {field}"
+            )),
+            "{why}"
+        );
+    }
+    assert!(writes(&rig).is_empty());
 }
 
 #[path = "deploy.rs"]

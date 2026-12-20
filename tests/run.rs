@@ -1162,15 +1162,31 @@ fn a_required_check_that_timed_out_is_run_again_once() {
     assert!(noted.is_some() && log.contains(&RERUN.to_owned()));
 }
 
+fn ship_with_summary(w: &World, notes: &[String], calls: &[(&str, Vec<Value>)]) -> Shipped {
+    let path = w.path("settings.toml");
+    std::fs::write(
+        &path,
+        "[lanes.ship.repositories.'O/R']\nsummary = 'CI result'\n",
+    )
+    .unwrap();
+    ship_args(
+        w,
+        notes,
+        calls,
+        |_| {},
+        &["--settings", path.to_str().unwrap()],
+    )
+}
+
 fn failed_summary(job: u32) -> Value {
-    named_check("quality (stable)", "FAILURE", "fail", job)
+    named_check("CI result", "FAILURE", "fail", job)
 }
 
 fn summary_jobs(job: u32, macos: &str, other: Option<&str>) -> Value {
     ok(json!([
         {"jobs": [
             {"id": 7, "name": "macOS", "conclusion": macos, "steps": []},
-            {"id": job, "name": "quality (stable)", "conclusion": "failure", "steps": [
+            {"id": job, "name": "CI result", "conclusion": "failure", "steps": [
                 {"conclusion": "success"}, {"conclusion": "failure"}, {"conclusion": "success"}
             ]}
         ]},
@@ -1188,7 +1204,7 @@ fn a_failed_summary_is_rerun_and_ships(macos: &str) {
     c[1].1 = vec![
         failed_summary(9),
         failed_summary(9),
-        named_check("quality (stable)", "SUCCESS", "pass", 10),
+        named_check("CI result", "SUCCESS", "pass", 10),
     ];
     c.push((
         JOBS.to_owned(),
@@ -1196,12 +1212,12 @@ fn a_failed_summary_is_rerun_and_ships(macos: &str) {
     ));
     c.push((RUN.to_owned(), vec![run_is("completed")]));
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
-    let s = ship(&w, &[], &calls(&c));
+    let s = ship_with_summary(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(w.count(JOBS), 1);
     assert_eq!(w.count(RERUN), 1);
     let job = format!("job macOS ({macos})");
-    let summary = told("quality (stable)", "FAILURE", &job, 9);
+    let summary = told("CI result", "FAILURE", &job, 9);
     assert_eq!(
         s.notes[..2],
         [
@@ -1244,12 +1260,12 @@ fn a_failed_summary_with_a_failure_and_a_cancellation_is_rerun_once_then_a_fix()
         (RUN, vec![run_is("completed")]),
         (RERUN, vec![ok(json!({}))]),
     ];
-    let s = ship(&w, &[], &c);
-    s.fixed("the required check quality (stable)");
+    let s = ship_with_summary(&w, &[], &c);
+    s.fixed("the required check CI result");
     assert_eq!(w.count(JOBS), 3);
     assert_eq!(w.count(RERUN), 1);
     let summary = told(
-        "quality (stable)",
+        "CI result",
         "FAILURE",
         "jobs macOS (cancelled), test (failure)",
         9,
@@ -1259,7 +1275,7 @@ fn a_failed_summary_with_a_failure_and_a_cancellation_is_rerun_once_then_a_fix()
         [
             retry(&w.r, "9", std::slice::from_ref(&summary)),
             format!(
-                "rerun for {0} did not pass: the required check quality (stable) on {0} failed; {summary}",
+                "rerun for {0} did not pass: the required check CI result on {0} failed; {summary}",
                 w.r
             ),
         ]
@@ -1275,7 +1291,7 @@ fn a_failed_summary_of_another_timeout_after_restart_is_an_ask() {
         (CHECKS, vec![failed_summary(10)]),
         (JOBS, vec![summary_jobs(10, "timed_out", Some("success"))]),
     ];
-    let s = ship(&w, &notes, &c);
+    let s = ship_with_summary(&w, &notes, &c);
     s.asked("timed out or was cancelled");
     assert_eq!(w.count(RERUN), 0);
 }
@@ -1288,7 +1304,7 @@ fn a_failed_summary_with_no_cancellation_behind_it_is_rerun_too() {
     c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 2));
     c[1].1 = vec![
         failed_summary(9),
-        named_check("quality (stable)", "SUCCESS", "pass", 10),
+        named_check("CI result", "SUCCESS", "pass", 10),
     ];
     c.push((
         JOBS.to_owned(),
@@ -1299,16 +1315,11 @@ fn a_failed_summary_with_no_cancellation_behind_it_is_rerun_too() {
     ));
     c.push((RUN.to_owned(), vec![run_is("completed")]));
     c.push((RERUN.to_owned(), vec![ok(json!({}))]));
-    let s = ship(&w, &[], &calls(&c));
+    let s = ship_with_summary(&w, &[], &calls(&c));
     s.accepted(&w.merge);
     assert_eq!(w.count(JOBS), 2);
     assert_eq!(w.count(RERUN), 1);
-    let summary = told(
-        "quality (stable)",
-        "FAILURE",
-        "job quality (stable) (failure)",
-        9,
-    );
+    let summary = told("CI result", "FAILURE", "job CI result (failure)", 9);
     assert_eq!(s.notes[0], retry(&w.r, "9", &[summary]));
 }
 
@@ -2048,7 +2059,7 @@ fn checks_still_running_when_time_runs_out_end_in_an_ask() {
     assert_eq!(w.count(&enqueue(&w.r)), 0);
 }
 
-const REQUIRED: [&str; 5] = ["build", "lint", "test", "package", "quality (stable)"];
+const REQUIRED: [&str; 5] = ["build", "lint", "test", "package", "CI result"];
 
 fn protected(head: &str) -> Value {
     set(
@@ -2113,7 +2124,7 @@ fn a_missing_required_check_is_named_when_time_runs_out() {
     c[1].1 = vec![quality(None)];
     let s = ship(&w, &[], &calls(&c));
     s.asked("two hours ran out");
-    s.asked("quality (stable)");
+    s.asked("CI result");
     assert!(w.count(CHECKS) > 1);
     assert!(writes(&w).is_empty());
 }

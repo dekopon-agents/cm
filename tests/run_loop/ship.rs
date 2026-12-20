@@ -122,6 +122,8 @@ fn ship_repositories(cards: &'static [&str], capacity: u32) {
         }
         commits.insert(name, (head, merge));
     }
+    // No direct repositories. The queued worker still needs its summary.
+    settings.push_str("\n[lanes.ship.repositories.'O/one']\nsummary = 'CI result'\n");
     rig.settings(&settings);
     tool(
         &rig.path("bin"),
@@ -135,6 +137,15 @@ case "$*" in
       else cat "$HOME/$name-merged"; fi
     else cat "$HOME/$name-open"; fi ;;
   "api repos/"*"/rules/branches/main --paginate --slurp") echo '[[]]' ;;
+  "pr checks 7 -R o/one "*)
+    if test -e "$HOME/inspected"; then
+      echo '[{"name":"CI result","state":"SUCCESS","bucket":"pass","link":""}]'
+    else
+      echo '[{"name":"CI result","state":"FAILURE","bucket":"fail","link":"/actions/runs/123/job/9"}]'
+    fi ;;
+  "api repos/o/one/actions/runs/123/jobs --paginate --slurp")
+    touch "$HOME/inspected"
+    echo '[{"jobs":[{"id":9,"name":"CI result","conclusion":"failure"},{"id":10,"name":"build","conclusion":"cancelled"},{"id":11,"name":"test","conclusion":null}]}]' ;;
   "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
   *"statuses/"*) echo '{}' ;;
   *"mutation Enqueue"*)
@@ -226,6 +237,7 @@ esac
         claims.sort_by_key(Value::to_string);
     }
     assert_eq!(claims, cards, "{stderr}");
+    assert!(rig.path("home/inspected").exists(), "{stderr}");
     assert_eq!(requests(&api, "/release").len(), releases);
     for (name, (head, merge)) in expected {
         let git_dir = fs::read_to_string(rig.path(&format!("home/{name}-git-dir"))).unwrap();
