@@ -24,6 +24,38 @@ the epoch recorded with the claim when `--epoch` is omitted.
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
 `main` merges through a merge queue.
 
+## Check a draft's promises offline
+
+`cm card promises` checks a writer's JSON declaration against a local draft. It prints the
+checked declaration as JSON, preserving promise order and wording. It needs no configuration,
+token, Git checkout or model. It writes neither file and registers nothing. Preflight and
+card creation do not require a declaration.
+
+Try this pair in an empty directory. The digest includes the final newline.
+
+```sh
+printf 'Print the total in cents.\n' > draft.md
+cat > promises.json <<'EOF'
+{
+  "version": 1,
+  "card_sha256": "51dcbc30b805843d496fb042f99a832fb11377f23ee15d575d7d6f77770606c8",
+  "ambition": "Show the exact amount due.",
+  "source": "unknown",
+  "promises": [
+    {"id": "sum", "statement": "Add the items.", "verification": "2 and 3 give 5."},
+    {"id": "unit", "statement": "Report cents.", "verification": "unknown"}
+  ]
+}
+EOF
+cm card promises --file draft.md --declaration promises.json
+```
+
+Version 1 requires exactly the fields shown and at least one promise. Use nonblank strings
+and distinct ids. Write `"unknown"` for a gap in ambition, source or verification. Each
+statement must say what is promised. cm checks the structure and the lowercase SHA-256 of
+the exact draft bytes. It does not judge the claims. After an edit, review the promises
+and update the digest. On failure, cm names the problem on stderr and exits nonzero.
+
 ## Manual work
 
 `cm work --lane <name>` starts a launch with the lane's work token and claims its head. Use a
