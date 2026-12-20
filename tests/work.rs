@@ -968,6 +968,27 @@ fn a_bug_cards_result_is_posted() {
 }
 
 #[test]
+fn a_replace_without_a_front_child_gives_the_claim_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "triage", FILES);
+    token(&tokens, "demo", "read", None);
+    let api = api(reply("bug", "claim-1", &base, FAR), |req, _| {
+        no_history(req)
+    });
+    let script = r#"printf '{"result":"replace"}' > .cm/result.json"#;
+    let out = run((&api.url, &tokens), &work, "triage", &[], script, &[], None);
+    assert!(!out.status.success(), "{:?}", text(&out));
+    let writes = api.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[1].path, "/v1/epochs/demo/claims/claim-1/release");
+    let release = writes[1].json();
+    assert_ne!(release["setup"], true);
+    let reason = release["reason"].as_str().unwrap();
+    assert!(reason.contains("cm child --front"), "{reason}");
+    assert!(text(&out).1.contains(reason), "{:?}", text(&out));
+}
+
+#[test]
 fn a_bug_cards_resume_is_posted_after_exit_one() {
     let dir = tempfile::tempdir().unwrap();
     let (work, tokens, base) = scene(dir.path(), "triage", FILES);

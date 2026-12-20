@@ -17,6 +17,7 @@ const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const CARD: &str = "question";
 const BUG: &str = "subject~bug~1";
 const GET: &str = "/v1/epochs/demo/cards/";
+const EVENTS: &str = "/v1/epochs/demo/events";
 const START: &str = "/v1/epochs/demo/lanes/owner/starts";
 const CLAIM: &str = "/v1/epochs/demo/lanes/owner/claims";
 const NOTE: &str = "/v1/epochs/demo/claims/claim-1/notes";
@@ -112,10 +113,26 @@ fn written(path: &str, card: &str) -> (u16, String) {
     ok(json!({"repeated": false, "receipt": receipt, "opened": []}))
 }
 
+fn child(seq: u64, parent: &str, front: bool, commit: &str) -> Value {
+    let card = format!("child-{seq}");
+    json!({
+        "seq":seq, "at":42, "actor":"t", "verb":"create", "opened":[],
+        "receipt":{"kind":"created","card":card},
+        "event":{"verb":"create", "lane":"build",
+            "parent":{"card":parent,"generation":1,"front":front},
+            "file":{"reference":format!("cmrn:demo:card/{card}@{commit}"),"hash":"00"}}
+    })
+}
+
+fn events(entries: Vec<Value>) -> (u16, String) {
+    ok(json!({"lineage":"l-1","page":"all","entries":entries}))
+}
+
 fn standard(req: &Request, view: &Value) -> (u16, String) {
     let card = view["line"]["card"].as_str().unwrap();
     match req.path.as_str() {
         path if path.starts_with(GET) => ok(view.clone()),
+        EVENTS => events(vec![child(1, BUG, true, COMMIT)]),
         START => ok(json!({"lane": "owner", "launch": req.json()["launch"]})),
         CLAIM => claimed(card, view["detail"]["role"]["kind"].as_str().unwrap()),
         path @ (NOTE | RESULT | RELEASE) => written(path, card),
@@ -123,15 +140,15 @@ fn standard(req: &Request, view: &Value) -> (u16, String) {
     }
 }
 
-/// Every test checks the full conversation, including the exact token and HTTP method.
-fn conversation(api: &StandIn, tokens: &Path, card: &str, writes: &[&str]) -> Vec<Request> {
+/// Check the full conversation, then return the initial card read and the writes.
+fn conversation(api: &StandIn, tokens: &Path, card: &str, steps: &[&str]) -> Vec<Request> {
     let requests = api.requests();
     let paths: Vec<_> = requests.iter().map(|req| req.path.as_str()).collect();
-    assert_eq!(requests.len(), writes.len() + 1, "{paths:?}");
+    assert_eq!(requests.len(), steps.len() + 1, "{paths:?}");
     let read = format!("{GET}{card}");
-    let expected = std::iter::once(read.as_str()).chain(writes.iter().copied());
+    let expected = std::iter::once(read.as_str()).chain(steps.iter().copied());
     for (req, path) in requests.iter().zip(expected) {
-        let (method, name) = if path == read {
+        let (method, name) = if path == read || path == EVENTS {
             ("GET", "read")
         } else {
             ("POST", "owner")
@@ -145,6 +162,9 @@ fn conversation(api: &StandIn, tokens: &Path, card: &str, writes: &[&str]) -> Ve
         );
     }
     requests
+        .into_iter()
+        .filter(|req| req.path != EVENTS)
+        .collect()
 }
 
 fn new_claim(requests: &[Request], card: &str, out: &Output) {
@@ -182,7 +202,11 @@ fn answers_a_bug_with_either_word() {
         assert_eq!(attribute(report, "cm.result")["stringValue"], word);
         assert_eq!(attribute(report, "cm.commit")["stringValue"], COMMIT);
         assert!(out.status.success(), "{:?}", text(&out));
-        let sent = conversation(&api, tokens.path(), BUG, &[START, CLAIM, RESULT]);
+        let steps = match word {
+            "replace" => &[EVENTS, START, CLAIM, RESULT][..],
+            _ => &[START, CLAIM, RESULT],
+        };
+        let sent = conversation(&api, tokens.path(), BUG, steps);
         new_claim(&sent, BUG, &out);
         assert!(sent[0].header("traceparent").is_some());
         for (request, name) in sent[1..]
@@ -197,6 +221,129 @@ fn answers_a_bug_with_either_word() {
                 "kind": "result", "result": word, "revision": revision(), "adopts": []
             })
         );
+    }
+}
+
+#[test]
+fn answer_refuses_a_different_replace_commit_before_starting() {
+    let tokens = tokens();
+    let api = StandIn::start(|req, _| standard(req, &view(BUG, "bug")));
+    let out = command(&api, tokens.path())
+        .args([
+            "--card",
+            BUG,
+            "replace",
+            "--commit",
+            &"a".repeat(40),
+            "--summary",
+            "Answer",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains(COMMIT), "{:?}", text(&out));
+    conversation(&api, tokens.path(), BUG, &[EVENTS]);
+}
+
+fn held_bug(entries: Vec<Value>) -> StandIn {
+    let mut seen = working(view(BUG, "bug"), "launch-1", Some(BUG));
+    seen["detail"]["generation"] = json!(2);
+    seen["detail"]["standing"]["generation"] = json!(2);
+    StandIn::start(move |req, _| {
+        if common::board_read(req) {
+            let mut board: Value = serde_json::from_str(&common::empty_board()).unwrap();
+            board["cards"] = json!([seen["line"]]);
+            return ok(board);
+        }
+        if req.path == CLAIM {
+            return ok(
+                json!({"kind":"claimed","repeated":false,"claim":"claim-1","card":BUG,
+                "card_kind":"bug","generation":2,"pins":[],"packet":"bug\n"}),
+            );
+        }
+        if req.path == EVENTS {
+            return events(entries.clone());
+        }
+        standard(req, &seen)
+    })
+}
+
+#[test]
+fn bug_result_uses_the_newest_front_child_across_generations() {
+    let tokens = tokens();
+    let dir = tempfile::tempdir().unwrap();
+    let work = common::repository(dir.path(), &[("source", "subject\n")]);
+    let other = common::sh(&work, &["rev-parse", "HEAD"]);
+    let old = "b".repeat(40);
+    let api = held_bug(vec![
+        child(1, BUG, true, &old),
+        child(2, "SUBJECT~bug~1", true, COMMIT),
+        child(3, BUG, false, &old),
+        child(4, "other~bug~1", true, &old),
+    ]);
+    let tree = ["--worktree", work.to_str().unwrap(), "--launch", "launch-1"];
+    let run = |args: &[&str], holder: &[&str]| {
+        common::cm(
+            &api.url,
+            tokens.path(),
+            &[&["--epoch", "demo"][..], args, holder].concat(),
+        )
+    };
+    let out = run(&["claim", "--lane", "owner", "--card", BUG], &tree);
+    assert!(out.status.success(), "{:?}", text(&out));
+    common::sh(&work, &["remote", "remove", "origin"]);
+    for holder in [tree, ["--lane", "owner", "--claim", "claim-1"]] {
+        let before = api.writes().len();
+        let out = run(&["bug-result", "replace", "--commit", &other], &holder);
+        assert!(!out.status.success(), "{:?}", text(&out));
+        assert!(text(&out).1.contains(COMMIT), "{:?}", text(&out));
+        assert_eq!(api.writes().len(), before);
+        let out = run(&["bug-result", "replace"], &holder);
+        assert!(out.status.success(), "{:?}", text(&out));
+        let writes = api.writes();
+        assert_eq!(writes.len(), before + 1);
+        assert_eq!(writes[before].path, RESULT);
+        assert_eq!(writes[before].json()["revision"], revision());
+    }
+}
+
+#[test]
+fn replace_requires_a_front_child_with_a_commit_before_any_write() {
+    let tokens = tokens();
+    for (entries, reason) in [
+        (vec![child(1, BUG, false, COMMIT)], "cm child --front"),
+        (
+            vec![child(1, BUG, true, COMMIT), child(2, BUG, true, "bad")],
+            "bad",
+        ),
+    ] {
+        let held = held_bug(entries.clone());
+        let out = common::cm(
+            &held.url,
+            tokens.path(),
+            &[
+                "--epoch",
+                "demo",
+                "bug-result",
+                "replace",
+                "--lane",
+                "owner",
+                "--claim",
+                "claim-1",
+            ],
+        );
+        assert!(!out.status.success(), "{:?}", text(&out));
+        assert!(text(&out).1.contains(reason), "{:?}", text(&out));
+        assert!(held.writes().is_empty());
+
+        let api = StandIn::start(move |req, _| match req.path.as_str() {
+            EVENTS => events(entries.clone()),
+            _ => standard(req, &view(BUG, "bug")),
+        });
+        let out = answer(&api, tokens.path(), BUG, "replace", &[]);
+        assert!(!out.status.success(), "{:?}", text(&out));
+        assert!(text(&out).1.contains(reason), "{:?}", text(&out));
+        conversation(&api, tokens.path(), BUG, &[EVENTS]);
     }
 }
 
@@ -450,13 +597,13 @@ fn releases_with_the_refusal_and_reports_written_steps() {
         (
             NOTE,
             "notes are unavailable for this card",
-            &[START, CLAIM, NOTE, RELEASE][..],
+            &[EVENTS, START, CLAIM, NOTE, RELEASE][..],
             false,
         ),
         (
             RESULT,
             "replace requires a child in front",
-            &[START, CLAIM, NOTE, RESULT, RELEASE],
+            &[EVENTS, START, CLAIM, NOTE, RESULT, RELEASE],
             true,
         ),
     ] {

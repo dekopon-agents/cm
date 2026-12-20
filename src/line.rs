@@ -1107,10 +1107,51 @@ async fn create(new: &New<'_>, epoch: &Id, card: &str, file: types::FileBody) ->
     Ok(())
 }
 
+/// The last child put in front under this bug, across all its claims. Read the create
+/// event so a later re-pin or a change in the child's standing cannot change the answer.
+pub(crate) async fn front_commit(epoch: &Id, bug: &str) -> Result<Oid, Error> {
+    let events = call!(
+        with(epoch, "read")?,
+        list_events,
+        epoch.as_str(),
+        None,
+        None
+    )?;
+    let file = events
+        .entries
+        .iter()
+        .rev()
+        .find_map(|row| {
+            let EventView::CreateView(created) = row.event.as_ref()? else {
+                return None;
+            };
+            let parent = created.parent.as_ref()?;
+            (parent.front && same(&parent.card, bug)).then_some(&created.file)
+        })
+        .ok_or_else(|| {
+            Error::Input(format!(
+                "replace needs a child registered with cm child --front under {bug}"
+            ))
+        })?;
+    let (_, commit) = file
+        .reference
+        .rsplit_once('@')
+        .ok_or_else(|| Error::BadReply {
+            operation: "list_events",
+            why: format!("the file pin {} names no commit", file.reference),
+        })?;
+    Oid::parse(commit).map_err(|why| Error::BadReply {
+        operation: "list_events",
+        why: format!(
+            "the file pin {} has an invalid commit: {why}",
+            file.reference
+        ),
+    })
+}
+
 /// The card a bare claim on `lane` holds, when it is a working bug card: found on the board
 /// by its open claim. `None` when no working bug card on the lane holds it. A working bug
-/// card on the lane whose view gives no claim id could be the one: the child is refused, so
-/// it can't join or miss a line unseen.
+/// card on the lane whose view gives no claim id could be the one, so stop in that case.
 pub async fn claimed_bug(epoch: &Id, lane: &Id, claim: &str) -> Result<Option<String>, Error> {
     let client = with(epoch, "read")?;
     let board = call!(client, get_board, epoch.as_str(), None)?;
@@ -1132,7 +1173,7 @@ pub async fn claimed_bug(epoch: &Id, lane: &Id, claim: &str) -> Result<Option<St
     match unnamed.is_empty() {
         true => Ok(None),
         false => Err(Error::Input(format!(
-            "the API gives no claim id for the working bug card {} on {lane}, so cm can't tell whether claim {claim} is written under it and joins its subject's card line: nothing was registered",
+            "the API gives no claim id for the working bug card {} on {lane}, so cm can't tell whether claim {claim} holds it",
             unnamed.join(", ")
         ))),
     }
