@@ -171,6 +171,8 @@ pub enum Error {
     InProgress(crate::plan::InProgress),
     /// A why that did not pass cm's checks, every problem named; nothing was sent.
     Why(Vec<crate::adjudicate::why::Problem>),
+    /// Problems in a writer's local promise declaration.
+    Promises(Vec<crate::promises::Problem>),
     /// A card a built packet reads that the API did not serve: the packet is not built.
     PacketCard {
         card: String,
@@ -238,6 +240,7 @@ impl Error {
             | Self::LineStopped(_)
             | Self::InProgress(_)
             | Self::Why(_)
+            | Self::Promises(_)
             | Self::PacketCard { .. }
             | Self::AnswerRelease { .. } => false,
         }
@@ -453,6 +456,13 @@ impl fmt::Display for Error {
                 f.write_str("the why was not sent: ")?;
                 let named: Vec<String> = problems.iter().map(ToString::to_string).collect();
                 f.write_str(&named.join("; "))
+            }
+            Self::Promises(problems) => {
+                f.write_str("invalid promise declaration")?;
+                for problem in problems {
+                    write!(f, "\n  {problem}")?;
+                }
+                Ok(())
             }
             Self::PacketCard { card, why } => {
                 write!(f, "the packet's card {card} was not read: {why}")

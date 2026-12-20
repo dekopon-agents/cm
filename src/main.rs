@@ -23,6 +23,7 @@ mod id;
 mod lanes;
 mod line;
 mod plan;
+mod promises;
 mod run;
 mod setup;
 mod spawn;
@@ -385,6 +386,15 @@ enum IdeaCommand {
 
 #[derive(Subcommand)]
 enum CardCommand {
+    /// Check a promise declaration against the exact draft bytes offline and print it as JSON.
+    Promises {
+        /// The local card draft.
+        #[arg(long, value_name = "CARD")]
+        file: PathBuf,
+        /// The writer's version 1 JSON declaration.
+        #[arg(long, value_name = "FILE")]
+        declaration: PathBuf,
+    },
     /// Run preflight on a draft from disk without registering it (plan).
     ///
     /// The API compiles a packet for the destination lane. cm runs the preflight judge in a
@@ -706,6 +716,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Epoch(EpochCommand::Prune) => plan::prune(&ctx).await,
         Command::Idea(IdeaCommand::Register { idea, file, at }) => {
             plan::register_idea(&ctx, stem(&file, idea)?, &file, &at).await
+        }
+        Command::Card(CardCommand::Promises { file, declaration }) => {
+            promises::check(&file, &declaration)
         }
         Command::Card(CardCommand::Check(args)) => return args.run(&ctx).await,
         Command::Card(CardCommand::Create {
