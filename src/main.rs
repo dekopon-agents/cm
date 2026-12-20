@@ -385,6 +385,28 @@ enum IdeaCommand {
 
 #[derive(Subcommand)]
 enum CardCommand {
+    /// Run preflight on a draft from disk without registering it (plan).
+    ///
+    /// The API compiles a packet for the destination lane. cm runs the preflight judge in a
+    /// temporary checkout detached at the base, saves the result, removes the checkout
+    /// and sends the verdict with usage and session. It prints the verdict, each finding
+    /// and the line's refusals and limit.
+    ///
+    /// The runner's weekly gauge, push_through and gauge_override apply. For Claude, cm
+    /// looks up the destination's preflight in the configured lane table and uses that
+    /// judge's profile in settings. Without a lane table it uses [lanes.preflight].profile.
+    ///
+    /// If delivery fails, cm prints where to find the result and how to retry the verdict
+    /// without running the judge again. An incomplete run can leave findings there too.
+    ///
+    /// Exit 0 on accept. `cm card create` skips preflight only if this is the card's newest
+    /// check, the bytes and lane are the same, and every recipe revision in the packet is
+    /// still accepted.
+    ///
+    /// Exit 1 on fix. Revise the file and check it again. Exit 2 on blocked, a missing or
+    /// invalid result, check_limit or another failure. At check_limit, stop and leave the
+    /// draft unregistered for batch review. The judge does not run.
+    Check(run::CheckDraft),
     /// Create a card from its file at a commit on origin/main, on a lane (plan, read).
     ///
     /// First, before anything is pushed or registered, it counts the refusals of the card's
@@ -642,7 +664,7 @@ pub fn stem(file: &std::path::Path, given: Option<Id>) -> Result<Id, Error> {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), Error> {
+async fn run(cli: Cli) -> Result<ExitCode, Error> {
     let ctx = Ctx {
         epoch: cli.epoch,
         default_epoch: OnceCell::new(),
@@ -685,6 +707,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Idea(IdeaCommand::Register { idea, file, at }) => {
             plan::register_idea(&ctx, stem(&file, idea)?, &file, &at).await
         }
+        Command::Card(CardCommand::Check(args)) => return args.run(&ctx).await,
         Command::Card(CardCommand::Create {
             card,
             lane,
@@ -791,10 +814,11 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 || format!("cm {version} is now {}", binary.display()),
             )
         }
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
-/// Exit 0 on success; 1 when the command failed or the API refused it.
+/// A draft check distinguishes a fix (1) from a check that could not finish (2).
 fn main() -> ExitCode {
     if let Err(error) = spawn::reset_sigchld() {
         eprintln!("cm: could not reset SIGCHLD: {error}");
@@ -814,6 +838,7 @@ async fn run_main() -> ExitCode {
 }
 
 async fn execute(cli: Cli) -> ExitCode {
+    let checking = matches!(cli.command, Command::Card(CardCommand::Check(_)));
     let result = if matches!(
         cli.command,
         Command::Run(_)
@@ -841,14 +866,18 @@ async fn execute(cli: Cli) -> ExitCode {
         run(cli).await
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error @ (Error::Stale(_) | Error::Unsent(_))) => {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
         Err(error) => {
             run::logging::diagnostic!("cm: {error}");
-            ExitCode::FAILURE
+            if checking {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

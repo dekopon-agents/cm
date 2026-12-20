@@ -36,15 +36,13 @@ const LINE: usize = 16 * 1024 * 1024;
 pub struct Run {
     pub status: Ran,
     pub meter: Option<Meter>,
-    /// The last `session_id` it printed, which Claude puts on every message.
+    /// Claude's `session_id` or the thread id from Codex's `thread.started`.
     pub session_id: Option<String>,
     last_line: Vec<u8>,
 }
 
 impl Run {
-    /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
-    /// leave the event stream incomplete. Keep the original line for the operator.
-    pub fn codex_refusal(&self) -> Option<&str> {
+    pub(crate) fn turn_failure(&self) -> Option<String> {
         #[derive(Deserialize, Serialize)]
         struct Event {
             #[serde(rename = "type")]
@@ -57,12 +55,15 @@ impl Run {
             message: String,
         }
 
-        if !matches!(self.status, Ran::Exited(status) if status.code().is_some()) {
-            return None;
-        }
         let event: Event = crate::strict::subset(&self.last_line).ok()?;
-        if event.kind != "turn.failed"
-            || !event.error.message.starts_with(
+        (event.kind == "turn.failed").then_some(event.error.message)
+    }
+
+    /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
+    /// leave the event stream incomplete. Keep the original line for the operator.
+    pub fn codex_refusal(&self) -> Option<&str> {
+        if !matches!(self.status, Ran::Exited(status) if status.code().is_some())
+            || !self.turn_failure()?.starts_with(
                 "Invalid prompt: your prompt was flagged as potentially violating our usage policy",
             )
         {
@@ -79,6 +80,8 @@ pub(crate) enum Ends {
     /// A claim's worker, cut with ten minutes of its lease left (never on a person's lane):
     /// Codex writes its last message to `.cm/result.json`, held to `.cm/result.schema.json`.
     WithResult { lease_until: Option<u64> },
+    /// A draft check has no lease and reserves stdout for the verdict.
+    Draft,
     /// A session that ends with a write of its own, cut ten minutes before `until`, in a
     /// folder that is no Git checkout: Codex is given no result file and skips its checkout
     /// check.
@@ -90,7 +93,7 @@ pub(crate) enum Ends {
 /// a person's lane) or on cancellation the group gets TERM and a grace period before KILL.
 /// On normal exit, remaining group members are killed. Returns how it ended and step 6's
 /// usage: the last line it printed with counts from Codex or Claude's JSON output
-/// before the cutoff, or before normal completion on an uncut run. Claude's session is read
+/// before the cutoff, or before normal completion on an uncut run. The session is read
 /// from the same lines.
 pub fn ran(
     dir: &Path,
@@ -118,7 +121,7 @@ pub fn ran(
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
             match ends {
-                Ends::WithResult { .. } => {
+                Ends::WithResult { .. } | Ends::Draft => {
                     if !options_only().any(|arg| {
                         arg.starts_with("-o")
                             || arg == "--output-last-message"
@@ -169,6 +172,7 @@ pub fn ran(
     let lease_until = match ends {
         Ends::WithResult { lease_until } => lease_until,
         Ends::WithWrite { until } => Some(until),
+        Ends::Draft => None,
     };
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let mut session_id = None;
@@ -176,7 +180,7 @@ pub fn ran(
         if let Some(stream) = &mut stream {
             stream.read(line);
         }
-        if let Some(id) = session(line) {
+        if let Some(id) = session(line, ends) {
             session_id = Some(id);
         }
         usage(line)
@@ -184,7 +188,9 @@ pub fn ran(
     let waited = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => cut = true,
         HarnessOutput::Bytes(bytes) => {
-            if let Err(cause) = pass.send(bytes.to_vec()) {
+            if !matches!(ends, Ends::Draft)
+                && let Err(cause) = pass.send(bytes.to_vec())
+            {
                 eprintln!("cm work: passing on the worker's stdout: {cause}");
             }
             if cut {
@@ -274,14 +280,19 @@ fn usage(line: &[u8]) -> Option<Meter> {
 
 /// Read apart from [`usage`], since Claude names the session from its first streamed message
 /// and a stopped run may never print its counts.
-fn session(line: &[u8]) -> Option<String> {
+fn session(line: &[u8], ends: Ends) -> Option<String> {
     #[derive(Deserialize)]
     struct Line {
-        session_id: String,
+        session_id: Option<String>,
+        r#type: Option<String>,
+        thread_id: Option<String>,
     }
 
-    let line = std::str::from_utf8(line).ok()?;
-    Some(whole::<Line>(line).ok()?.session_id)
+    let line = whole::<Line>(std::str::from_utf8(line).ok()?).ok()?;
+    match line.r#type.as_deref() {
+        Some("thread.started") if matches!(ends, Ends::Draft) => line.thread_id,
+        _ => line.session_id,
+    }
 }
 
 /// A line that is one JSON object and nothing else.

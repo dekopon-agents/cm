@@ -2,10 +2,12 @@
 //! confirmed, its local launch. Interrupts are observed only outside that sequence.
 
 mod adjudicate;
+mod check;
 mod cleanup;
 mod reload;
 
 pub(crate) use adjudicate::AdjudicateWorker;
+pub(crate) use check::CheckDraft;
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
@@ -951,6 +953,11 @@ impl Settings {
             .map(Vec::as_slice)
     }
 
+    fn command(&self, harness: &str, model: &str, effort: &str) -> Option<Vec<String>> {
+        self.harness(harness)
+            .map(|args| args.iter().map(|arg| fill(arg, model, effort)).collect())
+    }
+
     fn ceiling(&self, lane: &str) -> Result<NonZeroUsize, Error> {
         let mut problems = self
             .malformed_ceilings
@@ -1446,9 +1453,17 @@ fn account_overrides(settings: Option<&Path>) -> Result<AccountEntries, Error> {
     let Some(path) = settings else {
         return Ok(AccountEntries::default());
     };
-    read_settings(path)?
-        .read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
-        .map_err(|problems| Error::Input(format!("{}: {}", path.display(), problems.join(". "))))
+    read_settings(path)?.overrides(path)
+}
+
+impl Settings {
+    // Without the loop's full lane table, validate the names directly.
+    fn overrides(&self, path: &Path) -> Result<AccountEntries, Error> {
+        self.read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
+            .map_err(|problems| {
+                Error::Input(format!("{}: {}", path.display(), problems.join(". ")))
+            })
+    }
 }
 
 /// A standalone check has no lane table. Only the requested profile needs to exist locally.
@@ -1702,8 +1717,7 @@ pub(crate) fn manual(
         Some((harness, model, effort)) => {
             let command = runner
                 .as_ref()
-                .and_then(|s| s.harness(harness))
-                .map(|args| args.iter().map(|arg| fill(arg, model, effort)).collect())
+                .and_then(|s| s.command(harness, model, effort))
                 .ok_or_else(|| format!("harness {harness} has no command in settings"));
             let name = config.and_then(|lane| lane.profile.as_deref());
             let profile = Account::for_harness(harness, name)
@@ -1820,7 +1834,7 @@ impl<'a> Model<'a> {
         let repositories = config.repositories.as_ref();
         let settings = &config.runner;
         let config = settings.lane(lane);
-        let command = settings.harness(&kit.harness);
+        let command = settings.command(&kit.harness, &kit.model, &kit.effort);
         let origin = origin(config);
         let worktrees = config.and_then(Lane::worktrees);
         let logs = config.and_then(Lane::logs);
@@ -1845,10 +1859,7 @@ impl<'a> Model<'a> {
                     .collect(),
                 logs,
                 profile,
-                command: args
-                    .iter()
-                    .map(|arg| fill(arg, &kit.model, &kit.effort))
-                    .collect(),
+                command: args,
                 runner_kit: serde_json::to_string(&settings.kit(
                     &kit.harness,
                     &kit.model,
