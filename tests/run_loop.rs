@@ -2347,6 +2347,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         (vec![], "--once"),
         (vec!["--loop"], "--every"),
         (vec!["--once", "--reload-from", "work"], "--loop"),
+        (vec!["--once", "--card", "A"], "--loop"),
     ] {
         let out = rig.cmd(&api).arg("run").args(flags).output().unwrap();
         let stderr = text(&out).1;
@@ -2363,6 +2364,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
     for flag in [
         "--loop",
         "--once",
+        "--card <CARD>",
         "--reload-from",
         "--every",
         "--key",
