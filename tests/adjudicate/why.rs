@@ -166,6 +166,7 @@ fn preview_keeps_the_entire_queue_in_json() {
         ],
         None,
         &[
+            "waits on ~pre~1",
             "\n  ~pre~1 on screen: planned, preflight open, 5 claimable ahead\n    - one\n    - two\n    - three\n    ... and 2 more\nlocal plan:",
             "next: wait for the screen worker on a~pre~1",
         ],
@@ -600,6 +601,7 @@ fn merge_reviews_belong_to_the_build_lane() {
     a["line"]["waits_on"] = json!([]);
     pre["line"]["state"] = json!("shipped");
     pre["detail"]["standing"] = json!({"kind":"judged","verdict":"accept"});
+    pre["line"]["waits_on"] = json!([{"card":"later","lane":"review"}]);
     let data = explain(
         vec![a, pre],
         vec![queue("merge", &[("a", Value::Null)])],
@@ -611,6 +613,7 @@ fn merge_reviews_belong_to_the_build_lane() {
             "next: wait for the merge worker on a",
         ],
     );
+    assert_eq!(data["steps"][1]["waits_on"], json!([]));
     assert!(
         !data["local_plan"]["unknown"]
             .as_str()
@@ -794,4 +797,44 @@ fn a_withdrawn_submission_is_read_again_before_following_gates() {
     let data = read_once(&api);
     assert_eq!(api.requests().len(), 5);
     assert_eq!(data["steps"][0]["state"], "working");
+}
+
+#[test]
+fn a_lapsed_claim_ahead_is_not_planned_work() {
+    let mut other = working(true);
+    other["line"]["card"] = json!("other");
+    explain(
+        vec![work("a", "build", &[]), other],
+        vec![queue(
+            "build",
+            &[("other", Value::Null), ("a", Value::Null)],
+        )],
+        None,
+        &["1 claimable ahead", "next: wait for the build worker on a"],
+    );
+}
+
+#[test]
+fn a_pause_beats_a_worker_wait() {
+    explain(
+        vec![
+            work("a", "build", &[("ready", "test"), ("held", "ci")]),
+            work("ready", "test", &[]),
+            work("held", "ci", &[]),
+        ],
+        vec![
+            queue(
+                "build",
+                &[("a", json!({"kind":"waits","cards":["ready","held"]}))],
+            ),
+            queue("test", &[("ready", Value::Null)]),
+            queue("ci", &[("held", json!({"kind":"paused","bugs":["fault"]}))]),
+        ],
+        None,
+        &[
+            "ready on test: planned, claimable",
+            "paused by fault",
+            "next: cm moves --card fault --epoch demo",
+        ],
+    );
 }

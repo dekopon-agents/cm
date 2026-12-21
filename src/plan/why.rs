@@ -94,7 +94,6 @@ enum Role {
 enum Place {
     Held(HoldView),
     Claimable { ahead: Vec<String>, count: usize },
-    Unknown,
 }
 
 #[derive(Serialize)]
@@ -113,9 +112,6 @@ struct Reads<'a> {
 impl Reads<'_> {
     async fn place(&mut self, card: &CardView) -> Result<Option<Place>, Error> {
         let line = &card.line;
-        if matches!(line.state, StateWord::Shipped | StateWord::Cancelled) {
-            return Ok(None);
-        }
         let queue = match self.queues.entry(line.lane.to_ascii_lowercase()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(lane_queue(self.epoch, &line.lane).await?),
@@ -123,28 +119,48 @@ impl Reads<'_> {
         let mut ahead = Vec::new();
         for row in &queue.cards {
             if same(&row.card, &line.card) {
-                return Ok(Some(if row.claimable {
-                    Place::Claimable {
+                return Ok(if row.claimable {
+                    Some(Place::Claimable {
                         count: ahead.len(),
                         ahead,
-                    }
+                    })
                 } else {
-                    row.hold.clone().map_or(Place::Unknown, Place::Held)
-                }));
+                    row.hold.clone().map(Place::Held)
+                });
             }
             if row.claimable {
                 ahead.push(row.card.clone());
             }
         }
         // The card may have left its lane between the two reads.
-        Ok(Some(Place::Unknown))
+        Ok(None)
     }
 
-    async fn children(&mut self, card: &CardView, place: &Place) -> Result<Vec<CardView>, Error> {
-        let mut names: VecDeque<_> = card.line.waits_on.iter().map(|w| w.card.clone()).collect();
-        if let Place::Held(HoldView::WaitsHold(h)) = place {
-            names.extend(h.cards.iter().cloned());
+    fn swaps<'a>(&'a self, steps: &'a [Step]) -> Vec<(&'a Step, &'a str)> {
+        let mut swaps = Vec::new();
+        for step in steps {
+            if !matches!(step.role, Role::Work)
+                || step.state != StateWord::Planned
+                || !matches!(step.queue, Some(Place::Claimable { count: 1.., .. }))
+            {
+                continue;
+            }
+            let queue = &self.queues[&step.lane.to_ascii_lowercase()];
+            for row in queue
+                .cards
+                .iter()
+                .take_while(|r| !same(&r.card, &step.card))
+            {
+                if row.claimable && row.seat.band == BandWord::Work {
+                    swaps.push((step, row.card.as_str()));
+                }
+            }
         }
+        swaps
+    }
+
+    async fn children(&mut self, card: &CardView) -> Result<Vec<CardView>, Error> {
+        let mut names: VecDeque<_> = card.line.waits_on.iter().map(|w| w.card.clone()).collect();
         if let RoleView::WorkView(work) = &card.detail.role {
             names.extend(work.preflight.clone());
         }
@@ -197,7 +213,11 @@ impl Reads<'_> {
                     }
                 }
                 RoleView::PreflightView(_) => {}
-                _ if child.line.state == StateWord::Shipped => continue,
+                _ if child.line.state == StateWord::Shipped
+                    && !card.line.waits_on.iter().any(|w| same(&name, &w.card)) =>
+                {
+                    continue;
+                }
                 _ => {}
             }
             children.push(child);
@@ -314,12 +334,6 @@ async fn snapshot(
     let mut local_plan = None;
     let mut pending = vec![(0, None, view(epoch, card).await?)];
     while let Some((depth, for_card, card)) = pending.pop() {
-        let queue = reads.place(&card).await?;
-        if let Some(place) = &queue
-            && !place.agrees(&card)
-        {
-            return Ok(None);
-        }
         let role = match &card.detail.role {
             RoleView::WorkView(_) => Role::Work,
             RoleView::BugView(b) => Role::Bug { why: b.why },
@@ -333,8 +347,14 @@ async fn snapshot(
                 verdict: verdict(&card),
             },
         };
-        if let Some(place) = &queue {
-            let children = reads.children(&card, place).await?;
+        // A closed gate's line can still list its subject's waits.
+        let mut queue = None;
+        let mut waits_on = Vec::new();
+        if !matches!(card.line.state, StateWord::Shipped | StateWord::Cancelled) {
+            let Some(place) = reads.place(&card).await?.filter(|p| p.agrees(&card)) else {
+                return Ok(None);
+            };
+            let children = reads.children(&card).await?;
             if let StateView::OpenView(open) = &card.detail.standing
                 && !children.iter().any(|child| {
                     matches!(&child.detail.role, RoleView::AfterView(g) if g.stage == open.stage)
@@ -353,8 +373,9 @@ async fn snapshot(
                     .rev()
                     .map(|c| (depth + 1, Some(card.line.card.clone()), c)),
             );
+            queue = Some(place);
+            waits_on = card.line.waits_on.into_iter().map(|w| w.card).collect();
         }
-        let waits_on = card.line.waits_on.into_iter().map(|w| w.card).collect();
         steps.push(Step {
             waits_on,
             depth,
@@ -366,19 +387,54 @@ async fn snapshot(
             queue,
         });
     }
-    let mut report = Report {
+    // A wait may have ended between the two card reads, even on a shared branch.
+    if steps.iter().any(|s| {
+        s.state == StateWord::Shipped
+            && steps
+                .iter()
+                .any(|p| p.waits_on.iter().any(|name| same(name, &s.card)))
+    }) {
+        return Ok(None);
+    }
+    let report = Report {
         steps,
         local_plan,
         demand: None,
         next: None,
     };
+    next(reads, report).await
+}
+
+async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Error> {
+    let epoch = reads.epoch;
     if let Some(decision) = report.steps.iter().find_map(Step::decision) {
         report.next = Some(format!("cm moves --card {decision} --epoch {epoch}"));
-    } else if let Some(card) = reads.passable(&report.steps).await? {
-        report.next = Some(format!(
-            "cm card first --card {card} --dry-run --epoch {epoch}"
-        ));
-    } else if let Some(step) = report
+        return Ok(Some(report));
+    }
+    // Even claimable work can still be working under a lapsed lease. Check
+    // planned state once, only if the queue contains a possible swap.
+    let swaps = reads.swaps(&report.steps);
+    if !swaps.is_empty() {
+        let board = call!(with(epoch, "read")?, get_board, epoch.as_str(), None)?;
+        let planned = |lane: &str, name: &str| {
+            board.cards.iter().any(|c| {
+                c.state == StateWord::Planned && same(&c.lane, lane) && same(&c.card, name)
+            })
+        };
+        for (step, other) in swaps {
+            if !planned(&step.lane, &step.card) {
+                return Ok(None);
+            }
+            if planned(&step.lane, other) {
+                report.next = Some(format!(
+                    "cm card first --card {} --dry-run --epoch {epoch}",
+                    step.card
+                ));
+                return Ok(Some(report));
+            }
+        }
+    }
+    if let Some(step) = report
         .steps
         .iter()
         .find(|s| matches!(s.queue, Some(Place::Claimable { .. })))
@@ -390,13 +446,14 @@ async fn snapshot(
                 format!("the next claim files a cap bug and skips {card}")
             }
             Some(Place::Held(HoldView::CappedHold(_))) => format!("wait for the owner on {card}"),
-            Some(Place::Held(HoldView::FullHold(_))) => {
-                format!("wait for a {lane} worker to free a slot")
-            }
             _ if crate::line::person(lane) => format!("wait for {lane} on {card}"),
-            _ => {
+            other => {
                 report.demand = Some(DemandRead::read().await);
-                format!("wait for the {lane} worker on {card}")
+                if matches!(other, Some(Place::Held(HoldView::FullHold(_)))) {
+                    format!("wait for a {lane} worker to free a slot")
+                } else {
+                    format!("wait for the {lane} worker on {card}")
+                }
             }
         });
     }
@@ -410,59 +467,25 @@ impl Place {
         let leased = matches!(standing, StateView::ClaimView(c)
             if !c.cut && c.lease_until.is_none_or(|end| end > crate::tokens::now()));
         let submitted = matches!(standing, StateView::OpenView(_));
-        !matches!(self, Self::Unknown)
-            && leased == matches!(self, Self::Held(HoldView::LeasedHold(_)))
+        let waits = &card.line.waits_on;
+        leased == matches!(self, Self::Held(HoldView::LeasedHold(_)))
             && submitted == matches!(self, Self::Held(HoldView::SubmittedHold(_)))
-            && (!matches!(self, Self::Claimable { .. }) || card.line.waits_on.is_empty())
+            && match self {
+                Self::Claimable { .. } => waits.is_empty(),
+                Self::Held(HoldView::WaitsHold(h)) => h
+                    .cards
+                    .iter()
+                    .all(|name| waits.iter().any(|w| same(name, &w.card))),
+                _ => true,
+            }
     }
 }
 
-impl Reads<'_> {
-    // A gate or bug cannot swap with work. Even a claimable work card can
-    // still be working under a lapsed lease. Check planned state in one board read.
-    async fn passable<'a>(&self, steps: &'a [Step]) -> Result<Option<&'a str>, Error> {
-        let mut board = None;
-        for step in steps {
-            let Some(Place::Claimable { ahead, .. }) = &step.queue else {
-                continue;
-            };
-            if !matches!(step.role, Role::Work)
-                || step.state != StateWord::Planned
-                || ahead.is_empty()
-            {
-                continue;
-            }
-            let queue = &self.queues[&step.lane.to_ascii_lowercase()];
-            let mut work = queue
-                .cards
-                .iter()
-                .take_while(|r| !same(&r.card, &step.card))
-                .filter(|r| r.claimable && r.seat.band == BandWord::Work)
-                .peekable();
-            if work.peek().is_none() {
-                continue;
-            }
-            let live = match &board {
-                Some(live) => live,
-                None => board.insert(call!(
-                    with(self.epoch, "read")?,
-                    get_board,
-                    self.epoch.as_str(),
-                    None
-                )?),
-            };
-            if work.any(|row| {
-                live.cards.iter().any(|c| {
-                    c.state == StateWord::Planned
-                        && same(&c.lane, &step.lane)
-                        && same(&c.card, &row.card)
-                })
-            }) {
-                return Ok(Some(&step.card));
-            }
-        }
-        Ok(None)
-    }
+fn short_name<'a>(name: &'a str, parent: Option<&str>) -> &'a str {
+    parent
+        .and_then(|p| name.strip_prefix(p))
+        .filter(|suffix| suffix.starts_with('~'))
+        .unwrap_or(name)
 }
 
 impl Step {
@@ -493,12 +516,7 @@ impl Step {
 
     fn plain(&self) -> String {
         let indent = "  ".repeat(self.depth);
-        let card = self
-            .for_card
-            .as_ref()
-            .and_then(|parent| self.card.strip_prefix(parent))
-            .filter(|suffix| suffix.starts_with('~'))
-            .unwrap_or(&self.card);
+        let card = short_name(&self.card, self.for_card.as_deref());
         let status = |verdict| match verdict {
             Some(VerdictWord::Accept) => "accepted",
             Some(VerdictWord::Fix) => "refused (fix)",
@@ -530,6 +548,9 @@ impl Step {
         }
         match &self.queue {
             Some(Place::Held(HoldView::SubmittedHold(_) | HoldView::WaitsHold(_))) => {}
+            Some(Place::Held(HoldView::LastAttemptHold(_))) => {
+                row.push_str(", claim lapsed on last attempt")
+            }
             Some(Place::Held(h)) => row.push_str(&format!(", held: {}", hold_text(h))),
             Some(Place::Claimable { count: 0, .. }) => row.push_str(", claimable"),
             Some(Place::Claimable { ahead, count }) => {
@@ -542,11 +563,14 @@ impl Step {
                     row.push_str(&format!("\n{indent}  ... and {} more", count - PREVIEW));
                 }
             }
-            Some(Place::Unknown) => row.push_str(", queue position unknown"),
             None => {}
         }
         if !self.waits_on.is_empty() {
-            row.push_str(&format!(", waits on {}", self.waits_on.join(" ")));
+            row.push_str(", waits on");
+            for name in &self.waits_on {
+                row.push(' ');
+                row.push_str(short_name(name, Some(&self.card)));
+            }
         }
         row
     }
