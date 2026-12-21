@@ -392,13 +392,13 @@ impl Targets {
                 target.state = TargetState::Claimed;
             } else if event.verb == types::VerbWord::Start
                 && let Some(id) = &event.launch
-                && now.saturating_sub(event.at) < CLAIM
             {
                 let key = id.to_ascii_lowercase();
                 if let Some(target) = self.by_launch.get_mut(&key) {
                     target.at = event.at;
                     target.state = TargetState::Confirmed;
-                } else if let Some(lane) = &event.lane
+                } else if now.saturating_sub(event.at) < CLAIM
+                    && let Some(lane) = &event.lane
                     && let Some(card) = recover(&key)
                 {
                     self.by_launch.insert(
