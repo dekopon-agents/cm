@@ -126,7 +126,11 @@ fn explain_with(
 #[test]
 fn behind_only_claimable_cards() {
     let data = explain(
-        vec![work("a", "build", &[]), work("b", "build", &[])],
+        vec![
+            work("a", "build", &[]),
+            work("b", "build", &[]),
+            work("c", "build", &[]),
+        ],
         vec![queue(
             "build",
             &[
@@ -236,6 +240,7 @@ fn demand_reads_are_facts_not_runner_status() {
             &[
                 "1 claimable ahead",
                 description,
+                "The operator knows whether the loop is stopped.",
                 "next: wait for the screen worker on pre",
             ],
             &[],
@@ -473,11 +478,6 @@ fn refused() {
 #[test]
 fn lane_and_counter_holds() {
     for (hold, reason, next) in [
-        (
-            json!({"kind":"paused","bugs":["fault"]}),
-            "paused by fault",
-            "cm moves --card fault --epoch demo",
-        ),
         (
             json!({"kind":"full"}),
             "full",
@@ -814,6 +814,45 @@ fn a_lapsed_claim_ahead_is_not_planned_work() {
     );
 }
 
+fn fault(lane: &str) -> Value {
+    let mut card = yield_view();
+    card["line"] = json!({"card":"fault","lane":"owner","state":"planned","subject_lane":lane,"waits_on":[],"stale":[]});
+    card["detail"]["role"] =
+        json!({"kind":"bug","why":"fault","filed":{"kind":"fault","body":"ab12"}});
+    card["history"] = json!([]);
+    card
+}
+
+#[test]
+fn an_escalated_fault_waits_for_its_owner() {
+    let mut fault = fault("build");
+    fault["line"]["waits_on"] = json!([{"card":"escalation","lane":"owner"}]);
+    let mut escalation = bug_on("escalation", "fault", vec![]);
+    escalation["detail"]["role"]["why"] = json!("hand");
+    let data = explain(
+        vec![work("a", "build", &[]), fault, escalation],
+        vec![
+            queue("build", &[("a", json!({"kind":"paused","bugs":["fault"]}))]),
+            queue(
+                "owner",
+                &[
+                    ("fault", json!({"kind":"waits","cards":["escalation"]})),
+                    ("escalation", Value::Null),
+                ],
+            ),
+        ],
+        None,
+        &[
+            "held: paused by fault",
+            "\n  fault on owner: planned, bug (fault), waits on escalation",
+            "\n    escalation on owner:",
+            "next: wait for owner on escalation",
+        ],
+    );
+    assert_eq!(data["steps"][1]["for_card"], "a");
+    assert_eq!(data["steps"][2]["for_card"], "fault");
+}
+
 #[test]
 fn a_pause_beats_a_worker_wait() {
     explain(
@@ -821,6 +860,7 @@ fn a_pause_beats_a_worker_wait() {
             work("a", "build", &[("ready", "test"), ("held", "ci")]),
             work("ready", "test", &[]),
             work("held", "ci", &[]),
+            fault("ci"),
         ],
         vec![
             queue(
@@ -829,12 +869,63 @@ fn a_pause_beats_a_worker_wait() {
             ),
             queue("test", &[("ready", Value::Null)]),
             queue("ci", &[("held", json!({"kind":"paused","bugs":["fault"]}))]),
+            queue("owner", &[("fault", Value::Null)]),
         ],
         None,
         &[
             "ready on test: planned, claimable",
             "paused by fault",
+            "fault on owner: planned, bug (fault), claimable",
             "next: cm moves --card fault --epoch demo",
         ],
     );
+}
+
+/// The third read contradicts the card or its queue on both attempts.
+fn assert_changing(card: Value, queue: Value, path: &'static str, last: Value) {
+    let replies = [
+        ("/v1/epochs/demo/cards/a", card),
+        ("/v1/epochs/demo/lanes/build/queue", queue),
+        (path, last),
+    ];
+    let api = StandIn::start(move |req, n| {
+        let (path, reply) = &replies[n % replies.len()];
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, *path);
+        (200, reply.to_string())
+    });
+    assert_eq!(read_once(&api), json!({"changing":"a","next":null}));
+    assert_eq!(api.requests().len(), 6);
+}
+
+#[test]
+fn a_cancelled_dependency_invalidates_the_wait() {
+    let mut b = work("b", "build", &[]);
+    b["line"]["state"] = json!("cancelled");
+    b["detail"]["standing"] = json!({"kind":"cancelled"});
+    assert_changing(
+        work("a", "build", &[("b", "build")]),
+        queue("build", &[("a", json!({"kind":"waits","cards":["b"]}))]),
+        "/v1/epochs/demo/cards/b",
+        b,
+    );
+}
+
+#[test]
+fn a_new_pause_or_wait_invalidates_promotion() {
+    for paused in [true, false] {
+        let a = work("a", "build", &[]);
+        let mut board: Value = serde_json::from_str(&common::empty_board()).unwrap();
+        board["lanes"] = json!([{"lane":"build","paused":paused}]);
+        board["cards"] = json!([a["line"], work("b", "build", &[])["line"]]);
+        if !paused {
+            board["cards"][0]["waits_on"] = json!([{"card":"bug","lane":"owner"}]);
+        }
+        assert_changing(
+            a,
+            queue("build", &[("b", Value::Null), ("a", Value::Null)]),
+            "/v1/epochs/demo/board",
+            board,
+        );
+    }
 }
