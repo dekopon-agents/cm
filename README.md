@@ -66,7 +66,12 @@ the path in `config.toml`, which defaults to `lanes.toml` beside it.
 Suggested `cm work` commands keep any explicit `--lanes` path.
 Missing or conflicting plans leave those stages unknown.
 
-The last line suggests one command or names the person or worker to wait for.
+The last line suggests a command or names who can act. For claimable runner work,
+cm reads the public `/health` route. A poll at least ten minutes old (the runner's
+unclaimed-start window), or no poll since API startup, prompts an operator check.
+The API reports one poll age, so cm uses it only for an open epoch.
+JSON includes the poll status and age in seconds under `runner` when available.
+
 A shipped or cancelled card needs no next action. JSON gives the same ordered
 `steps`, `local_plan` and `next`. Only the read token is used. Suggested commands
 are printed without running them and may require other tokens.

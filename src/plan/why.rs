@@ -21,7 +21,42 @@ use crate::{Ctx, Error};
 struct Report {
     steps: Vec<Step>,
     local_plan: Option<Plan>,
+    runner: Option<Poll>,
     next: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Poll {
+    Recent { seconds_ago: u64 },
+    Stale { seconds_ago: u64 },
+    Never,
+}
+
+impl Poll {
+    async fn read(epoch: &Id) -> Result<Option<Self>, Error> {
+        // Health reports one poll age for the API. Only the open epoch can use it.
+        let health = super::read_health().await?;
+        if !health.open.iter().any(|e| same(e, epoch.as_str())) {
+            return Ok(None);
+        }
+        Ok(Some(match health.runner_polled_ago {
+            Some(seconds_ago) if seconds_ago >= crate::run::CLAIM => Self::Stale { seconds_ago },
+            Some(seconds_ago) => Self::Recent { seconds_ago },
+            None => Self::Never,
+        }))
+    }
+
+    fn action(&self, epoch: &Id) -> Option<String> {
+        let reason = match self {
+            Self::Recent { .. } => return None,
+            Self::Stale { seconds_ago } => format!("runner poll stale ({}m ago)", seconds_ago / 60),
+            Self::Never => "no runner poll since API startup".to_owned(),
+        };
+        Some(format!(
+            "{reason}. Check the {epoch} runner and restart it if stopped."
+        ))
+    }
 }
 
 #[derive(Serialize)]
@@ -274,11 +309,21 @@ pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error
         .as_ref()
         .ok()
         .filter(|_| !matches!(local_plan, Some(Plan::Unknown(_))));
-    // A worker may already hold one dependency while another can move now.
-    let next = steps
-        .iter()
-        .find_map(|step| step.command(table, lanes))
-        .map(|args| format!("cm {args} --epoch {epoch}"))
+    let runner = if steps.iter().any(|step| step.needs_runner(table)) {
+        Poll::read(epoch).await?
+    } else {
+        None
+    };
+    let next = runner
+        .as_ref()
+        .and_then(|poll| poll.action(epoch))
+        // A worker may already hold one dependency while another can move now.
+        .or_else(|| {
+            steps
+                .iter()
+                .find_map(|step| step.command(table, lanes))
+                .map(|args| format!("cm {args} --epoch {epoch}"))
+        })
         .or_else(|| steps.iter().find_map(Step::wait))
         .or_else(|| {
             // A wait can have ended since the subject was read.
@@ -288,12 +333,22 @@ pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error
     let report = Report {
         steps,
         local_plan,
+        runner,
         next,
     };
     ctx.show(&report, || report.plain())
 }
 
 impl Step {
+    fn needs_runner(&self, table: Option<&Lanes>) -> bool {
+        matches!(self.queue, Some(Place::Claimable { .. }))
+            && !crate::line::person(&self.lane)
+            && !matches!(
+                table.and_then(|t| t.row(&self.lane)),
+                Some(LaneRow::PersonLane(_))
+            )
+    }
+
     fn command(&self, table: Option<&Lanes>, lanes: Option<&Path>) -> Option<String> {
         let (lane, card) = (&self.lane, &self.card);
         match self.queue.as_ref()? {
@@ -301,7 +356,7 @@ impl Step {
                 Some(format!("moves --card {}", h.bugs.first()?))
             }
             Place::Unknown => Some(format!("queue --lane {lane}")),
-            Place::Claimable { count, .. } if !crate::line::person(lane) => {
+            Place::Claimable { count, .. } if self.needs_runner(table) => {
                 if *count > 0 && matches!(self.role, Role::Work) && self.state == StateWord::Planned
                 {
                     return Some(format!("card first --card {card} --dry-run"));

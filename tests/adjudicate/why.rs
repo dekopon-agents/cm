@@ -1,4 +1,4 @@
-//! Run both presentations of the same read. Only the card and queue routes exist.
+//! Run both presentations of the same read. Only health, card and queue reads exist.
 
 use super::*;
 use std::collections::BTreeSet;
@@ -30,7 +30,7 @@ fn queue(lane: &str, cards: &[(&str, Value)]) -> Value {
 
 /// Every part must appear in this order. The last one must end the output.
 fn explain(views: Vec<Value>, queues: Vec<Value>, table: Option<&str>, parts: &[&str]) -> Value {
-    explain_with(views, queues, table, parts, &[])
+    explain_with(views, queues, table, parts, &[], Some(599))
 }
 
 fn explain_with(
@@ -39,8 +39,17 @@ fn explain_with(
     table: Option<&str>,
     parts: &[&str],
     args: &[&str],
+    poll: Option<u64>,
 ) -> Value {
     let api = StandIn::start(move |req, _| {
+        if req.path == "/health" {
+            let mut health: Value = serde_json::from_str(common::HEALTH).unwrap();
+            health["open"] = json!(["demo"]);
+            if let Some(age) = poll {
+                health["runner_polled_ago"] = json!(age);
+            }
+            return (200, health.to_string());
+        }
         let path = req.path.strip_prefix("/v1/epochs/demo/").unwrap();
         let reply = views
             .iter()
@@ -78,7 +87,11 @@ fn explain_with(
         let mut seen = BTreeSet::new();
         for req in &api.requests()[before..] {
             assert_eq!(req.method, "GET");
-            assert_eq!(bearer(req)["scope"], "read");
+            if req.path == "/health" {
+                assert!(req.header("authorization").is_none());
+            } else {
+                assert_eq!(bearer(req)["scope"], "read");
+            }
             assert!(seen.insert(req.path.clone()), "repeated {}", req.path);
         }
         out
@@ -156,11 +169,45 @@ fn waiting_preflight() {
             "next: wait for the screen worker on pre",
         ],
     );
+    assert_eq!(data["runner"], json!({"status":"recent","seconds_ago":599}));
     assert_eq!(data["steps"][1]["kind"], "preflight");
     assert_eq!(
         data["steps"][1]["queue"]["claimable"]["ahead"],
         json!(["other"])
     );
+}
+
+#[test]
+fn stale_or_absent_poll_calls_for_the_operator() {
+    for (age, description, expected) in [
+        (
+            Some(600),
+            "runner poll stale (10m ago)",
+            json!({"status":"stale","seconds_ago":600}),
+        ),
+        (
+            None,
+            "no runner poll since API startup",
+            json!({"status":"never"}),
+        ),
+    ] {
+        let (a, pre) = preflight();
+        let data = explain_with(
+            vec![a, pre],
+            vec![
+                queue("build", &[("a", json!({"kind":"preflight"}))]),
+                queue("screen", &[("other", Value::Null), ("pre", Value::Null)]),
+            ],
+            None,
+            &[
+                "1 claimable ahead",
+                &format!("next: {description}. Check the demo runner and restart it if stopped."),
+            ],
+            &[],
+            age,
+        );
+        assert_eq!(data["runner"], expected);
+    }
 }
 
 #[test]
@@ -190,6 +237,7 @@ fn two_deep() {
         ],
     );
     let steps = data["steps"].as_array().unwrap();
+    assert!(data["runner"].is_null());
     assert_eq!(steps.len(), 3);
     assert_eq!(steps[1]["queue"]["held"]["cards"], json!(["c"]));
     assert_eq!(steps[2]["for_card"], "b");
@@ -263,6 +311,7 @@ fn explicit_lanes_override_config_and_follow_the_work_command() {
             &format!("next: cm work --lane review --card a --lanes '{path}' --epoch demo"),
         ],
         &["--lanes", path],
+        Some(0),
     );
     assert_eq!(data["local_plan"]["later_stages"], json!([]));
 }
