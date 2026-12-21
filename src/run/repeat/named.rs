@@ -196,6 +196,7 @@ impl Family {
         lanes: &[LaneDemand],
         faulted: &[LaneFault],
         config: Result<&Config, &Error>,
+        blocked_ships: &BTreeMap<String, String>,
     ) -> bool {
         if self.live.is_empty() {
             tracing::info!("cm run: nothing live under {}", names(&self.roots));
@@ -226,6 +227,10 @@ impl Family {
                 }) {
                     reasons.push(format!("lane fault {}", bug.card));
                 }
+            } else if same(&line.lane, SHIP)
+                && let Some(reason) = blocked_ships.get(&line.card.to_ascii_lowercase())
+            {
+                reasons.push(reason.clone());
             } else if let Some(reason) = unavailable(config, &line.lane) {
                 reasons.push(format!("{} settings: {reason}", line.lane));
             }

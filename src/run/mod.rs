@@ -926,10 +926,20 @@ async fn claim_ship(
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
         End::SetupFailed(why) => (Report::setup_release(why.clone()), Some((why, false))),
         End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
-        End::NoQueue(why) => (
-            Report::release(closing(why.clone())),
-            Some((why, file_faults)),
-        ),
+        End::NoQueue(why) => {
+            if !file_faults {
+                crate::setup::publish(
+                    status,
+                    &crate::setup::Outcome::NoQueue {
+                        reason: why.clone(),
+                    },
+                );
+            }
+            (
+                Report::release(closing(why.clone())),
+                Some((why, file_faults)),
+            )
+        }
     };
     // Synchronous forge and Git commands can finish the script before the
     // timer gets another turn. Check again before any fault or report.

@@ -121,7 +121,8 @@ remain live or all remaining cards are blocked. It names cards that need a perso
 outside work, or cannot start because of a paused lane, a detected fault or missing settings.
 Lane capacity, spending limits, hourly ceilings and weekly gauges still apply. The named run
 honors cancellations and renews tokens. It stops on renewal failure. It skips filing faults
-and stalls, adjudication, releases and daily copies.
+and stalls, adjudication, releases and daily copies. If a ship gate needs a missing merge
+queue, the named run returns the claim and skips that gate for the rest of the run.
 
 For the hold to work, the standing loop must already be running this version of cm or newer.
 Both loops must run on the same machine for the same epoch and share the same

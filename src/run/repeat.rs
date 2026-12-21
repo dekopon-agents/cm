@@ -379,7 +379,7 @@ impl Pass<'_> {
         if self.interrupted().await {
             return Ok(());
         }
-        let history = history::History::read(&events.entries);
+        let mut history = history::History::read(&events.entries);
         self.targets.refresh(events, demand.received, |launch| {
             if history.claimed_card(launch).is_some() {
                 return None;
@@ -421,13 +421,24 @@ impl Pass<'_> {
                 &mut faulted,
                 Some(self.history),
             );
+            if let Ok(config) = self.config
+                && let Some(Ready::Ship { source, .. }) = config.ship()
+            {
+                history.blocked_ships = self.history.blocked_ships(&history, source);
+            }
             if let Scope::Named(family) = self.scope {
                 let read = family.select(epoch, &events.lineage, &board.cards).await;
                 self.notices.read(Read::Ancestry, &read);
                 if read.is_err() {
                     return Ok(());
                 }
-                if family.finished(&board.cards, lanes, &faulted, self.config) {
+                if family.finished(
+                    &board.cards,
+                    lanes,
+                    &faulted,
+                    self.config,
+                    &history.blocked_ships,
+                ) {
                     *self.scope = Scope::Finished;
                     return Ok(());
                 }
@@ -538,15 +549,6 @@ impl Pass<'_> {
             }
             if self.interrupt.wait(Duration::ZERO).await {
                 return in_flight;
-            }
-            if same(lane, SHIP)
-                && let Ok(config) = self.config
-                && let Some(Ready::Ship {
-                    source: Source::Repositories { origins, checkout },
-                    ..
-                }) = config.ship()
-            {
-                history.unlisted_ships = self.history.unlisted_ships(&history, origins, checkout);
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
             in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));

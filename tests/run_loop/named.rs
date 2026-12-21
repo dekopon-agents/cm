@@ -577,6 +577,13 @@ fn cancels_a_standing_worker_before_finishing() {
 #[test]
 fn paused_and_unconfigured_lanes_end_the_hold() {
     let rig = Rig::new();
+    rig.lane_table(
+        &[
+            ("build", "codex-exec", "model-a", "high"),
+            ("unconfigured", "codex-exec", "model-a", "high"),
+        ],
+        &[],
+    );
     let state = rig.basic(vec![
         lane("build", &[], 1, 0),
         lane("unconfigured", &["B"], 1, 0),
@@ -688,6 +695,7 @@ fn bad_signing_key_releases_the_epoch() {
         }
     }
 }
+
 #[test]
 fn no_queue_releases_without_pausing_ship() {
     let rig = Rig::new();
@@ -701,22 +709,26 @@ fn no_queue_releases_without_pausing_ship() {
         "mergeQueueEntry":null,"timelineItems":{"nodes":[]}});
     let response = json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":pull}}});
     tool(&rig.path("bin"), "gh", &format!("echo '{response}'"));
-    let released = Cell::new(false);
     let api = serve(move |req| {
         match req.path.as_str() {
             "/health" => return health("0.2.11"),
-            BOARD if !released.get() => return live(json!([gate])),
+            BOARD => return live(json!([gate])),
+            DEMAND => return (200, state.demand.to_string()),
             "/v1/epochs/demo/cards/gate" => return ship::gate("gate"),
             p if p.ends_with("/claims") => {
                 return ship::ship_claim("gate", "gate", "o/r", &state.base);
             }
-            p if p.ends_with("/release") => released.set(true),
             _ => {}
         }
         state.answer(req)
     });
     let log = text(&named(&rig, &api).finish()).1;
     assert!(requests(&api, "/faults").is_empty(), "{log}");
+    assert!(
+        log.contains("gate") && log.contains("has no merge queue"),
+        "{log}"
+    );
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
     let releases = requests(&api, "/release");
     assert_eq!(releases.len(), 1, "{log}");
     assert!(

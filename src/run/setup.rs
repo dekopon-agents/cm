@@ -296,8 +296,15 @@ impl History {
         self.pending.clear();
         // A ship can wait in the queue long after publishing Ready. Its log
         // stays locked until exit, including across a loop restart.
-        self.running_ships
-            .retain(|launch, log| worker_running(log, super::SHIP, launch));
+        self.running_ships.retain(|launch, log| {
+            let running = worker_running(log, super::SHIP, launch);
+            // A named ship can discover a missing queue after publishing Ready.
+            // Read its final outcome once the worker has dropped its lock.
+            if !running && matches!(self.outcomes.get(launch), Some((_, Outcome::Ready))) {
+                self.outcomes.remove(launch);
+            }
+            running
+        });
         let mut dirs = BTreeMap::new();
         for (key, start) in &self.starts {
             if self.outcomes.contains_key(key) {
@@ -364,28 +371,37 @@ impl History {
         self.running_ships.len()
     }
 
-    /// Reconsider a released gate as soon as the table or checkout covers it.
-    /// The same setup record and claim identify it on restart.
-    pub(super) fn unlisted_ships(
+    /// Reconsider an unlisted gate once settings cover it. A missing queue
+    /// blocks only the gate this process tried, until this named run ends.
+    pub(super) fn blocked_ships(
         &self,
         claims: &super::history::History,
-        repositories: &BTreeMap<String, String>,
-        checkout: Option<&Path>,
-    ) -> BTreeSet<String> {
+        source: super::ship::Source<'_>,
+    ) -> BTreeMap<String, String> {
+        let (origins, checkout) = match source {
+            super::ship::Source::Repositories { origins, checkout } => (Some(origins), checkout),
+            super::ship::Source::Checkout(_) => (None, None),
+        };
         let fallback = super::ship::fallback(checkout);
         self.outcomes
             .iter()
             .filter_map(|(launch, (_, outcome))| {
-                let Outcome::Unlisted { repository } = outcome else {
-                    return None;
+                let reason = match outcome {
+                    Outcome::Unlisted { repository }
+                        if !origins?.contains_key(&repository.to_ascii_lowercase())
+                            && fallback(repository).is_none() =>
+                    {
+                        format!("{repository} is missing from [repositories]")
+                    }
+                    Outcome::NoQueue { reason }
+                        if matches!(self.starts.get(launch)?.source, Source::Confirmed { .. }) =>
+                    {
+                        reason.clone()
+                    }
+                    _ => return None,
                 };
-                if repositories.contains_key(&repository.to_ascii_lowercase())
-                    || fallback(repository).is_some()
-                {
-                    return None;
-                }
                 let card = ship_card(claims, &self.starts, launch)?;
-                Some(card.to_ascii_lowercase())
+                Some((card.to_ascii_lowercase(), reason))
             })
             .collect()
     }
@@ -470,7 +486,7 @@ impl History {
                 Outcome::Unlisted { .. } | Outcome::RetryBase { .. } | Outcome::NotInOrigin { .. },
             ) => Some((*at, Stage::AfterClaim)),
             (at, Outcome::Unclaimed) => Some((*at, Stage::BeforeClaim)),
-            (_, Outcome::Ready) => None,
+            (_, Outcome::Ready | Outcome::NoQueue { .. }) => None,
         }
     }
 
@@ -498,7 +514,7 @@ impl History {
                 | Outcome::NotInOrigin { .. } => {
                     continue;
                 }
-                Outcome::Ready => {
+                Outcome::Ready | Outcome::NoQueue { .. } => {
                     streaks.failing.remove(&key);
                 }
                 Outcome::Failed { reason, .. } => {
