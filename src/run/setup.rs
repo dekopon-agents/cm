@@ -297,13 +297,12 @@ impl History {
         // A ship can wait in the queue long after publishing Ready. Its log
         // stays locked until exit, including across a loop restart.
         self.running_ships.retain(|launch, log| {
-            let running = worker_running(log, super::SHIP, launch);
-            // A named ship can discover a missing queue after publishing Ready.
-            // Read its final outcome once the worker has dropped its lock.
-            if !running && matches!(self.outcomes.get(launch), Some((_, Outcome::Ready))) {
+            // A ship can publish NoQueue while its release is still in flight.
+            // Re-read Ready below even while the worker holds the log lock.
+            if matches!(self.outcomes.get(launch), Some((_, Outcome::Ready))) {
                 self.outcomes.remove(launch);
             }
-            running
+            worker_running(log, super::SHIP, launch)
         });
         let mut dirs = BTreeMap::new();
         for (key, start) in &self.starts {
@@ -933,6 +932,32 @@ mod tests {
             lanes.starts(&history, "ship", next + every),
             Starts::Retry
         ));
+    }
+
+    #[test]
+    fn running_ship_blocks_a_gate_as_soon_as_it_reports_no_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = history(dir.path());
+        let launch = "ship-start".parse().unwrap();
+        history.confirm("ship", &launch, dir.path(), "gate");
+        let log = fs::File::create(log_path(dir.path(), &launch)).unwrap();
+        log.try_lock().unwrap();
+        let path = setup::path(dir.path(), &launch);
+        setup::write(&path, &Outcome::Ready).unwrap();
+        history.refresh();
+        assert_eq!(history.running_ships(), 1);
+        setup::write(
+            &path,
+            &Outcome::NoQueue {
+                reason: "no queue".into(),
+            },
+        )
+        .unwrap();
+        history.refresh();
+        assert_eq!(history.running_ships(), 1);
+        let claims = super::super::history::History::default();
+        let source = super::super::ship::Source::Checkout(dir.path());
+        assert!(history.blocked_ships(&claims, source).contains_key("gate"));
     }
 
     #[test]
