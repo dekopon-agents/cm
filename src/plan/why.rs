@@ -159,8 +159,11 @@ impl Reads<'_> {
         swaps
     }
 
-    async fn children(&mut self, card: &CardView) -> Result<Vec<CardView>, Error> {
+    async fn children(&mut self, card: &CardView, place: &Place) -> Result<Vec<CardView>, Error> {
         let mut names: VecDeque<_> = card.line.waits_on.iter().map(|w| w.card.clone()).collect();
+        if let Place::Held(HoldView::PausedHold(pause)) = place {
+            names.extend(pause.bugs.iter().cloned());
+        }
         if let RoleView::WorkView(work) = &card.detail.role {
             names.extend(work.preflight.clone());
         }
@@ -354,7 +357,7 @@ async fn snapshot(
             let Some(place) = reads.place(&card).await?.filter(|p| p.agrees(&card)) else {
                 return Ok(None);
             };
-            let children = reads.children(&card).await?;
+            let children = reads.children(&card, &place).await?;
             if let StateView::OpenView(open) = &card.detail.standing
                 && !children.iter().any(|child| {
                     matches!(&child.detail.role, RoleView::AfterView(g) if g.stage == open.stage)
@@ -389,7 +392,7 @@ async fn snapshot(
     }
     // A wait may have ended between the two card reads, even on a shared branch.
     if steps.iter().any(|s| {
-        s.state == StateWord::Shipped
+        matches!(s.state, StateWord::Shipped | StateWord::Cancelled)
             && steps
                 .iter()
                 .any(|p| p.waits_on.iter().any(|name| same(name, &s.card)))
@@ -418,11 +421,19 @@ async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Er
         let board = call!(with(epoch, "read")?, get_board, epoch.as_str(), None)?;
         let planned = |lane: &str, name: &str| {
             board.cards.iter().any(|c| {
-                c.state == StateWord::Planned && same(&c.lane, lane) && same(&c.card, name)
+                c.state == StateWord::Planned
+                    && c.waits_on.is_empty()
+                    && same(&c.lane, lane)
+                    && same(&c.card, name)
             })
         };
         for (step, other) in swaps {
-            if !planned(&step.lane, &step.card) {
+            if !planned(&step.lane, &step.card)
+                || board
+                    .lanes
+                    .iter()
+                    .any(|l| l.paused && same(&l.lane, &step.lane))
+            {
                 return Ok(None);
             }
             if planned(&step.lane, other) {
@@ -491,7 +502,6 @@ fn short_name<'a>(name: &'a str, parent: Option<&str>) -> &'a str {
 impl Step {
     fn decision(&self) -> Option<&str> {
         match self.queue.as_ref()? {
-            Place::Held(HoldView::PausedHold(h)) => h.bugs.first().map(String::as_str),
             Place::Claimable { .. }
                 if same(&self.lane, "owner")
                     && matches!(self.role, Role::Bug { why } if why != WhyWord::Hand) =>
@@ -608,7 +618,10 @@ impl Report {
             None => {}
         }
         if let Some(demand) = &self.demand {
-            rows.push(demand.plain());
+            rows.push(format!(
+                "{}. The operator knows whether the loop is stopped.",
+                demand.plain()
+            ));
         }
         if let Some(next) = &self.next {
             rows.push(format!("next: {next}"));
