@@ -1,6 +1,7 @@
-//! `cm-ci`: the checks a release workflow runs, as one tested program instead of shell.
+//! `cm-ci`: checks and reports for CI and release workflows.
 
 mod registry;
+mod trial;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use reqwest::{Client, redirect};
 use registry::{Chain, Check, Expect, Login};
 
 #[derive(Parser)]
-#[command(name = "cm-ci", version, about = "Checks a release workflow runs")]
+#[command(name = "cm-ci", version, about = "CI and release checks")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -22,6 +23,8 @@ enum Command {
     /// Checks each package before a push that the version is unused, or after one that it is
     /// there, and that a stranger can read none of it. The login is GITHUB_ACTOR and GH_TOKEN.
     PrivatePackage(PrivatePackage),
+    /// Compare CI schedules from one Actions attempt's jobs JSON on stdin.
+    TrialReport { sha: String, attempt: u64 },
 }
 
 #[derive(clap::Args)]
@@ -44,7 +47,10 @@ struct PrivatePackage {
 }
 
 fn main() -> ExitCode {
-    let Command::PrivatePackage(args) = Cli::parse().command;
+    let args = match Cli::parse().command {
+        Command::PrivatePackage(args) => args,
+        Command::TrialReport { sha, attempt } => return trial::run(&sha, attempt),
+    };
     let login = Login::from_env(|name| std::env::var(name));
     let check = Check::new(
         &args.registry,
