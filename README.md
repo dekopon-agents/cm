@@ -68,9 +68,8 @@ The worktree defaults to `<worktrees>/<launch>`. For a missing folder, including
 cm claims first and selects the origin by repository as described below. Manual clones
 reject inline credentials even without the table.
 An adopting lane requires a matching direct grant on fetched `origin/main` before its work
-harness starts. Before a new named manual launch and after a named manual claim is refused
-as unclaimable, cm uses the run token to check demand. If the lane serves another card first,
-cm names both cards. To retry a recorded launch, use the command printed when cm began
+harness starts. With `cm work` or `cm claim`, `--card A` takes A or a gate, bug or child card
+under it in or out of turn. To retry a recorded launch, use the command printed when cm began
 recording the start.
 
 A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses

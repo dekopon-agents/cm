@@ -96,11 +96,6 @@ pub enum Error {
         path: PathBuf,
         why: Box<toml::de::Error>,
     },
-    LaneHead {
-        lane: Id,
-        requested: Id,
-        head: String,
-    },
     UnknownWorkerLane(Id),
     WorkerCommandNeedsLaunch,
     MergeNeedsLoop,
@@ -216,7 +211,6 @@ impl Error {
             | Self::EpochEnvironment(_)
             | Self::MissingConfigDirectory
             | Self::Config { .. }
-            | Self::LaneHead { .. }
             | Self::UnknownWorkerLane(_)
             | Self::WorkerCommandNeedsLaunch
             | Self::MergeNeedsLoop
@@ -334,16 +328,6 @@ impl fmt::Display for Error {
                 f.write_str("XDG_CONFIG_HOME or HOME is needed to find the user's cm config")
             }
             Self::Config { path, why } => write!(f, "{}: {}", path.display(), why.message()),
-            Self::LaneHead {
-                lane,
-                requested,
-                head,
-            } => {
-                write!(
-                    f,
-                    "requested card {requested}, but lane {lane} serves {head} first"
-                )
-            }
             Self::UnknownWorkerLane(lane) => write!(f, "no row for lane {lane} in the lane table"),
             Self::WorkerCommandNeedsLaunch => {
                 f.write_str("a given command needs --launch <id> for a recorded launch")
