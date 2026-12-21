@@ -574,7 +574,7 @@ fn stop_header(header: &Header, stem: &str) -> bool {
 
 /// A gate's judgement in a row: the gate, its verdict, and its first `fizzle:` line. A
 /// verdict, or a forced ship of the gate, which carries a verdict of its own and its reason.
-fn judged(row: &Logged) -> Option<(&str, Option<VerdictWord>, String)> {
+pub(crate) fn judged(row: &Logged) -> Option<(&str, Option<VerdictWord>, String)> {
     match &row.event {
         Some(EventView::VerdictView(verdict)) => Some((
             verdict.card.as_str(),

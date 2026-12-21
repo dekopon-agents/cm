@@ -1,0 +1,631 @@
+//! Follow live waits down to the next move. Closed gates leave the waits, so recover
+//! them from the writes that opened them, starting at this submission only.
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
+
+use serde::Serialize;
+
+use super::{call, view, with};
+use crate::adjudicate::{card_id, hold_text, lane_queue};
+use crate::api;
+use crate::api::types::{
+    BandWord, CardView, EventView, FormView, GateRow, HoldView, LaneQueue, Receipt, RoleView,
+    StateView, StateWord, VerdictWord, WhyWord,
+};
+use crate::id::{Id, same};
+use crate::lanes::Lanes;
+use crate::{Ctx, Error};
+
+#[derive(Serialize)]
+struct Report {
+    steps: Vec<Step>,
+    local_plan: Option<Plan>,
+    demand: Option<DemandRead>,
+    next: Option<String>,
+}
+
+// Any demand read updates this age, including a manual one.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DemandRead {
+    SecondsAgo(u64),
+    Never,
+    Unavailable,
+}
+
+impl DemandRead {
+    async fn read() -> Self {
+        // Health is optional. Give the single GET a short deadline.
+        match tokio::time::timeout(std::time::Duration::from_secs(2), super::read_health()).await {
+            Ok(Ok(health)) => health
+                .runner_polled_ago
+                .map_or(Self::Never, Self::SecondsAgo),
+            _ => Self::Unavailable,
+        }
+    }
+
+    fn plain(&self) -> String {
+        match self {
+            Self::SecondsAgo(s) if *s < 60 => format!("demand last read {s}s ago"),
+            Self::SecondsAgo(s) => format!("demand last read {}m ago", s / 60),
+            Self::Never => "no demand read since API startup".into(),
+            Self::Unavailable => "last demand read unavailable".into(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Step {
+    #[serde(skip)]
+    depth: usize,
+    card: String,
+    lane: String,
+    state: StateWord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    for_card: Option<String>,
+    waits_on: Vec<String>,
+    #[serde(flatten)]
+    role: Role,
+    queue: Option<Place>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Role {
+    Work,
+    Bug {
+        why: WhyWord,
+    },
+    Preflight {
+        verdict: Option<VerdictWord>,
+    },
+    Gate {
+        name: String,
+        submission: u32,
+        stage: u64,
+        verdict: Option<VerdictWord>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Place {
+    Held(HoldView),
+    Claimable { ahead: Vec<String>, count: usize },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Plan {
+    LaterStages(Vec<Vec<GateRow>>),
+    Unknown(String),
+}
+
+struct Reads<'a> {
+    epoch: &'a Id,
+    seen: BTreeSet<String>,
+    queues: BTreeMap<String, LaneQueue>,
+}
+
+impl Reads<'_> {
+    async fn place(&mut self, card: &CardView) -> Result<Option<Place>, Error> {
+        let line = &card.line;
+        let queue = match self.queues.entry(line.lane.to_ascii_lowercase()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(lane_queue(self.epoch, &line.lane).await?),
+        };
+        let mut ahead = Vec::new();
+        for row in &queue.cards {
+            if same(&row.card, &line.card) {
+                return Ok(if row.claimable {
+                    Some(Place::Claimable {
+                        count: ahead.len(),
+                        ahead,
+                    })
+                } else {
+                    row.hold.clone().map(Place::Held)
+                });
+            }
+            if row.claimable {
+                ahead.push(row.card.clone());
+            }
+        }
+        // The card may have left its lane between the two reads.
+        Ok(None)
+    }
+
+    fn swaps<'a>(&'a self, steps: &'a [Step]) -> Vec<(&'a Step, &'a str)> {
+        let mut swaps = Vec::new();
+        for step in steps {
+            if !matches!(step.role, Role::Work)
+                || step.state != StateWord::Planned
+                || !matches!(step.queue, Some(Place::Claimable { count: 1.., .. }))
+            {
+                continue;
+            }
+            let queue = &self.queues[&step.lane.to_ascii_lowercase()];
+            for row in queue
+                .cards
+                .iter()
+                .take_while(|r| !same(&r.card, &step.card))
+            {
+                if row.claimable && row.seat.band == BandWord::Work {
+                    swaps.push((step, row.card.as_str()));
+                }
+            }
+        }
+        swaps
+    }
+
+    async fn children(&mut self, card: &CardView, place: &Place) -> Result<Vec<CardView>, Error> {
+        let mut names: VecDeque<_> = card.line.waits_on.iter().map(|w| w.card.clone()).collect();
+        if let Place::Held(HoldView::PausedHold(pause)) = place {
+            names.extend(pause.bugs.iter().cloned());
+        }
+        if let RoleView::WorkView(work) = &card.detail.role {
+            names.extend(work.preflight.clone());
+        }
+        let submitted = matches!(card.detail.standing, StateView::OpenView(_));
+        // A continue resubmits the same revision. Follow only the last opening,
+        // even when an earlier submit also names this card.
+        if submitted
+            && let Some(write) = card
+                .history
+                .iter()
+                .filter(|write| match (&write.receipt, &write.event) {
+                    (Some(Receipt::Submitted(s)), _) => {
+                        same(&s.card, &card.line.card) && s.submission == card.detail.submissions
+                    }
+                    (Some(Receipt::Forced(f)), Some(EventView::ForceView(force))) => {
+                        same(&f.card, &card.line.card)
+                            && matches!(force.form, FormView::ContinueForm(_))
+                    }
+                    _ => false,
+                })
+                .max_by_key(|write| write.seq)
+        {
+            names.extend(write.opened.iter().cloned());
+        }
+
+        let mut children = Vec::new();
+        while let Some(name) = names.pop_front() {
+            if !self.seen.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            let child = view(self.epoch, &card_id(&name)?).await?;
+            match &child.detail.role {
+                RoleView::AfterView(gate) if submitted => {
+                    if gate.submission != card.detail.submissions
+                        || !child
+                            .line
+                            .subject
+                            .as_ref()
+                            .is_some_and(|s| same(s, &card.line.card))
+                    {
+                        continue;
+                    }
+                    for write in &child.history {
+                        if !write.opened.is_empty()
+                            && crate::line::judged(write)
+                                .is_some_and(|(gate, _, _)| same(gate, &name))
+                        {
+                            names.extend(write.opened.iter().cloned());
+                        }
+                    }
+                }
+                RoleView::PreflightView(_) => {}
+                _ if child.line.state == StateWord::Shipped
+                    && !card.line.waits_on.iter().any(|w| same(&name, &w.card)) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            children.push(child);
+        }
+        children.sort_by_key(|c| match &c.detail.role {
+            RoleView::WorkView(_) => (0, 0, false),
+            RoleView::PreflightView(_) => (1, 0, false),
+            RoleView::BugView(_) => (2, 0, false),
+            RoleView::AfterView(g) => (3, g.stage, verdict(c) != Some(VerdictWord::Accept)),
+        });
+        Ok(children)
+    }
+}
+
+fn verdict(card: &CardView) -> Option<VerdictWord> {
+    match &card.detail.standing {
+        StateView::JudgedView(j) => Some(j.verdict),
+        StateView::ForcedView(_) => card.history.iter().rev().find_map(|write| {
+            let (gate, verdict, _) = crate::line::judged(write)?;
+            verdict.filter(|_| same(gate, &card.line.card))
+        }),
+        _ => None,
+    }
+}
+
+fn plan(table: &Result<Lanes, Error>, card: &CardView, children: &[CardView]) -> Plan {
+    if same(&card.line.lane, crate::worktree::MERGE) {
+        return Plan::Unknown("merge uses the original build lane's reviews and ship gate".into());
+    }
+    let table = match table {
+        Ok(table) => table,
+        Err(e) => return Plan::Unknown(e.to_string()),
+    };
+    let Some(row) = table.row(&card.line.lane) else {
+        return Plan::Unknown(format!("no lane {} in the table", card.line.lane));
+    };
+    let head = row.head();
+    if let (RoleView::WorkView(work), Some(lane)) = (&card.detail.role, &head.preflight)
+        && work.preflight.is_none()
+        && !card.history.iter().any(|w| {
+            matches!(&w.event, Some(EventView::CreateView(c))
+            if c.checked.is_some() && same(&c.lane, &head.name)
+            && c.file.reference == work.file.reference && c.file.hash == work.file.hash)
+        })
+    {
+        return Plan::Unknown(format!(
+            "lane requires preflight on {lane}, but no preflight or covering check is recorded"
+        ));
+    }
+    for child in children {
+        if let RoleView::PreflightView(_) = child.detail.role
+            && !head
+                .preflight
+                .as_ref()
+                .is_some_and(|lane| same(lane, &child.line.lane))
+        {
+            return Plan::Unknown(format!("preflight conflicts with {}", child.line.lane));
+        }
+    }
+    let opened = match &card.detail.standing {
+        StateView::OpenView(open) => open.stage as usize + 1,
+        _ => 0,
+    };
+    // Compare the entire observed prefix, ignoring the order within parallel stages.
+    let key = |stage: usize, name: &str, lane: &str| {
+        (stage, name.to_ascii_lowercase(), lane.to_ascii_lowercase())
+    };
+    let mut actual = children
+        .iter()
+        .filter_map(|child| match &child.detail.role {
+            RoleView::AfterView(g) => Some(key(g.stage as usize, &g.gate, &child.line.lane)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut expected = Vec::new();
+    for i in 0..opened {
+        let Some(stage) = head.after.get(i).filter(|stage| !stage.is_empty()) else {
+            return Plan::Unknown(format!("no stage {} in the table", i + 1));
+        };
+        expected.extend(stage.iter().map(|g| key(i, &g.name, &g.lane)));
+    }
+    actual.sort();
+    expected.sort();
+    if actual != expected {
+        return Plan::Unknown("gate stages conflict with the card or are incomplete".into());
+    }
+    Plan::LaterStages(head.after[opened..].to_vec())
+}
+
+pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error> {
+    let epoch = ctx.epoch()?;
+    let table = ctx.lane_table(lanes).map(|(_, table)| table);
+    for _ in 0..2 {
+        if let Some(report) = snapshot(epoch, card, &table).await? {
+            return ctx.show(&report, || report.plain());
+        }
+    }
+    ctx.show(&serde_json::json!({"changing":card,"next":null}), || {
+        format!("{card} is changing. No next action.")
+    })
+}
+
+async fn snapshot(
+    epoch: &Id,
+    card: &Id,
+    table: &Result<Lanes, Error>,
+) -> Result<Option<Report>, Error> {
+    let mut reads = Reads {
+        epoch,
+        seen: BTreeSet::from([card.as_str().to_ascii_lowercase()]),
+        queues: BTreeMap::new(),
+    };
+    let mut steps = Vec::new();
+    let mut local_plan = None;
+    let mut pending = vec![(0, None, view(epoch, card).await?)];
+    while let Some((depth, for_card, card)) = pending.pop() {
+        let role = match &card.detail.role {
+            RoleView::WorkView(_) => Role::Work,
+            RoleView::BugView(b) => Role::Bug { why: b.why },
+            RoleView::PreflightView(_) => Role::Preflight {
+                verdict: verdict(&card),
+            },
+            RoleView::AfterView(g) => Role::Gate {
+                name: g.gate.clone(),
+                submission: g.submission,
+                stage: u64::from(g.stage) + 1,
+                verdict: verdict(&card),
+            },
+        };
+        // A closed gate's line can still list its subject's waits.
+        let mut queue = None;
+        let mut waits_on = Vec::new();
+        if !matches!(card.line.state, StateWord::Shipped | StateWord::Cancelled) {
+            let Some(place) = reads.place(&card).await?.filter(|p| p.agrees(&card)) else {
+                return Ok(None);
+            };
+            let children = reads.children(&card, &place).await?;
+            if let StateView::OpenView(open) = &card.detail.standing
+                && !children.iter().any(|child| {
+                    matches!(&child.detail.role, RoleView::AfterView(g) if g.stage == open.stage)
+                        && matches!(child.line.state, StateWord::Planned | StateWord::Working)
+                })
+            {
+                // A withdrawal or stage change can close the gates after the parent read.
+                return Ok(None);
+            }
+            if for_card.is_none() && matches!(role, Role::Work) {
+                local_plan = Some(plan(table, &card, &children));
+            }
+            pending.extend(
+                children
+                    .into_iter()
+                    .rev()
+                    .map(|c| (depth + 1, Some(card.line.card.clone()), c)),
+            );
+            queue = Some(place);
+            waits_on = card.line.waits_on.into_iter().map(|w| w.card).collect();
+        }
+        steps.push(Step {
+            waits_on,
+            depth,
+            for_card,
+            card: card.line.card,
+            lane: card.line.lane,
+            state: card.line.state,
+            role,
+            queue,
+        });
+    }
+    // A wait may have ended between the two card reads, even on a shared branch.
+    if steps.iter().any(|s| {
+        matches!(s.state, StateWord::Shipped | StateWord::Cancelled)
+            && steps
+                .iter()
+                .any(|p| p.waits_on.iter().any(|name| same(name, &s.card)))
+    }) {
+        return Ok(None);
+    }
+    let report = Report {
+        steps,
+        local_plan,
+        demand: None,
+        next: None,
+    };
+    next(reads, report).await
+}
+
+async fn next(reads: Reads<'_>, mut report: Report) -> Result<Option<Report>, Error> {
+    let epoch = reads.epoch;
+    if let Some(decision) = report.steps.iter().find_map(Step::decision) {
+        report.next = Some(format!("cm moves --card {decision} --epoch {epoch}"));
+        return Ok(Some(report));
+    }
+    // Even claimable work can still be working under a lapsed lease. Check
+    // planned state once, only if the queue contains a possible swap.
+    let swaps = reads.swaps(&report.steps);
+    if !swaps.is_empty() {
+        let board = call!(with(epoch, "read")?, get_board, epoch.as_str(), None)?;
+        let planned = |lane: &str, name: &str| {
+            board.cards.iter().any(|c| {
+                c.state == StateWord::Planned
+                    && c.waits_on.is_empty()
+                    && same(&c.lane, lane)
+                    && same(&c.card, name)
+            })
+        };
+        for (step, other) in swaps {
+            if !planned(&step.lane, &step.card)
+                || board
+                    .lanes
+                    .iter()
+                    .any(|l| l.paused && same(&l.lane, &step.lane))
+            {
+                return Ok(None);
+            }
+            if planned(&step.lane, other) {
+                report.next = Some(format!(
+                    "cm card first --card {} --dry-run --epoch {epoch}",
+                    step.card
+                ));
+                return Ok(Some(report));
+            }
+        }
+    }
+    if let Some(step) = report
+        .steps
+        .iter()
+        .find(|s| matches!(s.queue, Some(Place::Claimable { .. })))
+        .or_else(|| report.steps.iter().find(|s| s.waiting_here()))
+    {
+        let (card, lane) = (&step.card, &step.lane);
+        report.next = Some(match &step.queue {
+            Some(Place::Held(HoldView::LastAttemptHold(_))) => {
+                format!("the next claim files a cap bug and skips {card}")
+            }
+            Some(Place::Held(HoldView::CappedHold(_))) => format!("wait for the owner on {card}"),
+            _ if crate::line::person(lane) => format!("wait for {lane} on {card}"),
+            other => {
+                report.demand = Some(DemandRead::read().await);
+                if matches!(other, Some(Place::Held(HoldView::FullHold(_)))) {
+                    format!("wait for a {lane} worker to free a slot")
+                } else {
+                    format!("wait for the {lane} worker on {card}")
+                }
+            }
+        });
+    }
+    Ok(Some(report))
+}
+
+impl Place {
+    // Check only facts that both reads supply. The queue decides claimability.
+    fn agrees(&self, card: &CardView) -> bool {
+        let standing = &card.detail.standing;
+        let leased = matches!(standing, StateView::ClaimView(c)
+            if !c.cut && c.lease_until.is_none_or(|end| end > crate::tokens::now()));
+        let submitted = matches!(standing, StateView::OpenView(_));
+        let waits = &card.line.waits_on;
+        leased == matches!(self, Self::Held(HoldView::LeasedHold(_)))
+            && submitted == matches!(self, Self::Held(HoldView::SubmittedHold(_)))
+            && match self {
+                Self::Claimable { .. } => waits.is_empty(),
+                Self::Held(HoldView::WaitsHold(h)) => h
+                    .cards
+                    .iter()
+                    .all(|name| waits.iter().any(|w| same(name, &w.card))),
+                _ => true,
+            }
+    }
+}
+
+fn short_name<'a>(name: &'a str, parent: Option<&str>) -> &'a str {
+    parent
+        .and_then(|p| name.strip_prefix(p))
+        .filter(|suffix| suffix.starts_with('~'))
+        .unwrap_or(name)
+}
+
+impl Step {
+    fn decision(&self) -> Option<&str> {
+        match self.queue.as_ref()? {
+            Place::Claimable { .. }
+                if same(&self.lane, "owner")
+                    && matches!(self.role, Role::Bug { why } if why != WhyWord::Hand) =>
+            {
+                Some(&self.card)
+            }
+            _ => None,
+        }
+    }
+
+    fn waiting_here(&self) -> bool {
+        matches!(
+            self.queue,
+            Some(Place::Held(
+                HoldView::LastAttemptHold(_)
+                    | HoldView::CappedHold(_)
+                    | HoldView::FullHold(_)
+                    | HoldView::LeasedHold(_)
+            ))
+        )
+    }
+
+    fn plain(&self) -> String {
+        let indent = "  ".repeat(self.depth);
+        let card = short_name(&self.card, self.for_card.as_deref());
+        let status = |verdict| match verdict {
+            Some(VerdictWord::Accept) => "accepted",
+            Some(VerdictWord::Fix) => "refused (fix)",
+            Some(VerdictWord::Conflict) => "conflict",
+            None if self.queue.is_some() => "open",
+            None => "closed",
+        };
+        let lane = &self.lane;
+        let state = self.state;
+        let mut row = format!("{indent}{card} on {lane}: {state}");
+        match &self.role {
+            Role::Work => {}
+            Role::Bug { why } => row.push_str(&format!(", bug ({why})")),
+            Role::Preflight { verdict } => {
+                row.push_str(&format!(", preflight {}", status(*verdict)))
+            }
+            Role::Gate {
+                name,
+                submission,
+                stage,
+                verdict,
+            } => {
+                row.push_str(&format!(", submission {submission} stage {stage}"));
+                if !same(name, lane) {
+                    row.push_str(&format!(" {name}"));
+                }
+                row.push_str(&format!(" {}", status(*verdict)));
+            }
+        }
+        match &self.queue {
+            Some(Place::Held(HoldView::SubmittedHold(_) | HoldView::WaitsHold(_))) => {}
+            Some(Place::Held(HoldView::LastAttemptHold(_))) => {
+                row.push_str(", claim lapsed on last attempt")
+            }
+            Some(Place::Held(h)) => row.push_str(&format!(", held: {}", hold_text(h))),
+            Some(Place::Claimable { count: 0, .. }) => row.push_str(", claimable"),
+            Some(Place::Claimable { ahead, count }) => {
+                const PREVIEW: usize = 3;
+                row.push_str(&format!(", {count} claimable ahead"));
+                for name in ahead.iter().take(PREVIEW) {
+                    row.push_str(&format!("\n{indent}  - {name}"));
+                }
+                if *count > PREVIEW {
+                    row.push_str(&format!("\n{indent}  ... and {} more", count - PREVIEW));
+                }
+            }
+            None => {}
+        }
+        if !self.waits_on.is_empty() {
+            row.push_str(", waits on");
+            for name in &self.waits_on {
+                row.push(' ');
+                row.push_str(short_name(name, Some(&self.card)));
+            }
+        }
+        row
+    }
+}
+
+impl Report {
+    fn plain(&self) -> String {
+        let mut rows = self.steps.iter().map(Step::plain).collect::<Vec<_>>();
+        match &self.local_plan {
+            Some(Plan::Unknown(reason)) => {
+                rows.push(format!("local plan: later stages unknown ({reason})"))
+            }
+            Some(Plan::LaterStages(stages)) if stages.is_empty() => {
+                rows.push("local plan: no later stages".into())
+            }
+            Some(Plan::LaterStages(stages)) => {
+                let stages = stages
+                    .iter()
+                    .map(|stage| {
+                        stage
+                            .iter()
+                            .map(|g| {
+                                if same(&g.name, &g.lane) {
+                                    g.name.clone()
+                                } else {
+                                    format!("{} on {}", g.name, g.lane)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" + ")
+                    })
+                    .collect::<Vec<_>>();
+                rows.push(format!("local plan: {}", stages.join(" -> ")));
+            }
+            None => {}
+        }
+        if let Some(demand) = &self.demand {
+            rows.push(format!(
+                "{}. The operator knows whether the loop is stopped.",
+                demand.plain()
+            ));
+        }
+        if let Some(next) = &self.next {
+            rows.push(format!("next: {next}"));
+        }
+        rows.join("\n")
+    }
+}

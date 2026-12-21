@@ -15,7 +15,8 @@ use serde_json::Value;
 
 use crate::api::DOCUMENT;
 use crate::api::types::{
-    LaneRow, LaneRowModelLane, LaneRowPersonLane, LaneRowScriptLane, LanesBody, RecipeKind,
+    LaneHead, LaneRow, LaneRowModelLane, LaneRowPersonLane, LaneRowScriptLane, LanesBody,
+    RecipeKind,
 };
 use crate::error::Error;
 use crate::strict::{resolve, variant};
@@ -39,6 +40,25 @@ pub struct Recipe {
 pub struct Lanes {
     pub recipes: Vec<Recipe>,
     pub body: LanesBody,
+}
+
+impl LaneRow {
+    pub(crate) fn head(&self) -> &LaneHead {
+        match self {
+            Self::ModelLane(row) => &row.lane,
+            Self::ScriptLane(row) => &row.lane,
+            Self::PersonLane(row) => &row.lane,
+        }
+    }
+}
+
+impl Lanes {
+    pub(crate) fn row(&self, name: &str) -> Option<&LaneRow> {
+        self.body
+            .lanes
+            .iter()
+            .find(|row| crate::id::same(&row.head().name, name))
+    }
 }
 
 /// `false` becomes `null` where the document's schema is nullable, and nowhere else.

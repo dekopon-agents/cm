@@ -3,9 +3,11 @@
 
 mod first;
 mod neighbours;
+mod why;
 pub use first::first;
 pub(crate) use neighbours::Header;
 pub use neighbours::{Alone, Check, alone};
+pub use why::why;
 
 use std::path::Path;
 
@@ -725,8 +727,12 @@ pub async fn events(ctx: &Ctx, after: Option<u64>, lineage: Option<String>) -> R
     })
 }
 
+async fn read_health() -> Result<types::Health, Error> {
+    call!(api::client(None)?, get_health)
+}
+
 pub async fn health(ctx: &Ctx) -> Result<(), Error> {
-    let health = call!(api::client(None)?, get_health)?;
+    let health = read_health().await?;
     ctx.show(&health, || {
         let ago = |s: Option<u64>| s.map_or("never".to_owned(), |s| format!("{s}s ago"));
         format!(
