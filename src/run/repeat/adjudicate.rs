@@ -486,9 +486,11 @@ fn start(
                 .map_err(|e| Error::Input(format!("passing the kit to the worker: {e}")))?,
         ])
         .arg("--tokens")
-        .arg(&tokens)
-        .arg("--")
-        .args(&duty.command);
+        .arg(&tokens);
+    if let Some(opened) = line.opened {
+        command.arg("--opened").arg(opened.to_string());
+    }
+    command.arg("--").args(&duty.command);
     match &duty.profile {
         Some(profile) => command.env("CLAUDE_CONFIG_DIR", &profile.path),
         None => command.env_remove("CLAUDE_CONFIG_DIR"),
@@ -629,6 +631,9 @@ pub(crate) struct AdjudicateWorker {
     launch: Id,
     #[arg(long)]
     card: Id,
+    /// The event opening this yield, shared across its retries.
+    #[arg(long)]
+    opened: Option<u64>,
     /// The `cm-adjudicator` skill, handed over as read.
     #[arg(long)]
     skill: PathBuf,
@@ -684,10 +689,16 @@ impl AdjudicateWorker {
             &dir,
             &self.command,
             None,
-            None,
             &trace,
             launch,
-            Ends::WithWrite { until: ends },
+            Ends::WithWrite {
+                until: ends,
+                generation: built.seen.detail.generation,
+                pins: &built.pins(),
+                kit: &self.kit,
+                opened: self.opened,
+            },
+            || Ok(()),
         )?;
         let lane: Id = ADJUDICATE.parse().map_err(Error::Input)?;
         let whose = spend::Whose {

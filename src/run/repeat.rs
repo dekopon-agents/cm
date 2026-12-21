@@ -1619,14 +1619,27 @@ pub(crate) struct WorkerGate<'a> {
 pub(crate) type Announce<'a> = Box<dyn FnOnce() + 'a>;
 
 impl<'a> WorkerGate<'a> {
+    fn permission(&mut self) -> Permission<'a, 'a> {
+        self.gate
+            .permission(self.account, self.until, OffsetDateTime::now_utc())
+    }
+
+    fn held(&self, lane: &Id) -> Error {
+        let account = self.account;
+        if let Some(detail) = self.gate.hold() {
+            eprintln!("cm work: {account} held ({detail}), lane {lane}");
+        }
+        Error::WorkerStartHeld {
+            lane: lane.clone(),
+            account: account.to_string(),
+        }
+    }
+
     /// Terminal output can block past the end of the authorization, so nothing is printed for an
     /// allowed request here. The caller sends it, then runs the announcement.
     pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<Announce<'a>>, Error> {
         let account = self.account;
-        match self
-            .gate
-            .permission(account, self.until, OffsetDateTime::now_utc())
-        {
+        match self.permission() {
             Permission::Start => Ok(None),
             Permission::Override(owner) => Ok(Some(Box::new(move || {
                 eprintln!(
@@ -1636,15 +1649,7 @@ impl<'a> WorkerGate<'a> {
             Permission::PushThrough(until) => Ok(Some(Box::new(move || {
                 self.gate.announce(account, until);
             }))),
-            Permission::Hold => {
-                if let Some(detail) = self.gate.hold() {
-                    eprintln!("cm work: {account} held ({detail}), lane {lane}");
-                }
-                Err(Error::WorkerStartHeld {
-                    lane: lane.clone(),
-                    account: account.to_string(),
-                })
-            }
+            Permission::Hold => Err(self.held(lane)),
         }
     }
 }

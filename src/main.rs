@@ -318,6 +318,8 @@ enum ApiCommand {
 
 #[derive(Subcommand)]
 enum SpendCommand {
+    /// Reconcile all local harness starts and endings, including draft checks.
+    Attempts,
     /// Start counting from zero without deleting history. Type reset on a terminal to confirm.
     Reset,
 }
@@ -751,6 +753,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Claim(args) => work::claim(&ctx, args).await,
         Command::Answer(args) => work::answer::run(&ctx, args).await,
         Command::Spend { command: None } => spend::show(&ctx),
+        Command::Spend {
+            command: Some(SpendCommand::Attempts),
+        } => harness::attempt::show(&ctx),
         Command::Spend {
             command: Some(SpendCommand::Reset),
         } => spend::reset(&ctx),

@@ -139,6 +139,24 @@ pub struct Built {
     named: Vec<types::CardView>,
 }
 
+impl Built {
+    /// File revisions carried in the standing of the yield and its subject chain.
+    pub(crate) fn pins(&self) -> Vec<types::Pin> {
+        let mut pins = Vec::new();
+        for view in std::iter::once(&self.seen)
+            .chain(&self.subject)
+            .chain(&self.above)
+        {
+            if let types::RoleView::WorkView(work) = &view.detail.role {
+                pins.push(work.file.clone());
+                pins.extend_from_slice(&work.relies_on);
+                pins.extend(work.carded_from.clone());
+            }
+        }
+        pins
+    }
+}
+
 fn card_id(name: &str) -> Result<Id, Error> {
     name.parse().map_err(|why| Error::BadReply {
         operation: "get_card",
