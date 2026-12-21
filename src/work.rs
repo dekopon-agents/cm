@@ -2548,10 +2548,10 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             dir,
             &plan.command,
             plan.profile_dir(),
-            cancellation.as_deref(),
             &trace,
             launch,
             harness::Ends::WithResult {
+                cancel: cancellation.as_deref(),
                 lease_until,
                 generation,
                 pins: &pins,
@@ -2561,6 +2561,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                     OnRefusal::Ask(previous) => previous.as_ref(),
                 },
             },
+            || Ok(()),
         )
         .map(|mut run| {
             let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);

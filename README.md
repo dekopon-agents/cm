@@ -594,6 +594,7 @@ Drafts carry a check ID without a launch.
 - `running` means the writer still holds the start open for completion.
 - `interrupted` means the writer is gone and there is no receipt. The child may
   or may not have started.
+- `held` means draft authorization expired during setup and the judge never ran.
 - `spawn_failed` means CM could not start the child.
 - `terminal` records how supervision ended, including exit, signal, cancellation
   or cutoff. It does not imply the server received a report.
@@ -602,8 +603,11 @@ Drafts carry a check ID without a launch.
 generation, pins and SHA-256 of the exact stdin packet. Compare `requested` with
 `evidence.model` and `evidence.effort`. For Codex, CM checks the reported thread's
 journal under `$CODEX_HOME/sessions` (default `~/.codex/sessions`) for the named
-turn or the only unambiguous turn. Unknown fields stay null. Cumulative journal
-counters are never charged. Claude's `model_usage` breaks down contributions.
+turn or the only unambiguous turn. Unknown or conflicting fields stay null.
+CM ignores cumulative journal counters. If the journal shows an earlier turn
+or the turn is ambiguous, CM also leaves the terminal token total unresolved.
+Claude's `usage.reasoning_output_tokens` is the reported aggregate thinking count.
+The separate `model_usage` map breaks down contributions.
 Count `usage` and `total_cost_usd` once per attempt, without adding the breakdown.
 
 The private files in `$XDG_STATE_HOME/cm/attempts/` keep metadata only. CM keeps

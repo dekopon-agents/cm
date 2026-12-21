@@ -440,3 +440,33 @@ pub fn attempts(state: &Path) -> Vec<serde_json::Value> {
     assert!(files.is_empty(), "{files:?}");
     rows
 }
+
+pub fn stamp(at: time::OffsetDateTime) -> String {
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        at.date(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
+/// A stderr with no room left, its reader, and how many bytes already fill it.
+pub fn full_stderr() -> (std::process::Stdio, std::os::unix::net::UnixStream, usize) {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+
+    let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let padding = [b'x'; 4096];
+    let mut written = 0;
+    loop {
+        match writer.write(&padding) {
+            Ok(n) => written += n,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("filling test stderr: {error}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+    (OwnedFd::from(writer).into(), reader, written)
+}

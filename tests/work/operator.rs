@@ -666,16 +666,6 @@ fn manual_push_through_authorizes_the_start_once_across_api_retries() {
     assert_eq!(calls.lines().count(), 1, "{calls}");
 }
 
-fn stamp(at: time::OffsetDateTime) -> String {
-    format!(
-        "{}T{:02}:{:02}:{:02}Z",
-        at.date(),
-        at.hour(),
-        at.minute(),
-        at.second()
-    )
-}
-
 #[test]
 fn manual_claude_push_through_requires_usage_but_survives_a_reset() {
     let op = Operator::new(false, FILES);
@@ -708,26 +698,6 @@ fn manual_push_through_rechecks_the_entry_after_retry_output_blocks() {
 #[test]
 fn manual_push_through_rechecks_the_weekly_reset_after_retry_output_blocks() {
     start_blocked_at_push_through_boundary(true);
-}
-
-/// A stderr with no room left, its reader, and how many bytes already fill it.
-fn full_stderr() -> (std::process::Stdio, std::os::unix::net::UnixStream, usize) {
-    use std::io::Write;
-    use std::os::fd::OwnedFd;
-
-    let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
-    writer.set_nonblocking(true).unwrap();
-    let padding = [b'x'; 4096];
-    let mut written = 0;
-    loop {
-        match writer.write(&padding) {
-            Ok(n) => written += n,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(error) => panic!("filling test stderr: {error}"),
-        }
-    }
-    writer.set_nonblocking(false).unwrap();
-    (OwnedFd::from(writer).into(), reader, written)
 }
 
 #[test]
@@ -2924,6 +2894,7 @@ fn attempts_match_only_the_reported_thread_and_unambiguous_turn() {
         "ambiguous",
         "selected",
         "resumed",
+        "journal-only",
         "duplicate",
     ] {
         let op = Operator::new(false, FILES);
@@ -2950,6 +2921,9 @@ if test "$CASE" != missing; then
     id=thread-owned
     if test "$CASE" = wrong; then id=other; fi
     printf '{"type":"session_meta","payload":{"id":"%s","instructions":"PRIVATE_SENTINEL"}}\n' "$id" > "$file"
+    if test "$CASE" = resumed; then
+        echo '{"type":"turn_context","payload":{"turn_id":"old","model":"prior","effort":"low"}}' >> "$file"
+    fi
     echo '{"type":"turn_context","payload":{"turn_id":"turn-2","model":"actual","effort":"high"}}' >> "$file"
     echo '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":123456}}}}' >> "$file"
     if test "$CASE" = ambiguous || test "$CASE" = selected; then
@@ -2958,8 +2932,10 @@ if test "$CASE" != missing; then
     if test "$CASE" = duplicate; then cp "$file" "$dir/rollout-other-thread-owned.jsonl"; fi
 fi
 echo '{"type":"session_meta","payload":{"id":"other"}}' > "$dir/rollout-date-other.jsonl"
-if test "$CASE" = selected; then echo '{"type":"turn.started","turn_id":"turn-2"}'; fi
-if test "$CASE" != resumed; then
+if test "$CASE" = selected || test "$CASE" = resumed; then echo '{"type":"turn.started","turn_id":"turn-2"}'; fi
+if test "$CASE" = resumed; then
+    echo '{"type":"turn.completed","usage":{"input_tokens":123456,"cached_input_tokens":1000,"output_tokens":765}}'
+elif test "$CASE" != journal-only; then
     echo '{"type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}'
 fi
 echo '{"ask":"PRIVATE_SENTINEL"}' > .cm/result.json
@@ -2999,7 +2975,7 @@ echo '{"ask":"PRIVATE_SENTINEL"}' > .cm/result.json
         assert_eq!(row["outcome"], json!({"exit":0}));
         let seen = &row["evidence"];
         assert_eq!(seen["thread_id"], "thread-owned");
-        if matches!(case, "single" | "selected" | "resumed") {
+        if matches!(case, "single" | "selected" | "resumed" | "journal-only") {
             assert_eq!(seen["turn_id"], "turn-2", "{case}: {row}");
             assert_eq!(seen["model"], "actual");
             assert_eq!(seen["effort"], "high");
@@ -3012,13 +2988,19 @@ echo '{"ask":"PRIVATE_SENTINEL"}' > .cm/result.json
         assert_eq!(spend.len(), 1);
         assert!(spend[0]["session_id"].is_null());
         assert!(requests[2].path.ends_with("/asks"));
-        if case == "resumed" {
-            assert!(seen["usage"].is_null());
-            assert!(requests[2].json()["usage"].is_null());
+        if matches!(case, "resumed" | "ambiguous" | "journal-only") {
+            assert!(seen["usage"].is_null(), "{case}: {seen}");
         } else {
             assert_eq!(seen["usage"]["input_tokens"], 0);
             assert_eq!(seen["usage"]["output_tokens"], 0);
             assert!(seen["usage"]["cache_write_input_tokens"].is_null());
+        }
+        if case == "resumed" {
+            assert_eq!(requests[2].json()["usage"]["input_tokens"], 123456);
+            assert_eq!(spend[0]["usage"]["input_tokens"], 123456);
+        } else if case == "journal-only" {
+            assert!(requests[2].json()["usage"].is_null());
+        } else {
             assert_eq!(
                 requests[2].json()["usage"],
                 json!({"input_tokens":0,"cached_input_tokens":0,"output_tokens":0})
@@ -3036,7 +3018,7 @@ fn attempts_preserve_mixed_claude_keys_and_one_meter() {
     let event = json!({"type":"result","result":"PRIVATE_SENTINEL","session_id":"session-1",
         "usage":{"input_tokens":3,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":5},
         "modelUsage":{"model-a":{"inputTokens":3,"costUSD":0.2,"canonicalModel":"PRIVATE_SENTINEL"},
-                      "model-b[1m]":{"outputTokens":0,"cacheReadInputTokens":5,"costUSD":0.1}},
+                      "provider/model-b[1m]@20260101":{"outputTokens":0,"cacheReadInputTokens":5,"costUSD":0.1}},
         "total_cost_usd":0.3});
     tool(
         &op.path("bin"),
@@ -3053,7 +3035,10 @@ fn attempts_preserve_mixed_claude_keys_and_one_meter() {
     assert_eq!(seen["model_usage"].as_object().unwrap().len(), 2);
     assert_eq!(seen["model_usage"]["model-a"]["input_tokens"], 3);
     assert!(seen["model_usage"]["model-a"]["output_tokens"].is_null());
-    assert_eq!(seen["model_usage"]["model-b[1m]"]["output_tokens"], 0);
+    assert_eq!(
+        seen["model_usage"]["provider/model-b[1m]@20260101"]["output_tokens"],
+        0
+    );
     assert_eq!(seen["usage"]["input_tokens"], 3);
     assert_eq!(seen["usage"]["cached_input_tokens"], 5);
     assert_eq!(seen["total_cost_usd"], 0.3);

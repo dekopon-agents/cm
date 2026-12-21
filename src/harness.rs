@@ -35,6 +35,13 @@ const DRAIN: Duration = Duration::from_secs(10);
 /// are passed through without being parsed.
 const LINE: usize = 16 * 1024 * 1024;
 
+// Capture is best effort even when the diagnostic pipe has closed.
+fn diagnose(message: std::fmt::Arguments<'_>) {
+    if let Err(error) = writeln!(std::io::stderr(), "cm: {message}") {
+        tracing::warn!(%error, "writing harness attempt diagnostic");
+    }
+}
+
 pub struct Run {
     pub attempt_id: Option<crate::Id>,
     pub status: Ran,
@@ -83,6 +90,7 @@ pub(crate) enum Ends<'a> {
     /// A claim's worker, cut with ten minutes of its lease left (never on a person's lane):
     /// Codex writes its last message to `.cm/result.json`, held to `.cm/result.schema.json`.
     WithResult {
+        cancel: Option<&'a Path>,
         lease_until: Option<u64>,
         generation: u64,
         pins: &'a [Pin],
@@ -91,6 +99,7 @@ pub(crate) enum Ends<'a> {
     },
     /// A draft check has no lease and reserves stdout for the verdict.
     Draft {
+        cancel: &'a Path,
         check: &'a str,
         pins: &'a [Pin],
         engine: &'a EngineRow,
@@ -118,10 +127,10 @@ pub fn ran(
     dir: &Path,
     command: &[String],
     profile: Option<&Path>,
-    cancel: Option<&Path>,
     trace: &Span,
     launch: Launch<'_>,
     ends: Ends<'_>,
+    authorize: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Run, Error> {
     let [program, args @ ..] = command else {
         return Err(Error::Input("no command to run".to_owned()));
@@ -169,10 +178,10 @@ pub fn ran(
     let attempt = attempt::begin(launch, ends, &packet);
     let mut child = command
         .current_dir(dir)
-        .supervised(program)
-        .inspect_err(|_| {
+        .supervised(program, authorize)
+        .inspect_err(|error| {
             if let Some(start) = &attempt {
-                start.finish(attempt::Status::SpawnFailed);
+                start.not_started(error);
             }
         })?;
     let mut evidence = evidence::Events::default();
@@ -197,10 +206,14 @@ pub fn ran(
         }
     });
     let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
-    let lease_until = match ends {
-        Ends::WithResult { lease_until, .. } => lease_until,
-        Ends::WithWrite { until, .. } => Some(until),
-        Ends::Draft { .. } => None,
+    let (lease_until, cancel) = match ends {
+        Ends::WithResult {
+            lease_until,
+            cancel,
+            ..
+        } => (lease_until, cancel),
+        Ends::WithWrite { until, .. } => (Some(until), None),
+        Ends::Draft { cancel, .. } => (None, Some(cancel)),
     };
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let mut session_id = None;

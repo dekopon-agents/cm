@@ -1,7 +1,7 @@
 //! Keep only measured fields. Provider totals belong to the attempt once,
 //! even when Claude attributes parts of the work to several model keys.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -45,12 +45,13 @@ impl Tokens {
                 "cacheCreationInputTokens",
             ]),
             output_tokens: count(&["output_tokens", "outputTokens"]),
-            reasoning_output_tokens: count(&["reasoning_output_tokens", "thinkingTokens"]),
+            reasoning_output_tokens: count(&["reasoning_output_tokens", "thinkingTokens"])
+                .or_else(|| value["output_tokens_details"]["thinking_tokens"].as_u64()),
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 enum Observed {
     #[default]
     Unknown,
@@ -60,12 +61,21 @@ enum Observed {
 
 impl Observed {
     fn see(&mut self, value: Option<&str>) {
-        if let Some(value) = value.filter(|s| label(s)) {
-            match self {
-                Self::Unknown => *self = Self::One(value.to_owned()),
-                Self::One(old) if old != value => *self = Self::Ambiguous,
-                _ => {}
-            }
+        if let Some(value) = value {
+            self.merge(if label(value) {
+                Self::One(value.to_owned())
+            } else {
+                Self::Ambiguous
+            });
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        match (&*self, &other) {
+            (_, Self::Unknown) => {}
+            (Self::Unknown, _) => *self = other,
+            (Self::One(a), Self::One(b)) if a == b => {}
+            _ => *self = Self::Ambiguous,
         }
     }
 
@@ -85,21 +95,40 @@ fn label(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-:[]+".contains(&b))
 }
 
+// Provider-qualified Claude keys can include a namespace and a dated version.
+fn model_key(key: &str) -> bool {
+    let (name, version) = key
+        .split_once('@')
+        .map_or((key, None), |(name, version)| (name, Some(version)));
+    key.len() <= 256
+        && version.is_none_or(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        && name
+            .split('/')
+            .all(|part| !matches!(part, "." | "..") && label(part))
+}
+
 #[derive(Default)]
 pub(super) struct Events {
+    early: Reading,
+    first: Option<(Final, Reading)>,
+}
+
+#[derive(PartialEq)]
+enum Final {
+    Completed,
+    Failed,
+    Result(Option<bool>),
+}
+
+#[derive(Default, PartialEq)]
+struct Reading {
     thread: Observed,
     turn: Observed,
     model: Observed,
     effort: Observed,
-    report: Report,
-}
-
-#[derive(Default)]
-enum Report {
-    #[default]
-    Missing,
-    Partial(Evidence),
-    Final(Evidence),
+    usage: Option<Tokens>,
+    total_cost_usd: Option<f64>,
+    model_usage: BTreeMap<String, Tokens>,
 }
 
 impl Events {
@@ -107,11 +136,12 @@ impl Events {
         #[derive(Deserialize)]
         struct Line {
             r#type: Option<String>,
+            is_error: Option<bool>,
             thread_id: Option<String>,
             turn_id: Option<String>,
             model: Option<String>,
-            #[serde(alias = "reasoning_effort")]
             effort: Option<String>,
+            reasoning_effort: Option<String>,
             usage: Option<Value>,
             total_cost_usd: Option<Value>,
             #[serde(rename = "modelUsage")]
@@ -124,97 +154,131 @@ impl Events {
             return;
         };
         let terminal = match event.r#type.as_deref() {
-            Some("thread.started") => {
-                self.thread.see(event.thread_id.as_deref());
-                return;
-            }
-            Some("turn.started") => {
-                self.turn.see(event.turn_id.as_deref());
-                self.thread.see(event.thread_id.as_deref());
-                self.model.see(event.model.as_deref());
-                self.effort.see(event.effort.as_deref());
-                return;
-            }
-            Some("turn.completed" | "turn.failed" | "result") => true,
-            None if event.usage.is_some() || event.models.is_some() => false,
+            Some("thread.started" | "turn.started") => None,
+            Some("turn.completed") => Some(Final::Completed),
+            Some("turn.failed") => Some(Final::Failed),
+            Some("result") => Some(Final::Result(event.is_error)),
+            None if event.usage.is_some() || event.models.is_some() => None,
             _ => return,
         };
-        let usage = event.usage.filter(Value::is_object);
-        let field = |key: &str| usage.as_ref()?[key].as_str().map(str::to_owned);
-        let reading = Evidence {
-            thread_id: event.thread_id.filter(|s| label(s)),
-            turn_id: event.turn_id.filter(|s| label(s)),
-            model: event.model.or_else(|| field("model")).filter(|s| label(s)),
-            effort: event
-                .effort
-                .or_else(|| field("effort"))
-                .or_else(|| field("reasoning_effort"))
-                .filter(|s| label(s)),
-            usage: usage.as_ref().map(Tokens::read),
-            total_cost_usd: event
-                .total_cost_usd
-                .and_then(|v| v.as_f64())
-                .filter(|v| *v >= 0.),
-            model_usage: event
-                .models
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(key, _)| label(key))
-                .map(|(key, usage)| (key, Tokens::read(&usage)))
-                .collect(),
-        };
-        if let Report::Final(first) = &self.report {
-            if terminal && first != &reading {
-                eprintln!(
-                    "cm: conflicting harness final reports, keeping the first attempt reading"
-                );
-            }
-            return;
-        }
-        self.report = if terminal {
-            Report::Final(reading)
+        // Compare each final on its own. A repeat must never change the
+        // observations that will be reconciled with the journal.
+        let mut reading = Reading::default();
+        let target = if terminal.is_some() {
+            &mut reading
+        } else if self.first.is_none() {
+            &mut self.early
         } else {
-            Report::Partial(reading)
+            return;
         };
-    }
-
-    pub(super) fn finish(mut self) -> Evidence {
-        let mut evidence = match self.report {
-            Report::Missing => Evidence::default(),
-            Report::Partial(reading) | Report::Final(reading) => reading,
-        };
-        self.thread.see(evidence.thread_id.as_deref());
-        self.turn.see(evidence.turn_id.take().as_deref());
-        self.model.see(evidence.model.as_deref());
-        self.effort.see(evidence.effort.as_deref());
-        for key in evidence.model_usage.keys() {
-            self.model.see(Some(key));
+        target.thread.see(event.thread_id.as_deref());
+        target.turn.see(event.turn_id.as_deref());
+        target.model.see(event.model.as_deref());
+        target.effort.see(event.effort.as_deref());
+        target.effort.see(event.reasoning_effort.as_deref());
+        if let Some(usage) = event.usage.filter(Value::is_object) {
+            target.model.see(usage["model"].as_str());
+            target.effort.see(usage["effort"].as_str());
+            target.effort.see(usage["reasoning_effort"].as_str());
+            target.usage = Some(Tokens::read(&usage));
         }
-        evidence.thread_id = self.thread.value();
-        if !matches!(self.turn, Observed::Ambiguous) {
-            evidence.turn_id = self.turn.value();
-            if let Some(thread) = &evidence.thread_id {
-                match journal(thread, evidence.turn_id.as_deref()) {
-                    Ok(Some(context)) => {
-                        evidence.turn_id = Some(context.turn);
-                        self.model.see(context.model.as_deref());
-                        self.effort.see(context.effort.as_deref());
-                    }
-                    Ok(None) => {}
-                    Err(e) => eprintln!("cm: could not read harness attempt journal: {e}"),
+        if let Some(cost) = event.total_cost_usd {
+            target.total_cost_usd = cost.as_f64().filter(|v| *v >= 0.);
+        }
+        if let Some(models) = event.models {
+            for (key, usage) in models {
+                if model_key(&key) {
+                    target.model.merge(Observed::One(key.clone()));
+                    target.model_usage.insert(key, Tokens::read(&usage));
+                } else {
+                    // A discarded key cannot turn a mixed run into a single-model run.
+                    target.model = Observed::Ambiguous;
                 }
             }
         }
-        evidence.model = self.model.value();
-        evidence.effort = self.effort.value();
-        evidence
+        if let Some(kind) = terminal {
+            let report = (kind, reading);
+            match &self.first {
+                Some(first) if first != &report => super::diagnose(format_args!(
+                    "conflicting harness final reports, keeping the first attempt reading"
+                )),
+                Some(_) => {}
+                None => self.first = Some(report),
+            }
+        }
+    }
+
+    pub(super) fn finish(self) -> Evidence {
+        let mut seen = self.early;
+        if let Some((_, reading)) = self.first {
+            seen.thread.merge(reading.thread);
+            seen.turn.merge(reading.turn);
+            seen.model.merge(reading.model);
+            seen.effort.merge(reading.effort);
+            seen.usage = reading.usage.or(seen.usage);
+            seen.total_cost_usd = reading.total_cost_usd.or(seen.total_cost_usd);
+            if !reading.model_usage.is_empty() {
+                seen.model_usage = reading.model_usage;
+            }
+        }
+        if matches!(seen.thread, Observed::Ambiguous) {
+            return Evidence::default();
+        }
+        let thread_id = seen.thread.value();
+        if matches!(seen.turn, Observed::Ambiguous) {
+            return Evidence {
+                thread_id,
+                ..Evidence::default()
+            };
+        }
+        let mut turn_id = seen.turn.value();
+        if let Some(thread) = &thread_id {
+            match journal(thread, turn_id.as_deref()) {
+                Ok(Some(Context::Matched {
+                    turn,
+                    model,
+                    effort,
+                    resumed,
+                })) => {
+                    turn_id = Some(turn);
+                    seen.model.merge(model);
+                    seen.effort.merge(effort);
+                    if resumed {
+                        seen.usage = None;
+                    }
+                }
+                Ok(Some(Context::Ambiguous)) => {
+                    return Evidence {
+                        thread_id,
+                        ..Evidence::default()
+                    };
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    super::diagnose(format_args!("could not read harness attempt journal: {e}"))
+                }
+            }
+        }
+        Evidence {
+            thread_id,
+            turn_id,
+            model: seen.model.value(),
+            effort: seen.effort.value(),
+            usage: seen.usage,
+            total_cost_usd: seen.total_cost_usd,
+            model_usage: seen.model_usage,
+        }
     }
 }
 
-struct Context {
-    turn: String,
-    model: Option<String>,
-    effort: Option<String>,
+enum Context {
+    Ambiguous,
+    Matched {
+        turn: String,
+        model: Observed,
+        effort: Observed,
+        resumed: bool,
+    },
 }
 
 // Only inspect the named thread's rollout. Never choose by recency or checkout.
@@ -261,7 +325,8 @@ fn context(
     thread: &str,
     turn: Option<&str>,
 ) -> io::Result<Option<Context>> {
-    let mut turns = BTreeSet::new();
+    let mut first = None;
+    let mut multiple = false;
     let mut model = Observed::default();
     let mut effort = Observed::default();
     let mut found = false;
@@ -285,18 +350,18 @@ fn context(
         }
         let event: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         let payload = &event["payload"];
-        match event["type"].as_str() {
+        let id = match event["type"].as_str() {
             Some("session_meta") => {
                 if payload["id"] != thread {
                     return Ok(None);
                 }
                 verified = true;
+                continue;
             }
             Some("turn_context") => {
                 let Some(id) = payload["turn_id"].as_str().filter(|id| label(id)) else {
                     return Ok(None);
                 };
-                turns.insert(id.to_owned());
                 if turn.is_none_or(|wanted| wanted == id) {
                     found = true;
                     for settings in [payload, &payload["collaboration_mode"]["settings"]] {
@@ -306,26 +371,35 @@ fn context(
                         }
                     }
                 }
+                id
             }
-            Some("event_msg") => {
-                if let Some(id) = payload["turn_id"].as_str() {
-                    turns.insert(id.to_owned());
-                }
-                // token_count totals may include an earlier session. Without
-                // a baseline they say nothing about this attempt's usage.
-            }
-            _ => {}
-        }
+            Some("event_msg") => match payload["turn_id"].as_str() {
+                Some(id) => id,
+                None => continue,
+            },
+            _ => continue,
+        };
+        multiple |= first.get_or_insert_with(|| id.to_owned()) != id;
     }
-    if !verified || !found || (turn.is_none() && turns.len() != 1) {
+    if !verified {
         return Ok(None);
     }
-    Ok(turn
-        .map(str::to_owned)
-        .or_else(|| turns.pop_first())
-        .map(|turn| Context {
-            turn,
-            model: model.value(),
-            effort: effort.value(),
-        }))
+    // A thread total with an earlier turn has no known starting point.
+    // Never use the last turn or the last token_count as a substitute.
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    if turn.is_none() && multiple {
+        return Ok(Some(Context::Ambiguous));
+    }
+    let resumed = turn.is_some_and(|id| id != first);
+    if !found && !resumed {
+        return Ok(None);
+    }
+    Ok(Some(Context::Matched {
+        resumed,
+        turn: turn.map_or(first, str::to_owned),
+        model,
+        effort,
+    }))
 }

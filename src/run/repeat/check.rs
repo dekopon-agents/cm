@@ -301,7 +301,7 @@ impl Judge {
             account: Some(&key),
         };
         let trace = Span::new("cm.card.check", launch);
-        let gate = WorkerGate {
+        let mut gate = WorkerGate {
             account,
             until: overrides.push_through.get(&key),
             gate: Gate::manual(account, path, overrides.gauge_override.get(&key)),
@@ -309,18 +309,27 @@ impl Judge {
         if cancel.try_exists().map_err(|e| Error::io(cancel, e))? {
             return Err(Error::Input("draft check interrupted".into()));
         }
-        let announce = gate.authorize(&lane)?;
+        // Skip capture for checks already held. Recheck the same reading
+        // just before spawn since capture and watcher setup can block.
+        if matches!(gate.permission(), super::Permission::Hold) {
+            return Err(gate.held(&lane));
+        }
+        let mut announce = None;
         let run = harness::ran(
             dir,
             &command,
             path,
-            Some(cancel),
             &trace,
             launch,
             Ends::Draft {
+                cancel,
                 check: &check,
                 engine: &engine,
                 pins: &pins,
+            },
+            || {
+                announce = gate.authorize(&lane)?;
+                Ok(())
             },
         );
         if let Some(announce) = announce {

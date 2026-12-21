@@ -512,6 +512,7 @@ fn weekly_hold_prevents_launch_unless_owner_allows_it() {
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
         assert!(text(&out).1.contains(reason), "{:?}", text(&out));
+        assert!(!dir.join("state/cm/attempts").exists());
         assert!(!dir.join("checkout").exists());
         assert_eq!(api.requests().len(), 1);
         draft.cleaned();
@@ -650,4 +651,205 @@ fn failed_cleanup_names_the_checkout_and_keeps_the_judge_error() {
         assert!(error.contains(reason), "{error}");
     }
     assert_eq!(api.requests().len(), 1);
+}
+
+#[test]
+fn claude_thinking_totals_are_independent_of_model_contributions() {
+    for (stream, total, contribution) in [
+        (include_str!("run_loop/claude/two-calls.jsonl"), 0, 0),
+        (include_str!("run_loop/claude/subagent.jsonl"), 526, 641),
+    ] {
+        let (draft, api) = (Draft::new(), engine_api("claude-print"));
+        let out = draft
+            .command(&api, ACCEPT)
+            .env("SESSION", r#"{"session_id":"session-2"}"#)
+            .env("COUNTS", stream.lines().last().unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let rows = common::attempts(&draft.root.path().join("state"));
+        assert_eq!(rows.len(), 1);
+        let evidence = &rows[0]["evidence"];
+        assert_eq!(evidence["usage"]["reasoning_output_tokens"], total);
+        assert_eq!(
+            evidence["model_usage"]["claude-haiku-5-5"]["reasoning_output_tokens"],
+            contribution
+        );
+        let sent = draft.sent(&api, &draft.tip);
+        assert_eq!(
+            sent["usage"]["output_tokens"],
+            evidence["usage"]["output_tokens"]
+        );
+        assert!(sent["usage"].get("reasoning_output_tokens").is_none());
+    }
+}
+
+#[test]
+fn draft_push_through_expires_while_capture_is_blocked() {
+    blocked_capture("99", "push_through", "entry lapsed");
+}
+
+#[test]
+fn draft_gauge_override_expires_while_capture_is_blocked() {
+    blocked_capture("null", "gauge_override", "gauge_override ended");
+}
+
+fn blocked_capture(used: &str, entry: &str, reason: &str) {
+    use std::io::Read;
+    use time::{Duration, OffsetDateTime};
+
+    let (draft, api) = (Draft::new(), api());
+    let dir = draft.root.path();
+    fs::create_dir_all(dir.join("state/cm")).unwrap();
+    fs::write(dir.join("state/cm/attempts"), b"occupied").unwrap();
+    let (stderr, mut reader, padding) = common::full_stderr();
+    let expiry = OffsetDateTime::now_utc() + Duration::seconds(5);
+    let until = common::stamp(expiry);
+    let reset = common::stamp(expiry + Duration::minutes(30));
+    let reading = if entry == "gauge_override" {
+        "used = 70,"
+    } else {
+        ""
+    };
+    let settings = draft.read("settings.toml");
+    fs::write(
+        dir.join("settings.toml"),
+        format!("{entry} = [{{ account = 'codex', {reading} until = '{until}' }}]\n{settings}"),
+    )
+    .unwrap();
+    tool(
+        dir,
+        "codexbar",
+        &format!(
+            r#"
+echo read >> "$OUT/gauge"
+echo '[{{"usage":{{"secondary":{{"usedPercent":{used},"resetsAt":"{reset}"}}}}}}]'
+"#
+        ),
+    );
+    let child = draft
+        .command(&api, ACCEPT)
+        .stdout(std::process::Stdio::piped())
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    // Leave the capture diagnostic blocked until the permission has expired.
+    if let Ok(delay) = std::time::Duration::try_from(expiry - OffsetDateTime::now_utc()) {
+        std::thread::sleep(delay);
+    }
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let log = std::str::from_utf8(&output[padding..]).unwrap();
+    assert!(
+        log.contains("could not record harness attempt start"),
+        "{log}"
+    );
+    assert_eq!(out.status.code(), Some(2), "{log}");
+    assert!(log.contains(reason), "{log}");
+    assert!(!dir.join("checkout").exists());
+    assert_eq!(api.requests().len(), 1);
+    assert_eq!(
+        draft.read("gauge").lines().count(),
+        if used == "99" { 1 } else { 2 }
+    );
+    draft.cleaned();
+}
+
+#[test]
+fn disconnected_capture_diagnostics_do_not_stop_draft_delivery() {
+    let (draft, api) = (Draft::new(), api());
+    let journals = draft.root.path().join("codex-home/sessions");
+    fs::create_dir_all(&journals).unwrap();
+    fs::write(journals.join("thread-1.jsonl"), b"{").unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = draft
+        .command(&api, ACCEPT)
+        .stderr(writer)
+        .env(
+            "COUNTS",
+            format!(
+                r#"{{"type":"turn.completed","usage":{USAGE}}}
+{{"type":"turn.failed","usage":{USAGE}}}"#
+            ),
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(draft.sent(&api, &draft.tip)["verdict"], "accept");
+    let rows = common::attempts(&draft.root.path().join("state"));
+    assert_eq!(rows[0]["evidence"]["usage"]["input_tokens"], 21);
+}
+
+#[test]
+fn contradictory_turns_and_settings_never_resolve_to_a_pair() {
+    for (start, end, extra) in [
+        (
+            r#"{"type":"turn.started","turn_id":"a","model":"m","effort":"high"}"#,
+            r#"{"type":"turn.completed","turn_id":"b"}"#,
+            "",
+        ),
+        (
+            "",
+            r#"{"type":"turn.completed","model":"m","effort":"high","usage":{"model":"n","reasoning_effort":"low"}}"#,
+            "",
+        ),
+        (
+            "",
+            r#"{"type":"turn.completed","model":"m","effort":"high"}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"a","model":"m","effort":"high"}}
+{"type":"turn_context","payload":{"turn_id":"a","model":"n","effort":"low"}}"#,
+        ),
+    ] {
+        let (draft, api) = (Draft::new(), api());
+        let journals = draft.root.path().join("codex-home/sessions");
+        fs::create_dir_all(&journals).unwrap();
+        fs::write(
+            journals.join("thread-1.jsonl"),
+            format!(
+                "{}\n{extra}",
+                r#"{"type":"session_meta","payload":{"id":"thread-1"}}"#
+            ),
+        )
+        .unwrap();
+        let out = draft
+            .command(&api, ACCEPT)
+            .env("COUNTS", format!("{start}\n{end}"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let rows = common::attempts(&draft.root.path().join("state"));
+        let evidence = &rows[0]["evidence"];
+        assert!(
+            evidence["model"].is_null() && evidence["effort"].is_null(),
+            "{evidence}"
+        );
+    }
+}
+
+#[test]
+fn conflicting_final_kinds_keep_partial_usage_and_warn_once() {
+    let (draft, api) = (Draft::new(), api());
+    let out = draft
+        .command(&api, ACCEPT)
+        .env(
+            "COUNTS",
+            r#"{"usage":{"input_tokens":7}}
+{"type":"turn.failed"}
+{"type":"turn.failed"}
+{"type":"turn.completed"}"#,
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let rows = common::attempts(&draft.root.path().join("state"));
+    assert_eq!(rows[0]["evidence"]["usage"]["input_tokens"], 7);
+    assert_eq!(
+        text(&out)
+            .1
+            .matches("conflicting harness final reports")
+            .count(),
+        1
+    );
 }

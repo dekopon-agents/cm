@@ -51,6 +51,7 @@ enum Stage {
 pub(super) enum Status {
     Running,
     Interrupted,
+    Held,
     SpawnFailed,
     Terminal {
         outcome: Outcome,
@@ -139,6 +140,7 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet: &[u8]) -> Option
             check,
             engine,
             pins,
+            ..
         } => (
             Stage::Draft {
                 check: check.to_owned(),
@@ -167,7 +169,9 @@ pub(super) fn begin(launch: Launch<'_>, ends: Ends<'_>, packet: &[u8]) -> Option
     match write() {
         Ok(attempt) => Some(attempt),
         Err(error) => {
-            eprintln!("cm: could not record harness attempt start: {error}");
+            super::diagnose(format_args!(
+                "could not record harness attempt start: {error}"
+            ));
             None
         }
     }
@@ -205,16 +209,23 @@ impl Start {
 }
 
 impl Attempt {
+    pub(super) fn not_started(&self, error: &Error) {
+        self.finish(match error {
+            Error::WorkerStartHeld { .. } => Status::Held,
+            _ => Status::SpawnFailed,
+        });
+    }
+
     pub(super) fn finish(&self, status: Status) {
         let receipt = Receipt {
             ended_at: tokens::now(),
             status,
         };
         if let Err(error) = self.record(&receipt) {
-            eprintln!(
-                "cm: could not record harness attempt {} ending: {error}",
+            super::diagnose(format_args!(
+                "could not record harness attempt {} ending: {error}",
                 self.id
-            );
+            ));
         }
     }
 
@@ -296,6 +307,7 @@ pub(crate) fn show(ctx: &Ctx) -> Result<(), Error> {
                 let status = match &row.status {
                     Status::Running => "running".to_owned(),
                     Status::Interrupted => "interrupted".to_owned(),
+                    Status::Held => "held".to_owned(),
                     Status::SpawnFailed => "spawn_failed".to_owned(),
                     Status::Terminal { outcome, .. } => match outcome {
                         Outcome::Exit(code) => format!("terminal exit {code}"),
@@ -319,10 +331,8 @@ pub(crate) fn show(ctx: &Ctx) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn replay_preserves_the_first_receipt_and_reports_conflicts() {
-        let root = tempfile::tempdir().unwrap();
-        let attempt = Start {
+    fn draft(root: &Path) -> Attempt {
+        Start {
             attempt: Id::random().unwrap(),
             started_at: 1,
             epoch: "demo".into(),
@@ -337,8 +347,29 @@ mod tests {
             pins: vec![],
             packet_sha256: git::sha256(b"packet"),
         }
-        .publish(root.path().to_owned())
-        .unwrap();
+        .publish(root.to_owned())
+        .unwrap()
+    }
+
+    #[test]
+    fn expired_authorization_closes_the_published_start_as_held() {
+        let root = tempfile::tempdir().unwrap();
+        let attempt = draft(root.path());
+        attempt.not_started(&Error::WorkerStartHeld {
+            lane: "review".parse().unwrap(),
+            account: "codex".into(),
+        });
+        let read = rows(root.path()).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].start.attempt, attempt.id);
+        assert!(read[0].ended_at.is_some());
+        assert!(matches!(read[0].status, Status::Held));
+    }
+
+    #[test]
+    fn replay_preserves_the_first_receipt_and_reports_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let attempt = draft(root.path());
         let mut receipt = Receipt {
             ended_at: 2,
             status: Status::Terminal {

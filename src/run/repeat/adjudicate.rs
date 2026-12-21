@@ -689,7 +689,6 @@ impl AdjudicateWorker {
             &dir,
             &self.command,
             None,
-            None,
             &trace,
             launch,
             Ends::WithWrite {
@@ -699,6 +698,7 @@ impl AdjudicateWorker {
                 kit: &self.kit,
                 opened: self.opened,
             },
+            || Ok(()),
         )?;
         let lane: Id = ADJUDICATE.parse().map_err(Error::Input)?;
         let whose = spend::Whose {
