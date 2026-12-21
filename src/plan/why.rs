@@ -3,6 +3,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -14,7 +15,7 @@ use crate::api::types::{
 };
 use crate::id::{Id, same};
 use crate::lanes::Lanes;
-use crate::{Ctx, Error, run};
+use crate::{Ctx, Error};
 
 #[derive(Serialize)]
 struct Report {
@@ -222,12 +223,9 @@ fn plan(table: &Result<Lanes, Error>, card: &CardView, children: &[CardView]) ->
     Plan::LaterStages(head.after[opened..].to_vec())
 }
 
-pub async fn why(ctx: &Ctx, card: &Id) -> Result<(), Error> {
+pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
-    let table = ctx
-        .config()
-        .and_then(|config| config.lanes())
-        .and_then(|p| run::read_lanes(&p));
+    let table = ctx.lane_table(lanes).map(|(_, table)| table);
     let mut reads = Reads {
         epoch,
         seen: BTreeSet::from([card.as_str().to_ascii_lowercase()]),
@@ -279,7 +277,7 @@ pub async fn why(ctx: &Ctx, card: &Id) -> Result<(), Error> {
     // A worker may already hold one dependency while another can move now.
     let next = steps
         .iter()
-        .find_map(|step| step.command(table))
+        .find_map(|step| step.command(table, lanes))
         .map(|args| format!("cm {args} --epoch {epoch}"))
         .or_else(|| steps.iter().find_map(Step::wait))
         .or_else(|| {
@@ -296,7 +294,7 @@ pub async fn why(ctx: &Ctx, card: &Id) -> Result<(), Error> {
 }
 
 impl Step {
-    fn command(&self, table: Option<&Lanes>) -> Option<String> {
+    fn command(&self, table: Option<&Lanes>, lanes: Option<&Path>) -> Option<String> {
         let (lane, card) = (&self.lane, &self.card);
         match self.queue.as_ref()? {
             Place::Held(HoldView::PausedHold(h)) => {
@@ -312,7 +310,11 @@ impl Step {
                     && !same(lane, crate::worktree::MERGE)
                     && matches!(table?.row(lane), Some(LaneRow::ModelLane(_)))
                 {
-                    return Some(format!("work --lane {lane} --card {card}"));
+                    let mut args = format!("work --lane {lane} --card {card}");
+                    if let Some(path) = lanes {
+                        args.push_str(&format!(" --lanes {}", super::shell_word(path.to_str()?)));
+                    }
+                    return Some(args);
                 }
                 None
             }

@@ -230,7 +230,12 @@ Example settings.toml prices in USD per million tokens
     /// What holds a card, its gates and the next action (read token).
     ///
     /// Later stages come from the local lane table configured for cm work.
-    Why { card: Id },
+    Why {
+        card: Id,
+        /// Lane table file. Defaults to the user's cm config or lanes.toml beside it.
+        #[arg(long)]
+        lanes: Option<PathBuf>,
+    },
     /// A card's packet: a claim's with --generation, else one built from the card (read token).
     ///
     /// With --generation, that claim's packet as its worker was handed it (or with a work
@@ -598,6 +603,15 @@ impl Ctx {
         Ok(self.config.get_or_init(|| config))
     }
 
+    fn lane_table(
+        &self,
+        given: Option<&std::path::Path>,
+    ) -> Result<(PathBuf, lanes::Lanes), Error> {
+        let path = given.map_or_else(|| self.config()?.lanes(), |p| Ok(p.to_owned()))?;
+        let table = run::read_lanes(&path)?;
+        Ok((path, table))
+    }
+
     pub fn epoch(&self) -> Result<&Id, Error> {
         if let Some(epoch) = self.epoch.as_ref().or_else(|| self.default_epoch.get()) {
             return Ok(epoch);
@@ -773,7 +787,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Release(args) => work::close(&ctx, work::Closing::Release(args)).await,
         Command::Lapse(args) => work::lapse(&ctx, args).await,
         Command::Child(args) => work::child(&ctx, args).await,
-        Command::Why { card } => plan::why(&ctx, &card).await,
+        Command::Why { card, lanes } => plan::why(&ctx, &card, lanes.as_deref()).await,
         Command::Demand => plan::demand(&ctx).await,
         Command::Start { lane } => plan::start(&ctx, &lane).await,
         Command::Fault { lane, reason } => plan::fault(&ctx, &lane, reason).await,

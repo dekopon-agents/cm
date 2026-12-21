@@ -30,6 +30,16 @@ fn queue(lane: &str, cards: &[(&str, Value)]) -> Value {
 
 /// Every part must appear in this order. The last one must end the output.
 fn explain(views: Vec<Value>, queues: Vec<Value>, table: Option<&str>, parts: &[&str]) -> Value {
+    explain_with(views, queues, table, parts, &[])
+}
+
+fn explain_with(
+    views: Vec<Value>,
+    queues: Vec<Value>,
+    table: Option<&str>,
+    parts: &[&str],
+    args: &[&str],
+) -> Value {
     let api = StandIn::start(move |req, _| {
         let path = req.path.strip_prefix("/v1/epochs/demo/").unwrap();
         let reply = views
@@ -60,6 +70,7 @@ fn explain(views: Vec<Value>, queues: Vec<Value>, table: Option<&str>, parts: &[
             .env("XDG_CONFIG_HOME", dir.path())
             .env("CM_TOKEN_DIR", dir.path())
             .args(["why", "a", "--epoch", "demo"])
+            .args(args)
             .args(extra)
             .output()
             .unwrap();
@@ -236,6 +247,25 @@ kit = { harness = "codex", model = "model-a", effort = "high", recipe = { templa
 limits = { capacity = 1, lease = 3600, attempts = 3 }
 lane = { name = "review", asks = 2, preflight = false, after = [], adopts = false }
 "#;
+
+#[test]
+fn explicit_lanes_override_config_and_follow_the_work_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("local plan.toml");
+    std::fs::write(&file, TABLE).unwrap();
+    let path = file.to_str().unwrap();
+    let data = explain_with(
+        vec![work("a", "review", &[])],
+        vec![queue("review", &[("a", Value::Null)])],
+        Some("invalid"),
+        &[
+            "local plan: no later stages",
+            &format!("next: cm work --lane review --card a --lanes '{path}' --epoch demo"),
+        ],
+        &["--lanes", path],
+    );
+    assert_eq!(data["local_plan"]["later_stages"], json!([]));
+}
 
 fn review(table: Option<&str>, end: &[&str]) -> Value {
     let mut a = work("a", "build", &[("pending", "review")]);

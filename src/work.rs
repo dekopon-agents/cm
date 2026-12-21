@@ -2378,11 +2378,7 @@ fn plan(
         return Ok((plan, None));
     }
     let needs_settings = worker.command.is_empty() || checkout.needs_origin()?;
-    let table = worker
-        .lanes
-        .clone()
-        .map_or_else(|| ctx.config()?.lanes(), Ok)
-        .and_then(|path| run::read_lanes(&path).map(|table| (path, table)));
+    let table = ctx.lane_table(worker.lanes.as_deref());
     if let Checkout::Existing(dir) = &checkout
         && !needs_settings
         && worker.lanes.is_none()
