@@ -380,7 +380,12 @@ impl Pass<'_> {
             return Ok(());
         }
         let history = history::History::read(&events.entries);
-        self.targets.refresh(events, demand.received);
+        self.targets.refresh(events, demand.received, |launch| {
+            if history.claimed_card(launch).is_some() {
+                return None;
+            }
+            self.history.target(launch)
+        });
         self.history.stop_cancelled(&history);
         if self.standing() {
             self.clear_builds(epoch, &events.lineage, &history).await;
@@ -737,6 +742,7 @@ impl Pass<'_> {
                 let trace = telemetry::Reserved::new();
                 let start = tracing::info_span!("start", lane, card, %launch, account = account_name.as_deref());
                 let started = async {
+                    History::save_target(ready.logs(), &launch, card)?;
                     let authorize = || {
                         setup = self.refresh_starts(lane);
                         if matches!(setup, Starts::Hold) {
@@ -781,8 +787,8 @@ impl Pass<'_> {
                         (lane, card),
                         ready,
                         &launch,
-                        &events.entries,
-                        self.history,
+                        (&events.entries, self.history),
+                        self.scope,
                     )
                     .map(Some)
                 }
@@ -2213,8 +2219,8 @@ fn launch_worker(
     (lane, card): (&str, &str),
     ready: &Ready<'_>,
     launch: &Id,
-    events: &[types::Logged],
-    history: &History,
+    (events, history): (&[types::Logged], &History),
+    scope: &Scope,
 ) -> Result<Launch, Error> {
     let ready = match ready {
         Ready::Ship {
@@ -2228,6 +2234,9 @@ fn launch_worker(
                 .args(["ship-worker", "--launch", launch.as_str(), "--card", card])
                 .arg("--setup-status")
                 .arg(setup::path(logs, launch));
+            if matches!(scope, Scope::Named(_)) {
+                command.arg("--named");
+            }
             if !directs.is_empty() {
                 let arg = serde_json::to_string(directs).map_err(|e| {
                     Error::Input(format!("could not pass direct repositories: {e}"))

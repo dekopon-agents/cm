@@ -538,3 +538,75 @@ fn bad_signing_key_releases_the_epoch() {
         }
     }
 }
+#[test]
+fn no_queue_releases_without_pausing_ship() {
+    let rig = Rig::new();
+    ship::configure(&rig, 6);
+    ship::checkout_origin(&rig, "o/r.git");
+    let state = rig.basic(vec![lane("ship", &["gate"], 1, 0)]);
+    let mut gate = card("gate", "ship");
+    gate["subject"] = json!("A");
+    let pull = json!({"id":"PR","state":"OPEN","mergeable":"MERGEABLE","baseRefName":"main",
+        "headRefOid":state.base,"isMergeQueueEnabled":false,"mergeCommit":null,
+        "mergeQueueEntry":null,"timelineItems":{"nodes":[]}});
+    let response = json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":pull}}});
+    tool(&rig.path("bin"), "gh", &format!("echo '{response}'"));
+    let released = Cell::new(false);
+    let api = serve(move |req| {
+        match req.path.as_str() {
+            "/health" => return health("0.2.11"),
+            BOARD if !released.get() => return live(json!([gate])),
+            "/v1/epochs/demo/cards/gate" => return ship::gate("gate"),
+            p if p.ends_with("/claims") => {
+                return ship::ship_claim("gate", "gate", "o/r", &state.base);
+            }
+            p if p.ends_with("/release") => released.set(true),
+            _ => {}
+        }
+        state.answer(req)
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert!(requests(&api, "/faults").is_empty(), "{log}");
+    let releases = requests(&api, "/release");
+    assert_eq!(releases.len(), 1, "{log}");
+    assert!(
+        releases[0].json()["reason"]
+            .as_str()
+            .unwrap()
+            .contains("has no merge queue")
+    );
+}
+
+#[test]
+fn killed_named_start_reserves_its_card_in_the_standing_loop() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![lane("build", &["head", "A"], 2, 0)]);
+    let (resume, wait) = mpsc::channel();
+    let api = serve(move |req| {
+        match req.path.as_str() {
+            "/health" => return health("0.2.11"),
+            BOARD => return live(json!([card("A", "build")])),
+            p if p.ends_with("/starts") => {
+                let _ = wait.recv_timeout(WAIT);
+            }
+            _ => {}
+        }
+        state.answer(req)
+    });
+    let mut runner = named(&rig, &api);
+    let start = calls(&api, "/starts", 1)[0].json();
+    runner.0.as_mut().unwrap().kill().unwrap();
+    assert!(!runner.output().status.success());
+    resume.send(()).unwrap();
+    let mut state = rig.basic(vec![lane("build", &["head", "A"], 2, 1)]);
+    let mut event = start_event(2, "build", rig.now);
+    event["launch"] = start["launch"].clone();
+    state.events.push(event);
+    let standing = state.serve();
+    let runner = rig.run(&standing, "60");
+    calls(&standing, "/asks", 1);
+    runner.stop();
+    let claims = requests(&standing, "/claims");
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].json()["card"], "head");
+}

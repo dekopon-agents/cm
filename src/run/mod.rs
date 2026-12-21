@@ -768,6 +768,9 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path, directs: &ship::Directs) -> 
 /// The loop has already recorded the start and reserved this card.
 #[derive(clap::Args)]
 pub(crate) struct ShipWorker {
+    /// Release a gate without filing epoch-wide lane faults.
+    #[arg(long)]
+    named: bool,
     #[arg(long)]
     launch: Id,
     #[arg(long)]
@@ -800,6 +803,7 @@ impl ShipWorker {
             self.launch,
             ShipStart::Loop {
                 card: self.card,
+                named: self.named,
                 status: &self.setup_status,
             },
             &directs,
@@ -822,7 +826,11 @@ impl ShipWorker {
 
 enum ShipStart<'a> {
     Once(Start),
-    Loop { card: Id, status: &'a Path },
+    Loop {
+        card: Id,
+        status: &'a Path,
+        named: bool,
+    },
 }
 
 async fn claim_ship(
@@ -842,9 +850,9 @@ async fn claim_ship(
         },
         launch: launch.to_string(),
     };
-    let (start, status) = match start {
-        ShipStart::Once(start) => (Some(start), None),
-        ShipStart::Loop { status, .. } => (Start::inherited(), Some(status)),
+    let (start, status, file_faults) = match start {
+        ShipStart::Once(start) => (Some(start), None, true),
+        ShipStart::Loop { status, named, .. } => (Start::inherited(), Some(status), !named),
     };
     let trace = telemetry::Claim::new(start);
     let reply = trace
@@ -918,11 +926,14 @@ async fn claim_ship(
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
         End::SetupFailed(why) => (Report::setup_release(why.clone()), Some((why, false))),
         End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
-        End::NoQueue(why) => (Report::release(closing(why.clone())), Some((why, true))),
+        End::NoQueue(why) => (
+            Report::release(closing(why.clone())),
+            Some((why, file_faults)),
+        ),
     };
     // Synchronous forge and Git commands can finish the script before the
     // timer gets another turn. Check again before any fault or report.
-    // No queue: the fault goes first, so a pass that dies after it still leaves the lane
+    // When filing, the fault goes first, so a pass that dies after it still leaves the lane
     // paused, and the release after it makes the gate claimable again.
     let filed = match &stop {
         Some((why, true)) => {

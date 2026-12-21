@@ -170,6 +170,32 @@ impl History {
         }
     }
 
+    // The API records only the launch. A successor needs its card even if
+    // the caller died between sending the start and receiving the reply.
+    pub(super) fn save_target(logs: &Path, launch: &Id, card: &str) -> Result<(), Error> {
+        fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
+        setup::write(&setup::path(logs, launch).with_extension("card"), &card)
+    }
+
+    pub(super) fn target(&self, key: &str) -> Option<String> {
+        let start = self.starts.get(key)?;
+        if let Source::Confirmed { card, .. } = &start.source {
+            return Some(card.clone());
+        }
+        self.logs(start, &mut BTreeMap::new())
+            .iter()
+            .find_map(|dir| {
+                let path = setup::path(dir, &start.launch).with_extension("card");
+                match setup::read::<Id>(&path) {
+                    Ok(record) => record.map(|(_, id)| id.to_string()),
+                    Err(error) => {
+                        super::logging::diagnostic!("cm run: cannot read launch target: {error}");
+                        None
+                    }
+                }
+            })
+    }
+
     pub(super) fn confirm(&mut self, lane: &str, launch: &Id, logs: &Path, card: &str) {
         self.starts.insert(
             launch.as_str().to_ascii_lowercase(),

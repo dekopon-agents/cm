@@ -117,12 +117,15 @@ cm run --loop --card A --card B --every 30 --key signing.pem --lanes lanes.toml 
 ```
 
 The loop follows gates, bugs and children of A and B through shipment. It exits when none
-remain live or all remaining cards need a person or wait on work outside the set. It names
-the blockers. Lane capacity, spending limits, hourly ceilings and weekly gauges still apply.
-The named run renews tokens and skips faults, stalls, adjudication, releases and daily copies.
+remain live or all remaining cards are blocked. It names cards that need a person, wait on
+outside work, or cannot start because of a paused lane, a detected fault or missing settings.
+Lane capacity, spending limits, hourly ceilings and weekly gauges still apply. The named run
+honors cancellations and renews tokens. It stops on renewal failure. It skips filing faults
+and stalls, adjudication, releases and daily copies.
 
-On the same machine, loops for the same epoch sharing the runner state directory
-(`$XDG_STATE_HOME/cm`, by default `~/.local/state/cm`) take turns. The standing loop
+For the hold to work, the standing loop must already be running this version of cm or newer.
+Both loops must run on the same machine for the same epoch and share the same
+`XDG_STATE_HOME` (runner state defaults to `~/.local/state/cm`). The standing loop
 finishes its current pass, holds new starts and lets existing workers finish. It resumes
 on its next pass after the named run exits, even if killed. A second named run reports
 the holder and exits. Use `--reload-from` only on the standing loop. Replacing the named
@@ -236,9 +239,9 @@ with a client base. Once a claim succeeds, checkout and work can overlap with
 the next claim. A worker that exits without a claim frees its card and slot on
 the next pass. For ten minutes after a start, both modes check events for a claim
 that arrived after demand and leave its card and slot to that worker. Until a
-claim arrives, the loop remembers the requested card in memory. For pending
-starts it cannot identify, including after a restart, it skips the first remaining
-cards in demand order. The one-off count still charges every start in the last hour.
+claim arrives, the loop can recover the requested card from the launch’s
+`.setup.card` file beside its log. For pending starts it cannot identify, including
+older launches without this record, it skips the first remaining cards in demand order. The one-off count still charges every start in the last hour.
 
 Use an absolute local path or a network address for each origin. Each model lane requires an
 `origin`. The optional `[repositories]` table uses case-insensitive repository names, with

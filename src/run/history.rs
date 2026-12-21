@@ -332,7 +332,7 @@ fn recent_starts<'a>(
     started_on(events, lane).filter(move |row| now.saturating_sub(row.at) < HOUR)
 }
 
-/// Only the running process knows which card a start requested.
+/// Match pending slots to requested cards, including across loop restarts.
 #[derive(Default)]
 pub(super) struct Targets {
     lineage: String,
@@ -372,7 +372,12 @@ impl Targets {
         }
     }
 
-    pub(super) fn refresh(&mut self, events: &types::Events, now: u64) {
+    pub(super) fn refresh(
+        &mut self,
+        events: &types::Events,
+        now: u64,
+        recover: impl Fn(&str) -> Option<String>,
+    ) {
         if self.lineage != events.lineage {
             self.by_launch.clear();
             self.lineage.clone_from(&events.lineage);
@@ -387,10 +392,25 @@ impl Targets {
                 target.state = TargetState::Claimed;
             } else if event.verb == types::VerbWord::Start
                 && let Some(id) = &event.launch
-                && let Some(target) = self.by_launch.get_mut(&id.to_ascii_lowercase())
+                && now.saturating_sub(event.at) < CLAIM
             {
-                target.at = event.at;
-                target.state = TargetState::Confirmed;
+                let key = id.to_ascii_lowercase();
+                if let Some(target) = self.by_launch.get_mut(&key) {
+                    target.at = event.at;
+                    target.state = TargetState::Confirmed;
+                } else if let Some(lane) = &event.lane
+                    && let Some(card) = recover(&key)
+                {
+                    self.by_launch.insert(
+                        key,
+                        Target {
+                            lane: lane.clone(),
+                            at: event.at,
+                            card: card.to_ascii_lowercase(),
+                            state: TargetState::Confirmed,
+                        },
+                    );
+                }
             }
         }
         self.by_launch
@@ -442,7 +462,7 @@ mod tests {
             "starts_pending": 1, "starts_unclaimed": 0
         }))
         .unwrap();
-        targets.refresh(events, received);
+        targets.refresh(events, received, |_| None);
         let demand = DemandTime {
             requested: UNIX_EPOCH,
             received,
@@ -516,7 +536,7 @@ mod tests {
         let mut events = start_events();
         let start = events.entries.pop().unwrap();
         let mut targets = Targets::default();
-        targets.refresh(&events, 98);
+        targets.refresh(&events, 98, |_| None);
         targets.remember(&"local".parse().unwrap(), "build", "target", 98);
         // A lost reply alone cannot identify the pending slot.
         assert_eq!(select(&mut targets, &events, 99), ["target"]);
@@ -541,7 +561,7 @@ mod tests {
     fn remembered_targets_expire_by_start_time_and_do_not_cross_a_restore() {
         let mut events = start_events();
         let mut targets = Targets::default();
-        targets.refresh(&events, 98);
+        targets.refresh(&events, 98, |_| None);
         let launch = "local".parse().unwrap();
         targets.remember(&launch, "BUILD", "Target", 98);
         assert_eq!(select(&mut targets, &events, 699), ["first"]);

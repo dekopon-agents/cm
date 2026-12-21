@@ -5,7 +5,7 @@ const GATE: &str = "change~ship~1";
 const START: &str = "/ship/starts";
 const CLAIM: &str = "/ship/claims";
 
-fn configure(rig: &Rig, ceiling: usize) {
+pub(super) fn configure(rig: &Rig, ceiling: usize) {
     token(&rig.path("tokens"), "demo", "work", Some("ship"));
     rig.settings(
         &(default_harnesses()
@@ -39,7 +39,7 @@ fn claim(head: &str) -> (u16, String) {
     ship_claim(GATE, "gate", "o/r", head)
 }
 
-fn ship_claim(card: &str, id: &str, repo: &str, head: &str) -> (u16, String) {
+pub(super) fn ship_claim(card: &str, id: &str, repo: &str, head: &str) -> (u16, String) {
     let reply = json!({"kind":"claimed", "repeated":false, "claim":format!("claim-{id}"), "card":card,
         "card_kind":"ship", "generation":1, "lease_until":4_000_000_000u64, "pins":[],
         "target":{"repository":repo, "branch":"card/demo/change"},
@@ -48,7 +48,7 @@ fn ship_claim(card: &str, id: &str, repo: &str, head: &str) -> (u16, String) {
     (200, reply.to_string())
 }
 
-fn gate(card: &str) -> (u16, String) {
+pub(super) fn gate(card: &str) -> (u16, String) {
     let view = json!({
         "detail":{"counters":{"asks":0,"attempts":0,"replaced":0,"rounds":0},
             "edits":0,"generation":1,"notes":[],"submissions":0,
@@ -269,7 +269,7 @@ enum Finish {
     CancelDuringStatus,
 }
 
-fn checkout_origin(rig: &Rig, path: &str) {
+pub(super) fn checkout_origin(rig: &Rig, path: &str) {
     let origin = rig.path(path);
     create(origin.parent().unwrap());
     std::os::unix::fs::symlink(rig.path("origin.git"), &origin).unwrap();
