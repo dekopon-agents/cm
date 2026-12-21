@@ -169,6 +169,9 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
                 }
             }
         }
+        if let Scope::Named(family) = &mut scope {
+            family.begin_pass();
+        }
         let mut setup_holds = BTreeSet::new();
         let pass = Pass {
             scope: &mut scope,
@@ -326,6 +329,7 @@ impl Config {
 struct PlannedLane<'a, 'c> {
     row: &'a types::LaneDemand,
     cards: Vec<&'a str>,
+    unknown_target: bool,
     ready: Ready<'c>,
     budget: Budget,
 }
@@ -446,7 +450,7 @@ impl Pass<'_> {
                     &history.blocked_ships,
                 );
                 if family
-                    .finished(epoch, &board.cards, &mut self.named_blocks)
+                    .finished(epoch, &board.cards, &mut self.named_blocks, false)
                     .await
                 {
                     *self.scope = Scope::Finished;
@@ -468,11 +472,11 @@ impl Pass<'_> {
                 .starts(ctx, epoch, lanes, (events, history), demand, &faulted)
                 .await;
             self.refresh_outcomes();
-            if let Scope::Named(family) = &*self.scope {
+            if let Scope::Named(family) = self.scope {
                 if self.named_blocks.len() > before
-                    && !in_flight.iter().any(|card| self.scope.includes(card))
+                    && !in_flight.iter().any(|card| family.includes(card))
                     && family
-                        .finished(epoch, &board.cards, &mut self.named_blocks)
+                        .finished(epoch, &board.cards, &mut self.named_blocks, true)
                         .await
                 {
                     *self.scope = Scope::Finished;
@@ -559,10 +563,13 @@ impl Pass<'_> {
     }
 
     fn block_named(&mut self, row: &types::LaneDemand, reason: String) {
+        let Scope::Named(family) = self.scope else {
+            return;
+        };
         for card in row
             .claimable
             .iter()
-            .filter(|card| self.scope.includes(card))
+            .filter(|card| family.on_lane(card, &row.lane))
         {
             self.named_blocks
                 .entry(card.to_ascii_lowercase())
@@ -590,7 +597,7 @@ impl Pass<'_> {
                 return in_flight;
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
-            let (mut cards, reserved) = history.candidates(
+            let (mut cards, reserved, unknown_target) = history.candidates(
                 row,
                 (&events.entries, demand),
                 pending,
@@ -663,7 +670,7 @@ impl Pass<'_> {
                 continue;
             }
             if let Some((amount, limit)) = self.notices.spend_limit {
-                if !cards.is_empty() {
+                if !unknown_target && !cards.is_empty() {
                     self.block_named(
                         row,
                         format!("held by spend limit ${limit:.2} (spent ${amount:.2})"),
@@ -696,6 +703,7 @@ impl Pass<'_> {
             planned.push(PlannedLane {
                 row,
                 cards,
+                unknown_target,
                 ready,
                 budget,
             });
@@ -874,6 +882,7 @@ impl Pass<'_> {
                     .any(|card| !in_flight.contains(card.as_str()))
             {
                 if !self.standing()
+                    && !plan.unknown_target
                     && !plan.cards.is_empty()
                     && let Some(detail) = gauge.ceiling_hold()
                 {

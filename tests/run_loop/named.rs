@@ -378,42 +378,98 @@ fn temporary_holds_keep_named_work_waiting() {
     }
 }
 
+fn hold_weekly(rig: &Rig) {
+    fs::write(
+        rig.path("home/gauge-codex.json"),
+        r#"[{"usage":{"secondary":{"usedPercent":96}}}]"#,
+    )
+    .unwrap();
+}
+
 #[test]
-fn spend_limit_ends_named_work_after_a_pending_start_clears() {
+fn limits_need_two_matching_passes_without_unknown_pending_starts() {
+    for weekly in [false, true] {
+        let rig = Rig::new();
+        if weekly {
+            hold_weekly(&rig);
+        } else {
+            let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+            rig.settings(&format!("[run]\nspend_limit_usd = 0\n{settings}"));
+        }
+        let state = rig.basic(vec![]);
+        let mut subject = card("B", "build");
+        subject["state"] = json!("submitted");
+        subject["waits_on"] = json!([{"card":"A","lane":"build"}]);
+        let pass = Cell::new(0);
+        let api = serve(move |req| match req.path.as_str() {
+            "/health" => health("0.2.11"),
+            DEMAND => {
+                pass.set(pass.get() + 1);
+                // The pending start could be for A even though head is first.
+                let pending = u32::from(matches!(pass.get(), 2 | 3));
+                let row = lane("build", &["head", "A"], 2, pending);
+                (200, json!({"lanes":[row]}).to_string())
+            }
+            // The first pass after the start clears sees only A. Adding B
+            // requires a fresh pair of matching passes.
+            BOARD if pass.get() < 5 => live(json!([card("A", "build")])),
+            BOARD => live(json!([card("A", "build"), subject])),
+            _ => state.answer(req),
+        });
+        let log = text(&named(&rig, &api).finish()).1;
+        assert_eq!(requests(&api, BOARD).len(), 6, "{log}");
+        assert!(requests(&api, "/starts").is_empty(), "{log}");
+        assert_eq!(rig.path("home/gauge-calls").exists(), weekly);
+        assert_eq!(log.matches("B waits on A").count(), 1, "{log}");
+        if weekly {
+            logging::has(
+                &log,
+                &["cm run: A ", "codex weekly gauge", "96%", "ceiling 95%"],
+            );
+        } else {
+            logging::has(&log, &["cm run: A ", "spent $0.00", "limit $0.00"]);
+        }
+    }
+}
+
+#[test]
+fn a_card_moving_between_demand_and_board_escapes_the_old_weekly_hold() {
     let rig = Rig::new();
-    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    rig.settings(&format!("[run]\nspend_limit_usd = 0\n{settings}"));
-    let state = rig.basic(vec![lane("build", &["A"], 1, 0)]);
-    let mut subject = card("B", "build");
-    subject["state"] = json!("submitted");
-    subject["waits_on"] = json!([{"card":"A","lane":"build"}]);
-    let first = Cell::new(true);
-    let api = serve(move |req| match req.path.as_str() {
-        "/health" => health("0.2.11"),
-        DEMAND if first.replace(false) => (
-            200,
-            json!({"lanes":[lane("build", &["A"], 1, 1)]}).to_string(),
-        ),
-        BOARD => live(json!([card("A", "build"), subject])),
-        _ => state.answer(req),
+    rig.profiles(&[("review", "example")]);
+    hold_weekly(&rig);
+    let state = rig.basic(vec![lane("review", &["A"], 1, 0)]);
+    let pass = Cell::new(0);
+    let done = Cell::new(false);
+    let api = serve(move |req| {
+        match req.path.as_str() {
+            "/health" => return health("0.2.11"),
+            DEMAND if pass.get() < 2 => {
+                return (
+                    200,
+                    json!({"lanes":[lane("build", &["A"], 1, 0)]}).to_string(),
+                );
+            }
+            BOARD if !done.get() => {
+                pass.set(pass.get() + 1);
+                let lane = if pass.get() == 1 { "build" } else { "review" };
+                return live(json!([card("A", lane)]));
+            }
+            p if p.ends_with("/asks") => done.set(true),
+            _ => {}
+        }
+        state.answer(req)
     });
     let log = text(&named(&rig, &api).finish()).1;
-    assert_eq!(requests(&api, BOARD).len(), 2, "{log}");
-    assert!(requests(&api, "/starts").is_empty(), "{log}");
-    assert!(!rig.path("home/gauge-calls").exists());
-    assert!(log.contains("B waits on A"), "{log}");
-    logging::has(&log, &["cm run: A ", "spent $0.00", "limit $0.00"]);
+    assert_eq!(requests(&api, "/review/claims").len(), 1, "{log}");
+    assert_eq!(requests(&api, "/asks").len(), 1, "{log}");
+    assert!(!log.contains("cm run: A held"), "{log}");
 }
 
 #[test]
 fn weekly_ceiling_ends_named_work_only_after_other_lanes_finish() {
     let rig = Rig::new();
     rig.profiles(&[("review", "example")]);
-    fs::write(
-        rig.path("home/gauge-codex.json"),
-        r#"[{"usage":{"secondary":{"usedPercent":96}}}]"#,
-    )
-    .unwrap();
+    hold_weekly(&rig);
     let state = rig.basic(vec![
         lane("build", &["head", "A"], 1, 0),
         lane("review", &["B"], 1, 0),

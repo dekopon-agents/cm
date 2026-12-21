@@ -424,7 +424,7 @@ fn pending_cards<'a>(
     let mut in_flight = BTreeSet::new();
     for row in lanes {
         let count = history.pending(events, row, demand, setups);
-        let (_, reserved) = history.candidates(
+        let (_, reserved, _) = history.candidates(
             row,
             (events, demand),
             count,
@@ -459,7 +459,7 @@ fn wanted<'a>(
     });
     let events = &events[recent.unwrap_or(events.len())..];
     let pending = demand_pending(lane, events, demand, &stopped);
-    let (mut cards, _) = history::History::read(events).candidates(
+    let (mut cards, _, _) = history::History::read(events).candidates(
         lane,
         (events, demand),
         pending,

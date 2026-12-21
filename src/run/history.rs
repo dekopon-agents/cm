@@ -215,7 +215,7 @@ impl History {
         targets: &Targets,
         eligible: impl Fn(&str) -> bool,
         stopped_before_claim: impl Fn(&str) -> bool,
-    ) -> (Vec<&'a str>, Vec<&'a str>) {
+    ) -> (Vec<&'a str>, Vec<&'a str>, bool) {
         let mut newly_closed = 0;
         let mut reserved = BTreeSet::new();
         let mut unclaimed = BTreeSet::new();
@@ -276,6 +276,9 @@ impl History {
         let mut in_flight = Vec::new();
         let mut cards = Vec::new();
         unknown -= stale;
+        // Charging an unknown start to the head reserves room, but it could
+        // still claim any named card on this lane.
+        let unknown_target = unknown > 0;
         for card in lane.claimable.iter().map(String::as_str) {
             let key = card.to_ascii_lowercase();
             if reserved.contains(key.as_str()) {
@@ -290,7 +293,7 @@ impl History {
                 cards.push(card);
             }
         }
-        (cards, in_flight)
+        (cards, in_flight, unknown_target)
     }
 
     pub(super) fn budget(

@@ -87,7 +87,9 @@ pub(super) enum Scope {
 pub(super) struct Family {
     _hold: (File, File),
     roots: Vec<Id>,
-    live: BTreeSet<String>,
+    live: BTreeMap<String, String>,
+    previous_limit: BTreeMap<String, String>,
+    limited: bool,
     // A card's links are fixed at creation. Keep them across passes,
     // until a restore changes the epoch lineage.
     lineage: String,
@@ -102,7 +104,9 @@ impl Scope {
         Ok(Self::Named(Family {
             _hold: hold(dir, epoch, &roots).await?,
             roots,
-            live: BTreeSet::new(),
+            live: BTreeMap::new(),
+            previous_limit: BTreeMap::new(),
+            limited: false,
             lineage: String::new(),
             above: BTreeMap::new(),
         }))
@@ -111,7 +115,7 @@ impl Scope {
     pub(super) fn includes(&self, card: &str) -> bool {
         match self {
             Self::Standing => true,
-            Self::Named(family) => family.live.contains(&card.to_ascii_lowercase()),
+            Self::Named(family) => family.includes(card),
             Self::Finished => false,
         }
     }
@@ -130,6 +134,25 @@ fn links(line: &CardLine) -> Vec<String> {
 }
 
 impl Family {
+    // Take the last pass's result before any reads so even a failed pass
+    // breaks the streak.
+    pub(super) fn begin_pass(&mut self) {
+        self.previous_limit.clear();
+        if std::mem::take(&mut self.limited) {
+            std::mem::swap(&mut self.previous_limit, &mut self.live);
+        }
+    }
+
+    pub(super) fn includes(&self, card: &str) -> bool {
+        self.live.contains_key(&card.to_ascii_lowercase())
+    }
+
+    pub(super) fn on_lane(&self, card: &str, lane: &str) -> bool {
+        self.live
+            .get(&card.to_ascii_lowercase())
+            .is_some_and(|current| same(current, lane))
+    }
+
     pub(super) async fn validate(&self, epoch: &Id) -> Result<(), Error> {
         for card in &self.roots {
             super::history::standing(epoch, card.as_str())
@@ -150,6 +173,7 @@ impl Family {
         if self.lineage != lineage {
             self.lineage = lineage.to_owned();
             self.above.clear();
+            self.previous_limit.clear();
         }
         for line in cards {
             self.above
@@ -166,7 +190,10 @@ impl Family {
             let mut seen = BTreeSet::new();
             while let Some(id) = pending.pop() {
                 if roots.contains(&id) {
-                    self.live.insert(line.card.to_ascii_lowercase());
+                    self.live.insert(
+                        line.card.to_ascii_lowercase(),
+                        line.lane.to_ascii_lowercase(),
+                    );
                     break;
                 }
                 if !seen.insert(id.clone()) {
@@ -199,10 +226,7 @@ impl Family {
         blocked_ships: &BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
         let mut blocked = BTreeMap::new();
-        for line in cards
-            .iter()
-            .filter(|line| self.live.contains(&line.card.to_ascii_lowercase()))
-        {
+        for line in cards.iter().filter(|line| self.includes(&line.card)) {
             let mut reasons = Vec::new();
             if lanes
                 .iter()
@@ -226,7 +250,7 @@ impl Family {
                 reasons.push(format!("{} settings: {reason}", line.lane));
             }
             for wait in &line.waits_on {
-                if !self.live.contains(&wait.card.to_ascii_lowercase()) {
+                if !self.includes(&wait.card) {
                     reasons.push(format!("waits on {} outside the set", wait.card));
                 }
             }
@@ -238,10 +262,11 @@ impl Family {
     }
 
     pub(super) async fn finished(
-        &self,
+        &mut self,
         epoch: &Id,
         cards: &[CardLine],
         blocked: &mut BTreeMap<String, String>,
+        for_limit: bool,
     ) -> bool {
         if self.live.is_empty() {
             tracing::info!("cm run: nothing live under {}", names(&self.roots));
@@ -249,7 +274,7 @@ impl Family {
         }
         let selected: Vec<_> = cards
             .iter()
-            .filter(|line| self.live.contains(&line.card.to_ascii_lowercase()))
+            .filter(|line| self.includes(&line.card))
             .collect();
         // A submitted subject can itself be waiting on a blocked gate. Propagate
         // only proven blockers. A full lane or an unread gauge can recover.
@@ -295,6 +320,10 @@ impl Family {
             {
                 return false;
             }
+        }
+        if for_limit && self.previous_limit.keys().ne(self.live.keys()) {
+            self.limited = true;
+            return false;
         }
         for line in selected {
             tracing::info!(
