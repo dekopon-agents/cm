@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::Path;
 
 use super::release::Version;
+use super::{Config, LaneFault, Model, SHIP};
 use crate::api::{
     self,
     types::{CardLine, LaneDemand, StateWord},
@@ -129,6 +130,15 @@ fn links(line: &CardLine) -> Vec<String> {
 }
 
 impl Family {
+    pub(super) async fn validate(&self, epoch: &Id) -> Result<(), Error> {
+        for card in &self.roots {
+            super::history::standing(epoch, card.as_str())
+                .await
+                .map_err(|error| Error::Input(format!("--card {card}: {error}")))?;
+        }
+        Ok(())
+    }
+
     /// A replacement can outlive both the bug it was created under and
     /// the bug's subject. Read missing links once, even on a cold start.
     pub(super) async fn select(
@@ -180,7 +190,13 @@ impl Family {
         Ok(())
     }
 
-    pub(super) fn finished(&self, cards: &[CardLine], lanes: &[LaneDemand]) -> bool {
+    pub(super) fn finished(
+        &self,
+        cards: &[CardLine],
+        lanes: &[LaneDemand],
+        faulted: &[LaneFault],
+        config: Result<&Config, &Error>,
+    ) -> bool {
         if self.live.is_empty() {
             tracing::info!("cm run: nothing live under {}", names(&self.roots));
             return true;
@@ -201,6 +217,17 @@ impl Family {
                 reasons.push(format!("needs a person on {}", line.lane));
             } else if line.state == StateWord::Working {
                 return false;
+            } else if let Some(fault) = faulted.iter().find(|f| same(&f.lane, &line.lane)) {
+                reasons.push(format!("{} paused: {}", line.lane, fault.reason));
+                for bug in cards.iter().filter(|c| {
+                    c.subject_lane
+                        .as_deref()
+                        .is_some_and(|lane| same(lane, &line.lane))
+                }) {
+                    reasons.push(format!("lane fault {}", bug.card));
+                }
+            } else if let Some(reason) = unavailable(config, &line.lane) {
+                reasons.push(format!("{} settings: {reason}", line.lane));
             }
             for wait in &line.waits_on {
                 if !self.live.contains(&wait.card.to_ascii_lowercase()) {
@@ -236,5 +263,25 @@ impl Family {
             );
         }
         true
+    }
+}
+
+// Use the same prerequisites as a start. Capacity, spend and rate limits
+// are temporary and must never end a run.
+fn unavailable(config: Result<&Config, &Error>, lane: &str) -> Option<String> {
+    let config = match config {
+        Ok(config) => config,
+        Err(error) => return Some(error.to_string()),
+    };
+    if config.runner.lane(lane).is_none() {
+        return Some(format!("missing [lanes.{lane}]"));
+    }
+    if same(lane, SHIP) {
+        config
+            .ship()
+            .is_none()
+            .then(|| "need logs and a checkout or repositories".into())
+    } else {
+        Model::lane(config, lane).err().map(|e| e.to_string())
     }
 }

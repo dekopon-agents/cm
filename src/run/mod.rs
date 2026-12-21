@@ -298,17 +298,8 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             starts(ctx, lanes, Some(events), demand_time, |id| {
                 setups.as_ref()?.stopped(id)
             })?;
-            if let Err((_, error)) = faults(
-                ctx,
-                epoch,
-                lanes,
-                events,
-                now,
-                &mut faulted,
-                setups.as_ref(),
-            )
-            .await
-            {
+            detect_faults(lanes, events, now, &mut faulted, setups.as_ref());
+            if let Err((_, error)) = file_faults(ctx, epoch, &mut faulted).await {
                 fail("faults", error);
             }
             let in_flight = pending_cards(lanes, events, demand_time, setups.as_ref());
@@ -562,15 +553,13 @@ fn newly_filed_bug(written: &types::Written) -> Option<&str> {
 /// answered, and starts still inside their ten minutes, never file another. A start since
 /// that fault whose claim's commit is not in its origin pauses the lane at once: the claim
 /// was given back, and another start would fetch the same commit from the same origin.
-async fn faults(
-    ctx: &Ctx,
-    epoch: &Id,
+fn detect_faults(
     lanes: &[types::LaneDemand],
     events: &[types::Logged],
     now: u64,
     faulted: &mut Vec<LaneFault>,
     setups: Option<&setup::History>,
-) -> FilingResult {
+) {
     let setup_failed = |launch: &str| setups.is_some_and(|s| s.failed(launch));
     let claimed: Vec<&str> = events
         .iter()
@@ -617,6 +606,9 @@ async fn faults(
             reason: format!("{DEAD} starts in a row on {lane} made no claim within ten minutes"),
         });
     }
+}
+
+async fn file_faults(ctx: &Ctx, epoch: &Id, faulted: &mut [LaneFault]) -> FilingResult {
     // Hold all lanes whose faults we found, even if a filing fails halfway through.
     for fault in faulted {
         if !matches!(fault.status, FaultStatus::Unfiled) {

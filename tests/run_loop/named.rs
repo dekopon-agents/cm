@@ -16,6 +16,17 @@ fn card(name: &str, lane: &str) -> Value {
     json!({"card":name, "lane":lane, "state":"planned", "waits_on":[], "stale":[]})
 }
 
+fn serve(answer: impl Fn(&Request) -> (u16, String) + Send + 'static) -> StandIn {
+    StandIn::start(move |req, _| {
+        if let Some(id @ ("A" | "B")) = req.path.strip_prefix("/v1/epochs/demo/cards/") {
+            let mut view = expired_view(&json!("past"), 1);
+            view["line"] = card(id, "build");
+            return (200, view.to_string());
+        }
+        answer(req)
+    })
+}
+
 fn named(rig: &Rig, api: &StandIn) -> Runner {
     rig.run_with_args(rig.cmd(api), "1", &["--card", "A", "--card", "B"])
 }
@@ -56,7 +67,7 @@ logs = 'logs/ship'
     }
     cards.extend([child, bug]);
     let state = rig.basic(rows);
-    let api = StandIn::start(move |req, _| match req.path.as_str() {
+    let api = serve(move |req| match req.path.as_str() {
         "/health" => health("0.2.11"),
         BOARD if state.starts.borrow().is_empty() => live(json!(cards)),
         BOARD => live(json!([card("A~unrelated", "build")])),
@@ -97,7 +108,7 @@ fn names_people_and_outside_blockers_even_through_a_gate() {
         lane("build", &["dependency"], 1, 0),
         json!({"lane":"DECIDE","claimable":["gate"],"starts_pending":0,"starts_unclaimed":0}),
     ]);
-    let api = StandIn::start(move |req, _| match req.path.as_str() {
+    let api = serve(move |req| match req.path.as_str() {
         "/health" => health("0.10.0"),
         BOARD => live(json!([subject, gate, other, card("dependency", "build")])),
         _ => state.answer(req),
@@ -132,7 +143,7 @@ fn standing_loop_yields_until_the_named_process_dies() {
     fs::write(rig.path("home/hold-worker"), "").unwrap();
     let service = rig.basic(vec![lane("build", &["first", "next"], 1, 0)]);
     let ready = rig.path("home/let-worker-finish");
-    let standing = StandIn::start(move |req, _| {
+    let standing = serve(move |req| {
         if req.path == DEMAND && !service.starts.borrow().is_empty() && !ready.exists() {
             return (200, json!({"lanes":[lane("build", &[], 0, 0)]}).to_string());
         }
@@ -148,7 +159,7 @@ fn standing_loop_yields_until_the_named_process_dies() {
     });
     // Separate request logs, same epoch and state directory.
     let state = rig.basic(vec![lane("build", &["next"], 0, 0)]);
-    let api = StandIn::start(move |req, _| match req.path.as_str() {
+    let api = serve(move |req| match req.path.as_str() {
         "/health" => health("0.2.11"),
         BOARD => live(json!([card("A", "build")])),
         _ => state.answer(req),
@@ -205,7 +216,7 @@ fn limits_and_pending_starts_still_hold_named_work() {
             .unwrap(),
             _ => {}
         }
-        let api = StandIn::start(move |req, _| match req.path.as_str() {
+        let api = serve(move |req| match req.path.as_str() {
             "/health" => health("0.2.11"),
             BOARD => live(json!([card("A", "build")])),
             _ => state.answer(req),
@@ -263,7 +274,7 @@ card_prefix = "card/"
 "#
     ));
     let finished = Cell::new(false);
-    let api = StandIn::start(move |req, _| {
+    let api = serve(move |req| {
         match req.path.as_str() {
             "/health" => return health("0.2.11"),
             BOARD if !finished.get() => return live(json!([card("A", "build")])),
@@ -278,10 +289,17 @@ card_prefix = "card/"
     assert!(!rig.path("home/gh-called").exists());
     for req in api.requests() {
         assert!(
-            matches!(req.path.as_str(), "/health" | BOARD | DEMAND | EVENTS)
-                || ["/build/starts", "/build/claims", "/asks"]
-                    .iter()
-                    .any(|s| req.path.ends_with(s)),
+            matches!(
+                req.path.as_str(),
+                "/health"
+                    | BOARD
+                    | DEMAND
+                    | EVENTS
+                    | "/v1/epochs/demo/cards/A"
+                    | "/v1/epochs/demo/cards/B"
+            ) || ["/build/starts", "/build/claims", "/asks"]
+                .iter()
+                .any(|s| req.path.ends_with(s)),
             "unexpected request {}",
             req.path
         );
@@ -301,7 +319,7 @@ fn replacement_under_a_shipped_bug_survives_a_cold_start() {
     bug["detail"]["standing"] = json!({"kind":"done", "submission":{"adopts":[]}});
     let reads = Cell::new(0);
     let done = Cell::new(false);
-    let api = StandIn::start(move |req, _| {
+    let api = serve(move |req| {
         match req.path.as_str() {
             "/health" => return health("0.2.11"),
             // The generic stand-in removes the head for each start. This
@@ -336,7 +354,7 @@ fn a_person_only_epoch_still_reads_the_board() {
     let rig = Rig::new();
     let state = rig.basic(vec![json!({"lane":"owner","claimable":["A"],
         "starts_pending":0,"starts_unclaimed":0})]);
-    let api = StandIn::start(move |req, _| match req.path.as_str() {
+    let api = serve(move |req| match req.path.as_str() {
         "/health" => health("0.2.11"),
         BOARD => live(json!([card("A", "owner")])),
         _ => state.answer(req),
@@ -359,4 +377,164 @@ fn reloading_cannot_drop_the_epoch_lock_between_named_passes() {
         .output();
     assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
     assert!(api.requests().is_empty());
+}
+
+#[test]
+fn cancels_a_standing_worker_before_finishing() {
+    let rig = Rig::new();
+    fs::write(rig.path("home/hold-worker"), "").unwrap();
+    let state = rig.basic(vec![lane("build", &["other"], 1, 0)]);
+    let first = state.serve();
+    let runner = rig.run(&first, "60");
+    let launch = calls(&first, "/claims", 1)[0].json()["launch"].clone();
+    let id = launch.as_str().unwrap();
+    until(|| {
+        rig.path(&format!("trees/build/{id}/worker-ready"))
+            .exists()
+            .then_some(())
+    });
+    runner.stop();
+
+    let mut state = rig.basic(vec![]);
+    let mut start = start_event(2, "build", rig.now);
+    start["launch"] = launch.clone();
+    state.events.extend([
+        start,
+        claim_event(3, "build", rig.now, &launch, "other", 1),
+        json!({"seq":4,"at":rig.now,"actor":"test","verb":"cancel",
+            "receipt":{"kind":"cancelled","cards":["other"]}}),
+    ]);
+    let api = serve(move |req| {
+        if req.path == "/health" {
+            health("0.2.11")
+        } else {
+            state.answer(req)
+        }
+    });
+    named(&rig, &api).finish();
+    let cancelled = rig
+        .path(&format!("logs/build/{id}.setup.cancelled"))
+        .exists();
+    if !cancelled {
+        fs::write(rig.path("home/let-worker-finish"), "").unwrap();
+    }
+    let log = fs::File::open(rig.path(&format!("logs/build/{id}.log"))).unwrap();
+    until(|| log.try_lock().ok());
+    assert!(cancelled);
+    assert!(requests(&first, "/asks").is_empty());
+}
+
+#[test]
+fn paused_and_unconfigured_lanes_end_the_hold() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![
+        lane("build", &[], 1, 0),
+        lane("unconfigured", &["B"], 1, 0),
+    ]);
+    let mut fault = card("repair", "owner");
+    fault["subject_lane"] = json!("BUILD");
+    let mut paused = board(json!([{"lane":"build","paused":true}]));
+    paused["cards"] = json!([card("A", "build"), card("B", "unconfigured"), fault]);
+    let first = Cell::new(true);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD if first.replace(false) => (200, paused.to_string()),
+        _ => state.answer(req),
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert_eq!(requests(&api, BOARD).len(), 1, "{log}");
+    for why in ["A", "paused", "repair", "B", "unconfigured", "settings"] {
+        assert!(log.contains(why), "{why}: {log}");
+    }
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn dead_and_missing_origin_lanes_stop_without_filing() {
+    let rig = Rig::new();
+    rig.configure(&[
+        ("build", "codex-exec", "model-a", "high"),
+        ("review", "codex-exec", "model-a", "high"),
+    ]);
+    let mut state = rig.basic(vec![
+        lane("build", &["A"], 1, 0),
+        lane("review", &["B"], 1, 0),
+    ]);
+    state
+        .events
+        .extend((2..5).map(|seq| start_event(seq, "build", rig.now - 601)));
+    state.events.push(start_event(5, "review", rig.now - 601));
+    create(&rig.path("logs/review"));
+    fs::write(
+        rig.path("logs/review/old-5.setup.json"),
+        json!({"setup":"not_in_origin","commit":"missing-commit","origin":"local-origin"})
+            .to_string(),
+    )
+    .unwrap();
+    let first = Cell::new(true);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD if first.replace(false) => live(json!([card("A", "build"), card("B", "review")])),
+        path if path.ends_with("/starts") => (409, problem("nothing_claimable", "held")),
+        _ => state.answer(req),
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    assert!(requests(&api, "/faults").is_empty());
+    assert!(
+        log.contains("3 starts in a row on build")
+            && log.contains("missing-commit")
+            && log.contains("local-origin"),
+        "{log}"
+    );
+}
+
+#[test]
+fn missing_name_refused_before_demand() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![]);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        "/v1/epochs/demo/cards/typo" => (404, problem("no_such_card", "missing")),
+        _ => state.answer(req),
+    });
+    let out = rig
+        .run_with_args(rig.cmd(&api), "1", &["--card", "A", "--card", "typo"])
+        .output();
+    assert!(
+        !out.status.success() && text(&out).1.contains("typo"),
+        "{:?}",
+        text(&out)
+    );
+    assert!(requests(&api, DEMAND).is_empty());
+}
+
+#[test]
+fn bad_signing_key_releases_the_epoch() {
+    for at_start in [true, false] {
+        let rig = Rig::new();
+        if at_start {
+            fs::write(&rig.key, "bad key").unwrap();
+        }
+        let key = rig.key.clone();
+        let first = Cell::new(true);
+        let state = rig.basic(vec![lane("build", &[], 0, 0)]);
+        let api = serve(move |req| match req.path.as_str() {
+            "/health" => health("0.2.11"),
+            BOARD if first.replace(false) => {
+                fs::write(&key, "bad key").unwrap();
+                live(json!([card("A", "build")]))
+            }
+            _ => state.answer(req),
+        });
+        let out = named(&rig, &api).output();
+        assert!(
+            !out.status.success() && text(&out).1.contains("renewal"),
+            "{:?}",
+            text(&out)
+        );
+        if at_start {
+            assert!(requests(&api, DEMAND).is_empty());
+        }
+    }
 }

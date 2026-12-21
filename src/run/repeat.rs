@@ -90,6 +90,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     };
     let dir = setup::state_dir(epoch)?;
     let mut scope = Scope::open(&dir, epoch, args.card).await?;
+    let mut starting = true;
     let mut held = false;
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
@@ -124,13 +125,20 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         let began = Instant::now();
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
-        tracing::info!("cm run: pass at {}", stamp(tokens::now()));
         let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
         // Even an unreadable table must not prevent renewal of existing tokens.
         let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
         if let Err(error) = renew(key, epoch, rows) {
+            if matches!(scope, Scope::Named(_)) {
+                return Err(Error::Input(format!("cm run: renewal: {error}")));
+            }
             tracing::info!("cm run: renewal: {error}");
         }
+        if starting && let Scope::Named(family) = &scope {
+            family.validate(epoch).await?;
+        }
+        starting = false;
+        tracing::info!("cm run: pass at {}", stamp(tokens::now()));
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
@@ -373,8 +381,8 @@ impl Pass<'_> {
         }
         let history = history::History::read(&events.entries);
         self.targets.refresh(events, demand.received);
+        self.history.stop_cancelled(&history);
         if self.standing() {
-            self.history.stop_cancelled(&history);
             self.clear_builds(epoch, &events.lineage, &history).await;
             if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
                 self.notices.demand(lanes);
@@ -401,29 +409,26 @@ impl Pass<'_> {
                     lane: row.lane,
                 })
                 .collect();
+            super::detect_faults(
+                lanes,
+                &events.entries,
+                demand.received,
+                &mut faulted,
+                Some(self.history),
+            );
             if let Scope::Named(family) = self.scope {
                 let read = family.select(epoch, &events.lineage, &board.cards).await;
                 self.notices.read(Read::Ancestry, &read);
                 if read.is_err() {
                     return Ok(());
                 }
-                if family.finished(&board.cards, lanes) {
+                if family.finished(&board.cards, lanes, &faulted, self.config) {
                     *self.scope = Scope::Finished;
                     return Ok(());
                 }
             } else {
                 self.idle(lanes, &board.cards, demand.received);
-                if let Err((span, error)) = super::faults(
-                    ctx,
-                    epoch,
-                    lanes,
-                    &events.entries,
-                    demand.received,
-                    &mut faulted,
-                    Some(&*self.history),
-                )
-                .await
-                {
+                if let Err((span, error)) = super::file_faults(ctx, epoch, &mut faulted).await {
                     span.in_scope(|| tracing::info!("cm run: faults: {error}"));
                 }
             }
