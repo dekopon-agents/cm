@@ -3,9 +3,11 @@
 
 mod first;
 mod neighbours;
+mod why;
 pub use first::first;
 pub(crate) use neighbours::Header;
 pub use neighbours::{Alone, Check, alone};
+pub use why::why;
 
 use std::path::Path;
 

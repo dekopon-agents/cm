@@ -56,6 +56,19 @@ statement must say what is promised. cm checks the structure and the lowercase S
 the exact draft bytes. It does not judge the claims. After an edit, review the promises
 and update the digest. On failure, cm names the problem on stderr and exits nonzero.
 
+## What a card still needs
+
+`cm why <card> [--epoch <epoch>] [--json]` follows the card's waits, including
+dependencies and preflight, and shows the claimable cards ahead in queue order.
+It reads the current submission's gates, including accepts that have left the board.
+Later stages are the local plan from the lane table configured for `cm work`.
+Missing or conflicting plans leave those stages unknown.
+
+The last line suggests one command or names the person or worker to wait for.
+A shipped or cancelled card needs no next action. JSON gives the same ordered
+`steps`, `local_plan` and `next`. Only the read token is used. Suggested commands
+are printed without running them and may require other tokens.
+
 ## Manual work
 
 `cm work --lane <name>` starts a launch with the lane's work token and claims its head. Use a

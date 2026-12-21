@@ -227,6 +227,10 @@ Example settings.toml prices in USD per million tokens
         #[arg(long)]
         web: bool,
     },
+    /// What holds a card, its gates and the next action (read token).
+    ///
+    /// Later stages come from the local lane table configured for cm work.
+    Why { card: Id },
     /// A card's packet: a claim's with --generation, else one built from the card (read token).
     ///
     /// With --generation, that claim's packet as its worker was handed it (or with a work
@@ -769,6 +773,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Release(args) => work::close(&ctx, work::Closing::Release(args)).await,
         Command::Lapse(args) => work::lapse(&ctx, args).await,
         Command::Child(args) => work::child(&ctx, args).await,
+        Command::Why { card } => plan::why(&ctx, &card).await,
         Command::Demand => plan::demand(&ctx).await,
         Command::Start { lane } => plan::start(&ctx, &lane).await,
         Command::Fault { lane, reason } => plan::fault(&ctx, &lane, reason).await,
