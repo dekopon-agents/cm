@@ -245,10 +245,6 @@ impl History {
 
         let working = reserved.len();
         let capacity = lane.capacity_left.unwrap_or(0) as usize;
-        if same(&lane.lane, super::SHIP) {
-            // Blocked gates aren't working claims and do not consume capacity.
-            reserved.extend(self.blocked_ships.keys().map(String::as_str));
-        }
         let capacity = capacity.saturating_sub(working);
         let mut unknown = pending;
         let mut missing = pending.saturating_sub(unclaimed.len());
@@ -281,8 +277,12 @@ impl History {
         let mut cards = Vec::new();
         unknown -= stale;
         for card in lane.claimable.iter().map(String::as_str) {
-            if reserved.contains(card.to_ascii_lowercase().as_str()) {
+            let key = card.to_ascii_lowercase();
+            if reserved.contains(key.as_str()) {
                 in_flight.push(card);
+            } else if same(&lane.lane, super::SHIP) && self.blocked_ships.contains_key(&key) {
+                // A blocked gate can still need an owner stall.
+                continue;
             } else if unknown > 0 {
                 unknown -= 1;
                 in_flight.push(card);

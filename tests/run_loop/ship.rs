@@ -721,6 +721,41 @@ fn replay_unlisted(rig: &Rig) -> Api {
 }
 
 #[test]
+fn a_quiet_unlisted_gate_stalls_unless_reserved() {
+    for pending in [true, false] {
+        let rig = Rig::new();
+        let mut state = replay_unlisted(&rig);
+        for event in &mut state.events {
+            event["at"] = json!(rig.now - 2 * 86400);
+        }
+        if pending {
+            state.events.push(start_event(5, "ship", rig.now));
+            state.demand["lanes"][0]["starts_pending"] = json!(1);
+            fs::write(
+                rig.path("logs/ship/old-5.setup.card"),
+                json!(GATE).to_string(),
+            )
+            .unwrap();
+        }
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with(&format!("/cards/{GATE}")) {
+                return gate(GATE);
+            }
+            state.answer(req)
+        });
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let log = text(&runner.stop()).1;
+        assert!(requests(&api, START).is_empty(), "{log}");
+        let stalls = requests(&api, "/stalls");
+        assert_eq!(stalls.len(), usize::from(!pending), "{log}");
+        if !pending {
+            assert_eq!(stalls[0].json()["card"], GATE);
+        }
+    }
+}
+
+#[test]
 fn restart_reconsiders_unlisted_gate_when_checkout_matches() {
     let rig = Rig::new();
     let state = replay_unlisted(&rig);
