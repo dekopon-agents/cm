@@ -304,6 +304,14 @@ fn replacement_under_a_shipped_bug_survives_a_cold_start() {
     let api = StandIn::start(move |req, _| {
         match req.path.as_str() {
             "/health" => return health("0.2.11"),
+            // The generic stand-in removes the head for each start. This
+            // worker took the replacement, so leave the head in place.
+            DEMAND if !state.starts.borrow().is_empty() => {
+                return (
+                    200,
+                    json!({"lanes":[lane("build", &["head"], 0, 0)]}).to_string(),
+                );
+            }
             BOARD if !done.get() => return live(json!([replacement])),
             "/v1/epochs/demo/cards/issue" => {
                 reads.set(reads.get() + 1);

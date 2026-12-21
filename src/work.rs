@@ -941,7 +941,6 @@ impl ClaimRequest<'_> {
             }
             _ => None,
         };
-        // Decide before a named refusal can turn into a head diagnostic.
         // An unanswered request may have acquired a claim.
         if let Some(clone) = fresh
             && (check.is_some()
