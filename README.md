@@ -145,9 +145,10 @@ cm run --loop --card A --card B --every 30 --key signing.pem --lanes lanes.toml 
 
 The loop follows gates, bugs and children of A and B through shipment. It exits when none
 remain live or all remaining cards are blocked. It names cards that need a person, wait on
-outside work, or cannot start because of a paused lane, a detected fault or missing settings.
-Lane capacity, spending limits, hourly ceilings and weekly gauges still apply. The named run
-honors cancellations and renews tokens. It stops on renewal failure. It skips filing faults
+outside work, or cannot start because of a paused lane, a detected fault, missing settings,
+the spend limit or an account's weekly ceiling. It waits for running workers, pending starts,
+lane capacity, hourly ceilings and unreadable gauges. The named run honors cancellations
+and renews tokens. It stops on renewal failure. It skips filing faults
 and stalls, adjudication, releases and daily copies. If a ship gate needs a missing merge
 queue, the named run returns the claim and skips that gate for the rest of the run.
 

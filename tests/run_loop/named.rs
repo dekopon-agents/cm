@@ -343,27 +343,22 @@ fn standing_loop_yields_until_the_named_process_dies() {
 }
 
 #[test]
-fn limits_and_pending_starts_still_hold_named_work() {
-    for hold in ["spend", "pending", "ceiling", "weekly"] {
+fn temporary_holds_keep_named_work_waiting() {
+    for hold in ["capacity", "pending", "ceiling", "unread"] {
         let rig = Rig::new();
         let mut state = rig.basic(vec![lane(
             "build",
             &["head", "A"],
-            1,
+            u32::from(hold != "capacity"),
             u32::from(hold == "pending"),
         )]);
-        let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
         match hold {
-            "spend" => rig.settings(&format!("[run]\nspend_limit_usd = 0\n{settings}")),
             "ceiling" => {
+                let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
                 rig.settings(&format!("[run]\nceiling = 1\n{settings}"));
                 wasted_start(&mut state.events, "build", rig.now - 30, 1);
             }
-            "weekly" => fs::write(
-                rig.path("home/gauge-codex.json"),
-                r#"[{"usage":{"secondary":{"usedPercent":96}}}]"#,
-            )
-            .unwrap(),
+            "unread" => fs::write(rig.path("home/gauge-codex.json"), "bad JSON").unwrap(),
             _ => {}
         }
         let api = serve(move |req| match req.path.as_str() {
@@ -377,13 +372,72 @@ fn limits_and_pending_starts_still_hold_named_work() {
         assert!(requests(&api, "/starts").is_empty(), "{hold}: {log}");
         assert_eq!(
             rig.path("home/gauge-calls").exists(),
-            hold == "weekly",
+            hold == "unread",
             "{hold}: {log}"
         );
-        if hold == "spend" {
-            assert!(log.contains("limit $0.00"), "{log}");
-        }
     }
+}
+
+#[test]
+fn spend_limit_ends_named_work_after_a_pending_start_clears() {
+    let rig = Rig::new();
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&format!("[run]\nspend_limit_usd = 0\n{settings}"));
+    let state = rig.basic(vec![lane("build", &["A"], 1, 0)]);
+    let mut subject = card("B", "build");
+    subject["state"] = json!("submitted");
+    subject["waits_on"] = json!([{"card":"A","lane":"build"}]);
+    let first = Cell::new(true);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        DEMAND if first.replace(false) => (
+            200,
+            json!({"lanes":[lane("build", &["A"], 1, 1)]}).to_string(),
+        ),
+        BOARD => live(json!([card("A", "build"), subject])),
+        _ => state.answer(req),
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert_eq!(requests(&api, BOARD).len(), 2, "{log}");
+    assert!(requests(&api, "/starts").is_empty(), "{log}");
+    assert!(!rig.path("home/gauge-calls").exists());
+    assert!(log.contains("B waits on A"), "{log}");
+    logging::has(&log, &["cm run: A ", "spent $0.00", "limit $0.00"]);
+}
+
+#[test]
+fn weekly_ceiling_ends_named_work_only_after_other_lanes_finish() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example")]);
+    fs::write(
+        rig.path("home/gauge-codex.json"),
+        r#"[{"usage":{"secondary":{"usedPercent":96}}}]"#,
+    )
+    .unwrap();
+    let state = rig.basic(vec![
+        lane("build", &["head", "A"], 1, 0),
+        lane("review", &["B"], 1, 0),
+    ]);
+    let done = Cell::new(false);
+    let api = serve(move |req| {
+        match req.path.as_str() {
+            "/health" => return health("0.2.11"),
+            BOARD if !done.get() => return live(json!([card("A", "build"), card("B", "review")])),
+            BOARD => return live(json!([card("A", "build")])),
+            p if p.ends_with("/asks") => done.set(true),
+            _ => {}
+        }
+        state.answer(req)
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert!(requests(&api, BOARD).len() >= 2, "{log}");
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    assert_eq!(requests(&api, "/review/claims")[0].json()["card"], "B");
+    assert_eq!(requests(&api, "/asks").len(), 1, "{log}");
+    logging::has(
+        &log,
+        &["cm run: A ", "codex weekly gauge", "96%", "ceiling 95%"],
+    );
 }
 
 #[test]

@@ -190,27 +190,19 @@ impl Family {
         Ok(())
     }
 
-    pub(super) async fn finished(
+    pub(super) fn blockers(
         &self,
-        epoch: &Id,
         cards: &[CardLine],
         lanes: &[LaneDemand],
         faulted: &[LaneFault],
         config: &Config,
         blocked_ships: &BTreeMap<String, String>,
-    ) -> bool {
-        if self.live.is_empty() {
-            tracing::info!("cm run: nothing live under {}", names(&self.roots));
-            return true;
-        }
-        let selected: Vec<_> = cards
+    ) -> BTreeMap<String, String> {
+        let mut blocked = BTreeMap::new();
+        for line in cards
             .iter()
             .filter(|line| self.live.contains(&line.card.to_ascii_lowercase()))
-            .collect();
-        // A submitted subject can itself be waiting on a blocked gate. Propagate
-        // only proven blockers. A full lane or an unread gauge can recover.
-        let mut blocked = BTreeMap::new();
-        for line in &selected {
+        {
             let mut reasons = Vec::new();
             if lanes
                 .iter()
@@ -242,6 +234,25 @@ impl Family {
                 blocked.insert(line.card.to_ascii_lowercase(), reasons.join(", "));
             }
         }
+        blocked
+    }
+
+    pub(super) async fn finished(
+        &self,
+        epoch: &Id,
+        cards: &[CardLine],
+        blocked: &mut BTreeMap<String, String>,
+    ) -> bool {
+        if self.live.is_empty() {
+            tracing::info!("cm run: nothing live under {}", names(&self.roots));
+            return true;
+        }
+        let selected: Vec<_> = cards
+            .iter()
+            .filter(|line| self.live.contains(&line.card.to_ascii_lowercase()))
+            .collect();
+        // A submitted subject can itself be waiting on a blocked gate. Propagate
+        // only proven blockers. A full lane or an unread gauge can recover.
         while blocked.len() < selected.len() {
             let before = blocked.len();
             for line in &selected {
@@ -296,8 +307,7 @@ impl Family {
     }
 }
 
-// Use the same prerequisites as a start. Capacity, spend and rate limits
-// are temporary and must never end a run.
+// Use the same prerequisites as a start.
 fn unavailable(config: &Config, lane: &str) -> Option<String> {
     if config.runner.lane(lane).is_none() {
         return Some(format!("missing [lanes.{lane}]"));

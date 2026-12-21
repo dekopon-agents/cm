@@ -69,8 +69,9 @@ pub struct RunArgs {
     #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
     pub(crate) loop_mode: bool,
     /// Drive this card and its descendants. Repeat for more cards. Hold the local standing
-    /// loop and skip epoch duties. Exit when nothing remains or all remaining work needs
-    /// a person or waits on outside cards. Incompatible with --reload-from.
+    /// loop and skip epoch duties. Exit when nothing remains or all remaining work is blocked,
+    /// including by the spend limit or an account's weekly ceiling. Wait for capacity and
+    /// hourly ceilings. Incompatible with --reload-from.
     #[arg(
         long,
         requires = "loop",
