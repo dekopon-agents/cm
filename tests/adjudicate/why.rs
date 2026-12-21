@@ -131,7 +131,7 @@ fn behind_only_claimable_cards() {
         None,
         &[
             "a on build: planned",
-            "2 claimable ahead: b c",
+            "2 claimable ahead\n  - b\n  - c",
             "local plan: later stages unknown",
             "next: cm card first --card a --dry-run --epoch demo",
         ],
@@ -139,6 +139,33 @@ fn behind_only_claimable_cards() {
     assert_eq!(
         data["steps"][0]["queue"]["claimable"],
         json!({"count":2,"ahead":["b","c"]})
+    );
+}
+
+#[test]
+fn preview_keeps_the_entire_queue_in_json() {
+    let mut a = work("a", "build", &[("a~pre~1", "screen")]);
+    a["detail"]["role"]["preflight"] = json!("a~pre~1");
+    let (_, mut pre) = preflight();
+    pre["line"]["card"] = json!("a~pre~1");
+    let cards = ["one", "two", "three", "four", "five", "a~pre~1"].map(|name| (name, Value::Null));
+    let data = explain(
+        vec![a, pre],
+        vec![
+            queue("build", &[("a", json!({"kind":"preflight"}))]),
+            queue("screen", &cards),
+        ],
+        None,
+        &[
+            "\n  ~pre~1 on screen: planned, preflight open, 5 claimable ahead\n    - one\n    - two\n    - three\n    ... and 2 more\nlocal plan:",
+            "next: wait for the screen worker on a~pre~1",
+        ],
+    );
+    let step = &data["steps"][1];
+    assert_eq!(step["card"], "a~pre~1");
+    assert_eq!(
+        step["queue"]["claimable"],
+        json!({"count":5,"ahead":["one","two","three","four","five"]})
     );
 }
 
@@ -164,8 +191,8 @@ fn waiting_preflight() {
         None,
         &[
             "held: preflight",
-            "preflight open pre on screen: planned",
-            "1 claimable ahead: other",
+            "\n  pre on screen: planned, preflight open",
+            "1 claimable ahead\n    - other",
             "next: wait for the screen worker on pre",
         ],
     );
@@ -201,7 +228,7 @@ fn stale_or_absent_poll_calls_for_the_operator() {
             None,
             &[
                 "1 claimable ahead",
-                &format!("next: {description}. Check the demo runner and restart it if stopped."),
+                &format!("next: {description}. Check demo runner. Restart if stopped."),
             ],
             &[],
             age,
@@ -230,9 +257,9 @@ fn two_deep() {
         ],
         None,
         &[
-            "a on build: planned, held: waits on b",
-            "for a: b on build: planned, held: waits on c",
-            "for b: c on owner: planned",
+            "a on build: planned, waits on 1 card",
+            "\n  b on build: planned, waits on 1 card",
+            "\n    c on owner: planned",
             "next: wait for owner on c",
         ],
     );
@@ -269,7 +296,7 @@ fn a_free_dependency_can_move_while_another_waits() {
         &[
             "busy on test: working, held: leased",
             "free on review: planned",
-            "local plan: then check on ci",
+            "local plan: check on ci",
             "next: cm work --lane review --card free --epoch demo",
         ],
     );
@@ -340,9 +367,9 @@ fn review(table: Option<&str>, end: &[&str]) -> Value {
     pending["detail"]["role"]["stage"] = json!(1);
     let mut parts = vec![
         "a on build: submitted",
-        "submission 2 stage 1 check accepted check on ci",
-        "stage 2 review accepted accepted on review",
-        "stage 2 peer open pending on review",
+        "check on ci: shipped, submission 2 stage 1 check accepted",
+        "accepted on review: shipped, submission 2 stage 2 accepted",
+        "pending on review: planned, submission 2 stage 2 peer open",
     ];
     parts.extend_from_slice(end);
     let data = explain(
@@ -369,8 +396,7 @@ fn current_review() {
     let data = review(
         Some(TABLE),
         &[
-            "local plan: then audit on audit",
-            "local plan: then land on ship",
+            "local plan: audit -> land on ship",
             "next: cm work --lane review --card pending --epoch demo",
         ],
     );
@@ -416,9 +442,9 @@ fn refused() {
         ],
         None,
         &[
-            "waits on decision",
+            "waits on 1 card",
             "preflight refused (fix)",
-            "bug (refusal) decision on owner",
+            "decision on owner: planned, bug (refusal)",
             "next: wait for owner on decision",
         ],
     );

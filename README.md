@@ -59,11 +59,14 @@ and update the digest. On failure, cm names the problem on stderr and exits nonz
 ## What a card still needs
 
 `cm why <card> [--epoch <epoch>] [--lanes <file>] [--json]` follows the card's waits, including
-dependencies and preflight, and shows the claimable cards ahead in queue order.
+dependencies and preflight. Each wait is indented under its card. A suffix like
+`~pre~1` continues the parent card's name. Text shows the count and first three
+claimable cards ahead in queue order. JSON keeps every name and the full IDs.
 It reads the current submission's gates, including accepts that have left the board.
 Later stages come from the local lane table. As with `cm work`, `--lanes` overrides
 the path in `config.toml`, which defaults to `lanes.toml` beside it.
 Suggested `cm work` commands keep any explicit `--lanes` path.
+In the local plan, `+` groups parallel gates and `->` marks the next stage.
 Missing or conflicting plans leave those stages unknown.
 
 The last line suggests a command or names who can act. For claimable runner work,

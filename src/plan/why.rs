@@ -54,13 +54,15 @@ impl Poll {
             Self::Never => "no runner poll since API startup".to_owned(),
         };
         Some(format!(
-            "{reason}. Check the {epoch} runner and restart it if stopped."
+            "{reason}. Check {epoch} runner. Restart if stopped."
         ))
     }
 }
 
 #[derive(Serialize)]
 struct Step {
+    #[serde(skip)]
+    depth: usize,
     card: String,
     lane: String,
     state: StateWord,
@@ -268,8 +270,8 @@ pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error
     };
     let mut steps = Vec::new();
     let mut local_plan = None;
-    let mut pending = vec![(None, view(epoch, card).await?)];
-    while let Some((for_card, card)) = pending.pop() {
+    let mut pending = vec![(0, None, view(epoch, card).await?)];
+    while let Some((depth, for_card, card)) = pending.pop() {
         let queue = reads.place(&card).await?;
         let role = match &card.detail.role {
             RoleView::WorkView(_) => Role::Work,
@@ -293,10 +295,11 @@ pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error
                 children
                     .into_iter()
                     .rev()
-                    .map(|c| (Some(card.line.card.clone()), c)),
+                    .map(|c| (depth + 1, Some(card.line.card.clone()), c)),
             );
         }
         steps.push(Step {
+            depth,
             for_card,
             card: card.line.card,
             lane: card.line.lane,
@@ -394,10 +397,13 @@ impl Step {
     }
 
     fn plain(&self) -> String {
-        let prefix = self
+        let indent = "  ".repeat(self.depth);
+        let card = self
             .for_card
             .as_ref()
-            .map_or(String::new(), |c| format!("  for {c}: "));
+            .and_then(|parent| self.card.strip_prefix(parent))
+            .filter(|suffix| suffix.starts_with('~'))
+            .unwrap_or(&self.card);
         let status = |verdict| match verdict {
             Some(VerdictWord::Accept) => "accepted",
             Some(VerdictWord::Fix) => "refused (fix)",
@@ -405,31 +411,45 @@ impl Step {
             None if self.queue.is_some() => "open",
             None => "closed",
         };
-        let role = match &self.role {
-            Role::Work => String::new(),
-            Role::Bug { why } => format!("bug ({why}) "),
-            Role::Preflight { verdict } => format!("preflight {} ", status(*verdict)),
+        let lane = &self.lane;
+        let state = self.state;
+        let mut row = format!("{indent}{card} on {lane}: {state}");
+        match &self.role {
+            Role::Work => {}
+            Role::Bug { why } => row.push_str(&format!(", bug ({why})")),
+            Role::Preflight { verdict } => {
+                row.push_str(&format!(", preflight {}", status(*verdict)))
+            }
             Role::Gate {
                 name,
                 submission,
                 stage,
                 verdict,
-            } => format!(
-                "submission {submission} stage {stage} {name} {} ",
-                status(*verdict)
-            ),
-        };
-        let mut row = format!(
-            "{prefix}{role}{} on {}: {}",
-            self.card, self.lane, self.state
-        );
+            } => {
+                row.push_str(&format!(", submission {submission} stage {stage}"));
+                if !same(name, lane) {
+                    row.push_str(&format!(" {name}"));
+                }
+                row.push_str(&format!(" {}", status(*verdict)));
+            }
+        }
         match &self.queue {
             Some(Place::Held(HoldView::SubmittedHold(_))) => {}
+            Some(Place::Held(HoldView::WaitsHold(h))) => {
+                let n = h.cards.len();
+                let noun = if n == 1 { "card" } else { "cards" };
+                row.push_str(&format!(", waits on {n} {noun}"));
+            }
             Some(Place::Held(h)) => row.push_str(&format!(", held: {}", hold_text(h))),
+            Some(Place::Claimable { count: 0, .. }) => row.push_str(", claimable"),
             Some(Place::Claimable { ahead, count }) => {
+                const PREVIEW: usize = 3;
                 row.push_str(&format!(", {count} claimable ahead"));
-                if !ahead.is_empty() {
-                    row.push_str(&format!(": {}", ahead.join(" ")));
+                for name in ahead.iter().take(PREVIEW) {
+                    row.push_str(&format!("\n{indent}  - {name}"));
+                }
+                if *count > PREVIEW {
+                    row.push_str(&format!("\n{indent}  ... and {} more", count - PREVIEW));
                 }
             }
             Some(Place::Unknown) => row.push_str(", queue position unknown"),
@@ -450,13 +470,23 @@ impl Report {
                 rows.push("local plan: no later stages".into())
             }
             Some(Plan::LaterStages(stages)) => {
-                for stage in stages {
-                    let gates = stage
-                        .iter()
-                        .map(|g| format!("{} on {}", g.name, g.lane))
-                        .collect::<Vec<_>>();
-                    rows.push(format!("local plan: then {}", gates.join(", ")));
-                }
+                let stages = stages
+                    .iter()
+                    .map(|stage| {
+                        stage
+                            .iter()
+                            .map(|g| {
+                                if same(&g.name, &g.lane) {
+                                    g.name.clone()
+                                } else {
+                                    format!("{} on {}", g.name, g.lane)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" + ")
+                    })
+                    .collect::<Vec<_>>();
+                rows.push(format!("local plan: {}", stages.join(" -> ")));
             }
             None => {}
         }
