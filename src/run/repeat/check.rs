@@ -13,8 +13,8 @@ use super::{
 use crate::api::{
     self,
     types::{
-        CardKind, CheckBody, CheckLine, CheckVerdictBody, CheckWord, EngineRow, LaneRow, Pin,
-        Problem, ProblemPlainCode, VerdictWord,
+        CardKind, CheckBody, CheckLine, CheckVerdictBody, CheckWord, EngineRow, Pin, Problem,
+        ProblemPlainCode, VerdictWord,
     },
 };
 use crate::git::{self, Oid};
@@ -254,18 +254,12 @@ impl CheckDraft {
             }
             other => other?,
         };
-        let head = table
-            .body
-            .lanes
-            .into_iter()
-            .map(|row| match row {
-                LaneRow::ModelLane(row) => row.lane,
-                LaneRow::ScriptLane(row) => row.lane,
-                LaneRow::PersonLane(row) => row.lane,
-            })
-            .find(|head| super::same(&head.name, self.lane.as_str()))
+        let row = table
+            .row(self.lane.as_str())
             .ok_or_else(|| Error::UnknownWorkerLane(self.lane.clone()))?;
-        head.preflight
+        row.head()
+            .preflight
+            .as_deref()
             .ok_or_else(|| {
                 Error::Input(format!(
                     "no preflight for {} in {}",

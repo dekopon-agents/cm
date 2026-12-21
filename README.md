@@ -56,6 +56,33 @@ statement must say what is promised. cm checks the structure and the lowercase S
 the exact draft bytes. It does not judge the claims. After an edit, review the promises
 and update the digest. On failure, cm names the problem on stderr and exits nonzero.
 
+## What a card still needs
+
+`cm why <card> [--epoch <epoch>] [--lanes <file>] [--json]` follows the card's waits, including
+dependencies and preflight. Each card names its waits. Shared dependencies are
+expanded once, indented under the first card that needs them. A suffix like
+`~pre~1` continues the parent card's name. Text shows the count and first three
+claimable cards ahead in queue order. JSON keeps every name and the full IDs.
+
+The current submission includes accepted gates that have left the board, even
+after an owner continues a submission or gives a verdict. Later stages come from
+the local lane table. `--lanes` overrides the path in `config.toml`, which defaults
+to `lanes.toml` beside it. In the local plan, `+` groups parallel gates and `->`
+marks the next stage. Missing or conflicting plans leave later stages unknown.
+On merge, the original build lane determines reviews and ship.
+
+A decision's `cm moves` or a `cm card first --dry-run` preview takes priority
+over waiting. The preview requires planned work the card can pass. When waiting
+for a worker, cm tries `/health` once for the age of the last demand read.
+Even a manual `cm demand` updates that age. Only the operator can tell you
+whether the loop is stopped. JSON reports `demand` as `{"seconds_ago":300}`,
+`"never"` or `"unavailable"`, and `null` when no lookup was needed.
+
+A shipped or cancelled card needs no next action. JSON gives the same ordered
+`steps`, `local_plan` and `next`. If the reads disagree, cm reads again once.
+A second disagreement reports the card as changing and leaves `next` null.
+All requests are GETs and only the read token is needed.
+
 ## Manual work
 
 `cm work --lane <name>` starts a launch with the lane's work token and claims its head. Use a
