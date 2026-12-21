@@ -169,6 +169,9 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
                 }
             }
         }
+        if let Scope::Named(family) = &mut scope {
+            family.begin_pass();
+        }
         let mut setup_holds = BTreeSet::new();
         let pass = Pass {
             scope: &mut scope,
@@ -176,6 +179,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             notices: &mut notices,
             idle: &mut idle,
             weekly_holds: BTreeSet::new(),
+            named_blocks: BTreeMap::new(),
             targets: &mut targets,
             interrupt: &mut interrupt,
             setups: &mut setups,
@@ -251,6 +255,7 @@ pub(super) struct Pass<'a> {
     notices: &'a mut Notices,
     idle: &'a mut Idle,
     weekly_holds: BTreeSet<String>,
+    named_blocks: BTreeMap<String, String>,
     targets: &'a mut Targets,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
@@ -324,6 +329,7 @@ impl Config {
 struct PlannedLane<'a, 'c> {
     row: &'a types::LaneDemand,
     cards: Vec<&'a str>,
+    unknown_target: bool,
     ready: Ready<'c>,
     budget: Budget,
 }
@@ -436,15 +442,15 @@ impl Pass<'_> {
                 let Ok(config) = self.config else {
                     return Ok(());
                 };
+                self.named_blocks = family.blockers(
+                    &board.cards,
+                    lanes,
+                    &faulted,
+                    config,
+                    &history.blocked_ships,
+                );
                 if family
-                    .finished(
-                        epoch,
-                        &board.cards,
-                        lanes,
-                        &faulted,
-                        config,
-                        &history.blocked_ships,
-                    )
+                    .finished(epoch, &board.cards, &mut self.named_blocks, false)
                     .await
                 {
                     *self.scope = Scope::Finished;
@@ -456,14 +462,25 @@ impl Pass<'_> {
                     span.in_scope(|| tracing::info!("cm run: faults: {error}"));
                 }
             }
-            if self.notices.spend_held() {
+            // A named run still needs to distinguish pending starts from work held by spend.
+            if self.notices.spend_held() && (self.standing() || self.notices.spend_limit.is_none())
+            {
                 return Ok(());
             }
+            let before = self.named_blocks.len();
             let in_flight = self
                 .starts(ctx, epoch, lanes, (events, history), demand, &faulted)
                 .await;
             self.refresh_outcomes();
-            if !self.standing() {
+            if let Scope::Named(family) = self.scope {
+                if self.named_blocks.len() > before
+                    && !in_flight.iter().any(|card| family.includes(card))
+                    && family
+                        .finished(epoch, &board.cards, &mut self.named_blocks, true)
+                        .await
+                {
+                    *self.scope = Scope::Finished;
+                }
                 return Ok(());
             }
             in_flight
@@ -545,6 +562,21 @@ impl Pass<'_> {
         self.notices.spend_held()
     }
 
+    fn block_named(&mut self, row: &types::LaneDemand, reason: String) {
+        let Scope::Named(family) = self.scope else {
+            return;
+        };
+        for card in row
+            .claimable
+            .iter()
+            .filter(|card| family.on_lane(card, &row.lane))
+        {
+            self.named_blocks
+                .entry(card.to_ascii_lowercase())
+                .or_insert_with(|| reason.clone());
+        }
+    }
+
     async fn starts<'a>(
         &mut self,
         ctx: &Ctx,
@@ -565,7 +597,7 @@ impl Pass<'_> {
                 return in_flight;
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
-            let (mut cards, reserved) = history.candidates(
+            let (mut cards, reserved, unknown_target) = history.candidates(
                 row,
                 (&events.entries, demand),
                 pending,
@@ -637,6 +669,15 @@ impl Pass<'_> {
                 }
                 continue;
             }
+            if let Some((amount, limit)) = self.notices.spend_limit {
+                if !unknown_target && !cards.is_empty() {
+                    self.block_named(
+                        row,
+                        format!("held by spend limit ${limit:.2} (spent ${amount:.2})"),
+                    );
+                }
+                continue;
+            }
             let ready = if let Some(ship) = ship {
                 ship
             } else {
@@ -662,6 +703,7 @@ impl Pass<'_> {
             planned.push(PlannedLane {
                 row,
                 cards,
+                unknown_target,
                 ready,
                 budget,
             });
@@ -715,7 +757,7 @@ impl Pass<'_> {
                 }
             };
             let account_name = meter.as_ref().map(|(account, _, _)| account.to_string());
-            for card in plan.cards {
+            for &card in &plan.cards {
                 if plan.budget.slots() == 0 {
                     if let Some((limit, release)) = plan.budget.hold() {
                         self.notices.ceiling(lane, limit, release);
@@ -832,13 +874,23 @@ impl Pass<'_> {
                     }
                 }
             }
-            if let Some((account, _, _)) = meter
+            if let Some((account, gauge, _)) = meter
                 && plan
                     .row
                     .claimable
                     .iter()
                     .any(|card| !in_flight.contains(card.as_str()))
             {
+                if !self.standing()
+                    && !plan.unknown_target
+                    && !plan.cards.is_empty()
+                    && let Some(detail) = gauge.ceiling_hold()
+                {
+                    self.block_named(
+                        plan.row,
+                        format!("held by {account} weekly gauge: {detail}"),
+                    );
+                }
                 waiting.push((lane, account));
             }
         }

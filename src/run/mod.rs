@@ -69,8 +69,9 @@ pub struct RunArgs {
     #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
     pub(crate) loop_mode: bool,
     /// Drive this card and its descendants. Repeat for more cards. Hold the local standing
-    /// loop and skip epoch duties. Exit when nothing remains or all remaining work needs
-    /// a person or waits on outside cards. Incompatible with --reload-from.
+    /// loop and skip epoch duties. Exit when nothing remains or all remaining work is blocked,
+    /// including by the spend limit or an account's weekly ceiling. Wait for capacity and
+    /// hourly ceilings. Incompatible with --reload-from.
     #[arg(
         long,
         requires = "loop",
@@ -423,7 +424,7 @@ fn pending_cards<'a>(
     let mut in_flight = BTreeSet::new();
     for row in lanes {
         let count = history.pending(events, row, demand, setups);
-        let (_, reserved) = history.candidates(
+        let (_, reserved, _) = history.candidates(
             row,
             (events, demand),
             count,
@@ -458,7 +459,7 @@ fn wanted<'a>(
     });
     let events = &events[recent.unwrap_or(events.len())..];
     let pending = demand_pending(lane, events, demand, &stopped);
-    let (mut cards, _) = history::History::read(events).candidates(
+    let (mut cards, _, _) = history::History::read(events).candidates(
         lane,
         (events, demand),
         pending,
