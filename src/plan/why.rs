@@ -10,8 +10,8 @@ use serde::Serialize;
 use super::view;
 use crate::adjudicate::{card_id, hold_text, lane_queue};
 use crate::api::types::{
-    CardView, GateRow, HoldView, LaneQueue, LaneRow, Receipt, RoleView, StateView, StateWord,
-    VerdictWord, WhyWord,
+    CardView, EventView, FormView, GateRow, HoldView, LaneQueue, LaneRow, Receipt, RoleView,
+    StateView, StateWord, VerdictWord, WhyWord,
 };
 use crate::id::{Id, same};
 use crate::lanes::Lanes;
@@ -68,6 +68,7 @@ struct Step {
     state: StateWord,
     #[serde(skip_serializing_if = "Option::is_none")]
     for_card: Option<String>,
+    waits_on: Vec<String>,
     #[serde(flatten)]
     role: Role,
     queue: Option<Place>,
@@ -151,15 +152,25 @@ impl Reads<'_> {
             names.extend(work.preflight.clone());
         }
         let submitted = matches!(card.detail.standing, StateView::OpenView(_));
-        if submitted {
-            for write in &card.history {
-                if let Some(Receipt::Submitted(s)) = &write.receipt
-                    && same(&s.card, &card.line.card)
-                    && s.submission == card.detail.submissions
-                {
-                    names.extend(write.opened.iter().cloned());
-                }
-            }
+        // A continue resubmits the same revision. Follow only the last opening,
+        // even when an earlier submit also names this card.
+        if submitted
+            && let Some(write) = card
+                .history
+                .iter()
+                .filter(|write| match (&write.receipt, &write.event) {
+                    (Some(Receipt::Submitted(s)), _) => {
+                        same(&s.card, &card.line.card) && s.submission == card.detail.submissions
+                    }
+                    (Some(Receipt::Forced(f)), Some(EventView::ForceView(force))) => {
+                        same(&f.card, &card.line.card)
+                            && matches!(force.form, FormView::ContinueForm(_))
+                    }
+                    _ => false,
+                })
+                .max_by_key(|write| write.seq)
+        {
+            names.extend(write.opened.iter().cloned());
         }
 
         let mut children = Vec::new();
@@ -179,10 +190,10 @@ impl Reads<'_> {
                     {
                         continue;
                     }
-                    // Only this gate's own verdict can open the following stage.
                     for write in &child.history {
-                        if let Some(Receipt::Judged(j)) = &write.receipt
-                            && same(&j.card, &name)
+                        if !write.opened.is_empty()
+                            && crate::line::judged(write)
+                                .is_some_and(|(gate, _, _)| same(gate, &name))
                         {
                             names.extend(write.opened.iter().cloned());
                         }
@@ -207,11 +218,18 @@ impl Reads<'_> {
 fn verdict(card: &CardView) -> Option<VerdictWord> {
     match &card.detail.standing {
         StateView::JudgedView(j) => Some(j.verdict),
+        StateView::ForcedView(_) => card.history.iter().rev().find_map(|write| {
+            let (gate, verdict, _) = crate::line::judged(write)?;
+            verdict.filter(|_| same(gate, &card.line.card))
+        }),
         _ => None,
     }
 }
 
 fn plan(table: &Result<Lanes, Error>, card: &CardView, children: &[CardView]) -> Plan {
+    if same(&card.line.lane, crate::worktree::MERGE) {
+        return Plan::Unknown("merge uses the original build lane's reviews and ship gate".into());
+    }
     let table = match table {
         Ok(table) => table,
         Err(e) => return Plan::Unknown(e.to_string()),
@@ -220,6 +238,18 @@ fn plan(table: &Result<Lanes, Error>, card: &CardView, children: &[CardView]) ->
         return Plan::Unknown(format!("no lane {} in the table", card.line.lane));
     };
     let head = row.head();
+    if let (RoleView::WorkView(work), Some(lane)) = (&card.detail.role, &head.preflight)
+        && work.preflight.is_none()
+        && !card.history.iter().any(|w| {
+            matches!(&w.event, Some(EventView::CreateView(c))
+            if c.checked.is_some() && same(&c.lane, &head.name)
+            && c.file.reference == work.file.reference && c.file.hash == work.file.hash)
+        })
+    {
+        return Plan::Unknown(format!(
+            "lane requires preflight on {lane}, but no preflight or covering check is recorded"
+        ));
+    }
     for child in children {
         if let RoleView::PreflightView(_) = child.detail.role
             && !head
@@ -298,7 +328,9 @@ pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error
                     .map(|c| (depth + 1, Some(card.line.card.clone()), c)),
             );
         }
+        let waits_on = card.line.waits_on.into_iter().map(|w| w.card).collect();
         steps.push(Step {
+            waits_on,
             depth,
             for_card,
             card: card.line.card,
@@ -434,12 +466,7 @@ impl Step {
             }
         }
         match &self.queue {
-            Some(Place::Held(HoldView::SubmittedHold(_))) => {}
-            Some(Place::Held(HoldView::WaitsHold(h))) => {
-                let n = h.cards.len();
-                let noun = if n == 1 { "card" } else { "cards" };
-                row.push_str(&format!(", waits on {n} {noun}"));
-            }
+            Some(Place::Held(HoldView::SubmittedHold(_) | HoldView::WaitsHold(_))) => {}
             Some(Place::Held(h)) => row.push_str(&format!(", held: {}", hold_text(h))),
             Some(Place::Claimable { count: 0, .. }) => row.push_str(", claimable"),
             Some(Place::Claimable { ahead, count }) => {
@@ -454,6 +481,9 @@ impl Step {
             }
             Some(Place::Unknown) => row.push_str(", queue position unknown"),
             None => {}
+        }
+        if !self.waits_on.is_empty() {
+            row.push_str(&format!(", waits on {}", self.waits_on.join(" ")));
         }
         row
     }
