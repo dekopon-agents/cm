@@ -42,7 +42,7 @@ const DEAD: usize = 3;
 
 /// How long a start has to claim before it counts as one that made none: ten minutes, as the
 /// service counts it.
-pub(crate) const CLAIM: u64 = 10 * 60;
+const CLAIM: u64 = 10 * 60;
 
 /// The default hourly limit per lane.
 const DEFAULT_CEILING: usize = 6;

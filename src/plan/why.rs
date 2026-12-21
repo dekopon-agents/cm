@@ -7,10 +7,11 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::view;
+use super::{call, view, with};
 use crate::adjudicate::{card_id, hold_text, lane_queue};
+use crate::api;
 use crate::api::types::{
-    CardView, EventView, FormView, GateRow, HoldView, LaneQueue, LaneRow, Receipt, RoleView,
+    BandWord, CardView, EventView, FormView, GateRow, HoldView, LaneQueue, Receipt, RoleView,
     StateView, StateWord, VerdictWord, WhyWord,
 };
 use crate::id::{Id, same};
@@ -21,41 +22,37 @@ use crate::{Ctx, Error};
 struct Report {
     steps: Vec<Step>,
     local_plan: Option<Plan>,
-    runner: Option<Poll>,
+    demand: Option<DemandRead>,
     next: Option<String>,
 }
 
+// Any demand read updates this age, including a manual one.
 #[derive(Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum Poll {
-    Recent { seconds_ago: u64 },
-    Stale { seconds_ago: u64 },
+#[serde(rename_all = "snake_case")]
+enum DemandRead {
+    SecondsAgo(u64),
     Never,
+    Unavailable,
 }
 
-impl Poll {
-    async fn read(epoch: &Id) -> Result<Option<Self>, Error> {
-        // Health reports one poll age for the API. Only the open epoch can use it.
-        let health = super::read_health().await?;
-        if !health.open.iter().any(|e| same(e, epoch.as_str())) {
-            return Ok(None);
+impl DemandRead {
+    async fn read() -> Self {
+        // Health is optional. Give the single GET a short deadline.
+        match tokio::time::timeout(std::time::Duration::from_secs(2), super::read_health()).await {
+            Ok(Ok(health)) => health
+                .runner_polled_ago
+                .map_or(Self::Never, Self::SecondsAgo),
+            _ => Self::Unavailable,
         }
-        Ok(Some(match health.runner_polled_ago {
-            Some(seconds_ago) if seconds_ago >= crate::run::CLAIM => Self::Stale { seconds_ago },
-            Some(seconds_ago) => Self::Recent { seconds_ago },
-            None => Self::Never,
-        }))
     }
 
-    fn action(&self, epoch: &Id) -> Option<String> {
-        let reason = match self {
-            Self::Recent { .. } => return None,
-            Self::Stale { seconds_ago } => format!("runner poll stale ({}m ago)", seconds_ago / 60),
-            Self::Never => "no runner poll since API startup".to_owned(),
-        };
-        Some(format!(
-            "{reason}. Check {epoch} runner. Restart if stopped."
-        ))
+    fn plain(&self) -> String {
+        match self {
+            Self::SecondsAgo(s) if *s < 60 => format!("demand last read {s}s ago"),
+            Self::SecondsAgo(s) => format!("demand last read {}m ago", s / 60),
+            Self::Never => "no demand read since API startup".into(),
+            Self::Unavailable => "last demand read unavailable".into(),
+        }
     }
 }
 
@@ -293,6 +290,21 @@ fn plan(table: &Result<Lanes, Error>, card: &CardView, children: &[CardView]) ->
 pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let table = ctx.lane_table(lanes).map(|(_, table)| table);
+    for _ in 0..2 {
+        if let Some(report) = snapshot(epoch, card, &table).await? {
+            return ctx.show(&report, || report.plain());
+        }
+    }
+    ctx.show(&serde_json::json!({"changing":card,"next":null}), || {
+        format!("{card} is changing. No next action.")
+    })
+}
+
+async fn snapshot(
+    epoch: &Id,
+    card: &Id,
+    table: &Result<Lanes, Error>,
+) -> Result<Option<Report>, Error> {
     let mut reads = Reads {
         epoch,
         seen: BTreeSet::from([card.as_str().to_ascii_lowercase()]),
@@ -303,6 +315,11 @@ pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error
     let mut pending = vec![(0, None, view(epoch, card).await?)];
     while let Some((depth, for_card, card)) = pending.pop() {
         let queue = reads.place(&card).await?;
+        if let Some(place) = &queue
+            && !place.agrees(&card)
+        {
+            return Ok(None);
+        }
         let role = match &card.detail.role {
             RoleView::WorkView(_) => Role::Work,
             RoleView::BugView(b) => Role::Bug { why: b.why },
@@ -318,8 +335,17 @@ pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error
         };
         if let Some(place) = &queue {
             let children = reads.children(&card, place).await?;
+            if let StateView::OpenView(open) = &card.detail.standing
+                && !children.iter().any(|child| {
+                    matches!(&child.detail.role, RoleView::AfterView(g) if g.stage == open.stage)
+                        && matches!(child.line.state, StateWord::Planned | StateWord::Working)
+                })
+            {
+                // A withdrawal or stage change can close the gates after the parent read.
+                return Ok(None);
+            }
             if for_card.is_none() && matches!(role, Role::Work) {
-                local_plan = Some(plan(&table, &card, &children));
+                local_plan = Some(plan(table, &card, &children));
             }
             pending.extend(
                 children
@@ -340,92 +366,129 @@ pub async fn why(ctx: &Ctx, card: &Id, lanes: Option<&Path>) -> Result<(), Error
             queue,
         });
     }
-    let table = table
-        .as_ref()
-        .ok()
-        .filter(|_| !matches!(local_plan, Some(Plan::Unknown(_))));
-    let runner = if steps.iter().any(|step| step.needs_runner(table)) {
-        Poll::read(epoch).await?
-    } else {
-        None
-    };
-    let next = runner
-        .as_ref()
-        .and_then(|poll| poll.action(epoch))
-        // A worker may already hold one dependency while another can move now.
-        .or_else(|| {
-            steps
-                .iter()
-                .find_map(|step| step.command(table, lanes))
-                .map(|args| format!("cm {args} --epoch {epoch}"))
-        })
-        .or_else(|| steps.iter().find_map(Step::wait))
-        .or_else(|| {
-            // A wait can have ended since the subject was read.
-            steps.first()?.queue.as_ref()?;
-            Some(format!("cm packet --card {card} --epoch {epoch}"))
-        });
-    let report = Report {
+    let mut report = Report {
         steps,
         local_plan,
-        runner,
-        next,
+        demand: None,
+        next: None,
     };
-    ctx.show(&report, || report.plain())
+    if let Some(decision) = report.steps.iter().find_map(Step::decision) {
+        report.next = Some(format!("cm moves --card {decision} --epoch {epoch}"));
+    } else if let Some(card) = reads.passable(&report.steps).await? {
+        report.next = Some(format!(
+            "cm card first --card {card} --dry-run --epoch {epoch}"
+        ));
+    } else if let Some(step) = report
+        .steps
+        .iter()
+        .find(|s| matches!(s.queue, Some(Place::Claimable { .. })))
+        .or_else(|| report.steps.iter().find(|s| s.waiting_here()))
+    {
+        let (card, lane) = (&step.card, &step.lane);
+        report.next = Some(match &step.queue {
+            Some(Place::Held(HoldView::LastAttemptHold(_))) => {
+                format!("the next claim files a cap bug and skips {card}")
+            }
+            Some(Place::Held(HoldView::CappedHold(_))) => format!("wait for the owner on {card}"),
+            Some(Place::Held(HoldView::FullHold(_))) => {
+                format!("wait for a {lane} worker to free a slot")
+            }
+            _ if crate::line::person(lane) => format!("wait for {lane} on {card}"),
+            _ => {
+                report.demand = Some(DemandRead::read().await);
+                format!("wait for the {lane} worker on {card}")
+            }
+        });
+    }
+    Ok(Some(report))
+}
+
+impl Place {
+    // Check only facts that both reads supply. The queue decides claimability.
+    fn agrees(&self, card: &CardView) -> bool {
+        let standing = &card.detail.standing;
+        let leased = matches!(standing, StateView::ClaimView(c)
+            if !c.cut && c.lease_until.is_none_or(|end| end > crate::tokens::now()));
+        let submitted = matches!(standing, StateView::OpenView(_));
+        !matches!(self, Self::Unknown)
+            && leased == matches!(self, Self::Held(HoldView::LeasedHold(_)))
+            && submitted == matches!(self, Self::Held(HoldView::SubmittedHold(_)))
+            && (!matches!(self, Self::Claimable { .. }) || card.line.waits_on.is_empty())
+    }
+}
+
+impl Reads<'_> {
+    // A gate or bug cannot swap with work. Even a claimable work card can
+    // still be working under a lapsed lease. Check planned state in one board read.
+    async fn passable<'a>(&self, steps: &'a [Step]) -> Result<Option<&'a str>, Error> {
+        let mut board = None;
+        for step in steps {
+            let Some(Place::Claimable { ahead, .. }) = &step.queue else {
+                continue;
+            };
+            if !matches!(step.role, Role::Work)
+                || step.state != StateWord::Planned
+                || ahead.is_empty()
+            {
+                continue;
+            }
+            let queue = &self.queues[&step.lane.to_ascii_lowercase()];
+            let mut work = queue
+                .cards
+                .iter()
+                .take_while(|r| !same(&r.card, &step.card))
+                .filter(|r| r.claimable && r.seat.band == BandWord::Work)
+                .peekable();
+            if work.peek().is_none() {
+                continue;
+            }
+            let live = match &board {
+                Some(live) => live,
+                None => board.insert(call!(
+                    with(self.epoch, "read")?,
+                    get_board,
+                    self.epoch.as_str(),
+                    None
+                )?),
+            };
+            if work.any(|row| {
+                live.cards.iter().any(|c| {
+                    c.state == StateWord::Planned
+                        && same(&c.lane, &step.lane)
+                        && same(&c.card, &row.card)
+                })
+            }) {
+                return Ok(Some(&step.card));
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl Step {
-    fn needs_runner(&self, table: Option<&Lanes>) -> bool {
-        matches!(self.queue, Some(Place::Claimable { .. }))
-            && !crate::line::person(&self.lane)
-            && !matches!(
-                table.and_then(|t| t.row(&self.lane)),
-                Some(LaneRow::PersonLane(_))
-            )
-    }
-
-    fn command(&self, table: Option<&Lanes>, lanes: Option<&Path>) -> Option<String> {
-        let (lane, card) = (&self.lane, &self.card);
+    fn decision(&self) -> Option<&str> {
         match self.queue.as_ref()? {
-            Place::Held(HoldView::PausedHold(h)) => {
-                Some(format!("moves --card {}", h.bugs.first()?))
-            }
-            Place::Unknown => Some(format!("queue --lane {lane}")),
-            Place::Claimable { count, .. } if self.needs_runner(table) => {
-                if *count > 0 && matches!(self.role, Role::Work) && self.state == StateWord::Planned
-                {
-                    return Some(format!("card first --card {card} --dry-run"));
-                }
-                if *count == 0
-                    && !same(lane, crate::worktree::MERGE)
-                    && matches!(table?.row(lane), Some(LaneRow::ModelLane(_)))
-                {
-                    let mut args = format!("work --lane {lane} --card {card}");
-                    if let Some(path) = lanes {
-                        args.push_str(&format!(" --lanes {}", super::shell_word(path.to_str()?)));
-                    }
-                    return Some(args);
-                }
-                None
+            Place::Held(HoldView::PausedHold(h)) => h.bugs.first().map(String::as_str),
+            Place::Claimable { .. }
+                if same(&self.lane, "owner")
+                    && matches!(self.role, Role::Bug { why } if why != WhyWord::Hand) =>
+            {
+                Some(&self.card)
             }
             _ => None,
         }
     }
 
-    fn wait(&self) -> Option<String> {
-        use HoldView as H;
-        let (lane, card) = (&self.lane, &self.card);
-        Some(match self.queue.as_ref()? {
-            Place::Held(H::WaitsHold(_) | H::SubmittedHold(_) | H::PreflightHold(_)) => {
-                return None;
-            }
-            Place::Held(H::CappedHold(_) | H::PausedHold(_)) => {
-                format!("wait for the owner on {card}")
-            }
-            Place::Held(H::FullHold(_)) => format!("wait for a {lane} worker to free a slot"),
-            _ if crate::line::person(lane) => format!("wait for {lane} on {card}"),
-            _ => format!("wait for the {lane} worker on {card}"),
-        })
+    fn waiting_here(&self) -> bool {
+        matches!(
+            self.queue,
+            Some(Place::Held(
+                HoldView::LastAttemptHold(_)
+                    | HoldView::CappedHold(_)
+                    | HoldView::FullHold(_)
+                    | HoldView::LeasedHold(_)
+            ))
+        )
     }
 
     fn plain(&self) -> String {
@@ -519,6 +582,9 @@ impl Report {
                 rows.push(format!("local plan: {}", stages.join(" -> ")));
             }
             None => {}
+        }
+        if let Some(demand) = &self.demand {
+            rows.push(demand.plain());
         }
         if let Some(next) = &self.next {
             rows.push(format!("next: {next}"));
