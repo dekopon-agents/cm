@@ -23,6 +23,7 @@ pub(super) enum Read {
     Events,
     Board,
     Ancestry,
+    Configuration,
     Spend,
 }
 
@@ -59,6 +60,7 @@ impl Notices {
                     Read::Events => "events",
                     Read::Board => "board",
                     Read::Ancestry => "card ancestry",
+                    Read::Configuration => "configuration",
                     Read::Spend => "spend",
                 };
                 tracing::info!("cm run: {name}: {}. Skipping starts", one_line(error));

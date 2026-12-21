@@ -10,7 +10,7 @@ use super::release::Version;
 use super::{Config, LaneFault, Model, SHIP};
 use crate::api::{
     self,
-    types::{CardLine, LaneDemand, StateWord},
+    types::{CardLine, LaneDemand, StateView, StateWord},
 };
 use crate::error::Error;
 use crate::id::{Id, same};
@@ -190,12 +190,13 @@ impl Family {
         Ok(())
     }
 
-    pub(super) fn finished(
+    pub(super) async fn finished(
         &self,
+        epoch: &Id,
         cards: &[CardLine],
         lanes: &[LaneDemand],
         faulted: &[LaneFault],
-        config: Result<&Config, &Error>,
+        config: &Config,
         blocked_ships: &BTreeMap<String, String>,
     ) -> bool {
         if self.live.is_empty() {
@@ -216,8 +217,6 @@ impl Family {
                 .any(|lane| same(&lane.lane, &line.lane) && lane.capacity_left.is_none())
             {
                 reasons.push(format!("needs a person on {}", line.lane));
-            } else if line.state == StateWord::Working {
-                return false;
             } else if let Some(fault) = faulted.iter().find(|f| same(&f.lane, &line.lane)) {
                 reasons.push(format!("{} paused: {}", line.lane, fault.reason));
                 for bug in cards.iter().filter(|c| {
@@ -260,6 +259,32 @@ impl Family {
                 return false;
             }
         }
+        // Working survives a cut or expiry. Only check leases when all
+        // remaining cards would otherwise end the run.
+        for line in selected
+            .iter()
+            .filter(|line| line.state == StateWord::Working)
+        {
+            let view = match super::history::standing(epoch, &line.card).await {
+                Ok(view) if view.lineage == self.lineage => view,
+                Ok(_) => return false,
+                Err(error) => {
+                    tracing::info!("cm run: cannot check the lease of {}: {error}", line.card);
+                    return false;
+                }
+            };
+            let StateView::ClaimView(claim) = view.detail.standing else {
+                // The board changed during the read. Recheck it next pass.
+                return false;
+            };
+            if !claim.cut
+                && claim
+                    .lease_until
+                    .is_some_and(|end| end > crate::tokens::now())
+            {
+                return false;
+            }
+        }
         for line in selected {
             tracing::info!(
                 "cm run: {} {}",
@@ -273,11 +298,7 @@ impl Family {
 
 // Use the same prerequisites as a start. Capacity, spend and rate limits
 // are temporary and must never end a run.
-fn unavailable(config: Result<&Config, &Error>, lane: &str) -> Option<String> {
-    let config = match config {
-        Ok(config) => config,
-        Err(error) => return Some(error.to_string()),
-    };
+fn unavailable(config: &Config, lane: &str) -> Option<String> {
     if config.runner.lane(lane).is_none() {
         return Some(format!("missing [lanes.{lane}]"));
     }

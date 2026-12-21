@@ -432,13 +432,21 @@ impl Pass<'_> {
                 if read.is_err() {
                     return Ok(());
                 }
-                if family.finished(
-                    &board.cards,
-                    lanes,
-                    &faulted,
-                    self.config,
-                    &history.blocked_ships,
-                ) {
+                self.notices.read(Read::Configuration, &self.config);
+                let Ok(config) = self.config else {
+                    return Ok(());
+                };
+                if family
+                    .finished(
+                        epoch,
+                        &board.cards,
+                        lanes,
+                        &faulted,
+                        config,
+                        &history.blocked_ships,
+                    )
+                    .await
+                {
                     *self.scope = Scope::Finished;
                     return Ok(());
                 }

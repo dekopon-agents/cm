@@ -810,3 +810,73 @@ fn check_recovered_stall(outage: bool) {
         if outage { "head" } else { "left" }
     );
 }
+
+#[test]
+fn blocked_work_waits_only_for_a_live_lease() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![lane("build", &[], 1, 0), lane("other", &[], 1, 0)]);
+    let mut paused = board(json!([{"lane":"build","paused":true}]));
+    let mut a = card("A", "build");
+    let mut b = card("B", "other");
+    a["state"] = json!("working");
+    b["state"] = json!("working");
+    paused["cards"] = json!([a, b]);
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD if pass.get() < 2 => {
+            pass.set(pass.get() + 1);
+            (200, paused.to_string())
+        }
+        "/v1/epochs/demo/cards/A" | "/v1/epochs/demo/cards/B" => {
+            let cut = req.path.ends_with("/B");
+            let until = if cut || pass.get() < 2 {
+                4_000_000_000
+            } else {
+                1
+            };
+            let mut view = expired_view(&json!("prior"), until);
+            view["line"] = if cut { b.clone() } else { a.clone() };
+            view["detail"]["standing"]["cut"] = json!(cut);
+            (200, view.to_string())
+        }
+        _ => state.answer(req),
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert_eq!(requests(&api, BOARD).len(), 2, "{log}");
+    assert!(
+        log.contains("A build paused") && log.contains("B other settings"),
+        "{log}"
+    );
+}
+
+#[test]
+fn unreadable_configuration_recovers_on_the_next_pass() {
+    for file in ["lanes.toml", "settings.toml"] {
+        let rig = Rig::new();
+        let path = rig.path(file);
+        let contents = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let state = rig.basic(vec![lane("build", &["A"], 1, 0)]);
+        let done = Cell::new(false);
+        let api = serve(move |req| {
+            match req.path.as_str() {
+                "/health" => return health("0.2.11"),
+                BOARD if !done.get() => {
+                    if !path.exists() {
+                        fs::write(&path, &contents).unwrap();
+                    }
+                    return live(json!([card("A", "build")]));
+                }
+                p if p.ends_with("/asks") => done.set(true),
+                _ => {}
+            }
+            state.answer(req)
+        });
+        let log = text(&named(&rig, &api).finish()).1;
+        assert!(log.contains(file), "{log}");
+        assert_eq!(requests(&api, "/asks").len(), 1, "{log}");
+        assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+        assert!(requests(&api, BOARD).len() >= 3, "{log}");
+    }
+}
