@@ -772,3 +772,41 @@ fn killed_named_start_reserves_its_card_in_the_standing_loop() {
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].json()["card"], "head");
 }
+
+#[test]
+fn recovered_target_is_exempt_from_stalls() {
+    check_recovered_stall(false);
+}
+
+#[test]
+fn recovered_target_is_exempt_from_stalls_during_board_outage() {
+    check_recovered_stall(true);
+}
+
+fn check_recovered_stall(outage: bool) {
+    let rig = Rig::new();
+    let mut state = rig.basic(vec![lane("build", &["head", "A", "left"], 2, 1)]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    state.events.push(start_event(2, "build", rig.now));
+    create(&rig.path("logs/build"));
+    fs::write(rig.path("logs/build/old-2.setup.card"), r#""a""#).unwrap();
+    let api = StandIn::start(move |req, _| {
+        if outage && req.path == BOARD {
+            return (503, problem("store", "board unavailable"));
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    if !outage {
+        calls(&api, "/asks", 1);
+        assert_eq!(requests(&api, "/claims")[0].json()["card"], "head");
+    }
+    runner.stop();
+    let stalls = requests(&api, "/stalls");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(
+        stalls[0].json()["card"],
+        if outage { "head" } else { "left" }
+    );
+}

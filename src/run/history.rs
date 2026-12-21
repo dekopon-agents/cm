@@ -215,7 +215,7 @@ impl History {
         targets: &Targets,
         eligible: impl Fn(&str) -> bool,
         stopped_before_claim: impl Fn(&str) -> bool,
-    ) -> Vec<&'a str> {
+    ) -> (Vec<&'a str>, Vec<&'a str>) {
         let mut newly_closed = 0;
         let mut reserved = BTreeSet::new();
         let mut unclaimed = BTreeSet::new();
@@ -276,16 +276,21 @@ impl History {
         // be stale. An earlier release may predate a new start for that card.
         let stale = (working + newly_closed).min(missing);
         let room = capacity.saturating_sub(pending - stale);
-        lane.claimable
-            .iter()
-            .map(String::as_str)
-            .filter(|card| !reserved.contains(card.to_ascii_lowercase().as_str()))
-            .skip(unknown - stale)
-            // Unknown starts and available slots belong to the entire lane.
-            // Only the cards we put in those slots are scoped to this run.
-            .filter(|card| eligible(card))
-            .take(room)
-            .collect()
+        // Stalls must see the same reservations, even beyond the last free slot.
+        let mut in_flight = Vec::new();
+        let mut cards = Vec::new();
+        unknown -= stale;
+        for card in lane.claimable.iter().map(String::as_str) {
+            if reserved.contains(card.to_ascii_lowercase().as_str()) {
+                in_flight.push(card);
+            } else if unknown > 0 {
+                unknown -= 1;
+                in_flight.push(card);
+            } else if cards.len() < room && eligible(card) {
+                cards.push(card);
+            }
+        }
+        (cards, in_flight)
     }
 
     pub(super) fn budget(
@@ -476,6 +481,7 @@ mod tests {
                 |_| true,
                 |_| false,
             )
+            .0
             .into_iter()
             .map(str::to_owned)
             .collect()

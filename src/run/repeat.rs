@@ -463,7 +463,13 @@ impl Pass<'_> {
             return Ok(());
         } else {
             // The board gates starts. Demand and events still suffice for stalls.
-            super::pending_cards(lanes, &events.entries, demand, Some(self.history))
+            super::pending_cards(
+                lanes,
+                &events.entries,
+                demand,
+                Some(self.history),
+                self.targets,
+            )
         };
         if self.interrupted().await {
             return Ok(());
@@ -551,8 +557,7 @@ impl Pass<'_> {
                 return in_flight;
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
-            in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
-            let mut cards = history.candidates(
+            let (mut cards, reserved) = history.candidates(
                 row,
                 (&events.entries, demand),
                 pending,
@@ -560,6 +565,7 @@ impl Pass<'_> {
                 |card| self.scope.includes(card),
                 |id| demand.stopped_before_claim(self.history.stopped(id)),
             );
+            in_flight.extend(reserved);
             if pending >= row.claimable.len() && cards.is_empty() {
                 tracing::debug!(lane, pending, "starts already pending");
                 continue;

@@ -302,7 +302,13 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             if let Err((_, error)) = file_faults(ctx, epoch, &mut faulted).await {
                 fail("faults", error);
             }
-            let in_flight = pending_cards(lanes, events, demand_time, setups.as_ref());
+            let in_flight = pending_cards(
+                lanes,
+                events,
+                demand_time,
+                setups.as_ref(),
+                &history::Targets::default(),
+            );
             if let Err((_, error)) =
                 stalls(ctx, epoch, lanes, events, &faulted, now, &in_flight).await
             {
@@ -411,12 +417,21 @@ fn pending_cards<'a>(
     events: &[types::Logged],
     demand: DemandTime,
     setups: Option<&setup::History>,
+    targets: &history::Targets,
 ) -> BTreeSet<&'a str> {
     let history = history::History::read(events);
     let mut in_flight = BTreeSet::new();
     for row in lanes {
         let count = history.pending(events, row, demand, setups);
-        in_flight.extend(row.claimable.iter().take(count).map(String::as_str));
+        let (_, reserved) = history.candidates(
+            row,
+            (events, demand),
+            count,
+            targets,
+            |_| false,
+            |id| demand.stopped_before_claim(setups.and_then(|s| s.stopped(id))),
+        );
+        in_flight.extend(reserved);
     }
     in_flight
 }
@@ -443,7 +458,7 @@ fn wanted<'a>(
     });
     let events = &events[recent.unwrap_or(events.len())..];
     let pending = demand_pending(lane, events, demand, &stopped);
-    let mut cards = history::History::read(events).candidates(
+    let (mut cards, _) = history::History::read(events).candidates(
         lane,
         (events, demand),
         pending,
