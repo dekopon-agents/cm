@@ -850,8 +850,8 @@ fn lane_only_work_starts_and_claims_the_head_in_a_new_worktree() {
 }
 
 #[test]
-fn manual_card_claims_the_named_head_or_a_card_under_it() {
-    for (requested, head, kind) in [
+fn manual_card_starts_behind_the_head_or_takes_a_descendant() {
+    for (requested, taken, kind) in [
         ("card-1", "card-1~review~1", "review"),
         ("card-1", "card-1~bug~1~review~1", "review"),
         ("CARD-1", "card-1~review~1", "review"),
@@ -861,9 +861,8 @@ fn manual_card_claims_the_named_head_or_a_card_under_it() {
         ("CARD-1", "card-1", "work"),
     ] {
         let op = Operator::new(false, FILES);
-        token(&op.tokens, "demo", "run", None);
         let mut claim = reply(kind, "claim-operator", &op.base, FAR);
-        claim["card"] = json!(head);
+        claim["card"] = json!(taken);
         if kind == "review" {
             tool(
                 &op.path("bin"),
@@ -872,7 +871,7 @@ fn manual_card_claims_the_named_head_or_a_card_under_it() {
             );
         }
         let api = api(claim, move |req, _| match req.path.rsplit('/').next()? {
-            "demand" => Some((200, demand(&[head]))),
+            "demand" => Some((200, demand(&["ahead", taken]))),
             "starts" => Some(started(req)),
             "result" => Some((200, receipt("judged"))),
             _ => None,
@@ -880,87 +879,37 @@ fn manual_card_claims_the_named_head_or_a_card_under_it() {
         let out = op.work(&api).args(["--card", requested]).output().unwrap();
         let (stdout, stderr) = text(&out);
         assert!(out.status.success(), "{requested}: {stdout}\n{stderr}");
-        assert!(stdout.contains(&format!("claimed {head} ")), "{stdout}");
+        assert!(stdout.contains(&format!("claimed {taken} ")), "{stdout}");
         let seen = api.requests();
-        assert!(seen[1].path.ends_with("/starts"));
-        assert!(seen[2].path.ends_with("/claims"));
-        assert_eq!(seen[2].json()["card"], requested);
+        assert!(seen[0].path.ends_with("/starts"));
+        assert!(seen[1].path.ends_with("/claims"));
+        assert_eq!(seen[1].json()["card"], requested);
     }
 }
 
 #[test]
-fn manual_non_head_is_refused_with_both_cards_before_starting() {
-    let op = Operator::new(false, FILES);
-    token(&op.tokens, "demo", "run", None);
-    for (requested, head) in [
-        ("card-2", "card-1"),
-        ("card-1", "card-10"),
-        ("card-1", "card-10~review~1"),
-        ("card-1", "card-2"),
-        ("card-1~bug~1", "card-1~bug~10~review~1"),
-        ("card-1~bug~1", "card-1"),
-    ] {
-        let api = StandIn::start(move |_, _| (200, demand(&[head, requested])));
-        let out = op.work(&api).args(["--card", requested]).output().unwrap();
-        assert!(!out.status.success(), "{:?}", text(&out));
-        let (_, err) = text(&out);
-        let refusal = format!("requested card {requested}, but lane lane-a serves {head} first");
-        assert!(err.contains(&refusal), "{err}");
-        assert!(!op.path("clones").exists());
-        let seen = api.requests();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].path, "/v1/epochs/demo/demand");
+fn named_claim_help_explains_out_of_turn_work() {
+    for verb in ["work", "claim"] {
+        let out = cm_command().args([verb, "--help"]).output().unwrap();
+        let help = text(&out)
+            .0
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            help.contains("gate, bug or child card under it, in or out of turn"),
+            "{help}"
+        );
     }
 }
 
 #[test]
-fn manual_card_retry_reports_nothing_claimable_for_a_matching_gate() {
-    let op = Operator::new(false, FILES);
-    token(&op.tokens, "demo", "run", None);
-    let api = StandIn::start(|req, _| {
-        if req.path.ends_with("/demand") {
-            (200, demand(&["card-1~review~1"]))
-        } else {
-            (409, problem("nothing_claimable", "nothing for card-1"))
-        }
-    });
-    let out = op
-        .work(&api)
-        .args(["--launch", "recorded", "--card", "card-1"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{:?}", text(&out));
-    assert!(text(&out).0.contains("nothing claimable"));
-    let seen = api.requests();
-    assert!(seen[0].path.ends_with("/claims"));
-    assert!(seen[1].path.ends_with("/demand"));
-}
-
-#[test]
-fn manual_card_help_includes_gates_bugs_and_children() {
-    let out = cm_command().args(["work", "--help"]).output().unwrap();
-    let help = text(&out)
-        .0
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(help.contains("gate, bug or child card under it"), "{help}");
-}
-
-#[test]
-fn a_named_manual_claim_refusal_checks_the_current_head() {
+fn a_named_manual_claim_refusal_needs_no_demand_read() {
     for recorded in [false, true] {
         let op = Operator::new(false, FILES);
         token(&op.tokens, "demo", "run", None);
-        let api = StandIn::start(move |req, n| {
-            if req.path.ends_with("/demand") {
-                let cards = if !recorded && n == 0 {
-                    ["card-2", "card-1"]
-                } else {
-                    ["card-1", "card-2"]
-                };
-                (200, demand(&cards))
-            } else if req.path.ends_with("/starts") {
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/starts") {
                 started(req)
             } else {
                 (409, problem("nothing_claimable", "nothing for card-2"))
@@ -973,14 +922,13 @@ fn a_named_manual_claim_refusal_checks_the_current_head() {
         }
         let out = command.output().unwrap();
         let (stdout, stderr) = text(&out);
-        assert!(!out.status.success(), "{stdout}\n{stderr}");
-        assert!(stderr.contains("requested card card-2"), "{stderr}");
-        assert!(stderr.contains("serves card-1 first"), "{stderr}");
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("nothing claimable"), "{stdout}");
         let seen = api.requests();
-        assert_eq!(seen.len(), if recorded { 2 } else { 4 });
-        assert!(seen[seen.len() - 2].path.ends_with("/claims"));
-        assert!(seen.last().unwrap().path.ends_with("/demand"));
-        assert!(!op.clone_of(&seen[seen.len() - 2]).try_exists().unwrap());
+        assert_eq!(seen.len(), if recorded { 1 } else { 2 });
+        let claim = seen.last().unwrap();
+        assert!(claim.path.ends_with("/claims"));
+        assert!(!op.clone_of(claim).try_exists().unwrap());
     }
 }
 
@@ -1309,16 +1257,15 @@ fi"#
 }
 
 #[test]
-fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() {
+fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand() {
     let op = Operator::new(false, FILES);
     token(&op.tokens, "demo", "run", None);
     let mut claim = op.claim();
     claim["repeated"] = json!(true);
     let api = StandIn::start(move |req, n| match n {
-        0 => (200, demand(&["card-1"])),
-        1 => started(req),
-        2 => (503, problem("store", "claim reply was lost")),
-        3 => (200, claim.to_string()),
+        0 => started(req),
+        1 => (503, problem("store", "claim reply was lost")),
+        2 => (200, claim.to_string()),
         _ => (200, receipt("asked")),
     });
     let out = op
@@ -1329,8 +1276,8 @@ fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() 
         .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     let seen = api.requests();
-    assert_eq!(seen.len(), 3, "{:?}", text(&out));
-    let start = &seen[1];
+    assert_eq!(seen.len(), 2, "{:?}", text(&out));
+    let start = &seen[0];
     let launch = start.json()["launch"].as_str().unwrap().to_owned();
     let work = op.clone_of(start);
     assert!(work.join(".git").is_dir());
@@ -1344,13 +1291,13 @@ fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() 
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     let seen = api.requests();
-    assert_eq!(seen.len(), 5);
-    assert_eq!(seen[2].path, seen[3].path);
-    assert_eq!(seen[2].json()["launch"], seen[3].json()["launch"]);
-    assert_eq!(seen[2].json()["card"], seen[3].json()["card"]);
-    assert_eq!(seen[2].json()["base"], op.base);
-    assert_eq!(seen[3].json()["base"], tip);
-    assert!(seen[4].path.ends_with("/asks"));
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[1].path, seen[2].path);
+    assert_eq!(seen[1].json()["launch"], seen[2].json()["launch"]);
+    assert_eq!(seen[1].json()["card"], seen[2].json()["card"]);
+    assert_eq!(seen[1].json()["base"], op.base);
+    assert_eq!(seen[2].json()["base"], tip);
+    assert!(seen[3].path.ends_with("/asks"));
     assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
 }
 
@@ -1375,11 +1322,10 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
     let claim = op.claim();
     let store = std::sync::Mutex::new(Store::default());
     let api = StandIn::start(move |req, n| match n {
-        0 => (200, demand(&["card-1"])),
-        1 => started(req),
-        2 => (503, problem("store", "claim reply was lost")),
-        3 => (503, problem("store", "claim reply was lost again")),
-        4 => (200, claim.to_string()),
+        0 => started(req),
+        1 => (503, problem("store", "claim reply was lost")),
+        2 => (503, problem("store", "claim reply was lost again")),
+        3 => (200, claim.to_string()),
         _ => store
             .lock()
             .unwrap()
@@ -1396,10 +1342,10 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
         .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     let seen = api.requests();
-    assert_eq!(seen.len(), 3);
+    assert_eq!(seen.len(), 2);
     assert!(work.join(".git").is_dir());
     assert!(!work.join("src.txt").exists());
-    let started = seen[1].json();
+    let started = seen[0].json();
     let launch = started["launch"].as_str().unwrap();
     let retry = retry_line(&out);
     assert_eq!(
@@ -1413,12 +1359,12 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(sh(&work, &["branch", "--list", "card/*"]).is_empty());
     let seen = api.requests();
+    assert_eq!(seen[1].path, seen[2].path);
+    assert!(seen[1].path.ends_with("/claims"));
+    assert_eq!(seen[1].json()["launch"], launch);
+    assert_eq!(seen[1].json(), seen[2].json());
     assert_eq!(seen[2].path, seen[3].path);
-    assert!(seen[2].path.ends_with("/claims"));
-    assert_eq!(seen[2].json()["launch"], launch);
     assert_eq!(seen[2].json(), seen[3].json());
-    assert_eq!(seen[3].path, seen[4].path);
-    assert_eq!(seen[3].json(), seen[4].json());
     assert_eq!(
         std::fs::read_to_string(op.path("harness-calls")).unwrap(),
         "ran\n"

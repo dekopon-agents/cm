@@ -95,9 +95,8 @@ The worktree defaults to `<worktrees>/<launch>`. For a missing folder, including
 cm claims first and selects the origin by repository as described below. Manual clones
 reject inline credentials even without the table.
 An adopting lane requires a matching direct grant on fetched `origin/main` before its work
-harness starts. Before a new named manual launch and after a named manual claim is refused
-as unclaimable, cm uses the run token to check demand. If the lane serves another card first,
-cm names both cards. To retry a recorded launch, use the command printed when cm began
+harness starts. With `cm work` or `cm claim`, `--card A` takes A or a gate, bug or child card
+under it in or out of turn. To retry a recorded launch, use the command printed when cm began
 recording the start.
 
 A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
@@ -137,6 +136,28 @@ Start the runner with
 For launchd, put the absolute path to `cm` and its arguments in `ProgramArguments`, set
 `WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
 `StandardErrorPath` at the same absolute path to `loop.log`.
+
+To drive specific cards with the same lane settings, repeat `--card` (requires cm-api 0.2.11 or newer).
+
+```sh
+cm run --loop --card A --card B --every 30 --key signing.pem --lanes lanes.toml --settings settings.toml
+```
+
+The loop follows gates, bugs and children of A and B through shipment. It exits when none
+remain live or all remaining cards are blocked. It names cards that need a person, wait on
+outside work, or cannot start because of a paused lane, a detected fault or missing settings.
+Lane capacity, spending limits, hourly ceilings and weekly gauges still apply. The named run
+honors cancellations and renews tokens. It stops on renewal failure. It skips filing faults
+and stalls, adjudication, releases and daily copies. If a ship gate needs a missing merge
+queue, the named run returns the claim and skips that gate for the rest of the run.
+
+For the hold to work, the standing loop must already be running this version of cm or newer.
+Both loops must run on the same machine for the same epoch and share the same
+`XDG_STATE_HOME` (runner state defaults to `~/.local/state/cm`). The standing loop
+finishes its current pass, holds new starts and lets existing workers finish. It resumes
+on its next pass after the named run exits, even if killed. A second named run reports
+the holder and exits. Use `--reload-from` only on the standing loop. Replacing the named
+process would release its locks.
 
 Each pass rereads both configuration files and renews tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship
@@ -246,9 +267,9 @@ with a client base. Once a claim succeeds, checkout and work can overlap with
 the next claim. A worker that exits without a claim frees its card and slot on
 the next pass. For ten minutes after a start, both modes check events for a claim
 that arrived after demand and leave its card and slot to that worker. Until a
-claim arrives, the loop remembers the requested card in memory. For pending
-starts it cannot identify, including after a restart, it skips the first remaining
-cards in demand order. The one-off count still charges every start in the last hour.
+claim arrives, the loop can recover the requested card from the launch’s
+`.setup.card` file beside its log. For pending starts it cannot identify, including
+older launches without this record, it skips the first remaining cards in demand order. The one-off count still charges every start in the last hour.
 
 Use an absolute local path or a network address for each origin. Each model lane requires an
 `origin`. The optional `[repositories]` table uses case-insensitive repository names, with

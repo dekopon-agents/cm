@@ -24,6 +24,10 @@ pub(crate) enum Stage {
 pub(crate) enum Outcome {
     Unclaimed,
     Ready,
+    /// A named ship released its gate without pausing the whole lane.
+    NoQueue {
+        reason: String,
+    },
     Unlisted {
         repository: String,
     },
@@ -62,7 +66,7 @@ pub(crate) fn path(logs: &Path, launch: &Id) -> PathBuf {
     logs.join(format!("{launch}.setup.json"))
 }
 
-/// Let the next worker claim during checkout. Setup records stay terminal.
+/// Let the next worker claim during checkout. This marker is independent of setup progress.
 pub(crate) fn claimed(status: &Path) -> PathBuf {
     status.with_extension("claimed")
 }

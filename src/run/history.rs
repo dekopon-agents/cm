@@ -29,7 +29,7 @@ pub(super) struct History {
     launches: BTreeMap<String, Claim>,
     outcomes: BTreeMap<Claim, Outcome>,
     latest: BTreeMap<String, u64>,
-    pub(super) unlisted_ships: BTreeSet<String>,
+    pub(super) blocked_ships: BTreeMap<String, String>,
 }
 
 impl History {
@@ -210,12 +210,12 @@ impl History {
     pub(super) fn candidates<'a>(
         &self,
         lane: &'a types::LaneDemand,
-        events: &[types::Logged],
-        demand: DemandTime,
+        (events, demand): (&[types::Logged], DemandTime),
         pending: usize,
         targets: &Targets,
+        eligible: impl Fn(&str) -> bool,
         stopped_before_claim: impl Fn(&str) -> bool,
-    ) -> Vec<&'a str> {
+    ) -> (Vec<&'a str>, Vec<&'a str>) {
         let mut newly_closed = 0;
         let mut reserved = BTreeSet::new();
         let mut unclaimed = BTreeSet::new();
@@ -245,10 +245,6 @@ impl History {
 
         let working = reserved.len();
         let capacity = lane.capacity_left.unwrap_or(0) as usize;
-        if same(&lane.lane, super::SHIP) {
-            // Unlisted gates aren't working claims and do not consume capacity.
-            reserved.extend(self.unlisted_ships.iter().map(String::as_str));
-        }
         let capacity = capacity.saturating_sub(working);
         let mut unknown = pending;
         let mut missing = pending.saturating_sub(unclaimed.len());
@@ -276,13 +272,25 @@ impl History {
         // be stale. An earlier release may predate a new start for that card.
         let stale = (working + newly_closed).min(missing);
         let room = capacity.saturating_sub(pending - stale);
-        lane.claimable
-            .iter()
-            .map(String::as_str)
-            .filter(|card| !reserved.contains(card.to_ascii_lowercase().as_str()))
-            .skip(unknown - stale)
-            .take(room)
-            .collect()
+        // Stalls must see the same reservations, even beyond the last free slot.
+        let mut in_flight = Vec::new();
+        let mut cards = Vec::new();
+        unknown -= stale;
+        for card in lane.claimable.iter().map(String::as_str) {
+            let key = card.to_ascii_lowercase();
+            if reserved.contains(key.as_str()) {
+                in_flight.push(card);
+            } else if same(&lane.lane, super::SHIP) && self.blocked_ships.contains_key(&key) {
+                // A blocked gate can still need an owner stall.
+                continue;
+            } else if unknown > 0 {
+                unknown -= 1;
+                in_flight.push(card);
+            } else if cards.len() < room && eligible(card) {
+                cards.push(card);
+            }
+        }
+        (cards, in_flight)
     }
 
     pub(super) fn budget(
@@ -329,7 +337,7 @@ fn recent_starts<'a>(
     started_on(events, lane).filter(move |row| now.saturating_sub(row.at) < HOUR)
 }
 
-/// Only the running process knows which card a start requested.
+/// Match pending slots to requested cards, including across loop restarts.
 #[derive(Default)]
 pub(super) struct Targets {
     lineage: String,
@@ -369,7 +377,12 @@ impl Targets {
         }
     }
 
-    pub(super) fn refresh(&mut self, events: &types::Events, now: u64) {
+    pub(super) fn refresh(
+        &mut self,
+        events: &types::Events,
+        now: u64,
+        recover: impl Fn(&str) -> Option<String>,
+    ) {
         if self.lineage != events.lineage {
             self.by_launch.clear();
             self.lineage.clone_from(&events.lineage);
@@ -384,10 +397,25 @@ impl Targets {
                 target.state = TargetState::Claimed;
             } else if event.verb == types::VerbWord::Start
                 && let Some(id) = &event.launch
-                && let Some(target) = self.by_launch.get_mut(&id.to_ascii_lowercase())
             {
-                target.at = event.at;
-                target.state = TargetState::Confirmed;
+                let key = id.to_ascii_lowercase();
+                if let Some(target) = self.by_launch.get_mut(&key) {
+                    target.at = event.at;
+                    target.state = TargetState::Confirmed;
+                } else if now.saturating_sub(event.at) < CLAIM
+                    && let Some(lane) = &event.lane
+                    && let Some(card) = recover(&key)
+                {
+                    self.by_launch.insert(
+                        key,
+                        Target {
+                            lane: lane.clone(),
+                            at: event.at,
+                            card: card.to_ascii_lowercase(),
+                            state: TargetState::Confirmed,
+                        },
+                    );
+                }
             }
         }
         self.by_launch
@@ -439,13 +467,21 @@ mod tests {
             "starts_pending": 1, "starts_unclaimed": 0
         }))
         .unwrap();
-        targets.refresh(events, received);
+        targets.refresh(events, received, |_| None);
         let demand = DemandTime {
             requested: UNIX_EPOCH,
             received,
         };
         History::read(&events.entries)
-            .candidates(&lane, &events.entries, demand, 1, targets, |_| false)
+            .candidates(
+                &lane,
+                (&events.entries, demand),
+                1,
+                targets,
+                |_| true,
+                |_| false,
+            )
+            .0
             .into_iter()
             .map(str::to_owned)
             .collect()
@@ -506,7 +542,7 @@ mod tests {
         let mut events = start_events();
         let start = events.entries.pop().unwrap();
         let mut targets = Targets::default();
-        targets.refresh(&events, 98);
+        targets.refresh(&events, 98, |_| None);
         targets.remember(&"local".parse().unwrap(), "build", "target", 98);
         // A lost reply alone cannot identify the pending slot.
         assert_eq!(select(&mut targets, &events, 99), ["target"]);
@@ -531,7 +567,7 @@ mod tests {
     fn remembered_targets_expire_by_start_time_and_do_not_cross_a_restore() {
         let mut events = start_events();
         let mut targets = Targets::default();
-        targets.refresh(&events, 98);
+        targets.refresh(&events, 98, |_| None);
         let launch = "local".parse().unwrap();
         targets.remember(&launch, "BUILD", "Target", 98);
         assert_eq!(select(&mut targets, &events, 699), ["first"]);
