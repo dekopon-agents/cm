@@ -242,24 +242,6 @@ fn locked(log: &Path) -> Result<bool, Error> {
     }
 }
 
-/// The pass's hold on the logs, or none when another loop's pass has it: that pass reads
-/// and writes the records, and this loop's next pass sees what it wrote.
-fn hold_pass(logs: &Path) -> Result<Option<fs::File>, Error> {
-    fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
-    let path = logs.join(PASS_LOCK);
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| Error::io(&path, e))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(error)) => Err(Error::io(&path, error)),
-    }
-}
-
 /// What holds the duty's starts this pass, said once until it changes.
 enum Hold {
     Ceiling { limit: usize, frees: Option<u64> },
@@ -298,7 +280,7 @@ impl Pass<'_> {
         duty: &Duty<'_>,
     ) -> Result<(), Error> {
         // Released when the pass ends, after every record it wrote.
-        let Some(_pass) = hold_pass(duty.logs)? else {
+        let Some(_pass) = super::named::hold_pass(duty.logs, PASS_LOCK)? else {
             tracing::debug!("cm run: {ADJUDICATE}: another loop's pass holds the logs");
             return Ok(());
         };

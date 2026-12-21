@@ -67,6 +67,9 @@ pub struct RunArgs {
     /// API timings, demand, gauges and why pending starts or capacity prevented a launch.
     #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
     pub(crate) loop_mode: bool,
+    /// Drive this card and its descendants until finished or blocked. Repeat for more cards.
+    #[arg(long, requires = "loop", value_name = "CARD")]
+    card: Vec<Id>,
     /// Between passes, fast-forward this dedicated cm checkout to a newer origin/main,
     /// build a locked release and continue as that version. Requires Git and Cargo.
     #[arg(long, requires = "loop", value_name = "CHECKOUT")]
@@ -137,14 +140,7 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     if args.loop_mode {
         tracing::Span::current().record("epoch", epoch.as_str());
-        let (Some(every), Some(key), Some(lanes), Some(settings)) =
-            (args.every, args.key, args.lanes, args.settings)
-        else {
-            return Err(Error::Input(
-                "--loop requires --every, --key, --lanes and --settings".to_owned(),
-            ));
-        };
-        return repeat::run(ctx, epoch, every, &key, &lanes, &settings, args.reload_from).await;
+        return repeat::run(ctx, epoch, args).await;
     }
     let directs = match &args.settings {
         Some(settings) => repeat::directs(settings)?,
@@ -325,6 +321,9 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
         return Ok(());
     }
     if let Mode::Loop(pass) = &mut mode {
+        if !pass.standing() {
+            return Ok(());
+        }
         pass.adjudicate(ctx, epoch).await;
         if pass.interrupted().await {
             return Ok(());
@@ -447,10 +446,10 @@ fn wanted<'a>(
     let pending = demand_pending(lane, events, demand, &stopped);
     let mut cards = history::History::read(events).candidates(
         lane,
-        events,
-        demand,
+        (events, demand),
         pending,
         &history::Targets::default(),
+        |_| true,
         |id| demand.stopped_before_claim(stopped(id)),
     );
     cards.truncate(ceiling.saturating_sub(hour));

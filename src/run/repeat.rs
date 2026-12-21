@@ -4,7 +4,10 @@
 mod adjudicate;
 mod check;
 mod cleanup;
+mod named;
 mod reload;
+
+use named::Scope;
 
 pub(crate) use adjudicate::AdjudicateWorker;
 pub(crate) use check::CheckDraft;
@@ -74,19 +77,34 @@ impl Drop for PassTimer {
     }
 }
 
-pub(super) async fn run(
-    ctx: &Ctx,
-    epoch: &Id,
-    every: u64,
-    key: &Path,
-    lanes: &Path,
-    settings: &Path,
-    reload_from: Option<PathBuf>,
-) -> Result<(), Error> {
+pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(), Error> {
+    let (Some(every), Some(key), Some(lanes), Some(settings)) = (
+        args.every,
+        args.key.as_deref(),
+        args.lanes.as_deref(),
+        args.settings.as_deref(),
+    ) else {
+        return Err(Error::Input(
+            "--loop requires --every, --key, --lanes and --settings".to_owned(),
+        ));
+    };
+    let dir = setup::state_dir(epoch)?;
+    let (_hold, mut scope) = if args.card.is_empty() {
+        (None, Scope::Standing)
+    } else {
+        (
+            Some(named::hold(&dir, epoch, &args.card).await?),
+            Scope::Named {
+                roots: args.card,
+                live: BTreeSet::new(),
+            },
+        )
+    };
+    let mut held = false;
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
-    let mut reload = reload_from.map(reload::Reload::start);
+    let mut reload = args.reload_from.map(reload::Reload::start);
     let every = Duration::from_secs(every);
     let mut setups = SetupLanes::default();
     let mut history = History::open(epoch)?;
@@ -97,6 +115,22 @@ pub(super) async fn run(
     let mut clean = BTreeSet::new();
     let mut releaser = release::Releaser::default();
     while !interrupt.wait(Duration::ZERO).await {
+        let pass_lock = if matches!(scope, Scope::Standing) {
+            let Some(lock) = named::standing_pass(&dir)? else {
+                if !held {
+                    tracing::info!("cm run: holding starts while a named run holds {epoch}");
+                    held = true;
+                }
+                if interrupt.wait(every).await {
+                    break;
+                }
+                continue;
+            };
+            held = false;
+            Some(lock)
+        } else {
+            None
+        };
         let began = Instant::now();
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
@@ -139,6 +173,7 @@ pub(super) async fn run(
         }
         let mut setup_holds = BTreeSet::new();
         let pass = Pass {
+            scope: &mut scope,
             config: config.as_ref(),
             notices: &mut notices,
             idle: &mut idle,
@@ -154,15 +189,20 @@ pub(super) async fn run(
             key,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
+        if matches!(scope, Scope::Finished) {
+            break;
+        }
         setups.print_holds(&mut setup_holds);
         // After the pass's starts, so the release never delays a worker.
-        if let Ok(config) = &config
+        if matches!(scope, Scope::Standing)
+            && let Ok(config) = &config
             && let Some(release) = &config.runner.release
             && !interrupt.wait(Duration::ZERO).await
         {
             releaser.pass(epoch, release, Path::new(".")).await;
         }
         drop(timer);
+        drop(pass_lock);
         let stopped = match &mut reload {
             Some(reload) => reload.between_passes(&mut interrupt, began, every).await,
             None => interrupt.wait(every.saturating_sub(began.elapsed())).await,
@@ -208,6 +248,7 @@ fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
 }
 
 pub(super) struct Pass<'a> {
+    scope: &'a mut Scope,
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
     idle: &'a mut Idle,
@@ -290,6 +331,10 @@ struct PlannedLane<'a, 'c> {
 }
 
 impl Pass<'_> {
+    pub(super) fn standing(&self) -> bool {
+        matches!(self.scope, Scope::Standing)
+    }
+
     pub(super) fn read<T>(&mut self, read: Read, result: &Result<T, Error>) {
         self.notices.read(read, result);
     }
@@ -337,12 +382,14 @@ impl Pass<'_> {
             return Ok(());
         }
         let history = history::History::read(&events.entries);
-        self.history.stop_cancelled(&history);
-        self.clear_builds(epoch, &events.lineage, &history).await;
         self.targets.refresh(events, demand.received);
-        if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
-            self.notices.demand(lanes);
-            return Ok(());
+        if self.standing() {
+            self.history.stop_cancelled(&history);
+            self.clear_builds(epoch, &events.lineage, &history).await;
+            if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
+                self.notices.demand(lanes);
+                return Ok(());
+            }
         }
         let board = async { call!(with(epoch, "read")?, get_board, epoch.as_str(), None) }.await;
         self.read(Read::Board, &board);
@@ -352,7 +399,14 @@ impl Pass<'_> {
         let mut faulted = Vec::new();
         let in_flight = if let Ok(board) = board {
             self.notices.demand(lanes);
-            self.idle(lanes, &board.cards, demand.received);
+            if self.standing() {
+                self.idle(lanes, &board.cards, demand.received);
+            } else {
+                self.scope.observe(&board.cards, lanes);
+                if matches!(self.scope, Scope::Finished) {
+                    return Ok(());
+                }
+            }
             faulted = board
                 .lanes
                 .into_iter()
@@ -365,16 +419,17 @@ impl Pass<'_> {
                     lane: row.lane,
                 })
                 .collect();
-            if let Err((span, error)) = super::faults(
-                ctx,
-                epoch,
-                lanes,
-                &events.entries,
-                demand.received,
-                &mut faulted,
-                Some(&*self.history),
-            )
-            .await
+            if self.standing()
+                && let Err((span, error)) = super::faults(
+                    ctx,
+                    epoch,
+                    lanes,
+                    &events.entries,
+                    demand.received,
+                    &mut faulted,
+                    Some(&*self.history),
+                )
+                .await
             {
                 span.in_scope(|| tracing::info!("cm run: faults: {error}"));
             }
@@ -386,11 +441,13 @@ impl Pass<'_> {
                 .await;
             self.refresh_outcomes();
             in_flight
+        } else if !self.standing() {
+            return Ok(());
         } else {
             // The board gates starts. Demand and events still suffice for stalls.
             super::pending_cards(lanes, &events.entries, demand, Some(self.history))
         };
-        if self.interrupted().await {
+        if !self.standing() || self.interrupted().await {
             return Ok(());
         }
         // A worker may have finished during the pass, even if the board failed.
@@ -469,7 +526,7 @@ impl Pass<'_> {
         let mut planned = Vec::new();
         for row in lanes.iter().filter(|row| row.capacity_left.is_some()) {
             let lane = row.lane.as_str();
-            if row.claimable.is_empty() {
+            if !row.claimable.iter().any(|card| self.scope.includes(card)) {
                 continue;
             }
             if self.interrupt.wait(Duration::ZERO).await {
@@ -486,10 +543,14 @@ impl Pass<'_> {
             }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
             in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
-            let mut cards =
-                history.candidates(row, &events.entries, demand, pending, self.targets, |id| {
-                    demand.stopped_before_claim(self.history.stopped(id))
-                });
+            let mut cards = history.candidates(
+                row,
+                (&events.entries, demand),
+                pending,
+                self.targets,
+                |card| self.scope.includes(card),
+                |id| demand.stopped_before_claim(self.history.stopped(id)),
+            );
             if pending >= row.claimable.len() && cards.is_empty() {
                 tracing::debug!(lane, pending, "starts already pending");
                 continue;

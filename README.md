@@ -110,6 +110,23 @@ For launchd, put the absolute path to `cm` and its arguments in `ProgramArgument
 `WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
 `StandardErrorPath` at the same absolute path to `loop.log`.
 
+To drive specific cards with the same lane settings, repeat `--card` (requires cm-api 0.2.11 or newer).
+
+```sh
+cm run --loop --card A --card B --every 30 --key signing.pem --lanes lanes.toml --settings settings.toml
+```
+
+The loop follows gates, bugs and children of A and B through shipment. It exits when none
+remain live or all remaining cards need a person or wait on work outside the set. It names
+the blockers. Lane capacity, spending limits, hourly ceilings and weekly gauges still apply.
+The named run renews tokens and skips faults, stalls, adjudication, releases and daily copies.
+
+On the same machine, loops for the same epoch sharing the runner state directory
+(`$XDG_STATE_HOME/cm`, by default `~/.local/state/cm`) take turns. The standing loop
+finishes its current pass, holds new starts and lets existing workers finish. It resumes
+on its next pass after the named run exits, even if killed. A second named run reports
+the holder and exits.
+
 Each pass rereads both configuration files and renews tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship
 script in the table. New and renewed tokens last 24 hours. The loop skips `owner`, `mac`,

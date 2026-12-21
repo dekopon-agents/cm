@@ -210,10 +210,10 @@ impl History {
     pub(super) fn candidates<'a>(
         &self,
         lane: &'a types::LaneDemand,
-        events: &[types::Logged],
-        demand: DemandTime,
+        (events, demand): (&[types::Logged], DemandTime),
         pending: usize,
         targets: &Targets,
+        eligible: impl Fn(&str) -> bool,
         stopped_before_claim: impl Fn(&str) -> bool,
     ) -> Vec<&'a str> {
         let mut newly_closed = 0;
@@ -281,6 +281,9 @@ impl History {
             .map(String::as_str)
             .filter(|card| !reserved.contains(card.to_ascii_lowercase().as_str()))
             .skip(unknown - stale)
+            // Unknown starts and available slots belong to the entire lane.
+            // Only the cards we put in those slots are scoped to this run.
+            .filter(|card| eligible(card))
             .take(room)
             .collect()
     }
@@ -445,7 +448,14 @@ mod tests {
             received,
         };
         History::read(&events.entries)
-            .candidates(&lane, &events.entries, demand, 1, targets, |_| false)
+            .candidates(
+                &lane,
+                (&events.entries, demand),
+                1,
+                targets,
+                |_| true,
+                |_| false,
+            )
             .into_iter()
             .map(str::to_owned)
             .collect()
