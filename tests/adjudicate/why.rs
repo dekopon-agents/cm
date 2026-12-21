@@ -186,6 +186,38 @@ fn two_deep() {
     assert_eq!(steps[2]["state"], "planned");
 }
 
+#[test]
+fn a_free_dependency_can_move_while_another_waits() {
+    let mut busy = work("busy", "test", &[]);
+    busy["line"]["state"] = json!("working");
+    busy["detail"]["standing"] =
+        json!({"kind":"working","generation":1,"cut":false,"launch":"one"});
+    let data = explain(
+        vec![
+            work("a", "build", &[("busy", "test"), ("free", "review")]),
+            busy,
+            work("free", "review", &[]),
+        ],
+        vec![
+            queue(
+                "build",
+                &[("a", json!({"kind":"waits","cards":["busy","free"]}))],
+            ),
+            queue("test", &[("busy", json!({"kind":"leased"}))]),
+            queue("review", &[("free", Value::Null)]),
+        ],
+        Some(TABLE),
+        &[
+            "busy on test: working, held: leased",
+            "free on review: planned",
+            "local plan: then check on ci",
+            "next: cm work --lane review --card free --epoch demo",
+        ],
+    );
+    assert_eq!(data["steps"][1]["state"], "working");
+    assert_eq!(data["steps"][2]["for_card"], "a");
+}
+
 const TABLE: &str = r#"
 [files]
 "template/frame" = "frame.md"
@@ -306,13 +338,13 @@ fn refused() {
         None,
         &[
             "waits on decision",
-            "bug (refusal) decision on owner",
             "preflight refused (fix)",
+            "bug (refusal) decision on owner",
             "next: wait for owner on decision",
         ],
     );
-    assert_eq!(data["steps"][1]["why"], "refusal");
-    assert_eq!(data["steps"][2]["verdict"], "fix");
+    assert_eq!(data["steps"][2]["why"], "refusal");
+    assert_eq!(data["steps"][1]["verdict"], "fix");
 }
 
 #[test]

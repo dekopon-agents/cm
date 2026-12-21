@@ -48,7 +48,7 @@ enum Role {
     Gate {
         name: String,
         submission: u32,
-        stage: u32,
+        stage: u64,
         verdict: Option<VerdictWord>,
     },
 }
@@ -157,9 +157,10 @@ impl Reads<'_> {
             children.push(child);
         }
         children.sort_by_key(|c| match &c.detail.role {
-            RoleView::WorkView(_) | RoleView::BugView(_) => (0, 0, false),
+            RoleView::WorkView(_) => (0, 0, false),
             RoleView::PreflightView(_) => (1, 0, false),
-            RoleView::AfterView(g) => (2, g.stage, verdict(c) != Some(VerdictWord::Accept)),
+            RoleView::BugView(_) => (2, 0, false),
+            RoleView::AfterView(g) => (3, g.stage, verdict(c) != Some(VerdictWord::Accept)),
         });
         Ok(children)
     }
@@ -232,11 +233,8 @@ pub async fn why(ctx: &Ctx, card: &Id) -> Result<(), Error> {
         seen: BTreeSet::from([card.as_str().to_ascii_lowercase()]),
         queues: BTreeMap::new(),
     };
-    let mut report = Report {
-        steps: Vec::new(),
-        local_plan: None,
-        next: None,
-    };
+    let mut steps = Vec::new();
+    let mut local_plan = None;
     let mut pending = vec![(None, view(epoch, card).await?)];
     while let Some((for_card, card)) = pending.pop() {
         let queue = reads.place(&card).await?;
@@ -249,14 +247,14 @@ pub async fn why(ctx: &Ctx, card: &Id) -> Result<(), Error> {
             RoleView::AfterView(g) => Role::Gate {
                 name: g.gate.clone(),
                 submission: g.submission,
-                stage: g.stage + 1,
+                stage: u64::from(g.stage) + 1,
                 verdict: verdict(&card),
             },
         };
         if let Some(place) = &queue {
             let children = reads.children(&card, place).await?;
             if for_card.is_none() && matches!(role, Role::Work) {
-                report.local_plan = Some(plan(&table, &card, &children));
+                local_plan = Some(plan(&table, &card, &children));
             }
             pending.extend(
                 children
@@ -265,61 +263,76 @@ pub async fn why(ctx: &Ctx, card: &Id) -> Result<(), Error> {
                     .map(|c| (Some(card.line.card.clone()), c)),
             );
         }
-        let step = Step {
+        steps.push(Step {
             for_card,
             card: card.line.card,
             lane: card.line.lane,
             state: card.line.state,
             role,
             queue,
-        };
-        report.steps.push(step);
+        });
     }
     let table = table
         .as_ref()
         .ok()
-        .filter(|_| !matches!(report.local_plan, Some(Plan::Unknown(_))));
-    report.next = report.steps.iter().find_map(|step| step.next(epoch, table));
-    if report.next.is_none()
-        && let Some(step) = report.steps.iter().rev().find(|s| s.queue.is_some())
-    {
-        report.next = Some(format!("wait for the owner on {}", step.card));
-    }
+        .filter(|_| !matches!(local_plan, Some(Plan::Unknown(_))));
+    // A worker may already hold one dependency while another can move now.
+    let next = steps
+        .iter()
+        .find_map(|step| step.command(table))
+        .map(|args| format!("cm {args} --epoch {epoch}"))
+        .or_else(|| steps.iter().find_map(Step::wait))
+        .or_else(|| {
+            // A wait can have ended since the subject was read.
+            steps.first()?.queue.as_ref()?;
+            Some(format!("cm packet --card {card} --epoch {epoch}"))
+        });
+    let report = Report {
+        steps,
+        local_plan,
+        next,
+    };
     ctx.show(&report, || report.plain())
 }
 
 impl Step {
-    fn next(&self, epoch: &Id, table: Option<&Lanes>) -> Option<String> {
+    fn command(&self, table: Option<&Lanes>) -> Option<String> {
         let (lane, card) = (&self.lane, &self.card);
-        let command = |args: String| format!("cm {args} --epoch {epoch}");
-        let worker = || format!("wait for the {lane} worker on {card}");
-        Some(match self.queue.as_ref()? {
+        match self.queue.as_ref()? {
             Place::Held(HoldView::PausedHold(h)) => {
-                command(format!("moves --card {}", h.bugs.first()?))
+                Some(format!("moves --card {}", h.bugs.first()?))
             }
-            Place::Held(HoldView::FullHold(_)) => {
-                format!("wait for a {lane} worker to free a slot")
+            Place::Unknown => Some(format!("queue --lane {lane}")),
+            Place::Claimable { count, .. } if !crate::line::person(lane) => {
+                if *count > 0 && matches!(self.role, Role::Work) && self.state == StateWord::Planned
+                {
+                    return Some(format!("card first --card {card} --dry-run"));
+                }
+                if *count == 0
+                    && !same(lane, crate::worktree::MERGE)
+                    && matches!(table?.row(lane), Some(LaneRow::ModelLane(_)))
+                {
+                    return Some(format!("work --lane {lane} --card {card}"));
+                }
+                None
             }
-            Place::Held(HoldView::LeasedHold(_) | HoldView::LastAttemptHold(_)) => worker(),
-            Place::Held(_) => return None,
-            Place::Unknown => command(format!("queue --lane {lane}")),
-            Place::Claimable { .. } if crate::line::person(lane) => {
-                format!("wait for {lane} on {card}")
+            _ => None,
+        }
+    }
+
+    fn wait(&self) -> Option<String> {
+        use HoldView as H;
+        let (lane, card) = (&self.lane, &self.card);
+        Some(match self.queue.as_ref()? {
+            Place::Held(H::WaitsHold(_) | H::SubmittedHold(_) | H::PreflightHold(_)) => {
+                return None;
             }
-            Place::Claimable { count, .. }
-                if *count > 0
-                    && matches!(self.role, Role::Work)
-                    && self.state == StateWord::Planned =>
-            {
-                command(format!("card first --card {card} --dry-run"))
+            Place::Held(H::CappedHold(_) | H::PausedHold(_)) => {
+                format!("wait for the owner on {card}")
             }
-            Place::Claimable { count: 0, .. }
-                if matches!(table.and_then(|t| t.row(lane)), Some(LaneRow::ModelLane(_)))
-                    && !same(lane, "merge") =>
-            {
-                command(format!("work --lane {lane} --card {card}"))
-            }
-            Place::Claimable { .. } => worker(),
+            Place::Held(H::FullHold(_)) => format!("wait for a {lane} worker to free a slot"),
+            _ if crate::line::person(lane) => format!("wait for {lane} on {card}"),
+            _ => format!("wait for the {lane} worker on {card}"),
         })
     }
 
