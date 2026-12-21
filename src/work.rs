@@ -2502,6 +2502,8 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let Taken { merge_tip, .. } = taken;
     let file = ClaimFile::held(dir, launch.id())?;
     let lease_until = file.lease_until;
+    let generation = file.generation;
+    let pins = file.pins.clone();
     let kind = file.card_kind;
     let note = worker.start_note.zip(claim.card).filter(|(_, card)| {
         merge_tip.is_none() && kind == CardKind::Work && same(&file.card, card.as_str())
@@ -2527,7 +2529,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     };
     enum OnRefusal {
         Retry,
-        Ask,
+        Ask(Option<Id>),
     }
     let mut on_refusal = OnRefusal::Retry;
     loop {
@@ -2549,7 +2551,16 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             cancellation.as_deref(),
             &trace,
             launch,
-            harness::Ends::WithResult { lease_until },
+            harness::Ends::WithResult {
+                lease_until,
+                generation,
+                pins: &pins,
+                kit: plan.kit.as_ref(),
+                retry_of: match &on_refusal {
+                    OnRefusal::Retry => None,
+                    OnRefusal::Ask(previous) => previous.as_ref(),
+                },
+            },
         )
         .map(|mut run| {
             let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
@@ -2611,7 +2622,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                     "cm work: provider refused and {problem}, retrying once in the same clone"
                 );
                 trace.failed(Failure::ProviderRefused);
-                on_refusal = OnRefusal::Ask;
+                on_refusal = OnRefusal::Ask(run.attempt_id);
                 continue;
             }
             outcome = refusal_ask(dir, kit, line);

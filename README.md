@@ -583,6 +583,34 @@ If hits and writes together exceed input, or usage or a price is missing, the co
 is unknown. Claude reports uncached input separately. The file keeps each harness's
 original input count. Changing prices affects future launches only.
 
+### Reconciling harness attempts
+
+Run `cm spend attempts` to list local worker, adjudication and draft-check starts
+across all epochs, including starts before a spend reset. Each invocation gets a
+fresh ID before spawn. A worker retry after a refusal points to its previous ID
+in `retry_of`. Adjudication retries share the yield's opening event when known.
+Drafts carry a check ID without a launch.
+
+- `running` means the writer still holds the start open for completion.
+- `interrupted` means the writer is gone and there is no receipt. The child may
+  or may not have started.
+- `spawn_failed` means CM could not start the child.
+- `terminal` records how supervision ended, including exit, signal, cancellation
+  or cutoff. It does not imply the server received a report.
+
+`cm spend attempts --json` returns one row per start with the available identities,
+generation, pins and SHA-256 of the exact stdin packet. Compare `requested` with
+`evidence.model` and `evidence.effort`. For Codex, CM checks the reported thread's
+journal under `$CODEX_HOME/sessions` (default `~/.codex/sessions`) for the named
+turn or the only unambiguous turn. Unknown fields stay null. Cumulative journal
+counters are never charged. Claude's `model_usage` breaks down contributions.
+Count `usage` and `total_cost_usd` once per attempt, without adding the breakdown.
+
+The private files in `$XDG_STATE_HOME/cm/attempts/` keep metadata only. CM keeps
+the first receipt and warns on conflicting repeats. Capture errors produce a
+diagnostic and can leave gaps. These records do not affect spend limits or API
+reports.
+
 ### Every epoch on one page
 
 `cm board --web` prints an address such as `http://127.0.0.1:52814/` and serves a page there until

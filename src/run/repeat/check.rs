@@ -13,8 +13,8 @@ use super::{
 use crate::api::{
     self,
     types::{
-        CardKind, CheckBody, CheckLine, CheckVerdictBody, CheckWord, LaneRow, Problem,
-        ProblemPlainCode, VerdictWord,
+        CardKind, CheckBody, CheckLine, CheckVerdictBody, CheckWord, EngineRow, LaneRow, Pin,
+        Problem, ProblemPlainCode, VerdictWord,
     },
 };
 use crate::git::{self, Oid};
@@ -43,6 +43,9 @@ pub(crate) struct CheckDraft {
 }
 
 struct Judge {
+    check: String,
+    engine: EngineRow,
+    pins: Vec<Pin>,
     lane: Id,
     command: Vec<String>,
     profile: Option<Profile<String>>,
@@ -206,6 +209,9 @@ impl CheckDraft {
             }
         };
         let judge = Judge {
+            check: made.check.clone(),
+            engine,
+            pins: made.pins,
             lane,
             command,
             profile,
@@ -275,6 +281,9 @@ impl CheckDraft {
 impl Judge {
     fn run(self, dir: &Path, epoch: &Id, cancel: &Path) -> Result<harness::Run, Error> {
         let Self {
+            check,
+            engine,
+            pins,
             lane,
             command,
             profile,
@@ -308,7 +317,11 @@ impl Judge {
             Some(cancel),
             &trace,
             launch,
-            Ends::Draft,
+            Ends::Draft {
+                check: &check,
+                engine: &engine,
+                pins: &pins,
+            },
         );
         if let Some(announce) = announce {
             announce();

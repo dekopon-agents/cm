@@ -105,6 +105,7 @@ pub enum Error {
     WorkerCommandNeedsLaunch,
     MergeNeedsLoop,
     WorkerWithoutKit(Id),
+    AttemptConflict(Id),
     SpendResetNeedsTerminal,
     SpendResetCancelled,
     SpendResetPastEnd {
@@ -220,6 +221,7 @@ impl Error {
             | Self::WorkerCommandNeedsLaunch
             | Self::MergeNeedsLoop
             | Self::WorkerWithoutKit(_)
+            | Self::AttemptConflict(_)
             | Self::SpendResetNeedsTerminal
             | Self::SpendResetCancelled
             | Self::SpendResetPastEnd { .. }
@@ -352,6 +354,10 @@ impl fmt::Display for Error {
             Self::WorkerWithoutKit(lane) => write!(
                 f,
                 "lane {lane} has no kit. Use a recorded launch with --launch <id> -- <command>"
+            ),
+            Self::AttemptConflict(id) => write!(
+                f,
+                "conflicting ending for attempt {id}, original receipt kept"
             ),
             Self::SpendResetNeedsTerminal => {
                 f.write_str("cm spend reset requires confirmation on a terminal")

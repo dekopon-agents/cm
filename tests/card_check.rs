@@ -28,7 +28,7 @@ fn hash(text: &str) -> String {
 }
 
 fn made() -> String {
-    json!({"check":"check1","packet":PACKET,"hash":hash(PACKET),"pins":[],
+    json!({"check":"check1","packet":PACKET,"hash":hash(PACKET),"pins":[{"reference":"rule/test@rev","hash":"01"}],
         "engine":{"harness":"codex-exec","model":"test-model","effort":"high"}})
     .to_string()
 }
@@ -151,6 +151,7 @@ exit "${STATUS:-0}"
         let mut cmd = cm_command();
         cmd.current_dir(dir)
             .env("HOME", dir)
+            .env("CODEX_HOME", dir.join("codex-home"))
             .env(
                 "PATH",
                 format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
@@ -249,6 +250,10 @@ exit "${STATUS:-0}"
 #[test]
 fn accepts_disk_bytes_at_the_requested_base() {
     let (draft, api) = (Draft::new(), api());
+    let journals = draft.root.path().join("codex-home/sessions");
+    fs::create_dir_all(&journals).unwrap();
+    fs::write(journals.join("rollout-date-thread-1.jsonl"), r#"{"type":"session_meta","payload":{"id":"thread-1"}}
+{"type":"turn_context","payload":{"turn_id":"check-turn","model":"actual-check","effort":"medium"}}"#).unwrap();
     let out = draft
         .command(&api, ACCEPT)
         .args(["--base", &draft.old])
@@ -268,6 +273,23 @@ fn accepts_disk_bytes_at_the_requested_base() {
         json!({"verdict":"accept","findings":[],
         "session":"thread-1","usage":serde_json::from_str::<Value>(USAGE).unwrap()})
     );
+    let state = draft.root.path().join("state");
+    let rows = common::attempts(&state);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["stage"], "draft");
+    assert_eq!(row["check"], "check1");
+    assert!(row["launch"].is_null() && row["card"].is_null());
+    assert_eq!(row["packet_sha256"], hash(PACKET));
+    let reply: Value = serde_json::from_str(&made()).unwrap();
+    assert_eq!(row["pins"], reply["pins"]);
+    assert_eq!(row["requested"], reply["engine"]);
+    assert_eq!(row["outcome"], json!({"exit":0}));
+    assert_eq!(row["evidence"]["thread_id"], "thread-1");
+    assert_eq!(row["evidence"]["model"], "actual-check");
+    assert_eq!(row["evidence"]["effort"], "medium");
+    assert_eq!(row["evidence"]["usage"]["input_tokens"], 21);
+    assert!(!state.join("cm/spend.jsonl").exists());
     assert_eq!(draft.read("marker"), "old");
     assert_eq!(
         draft.read("args").trim(),
@@ -376,6 +398,8 @@ fn interrupted_check_reaps_the_judge_without_reporting() {
     assert_eq!(api.requests().len(), 1);
     assert!(draft.root.path().join("checkout").exists());
     assert!(!draft.root.path().join("head").exists());
+    let rows = common::attempts(&draft.root.path().join("state"));
+    assert_eq!(rows[0]["outcome"], "cancelled");
     draft.cleaned();
 }
 
