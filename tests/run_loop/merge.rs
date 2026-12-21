@@ -2,7 +2,7 @@
 use super::*;
 
 const BRANCH: &str = "card/demo/card-1";
-const FORGE: &str = r#"
+pub(super) const FORGE: &str = r#"
 set -eu
 echo "$*" >> "$HOME/gh.log"
 branch=refs/heads/card/demo/card-1
@@ -23,7 +23,7 @@ case "$1 $2" in
 *) exit 1 ;;
 esac"#;
 
-const RESOLVE: &str = r#"
+pub(super) const RESOLVE: &str = r#"
 set -eu
 test "$1 $2" = "model-a high"
 test "$(git branch --show-current)" = card/demo/card-1
@@ -37,9 +37,9 @@ git commit -qm 'Merge main into this branch'
 printf '{"summary":"Resolve the conflict"}' > .cm/result.json
 "#;
 
-struct Scene {
-    rig: Rig,
-    accepted: String,
+pub(super) struct Scene {
+    pub(super) rig: Rig,
+    pub(super) accepted: String,
     main: String,
 }
 
@@ -67,7 +67,7 @@ impl Attempt {
 }
 
 impl Scene {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let rig = Rig::new();
         rig.configure(&[
             ("merge", "codex-exec", "model-a", "high"),
@@ -91,7 +91,7 @@ impl Scene {
         }
     }
 
-    fn tip(&self) -> String {
+    pub(super) fn tip(&self) -> String {
         sh(&self.rig.path("origin.git"), &["rev-parse", BRANCH])
     }
 

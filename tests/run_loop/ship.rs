@@ -76,6 +76,44 @@ fn ships_two_repositories_together_without_a_fixed_checkout() {
     ship_repositories(&["one", "two"], 2);
 }
 
+pub(super) fn queue(home: &Path, name: &str, head: &str, merge: &str) {
+    let mut pull = json!({"id":name, "state":"OPEN", "mergeable":"MERGEABLE",
+            "baseRefName":"main", "headRefOid":head, "isMergeQueueEnabled":true,
+            "mergeCommit":null, "mergeQueueEntry":null, "timelineItems":{"nodes":[]}});
+    for state in ["open", "queued", "merged"] {
+        if state == "queued" {
+            pull["mergeQueueEntry"] = json!({"id":"E","state":"QUEUED",
+                    "headCommit":{"oid":head},"enqueuer":{"login":"bot"}});
+        } else if state == "merged" {
+            pull["state"] = json!("MERGED");
+            pull["mergeCommit"] = json!({"oid":merge});
+            pull["mergeQueueEntry"] = Value::Null;
+        }
+        let reply = json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":pull}}});
+        fs::write(home.join(format!("{name}-{state}")), reply.to_string()).unwrap();
+    }
+}
+
+pub(super) const QUEUE: &str = r#"
+case "$*" in
+  *"query Pull"*)
+    for arg do case "$arg" in name=*) name=${arg#name=} ;; esac; done
+    if test -e "$HOME/$name-enqueued"; then
+      if test -e "$HOME/wait" && ! test -e "$HOME/go"; then cat "$HOME/$name-queued"
+      else cat "$HOME/$name-merged"; fi
+    else cat "$HOME/$name-open"; fi ;;
+  "api repos/"*"/rules/branches/main --paginate --slurp") echo '[[]]' ;;
+  "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
+  *"statuses/"*) echo '{}' ;;
+  *"mutation Enqueue"*)
+    for arg do case "$arg" in id=*) name=${arg#id=} ;; head=*) head=${arg#head=} ;; esac; done
+    git rev-parse --absolute-git-dir > "$HOME/$name-git-dir"
+    echo "$head" > "$HOME/$name-enqueued"
+    echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"E"}}}}' ;;
+  *) exit 4 ;;
+esac
+"#;
+
 fn ship_repositories(cards: &'static [&str], capacity: u32) {
     let rig = Rig::new();
     configure(&rig, 6);
@@ -104,48 +142,11 @@ fn ship_repositories(cards: &'static [&str], capacity: u32) {
         sh(&work, &["push", "origin", "HEAD:refs/pull/7/head"]);
         sh(&work, &["checkout", "-q", "main"]);
         let merge = commit(&work, &[("reviewed", name)], "squashed");
-        let mut pull = json!({"id":name, "state":"OPEN", "mergeable":"MERGEABLE",
-            "baseRefName":"main", "headRefOid":head, "isMergeQueueEnabled":true,
-            "mergeCommit":null, "mergeQueueEntry":null, "timelineItems":{"nodes":[]}});
-        for state in ["open", "queued", "merged"] {
-            if state == "queued" {
-                pull["mergeQueueEntry"] = json!({"id":"E","state":"QUEUED",
-                    "headCommit":{"oid":head},"enqueuer":{"login":"bot"}});
-            } else if state == "merged" {
-                pull["state"] = json!("MERGED");
-                pull["mergeCommit"] = json!({"oid":merge});
-                pull["mergeQueueEntry"] = Value::Null;
-            }
-            let reply =
-                json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":pull}}});
-            fs::write(rig.path(&format!("home/{name}-{state}")), reply.to_string()).unwrap();
-        }
+        queue(&rig.path("home"), name, &head, &merge);
         commits.insert(name, (head, merge));
     }
     rig.settings(&settings);
-    tool(
-        &rig.path("bin"),
-        "gh",
-        r#"
-case "$*" in
-  *"query Pull"*)
-    for arg do case "$arg" in name=*) name=${arg#name=} ;; esac; done
-    if test -e "$HOME/$name-enqueued"; then
-      if test -e "$HOME/wait" && ! test -e "$HOME/go"; then cat "$HOME/$name-queued"
-      else cat "$HOME/$name-merged"; fi
-    else cat "$HOME/$name-open"; fi ;;
-  "api repos/"*"/rules/branches/main --paginate --slurp") echo '[[]]' ;;
-  "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
-  *"statuses/"*) echo '{}' ;;
-  *"mutation Enqueue"*)
-    for arg do case "$arg" in id=*) name=${arg#id=} ;; head=*) head=${arg#head=} ;; esac; done
-    git rev-parse --absolute-git-dir > "$HOME/$name-git-dir"
-    echo "$head" > "$HOME/$name-enqueued"
-    echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"E"}}}}' ;;
-  *) exit 4 ;;
-esac
-"#,
-    );
+    tool(&rig.path("bin"), "gh", QUEUE);
     let state = rig.basic(Vec::new());
     let expected = commits.clone();
     let done = RefCell::new(BTreeSet::new());

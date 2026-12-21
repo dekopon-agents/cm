@@ -33,7 +33,17 @@ fn named(rig: &Rig, api: &StandIn) -> Runner {
 
 #[test]
 fn only_named_trees_take_slots_behind_other_heads() {
-    let rig = Rig::new();
+    use repositories::{reply, target};
+    let scene = merge::Scene::new();
+    let rig = &scene.rig;
+    let steps = [
+        ("preflight", "pre"),
+        ("build", "a"),
+        ("triage", "issue"),
+        ("merge", "card-1"),
+        ("review", "judge"),
+        ("ship", "land"),
+    ];
     let lanes = ["build", "preflight", "triage", "review", "merge"];
     rig.configure(&lanes.map(|name| (name, "codex-exec", "model-a", "high")));
     token(&rig.path("tokens"), "demo", "work", Some("ship"));
@@ -47,51 +57,191 @@ logs = 'logs/ship'
 ",
         rig.path("origin.git")
     ));
-    // B has shipped. Its bug, the child under that bug, and gates on
-    // that child are still live, in reverse ancestry order on the board.
-    let mut bug = card("issue", "triage");
-    bug["subject"] = json!("b");
-    let mut child = card("successor", "merge");
-    child["parent"] = json!("ISSUE");
-    let mut cards = vec![card("a", "build"), card("A~unrelated", "build")];
-    let mut rows = vec![
-        lane("build", &["A~unrelated", "a"], 1, 0),
-        lane("triage", &["pending", "earlier", "issue"], 2, 1),
-        lane("merge", &["other", "successor"], 1, 0),
-    ];
-    for (name, gate) in [("preflight", "pre"), ("review", "judge"), ("ship", "land")] {
-        let mut line = card(gate, name);
-        line["subject"] = json!("successor");
-        cards.push(line);
-        rows.push(lane(name, &["head", gate], 1, 0));
-    }
-    cards.extend([child, bug]);
-    let state = rig.basic(rows);
-    let api = serve(move |req| match req.path.as_str() {
-        "/health" => health("0.2.11"),
-        BOARD if state.starts.borrow().is_empty() => live(json!(cards)),
-        BOARD => live(json!([card("A~unrelated", "build")])),
-        // Exercise both worker paths through their actual claim requests.
-        path if path.ends_with("/claims") => (409, problem("nothing_claimable", "finished")),
-        _ => state.answer(req),
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+case "$(cat)" in
+    review|preflight) echo '{{"verdict":"accept","findings":[],"blocked":null}}' > .cm/result.json ;;
+    build) echo '{{"ask":"test worker finished"}}' > .cm/result.json ;;
+    bug) echo '{{"result":"none"}}' > .cm/result.json ;;
+    work) {} ;;
+    *) exit 1 ;;
+esac
+"#,
+            merge::RESOLVE
+        ),
+    );
+    tool(
+        &rig.path("bin"),
+        "gh",
+        &format!(
+            r#"
+case "$1 $2" in
+    "pr list"|"pr view") {} ;;
+    *) {} ;;
+esac
+"#,
+            merge::FORGE,
+            ship::QUEUE
+        ),
+    );
+
+    let state = rig.basic(vec![]);
+    let accepted = scene.accepted.clone();
+    let home = rig.path("home");
+    let work = rig.path("work");
+    let step = Cell::new(0);
+    let revision = RefCell::new(Value::Null);
+    let api = serve(move |req| {
+        let path = req.path.as_str();
+        if path == "/health" {
+            return health("0.2.11");
+        }
+        let Some(&(worker, id)) = steps.get(step.get()) else {
+            if path == BOARD {
+                return live(json!([card("A~unrelated", "build")]));
+            }
+            return state.answer(req);
+        };
+        if path == DEMAND {
+            let row = if state.starts.borrow().contains_key(worker) {
+                lane(worker, &["head"], 0, 0)
+            } else if worker == "triage" {
+                lane(worker, &["pending", "earlier", id], 2, 1)
+            } else {
+                lane(worker, &["head", id], 1, 0)
+            };
+            return (200, json!({"lanes":[row]}).to_string());
+        }
+        if path == BOARD {
+            let mut line = card(id, worker);
+            let mut cards = vec![card("A~unrelated", "build")];
+            match worker {
+                "preflight" => line["subject"] = json!("a"),
+                // B has shipped. Its bug and the replacement under that bug
+                // disappear in turn as the gates on the replacement open.
+                "triage" => line["subject"] = json!("b"),
+                "merge" => line["parent"] = json!("ISSUE"),
+                "review" | "ship" => {
+                    line["subject"] = json!("card-1");
+                    let mut child = card("card-1", "merge");
+                    child["parent"] = json!("issue");
+                    child["state"] = json!("submitted");
+                    child["waits_on"] = json!([{"lane":worker,"card":id}]);
+                    cards.push(child);
+                }
+                _ => {}
+            }
+            cards.insert(0, line);
+            return live(json!(cards));
+        }
+        if path.ends_with("/claims") {
+            assert_eq!(req.json()["card"], id);
+            let mut target = target("card-1", "o/r");
+            let claim = match worker {
+                "preflight" => reply(id, worker, Some(target), None),
+                "build" => {
+                    target["branch"] = json!("card/demo/a");
+                    target["base"] = json!({"from":"preflight","commit":state.base});
+                    let mut claim = reply(id, "work", Some(target), None);
+                    claim["packet"] = json!("build\n");
+                    claim
+                }
+                "triage" => reply(id, "bug", None, None),
+                "merge" => {
+                    target["base"] = json!({"from":"accepted","commit":accepted});
+                    reply(id, "work", Some(target), None)
+                }
+                "review" | "ship" => {
+                    let mut claim = reply(id, worker, Some(target), None);
+                    claim["judges"] = revision.borrow().clone();
+                    claim
+                }
+                _ => unreachable!(),
+            };
+            return (200, claim.to_string());
+        }
+        if path.ends_with("/cards/land") {
+            return ship::gate(id);
+        }
+        let receipt = if path.ends_with("/notes") {
+            json!({"kind":"noted","card":id})
+        } else if path.ends_with("/result") || path.ends_with("/asks") {
+            assert_eq!(path.ends_with("/asks"), worker == "build");
+            step.set(step.get() + 1);
+            let body = req.json();
+            if worker == "merge" {
+                *revision.borrow_mut() = body["revision"].clone();
+            }
+            if worker == "review" {
+                sh(&work, &["fetch", "origin", "card/demo/card-1"]);
+                sh(&work, &["push", "origin", "FETCH_HEAD:refs/pull/1/head"]);
+                let merge = commit(&work, &[("source", "resolved\n")], "squashed");
+                ship::queue(
+                    &home,
+                    "r",
+                    revision.borrow()["head"].as_str().unwrap(),
+                    &merge,
+                );
+            }
+            if body["kind"] != "verdict" {
+                return state.answer(req);
+            }
+            json!({"kind":"judged","card":id,"verdict":"accept"})
+        } else {
+            return state.answer(req);
+        };
+        (
+            200,
+            json!({"repeated":false,"receipt":receipt,"opened":[]}).to_string(),
+        )
     });
-    let out = named(&rig, &api).finish();
+    let mut command = rig.cmd(&api);
+    command
+        .env("ACCEPTED", &scene.accepted)
+        .env("CM_SHIP_MINUTE_MS", "200");
+    let runner = rig.run_with_args(command, "1", &["--card", "A", "--card", "B"]);
+    until(|| {
+        (requests(&api, "/result").len() == 5 || !requests(&api, "/release").is_empty())
+            .then_some(())
+    });
+    let releases = requests(&api, "/release");
+    assert!(
+        releases.is_empty(),
+        "{:?}",
+        releases.iter().map(Request::json).collect::<Vec<_>>()
+    );
+    let out = runner.finish();
     let (stdout, log) = text(&out);
     assert!(log.contains("nothing live under A, B"), "{log}");
-    assert_eq!(requests(&api, "/starts").len(), 6, "{stdout}\n{log}");
-    let claims = calls(&api, "/claims", 6);
-    assert_eq!(claims.len(), 6);
-    for (lane, name) in [
-        ("build", "a"),
-        ("preflight", "pre"),
-        ("review", "judge"),
-        ("triage", "issue"),
-        ("merge", "successor"),
-        ("ship", "land"),
-    ] {
+    assert_eq!(
+        requests(&api, "/starts").len(),
+        steps.len(),
+        "{stdout}\n{log}"
+    );
+    assert_eq!(requests(&api, "/claims").len(), steps.len());
+    for (lane, name) in steps {
         let claim = requests(&api, &format!("/{lane}/claims"));
         assert_eq!(claim[0].json()["card"], name, "{stdout}\n{log}");
     }
+    let result = |card| requests(&api, &format!("/claim-{card}/result"))[0].json();
+    let head = scene.tip();
+    assert_ne!(head, scene.accepted);
+    assert_eq!(result("card-1")["revision"]["head"], head);
+    assert_eq!(result("judge")["verdict"], "accept");
+    assert_eq!(
+        fs::read_to_string(rig.path("home/r-enqueued"))
+            .unwrap()
+            .trim(),
+        head
+    );
+    assert_eq!(result("land")["verdict"], "accept");
+    assert_eq!(
+        result("land")["merge_commit"],
+        sh(&rig.path("work"), &["rev-parse", "main"])
+    );
 }
 
 #[test]
