@@ -45,7 +45,7 @@ logs = 'logs/ship'
     let mut cards = vec![card("a", "build"), card("A~unrelated", "build")];
     let mut rows = vec![
         lane("build", &["A~unrelated", "a"], 1, 0),
-        lane("triage", &["earlier", "issue"], 1, 0),
+        lane("triage", &["pending", "earlier", "issue"], 2, 1),
         lane("merge", &["other", "successor"], 1, 0),
     ];
     for (name, gate) in [("preflight", "pre"), ("review", "judge"), ("ship", "land")] {
@@ -286,4 +286,69 @@ card_prefix = "card/"
             req.path
         );
     }
+}
+
+#[test]
+fn replacement_under_a_shipped_bug_survives_a_cold_start() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![lane("build", &["head", "replacement"], 1, 0)]);
+    let mut replacement = card("replacement", "build");
+    replacement["parent"] = json!("issue");
+    let mut bug = expired_view(&json!("prior"), 1);
+    bug["line"] = card("issue", "triage");
+    bug["line"]["subject"] = json!("A");
+    bug["line"]["state"] = json!("shipped");
+    bug["detail"]["standing"] = json!({"kind":"done", "submission":{"adopts":[]}});
+    let reads = Cell::new(0);
+    let done = Cell::new(false);
+    let api = StandIn::start(move |req, _| {
+        match req.path.as_str() {
+            "/health" => return health("0.2.11"),
+            BOARD if !done.get() => return live(json!([replacement])),
+            "/v1/epochs/demo/cards/issue" => {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 {
+                    return (503, problem("store", "try again"));
+                }
+                return (200, bug.to_string());
+            }
+            p if p.ends_with("/asks") => done.set(true),
+            _ => {}
+        }
+        state.answer(req)
+    });
+    let out = named(&rig, &api).finish();
+    assert_eq!(requests(&api, "/starts").len(), 1, "{:?}", text(&out));
+    assert_eq!(requests(&api, "/claims")[0].json()["card"], "replacement");
+    assert_eq!(requests(&api, "/asks").len(), 1);
+}
+
+#[test]
+fn a_person_only_epoch_still_reads_the_board() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![json!({"lane":"owner","claimable":["A"],
+        "starts_pending":0,"starts_unclaimed":0})]);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        BOARD => live(json!([card("A", "owner")])),
+        _ => state.answer(req),
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert!(log.contains("A needs a person on owner"), "{log}");
+    assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn reloading_cannot_drop_the_epoch_lock_between_named_passes() {
+    let rig = Rig::new();
+    let api = rig.basic(vec![]).serve();
+    let out = rig
+        .run_with_args(
+            rig.cmd(&api),
+            "1",
+            &["--card", "A", "--reload-from", "work"],
+        )
+        .output();
+    assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+    assert!(api.requests().is_empty());
 }

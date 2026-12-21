@@ -125,7 +125,8 @@ On the same machine, loops for the same epoch sharing the runner state directory
 (`$XDG_STATE_HOME/cm`, by default `~/.local/state/cm`) take turns. The standing loop
 finishes its current pass, holds new starts and lets existing workers finish. It resumes
 on its next pass after the named run exits, even if killed. A second named run reports
-the holder and exits.
+the holder and exits. Use `--reload-from` only on the standing loop. Replacing the named
+process would release its locks.
 
 Each pass rereads both configuration files and renews tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship

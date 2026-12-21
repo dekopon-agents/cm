@@ -89,17 +89,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         ));
     };
     let dir = setup::state_dir(epoch)?;
-    let (_hold, mut scope) = if args.card.is_empty() {
-        (None, Scope::Standing)
-    } else {
-        (
-            Some(named::hold(&dir, epoch, &args.card).await?),
-            Scope::Named {
-                roots: args.card,
-                live: BTreeSet::new(),
-            },
-        )
-    };
+    let mut scope = Scope::open(&dir, epoch, args.card).await?;
     let mut held = false;
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
@@ -399,14 +389,6 @@ impl Pass<'_> {
         let mut faulted = Vec::new();
         let in_flight = if let Ok(board) = board {
             self.notices.demand(lanes);
-            if self.standing() {
-                self.idle(lanes, &board.cards, demand.received);
-            } else {
-                self.scope.observe(&board.cards, lanes);
-                if matches!(self.scope, Scope::Finished) {
-                    return Ok(());
-                }
-            }
             faulted = board
                 .lanes
                 .into_iter()
@@ -419,8 +401,19 @@ impl Pass<'_> {
                     lane: row.lane,
                 })
                 .collect();
-            if self.standing()
-                && let Err((span, error)) = super::faults(
+            if let Scope::Named(family) = self.scope {
+                let read = family.select(epoch, &events.lineage, &board.cards).await;
+                self.notices.read(Read::Ancestry, &read);
+                if read.is_err() {
+                    return Ok(());
+                }
+                if family.finished(&board.cards, lanes) {
+                    *self.scope = Scope::Finished;
+                    return Ok(());
+                }
+            } else {
+                self.idle(lanes, &board.cards, demand.received);
+                if let Err((span, error)) = super::faults(
                     ctx,
                     epoch,
                     lanes,
@@ -430,8 +423,9 @@ impl Pass<'_> {
                     Some(&*self.history),
                 )
                 .await
-            {
-                span.in_scope(|| tracing::info!("cm run: faults: {error}"));
+                {
+                    span.in_scope(|| tracing::info!("cm run: faults: {error}"));
+                }
             }
             if self.notices.spend_held() {
                 return Ok(());
@@ -440,6 +434,9 @@ impl Pass<'_> {
                 .starts(ctx, epoch, lanes, (events, history), demand, &faulted)
                 .await;
             self.refresh_outcomes();
+            if !self.standing() {
+                return Ok(());
+            }
             in_flight
         } else if !self.standing() {
             return Ok(());
@@ -447,7 +444,7 @@ impl Pass<'_> {
             // The board gates starts. Demand and events still suffice for stalls.
             super::pending_cards(lanes, &events.entries, demand, Some(self.history))
         };
-        if !self.standing() || self.interrupted().await {
+        if self.interrupted().await {
             return Ok(());
         }
         // A worker may have finished during the pass, even if the board failed.

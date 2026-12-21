@@ -61,14 +61,20 @@ pub struct RunArgs {
     /// One pass, then exit.
     #[arg(long)]
     once: bool,
-    /// Repeat passes until interrupted. Read each account's weekly usage gauge before starts.
+    /// Repeat passes until interrupted or the named work ends. Read weekly usage before starts.
     ///
     /// Logs to stderr at info by default. Use RUST_LOG=cm=debug cm run --loop … for
     /// API timings, demand, gauges and why pending starts or capacity prevented a launch.
     #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
     pub(crate) loop_mode: bool,
     /// Drive this card and its descendants until finished or blocked. Repeat for more cards.
-    #[arg(long, requires = "loop", value_name = "CARD")]
+    /// Keep the same process for the duration of the hold. Incompatible with --reload-from.
+    #[arg(
+        long,
+        requires = "loop",
+        conflicts_with = "reload_from",
+        value_name = "CARD"
+    )]
     card: Vec<Id>,
     /// Between passes, fast-forward this dedicated cm checkout to a newer origin/main,
     /// build a locked release and continue as that version. Requires Git and Cargo.

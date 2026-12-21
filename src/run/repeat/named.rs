@@ -1,7 +1,7 @@
 //! A named loop owns the epoch between passes as well as during them.
 //! Workers keep their own log locks and can outlive either kind of loop.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::Path;
@@ -17,7 +17,7 @@ use crate::plan::call;
 
 const NAMED_CLAIMS: Version = Version::new(0, 2, 11);
 
-pub(super) fn lock_file(dir: &Path, name: &str) -> Result<File, Error> {
+fn lock_file(dir: &Path, name: &str) -> Result<File, Error> {
     fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
     let path = dir.join(name);
     OpenOptions::new()
@@ -43,7 +43,7 @@ const PASSES: &str = "passes.lock";
 
 // Reserve the named run first, so a second one is refused even while we
 // wait for a standing pass already recording starts to finish.
-pub(super) async fn hold(dir: &Path, epoch: &Id, cards: &[Id]) -> Result<(File, File), Error> {
+async fn hold(dir: &Path, epoch: &Id, cards: &[Id]) -> Result<(File, File), Error> {
     let path = dir.join(OWNER);
     let Some(mut owner) = hold_pass(dir, OWNER)? else {
         let holder = fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
@@ -51,8 +51,7 @@ pub(super) async fn hold(dir: &Path, epoch: &Id, cards: &[Id]) -> Result<(File, 
             "named run for {epoch} already held by {holder}"
         )));
     };
-    let names = cards.iter().map(Id::as_str).collect::<Vec<_>>().join(", ");
-    let holder = format!("pid {} for {names}", std::process::id());
+    let holder = format!("pid {} for {}", std::process::id(), names(cards));
     owner
         .write_all(holder.as_bytes())
         .and_then(|()| owner.set_len(holder.len() as u64))
@@ -80,78 +79,131 @@ pub(super) fn standing_pass(dir: &Path) -> Result<Option<File>, Error> {
 
 pub(super) enum Scope {
     Standing,
-    Named {
-        roots: Vec<Id>,
-        live: BTreeSet<String>,
-    },
+    Named(Family),
     Finished,
 }
 
+pub(super) struct Family {
+    _hold: (File, File),
+    roots: Vec<Id>,
+    live: BTreeSet<String>,
+    // A card's links are fixed at creation. Keep them across passes,
+    // until a restore changes the epoch lineage.
+    lineage: String,
+    above: BTreeMap<String, Vec<String>>,
+}
+
 impl Scope {
+    pub(super) async fn open(dir: &Path, epoch: &Id, roots: Vec<Id>) -> Result<Self, Error> {
+        if roots.is_empty() {
+            return Ok(Self::Standing);
+        }
+        Ok(Self::Named(Family {
+            _hold: hold(dir, epoch, &roots).await?,
+            roots,
+            live: BTreeSet::new(),
+            lineage: String::new(),
+            above: BTreeMap::new(),
+        }))
+    }
+
     pub(super) fn includes(&self, card: &str) -> bool {
         match self {
             Self::Standing => true,
-            Self::Named { live, .. } => live.contains(&card.to_ascii_lowercase()),
+            Self::Named(family) => family.live.contains(&card.to_ascii_lowercase()),
             Self::Finished => false,
         }
     }
+}
 
-    pub(super) fn observe(&mut self, cards: &[CardLine], lanes: &[LaneDemand]) {
-        let Self::Named { roots, live } = self else {
-            return;
-        };
-        // Seed even absent roots. A shipped subject can still have live children.
-        let mut under: BTreeSet<_> = roots
+fn names(cards: &[Id]) -> String {
+    cards.iter().map(Id::as_str).collect::<Vec<_>>().join(", ")
+}
+
+fn links(line: &CardLine) -> Vec<String> {
+    line.subject
+        .iter()
+        .chain(&line.parent)
+        .map(|id| id.to_ascii_lowercase())
+        .collect()
+}
+
+impl Family {
+    /// A replacement can outlive both the bug it was created under and
+    /// the bug's subject. Read missing links once, even on a cold start.
+    pub(super) async fn select(
+        &mut self,
+        epoch: &Id,
+        lineage: &str,
+        cards: &[CardLine],
+    ) -> Result<(), Error> {
+        if self.lineage != lineage {
+            self.lineage = lineage.to_owned();
+            self.above.clear();
+        }
+        for line in cards {
+            self.above
+                .insert(line.card.to_ascii_lowercase(), links(line));
+        }
+        let roots: BTreeSet<_> = self
+            .roots
             .iter()
             .map(|id| id.as_str().to_ascii_lowercase())
             .collect();
-        loop {
-            let before = under.len();
-            for line in cards {
-                if line
-                    .subject
-                    .iter()
-                    .chain(&line.parent)
-                    .any(|id| under.contains(&id.to_ascii_lowercase()))
-                {
-                    under.insert(line.card.to_ascii_lowercase());
+        self.live.clear();
+        for line in cards {
+            let mut pending = vec![line.card.to_ascii_lowercase()];
+            let mut seen = BTreeSet::new();
+            while let Some(id) = pending.pop() {
+                if roots.contains(&id) {
+                    self.live.insert(line.card.to_ascii_lowercase());
+                    break;
                 }
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let parents = match self.above.entry(id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let view = super::history::standing(epoch, entry.key()).await?;
+                        if view.lineage != lineage {
+                            return Err(Error::Input(
+                                "the epoch lineage changed while reading card ancestry".into(),
+                            ));
+                        }
+                        entry.insert(links(&view.line))
+                    }
+                };
+                pending.extend(parents.iter().cloned());
             }
-            if before == under.len() {
-                break;
-            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finished(&self, cards: &[CardLine], lanes: &[LaneDemand]) -> bool {
+        if self.live.is_empty() {
+            tracing::info!("cm run: nothing live under {}", names(&self.roots));
+            return true;
         }
         let selected: Vec<_> = cards
             .iter()
-            .filter(|line| under.contains(&line.card.to_ascii_lowercase()))
+            .filter(|line| self.live.contains(&line.card.to_ascii_lowercase()))
             .collect();
-        *live = selected
-            .iter()
-            .map(|line| line.card.to_ascii_lowercase())
-            .collect();
-        if selected.is_empty() {
-            let names = roots.iter().map(Id::as_str).collect::<Vec<_>>().join(", ");
-            tracing::info!("cm run: nothing live under {names}");
-            *self = Self::Finished;
-            return;
-        }
-
         // A submitted subject can itself be waiting on a blocked gate. Propagate
         // only proven blockers. A full lane or an unread gauge can recover.
         let mut blocked = BTreeMap::new();
         for line in &selected {
-            if line.state == StateWord::Working {
-                return;
-            }
             let mut reasons = Vec::new();
             if lanes
                 .iter()
                 .any(|lane| same(&lane.lane, &line.lane) && lane.capacity_left.is_none())
             {
                 reasons.push(format!("needs a person on {}", line.lane));
+            } else if line.state == StateWord::Working {
+                return false;
             }
             for wait in &line.waits_on {
-                if !under.contains(&wait.card.to_ascii_lowercase()) {
+                if !self.live.contains(&wait.card.to_ascii_lowercase()) {
                     reasons.push(format!("waits on {} outside the set", wait.card));
                 }
             }
@@ -173,7 +225,7 @@ impl Scope {
                 }
             }
             if blocked.len() == before {
-                return;
+                return false;
             }
         }
         for line in selected {
@@ -183,6 +235,6 @@ impl Scope {
                 blocked[&line.card.to_ascii_lowercase()]
             );
         }
-        *self = Self::Finished;
+        true
     }
 }
