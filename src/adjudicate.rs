@@ -375,11 +375,50 @@ pub struct WhyArgs {
     packet_sha256: String,
 }
 
-/// `decide` and `escalate`: the why is checked here first, every commit and line it cites
-/// resolved, and nothing is sent when one does not; then the packet is built again, nothing
-/// sent when its hash is not the one read, the provenance added, and the move sent with the
-/// `adjudicate` token.
-pub async fn take(ctx: &Ctx, card: &Id, word: types::MoveWord, args: WhyArgs) -> Result<(), Error> {
+#[derive(clap::Args, Default)]
+pub struct ReplacementArgs {
+    /// The new card's file. Its name without the extension is the new id.
+    #[arg(long, value_name = "PATH")]
+    file: Option<PathBuf>,
+    /// Read the file at this commit, which origin/main must hold.
+    #[arg(long, value_name = "COMMIT")]
+    at: Option<String>,
+    /// The new card's lane.
+    #[arg(long, value_name = "LANE")]
+    on: Option<Id>,
+}
+
+/// Check the move's arguments before any read. A replacement must be published before
+/// counting the line, and pass the count before the usual why and packet checks.
+pub async fn take(
+    ctx: &Ctx,
+    card: &Id,
+    word: types::MoveWord,
+    replacement: ReplacementArgs,
+    args: WhyArgs,
+) -> Result<(), Error> {
+    use types::MoveWord::{Drop, Escalate, Replace, Resume};
+    let child = match (word, replacement.file, replacement.at, replacement.on) {
+        (Replace, Some(path), Some(at), Some(lane)) => {
+            let id = crate::stem(&path, None)?;
+            let file = crate::git::registered(&path, &at)?;
+            crate::line::check_replace(crate::line::New {
+                card: &id,
+                lane: &lane,
+                file: &path,
+                epoch: ctx.epoch()?,
+                under: Some(card.as_str()),
+            })
+            .await?;
+            Some(types::ChildBody {
+                file,
+                front: true,
+                lane: lane.into(),
+            })
+        }
+        (Drop | Resume | Escalate, None, None, None) => None,
+        _ => return Err(Error::ReplacementArgs),
+    };
     let epoch = ctx.epoch()?;
     let text = std::fs::read_to_string(&args.why_file).map_err(|e| Error::io(&args.why_file, e))?;
     let here = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
@@ -391,13 +430,20 @@ pub async fn take(ctx: &Ctx, card: &Id, word: types::MoveWord, args: WhyArgs) ->
             now: built.hash,
         }]));
     }
-    let written = send(epoch, card, checked.with_provenance(&built.hash)?).await?;
+    let body = types::MoveBody {
+        why: checked.with_provenance(&built.hash)?,
+        card: child,
+    };
+    let written = send_move(epoch, card, body).await?;
     ctx.answer(&written)
 }
 
-/// A why as sent, with the epoch's `adjudicate` token.
+/// The loop escalates a stalled yield with a why alone.
 pub(crate) async fn send(epoch: &Id, card: &Id, why: String) -> Result<types::Written, Error> {
-    let body = types::MoveBody { why };
+    send_move(epoch, card, types::MoveBody { why, card: None }).await
+}
+
+async fn send_move(epoch: &Id, card: &Id, body: types::MoveBody) -> Result<types::Written, Error> {
     api::patiently(|| {
         let client = with(epoch, "adjudicate")?;
         let (epoch, card, body) = (epoch.clone(), card.clone(), body.clone());
