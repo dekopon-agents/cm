@@ -277,6 +277,32 @@ fn five_consecutive_failures_report_the_last_error_and_recovery_rearms() {
 }
 
 #[test]
+fn recovery_of_any_epoch_in_the_streak_rearms_the_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "d"] {
+        token(&dir.path().join("tokens"), name, "read", None);
+    }
+    let api = StandIn::start(|req, n| {
+        if req.path.starts_with("/v1/epochs/d/") {
+            (401, problem("token_expired", &format!("expired at {n}")))
+        } else if n < 2 || (7..9).contains(&n) {
+            quiet(req)
+        } else {
+            (503, problem("store", &format!("unavailable at {n}")))
+        }
+    });
+    // Each watch reads a's board and yields, then fails on d, a, d, a, d.
+    for fifth in [6, 13] {
+        let out = wake(dir.path(), &api, &[]);
+        assert!(
+            out.contains("kind=api_down") && out.contains(&format!("expired at {fifth}")),
+            "{out}"
+        );
+        assert_eq!(api.requests().len(), fifth + 1);
+    }
+}
+
+#[test]
 fn a_successful_board_breaks_the_failure_streak_even_if_events_fail() {
     let dir = rig();
     let api = StandIn::start(|req, n| {

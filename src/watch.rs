@@ -76,6 +76,8 @@ struct State {
     epochs: BTreeMap<String, Epoch>,
     heartbeat: Option<u64>,
     api: Api,
+    #[serde(default)]
+    reported_outage: BTreeSet<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -92,20 +94,26 @@ struct Epoch {
 enum Api {
     #[default]
     Up,
-    Failing(u8),
+    Failing(Vec<String>),
     Down,
 }
 
 impl Api {
-    /// Count consecutive failures across epochs, independently of what was reported.
-    fn failed(&mut self) -> bool {
-        *self = match self {
-            Self::Up => Self::Failing(1),
-            Self::Failing(4..) => Self::Down,
-            Self::Failing(n) => Self::Failing(*n + 1),
-            Self::Down => return false,
+    /// Count repeated failures too. Only the fifth read returns the set of epochs.
+    fn failed(&mut self, epoch: String) -> Option<BTreeSet<String>> {
+        let mut streak = match self {
+            Self::Up => Vec::new(),
+            Self::Failing(streak) => std::mem::take(streak),
+            Self::Down => return None,
         };
-        matches!(self, Self::Down)
+        streak.push(epoch);
+        if streak.len() < 5 {
+            *self = Self::Failing(streak);
+            None
+        } else {
+            *self = Self::Down;
+            Some(streak.into_iter().collect())
+        }
     }
 }
 
@@ -263,16 +271,18 @@ impl Args {
             cause,
             error: None,
         };
-        let seen = state
-            .epochs
-            .entry(epoch.as_str().to_ascii_lowercase())
-            .or_default();
+        let name = epoch.as_str().to_ascii_lowercase();
+        let seen = state.epochs.entry(name.clone()).or_default();
         let mut read = Read::default();
         match self
             .read(epoch, seen, loops, &mut read, &mut state.api)
             .await
         {
             Ok(()) => {
+                // Only a complete poll of a participant retires the reported outage.
+                if state.reported_outage.contains(&name) {
+                    state.reported_outage.clear();
+                }
                 for line in read.log {
                     self.log(format!("{epoch} {line}"))?;
                 }
@@ -288,10 +298,10 @@ impl Args {
             Err(error @ (Error::Io { .. } | Error::Input(_))) => return Err(error),
             Err(error) => {
                 tracing::debug!(%epoch, %error, "watch read failed");
-                // A healthy neighbour breaks the streak but cannot clear this epoch's
-                // notice. Only a successful poll here retires it through first_new.
-                if state.api.failed() && !seen.reported.contains(&Cause::ApiDown) {
-                    seen.reported.push(Cause::ApiDown);
+                if let Some(epochs) = state.api.failed(name)
+                    && state.reported_outage.is_empty()
+                {
+                    state.reported_outage = epochs;
                     return Ok(Some(Wake {
                         error: Some(error.to_string().lines().collect::<Vec<_>>().join(" ")),
                         ..wake(Cause::ApiDown)

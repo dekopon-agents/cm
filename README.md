@@ -720,7 +720,8 @@ Without `--loop`, the watch has no local holds, runner ages or running sessions 
   gauge reads. A live override below the ceiling clears that hold. The watch
   uses these reports without checking gauges itself.
 - Five consecutive failed API calls across epochs wake with the last error.
-  The watch reports that outage once until it can poll the named epoch successfully.
+  The watch reports that outage once. It can report another after a successful
+  poll of any epoch involved in those five failures.
 
 `--log` appends ships and a heartbeat every `--heartbeat` seconds (10800 by
 default). Neither ends the watch. Run the command again after a wake. It keeps
