@@ -30,6 +30,19 @@ struct Tokens {
 }
 
 impl Tokens {
+    fn any(&self) -> bool {
+        [
+            self.input_tokens,
+            self.cached_input_tokens,
+            self.cache_write_input_tokens,
+            self.output_tokens,
+            self.reasoning_output_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| n != 0)
+    }
+
     fn read(value: &Value) -> Self {
         let count = |names: &[&str]| names.iter().find_map(|name| value[*name].as_u64());
         Self {
@@ -109,6 +122,8 @@ fn model_key(key: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct Events {
+    // A final failure can omit usage or report zero after an earlier paid turn.
+    pub(super) used_tokens: bool,
     early: Reading,
     first: Option<(Final, Reading)>,
 }
@@ -153,6 +168,11 @@ impl Events {
         let Ok(event) = super::whole::<Line>(text) else {
             return;
         };
+        self.used_tokens |= event
+            .usage
+            .iter()
+            .chain(event.models.iter().flat_map(|models| models.values()))
+            .any(|value| Tokens::read(value).any());
         let terminal = match event.r#type.as_deref() {
             Some("thread.started" | "turn.started") => None,
             Some("turn.completed") => Some(Final::Completed),

@@ -1,4 +1,4 @@
-//! The setup outcome of one launch, published by cm before handing control to the harness.
+//! The setup outcome of one launch. A reader can still report that it checked nothing.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,6 +24,10 @@ pub(crate) enum Stage {
 pub(crate) enum Outcome {
     Unclaimed,
     Ready,
+    Reading,
+    Blocked {
+        reason: String,
+    },
     /// A named ship released its gate without pausing the whole lane.
     NoQueue {
         reason: String,

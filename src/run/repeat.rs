@@ -30,8 +30,9 @@ use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
 use super::ship::{Directs, Source};
 use super::wait::{Idle, Notices, Read};
 use super::{
-    DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault, reviews,
-    stamp,
+    DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault,
+    refusal::{Refusals, Watch},
+    reviews, stamp,
 };
 use crate::Ctx;
 use crate::api::{self, types};
@@ -98,6 +99,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let mut reload = args.reload_from.map(reload::Reload::start);
     let every = Duration::from_secs(every);
     let mut setups = SetupLanes::default();
+    let mut refusals = Refusals::open(&dir, settings)?;
     let mut history = History::open(epoch)?;
     let mut notices = Notices::default();
     let mut idle = Idle::default();
@@ -178,12 +180,13 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             config: config.as_ref(),
             notices: &mut notices,
             idle: &mut idle,
-            weekly_holds: BTreeSet::new(),
+            account_holds: BTreeSet::new(),
             named_blocks: BTreeMap::new(),
             targets: &mut targets,
             interrupt: &mut interrupt,
             setups: &mut setups,
             history: &mut history,
+            refusals: &mut refusals,
             setup_holds: &mut setup_holds,
             clean: &mut clean,
             began: pass_time,
@@ -194,6 +197,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         if matches!(scope, Scope::Finished) {
             break;
         }
+        refusals.refresh()?;
         setups.print_holds(&mut setup_holds);
         // After the pass's starts, so the release never delays a worker.
         if matches!(scope, Scope::Standing)
@@ -254,12 +258,13 @@ pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
     idle: &'a mut Idle,
-    weekly_holds: BTreeSet<String>,
+    account_holds: BTreeSet<String>,
     named_blocks: BTreeMap<String, String>,
     targets: &'a mut Targets,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
     history: &'a mut History,
+    refusals: &'a mut Refusals,
     setup_holds: &'a mut BTreeSet<String>,
     // Clones found with no build after their worker exited, not walked again.
     clean: &'a mut BTreeSet<PathBuf>,
@@ -366,6 +371,17 @@ impl Pass<'_> {
             )
         {
             self.setup_holds.insert(SHIP.to_owned());
+        }
+    }
+
+    fn refused(&mut self, account: Option<&str>) -> bool {
+        let Some(account) = account else { return false };
+        match self.refusals.refresh() {
+            Ok(()) => self.refusals.held(account),
+            Err(error) => {
+                tracing::info!(account, "cm run: cannot check usage refusals: {error}");
+                true
+            }
         }
     }
 
@@ -505,7 +521,7 @@ impl Pass<'_> {
         }
         // A retry can succeed after this pass has already held the lane.
         let lanes = lanes.iter().filter(|row| {
-            !self.weekly_holds.contains(&row.lane)
+            !self.account_holds.contains(&row.lane)
                 && !self.setup_holds.contains(&row.lane.to_ascii_lowercase())
         });
         super::stalls(
@@ -733,6 +749,7 @@ impl Pass<'_> {
                 else {
                     return in_flight;
                 };
+                self.refusals.observe(account, gate.windows);
                 entry.insert(gate);
             }
         }
@@ -774,7 +791,7 @@ impl Pass<'_> {
                     return in_flight;
                 }
                 let mut setup = self.refresh_starts(lane);
-                if matches!(setup, Starts::Hold) {
+                if matches!(setup, Starts::Hold) || self.refused(account_name.as_deref()) {
                     break;
                 }
                 let launch = match Id::random() {
@@ -803,7 +820,7 @@ impl Pass<'_> {
                     History::save_target(ready.logs(), &launch, card)?;
                     let authorize = || {
                         setup = self.refresh_starts(lane);
-                        if matches!(setup, Starts::Hold) {
+                        if matches!(setup, Starts::Hold) || self.refused(account_name.as_deref()) {
                             return None;
                         }
                         if self.spend_held() {
@@ -844,7 +861,7 @@ impl Pass<'_> {
                         epoch,
                         (lane, card),
                         ready,
-                        &launch,
+                        (&launch, self.refusals),
                         (&events.entries, self.history),
                         self.scope,
                     )
@@ -896,8 +913,10 @@ impl Pass<'_> {
         }
         // A later lane may be the first to encounter an account's weekly hold.
         for (lane, account) in waiting {
-            if let Some(detail) = gauges.get(&account).and_then(Gate::hold) {
-                self.weekly_holds.insert(lane.to_owned());
+            if self.refusals.held(&account.to_string()) {
+                self.account_holds.insert(lane.to_owned());
+            } else if let Some(detail) = gauges.get(&account).and_then(Gate::hold) {
+                self.account_holds.insert(lane.to_owned());
                 self.notices.weekly(lane, account, detail);
             }
         }
@@ -2044,7 +2063,7 @@ impl<'a> Model<'a> {
         &self,
         epoch: &Id,
         (lane, card): (&str, &str),
-        launch: &Id,
+        (launch, watch): (&Id, Watch),
         clone: &Path,
         note: Option<&str>,
         history: &History,
@@ -2098,6 +2117,8 @@ impl<'a> Model<'a> {
         }
         command
             .args(["--runner-kit", &self.runner_kit])
+            .arg("--refusal")
+            .arg(watch.argument()?)
             .arg("--setup-status")
             .arg(&status)
             .arg("--worktree")
@@ -2286,7 +2307,7 @@ fn launch_worker(
     epoch: &Id,
     (lane, card): (&str, &str),
     ready: &Ready<'_>,
-    launch: &Id,
+    (launch, refusals): (&Id, &Refusals),
     (events, history): (&[types::Logged], &History),
     scope: &Scope,
 ) -> Result<Launch, Error> {
@@ -2345,7 +2366,14 @@ fn launch_worker(
         .as_ref()
         .filter(|warning| !warning.noted)
         .map(|warning| warning.line.as_str());
-    let worker = ready.spawn(epoch, (lane, card), launch, &clone, note, history)?;
+    let worker = ready.spawn(
+        epoch,
+        (lane, card),
+        (launch, refusals.watch(launch, ready.account())),
+        &clone,
+        note,
+        history,
+    )?;
     if let Launch::SetupFailed {
         outcome: Outcome::Failed { reason, .. },
         ..
