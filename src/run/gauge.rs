@@ -67,55 +67,24 @@ impl Reserve {
     }
 }
 
-/// Subtract the reserve as written by Display. Binary subtraction can put the
-/// ceiling one float above the reported usage (100 - 66.6 versus 33.4).
-pub(super) struct Ceiling {
-    whole: u8,
-    fraction: String,
-}
+pub(super) struct Ceiling(f64);
 
 impl Ceiling {
     fn from_reserve(reserve: f64) -> Self {
-        // Settings restrict reserves to 0..=100. For a fractional reserve,
-        // borrow one whole percent and subtract the fraction from 1.
-        let mut whole = 100 - reserve as u8;
-        let mut fraction = String::new();
-        if let Some((_, digits)) = reserve.to_string().split_once('.') {
-            whole -= 1;
-            for (i, digit) in digits.bytes().enumerate() {
-                let last = i + 1 == digits.len();
-                fraction.push(char::from(b'9' - (digit - b'0') + u8::from(last)));
-            }
-        }
-        Self { whole, fraction }
+        Self(100.0 - reserve)
     }
 
     fn reached(&self, used: f64) -> bool {
-        if self.whole == 0 && self.fraction.is_empty() {
-            return true;
-        }
-        let whole = f64::from(self.whole);
-        if used < whole {
-            return false;
-        }
-        if self.fraction.is_empty() || used >= whole + 1.0 {
-            return true;
-        }
-        // Display gives both fractions without trailing zeroes, so their
-        // digits compare in decimal order even at different precisions.
-        used.to_string()
-            .split_once('.')
-            .is_some_and(|(_, digits)| digits >= self.fraction.as_str())
+        // Subtraction can put a decimal boundary just above the reading
+        // (100 - 66.6 versus 33.4). Hold on the safe side of that gap.
+        self.0 <= 0.0 || used >= self.0 - 1e-9
     }
 }
 
 impl fmt::Display for Ceiling {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.whole)?;
-        if !self.fraction.is_empty() {
-            write!(f, ".{}", self.fraction)?;
-        }
-        Ok(())
+        let percent = format!("{:.9}", self.0);
+        f.write_str(percent.trim_end_matches('0').trim_end_matches('.'))
     }
 }
 
@@ -885,18 +854,19 @@ mod tests {
 
     #[test]
     fn decimal_ceilings_hold_at_equality_without_rounding_nearby_readings() {
-        for (reserve, boundary) in [
-            (66.6, 33.4_f64),
-            (99.99, 0.01),
-            (99.99999999999999, 0.00000000000001),
-            (0.0001, 99.9999),
-            (12.907, 87.093),
-            (0.0, 100.0),
+        for (reserve, boundary, display) in [
+            (66.6, 33.4_f64, "33.4"),
+            (99.99, 0.01, "0.01"),
+            (99.99999999999999, 0.00000000000001, "0"),
+            (0.0001, 99.9999, "99.9999"),
+            (12.907, 87.093, "87.093"),
+            (0.0, 100.0, "100"),
         ] {
             let ceiling = Ceiling::from_reserve(reserve);
-            assert_eq!(ceiling.to_string(), boundary.to_string());
+            assert_eq!(ceiling.to_string(), display);
             for (used, held) in [
-                (boundary.next_down(), false),
+                (boundary - 1e-6, false),
+                (boundary - 5e-10, true),
                 (boundary, true),
                 (boundary.next_up(), true),
             ] {

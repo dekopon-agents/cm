@@ -247,13 +247,22 @@ fn check_fractional_reserve(
     let dir = tempfile::tempdir().unwrap();
     let mut cmd = gauge(dir.path(), "codex");
     cmd.args(SETTINGS);
-    for (used, starts) in [("33.39", true), ("33.4", false), ("33.41", false)] {
-        let entry = setup(&mut cmd, used);
-        let settings = format!("{entry}\n[reserve]\ncodex = {{ {window} = 66.6 }}");
-        fs::write(dir.path().join("cm/settings.toml"), settings).unwrap();
-        let line = check(&mut cmd, starts, reads);
-        if !starts {
-            assert!(line.contains("ceiling 33.4%"), "{line}");
+    for (reserve, display, [below, at, above]) in [
+        ("66.6", "33.4", ["33.39", "33.4", "33.41"]),
+        (
+            "99.0000152587890625",
+            "0.999984741",
+            ["0.99", "0.9999847412109375", "0.999984741210939"],
+        ),
+    ] {
+        for (used, starts) in [(below, true), (at, false), (above, false)] {
+            let entry = setup(&mut cmd, used);
+            let settings = format!("{entry}\n[reserve]\ncodex = {{ {window} = {reserve} }}");
+            fs::write(dir.path().join("cm/settings.toml"), settings).unwrap();
+            let line = check(&mut cmd, starts, reads);
+            if !starts {
+                assert!(line.contains(&format!("ceiling {display}%")), "{line}");
+            }
         }
     }
 }
