@@ -1084,10 +1084,10 @@ fn an_edit_to_push_through_is_seen_only_on_the_next_pass() {
 fn a_held_account_leaves_its_running_worker_to_finish() {
     check_running_worker(
         r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#,
-        "95% weekly",
+        "weekly gauge: 95% weekly",
         2,
     );
-    check_running_worker("[]", "weekly gauge unread", 3);
+    check_running_worker("[]", "weekly gauge: weekly gauge unread", 3);
 }
 
 fn check_running_worker(reading: &str, reason: &str, calls_expected: usize) {
@@ -1889,7 +1889,29 @@ codex = {{ five_hour = "0", weekly = nan }}
 
 #[test]
 fn a_five_hour_hold_leaves_its_running_worker_to_finish() {
-    check_running_worker(&windows(Some(100), Some(31)), "100% 5-hour", 2);
+    check_running_worker(
+        &windows(Some(100), Some(31)),
+        "5-hour gauge: 100% 5-hour",
+        2,
+    );
+}
+
+#[test]
+fn loop_status_uses_the_same_fractional_ceiling_as_starts() {
+    let rig = Rig::new();
+    fs::write(rig.path("home/gauge-codex.json"), "[]").unwrap();
+    let entry = override_entry("codex", 33.4, &stamp(wall_seconds() + 3600));
+    rig.settings(&format!(
+        "{entry}[reserve]\ncodex = {{weekly = 66.6}}\n{}",
+        settings(&rig)
+    ));
+    let api = rig.basic(vec![lane_demand("build", 1)]).serve();
+    let runner = rig.run(&api, "60");
+    let status = rig.status();
+    let log = text(&runner.stop()).1;
+    assert_eq!(status["unread"], json!(["codex"]), "{log}");
+    assert!(start_lanes(&api).is_empty(), "{log}");
+    logging::has(&log, &["gauge_override 33.4%", "ceiling 33.4%"]);
 }
 
 #[test]

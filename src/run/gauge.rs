@@ -11,8 +11,6 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use super::wait::Notices;
 use crate::spawn::{self, Class, Limit, Mode, Spec};
 
-const CODEX_CEILING: f64 = 95.0;
-const CLAUDE_CEILING: f64 = 90.0;
 const RESET_TOLERANCE: time::Duration = time::Duration::hours(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,13 +48,6 @@ impl<'a> Account<'a> {
             (harness, _) => Err(AccountError::UnsupportedHarness(harness.to_owned())),
         }
     }
-
-    fn weekly_ceiling(self) -> f64 {
-        match self {
-            Self::Codex => CODEX_CEILING,
-            Self::Claude(_) => CLAUDE_CEILING,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -66,9 +57,63 @@ pub(super) struct Reserve {
 }
 
 impl Reserve {
-    pub(super) fn weekly_ceiling(self, account: Account<'_>) -> f64 {
-        self.weekly
-            .map_or_else(|| account.weekly_ceiling(), |r| 100.0 - r)
+    pub(super) fn weekly_ceiling(self, account: Account<'_>) -> Ceiling {
+        Ceiling::from_reserve(self.weekly.unwrap_or(match account {
+            Account::Codex => 5.0,
+            Account::Claude(_) => 10.0,
+        }))
+    }
+}
+
+/// Subtract the reserve as written by Display. Binary subtraction can put the
+/// ceiling one float above the reported usage (100 - 66.6 versus 33.4).
+pub(super) struct Ceiling {
+    whole: u8,
+    fraction: String,
+}
+
+impl Ceiling {
+    fn from_reserve(reserve: f64) -> Self {
+        // Settings restrict reserves to 0..=100. For a fractional reserve,
+        // borrow one whole percent and subtract the fraction from 1.
+        let mut whole = 100 - reserve as u8;
+        let mut fraction = String::new();
+        if let Some((_, digits)) = reserve.to_string().split_once('.') {
+            whole -= 1;
+            for (i, digit) in digits.bytes().enumerate() {
+                let last = i + 1 == digits.len();
+                fraction.push(char::from(b'9' - (digit - b'0') + u8::from(last)));
+            }
+        }
+        Self { whole, fraction }
+    }
+
+    fn reached(&self, used: f64) -> bool {
+        if self.whole == 0 && self.fraction.is_empty() {
+            return true;
+        }
+        let whole = f64::from(self.whole);
+        if used < whole {
+            return false;
+        }
+        if self.fraction.is_empty() || used >= whole + 1.0 {
+            return true;
+        }
+        // Display gives both fractions without trailing zeroes, so their
+        // digits compare in decimal order even at different precisions.
+        used.to_string()
+            .split_once('.')
+            .is_some_and(|(_, digits)| digits >= self.fraction.as_str())
+    }
+}
+
+impl fmt::Display for Ceiling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.whole)?;
+        if !self.fraction.is_empty() {
+            write!(f, ".{}", self.fraction)?;
+        }
+        Ok(())
     }
 }
 
@@ -179,13 +224,13 @@ pub(super) struct Override {
 }
 
 impl Override {
-    pub(super) fn standing(&self, ceiling: f64, now: OffsetDateTime) -> Standing<'_> {
+    pub(super) fn standing(&self, ceiling: &Ceiling, now: OffsetDateTime) -> Standing<'_> {
         if self.until.reached(now) {
             Standing::Ended(self)
-        } else if self.used < ceiling {
-            Standing::BelowCeiling(self)
-        } else {
+        } else if ceiling.reached(self.used) {
             Standing::AtCeiling(self)
+        } else {
+            Standing::BelowCeiling(self)
         }
     }
 }
@@ -323,10 +368,6 @@ impl Usage {
         Ok(Self { used, reset })
     }
 
-    fn at_ceiling(&self, ceiling: f64) -> bool {
-        ceiling == 0.0 || self.used >= ceiling
-    }
-
     fn detail(&self, window: Window) -> String {
         match &self.reset {
             Ok(reset) => format!("{}% {window}, reset {reset}", self.used),
@@ -461,6 +502,19 @@ struct Unread {
     retry: Failure,
 }
 
+impl Unread {
+    fn window(&self) -> Window {
+        match &self.retry {
+            Failure::Answer {
+                why: ReadError::MissingPercentage(window),
+                ..
+            } => *window,
+            // An unclassified outage uses the weekly override as before.
+            _ => Window::Weekly,
+        }
+    }
+}
+
 impl fmt::Display for Unread {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}. On retry: {}", self.first, self.retry)
@@ -469,7 +523,8 @@ impl fmt::Display for Unread {
 
 pub(super) struct Gate<'o> {
     state: State,
-    weekly_ceiling: f64,
+    weekly_ceiling: Ceiling,
+    five_hour_ceiling: Ceiling,
     // Consulted only while the gauge is unread.
     gauge_override: Option<&'o Override>,
     command: &'static str,
@@ -524,8 +579,13 @@ impl<'o> Gate<'o> {
         let gate = Self::new("cm run", account, reading, reserve, gauge_override);
         notices.gauge(
             account,
-            gate.unread()
-                .map(|error| (error, gate.standing(OffsetDateTime::now_utc()))),
+            gate.unread().map(|error| {
+                (
+                    error.window(),
+                    error,
+                    gate.standing(OffsetDateTime::now_utc()),
+                )
+            }),
         );
         Some(gate)
     }
@@ -559,15 +619,15 @@ impl<'o> Gate<'o> {
         gauge_override: Option<&'o Override>,
     ) -> Self {
         let weekly_ceiling = reserve.weekly_ceiling(account);
-        let five_hour_ceiling = 100.0 - reserve.five_hour;
+        let five_hour_ceiling = Ceiling::from_reserve(reserve.five_hour);
         let weekly = reading.as_ref().ok().and_then(|r| r.weekly.as_ref());
         let five_hour = reading.as_ref().ok().and_then(|r| r.five_hour.as_ref());
         tracing::debug!(
             account = %account,
-            ceiling = weekly_ceiling,
+            ceiling = %weekly_ceiling,
             used_percent = weekly.map(|value| value.used),
             reset = weekly.and_then(|value| value.reset.as_ref().ok()).map(tracing::field::display),
-            five_hour_ceiling,
+            %five_hour_ceiling,
             five_hour_used = five_hour.map(|value| value.used),
             five_hour_reset = five_hour.and_then(|value| value.reset.as_ref().ok()).map(tracing::field::display),
             unread = reading.is_err(),
@@ -578,7 +638,7 @@ impl<'o> Gate<'o> {
             Ok(Reading {
                 five_hour: Some(usage),
                 ..
-            }) if usage.at_ceiling(five_hour_ceiling) => State::Held(Held {
+            }) if five_hour_ceiling.reached(usage.used) => State::Held(Held {
                 window: Window::FiveHour,
                 detail: format!(
                     "{}, ceiling {five_hour_ceiling}%",
@@ -589,7 +649,7 @@ impl<'o> Gate<'o> {
             Ok(Reading {
                 weekly: Some(usage),
                 ..
-            }) if usage.at_ceiling(weekly_ceiling) => State::Weekly {
+            }) if weekly_ceiling.reached(usage.used) => State::Weekly {
                 reading: Ok(usage),
                 announced: false,
             },
@@ -603,6 +663,7 @@ impl<'o> Gate<'o> {
             command,
             gauge_override,
             weekly_ceiling,
+            five_hour_ceiling,
             state,
         }
     }
@@ -619,8 +680,12 @@ impl<'o> Gate<'o> {
 
     fn standing(&self, now: OffsetDateTime) -> Standing<'o> {
         self.gauge_override.map_or(Standing::Absent, |owner| {
-            owner.standing(self.weekly_ceiling, now)
+            owner.standing(&self.weekly_ceiling, now)
         })
+    }
+
+    pub(super) fn unread_window(&self) -> Window {
+        self.unread().map_or(Window::Weekly, Unread::window)
     }
 
     pub(super) fn ceiling_hold(&self) -> Option<&Held> {
@@ -645,18 +710,25 @@ impl<'o> Gate<'o> {
             State::Weekly { reading, .. } => reading,
             State::Held(_) => return Permission::Hold,
         };
+        let window = self.unread_window();
         let usage = match reading {
             Ok(value) => value.detail(Window::Weekly),
             Err(error) => {
                 let refused = match self.standing(now) {
                     Standing::BelowCeiling(owner) => return Permission::Override(owner),
                     Standing::Absent => String::new(),
+                    Standing::AtCeiling(owner) if window == Window::FiveHour => {
+                        format!(
+                            ", gauge_override {owner} at or above weekly ceiling {}%",
+                            self.weekly_ceiling
+                        )
+                    }
                     Standing::AtCeiling(owner) => format!(", gauge_override {owner}"),
                     Standing::Ended(owner) => {
                         format!(", gauge_override ended at {}", owner.until)
                     }
                 };
-                format!("weekly gauge unread: {error}{refused}")
+                format!("{window} gauge unread: {error}{refused}")
             }
         };
         let refusal = match until {
@@ -666,9 +738,12 @@ impl<'o> Gate<'o> {
             },
             None => String::new(),
         };
-        let ceiling = self.weekly_ceiling;
+        let ceiling = match window {
+            Window::FiveHour => &self.five_hour_ceiling,
+            Window::Weekly => &self.weekly_ceiling,
+        };
         self.state = State::Held(Held {
-            window: Window::Weekly,
+            window,
             detail: format!("{usage}, ceiling {ceiling}%{refusal}"),
             read: reading.is_ok(),
         });
@@ -742,6 +817,32 @@ mod tests {
             parse(json!({"primary": short, "secondary": {"usedPercent": "31"}})),
             Err(ReadError::MissingPercentage(Window::Weekly))
         ));
+    }
+
+    #[test]
+    fn decimal_ceilings_hold_at_equality_without_rounding_nearby_readings() {
+        for (reserve, boundary) in [
+            (66.6, 33.4_f64),
+            (99.99, 0.01),
+            (99.99999999999999, 0.00000000000001),
+            (0.0001, 99.9999),
+            (12.907, 87.093),
+            (0.0, 100.0),
+        ] {
+            let ceiling = Ceiling::from_reserve(reserve);
+            assert_eq!(ceiling.to_string(), boundary.to_string());
+            for (used, held) in [
+                (boundary.next_down(), false),
+                (boundary, true),
+                (boundary.next_up(), true),
+            ] {
+                let reading = parse(json!({"secondary":{"usedPercent":used}}))
+                    .unwrap_or_else(|error| panic!("{error}"));
+                let reported = reading.weekly.unwrap().used;
+                assert_eq!(reported, used);
+                assert_eq!(ceiling.reached(reported), held, "{reserve} at {used}");
+            }
+        }
     }
 
     #[test]
@@ -825,10 +926,7 @@ mod tests {
             stderr: Vec::new(),
         };
         let tick = time::Duration::nanoseconds(1);
-        for (account, ceiling) in [
-            (Account::Codex, CODEX_CEILING),
-            (Account::Claude("example"), CLAUDE_CEILING),
-        ] {
+        for (account, ceiling) in [(Account::Codex, 95.0), (Account::Claude("example"), 90.0)] {
             for (used, ticks, starts) in [
                 (0.0, -1, true),
                 (ceiling - 0.01, -1, true),

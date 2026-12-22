@@ -1491,6 +1491,10 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
         problems.push("run.adjudicate_tries must be positive".to_owned());
     }
     if !problems.is_empty() {
+        // Callers cannot validate their account entries after this refusal.
+        if let Err(entries) = settings.named_account_entries() {
+            problems.extend(entries);
+        }
         return Err(Error::Input(format!(
             "{}: {}",
             path.display(),
@@ -1635,11 +1639,14 @@ fn account_overrides(settings: Option<&Path>) -> Result<AccountEntries, Error> {
 
 impl Settings {
     // Without the loop's full lane table, validate the names directly.
-    fn overrides(&self, path: &Path) -> Result<AccountEntries, Error> {
+    fn named_account_entries(&self) -> Result<AccountEntries, Vec<String>> {
         self.read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
-            .map_err(|problems| {
-                Error::Input(format!("{}: {}", path.display(), problems.join(". ")))
-            })
+    }
+
+    fn overrides(&self, path: &Path) -> Result<AccountEntries, Error> {
+        self.named_account_entries().map_err(|problems| {
+            Error::Input(format!("{}: {}", path.display(), problems.join(". ")))
+        })
     }
 }
 
@@ -1835,7 +1842,8 @@ impl<'a> WorkerGate<'a> {
             Permission::Start => Ok(None),
             Permission::Override(owner) => Ok(Some(Box::new(move || {
                 eprintln!(
-                    "cm work: {account} weekly gauge unread, gauge_override {owner} stands in, lane {lane}"
+                    "cm work: {account} {} gauge unread, gauge_override {owner} stands in, lane {lane}",
+                    self.gate.unread_window()
                 );
             }))),
             Permission::PushThrough(until) => Ok(Some(Box::new(move || {

@@ -239,6 +239,104 @@ fn five_hour_usage_holds_with_defaults_push_through_and_reserve() {
     }
 }
 
+fn check_fractional_reserve(
+    window: &str,
+    reads: usize,
+    setup: impl Fn(&mut Command, &str) -> String,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "codex");
+    cmd.args(SETTINGS);
+    for (used, starts) in [("33.39", true), ("33.4", false), ("33.41", false)] {
+        let entry = setup(&mut cmd, used);
+        let settings = format!("{entry}\n[reserve]\ncodex = {{ {window} = 66.6 }}");
+        fs::write(dir.path().join("cm/settings.toml"), settings).unwrap();
+        let line = check(&mut cmd, starts, reads);
+        if !starts {
+            assert!(line.contains("ceiling 33.4%"), "{line}");
+        }
+    }
+}
+
+#[test]
+fn fractional_five_hour_reserve() {
+    check_fractional_reserve("five_hour", 1, |cmd, used| {
+        tool(
+            cmd.get_current_dir().unwrap(),
+            "codexbar",
+            r#"echo read >> calls
+printf '[{"usage":{"primary":{"windowMinutes":300,"usedPercent":%s}}}]' "$USED""#,
+        );
+        cmd.env("USED", used);
+        String::new()
+    });
+}
+
+#[test]
+fn fractional_weekly_reserve() {
+    check_fractional_reserve("weekly", 1, |cmd, used| {
+        cmd.env("USED", used);
+        String::new()
+    });
+}
+
+#[test]
+fn fractional_weekly_reserve_on_override() {
+    check_fractional_reserve("weekly", 2, |cmd, used| {
+        cmd.env("USED", "null");
+        let at = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let (hour, minute, second) = at.to_hms();
+        let until = format!("{}T{hour:02}:{minute:02}:{second:02}Z", at.date());
+        format!("gauge_override = [{{ account = 'codex', used = {used}, until = '{until}' }}]")
+    });
+}
+
+#[test]
+fn unread_primary_reports_the_five_hour_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "codex");
+    tool(
+        dir.path(),
+        "codexbar",
+        r#"echo read >> calls
+echo '[{"usage":{"primary":{"windowMinutes":300,"usedPercent":null}}}]'"#,
+    );
+    fs::write(
+        dir.path().join("cm/settings.toml"),
+        "[reserve]\ncodex = { five_hour = 10 }",
+    )
+    .unwrap();
+    let line = check(cmd.args(SETTINGS), false, 2);
+    for part in [
+        "5-hour gauge unread",
+        "usage.primary.usedPercent",
+        "ceiling 90%",
+    ] {
+        assert!(line.contains(part), "{line}");
+    }
+    assert!(!line.contains("weekly"), "{line}");
+}
+
+#[test]
+fn invalid_run_and_reserve_settings_are_reported_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "codex");
+    fs::write(
+        dir.path().join("cm/settings.toml"),
+        "run.adjudicate_tries = 0\n[reserve]\ncodex = { daily = 44, weekly = 200 }",
+    )
+    .unwrap();
+    let line = check(cmd.args(SETTINGS), false, 0);
+    for part in [
+        "adjudicate_tries",
+        "codex",
+        "unknown key \"daily\"",
+        "weekly 200",
+    ] {
+        assert!(line.contains(part), "{line}");
+    }
+}
+
 #[test]
 fn reserve_names_are_checked_without_a_lane_table() {
     let dir = tempfile::tempdir().unwrap();

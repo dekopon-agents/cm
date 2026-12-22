@@ -61,7 +61,7 @@ pub(super) struct Notices {
     lanes: BTreeMap<String, Reason>,
     failed: BTreeSet<Read>,
     // What we last announced about the gauge_override of each account with an unread gauge.
-    unread: BTreeMap<String, String>,
+    unread: BTreeMap<String, (Window, String)>,
     // Only a successful read at or above the limit can end a named run.
     pub(super) spend_limit: Option<(f64, f64)>,
     // What last held the adjudication duty, as said.
@@ -114,7 +114,7 @@ impl Notices {
             if let Some((owner, reserve)) = lookup(name) {
                 let account = Account::parse(name).map_err(|e| Error::Input(e.to_string()))?;
                 let ceiling = reserve.weekly_ceiling(account);
-                if matches!(owner.standing(ceiling, now), Standing::BelowCeiling(_)) {
+                if matches!(owner.standing(&ceiling, now), Standing::BelowCeiling(_)) {
                     continue;
                 }
             }
@@ -183,12 +183,12 @@ impl Notices {
     pub(super) fn gauge(
         &mut self,
         account: Account<'_>,
-        unread: Option<(impl Display, Standing<'_>)>,
+        unread: Option<(Window, impl Display, Standing<'_>)>,
     ) {
         let account = account.to_string();
-        let Some((error, standing)) = unread else {
-            if self.unread.remove(&account).is_some() {
-                tracing::info!(account, "cm run: {account} weekly gauge reads again");
+        let Some((window, error, standing)) = unread else {
+            if let Some((window, _)) = self.unread.remove(&account) {
+                tracing::info!(account, "cm run: {account} {window} gauge reads again");
             }
             return;
         };
@@ -202,7 +202,11 @@ impl Notices {
             }
             Standing::Ended(owner) => format!(" gauge_override ended at {}.", owner.until),
         };
-        if self.unread.get(&account) == Some(&owner) {
+        if self
+            .unread
+            .get(&account)
+            .is_some_and(|(_, last)| last == &owner)
+        {
             return;
         }
         let held = match standing {
@@ -213,10 +217,10 @@ impl Notices {
         };
         tracing::info!(
             account,
-            "cm run: owner note: codexbar failed to read the {account} weekly gauge twice ({}).{owner}{held}",
+            "cm run: owner note: codexbar failed to read the {account} {window} gauge twice ({}).{owner}{held}",
             one_line(error)
         );
-        self.unread.insert(account, owner);
+        self.unread.insert(account, (window, owner));
     }
 
     pub(super) fn demand(&mut self, rows: &[types::LaneDemand]) {
