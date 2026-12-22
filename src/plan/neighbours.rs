@@ -189,16 +189,22 @@ pub(crate) struct Header {
 
 /// The opening TOML header shared by cards and ideas.
 pub(super) fn read_header<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Unheaded> {
+    toml::from_str(&text[header_range(text)?]).map_err(Unheaded::Toml)
+}
+
+/// Byte range of the TOML, so a move can leave the delimiters and body untouched.
+pub(super) fn header_range(text: &str) -> Result<std::ops::Range<usize>, Unheaded> {
     let mut lines = text.split_inclusive('\n');
-    if lines.next().map(str::trim_end) != Some("+++") {
-        return Err(Unheaded::Missing);
-    }
-    let mut toml = String::new();
+    let first = lines
+        .next()
+        .filter(|line| line.trim_end() == "+++")
+        .ok_or(Unheaded::Missing)?;
+    let mut end = first.len();
     for line in lines {
         if line.trim_end() == "+++" {
-            return toml::from_str(&toml).map_err(Unheaded::Toml);
+            return Ok(first.len()..end);
         }
-        toml.push_str(line);
+        end += line.len();
     }
     Err(Unheaded::Unclosed)
 }
@@ -792,7 +798,7 @@ fn relied_on<'a>(entry: &'a str, epoch: &'a Id) -> (&'a str, &'a str) {
 
 /// The epoch and card a reference names, `cmrn:<epoch>:card/<card>`, with or without its
 /// `@<commit>`; none when it names no card.
-fn card_pin(reference: &str) -> Option<(&str, &str)> {
+pub(super) fn card_pin(reference: &str) -> Option<(&str, &str)> {
     let (in_epoch, card) = reference.strip_prefix("cmrn:")?.split_once(":card/")?;
     Some((
         in_epoch,

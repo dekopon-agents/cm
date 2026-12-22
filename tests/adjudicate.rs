@@ -5,6 +5,8 @@
 #![allow(clippy::disallowed_methods)]
 
 mod common;
+#[path = "adjudicate/why.rs"]
+mod why_card;
 
 use std::path::Path;
 use std::process::Output;

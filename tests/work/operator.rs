@@ -666,16 +666,6 @@ fn manual_push_through_authorizes_the_start_once_across_api_retries() {
     assert_eq!(calls.lines().count(), 1, "{calls}");
 }
 
-fn stamp(at: time::OffsetDateTime) -> String {
-    format!(
-        "{}T{:02}:{:02}:{:02}Z",
-        at.date(),
-        at.hour(),
-        at.minute(),
-        at.second()
-    )
-}
-
 #[test]
 fn manual_claude_push_through_requires_usage_but_survives_a_reset() {
     let op = Operator::new(false, FILES);
@@ -708,26 +698,6 @@ fn manual_push_through_rechecks_the_entry_after_retry_output_blocks() {
 #[test]
 fn manual_push_through_rechecks_the_weekly_reset_after_retry_output_blocks() {
     start_blocked_at_push_through_boundary(true);
-}
-
-/// A stderr with no room left, its reader, and how many bytes already fill it.
-fn full_stderr() -> (std::process::Stdio, std::os::unix::net::UnixStream, usize) {
-    use std::io::Write;
-    use std::os::fd::OwnedFd;
-
-    let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
-    writer.set_nonblocking(true).unwrap();
-    let padding = [b'x'; 4096];
-    let mut written = 0;
-    loop {
-        match writer.write(&padding) {
-            Ok(n) => written += n,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(error) => panic!("filling test stderr: {error}"),
-        }
-    }
-    writer.set_nonblocking(false).unwrap();
-    (OwnedFd::from(writer).into(), reader, written)
 }
 
 #[test]
@@ -880,8 +850,8 @@ fn lane_only_work_starts_and_claims_the_head_in_a_new_worktree() {
 }
 
 #[test]
-fn manual_card_claims_the_named_head_or_a_card_under_it() {
-    for (requested, head, kind) in [
+fn manual_card_starts_behind_the_head_or_takes_a_descendant() {
+    for (requested, taken, kind) in [
         ("card-1", "card-1~review~1", "review"),
         ("card-1", "card-1~bug~1~review~1", "review"),
         ("CARD-1", "card-1~review~1", "review"),
@@ -891,9 +861,8 @@ fn manual_card_claims_the_named_head_or_a_card_under_it() {
         ("CARD-1", "card-1", "work"),
     ] {
         let op = Operator::new(false, FILES);
-        token(&op.tokens, "demo", "run", None);
         let mut claim = reply(kind, "claim-operator", &op.base, FAR);
-        claim["card"] = json!(head);
+        claim["card"] = json!(taken);
         if kind == "review" {
             tool(
                 &op.path("bin"),
@@ -902,7 +871,7 @@ fn manual_card_claims_the_named_head_or_a_card_under_it() {
             );
         }
         let api = api(claim, move |req, _| match req.path.rsplit('/').next()? {
-            "demand" => Some((200, demand(&[head]))),
+            "demand" => Some((200, demand(&["ahead", taken]))),
             "starts" => Some(started(req)),
             "result" => Some((200, receipt("judged"))),
             _ => None,
@@ -910,87 +879,37 @@ fn manual_card_claims_the_named_head_or_a_card_under_it() {
         let out = op.work(&api).args(["--card", requested]).output().unwrap();
         let (stdout, stderr) = text(&out);
         assert!(out.status.success(), "{requested}: {stdout}\n{stderr}");
-        assert!(stdout.contains(&format!("claimed {head} ")), "{stdout}");
+        assert!(stdout.contains(&format!("claimed {taken} ")), "{stdout}");
         let seen = api.requests();
-        assert!(seen[1].path.ends_with("/starts"));
-        assert!(seen[2].path.ends_with("/claims"));
-        assert_eq!(seen[2].json()["card"], requested);
+        assert!(seen[0].path.ends_with("/starts"));
+        assert!(seen[1].path.ends_with("/claims"));
+        assert_eq!(seen[1].json()["card"], requested);
     }
 }
 
 #[test]
-fn manual_non_head_is_refused_with_both_cards_before_starting() {
-    let op = Operator::new(false, FILES);
-    token(&op.tokens, "demo", "run", None);
-    for (requested, head) in [
-        ("card-2", "card-1"),
-        ("card-1", "card-10"),
-        ("card-1", "card-10~review~1"),
-        ("card-1", "card-2"),
-        ("card-1~bug~1", "card-1~bug~10~review~1"),
-        ("card-1~bug~1", "card-1"),
-    ] {
-        let api = StandIn::start(move |_, _| (200, demand(&[head, requested])));
-        let out = op.work(&api).args(["--card", requested]).output().unwrap();
-        assert!(!out.status.success(), "{:?}", text(&out));
-        let (_, err) = text(&out);
-        let refusal = format!("requested card {requested}, but lane lane-a serves {head} first");
-        assert!(err.contains(&refusal), "{err}");
-        assert!(!op.path("clones").exists());
-        let seen = api.requests();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].path, "/v1/epochs/demo/demand");
+fn named_claim_help_explains_out_of_turn_work() {
+    for verb in ["work", "claim"] {
+        let out = cm_command().args([verb, "--help"]).output().unwrap();
+        let help = text(&out)
+            .0
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            help.contains("gate, bug or child card under it, in or out of turn"),
+            "{help}"
+        );
     }
 }
 
 #[test]
-fn manual_card_retry_reports_nothing_claimable_for_a_matching_gate() {
-    let op = Operator::new(false, FILES);
-    token(&op.tokens, "demo", "run", None);
-    let api = StandIn::start(|req, _| {
-        if req.path.ends_with("/demand") {
-            (200, demand(&["card-1~review~1"]))
-        } else {
-            (409, problem("nothing_claimable", "nothing for card-1"))
-        }
-    });
-    let out = op
-        .work(&api)
-        .args(["--launch", "recorded", "--card", "card-1"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{:?}", text(&out));
-    assert!(text(&out).0.contains("nothing claimable"));
-    let seen = api.requests();
-    assert!(seen[0].path.ends_with("/claims"));
-    assert!(seen[1].path.ends_with("/demand"));
-}
-
-#[test]
-fn manual_card_help_includes_gates_bugs_and_children() {
-    let out = cm_command().args(["work", "--help"]).output().unwrap();
-    let help = text(&out)
-        .0
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(help.contains("gate, bug or child card under it"), "{help}");
-}
-
-#[test]
-fn a_named_manual_claim_refusal_checks_the_current_head() {
+fn a_named_manual_claim_refusal_needs_no_demand_read() {
     for recorded in [false, true] {
         let op = Operator::new(false, FILES);
         token(&op.tokens, "demo", "run", None);
-        let api = StandIn::start(move |req, n| {
-            if req.path.ends_with("/demand") {
-                let cards = if !recorded && n == 0 {
-                    ["card-2", "card-1"]
-                } else {
-                    ["card-1", "card-2"]
-                };
-                (200, demand(&cards))
-            } else if req.path.ends_with("/starts") {
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with("/starts") {
                 started(req)
             } else {
                 (409, problem("nothing_claimable", "nothing for card-2"))
@@ -1003,14 +922,13 @@ fn a_named_manual_claim_refusal_checks_the_current_head() {
         }
         let out = command.output().unwrap();
         let (stdout, stderr) = text(&out);
-        assert!(!out.status.success(), "{stdout}\n{stderr}");
-        assert!(stderr.contains("requested card card-2"), "{stderr}");
-        assert!(stderr.contains("serves card-1 first"), "{stderr}");
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("nothing claimable"), "{stdout}");
         let seen = api.requests();
-        assert_eq!(seen.len(), if recorded { 2 } else { 4 });
-        assert!(seen[seen.len() - 2].path.ends_with("/claims"));
-        assert!(seen.last().unwrap().path.ends_with("/demand"));
-        assert!(!op.clone_of(&seen[seen.len() - 2]).try_exists().unwrap());
+        assert_eq!(seen.len(), if recorded { 1 } else { 2 });
+        let claim = seen.last().unwrap();
+        assert!(claim.path.ends_with("/claims"));
+        assert!(!op.clone_of(claim).try_exists().unwrap());
     }
 }
 
@@ -1271,6 +1189,16 @@ fi"#,
     );
     assert_eq!(runs, 2);
     assert!(sent.path.ends_with("/claim-operator/asks"));
+    let rows = attempts(&op.tokens.join("state"));
+    assert_eq!(rows.len(), 2);
+    let first = rows.iter().find(|r| r["retry_of"].is_null()).unwrap();
+    let second = rows
+        .iter()
+        .find(|r| r["retry_of"] == first["attempt"])
+        .unwrap();
+    assert_ne!(first["attempt"], second["attempt"]);
+    assert_eq!(first["launch"], second["launch"]);
+    assert!(rows.iter().all(|r| r["outcome"] == json!({"exit":1})));
     let body = sent.json();
     let reason = body["reason"].as_str().unwrap();
     for fact in [
@@ -1329,16 +1257,15 @@ fi"#
 }
 
 #[test]
-fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() {
+fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand() {
     let op = Operator::new(false, FILES);
     token(&op.tokens, "demo", "run", None);
     let mut claim = op.claim();
     claim["repeated"] = json!(true);
     let api = StandIn::start(move |req, n| match n {
-        0 => (200, demand(&["card-1"])),
-        1 => started(req),
-        2 => (503, problem("store", "claim reply was lost")),
-        3 => (200, claim.to_string()),
+        0 => started(req),
+        1 => (503, problem("store", "claim reply was lost")),
+        2 => (200, claim.to_string()),
         _ => (200, receipt("asked")),
     });
     let out = op
@@ -1349,8 +1276,8 @@ fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() 
         .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     let seen = api.requests();
-    assert_eq!(seen.len(), 3, "{:?}", text(&out));
-    let start = &seen[1];
+    assert_eq!(seen.len(), 2, "{:?}", text(&out));
+    let start = &seen[0];
     let launch = start.json()["launch"].as_str().unwrap().to_owned();
     let work = op.clone_of(start);
     assert!(work.join(".git").is_dir());
@@ -1364,13 +1291,13 @@ fn a_restarted_launch_reuses_its_unchecked_clone_without_reading_demand_again() 
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     let seen = api.requests();
-    assert_eq!(seen.len(), 5);
-    assert_eq!(seen[2].path, seen[3].path);
-    assert_eq!(seen[2].json()["launch"], seen[3].json()["launch"]);
-    assert_eq!(seen[2].json()["card"], seen[3].json()["card"]);
-    assert_eq!(seen[2].json()["base"], op.base);
-    assert_eq!(seen[3].json()["base"], tip);
-    assert!(seen[4].path.ends_with("/asks"));
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[1].path, seen[2].path);
+    assert_eq!(seen[1].json()["launch"], seen[2].json()["launch"]);
+    assert_eq!(seen[1].json()["card"], seen[2].json()["card"]);
+    assert_eq!(seen[1].json()["base"], op.base);
+    assert_eq!(seen[2].json()["base"], tip);
+    assert!(seen[3].path.ends_with("/asks"));
     assert_eq!(sh(&work, &["rev-parse", "HEAD"]), op.base);
 }
 
@@ -1395,11 +1322,10 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
     let claim = op.claim();
     let store = std::sync::Mutex::new(Store::default());
     let api = StandIn::start(move |req, n| match n {
-        0 => (200, demand(&["card-1"])),
-        1 => started(req),
-        2 => (503, problem("store", "claim reply was lost")),
-        3 => (503, problem("store", "claim reply was lost again")),
-        4 => (200, claim.to_string()),
+        0 => started(req),
+        1 => (503, problem("store", "claim reply was lost")),
+        2 => (503, problem("store", "claim reply was lost again")),
+        3 => (200, claim.to_string()),
         _ => store
             .lock()
             .unwrap()
@@ -1416,10 +1342,10 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
         .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     let seen = api.requests();
-    assert_eq!(seen.len(), 3);
+    assert_eq!(seen.len(), 2);
     assert!(work.join(".git").is_dir());
     assert!(!work.join("src.txt").exists());
-    let started = seen[1].json();
+    let started = seen[0].json();
     let launch = started["launch"].as_str().unwrap();
     let retry = retry_line(&out);
     assert_eq!(
@@ -1433,12 +1359,12 @@ printf '{"summary":"Add a rule","adopt":["rule/example=recipe.md"]}\n' > .cm/res
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(sh(&work, &["branch", "--list", "card/*"]).is_empty());
     let seen = api.requests();
+    assert_eq!(seen[1].path, seen[2].path);
+    assert!(seen[1].path.ends_with("/claims"));
+    assert_eq!(seen[1].json()["launch"], launch);
+    assert_eq!(seen[1].json(), seen[2].json());
     assert_eq!(seen[2].path, seen[3].path);
-    assert!(seen[2].path.ends_with("/claims"));
-    assert_eq!(seen[2].json()["launch"], launch);
     assert_eq!(seen[2].json(), seen[3].json());
-    assert_eq!(seen[3].path, seen[4].path);
-    assert_eq!(seen[3].json(), seen[4].json());
     assert_eq!(
         std::fs::read_to_string(op.path("harness-calls")).unwrap(),
         "ran\n"
@@ -2901,4 +2827,173 @@ fn manual_work_refuses_a_check_card_before_cloning() {
         let reason = release.json()["reason"].as_str().unwrap().to_owned();
         assert!(reason.contains("no worker for a check card"), "{reason}");
     }
+}
+
+#[test]
+fn attempts_match_only_the_reported_thread_and_unambiguous_turn() {
+    use sha2::{Digest, Sha256};
+
+    for case in [
+        "single",
+        "missing",
+        "wrong",
+        "ambiguous",
+        "selected",
+        "resumed",
+        "journal-only",
+        "duplicate",
+    ] {
+        let op = Operator::new(false, FILES);
+        let mut claim = op.claim();
+        claim["generation"] = json!(7);
+        claim["pins"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"reference":"rule/example@rev","hash":"ab"}));
+        let api = work_api(claim.clone());
+        tool(
+            &op.path("bin"),
+            "harness",
+            r#"set -eu
+cat > .cm/stdin
+set -- "$XDG_STATE_HOME"/cm/attempts/*.start
+test -f "$1"
+cp "$1" .cm/before
+echo '{"type":"thread.started","thread_id":"thread-owned"}'
+dir=$CODEX_HOME/sessions/2026/03/05
+mkdir -p "$dir"
+file=$dir/rollout-date-thread-owned.jsonl
+if test "$CASE" != missing; then
+    id=thread-owned
+    if test "$CASE" = wrong; then id=other; fi
+    printf '{"type":"session_meta","payload":{"id":"%s","instructions":"PRIVATE_SENTINEL"}}\n' "$id" > "$file"
+    if test "$CASE" = resumed; then
+        echo '{"type":"turn_context","payload":{"turn_id":"old","model":"prior","effort":"low"}}' >> "$file"
+    fi
+    echo '{"type":"turn_context","payload":{"turn_id":"turn-2","model":"actual","effort":"high"}}' >> "$file"
+    echo '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":123456}}}}' >> "$file"
+    if test "$CASE" = ambiguous || test "$CASE" = selected; then
+        echo '{"type":"turn_context","payload":{"turn_id":"turn-3","model":"other","effort":"low"}}' >> "$file"
+    fi
+    if test "$CASE" = duplicate; then cp "$file" "$dir/rollout-other-thread-owned.jsonl"; fi
+fi
+echo '{"type":"session_meta","payload":{"id":"other"}}' > "$dir/rollout-date-other.jsonl"
+if test "$CASE" = selected || test "$CASE" = resumed; then echo '{"type":"turn.started","turn_id":"turn-2"}'; fi
+if test "$CASE" = resumed; then
+    echo '{"type":"turn.completed","usage":{"input_tokens":123456,"cached_input_tokens":1000,"output_tokens":765}}'
+elif test "$CASE" != journal-only; then
+    echo '{"type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}'
+fi
+echo '{"ask":"PRIVATE_SENTINEL"}' > .cm/result.json
+"#,
+        );
+        let out = op
+            .work(&api)
+            .env("CODEX_HOME", op.path("journal"))
+            .env("CASE", case)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{case}: {:?}", text(&out));
+        let requests = api.requests();
+        let work = op.clone_of(&requests[0]);
+        let start: Value =
+            serde_json::from_slice(&std::fs::read(work.join(".cm/before")).unwrap()).unwrap();
+        let stdin = std::fs::read(work.join(".cm/stdin")).unwrap();
+        let rows = attempts(&op.tokens.join("state"));
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["attempt"], start["attempt"]);
+        assert_eq!(row["launch"], requests[0].json()["launch"]);
+        assert_eq!(row["stage"], "worker");
+        assert_eq!(row["generation"], 7);
+        assert_eq!(row["pins"], claim["pins"]);
+        assert_eq!(
+            row["packet_sha256"],
+            Sha256::digest(&stdin)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(
+            row["requested"],
+            json!({"model":"test-model","effort":"low","harness":"codex-exec"})
+        );
+        assert_eq!(row["outcome"], json!({"exit":0}));
+        let seen = &row["evidence"];
+        assert_eq!(seen["thread_id"], "thread-owned");
+        if matches!(case, "single" | "selected" | "resumed" | "journal-only") {
+            assert_eq!(seen["turn_id"], "turn-2", "{case}: {row}");
+            assert_eq!(seen["model"], "actual");
+            assert_eq!(seen["effort"], "high");
+        } else {
+            for key in ["turn_id", "model", "effort"] {
+                assert!(seen[key].is_null(), "{case}: {row}");
+            }
+        }
+        let spend = records(&op.tokens);
+        assert_eq!(spend.len(), 1);
+        assert!(spend[0]["session_id"].is_null());
+        assert!(requests[2].path.ends_with("/asks"));
+        if matches!(case, "resumed" | "ambiguous" | "journal-only") {
+            assert!(seen["usage"].is_null(), "{case}: {seen}");
+        } else {
+            assert_eq!(seen["usage"]["input_tokens"], 0);
+            assert_eq!(seen["usage"]["output_tokens"], 0);
+            assert!(seen["usage"]["cache_write_input_tokens"].is_null());
+        }
+        if case == "resumed" {
+            assert_eq!(requests[2].json()["usage"]["input_tokens"], 123456);
+            assert_eq!(spend[0]["usage"]["input_tokens"], 123456);
+        } else if case == "journal-only" {
+            assert!(requests[2].json()["usage"].is_null());
+        } else {
+            assert_eq!(
+                requests[2].json()["usage"],
+                json!({"input_tokens":0,"cached_input_tokens":0,"output_tokens":0})
+            );
+        }
+    }
+}
+
+#[test]
+fn attempts_preserve_mixed_claude_keys_and_one_meter() {
+    let op = Operator::new(false, FILES);
+    let profile = op.claude();
+    op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+    let api = work_api(op.claim());
+    let event = json!({"type":"result","result":"PRIVATE_SENTINEL","session_id":"session-1",
+        "usage":{"input_tokens":3,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":5},
+        "modelUsage":{"model-a":{"inputTokens":3,"costUSD":0.2,"canonicalModel":"PRIVATE_SENTINEL"},
+                      "provider/model-b[1m]@20260101":{"outputTokens":0,"cacheReadInputTokens":5,"costUSD":0.1}},
+        "total_cost_usd":0.3});
+    tool(
+        &op.path("bin"),
+        "harness",
+        &format!("echo '{event}'\necho '{event}'"),
+    );
+    let out = op.work(&api).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let state = op.tokens.join("state");
+    let rows = attempts(&state);
+    assert_eq!(rows.len(), 1);
+    let seen = &rows[0]["evidence"];
+    assert!(seen["model"].is_null() && seen["effort"].is_null());
+    assert_eq!(seen["model_usage"].as_object().unwrap().len(), 2);
+    assert_eq!(seen["model_usage"]["model-a"]["input_tokens"], 3);
+    assert!(seen["model_usage"]["model-a"]["output_tokens"].is_null());
+    assert_eq!(
+        seen["model_usage"]["provider/model-b[1m]@20260101"]["output_tokens"],
+        0
+    );
+    assert_eq!(seen["usage"]["input_tokens"], 3);
+    assert_eq!(seen["usage"]["cached_input_tokens"], 5);
+    assert_eq!(seen["total_cost_usd"], 0.3);
+    let out = cm_command()
+        .env("XDG_STATE_HOME", state)
+        .args(["spend", "--json"])
+        .output()
+        .unwrap();
+    let spend: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(spend["total"], json!({"runs":1,"cost_usd":0.3,"unknown":0}));
+    assert_eq!(api.requests()[2].json()["usage"]["input_tokens"], 8);
 }
