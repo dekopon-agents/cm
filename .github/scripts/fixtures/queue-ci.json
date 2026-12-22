@@ -1,0 +1,92 @@
+{
+  "event_name": "push",
+  "repository": "dekopon-agents/cm",
+  "ref": "refs/heads/main",
+  "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "forced": false,
+  "deleted": false,
+  "observed_at": "2026-01-15T12:00:00Z",
+  "policy": {
+    "ref": "refs/heads/main",
+    "enforcement": "active",
+    "complete": true,
+    "bypass_actors": [],
+    "rules": [
+      {"type": "pull_request"},
+      {"type": "merge_queue"},
+      {"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "fmt, clippy, test"}]
+      }}
+    ]
+  },
+  "consumers": {
+    "complete": true,
+    "main_run": [{"name": "dashboard", "alternative": "merge_group run", "alternative_verified": true}]
+  },
+  "workflow": {"id": 42, "path": ".github/workflows/ci.yml"},
+  "runs": {
+    "total_count": 1,
+    "workflow_runs": [{
+      "id": 123,
+      "run_attempt": 2,
+      "workflow_id": 42,
+      "path": ".github/workflows/ci.yml",
+      "name": "CI",
+      "definition_sha256": "9d35e4da28fd8b9d31e846263e9a276df37bfff1d0e7eaa7352c97d1f4b72137",
+      "repository": {"full_name": "dekopon-agents/cm"},
+      "head_repository": {"full_name": "dekopon-agents/cm"},
+      "event": "merge_group",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "head_branch": "gh-readonly-queue/main/pr-10-aaaaaaaa",
+      "status": "completed",
+      "conclusion": "success",
+      "created_at": "2026-01-15T11:50:00Z",
+      "updated_at": "2026-01-15T11:55:00Z"
+    }]
+  },
+  "jobs": {
+    "total_count": 1,
+    "jobs": [{
+      "id": 789,
+      "name": "fmt, clippy, test",
+      "workflow_name": "CI",
+      "run_id": 123,
+      "run_attempt": 2,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "status": "completed",
+      "conclusion": "success",
+      "steps": [
+        {"name": "Run cargo fmt --all --check", "status": "completed", "conclusion": "success"},
+        {"name": "Run cargo clippy --workspace --all-targets --locked -- -D warnings", "status": "completed", "conclusion": "success"},
+        {"name": "Run cargo test --workspace --locked", "status": "completed", "conclusion": "success"},
+        {"name": "Check the built binary", "status": "completed", "conclusion": "success"},
+        {"name": "Build for a musl target, as the release does", "status": "completed", "conclusion": "success"}
+      ]
+    }]
+  },
+  "cache": {
+    "complete": true,
+    "absent_before": true,
+    "warmer_enabled": true,
+    "entry": {
+      "id": 80, "ref": "refs/heads/main", "key": "host-cm-123", "version": "v1",
+      "created_at": "2026-01-14T10:00:00Z", "size_in_bytes": 1000000
+    },
+    "uploads": [{
+      "path": ".github/workflows/warm-rust-cache.yml", "run_id": 100, "run_attempt": 1,
+      "result": "saved", "entry_id": 80, "key": "host-cm-123", "version": "v1"
+    }],
+    "readers": [
+      {"path": ".github/workflows/ci.yml", "event": "pull_request", "at": "2026-01-14T11:00:00Z",
+       "requested": "host-cm-123", "restored": "host-cm-123", "entry_id": 80, "version": "v1"},
+      {"path": ".github/workflows/ci.yml", "event": "merge_group", "at": "2026-01-14T11:15:00Z",
+       "requested": "host-cm-123", "restored": "host-cm-123", "entry_id": 80, "version": "v1"}
+    ]
+  },
+  "measurements": {
+    "ci_runner_seconds": 267,
+    "pre_merge_delay_seconds": 45,
+    "warmer_runner_seconds": 110,
+    "cache_transfer_bytes": 3000000
+  }
+}

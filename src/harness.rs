@@ -2,6 +2,8 @@
 //! For Codex exec, cm can supply the result path and schema as command-line options, or,
 //! for a session that ends with its own write, the option to run outside a Git checkout.
 
+pub(crate) mod attempt;
+mod evidence;
 mod stream;
 
 use std::io::Write;
@@ -12,12 +14,11 @@ use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::Id;
-use crate::api::types::{CardKind, FindingBody, RemedyWord, VerdictWord};
+use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
 use crate::error::Error;
 pub(crate) use crate::spawn::Ran;
 use crate::spawn::{HarnessOutput, Spec};
-use crate::spend::{Counts, Meter};
+use crate::spend::{Counts, Kit, Meter};
 use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT, SCHEMA};
 
@@ -35,10 +36,17 @@ const DRAIN: Duration = Duration::from_secs(10);
 /// are passed through without being parsed.
 const LINE: usize = 16 * 1024 * 1024;
 
+// Capture is best effort even when the diagnostic pipe has closed.
+fn diagnose(message: std::fmt::Arguments<'_>) {
+    if let Err(error) = writeln!(std::io::stderr(), "cm: {message}") {
+        tracing::warn!(%error, "writing harness attempt diagnostic");
+    }
+}
+
 pub struct Run {
+    pub attempt_id: Option<crate::Id>,
     pub status: Ran,
     pub meter: Option<Meter>,
-    pub id: Id,
     pub packet_hash: String,
     pub record: Value,
     /// Codex's thread or the last session Claude printed.
@@ -81,16 +89,34 @@ impl Run {
 /// How the command's run ends: by when, and how it is read, which decides what cm adds to a
 /// Codex exec command.
 #[derive(Clone, Copy)]
-pub(crate) enum Ends {
+pub(crate) enum Ends<'a> {
     /// A claim's worker, cut with ten minutes of its lease left (never on a person's lane):
     /// Codex writes its last message to `.cm/result.json`, held to `.cm/result.schema.json`.
-    WithResult { lease_until: Option<u64> },
+    WithResult {
+        cancel: Option<&'a Path>,
+        lease_until: Option<u64>,
+        generation: u64,
+        pins: &'a [Pin],
+        kit: Option<&'a Kit>,
+        retry_of: Option<&'a crate::Id>,
+    },
     /// A draft check has no lease and reserves stdout for the verdict.
-    Draft,
+    Draft {
+        cancel: &'a Path,
+        check: &'a str,
+        pins: &'a [Pin],
+        engine: &'a EngineRow,
+    },
     /// A session that ends with a write of its own, cut ten minutes before `until`, in a
     /// folder that is no Git checkout: Codex is given no result file and skips its checkout
     /// check.
-    WithWrite { until: u64 },
+    WithWrite {
+        until: u64,
+        generation: u64,
+        pins: &'a [Pin],
+        kit: &'a Kit,
+        opened: Option<u64>,
+    },
 }
 
 /// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
@@ -104,10 +130,10 @@ pub fn ran(
     dir: &Path,
     command: &[String],
     profile: Option<&Path>,
-    cancel: Option<&Path>,
     trace: &Span,
     launch: Launch<'_>,
-    ends: Ends,
+    ends: Ends<'_>,
+    authorize: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Run, Error> {
     let [program, args @ ..] = command else {
         return Err(Error::Input("no command to run".to_owned()));
@@ -126,7 +152,7 @@ pub fn ran(
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
             match ends {
-                Ends::WithResult { .. } | Ends::Draft => {
+                Ends::WithResult { .. } | Ends::Draft { .. } => {
                     if !options_only().any(|arg| {
                         arg.starts_with("-o")
                             || arg == "--output-last-message"
@@ -152,9 +178,17 @@ pub fn ran(
     };
     let relay = trace.harness_child(&mut command, executable, options, launch);
     let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
-    let id = Id::random().map_err(|e| Error::Input(format!("no run randomness: {e}")))?;
     let packet_hash = crate::git::sha256(&packet);
-    let mut child = command.current_dir(dir).supervised(program)?;
+    let attempt = attempt::begin(launch, ends, &packet);
+    let mut child = command
+        .current_dir(dir)
+        .supervised(program, authorize)
+        .inspect_err(|error| {
+            if let Some(start) = &attempt {
+                start.not_started(error);
+            }
+        })?;
+    let mut evidence = evidence::Events::default();
     if let Some(mut stdin) = child.take_stdin() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&packet);
@@ -176,10 +210,14 @@ pub fn ran(
         }
     });
     let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
-    let lease_until = match ends {
-        Ends::WithResult { lease_until } => lease_until,
-        Ends::WithWrite { until } => Some(until),
-        Ends::Draft => None,
+    let (lease_until, cancel) = match ends {
+        Ends::WithResult {
+            lease_until,
+            cancel,
+            ..
+        } => (lease_until, cancel),
+        Ends::WithWrite { until, .. } => (Some(until), None),
+        Ends::Draft { cancel, .. } => (None, Some(cancel)),
     };
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let mut session_id = None;
@@ -187,6 +225,9 @@ pub fn ran(
     let mut read = |line: &[u8]| {
         if let Some(stream) = &mut stream {
             stream.read(line);
+        }
+        if attempt.is_some() {
+            evidence.read(line);
         }
         if let Ok(text) = std::str::from_utf8(line)
             && let Ok(event) = whole::<Session>(text)
@@ -204,7 +245,7 @@ pub fn ran(
     let waited = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => cut = true,
         HarnessOutput::Bytes(bytes) => {
-            if !matches!(ends, Ends::Draft)
+            if !matches!(ends, Ends::Draft { .. })
                 && let Err(cause) = pass.send(bytes.to_vec())
             {
                 eprintln!("cm work: passing on the worker's stdout: {cause}");
@@ -236,6 +277,13 @@ pub fn ran(
     if let Some(stream) = stream {
         stream.finish();
     }
+    let attempt_id = attempt.map(|start| {
+        start.finish(attempt::Status::Terminal {
+            outcome: attempt::Outcome::from(waited.as_ref().map(|(status, _)| status)),
+            evidence: Box::new(evidence.finish()),
+        });
+        start.id
+    });
     let (ran, drain_end) = waited?;
     drop(relay);
     drop(pass);
@@ -249,8 +297,8 @@ pub fn ran(
         ));
     }
     Ok(Run {
+        attempt_id,
         status: ran,
-        id,
         packet_hash,
         record: record.unwrap_or_default(),
         meter,
@@ -362,8 +410,8 @@ mod tests {
         let event = json!({"type":"turn.failed","error":{"message":prefix}});
         let raw = format!("  {event}  ");
         let mut run = Run {
+            attempt_id: None,
             status: Ran::Exited(ExitStatus::from_raw(0)),
-            id: "test".parse().unwrap(),
             packet_hash: String::new(),
             record: serde_json::Value::Null,
             meter: None,

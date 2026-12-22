@@ -13,7 +13,7 @@ use super::{
 use crate::api::{
     self,
     types::{
-        CardKind, CheckBody, CheckLine, CheckVerdictBody, CheckWord, LaneRow, Problem,
+        CardKind, CheckBody, CheckLine, CheckVerdictBody, CheckWord, EngineRow, Pin, Problem,
         ProblemPlainCode, VerdictWord,
     },
 };
@@ -43,6 +43,9 @@ pub(crate) struct CheckDraft {
 }
 
 struct Judge {
+    check: String,
+    engine: EngineRow,
+    pins: Vec<Pin>,
     lane: Id,
     command: Vec<String>,
     profile: Option<Profile<String>>,
@@ -206,6 +209,9 @@ impl CheckDraft {
             }
         };
         let judge = Judge {
+            check: made.check.clone(),
+            engine,
+            pins: made.pins,
             lane,
             command,
             profile,
@@ -248,18 +254,12 @@ impl CheckDraft {
             }
             other => other?,
         };
-        let head = table
-            .body
-            .lanes
-            .into_iter()
-            .map(|row| match row {
-                LaneRow::ModelLane(row) => row.lane,
-                LaneRow::ScriptLane(row) => row.lane,
-                LaneRow::PersonLane(row) => row.lane,
-            })
-            .find(|head| super::same(&head.name, self.lane.as_str()))
+        let row = table
+            .row(self.lane.as_str())
             .ok_or_else(|| Error::UnknownWorkerLane(self.lane.clone()))?;
-        head.preflight
+        row.head()
+            .preflight
+            .as_deref()
             .ok_or_else(|| {
                 Error::Input(format!(
                     "no preflight for {} in {}",
@@ -275,6 +275,9 @@ impl CheckDraft {
 impl Judge {
     fn run(self, dir: &Path, epoch: &Id, cancel: &Path) -> Result<harness::Run, Error> {
         let Self {
+            check,
+            engine,
+            pins,
             lane,
             command,
             profile,
@@ -292,7 +295,7 @@ impl Judge {
             account: Some(&key),
         };
         let trace = Span::new("cm.card.check", launch);
-        let gate = WorkerGate {
+        let mut gate = WorkerGate {
             account,
             until: overrides.push_through.get(&key),
             gate: Gate::manual(account, path, overrides.gauge_override.get(&key)),
@@ -300,15 +303,28 @@ impl Judge {
         if cancel.try_exists().map_err(|e| Error::io(cancel, e))? {
             return Err(Error::Input("draft check interrupted".into()));
         }
-        let announce = gate.authorize(&lane)?;
+        // Skip capture for checks already held. Recheck the same reading
+        // just before spawn since capture and watcher setup can block.
+        if matches!(gate.permission(), super::Permission::Hold) {
+            return Err(gate.held(&lane));
+        }
+        let mut announce = None;
         let run = harness::ran(
             dir,
             &command,
             path,
-            Some(cancel),
             &trace,
             launch,
-            Ends::Draft,
+            Ends::Draft {
+                cancel,
+                check: &check,
+                engine: &engine,
+                pins: &pins,
+            },
+            || {
+                announce = gate.authorize(&lane)?;
+                Ok(())
+            },
         );
         if let Some(announce) = announce {
             announce();

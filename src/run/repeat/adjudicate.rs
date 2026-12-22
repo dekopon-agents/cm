@@ -247,24 +247,6 @@ fn locked(log: &Path) -> Result<bool, Error> {
     }
 }
 
-/// The pass's hold on the logs, or none when another loop's pass has it: that pass reads
-/// and writes the records, and this loop's next pass sees what it wrote.
-fn hold_pass(logs: &Path) -> Result<Option<fs::File>, Error> {
-    fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
-    let path = logs.join(PASS_LOCK);
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| Error::io(&path, e))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(error)) => Err(Error::io(&path, error)),
-    }
-}
-
 /// What holds the duty's starts this pass, said once until it changes.
 enum Hold {
     Ceiling { limit: usize, frees: Option<u64> },
@@ -303,7 +285,7 @@ impl Pass<'_> {
         duty: &Duty<'_>,
     ) -> Result<(), Error> {
         // Released when the pass ends, after every record it wrote.
-        let Some(_pass) = hold_pass(duty.logs)? else {
+        let Some(_pass) = super::named::hold_pass(duty.logs, PASS_LOCK)? else {
             tracing::debug!("cm run: {ADJUDICATE}: another loop's pass holds the logs");
             return Ok(());
         };
@@ -491,9 +473,11 @@ fn start(
                 .map_err(|e| Error::Input(format!("passing the kit to the worker: {e}")))?,
         ])
         .arg("--tokens")
-        .arg(&tokens)
-        .arg("--")
-        .args(&duty.command);
+        .arg(&tokens);
+    if let Some(opened) = line.opened {
+        command.arg("--opened").arg(opened.to_string());
+    }
+    command.arg("--").args(&duty.command);
     match &duty.profile {
         Some(profile) => command.env("CLAUDE_CONFIG_DIR", &profile.path),
         None => command.env_remove("CLAUDE_CONFIG_DIR"),
@@ -634,6 +618,9 @@ pub(crate) struct AdjudicateWorker {
     launch: Id,
     #[arg(long)]
     card: Id,
+    /// The event opening this yield, shared across its retries.
+    #[arg(long)]
+    opened: Option<u64>,
     /// The `cm-adjudicator` skill, handed over as read.
     #[arg(long)]
     skill: PathBuf,
@@ -685,14 +672,21 @@ impl AdjudicateWorker {
         };
         let trace = Span::new("cm.adjudicator", launch);
         let ends = tokens::now() + SESSION + harness::LEFT;
+        let pins = built.pins();
         let mut run = harness::ran(
             &dir,
             &self.command,
             None,
-            None,
             &trace,
             launch,
-            Ends::WithWrite { until: ends },
+            Ends::WithWrite {
+                until: ends,
+                generation: built.seen.detail.generation,
+                pins: &pins,
+                kit: &self.kit,
+                opened: self.opened,
+            },
+            || Ok(()),
         )?;
         let lane: Id = ADJUDICATE.parse().map_err(Error::Input)?;
         let whose = spend::Whose {
@@ -702,7 +696,7 @@ impl AdjudicateWorker {
             launch: &self.launch,
             generation: built.seen.detail.generation,
             packet_hash: &built.hash,
-            pins: None,
+            pins: Some(&pins),
         };
         let kit = Some((*self.kit).clone());
         if let Err(error) = spend::record(whose, kit, &self.command, &mut run, &trace).await {

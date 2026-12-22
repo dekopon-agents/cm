@@ -23,6 +23,7 @@ mod id;
 mod lanes;
 mod line;
 mod plan;
+mod promises;
 mod run;
 mod setup;
 mod spawn;
@@ -68,7 +69,8 @@ pub fn hex(bytes: &[u8]) -> String {
     after_help = "The API's address is CM_API, else api in the user's cm config \
 (~/.config/cm/config.toml). A token is read, on every call, from \
 <folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
-the lane for a work command and otherwise the scope (plan, run, read, admin, adjudicate, label).\n\n\
+the lane for a work command, --as for `cm card note` (default plan), and otherwise the scope \
+(plan, run, read, admin, adjudicate, label).\n\n\
 cm wraps Git for a card: `cm claim --worktree` checks the card out, and `cm submit --worktree` \
 commits, rebases onto main, pushes and registers. Run `cm submit` rather than committing, \
 rebasing and pushing by hand. Use Git by hand only for what cm stops on, as the line it prints \
@@ -110,11 +112,15 @@ enum Command {
     /// Cards.
     #[command(subcommand)]
     Card(CardCommand),
+    /// Cards parked outside an epoch.
+    #[command(subcommand)]
+    Limbo(LimboCommand),
     /// Claim a card on a lane (work token).
     Claim(work::ClaimArgs),
     /// Answer a named card on owner (read and owner work tokens).
     Answer(work::answer::Args),
-    /// Leave a note for the card's next worker (work token).
+    /// Leave a claim note for the card's next worker (work token).
+    /// Use `cm card note` to write without a claim.
     Note {
         #[command(flatten)]
         holder: work::Holder,
@@ -226,6 +232,15 @@ Example settings.toml prices in USD per million tokens
         #[arg(long)]
         web: bool,
     },
+    /// What holds a card, its gates and the next action (read token).
+    ///
+    /// Later stages come from the local lane table configured for cm work.
+    Why {
+        card: Id,
+        /// Lane table file. Defaults to the user's cm config or lanes.toml beside it.
+        #[arg(long)]
+        lanes: Option<PathBuf>,
+    },
     /// A card's packet: a claim's with --generation, else one built from the card (read token).
     ///
     /// With --generation, that claim's packet as its worker was handed it (or with a work
@@ -323,6 +338,8 @@ enum SpendCommand {
         #[arg(long)]
         settings: Option<PathBuf>,
     },
+    /// Reconcile all local harness starts and endings, including draft checks.
+    Attempts,
     /// Start counting from zero without deleting history. Type reset on a terminal to confirm.
     Reset,
 }
@@ -390,7 +407,28 @@ enum IdeaCommand {
 }
 
 #[derive(Subcommand)]
+enum LimboCommand {
+    /// Show arrivals in order, including cards that have since moved on (read).
+    List,
+}
+
+#[derive(Subcommand)]
 enum CardCommand {
+    /// Move connected planned work cards together (read and plan, or admin after submission).
+    ///
+    /// Run on main in the card files' checkout. To enter an epoch, cm rewrites the pinned
+    /// files under CM_CARDS_DIR (default: cards/ if present, else here), commits them
+    /// together and pushes to main. To park cards in limbo, cm writes no files.
+    Move(plan::Move),
+    /// Check a promise declaration against the exact draft bytes offline and print it as JSON.
+    Promises {
+        /// The local card draft.
+        #[arg(long, value_name = "CARD")]
+        file: PathBuf,
+        /// The writer's version 1 JSON declaration.
+        #[arg(long, value_name = "FILE")]
+        declaration: PathBuf,
+    },
     /// Run preflight on a draft from disk without registering it (plan).
     ///
     /// The API compiles a packet for the destination lane. cm runs the preflight judge in a
@@ -508,7 +546,17 @@ enum CardCommand {
         #[arg(long)]
         reason: String,
     },
-    /// One card with its history (read).
+    /// Leave a note on any card without a claim.
+    Note {
+        #[arg(long)]
+        card: Id,
+        #[arg(long)]
+        note: String,
+        /// Token name: plan, admin, adjudicate, run or a lane for its work token.
+        #[arg(long = "as", value_name = "NAME", default_value = "plan")]
+        name: Id,
+    },
+    /// One card with its history and notes in write order (read).
     Show {
         #[arg(long)]
         card: Id,
@@ -586,6 +634,15 @@ impl Ctx {
         }
         let config = config::Config::read()?;
         Ok(self.config.get_or_init(|| config))
+    }
+
+    fn lane_table(
+        &self,
+        given: Option<&std::path::Path>,
+    ) -> Result<(PathBuf, lanes::Lanes), Error> {
+        let path = given.map_or_else(|| self.config()?.lanes(), |p| Ok(p.to_owned()))?;
+        let table = run::read_lanes(&path)?;
+        Ok((path, table))
     }
 
     pub fn epoch(&self) -> Result<&Id, Error> {
@@ -710,8 +767,13 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
         Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,
         Command::Epoch(EpochCommand::Prune) => plan::prune(&ctx).await,
+        Command::Limbo(LimboCommand::List) => plan::limbo(&ctx).await,
+        Command::Card(CardCommand::Move(args)) => args.run(&ctx).await,
         Command::Idea(IdeaCommand::Register { idea, file, at }) => {
             plan::register_idea(&ctx, stem(&file, idea)?, &file, &at).await
+        }
+        Command::Card(CardCommand::Promises { file, declaration }) => {
+            promises::check(&file, &declaration)
         }
         Command::Card(CardCommand::Check(args)) => return args.run(&ctx).await,
         Command::Card(CardCommand::Create {
@@ -739,6 +801,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             dependents,
         }) => plan::cancel(&ctx, &card, reason, dependents).await,
         Command::Card(CardCommand::Bug { card, reason }) => plan::bug(&ctx, &card, reason).await,
+        Command::Card(CardCommand::Note { card, note, name }) => {
+            plan::note(&ctx, &card, note, &name).await
+        }
         Command::Card(CardCommand::Show { card }) => plan::show_card(&ctx, &card).await,
         Command::Card(CardCommand::Work { card }) => spend::card_work(&ctx, card.as_ref()).await,
         Command::Claim(args) => work::claim(&ctx, args).await,
@@ -747,6 +812,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Spend {
             command: Some(SpendCommand::Push { settings }),
         } => spend::push(&ctx, settings.as_deref()).await,
+        Command::Spend {
+            command: Some(SpendCommand::Attempts),
+        } => harness::attempt::show(&ctx),
         Command::Spend {
             command: Some(SpendCommand::Reset),
         } => spend::reset(&ctx),
@@ -760,6 +828,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Release(args) => work::close(&ctx, work::Closing::Release(args)).await,
         Command::Lapse(args) => work::lapse(&ctx, args).await,
         Command::Child(args) => work::child(&ctx, args).await,
+        Command::Why { card, lanes } => plan::why(&ctx, &card, lanes.as_deref()).await,
         Command::Demand => plan::demand(&ctx).await,
         Command::Start { lane } => plan::start(&ctx, &lane).await,
         Command::Fault { lane, reason } => plan::fault(&ctx, &lane, reason).await,

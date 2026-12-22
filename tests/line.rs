@@ -253,6 +253,15 @@ impl World {
             .state = "shipped";
     }
 
+    fn card_note(&mut self, epoch: &str, card: &str) {
+        self.history(
+            epoch,
+            card,
+            "planner",
+            json!({"verb": "card_note", "card": card, "note": "follow up"}),
+        );
+    }
+
     fn line(card: &Card) -> Value {
         let mut line = json!({"card": card.id, "lane": card.lane, "state": card.state,
             "stale": [], "waits_on": []});
@@ -628,7 +637,8 @@ fn a_line_refused_twice_registers_nothing_and_files_one_owner_card() {
             "demo",
             "x-stopped",
             "drop the second half and try once more",
-        )
+        );
+        w.card_note("demo", "x-stopped");
     });
     let out = rig.register("x-3");
     let (_, stderr) = text(&out);
@@ -638,6 +648,51 @@ fn a_line_refused_twice_registers_nothing_and_files_one_owner_card() {
         rig.created(),
         ["demo/x-stopped on owner", "demo/x-3 on lane-a"]
     );
+}
+
+#[test]
+fn a_card_note_on_an_answered_stop_does_not_restart_the_count() {
+    let rig = Rig::with_files(&[("cards/demo/x-5.md", FILE)]);
+    twice_refused(&rig);
+    refused(&rig.create("x-3"));
+    rig.with(|w| {
+        w.answer("demo", "x-stopped", "try again");
+        for card in ["x-3", "x-4"] {
+            w.create("demo", card, "lane-a", None);
+            w.refuse("demo", card, 1);
+        }
+        w.card_note("demo", "x-stopped");
+    });
+    let stderr = refused(&rig.register("x-5"));
+    assert!(stderr.contains("filed x-stopped-2 on owner"), "{stderr}");
+    assert_eq!(
+        rig.created(),
+        ["demo/x-stopped on owner", "demo/x-stopped-2 on owner"]
+    );
+}
+
+#[test]
+fn a_card_note_on_a_shipped_version_does_not_restart_the_count() {
+    let rig = Rig::new();
+    rig.with(|w| {
+        w.create("demo", "x", "lane-a", None);
+        // No ship event in the epoch, so the guard dates shipment from the card's history.
+        w.history(
+            "demo",
+            "x",
+            "worker",
+            json!({"verb": "submit", "card": "x", "generation": 1, "adopts": [],
+                "revision": {"kind": "commit", "commit": "0123"}}),
+        );
+        w.epoch("demo").cards.get_mut("x").unwrap().state = "shipped";
+        for card in ["x-2", "x-3"] {
+            w.create("demo", card, "lane-a", None);
+            w.refuse("demo", card, 1);
+        }
+        w.card_note("demo", "x");
+    });
+    refused(&rig.register("x-4"));
+    assert_eq!(rig.created(), ["demo/x-stopped on owner"]);
 }
 
 #[test]

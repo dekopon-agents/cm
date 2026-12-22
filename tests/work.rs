@@ -741,6 +741,7 @@ fn a_command_that_outlives_its_lease_is_killed_with_its_group() {
     print STDERR "held stdout through release\n";
 "#;
     let (sent, stderr) = run_to_cutoff(&work, &tokens, &base, worker, None);
+    assert_eq!(attempts(&tokens.join("state"))[0]["outcome"], "cutoff");
     assert!(
         stderr
             .lines()
@@ -1264,6 +1265,8 @@ fn a_report_that_never_gets_an_answer_is_kept_and_resent() {
     assert!(last_line(&out).starts_with("unsent: "), "{:?}", text(&out));
     assert!(work.join(".cm/unsent.json").exists());
     assert!(work.join(".cm/result.json").exists());
+    let before = attempts(&tokens.join("state"));
+    assert_eq!(before.len(), 1);
     let lost = results(&down).last().unwrap().json();
     assert!(results(&down).len() >= 2, "sent again before it was kept");
     let up = StandIn::start(|_, _| (200, receipt("judged")));
@@ -1275,6 +1278,7 @@ fn a_report_that_never_gets_an_answer_is_kept_and_resent() {
     assert_eq!(seen[0].path, "/v1/epochs/demo/claims/claim-1/result");
     assert_eq!(seen[0].json(), lost);
     assert_eq!(records(&tokens).len(), 1, "resend starts no harness");
+    assert_eq!(attempts(&tokens.join("state")), before);
     assert!(!work.join(".cm/unsent.json").exists());
 }
 
@@ -3152,6 +3156,12 @@ fn spend_does_not_count_a_command_that_never_started() {
         .unwrap();
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(text(&out).1.contains("did not run"));
+    let rows = attempts(&tokens.join("state"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["stage"], "worker");
+    assert_eq!(rows[0]["launch"], "launch-1");
+    assert_eq!(rows[0]["status"], "spawn_failed");
+    assert!(rows[0]["evidence"].is_null());
     assert!(results(&api)[0].path.ends_with("/release"));
     assert!(!tokens.join("state/cm/spend.jsonl").exists());
 }
@@ -3296,4 +3306,81 @@ fn a_cached_check_claim_never_starts_the_worker() {
     assert!(claim.path.ends_with("/claims"));
     let reason = release.json()["reason"].as_str().unwrap().to_owned();
     assert!(reason.contains("no worker for a check card"), "{reason}");
+}
+
+#[test]
+fn unavailable_attempt_storage_cannot_stop_reporting_or_spend() {
+    for at_start in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+        let state = tokens.join("state/cm");
+        if at_start {
+            std::fs::create_dir_all(&state).unwrap();
+            std::fs::write(state.join("attempts"), b"occupied").unwrap();
+        }
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+        let script = r#"set -eu
+dir=$XDG_STATE_HOME/cm/attempts
+if test -d "$dir"; then mv "$dir" "$dir.kept"; fi
+echo '{"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":2,"output_tokens":1}}'
+echo '{"ask":"decision"}' > .cm/result.json"#;
+        let out = run((&api.url, &tokens), &work, "lane-a", &[], script, &[], None);
+        assert!(out.status.success(), "{:?}", text(&out));
+        let error = text(&out).1;
+        assert!(
+            error.contains("could not record harness attempt"),
+            "{error}"
+        );
+        assert!(
+            error.contains(if at_start { "start" } else { "ending" }),
+            "{error}"
+        );
+        assert!(results(&api)[0].path.ends_with("/asks"));
+        assert_eq!(results(&api)[0].json()["usage"]["input_tokens"], 7);
+        assert_eq!(records(&tokens)[0]["usage"]["input_tokens"], 7);
+    }
+}
+
+#[test]
+fn partial_attempt_usage_stays_partial_without_changing_the_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let script = r#"echo '{"type":"turn.completed","usage":{"input_tokens":0,"reasoning_output_tokens":2}}'
+echo '{"ask":"decision"}' > .cm/result.json"#;
+    let out = run((&api.url, &tokens), &work, "lane-a", &[], script, &[], None);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let rows = attempts(&tokens.join("state"));
+    let usage = &rows[0]["evidence"]["usage"];
+    assert_eq!(usage["input_tokens"], 0);
+    assert_eq!(usage["reasoning_output_tokens"], 2);
+    assert!(usage["output_tokens"].is_null() && usage["cached_input_tokens"].is_null());
+    assert!(results(&api)[0].json()["usage"].is_null());
+    assert!(records(&tokens)[0]["usage"].is_null());
+}
+
+#[test]
+fn conflicting_final_usage_keeps_first_evidence_and_ordinary_last_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
+    let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
+    let script = r#"echo '{"type":"turn.completed","usage":{"model":"observed","effort":"high","input_tokens":1,"cached_input_tokens":0,"output_tokens":0}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":9,"cached_input_tokens":0,"output_tokens":0}}'
+echo '{"ask":"decision"}' > .cm/result.json"#;
+    let out = run((&api.url, &tokens), &work, "lane-a", &[], script, &[], None);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(text(&out).1.contains("conflicting harness final reports"));
+    let rows = attempts(&tokens.join("state"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["evidence"]["model"], "observed");
+    assert_eq!(rows[0]["evidence"]["effort"], "high");
+    assert_eq!(rows[0]["evidence"]["usage"]["input_tokens"], 1);
+    let plain = cm_command()
+        .env("XDG_STATE_HOME", tokens.join("state"))
+        .args(["spend", "attempts"])
+        .output()
+        .unwrap();
+    assert!(text(&plain).0.contains("launch launch-1 terminal exit 0"));
+    assert_eq!(results(&api)[0].json()["usage"]["input_tokens"], 9);
+    assert_eq!(records(&tokens)[0]["usage"]["input_tokens"], 9);
 }

@@ -22,6 +22,8 @@ pub(super) enum Read {
     Demand,
     Events,
     Board,
+    Ancestry,
+    Configuration,
     Spend,
 }
 
@@ -33,6 +35,8 @@ pub(super) struct Notices {
     unread: BTreeMap<String, String>,
     // The reset position for which we already announced the hold.
     held_since_reset: Option<u64>,
+    // Only a successful read at or above the limit can end a named run.
+    pub(super) spend_limit: Option<(f64, f64)>,
     // What last held the adjudication duty, as said.
     adjudication: Option<String>,
 }
@@ -57,6 +61,8 @@ impl Notices {
                     Read::Demand => "demand",
                     Read::Events => "events",
                     Read::Board => "board",
+                    Read::Ancestry => "card ancestry",
+                    Read::Configuration => "configuration",
                     Read::Spend => "spend",
                 };
                 tracing::info!("cm run: {name}: {}. Skipping starts", one_line(error));
@@ -66,6 +72,7 @@ impl Notices {
     }
 
     pub(super) async fn refresh_spend(&mut self, limit: Option<f64>) {
+        self.spend_limit = None;
         let Some(limit) = limit else {
             self.held_since_reset = None;
             self.failed.remove(&Read::Spend);
@@ -79,7 +86,10 @@ impl Notices {
         tracing::debug!("cm run: spent ${amount:.2} ({sources})");
         if amount < limit {
             self.held_since_reset = None;
-        } else if self.held_since_reset != Some(reset) {
+            return;
+        }
+        self.spend_limit = Some((amount, limit));
+        if self.held_since_reset != Some(reset) {
             self.held_since_reset = Some(reset);
             // Keep the literal prefix while respecting the loop's log filter.
             if tracing::enabled!(tracing::Level::INFO) {

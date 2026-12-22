@@ -81,14 +81,12 @@ pub async fn moves(ctx: &Ctx, card: &Id) -> Result<(), Error> {
     })
 }
 
+pub(crate) async fn lane_queue(epoch: &Id, lane: &str) -> Result<types::LaneQueue, Error> {
+    call!(with(epoch, "read")?, get_queue, epoch.as_str(), lane)
+}
+
 pub async fn queue(ctx: &Ctx, lane: &Id) -> Result<(), Error> {
-    let epoch = ctx.epoch()?;
-    let queue = call!(
-        with(epoch, "read")?,
-        get_queue,
-        epoch.as_str(),
-        lane.as_str()
-    )?;
+    let queue = lane_queue(ctx.epoch()?, lane.as_str()).await?;
     ctx.show(&queue, || {
         let mut rows = vec![format!("{}: {} cards", queue.lane, queue.cards.len())];
         rows.extend(queue.cards.iter().map(|line| {
@@ -106,7 +104,7 @@ pub async fn queue(ctx: &Ctx, lane: &Id) -> Result<(), Error> {
     })
 }
 
-fn hold_text(hold: &types::HoldView) -> String {
+pub(crate) fn hold_text(hold: &types::HoldView) -> String {
     use types::HoldView as H;
     match hold {
         H::LeasedHold(_) => "leased".to_owned(),
@@ -139,7 +137,25 @@ pub struct Built {
     named: Vec<types::CardView>,
 }
 
-fn card_id(name: &str) -> Result<Id, Error> {
+impl Built {
+    /// File revisions carried in the standing of the yield and its subject chain.
+    pub(crate) fn pins(&self) -> Vec<types::Pin> {
+        let mut pins = Vec::new();
+        for view in std::iter::once(&self.seen)
+            .chain(&self.subject)
+            .chain(&self.above)
+        {
+            if let types::RoleView::WorkView(work) = &view.detail.role {
+                pins.push(work.file.clone());
+                pins.extend_from_slice(&work.relies_on);
+                pins.extend(work.carded_from.clone());
+            }
+        }
+        pins
+    }
+}
+
+pub(crate) fn card_id(name: &str) -> Result<Id, Error> {
     name.parse().map_err(|why| Error::BadReply {
         operation: "get_card",
         why: format!("the card {name:?}: {why}"),

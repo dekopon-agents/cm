@@ -17,6 +17,8 @@ mod idle;
 mod logging;
 #[path = "run_loop/merge.rs"]
 mod merge;
+#[path = "run_loop/named.rs"]
+mod named;
 #[path = "run_loop/recovery.rs"]
 mod recovery;
 #[path = "run_loop/release.rs"]
@@ -2358,6 +2360,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
         (vec![], "--once"),
         (vec!["--loop"], "--every"),
         (vec!["--once", "--reload-from", "work"], "--loop"),
+        (vec!["--once", "--card", "A"], "--loop"),
     ] {
         let out = rig.cmd(&api).arg("run").args(flags).output().unwrap();
         let stderr = text(&out).1;
@@ -2374,6 +2377,7 @@ fn the_parser_requires_one_mode_and_the_help_lists_the_loop_flags() {
     for flag in [
         "--loop",
         "--once",
+        "--card <CARD>",
         "--reload-from",
         "--every",
         "--key",
@@ -2767,6 +2771,7 @@ enum NextPass {
     MissingStart,
     MissingAfterRelease,
     Restarted,
+    RestartedWithoutTarget,
     RestartedAfterRelease,
     Expired,
 }
@@ -2776,7 +2781,8 @@ fn an_unclaimed_launch_reserves_its_card_when_demand_reorders() {
     reordered_demand("two", "one", NextPass::Reordered, "one");
     reordered_demand("one", "two", NextPass::Reordered, "two");
     reordered_demand("one", "two", NextPass::MissingStart, "two");
-    reordered_demand("one", "two", NextPass::Restarted, "one");
+    reordered_demand("one", "two", NextPass::Restarted, "two");
+    reordered_demand("one", "two", NextPass::RestartedWithoutTarget, "one");
     reordered_demand("one", "two", NextPass::Expired, "one");
 }
 
@@ -2833,7 +2839,9 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
                 let mut start = start_event(2, "build", at);
                 start["launch"] = launch.clone();
                 let entries = match next {
-                    NextPass::Reordered | NextPass::Restarted => vec![start],
+                    NextPass::Reordered
+                    | NextPass::Restarted
+                    | NextPass::RestartedWithoutTarget => vec![start],
                     NextPass::MissingStart
                     | NextPass::MissingAfterRelease
                     | NextPass::RestartedAfterRelease => api.events.clone(),
@@ -2854,10 +2862,19 @@ fn reordered_demand(first_card: &'static str, other: &'static str, next: NextPas
         }
         api.answer(req)
     });
-    let runner = if matches!(next, NextPass::Restarted | NextPass::RestartedAfterRelease) {
+    let runner = if matches!(
+        next,
+        NextPass::Restarted | NextPass::RestartedWithoutTarget | NextPass::RestartedAfterRelease
+    ) {
         let runner = rig.run(&api, "60");
         calls(&api, "/health", 1);
         runner.stop();
+        if matches!(next, NextPass::RestartedWithoutTarget) {
+            // Launches made by older versions have only the log and setup outcome.
+            let start = requests(&api, "/starts")[0].json();
+            let launch = start["launch"].as_str().unwrap();
+            fs::remove_file(rig.path(&format!("logs/build/{launch}.setup.card"))).unwrap();
+        }
         rig.run(&api, "60")
     } else {
         rig.run(&api, "1")

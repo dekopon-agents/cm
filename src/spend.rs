@@ -208,6 +208,10 @@ pub(crate) async fn record(
     run: &mut crate::harness::Run,
     trace: &crate::telemetry::Span,
 ) -> Result<(), Error> {
+    let id = match &run.attempt_id {
+        Some(id) => id.clone(),
+        None => Id::random().map_err(|e| Error::Input(format!("no run randomness: {e}")))?,
+    };
     let last = run.meter.take();
     let session_id = run.session_id.take();
     let inclusive = last.as_ref().and_then(Meter::api);
@@ -256,8 +260,7 @@ pub(crate) async fn record(
         cost_usd,
         record: run.record.take(),
         delivery: Some(Delivery {
-            id: run
-                .id
+            id: id
                 .as_str()
                 .try_into()
                 .map_err(|e| Error::Input(format!("run id: {e}")))?,
