@@ -185,7 +185,7 @@ pub fn creations(api: &StandIn) -> Vec<Request> {
         .collect()
 }
 
-pub const HEALTH: &str = r#"{"version":"0.1.0","schema":1,"min_client":"0.20.0"}"#;
+pub const HEALTH: &str = r#"{"version":"0.1.0","schema":1,"open":[],"min_client":"0.20.0"}"#;
 
 /// Runs the built `cm` with the stand-in's address and a token folder.
 pub fn cm(url: &str, tokens: &Path, args: &[&str]) -> Output {
@@ -396,4 +396,77 @@ impl Store {
         self.reports.push((claim.to_owned(), body));
         written(false)
     }
+}
+
+/// Read through the public command in a new process. Every private start
+/// reconciles to exactly one row, and every receipt to a finished row.
+pub fn attempts(state: &Path) -> Vec<serde_json::Value> {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+    let out = cm_command()
+        .env("XDG_STATE_HOME", state)
+        .args(["spend", "attempts", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let dir = state.join("cm/attempts");
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o077, 0);
+    let mut files = BTreeSet::new();
+    for file in std::fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for private in [
+            "Do the work.",
+            "Read the target.",
+            "Round two said fix",
+            "Always ask",
+            "PRIVATE_SENTINEL",
+            "Invalid prompt",
+            ".jwt",
+        ] {
+            assert!(!raw.contains(private), "private content in {path:?}");
+        }
+        files.insert(path.file_name().unwrap().to_str().unwrap().to_owned());
+    }
+    for row in &rows {
+        let id = row["attempt"].as_str().unwrap();
+        assert!(files.remove(&format!("{id}.start")));
+        if row["ended_at"].is_u64() {
+            assert!(files.remove(&format!("{id}.end")));
+        }
+    }
+    assert!(files.is_empty(), "{files:?}");
+    rows
+}
+
+pub fn stamp(at: time::OffsetDateTime) -> String {
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        at.date(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
+/// A stderr with no room left, its reader, and how many bytes already fill it.
+pub fn full_stderr() -> (std::process::Stdio, std::os::unix::net::UnixStream, usize) {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+
+    let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let padding = [b'x'; 4096];
+    let mut written = 0;
+    loop {
+        match writer.write(&padding) {
+            Ok(n) => written += n,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("filling test stderr: {error}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+    (OwnedFd::from(writer).into(), reader, written)
 }

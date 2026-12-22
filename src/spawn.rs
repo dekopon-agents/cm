@@ -180,15 +180,20 @@ impl Spec {
         Ok(command.spawn()?.id())
     }
 
-    pub(crate) fn supervised(&self, shown: &str) -> Result<Supervised, Error> {
+    pub(crate) fn supervised(
+        &self,
+        shown: &str,
+        authorize: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Supervised, Error> {
         let (watch, group) =
             Watcher::start().map_err(|cause| tool_error("the process group's watcher", cause))?;
         let mut command = self.command();
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let child = watch
+        watch
             .arm(&mut command, group)
-            .and_then(|()| command.spawn())
             .map_err(|cause| tool_error(shown, cause))?;
+        authorize()?;
+        let child = command.spawn().map_err(|cause| tool_error(shown, cause))?;
         Ok(Supervised {
             child,
             watch,

@@ -12,7 +12,9 @@ mod setup;
 mod ship;
 mod wait;
 
-pub(crate) use repeat::{AdjudicateWorker, WorkerPlan, manual, read_lanes, review_plan, usage};
+pub(crate) use repeat::{
+    AdjudicateWorker, CheckDraft, WorkerPlan, manual, read_lanes, review_plan, usage,
+};
 pub(crate) use setup::wait_for_claims;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,12 +63,24 @@ pub struct RunArgs {
     /// One pass, then exit.
     #[arg(long)]
     once: bool,
-    /// Repeat passes until interrupted. Read each account's weekly usage gauge before starts.
+    /// Repeat passes until interrupted or the named work ends.
+    /// Read each account's weekly usage gauge before starts.
     ///
     /// Logs to stderr at info by default. Use RUST_LOG=cm=debug cm run --loop … for
     /// API timings, demand, gauges and why pending starts or capacity prevented a launch.
     #[arg(long = "loop", id = "loop", requires_all = ["every", "key", "lanes", "settings"])]
     pub(crate) loop_mode: bool,
+    /// Drive this card and its descendants. Repeat for more cards. Hold the local standing
+    /// loop and skip epoch duties. Exit when nothing remains or all remaining work is blocked,
+    /// including by the spend limit or an account's weekly ceiling. Wait for capacity and
+    /// hourly ceilings. Incompatible with --reload-from.
+    #[arg(
+        long,
+        requires = "loop",
+        conflicts_with = "reload_from",
+        value_name = "CARD"
+    )]
+    card: Vec<Id>,
     /// Between passes, fast-forward this dedicated cm checkout to a newer origin/main,
     /// build a locked release and continue as that version. Requires Git and Cargo.
     #[arg(long, requires = "loop", value_name = "CHECKOUT")]
@@ -109,6 +123,9 @@ pub struct RunArgs {
     /// gauge_override = [{ account = "claude:<profile>", used = <percent used>, until = "<RFC 3339>" }].
     /// Set until no later than the account's next weekly reset, at most seven days away. A
     /// real reading always wins, and an override at or over the ceiling allows no start.
+    ///
+    /// If no OTLP trace or common endpoint is set in the environment, [telemetry] can
+    /// supply traces_endpoint and an optional headers_file (mode 0600, one Name=value per line).
     #[arg(long)]
     settings: Option<PathBuf>,
     /// A checkout of the card's repository, where the ship script reads commits. Without it
@@ -122,18 +139,19 @@ pub struct RunArgs {
     no_ship: bool,
 }
 
+/// Where the loop sends traces when no `OTEL_*` endpoint is set: its settings' `[telemetry]`.
+pub(crate) fn traces(args: &RunArgs) -> Result<Option<telemetry::Configured>, Error> {
+    match &args.settings {
+        Some(settings) if args.loop_mode => repeat::telemetry(settings),
+        _ => Ok(None),
+    }
+}
+
 pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     if args.loop_mode {
         tracing::Span::current().record("epoch", epoch.as_str());
-        let (Some(every), Some(key), Some(lanes), Some(settings)) =
-            (args.every, args.key, args.lanes, args.settings)
-        else {
-            return Err(Error::Input(
-                "--loop requires --every, --key, --lanes and --settings".to_owned(),
-            ));
-        };
-        return repeat::run(ctx, epoch, every, &key, &lanes, &settings, args.reload_from).await;
+        return repeat::run(ctx, epoch, args).await;
     }
     let directs = match &args.settings {
         Some(settings) => repeat::directs(settings)?,
@@ -283,20 +301,17 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             starts(ctx, lanes, Some(events), demand_time, |id| {
                 setups.as_ref()?.stopped(id)
             })?;
-            if let Err((_, error)) = faults(
-                ctx,
-                epoch,
-                lanes,
-                events,
-                now,
-                &mut faulted,
-                setups.as_ref(),
-            )
-            .await
-            {
+            detect_faults(lanes, events, now, &mut faulted, setups.as_ref());
+            if let Err((_, error)) = file_faults(ctx, epoch, &mut faulted).await {
                 fail("faults", error);
             }
-            let in_flight = pending_cards(lanes, events, demand_time, setups.as_ref());
+            let in_flight = pending_cards(
+                lanes,
+                events,
+                demand_time,
+                setups.as_ref(),
+                &history::Targets::default(),
+            );
             if let Err((_, error)) =
                 stalls(ctx, epoch, lanes, events, &faulted, now, &in_flight).await
             {
@@ -314,6 +329,9 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
         return Ok(());
     }
     if let Mode::Loop(pass) = &mut mode {
+        if !pass.standing() {
+            return Ok(());
+        }
         pass.adjudicate(ctx, epoch).await;
         if pass.interrupted().await {
             return Ok(());
@@ -402,12 +420,21 @@ fn pending_cards<'a>(
     events: &[types::Logged],
     demand: DemandTime,
     setups: Option<&setup::History>,
+    targets: &history::Targets,
 ) -> BTreeSet<&'a str> {
     let history = history::History::read(events);
     let mut in_flight = BTreeSet::new();
     for row in lanes {
         let count = history.pending(events, row, demand, setups);
-        in_flight.extend(row.claimable.iter().take(count).map(String::as_str));
+        let (_, reserved, _) = history.candidates(
+            row,
+            (events, demand),
+            count,
+            targets,
+            |_| false,
+            |id| demand.stopped_before_claim(setups.and_then(|s| s.stopped(id))),
+        );
+        in_flight.extend(reserved);
     }
     in_flight
 }
@@ -434,12 +461,12 @@ fn wanted<'a>(
     });
     let events = &events[recent.unwrap_or(events.len())..];
     let pending = demand_pending(lane, events, demand, &stopped);
-    let mut cards = history::History::read(events).candidates(
+    let (mut cards, _, _) = history::History::read(events).candidates(
         lane,
-        events,
-        demand,
+        (events, demand),
         pending,
         &history::Targets::default(),
+        |_| true,
         |id| demand.stopped_before_claim(stopped(id)),
     );
     cards.truncate(ceiling.saturating_sub(hour));
@@ -544,15 +571,13 @@ fn newly_filed_bug(written: &types::Written) -> Option<&str> {
 /// answered, and starts still inside their ten minutes, never file another. A start since
 /// that fault whose claim's commit is not in its origin pauses the lane at once: the claim
 /// was given back, and another start would fetch the same commit from the same origin.
-async fn faults(
-    ctx: &Ctx,
-    epoch: &Id,
+fn detect_faults(
     lanes: &[types::LaneDemand],
     events: &[types::Logged],
     now: u64,
     faulted: &mut Vec<LaneFault>,
     setups: Option<&setup::History>,
-) -> FilingResult {
+) {
     let setup_failed = |launch: &str| setups.is_some_and(|s| s.failed(launch));
     let claimed: Vec<&str> = events
         .iter()
@@ -599,6 +624,9 @@ async fn faults(
             reason: format!("{DEAD} starts in a row on {lane} made no claim within ten minutes"),
         });
     }
+}
+
+async fn file_faults(ctx: &Ctx, epoch: &Id, faulted: &mut [LaneFault]) -> FilingResult {
     // Hold all lanes whose faults we found, even if a filing fails halfway through.
     for fault in faulted {
         if !matches!(fault.status, FaultStatus::Unfiled) {
@@ -758,6 +786,9 @@ async fn shipped(ctx: &Ctx, epoch: &Id, dir: &Path, directs: &ship::Directs) -> 
 /// The loop has already recorded the start and reserved this card.
 #[derive(clap::Args)]
 pub(crate) struct ShipWorker {
+    /// Release a gate without filing epoch-wide lane faults.
+    #[arg(long)]
+    named: bool,
     #[arg(long)]
     launch: Id,
     #[arg(long)]
@@ -790,6 +821,7 @@ impl ShipWorker {
             self.launch,
             ShipStart::Loop {
                 card: self.card,
+                named: self.named,
                 status: &self.setup_status,
             },
             &directs,
@@ -812,7 +844,11 @@ impl ShipWorker {
 
 enum ShipStart<'a> {
     Once(Start),
-    Loop { card: Id, status: &'a Path },
+    Loop {
+        card: Id,
+        status: &'a Path,
+        named: bool,
+    },
 }
 
 async fn claim_ship(
@@ -832,9 +868,9 @@ async fn claim_ship(
         },
         launch: launch.to_string(),
     };
-    let (start, status) = match start {
-        ShipStart::Once(start) => (Some(start), None),
-        ShipStart::Loop { status, .. } => (Start::inherited(), Some(status)),
+    let (start, status, file_faults) = match start {
+        ShipStart::Once(start) => (Some(start), None, true),
+        ShipStart::Loop { status, named, .. } => (Start::inherited(), Some(status), !named),
     };
     let trace = telemetry::Claim::new(start);
     let reply = trace
@@ -908,11 +944,24 @@ async fn claim_ship(
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
         End::SetupFailed(why) => (Report::setup_release(why.clone()), Some((why, false))),
         End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
-        End::NoQueue(why) => (Report::release(closing(why.clone())), Some((why, true))),
+        End::NoQueue(why) => {
+            if !file_faults {
+                crate::setup::publish(
+                    status,
+                    &crate::setup::Outcome::NoQueue {
+                        reason: why.clone(),
+                    },
+                );
+            }
+            (
+                Report::release(closing(why.clone())),
+                Some((why, file_faults)),
+            )
+        }
     };
     // Synchronous forge and Git commands can finish the script before the
     // timer gets another turn. Check again before any fault or report.
-    // No queue: the fault goes first, so a pass that dies after it still leaves the lane
+    // When filing, the fault goes first, so a pass that dies after it still leaves the lane
     // paused, and the release after it makes the gate claimable again.
     let filed = match &stop {
         Some((why, true)) => {

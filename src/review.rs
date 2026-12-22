@@ -354,7 +354,7 @@ pub(crate) fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
     // Never take a result, directory or symlink from the reviewed tree.
     let cm = dir.join(".cm");
     fs::create_dir(&cm).map_err(|e| Error::io(&cm, e))?;
-    worktree::prepare_packet(dir, CardKind::Review, &packet)?;
+    worktree::lay_out_packet(dir, CardKind::Review, &packet)?;
 
     let id = Id::random().map_err(|e| Error::Input(format!("no randomness: {e}")))?;
     let card = format!("review:{repo}@{}", &head.as_str()[..12]);
@@ -375,10 +375,10 @@ pub(crate) fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         dir,
         &plan.command,
         plan.profile.as_deref(),
-        None,
         &trace,
         launch,
-        harness::Ends::Review,
+        harness::Ends::Review { kit: &plan.kit },
+        || Ok(()),
     )?;
     let spend = spend::record(
         spend::Whose {

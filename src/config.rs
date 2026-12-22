@@ -11,7 +11,9 @@ use crate::id::Id;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     pub(crate) epoch: Option<Id>,
-    lanes: Option<PathBuf>,
+    /// The API's address, used when `CM_API` is not set.
+    pub(crate) api: Option<String>,
+    pub(crate) lanes: Option<PathBuf>,
     settings: Option<PathBuf>,
 }
 

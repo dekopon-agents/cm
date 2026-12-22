@@ -72,6 +72,7 @@ sleep 30
             .spawn()
             .unwrap();
         let group = running_group(&mut cm, &work);
+        let before = (trial == 0).then(|| attempts(&tokens.join("state")));
         let forking = wait_for(3, || live_group(&group).len() >= 6);
         std::thread::sleep(std::time::Duration::from_millis(2 * trial));
         cm.kill().unwrap();
@@ -79,6 +80,16 @@ sleep 30
         assert_group_ended(&group);
         assert!(forking, "the harness never forked grandchildren");
         assert!(results(&api).is_empty());
+        if let Some(before) = before {
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0]["status"], "running");
+            let after = attempts(&tokens.join("state"));
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0]["attempt"], before[0]["attempt"]);
+            assert_eq!(after[0]["status"], "interrupted");
+            assert!(after[0]["ended_at"].is_null());
+            assert!(!tokens.join("state/cm/spend.jsonl").exists());
+        }
     }
 }
 

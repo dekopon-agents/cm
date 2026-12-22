@@ -2,6 +2,8 @@
 //! For Codex exec, cm can supply the result path and schema as command-line options, or,
 //! for a session that ends with its own write, the option to run outside a Git checkout.
 
+pub(crate) mod attempt;
+mod evidence;
 mod stream;
 
 use std::io::Write;
@@ -11,11 +13,11 @@ use std::time::{Duration, Instant};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
 
-use crate::api::types::{CardKind, FindingBody, RemedyWord, VerdictWord};
+use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
 use crate::error::Error;
 pub(crate) use crate::spawn::Ran;
 use crate::spawn::{HarnessOutput, Spec};
-use crate::spend::{Counts, Meter};
+use crate::spend::{Counts, Kit, Meter};
 use crate::telemetry::{Launch, Span};
 use crate::worktree::{PACKET, RESULT, SCHEMA};
 
@@ -33,18 +35,24 @@ const DRAIN: Duration = Duration::from_secs(10);
 /// are passed through without being parsed.
 const LINE: usize = 16 * 1024 * 1024;
 
+// Capture is best effort even when the diagnostic pipe has closed.
+fn diagnose(message: std::fmt::Arguments<'_>) {
+    if let Err(error) = writeln!(std::io::stderr(), "cm: {message}") {
+        tracing::warn!(%error, "writing harness attempt diagnostic");
+    }
+}
+
 pub struct Run {
+    pub attempt_id: Option<crate::Id>,
     pub status: Ran,
     pub meter: Option<Meter>,
-    /// The last `session_id` it printed, which Claude puts on every message.
+    /// Claude's `session_id` or the thread id from Codex's `thread.started`.
     pub session_id: Option<String>,
     pub(crate) last_line: Vec<u8>,
 }
 
 impl Run {
-    /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
-    /// leave the event stream incomplete. Keep the original line for the operator.
-    pub fn codex_refusal(&self) -> Option<&str> {
+    pub(crate) fn turn_failure(&self) -> Option<String> {
         #[derive(Deserialize, Serialize)]
         struct Event {
             #[serde(rename = "type")]
@@ -57,12 +65,15 @@ impl Run {
             message: String,
         }
 
-        if !matches!(self.status, Ran::Exited(status) if status.code().is_some()) {
-            return None;
-        }
         let event: Event = crate::strict::subset(&self.last_line).ok()?;
-        if event.kind != "turn.failed"
-            || !event.error.message.starts_with(
+        (event.kind == "turn.failed").then_some(event.error.message)
+    }
+
+    /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
+    /// leave the event stream incomplete. Keep the original line for the operator.
+    pub fn codex_refusal(&self) -> Option<&str> {
+        if !matches!(self.status, Ran::Exited(status) if status.code().is_some())
+            || !self.turn_failure()?.starts_with(
                 "Invalid prompt: your prompt was flagged as potentially violating our usage policy",
             )
         {
@@ -75,16 +86,36 @@ impl Run {
 /// How the command's run ends: by when, and how it is read, which decides what cm adds to a
 /// Codex exec command.
 #[derive(Clone, Copy)]
-pub(crate) enum Ends {
+pub(crate) enum Ends<'a> {
     /// A claim's worker, cut with ten minutes of its lease left (never on a person's lane):
     /// Codex writes its last message to `.cm/result.json`, held to `.cm/result.schema.json`.
-    WithResult { lease_until: Option<u64> },
+    WithResult {
+        cancel: Option<&'a Path>,
+        lease_until: Option<u64>,
+        generation: u64,
+        pins: &'a [Pin],
+        kit: Option<&'a Kit>,
+        retry_of: Option<&'a crate::Id>,
+    },
     /// A standalone review has no lease. Reserve stdout for its receipt.
-    Review,
+    Review { kit: &'a Kit },
+    /// A draft check has no lease and reserves stdout for the verdict.
+    Draft {
+        cancel: &'a Path,
+        check: &'a str,
+        pins: &'a [Pin],
+        engine: &'a EngineRow,
+    },
     /// A session that ends with a write of its own, cut ten minutes before `until`, in a
     /// folder that is no Git checkout: Codex is given no result file and skips its checkout
     /// check.
-    WithWrite { until: u64 },
+    WithWrite {
+        until: u64,
+        generation: u64,
+        pins: &'a [Pin],
+        kit: &'a Kit,
+        opened: Option<u64>,
+    },
 }
 
 /// Step 5: the command in a process group of its own in `dir`, with the packet on its standard
@@ -92,16 +123,16 @@ pub(crate) enum Ends {
 /// a person's lane) or on cancellation the group gets TERM and a grace period before KILL.
 /// On normal exit, remaining group members are killed. Returns how it ended and step 6's
 /// usage: the last line it printed with counts from Codex or Claude's JSON output
-/// before the cutoff, or before normal completion on an uncut run. Claude's session is read
+/// before the cutoff, or before normal completion on an uncut run. The session is read
 /// from the same lines.
 pub fn ran(
     dir: &Path,
     command: &[String],
     profile: Option<&Path>,
-    cancel: Option<&Path>,
     trace: &Span,
     launch: Launch<'_>,
-    ends: Ends,
+    ends: Ends<'_>,
+    authorize: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Run, Error> {
     let [program, args @ ..] = command else {
         return Err(Error::Input("no command to run".to_owned()));
@@ -120,7 +151,7 @@ pub fn ran(
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
             match ends {
-                Ends::WithResult { .. } | Ends::Review => {
+                Ends::WithResult { .. } | Ends::Draft { .. } | Ends::Review { .. } => {
                     if !options_only().any(|arg| {
                         arg.starts_with("-o")
                             || arg == "--output-last-message"
@@ -146,7 +177,16 @@ pub fn ran(
     };
     let relay = trace.harness_child(&mut command, executable, options, launch);
     let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
-    let mut child = command.current_dir(dir).supervised(program)?;
+    let attempt = attempt::begin(launch, ends, &packet);
+    let mut child = command
+        .current_dir(dir)
+        .supervised(program, authorize)
+        .inspect_err(|error| {
+            if let Some(start) = &attempt {
+                start.not_started(error);
+            }
+        })?;
+    let mut evidence = evidence::Events::default();
     if let Some(mut stdin) = child.take_stdin() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&packet);
@@ -168,10 +208,15 @@ pub fn ran(
         }
     });
     let (mut last, mut line, mut long, mut cut) = (None, Vec::new(), false, false);
-    let lease_until = match ends {
-        Ends::WithResult { lease_until } => lease_until,
-        Ends::Review => None,
-        Ends::WithWrite { until } => Some(until),
+    let (lease_until, cancel) = match ends {
+        Ends::WithResult {
+            lease_until,
+            cancel,
+            ..
+        } => (lease_until, cancel),
+        Ends::WithWrite { until, .. } => (Some(until), None),
+        Ends::Review { .. } => (None, None),
+        Ends::Draft { cancel, .. } => (None, Some(cancel)),
     };
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let mut session_id = None;
@@ -179,7 +224,10 @@ pub fn ran(
         if let Some(stream) = &mut stream {
             stream.read(line);
         }
-        if let Some(id) = session(line) {
+        if attempt.is_some() {
+            evidence.read(line);
+        }
+        if let Some(id) = session(line, ends) {
             session_id = Some(id);
         }
         usage(line)
@@ -187,7 +235,7 @@ pub fn ran(
     let waited = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => cut = true,
         HarnessOutput::Bytes(bytes) => {
-            if !matches!(ends, Ends::Review)
+            if !matches!(ends, Ends::Draft { .. } | Ends::Review { .. })
                 && let Err(cause) = pass.send(bytes.to_vec())
             {
                 eprintln!("cm work: passing on the worker's stdout: {cause}");
@@ -219,12 +267,20 @@ pub fn ran(
     if let Some(stream) = stream {
         stream.finish();
     }
+    let attempt_id = attempt.map(|start| {
+        start.finish(attempt::Status::Terminal {
+            outcome: attempt::Outcome::from(waited.as_ref().map(|(status, _)| status)),
+            evidence: Box::new(evidence.finish()),
+        });
+        start.id
+    });
     let (ran, drain_end) = waited?;
     drop(relay);
     drop(pass);
     // The writer finishes after the reader closes its channel and the last chunk is passed on.
     let _ = written.recv_timeout(drain_end.saturating_duration_since(Instant::now()));
     Ok(Run {
+        attempt_id,
         status: ran,
         meter: last,
         session_id,
@@ -279,14 +335,21 @@ fn usage(line: &[u8]) -> Option<Meter> {
 
 /// Read apart from [`usage`], since Claude names the session from its first streamed message
 /// and a stopped run may never print its counts.
-fn session(line: &[u8]) -> Option<String> {
+fn session(line: &[u8], ends: Ends<'_>) -> Option<String> {
     #[derive(Deserialize)]
     struct Line {
-        session_id: String,
+        session_id: Option<String>,
+        r#type: Option<String>,
+        thread_id: Option<String>,
     }
 
-    let line = std::str::from_utf8(line).ok()?;
-    Some(whole::<Line>(line).ok()?.session_id)
+    let line = whole::<Line>(std::str::from_utf8(line).ok()?).ok()?;
+    match line.r#type.as_deref() {
+        Some("thread.started") if matches!(ends, Ends::Draft { .. } | Ends::Review { .. }) => {
+            line.thread_id
+        }
+        _ => line.session_id,
+    }
 }
 
 /// A line that is one JSON object and nothing else.
@@ -331,6 +394,7 @@ mod tests {
         let event = json!({"type":"turn.failed","error":{"message":prefix}});
         let raw = format!("  {event}  ");
         let mut run = Run {
+            attempt_id: None,
             status: Ran::Exited(ExitStatus::from_raw(0)),
             meter: None,
             session_id: None,

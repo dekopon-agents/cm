@@ -1,6 +1,11 @@
 use super::*;
 use common::telemetry::{attribute, child_of, collector, named, sent_in, spans, untraced};
 
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    ExportTraceServiceRequest as Batch, ExportTraceServiceResponse as Ack,
+    trace_service_client::TraceServiceClient,
+};
+
 const PACKET: &str = "private packet sentinel used only on stdin";
 const TRACE_PATH: &str = "/worker-traces";
 const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
@@ -648,43 +653,17 @@ fn relay_exports_protobuf_with_the_common_runner_headers_by_default() {
     assert!(names.iter().any(|name| name == "worker.interaction"));
 }
 
-#[tokio::test]
-async fn codex_grpc_exporter_uses_the_relay_and_fresh_metadata() {
+async fn grpc_collector() -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<tonic::Request<Batch>>,
+    tokio::task::JoinHandle<()>,
+) {
     use hyper::server::conn::http2;
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    use opentelemetry_proto::tonic::collector::trace::v1::{
-        ExportTraceServiceRequest as Batch, ExportTraceServiceResponse as Ack,
-        trace_service_client::TraceServiceClient,
-    };
 
-    let rig = Rig::new();
-    let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
-    create(&rig.path("codex"));
-    fs::write(
-        rig.path("codex/config.toml"),
-        r#"
-[otel.trace_exporter.otlp-grpc]
-endpoint = "http://127.0.0.1:1"
-headers = { x-worker = "worker-header" }
-"#,
-    )
-    .unwrap();
-    // Keep the harness alive while the test sends a gRPC export on its behalf.
-    tool(
-        &rig.path("bin"),
-        "harness",
-        r#"
-cat > packet-seen
-shift 2
-while [ "$#" -ge 2 ]; do echo "$2" >> options; shift 2; done
-touch ready
-i=0; while [ ! -f finish ] && [ "$i" -lt 600 ]; do sleep .05; i=$((i+1)); done
-echo '{"ask":"finished"}' > .cm/result.json
-"#,
-    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
@@ -711,6 +690,37 @@ echo '{"ask":"finished"}' > .cm/result.json
             });
         }
     });
+    (addr, rx, server)
+}
+
+#[tokio::test]
+async fn codex_grpc_exporter_uses_the_relay_and_fresh_metadata() {
+    let rig = Rig::new();
+    let api = rig.basic(vec![lane("build", &["work"], 1, 0)]).serve();
+    create(&rig.path("codex"));
+    fs::write(
+        rig.path("codex/config.toml"),
+        r#"
+[otel.trace_exporter.otlp-grpc]
+endpoint = "http://127.0.0.1:1"
+headers = { x-worker = "worker-header" }
+"#,
+    )
+    .unwrap();
+    // Keep the harness alive while the test sends a gRPC export on its behalf.
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+cat > packet-seen
+shift 2
+while [ "$#" -ge 2 ]; do echo "$2" >> options; shift 2; done
+touch ready
+i=0; while [ ! -f finish ] && [ "$i" -lt 600 ]; do sleep .05; i=$((i+1)); done
+echo '{"ask":"finished"}' > .cm/result.json
+"#,
+    );
+    let (addr, mut rx, server) = grpc_collector().await;
     let mut command = rig.cmd(&api);
     command
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{addr}"))
@@ -2035,4 +2045,256 @@ esac
         child_of(report, workers.last().unwrap());
         assert_eq!(attribute(report, "cm.outcome")["stringValue"], "sent");
     }
+}
+
+/// One review lane whose worker asks, with `extra` appended to the settings.
+fn settings_rig(extra: &str) -> (Rig, StandIn) {
+    let rig = Rig::new();
+    rig.configure(&[("review", "claude-print", "model-b", "low")]);
+    create(&rig.path("home/.claude-blue"));
+    rig.settings(
+        &[
+            default_harnesses(),
+            rig.lane_settings("review", r#"profile = "blue""#),
+            extra.to_owned(),
+        ]
+        .concat(),
+    );
+    fixture(&rig);
+    let api = rig.basic(vec![lane("review", &["work-1"], 1, 0)]);
+    let api = StandIn::start(move |req, _| {
+        if req.path.ends_with("/claims") {
+            let mut claim = claimed(req, &api.base);
+            claim["packet"] = json!(PACKET);
+            (200, claim.to_string())
+        } else {
+            api.answer(req)
+        }
+    });
+    (rig, api)
+}
+
+fn headers_file(rig: &Rig, text: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    // The harness fails if a value of its environment or argv holds `runner-only-`, so
+    // neither the path nor the header reaches it.
+    let path = rig.path("runner-only-headers");
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn loop_exports_to_its_settings_endpoint_with_the_headers_file_and_no_otel_variables() {
+    let otlp = collector();
+    let (rig, api) = settings_rig(&format!(
+        "\n[telemetry]\ntraces_endpoint = \"{}{TRACE_PATH}\"\nheaders_file = \"runner-only-headers\"\n",
+        otlp.url
+    ));
+    headers_file(&rig, "x-otel-test=runner-only-from-file\n", 0o600);
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    let bodies = until(|| {
+        let bodies: Vec<String> = otlp
+            .requests()
+            .iter()
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .collect();
+        let sent = |name| bodies.iter().any(|body| body.contains(name));
+        (sent("cm.claim") && sent("cm.worker") && sent("worker.interaction")).then_some(bodies)
+    });
+    assert!(bodies.iter().all(|body| !body.contains(PACKET)));
+    for request in otlp.requests() {
+        assert_eq!(request.path, TRACE_PATH);
+        assert_eq!(request.header("x-otel-test"), Some("runner-only-from-file"));
+        assert_eq!(
+            request.header("content-type"),
+            Some("application/x-protobuf")
+        );
+        assert_scrubbed(&request);
+    }
+    assert!(requests(&api, "/claims")[0].header("traceparent").is_some());
+    let launch = requests(&api, "/review/claims")[0].json()["launch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let env = json_file(&worker_tree(&rig, "review", &launch), "trace-env.json");
+    assert_eq!(env["OTEL_TRACES_EXPORTER"], "otlp");
+    assert_eq!(env["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
+    assert_eq!(env["OTEL_LOG_USER_PROMPTS"], "0");
+}
+
+#[test]
+fn loop_without_otel_variables_or_telemetry_settings_sends_no_trace() {
+    let (rig, api) = settings_rig("");
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    for request in api.requests() {
+        untraced(&request);
+    }
+    let launch = requests(&api, "/review/claims")[0].json()["launch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let env = json_file(&worker_tree(&rig, "review", &launch), "trace-env.json");
+    assert_eq!(env, json!({}), "the harness's environment stays as it was");
+}
+
+#[test]
+fn a_headers_file_too_open_or_with_a_bad_line_stops_the_loop_before_any_call() {
+    let (rig, api) = settings_rig(
+        "\n[telemetry]\ntraces_endpoint = \"http://127.0.0.1:1/v1/traces\"\nheaders_file = \"runner-only-headers\"\n",
+    );
+    headers_file(&rig, "Authorization=Basic secret-one\nsecret-two\n", 0o644);
+    let out = rig.run(&api, "60").output();
+    let (_, log) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    let refusal = log
+        .split_once("cm: settings: settings.toml: [telemetry] headers_file /")
+        .unwrap_or_else(|| panic!("{log}"))
+        .1;
+    assert!(
+        refusal.starts_with(&format!(
+            "{}: mode 0644 is wider than 0600, line 2: not Name=value\n",
+            rig.path("runner-only-headers")
+                .canonicalize()
+                .unwrap()
+                .display()
+                .to_string()
+                .trim_start_matches('/')
+        )),
+        "{log}"
+    );
+    assert!(!log.contains("secret"), "{log}");
+    assert!(
+        log.lines().next().unwrap().contains("cm run: start, cm "),
+        "{log}"
+    );
+    assert!(api.requests().is_empty());
+}
+
+const HEADER_VARIABLES: [&str; 2] = [
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+];
+
+fn run_with_separate_logs(endpoint: &str, protocol: &str, variable: &str) {
+    let logs = collector();
+    let (rig, api) = settings_rig(&format!(
+        "\n[telemetry]\ntraces_endpoint = {endpoint:?}\nheaders_file = \"runner-only-headers\"\n"
+    ));
+    headers_file(&rig, "Authorization=runner-only-file\n", 0o600);
+    let mut command = rig.cmd(&api);
+    command
+        .env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", &logs.url)
+        .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", protocol)
+        .env(variable, "authorization=runner-only-env,x-env-only=other");
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    assert!(logs.requests().is_empty());
+}
+
+#[test]
+fn settings_http_traces_ignore_environment_headers() {
+    for (protocol, content_type) in [
+        ("http/protobuf", "application/x-protobuf"),
+        ("http/json", "application/json"),
+    ] {
+        for variable in HEADER_VARIABLES {
+            let traces = collector();
+            run_with_separate_logs(&format!("{}{TRACE_PATH}", traces.url), protocol, variable);
+            let sent = until(|| {
+                let sent = traces.requests();
+                let includes = |name: &str| {
+                    sent.iter()
+                        .any(|r| String::from_utf8_lossy(&r.body).contains(name))
+                };
+                (includes("cm.worker") && includes("worker.interaction")).then_some(sent)
+            });
+            for request in sent {
+                assert_eq!(request.path, TRACE_PATH);
+                assert_eq!(request.header("content-type"), Some(content_type));
+                assert_eq!(
+                    request.header("authorization"),
+                    Some("runner-only-file"),
+                    "{protocol} {variable}"
+                );
+                assert_eq!(request.header("x-env-only"), None, "{protocol} {variable}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn settings_grpc_traces_ignore_environment_headers() {
+    for variable in HEADER_VARIABLES {
+        let (addr, mut rx, server) = grpc_collector().await;
+        tokio::task::spawn_blocking(move || {
+            run_with_separate_logs(&format!("http://{addr}"), "grpc", variable);
+        })
+        .await
+        .unwrap();
+        let mut names = BTreeSet::new();
+        while !names.contains("cm.worker") || !names.contains("worker.interaction") {
+            let request = tokio::time::timeout(WAIT, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                request.metadata().get("authorization").unwrap(),
+                "runner-only-file",
+                "{variable}"
+            );
+            assert!(request.metadata().get("x-env-only").is_none(), "{variable}");
+            for group in request.into_inner().resource_spans {
+                for scope in group.scope_spans {
+                    names.extend(scope.spans.into_iter().map(|span| span.name));
+                }
+            }
+        }
+        server.abort();
+    }
+}
+
+#[test]
+fn invalid_settings_endpoint_still_disables_harness_logging() {
+    let (rig, api) = settings_rig("\n[telemetry]\ntraces_endpoint = \"invalid\"\n");
+    let runner = rig.run(&api, "60");
+    let launch = calls(&api, "/claims", 1)[0].json()["launch"].clone();
+    calls(&api, "/asks", 1);
+    let (_, log) = text(&runner.stop());
+    assert!(log.contains("OTLP traces disabled"), "{log}");
+    let tree = worker_tree(&rig, "review", launch.as_str().unwrap());
+    let env = json_file(&tree, "trace-env.json");
+    assert_eq!(env["OTEL_LOG_USER_PROMPTS"], "0");
+    assert_eq!(env["OTEL_LOGS_EXPORTER"], "none");
+    assert_eq!(env["OTEL_TRACES_EXPORTER"], "none");
+}
+
+#[test]
+fn an_environment_endpoint_uses_only_environment_headers() {
+    let configured = collector();
+    let override_collector = collector();
+    let (rig, api) = settings_rig(&format!(
+        "\n[telemetry]\ntraces_endpoint = \"{}{TRACE_PATH}\"\nheaders_file = \"runner-only-headers\"\n",
+        configured.url
+    ));
+    headers_file(&rig, "x-file-only=runner-only-file\n", 0o600);
+    let mut command = rig.cmd(&api);
+    with_collector(&mut command, &override_collector);
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/asks", 1);
+    runner.stop();
+    until(|| {
+        let sent = spans(&override_collector, TRACE_PATH, PACKET);
+        let includes = |name: &str| sent.iter().any(|span| span["name"] == name);
+        (includes("cm.worker") && includes("worker.interaction")).then_some(())
+    });
+    for request in override_collector.requests() {
+        assert_eq!(request.header("x-otel-test"), Some("fixture"));
+        assert_eq!(request.header("x-file-only"), None);
+    }
+    assert!(configured.requests().is_empty());
 }
