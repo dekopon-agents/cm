@@ -111,6 +111,9 @@ enum Command {
     /// Cards.
     #[command(subcommand)]
     Card(CardCommand),
+    /// Cards parked outside an epoch.
+    #[command(subcommand)]
+    Limbo(LimboCommand),
     /// Claim a card on a lane (work token).
     Claim(work::ClaimArgs),
     /// Answer a named card on owner (read and owner work tokens).
@@ -396,7 +399,19 @@ enum IdeaCommand {
 }
 
 #[derive(Subcommand)]
+enum LimboCommand {
+    /// Show arrivals in order, including cards that have since moved on (read).
+    List,
+}
+
+#[derive(Subcommand)]
 enum CardCommand {
+    /// Move connected planned work cards together (read and plan, or admin after submission).
+    ///
+    /// Run on main in the card files' checkout. To enter an epoch, cm rewrites the pinned
+    /// files under CM_CARDS_DIR (default: cards/ if present, else here), commits them
+    /// together and pushes to main. To park cards in limbo, cm writes no files.
+    Move(plan::Move),
     /// Check a promise declaration against the exact draft bytes offline and print it as JSON.
     Promises {
         /// The local card draft.
@@ -734,6 +749,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Epoch(EpochCommand::Apply { file }) => plan::apply(&ctx, &file).await,
         Command::Epoch(EpochCommand::Close) => plan::close(&ctx).await,
         Command::Epoch(EpochCommand::Prune) => plan::prune(&ctx).await,
+        Command::Limbo(LimboCommand::List) => plan::limbo(&ctx).await,
+        Command::Card(CardCommand::Move(args)) => args.run(&ctx).await,
         Command::Idea(IdeaCommand::Register { idea, file, at }) => {
             plan::register_idea(&ctx, stem(&file, idea)?, &file, &at).await
         }

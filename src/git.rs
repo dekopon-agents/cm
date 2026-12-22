@@ -675,9 +675,15 @@ pub fn locate(file: &Path) -> Result<(PathBuf, String), Error> {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         Some(_) | None => PathBuf::from("."),
     };
-    let root = PathBuf::from(git(&parent, &["rev-parse", "--show-toplevel"])?);
-    let prefix = git(&parent, &["rev-parse", "--show-prefix"])?;
+    let (root, prefix) = folder(&parent)?;
     Ok((root, format!("{prefix}{name}")))
+}
+
+/// A checkout's root and the Git path prefix for files in this folder.
+pub(crate) fn folder(dir: &Path) -> Result<(PathBuf, String), Error> {
+    let root = PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?);
+    let prefix = git(dir, &["rev-parse", "--show-prefix"])?;
+    Ok((root, prefix))
 }
 
 /// The SHA-256 of `bytes`, in lowercase hex.
@@ -718,7 +724,7 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
     Ok(file_body(path.to_owned(), commit, text))
 }
 
-fn file_body(path: String, commit: &Oid, text: String) -> FileBody {
+pub(crate) fn file_body(path: String, commit: &Oid, text: String) -> FileBody {
     FileBody {
         commit: commit.to_string(),
         hash: sha256(text.as_bytes()),
@@ -906,19 +912,14 @@ fn land(
             };
         }
         if checkout == Checkout::Follows {
-            let local = head(root)?;
-            if !ancestor(root, &local, &tip)? {
-                return Err(Error::Input(format!(
-                    "this checkout's main {local} holds commits origin's main {tip} lacks: push or drop them, then register"
-                )));
-            }
+            can_follow(root, &tip)?;
             if retry {
                 fast_forward(root, &tip)?;
             }
         }
         let blob = blob(root, bytes)?;
         let entry = format!("{mode},{blob},{path}");
-        let commit = one_file(root, &tip, path, &entry, body)?;
+        let commit = commit_files(root, &tip, &format!("Add {path}"), &[&entry], body)?;
         match push_main(root, &commit) {
             Ok(Pushed::Landed) => {
                 if checkout == Checkout::Follows {
@@ -937,6 +938,94 @@ fn land(
     Err(Error::Input(format!(
         "origin's main moved during both pushes of {path}: nothing was registered; run it again"
     )))
+}
+
+fn can_follow(root: &Path, tip: &Oid) -> Result<(), Error> {
+    let local = head(root)?;
+    if !ancestor(root, &local, tip)? {
+        return Err(Error::Input(format!(
+            "this checkout's main {local} holds commits origin's main {tip} lacks: push or drop them, then register"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) struct MovedFile {
+    pub path: String,
+    pub text: String,
+    pub from: String,
+}
+
+/// A move may have pushed its files before the API refused a stale source pin.
+/// Only replace a file last written by the same move, and never a local edit.
+pub(crate) fn publish_move(root: &Path, mut tip: Oid, files: &[MovedFile]) -> Result<Oid, Error> {
+    let marks: Vec<_> = files
+        .iter()
+        .map(|f| format!("Move {} to {}", f.from, f.path))
+        .collect();
+    for retry in [false, true] {
+        if retry {
+            tip = main_tip(root)?;
+        }
+        on_main(root)?;
+        can_follow(root, &tip)?;
+        let mut conflicts = Vec::new();
+        for (file, mark) in files.iter().zip(&marks) {
+            let path = &file.path;
+            if !literal(
+                root,
+                &["status", "--porcelain", "--ignored", "-uall", "--", path],
+            )?
+            .is_empty()
+            {
+                conflicts.push(format!("{path} has local changes"));
+            }
+            if !literal(root, &["ls-tree", "--full-tree", tip.as_str(), "--", path])?.is_empty() {
+                let changed = last_change(root, &tip, path)?;
+                let message = git(root, &["show", "-s", "--format=%B", changed.as_str()])?;
+                if !message.starts_with("Move planned cards\n\n")
+                    || !message.lines().any(|line| line == mark)
+                {
+                    conflicts.push(format!("origin's main already holds {path} at {changed}"));
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            return Err(Error::Input(conflicts.join("\n")));
+        }
+        let mut entries = Vec::new();
+        for file in files {
+            let blob = blob(root, file.text.as_bytes())?;
+            entries.push(format!("100644,{blob},{}", file.path));
+        }
+        let entries: Vec<_> = entries.iter().map(String::as_str).collect();
+        let commit = commit_files(
+            root,
+            &tip,
+            "Move planned cards",
+            &entries,
+            Some(&marks.join("\n")),
+        )?;
+        match push_main(root, &commit) {
+            Ok(Pushed::Landed) => {
+                if let Err(error) = fast_forward(root, &commit) {
+                    eprintln!(
+                        "cm: origin's main holds {commit}, but this checkout's main did not follow it: {error}"
+                    );
+                }
+                return Ok(commit);
+            }
+            Ok(Pushed::Moved) => {}
+            Err(error) => {
+                return Err(Error::Input(format!(
+                    "{error}\nthe push of {commit} may have landed. No move was sent"
+                )));
+            }
+        }
+    }
+    Err(Error::Input(
+        "origin's main moved during both pushes. No move was sent".into(),
+    ))
 }
 
 /// The checkout's `main` fast-forwards to `to`. A file Git ignores is not in Git, so it is
@@ -981,13 +1070,13 @@ fn on_main(root: &Path) -> Result<(), Error> {
     }
 }
 
-/// A commit on `tip` that adds `entry` (`<mode>,<blob>,<path>`) and changes nothing else,
+/// A commit on `tip` that sets `entries` (`<mode>,<blob>,<path>`) and changes nothing else,
 /// built in an index of its own, so neither the checkout's index nor its `main` moves.
-fn one_file(
+fn commit_files(
     root: &Path,
     tip: &Oid,
-    path: &str,
-    entry: &str,
+    subject: &str,
+    entries: &[&str],
     body: Option<&str>,
 ) -> Result<Oid, Error> {
     let scratch = tempfile::Builder::new()
@@ -1003,10 +1092,11 @@ fn one_file(
         checked_text(root, args, out)
     };
     indexed(&["read-tree", tip.as_str()])?;
-    indexed(&["update-index", "--add", "--cacheinfo", entry])?;
+    for entry in entries {
+        indexed(&["update-index", "--add", "--cacheinfo", entry])?;
+    }
     let tree = indexed(&["write-tree"])?;
-    let subject = format!("Add {path}");
-    let mut args = vec!["commit-tree", &tree, "-p", tip.as_str(), "-m", &subject];
+    let mut args = vec!["commit-tree", &tree, "-p", tip.as_str(), "-m", subject];
     if let Some(body) = body {
         args.extend(["-m", body]);
     }

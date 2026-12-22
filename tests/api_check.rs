@@ -47,8 +47,21 @@ fn refused(live: Value) -> String {
 }
 
 #[test]
-fn the_same_document_is_accepted() {
-    accepted(document());
+fn the_vendored_document_with_moves_and_limbo_is_accepted() {
+    let live = document();
+    assert_eq!(
+        live["paths"]["/v1/moves"]["post"]["operationId"],
+        "move_cards"
+    );
+    assert_eq!(
+        live["paths"]["/v1/limbo"]["get"]["operationId"],
+        "get_limbo"
+    );
+    let codes = &live["components"]["schemas"]["Problem_Plain"]["properties"]["code"]["enum"];
+    for code in ["move_open", "move_split", "move_stale"] {
+        assert!(codes.as_array().unwrap().contains(&json!(code)));
+    }
+    accepted(live);
 }
 
 #[test]
