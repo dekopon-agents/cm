@@ -251,10 +251,25 @@ fn a_yield_starts_one_session_with_its_own_adjudicate_token_and_the_skill_as_rea
 
     let prompt = read(&folder, "prompt-seen");
     assert!(prompt.contains(SKILL), "{prompt}");
-    assert!(
-        prompt.contains(&format!("cm escalate --card {YIELD}")),
-        "{prompt}"
-    );
+    let why = "--why-file <file> --packet-sha256 <sha256>";
+    for command in [
+        format!("cm decide --card {YIELD} <drop|resume> {why}"),
+        format!("cm decide --card {YIELD} replace --file <path> --at <commit> --on <lane> {why}"),
+        format!("cm escalate --card {YIELD} {why}"),
+    ] {
+        assert!(prompt.contains(&command), "{prompt}");
+    }
+    for instruction in [
+        "when `cm moves` lists replace",
+        "may first commit and push the new card's file and its why to main in the repository that holds the cards",
+        "does not count as your one write on the yield",
+        "A refused replace wrote nothing on the yield",
+        "If the new file was refused, correct it, push it and run replace again with the new commit",
+        "If the line is stopped or replace is not listed, escalate the yield",
+    ] {
+        assert!(prompt.contains(instruction), "{prompt}");
+    }
+    assert!(!prompt.contains("Make no other write"), "{prompt}");
     assert!(
         prompt.contains("Round two said fix: no test covers the empty lane."),
         "{prompt}"

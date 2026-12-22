@@ -647,6 +647,53 @@ fn a_line_refused_twice_registers_nothing_and_files_one_owner_card() {
 }
 
 #[test]
+fn replace_leaves_filing_to_writers_and_prints_the_answer_that_restarts_the_count() {
+    let rig = Rig::new();
+    twice_refused(&rig);
+    let at = rig.origin_main();
+    let file = rig.work.join("cards/demo/y.md");
+    let why = rig.dir.path().join("why.toml");
+    std::fs::write(&why, "move = 'drop'").unwrap();
+    let replace = || {
+        rig.run(
+            &rig.tokens,
+            &[
+                "--epoch",
+                "demo",
+                "decide",
+                "--card",
+                "x-2~bug~1",
+                "replace",
+                "--file",
+                file.to_str().unwrap(),
+                "--at",
+                &at,
+                "--on",
+                "lane-a",
+                "--why-file",
+                why.to_str().unwrap(),
+                "--packet-sha256",
+                "stale",
+            ],
+        )
+    };
+    // Even with the plan token available, replace leaves both the API and main alone.
+    let stopped = refused(&replace());
+    assert!(stopped.contains("cm escalate"), "{stopped}");
+    assert!(rig.api.writes().is_empty());
+    assert_eq!(rig.origin_main(), at);
+
+    refused(&rig.create("x-3"));
+    rig.with(|w| w.answer("demo", "x-stopped", "try again"));
+    let (_, err) = text(&replace());
+    assert!(
+        err.contains("The owner answered x-stopped, the stop card of this line: try again"),
+        "{err}"
+    );
+    assert!(err.contains("but the command takes replace"), "{err}");
+}
+
+#[test]
 fn a_card_note_on_an_answered_stop_does_not_restart_the_count() {
     let rig = Rig::with_files(&[("cards/demo/x-5.md", FILE)]);
     twice_refused(&rig);
