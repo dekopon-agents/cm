@@ -1,4 +1,4 @@
-//! Standalone weekly usage checks with only a local gauge and a temporary home.
+//! Standalone usage checks with only a local gauge and a temporary home.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -217,5 +217,59 @@ fn bad_accounts_and_invalid_settings_fail_before_the_read() {
         "refused Claude profile",
     ] {
         assert!(error.contains(problem), "{error}");
+    }
+}
+
+#[test]
+fn five_hour_usage_holds_with_defaults_push_through_and_reserve() {
+    for (settings, script, detail) in common::five_hour_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = gauge(dir.path(), "codex");
+        tool(
+            dir.path(),
+            "codexbar",
+            &format!("echo read >> calls\n{script}"),
+        );
+        if let Some(settings) = settings {
+            fs::write(dir.path().join("cm/settings.toml"), settings).unwrap();
+            cmd.args(SETTINGS);
+        }
+        let line = check(&mut cmd, false, 1);
+        assert!(line.contains(&detail), "{line}");
+    }
+}
+
+#[test]
+fn reserve_names_are_checked_without_a_lane_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = gauge(dir.path(), "codex");
+    fs::write(
+        dir.path().join("cm/settings.toml"),
+        "[reserve]\nother = {weekly = 5}",
+    )
+    .unwrap();
+    let line = check(cmd.args(SETTINGS), false, 0);
+    assert!(
+        line.contains("other") && line.contains("expected codex"),
+        "{line}"
+    );
+}
+
+#[test]
+fn settings_help_explains_both_reserves() {
+    for args in [&["usage"][..], &["work"], &["run"], &["card", "check"]] {
+        let out = cm_command().args(args).arg("--help").output().unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        let help = text(&out).0;
+        for word in [
+            "--settings",
+            "[reserve]",
+            "five_hour",
+            "5-hour",
+            "weekly",
+            "push_through",
+        ] {
+            assert!(help.contains(word), "{word}: {help}");
+        }
     }
 }

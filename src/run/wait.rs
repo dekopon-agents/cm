@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 
-use super::gauge::{Account, Standing};
+use super::gauge::{Account, Held, Standing, Window};
 use super::stamp;
 use crate::api::types;
 use crate::id::same;
@@ -12,7 +12,7 @@ use crate::id::same;
 #[derive(PartialEq, Eq)]
 enum Reason {
     Ceiling(NonZeroUsize, u64),
-    Weekly(String),
+    Gauge(String, Window),
     Fault,
     MissingShip,
 }
@@ -159,7 +159,7 @@ impl Notices {
         let key = lane.to_ascii_lowercase();
         if self.lanes.get(&key) != Some(&reason) {
             let account = match &reason {
-                Reason::Weekly(account) => Some(account.as_str()),
+                Reason::Gauge(account, _) => Some(account.as_str()),
                 _ => None,
             };
             tracing::info!(lane, account, "cm run: {lane} held ({})", one_line(detail));
@@ -169,12 +169,27 @@ impl Notices {
 
     /// What holds the adjudication duty this pass, said once until it changes; none clears it.
     pub(super) fn adjudication(&mut self, hold: Option<String>) {
-        if let Some(detail) = &hold
-            && self.adjudication.as_ref() != Some(detail)
-        {
-            tracing::info!("cm run: adjudicate held ({})", one_line(detail));
+        match hold {
+            None => self.adjudication = None,
+            Some(detail) => self.say_adjudication(detail, ""),
         }
-        self.adjudication = hold;
+    }
+
+    pub(super) fn adjudication_gauge(&mut self, account: Account<'_>, held: &Held) {
+        self.say_adjudication(
+            format!("{account} {} gauge", held.window),
+            format_args!(": {}", held.detail),
+        );
+    }
+
+    fn say_adjudication(&mut self, reason: String, detail: impl Display) {
+        if self.adjudication.as_ref() != Some(&reason) {
+            tracing::info!(
+                "cm run: adjudicate held ({})",
+                one_line(format_args!("{reason}{detail}"))
+            );
+            self.adjudication = Some(reason);
+        }
     }
 
     pub(super) fn missing_ship(&mut self, lane: &str) {
@@ -189,11 +204,11 @@ impl Notices {
         self.say(lane, Reason::Fault, format_args!("fault: {error}"));
     }
 
-    pub(super) fn weekly(&mut self, lane: &str, account: impl Display, detail: &str) {
+    pub(super) fn gauge_hold(&mut self, lane: &str, account: Account<'_>, held: &Held) {
         self.say(
             lane,
-            Reason::Weekly(account.to_string()),
-            format_args!("{account} weekly gauge: {detail}"),
+            Reason::Gauge(account.to_string(), held.window),
+            format_args!("{account} {held}"),
         );
     }
 

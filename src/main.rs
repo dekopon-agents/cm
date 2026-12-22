@@ -164,12 +164,15 @@ enum Command {
     /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
-    /// Check whether an account may start work under its weekly limit (no token or API).
+    /// Check the 5-hour and weekly limits for an account (no token or API).
+    /// Only reported windows apply. Each ceiling is 100% minus the [reserve] percentage.
+    /// Defaults keep 0% for 5 hours and 5% for Codex or 10% for Claude weekly.
     /// Exit non-zero if held or if both attempts to read codexbar fail with no gauge_override.
     Usage {
         /// codex or claude:<profile>.
         account: String,
-        /// Honor push_through and gauge_override entries from this runner settings file.
+        /// Read [reserve] (five_hour and weekly), weekly-only push_through and
+        /// gauge_override for unread gauges from this runner settings file.
         #[arg(long, value_name = "FILE")]
         settings: Option<PathBuf>,
     },
@@ -215,7 +218,7 @@ Example settings.toml prices in USD per million tokens
     /// Write the daily copy of the store (run token).
     Copy,
     /// Run the starts, faults, stalls and daily copy duties (run and read tokens).
-    /// With --loop, renew tokens, check weekly usage for model workers and start ships
+    /// With --loop, renew tokens, check 5-hour and weekly usage for model workers and start ships
     /// configured in [lanes.ship]. With --once, print the start counts and exit non-zero
     /// if a duty failed. Adding --worktree to --once runs the ship script inline, which
     /// can wait two hours. Run that pass in the background or allow enough time for it
@@ -430,7 +433,7 @@ enum CardCommand {
     /// and sends the verdict with usage and session. It prints the verdict, each finding
     /// and the line's refusals and limit.
     ///
-    /// The runner's weekly gauge, push_through and gauge_override apply. For Claude, cm
+    /// The runner's 5-hour and weekly gauges, [reserve], push_through and gauge_override apply. For Claude, cm
     /// looks up the destination's preflight in the configured lane table and uses that
     /// judge's profile in settings. Without a lane table it uses [lanes.preflight].profile.
     ///
