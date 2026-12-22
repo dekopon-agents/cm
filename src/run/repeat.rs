@@ -126,19 +126,18 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         let began = Instant::now();
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
-        // Refuse ambiguous settings or upgrades before any work at boot. A bad
+        // Refuse invalid release settings or old state before any work at boot. A bad
         // edit after startup must not stop token renewal or unrelated workers.
         let mut runner =
             read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")));
-        let releases = if matches!(scope, Scope::Standing) {
-            match runner
-                .as_mut()
-                .ok()
-                .and_then(|runner| runner.release.take())
-                .map(|table| release::prepare(epoch, table))
-                .transpose()
-            {
-                Ok(prepared) => prepared,
+        let release_table = runner
+            .as_mut()
+            .ok()
+            .and_then(|runner| runner.release.take());
+        let releases = if matches!(scope, Scope::Standing) && (starting || release_table.is_some())
+        {
+            match release::prepare(&dir, release_table) {
+                Ok(prepared) => Some(prepared),
                 Err(PrepareError::Invalid(error)) if starting => return Err(error),
                 Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) => {
                     tracing::info!("cm run: release: {error}, trying again next pass");

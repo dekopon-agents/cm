@@ -701,23 +701,6 @@ struct Ended {
     untold: Option<String>,
 }
 
-/// An old deploy can still owe an owner card when the settings are upgraded.
-pub(super) fn rename_cards(old: &mut Kept, name: &str) -> Result<(), Error> {
-    for pending in &mut old.cards {
-        let id = pending
-            .card
-            .as_str()
-            .replacen("deploy-of-", &format!("deploy-{name}."), 1);
-        for ended in &mut old.ended {
-            if let Some(line) = &mut ended.untold {
-                *line = line.replace(pending.card.as_str(), &id);
-            }
-        }
-        pending.card = id.parse().map_err(Error::Input)?;
-    }
-    Ok(())
-}
-
 struct Store<'a> {
     file: &'a mut super::state::File<Kept>,
     name: &'a str,

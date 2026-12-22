@@ -493,12 +493,10 @@ startup. Different repositories may reuse these values.
 Before upgrading, move the old `[release]` table to `[release.<name>]` and its deploy
 to `[release.<name>.deploy]`. The bare form is refused. For Dekopon use the release
 and ship entries above and set `store_schema` explicitly as below. Keep names stable.
-On the first pass, `release.json` assigns old state to the one release naming its
-repository and `deploy.json` assigns old state to the one release with a deploy table.
-A disabled deploy table still counts because the old file has no repository identifier.
-If either choice is ambiguous, the loop names the file and stops before changing
-either file. Start with just the original release to migrate it before adding another.
-Both files keep entries by release name, including ones removed from the settings.
+`release.json` and `deploy.json` keep entries by release name, including ones removed
+from the settings. At startup the standing loop checks both files even when no release
+is configured. If either uses the old single-release format, the loop names the file
+and stops without changing either file.
 
 After startup, a bad release table or an unreadable journal needed for a cut pauses
 release work. The loop logs the error, keeps renewing tokens and retries on the next

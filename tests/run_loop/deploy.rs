@@ -1668,107 +1668,41 @@ fn same_tag_schema_moves_file_separate_owner_cards() {
     }
 }
 
-#[test]
-fn legacy_journals_resume_the_pending_publish_and_open_deploy() {
+fn refuses_single_release_file(file: &str, old: Value) {
     let rig = Rig::new();
-    let (forge, _, merge) = ready(&rig);
-    let (api, _) = serve_deploy(&rig, live(&merge));
-    passes(&rig, &api, 1);
-    let mut release = kept(&rig);
-    release["pending"] = json!({"write":{"dispatch":"publish"}, "version":"0.124.0","source":sha(25),"at":unix_now()});
-    release["flight"] = json!({"version":"0.124.0","source":sha(25),"chart":"1.4.2","sent":{"commit":sha(31),"preview":803}});
-    write_journal(&rig, "release", &release);
-    let mut deploy = journal(&rig, "deploy")["dekopon"].take();
-    let old = "deploy-of-v0.121.0-stays-up-across-a-schema-move";
-    deploy["cards"] = json!([{"card":old,"text":"waiting for owner_cards"}]);
-    deploy["ended"] = json!([{"tag":"v0.121.0","untold":format!("owner card {old}.")}]);
-    write_journal(&rig, "deploy", &deploy);
-    let log = passes(&rig, &api, 4);
-    has_line(&log, "made the publish dispatch of 0.124.0");
-    assert_eq!(kept(&rig)["flight"]["sent"]["preview"], 803);
-    assert_eq!(kept(&rig)["pending"], release["pending"]);
-    assert_eq!(
-        writes(&rig),
-        [dispatch("open", &sha(40)), dispatch("merge", &sha(41))]
-    );
-    assert_eq!(
-        journal(&rig, "deploy")["dekopon"]["ended"][1]["tag"],
-        "v0.123.0"
-    );
-    let renamed = "deploy-dekopon.v0.121.0-stays-up-across-a-schema-move";
-    assert_eq!(
-        journal(&rig, "deploy")["dekopon"]["cards"][0]["card"],
-        renamed
-    );
-    assert!(told(&api).contains(&format!("owner card {renamed}.")));
-
-    // The publish is now visible. Resume the bound preview without dispatching again.
-    let source = sha(25);
-    forge.runs(&[
-        run(
-            803,
-            &format!("0.124.0 preview {source}"),
-            Some("success"),
-            1,
-        ),
-        run(804, &format!("0.124.0 publish {source}"), None, 1),
-    ]);
-    fs::write(
-        forge.0.join("preview-803.json"),
-        json!({
-            "version":"0.124.0", "source":source, "chart_version":"1.4.2", "commit":sha(31)
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let log = passes(&rig, &api, 1);
-    has_line(&log, "waiting for the publish run 804 of 0.124.0");
-    assert_eq!(kept(&rig)["pending"], Value::Null);
-    assert_eq!(writes(&rig).len(), 2);
+    Forge::new(&rig);
+    let (api, _) = serve_deploy(&rig, live(&sha(42)));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let (no_deploy, _) = settings.split_once("[release.dekopon.deploy]").unwrap();
+    let (no_release, _) = settings.split_once("[release.dekopon]").unwrap();
+    fs::create_dir_all(rig.path("state/cm/demo")).unwrap();
+    let path = rig.path(&format!("state/cm/demo/{file}"));
+    let bytes = serde_json::to_vec_pretty(&old).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    for tables in [settings.as_str(), no_deploy, no_release] {
+        rig.settings(tables);
+        let why = boot_error(&rig, &api);
+        assert!(
+            why.contains(file) && why.contains("single-release"),
+            "{why}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!rig.path("home/gh-calls").exists());
+    }
 }
 
 #[test]
-fn ambiguous_legacy_ownership_refuses_boot_before_either_file_changes() {
-    let rig = Rig::new();
-    let (_, _, merge) = ready(&rig);
-    let (api, _) = serve_deploy(&rig, live(&merge));
-    passes(&rig, &api, 1);
-    let before = writes(&rig);
-    let releases = kept(&rig);
-    let deploys = journal(&rig, "deploy")["dekopon"].take();
-    write_journal(&rig, "release", &releases);
-    write_journal(&rig, "deploy", &deploys);
-    let two = another_deploy(&rig);
-    let (one, second) = two.split_once("[release.other]").unwrap();
-    let same = second
-        .replace(OTHER, REPO)
-        .replace(
-            "workflow = \"release.yml\"",
-            "workflow = \"ci.yml\"\nfloor = \"ci-floor\"",
-        )
-        .replace("tag_prefix = \"v\"", "tag_prefix = \"other-\"")
-        .replace("chart_tag_prefix = \"chart-\"", "");
-    let no_deploy = same.split_once("[release.other.deploy]").unwrap().0;
-    for (settings, file) in [
-        (format!("{one}[release.other]{no_deploy}"), "release.json"),
-        (
-            two.replacen("enabled = true", "enabled = false", 1),
-            "deploy.json",
-        ),
-        (two, "deploy.json"),
-    ] {
-        rig.settings(&settings);
-        let why = boot_error(&rig, &api);
-        assert!(
-            why.contains(file) && why.contains("dekopon") && why.contains("other"),
-            "{why}"
-        );
-        for (name, value) in [("release", &releases), ("deploy", &deploys)] {
-            assert_eq!(
-                fs::read_to_string(rig.path(&format!("state/cm/demo/{name}.json"))).unwrap(),
-                value.to_string()
-            );
-        }
-        assert_eq!(writes(&rig), before);
-    }
+fn boot_refuses_single_release_state_without_changing_it() {
+    refuses_single_release_file(
+        "release.json",
+        json!({"repository": REPO, "pending": null, "flight": null, "held": null, "ended": []}),
+    );
+}
+
+#[test]
+fn boot_refuses_single_deploy_state_without_changing_it() {
+    refuses_single_release_file(
+        "deploy.json",
+        json!({"flight": null, "ended": [{"tag": "v0.123.0", "untold": null}], "cards": []}),
+    );
 }
