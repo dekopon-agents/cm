@@ -106,7 +106,7 @@ enum Command {
     Epoch(EpochCommand),
     /// Ideas.
     #[command(subcommand)]
-    Idea(IdeaCommand),
+    Idea(plan::ideas::Command),
     /// Inspect and judge changes to landed work.
     #[command(subcommand)]
     Clobber(clobber::Command),
@@ -388,20 +388,6 @@ enum EpochCommand {
     Close,
     /// Prune a closed epoch's events (admin).
     Prune,
-}
-
-#[derive(Subcommand)]
-enum IdeaCommand {
-    /// Register an idea's revision from a file at a commit on origin/main (plan).
-    Register {
-        /// The idea's id; the file's name without its extension by default.
-        #[arg(long)]
-        idea: Option<Id>,
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long)]
-        at: String,
-    },
 }
 
 #[derive(Subcommand)]
@@ -772,9 +758,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Epoch(EpochCommand::Prune) => plan::prune(&ctx).await,
         Command::Limbo(LimboCommand::List) => plan::limbo(&ctx).await,
         Command::Card(CardCommand::Move(args)) => args.run(&ctx).await,
-        Command::Idea(IdeaCommand::Register { idea, file, at }) => {
-            plan::register_idea(&ctx, stem(&file, idea)?, &file, &at).await
-        }
+        Command::Idea(command) => plan::ideas::run(&ctx, command).await,
         Command::Card(CardCommand::Promises { file, declaration }) => {
             promises::check(&file, &declaration)
         }
