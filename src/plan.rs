@@ -530,6 +530,17 @@ fn shell_word(text: &str) -> String {
     }
 }
 
+pub async fn note(ctx: &Ctx, card: &Id, note: String, name: &Id) -> Result<(), Error> {
+    let epoch = ctx.epoch()?;
+    ctx.answer(&call!(
+        with(epoch, name.as_str())?,
+        add_card_note,
+        epoch.as_str(),
+        card.as_str(),
+        &types::NoteBody { note }
+    )?)
+}
+
 pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
     let seen = view(ctx.epoch()?, card).await?;
     ctx.show(&seen, || {
@@ -557,7 +568,28 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
             text.push_str(&format!(", waits on {}", waits.join(", ")));
         }
         text.push_str(&behind(&line.stale));
-        format!("{text}\n{} events in its history", seen.history.len())
+        text.push_str(&format!("\n{} events in its history", seen.history.len()));
+        // Only history gives both kinds of note a sequence, even within one second.
+        let mut notes = Vec::new();
+        for row in &seen.history {
+            let (kind, words) = match &row.event {
+                Some(types::EventView::NoteEvent(n)) => {
+                    (format!("claim {}", n.generation), &n.note)
+                }
+                Some(types::EventView::CardNoteEvent(n)) => ("card note".to_owned(), &n.note),
+                _ => continue,
+            };
+            notes.push((row, kind, words));
+        }
+        notes.sort_by_key(|(row, _, _)| row.seq);
+        for (row, kind, words) in notes {
+            text.push_str(&format!(
+                "\n{} {} ({kind}): {words}",
+                crate::line::utc(row.at),
+                row.actor
+            ));
+        }
+        text
     })
 }
 

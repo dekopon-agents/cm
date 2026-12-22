@@ -69,7 +69,8 @@ pub fn hex(bytes: &[u8]) -> String {
     after_help = "The API's address is CM_API, else api in the user's cm config \
 (~/.config/cm/config.toml). A token is read, on every call, from \
 <folder>/<epoch>/<name>.jwt: the folder is CM_TOKEN_DIR, or ~/.config/cm/tokens; the name is \
-the lane for a work command and otherwise the scope (plan, run, read, admin, adjudicate, label).\n\n\
+the lane for a work command, --as for `cm card note` (default plan), and otherwise the scope \
+(plan, run, read, admin, adjudicate, label).\n\n\
 cm wraps Git for a card: `cm claim --worktree` checks the card out, and `cm submit --worktree` \
 commits, rebases onto main, pushes and registers. Run `cm submit` rather than committing, \
 rebasing and pushing by hand. Use Git by hand only for what cm stops on, as the line it prints \
@@ -118,7 +119,8 @@ enum Command {
     Claim(work::ClaimArgs),
     /// Answer a named card on owner (read and owner work tokens).
     Answer(work::answer::Args),
-    /// Leave a note for the card's next worker (work token).
+    /// Leave a claim note for the card's next worker (work token).
+    /// Use `cm card note` to write without a claim.
     Note {
         #[command(flatten)]
         holder: work::Holder,
@@ -538,7 +540,17 @@ enum CardCommand {
         #[arg(long)]
         reason: String,
     },
-    /// One card with its history (read).
+    /// Leave a note on any card without a claim.
+    Note {
+        #[arg(long)]
+        card: Id,
+        #[arg(long)]
+        note: String,
+        /// Token name: plan, admin, adjudicate, run or a lane for its work token.
+        #[arg(long = "as", value_name = "NAME", default_value = "plan")]
+        name: Id,
+    },
+    /// One card with its history and notes in write order (read).
     Show {
         #[arg(long)]
         card: Id,
@@ -783,6 +795,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             dependents,
         }) => plan::cancel(&ctx, &card, reason, dependents).await,
         Command::Card(CardCommand::Bug { card, reason }) => plan::bug(&ctx, &card, reason).await,
+        Command::Card(CardCommand::Note { card, note, name }) => {
+            plan::note(&ctx, &card, note, &name).await
+        }
         Command::Card(CardCommand::Show { card }) => plan::show_card(&ctx, &card).await,
         Command::Card(CardCommand::Work { card }) => spend::card_work(&ctx, card.as_ref()).await,
         Command::Claim(args) => work::claim(&ctx, args).await,

@@ -624,12 +624,13 @@ fn shipped_at(events: &[Logged], made: &Created) -> Option<Mark> {
         .map(|row| Mark::of(made.epoch, row))
 }
 
-/// When a card's last write landed: its last event, by sequence; its creation if its
-/// history holds none. A stop card's answer, and a shipped version's date when its epoch's
-/// events hold no event that shipped it.
+/// Date a stop card's answer or a shipment missing from the epoch's events by the last
+/// event in the card's history, falling back to creation. Anyone with a write token can
+/// add a card note after shipment, so it cannot restart the refusal count.
 fn last(made: &Created, view: &CardView) -> Mark {
     view.history
         .iter()
+        .filter(|e| e.verb != VerbWord::CardNote)
         .max_by_key(|e| e.seq)
         .map_or(made.mark, |e| Mark::of(made.epoch, e))
 }
