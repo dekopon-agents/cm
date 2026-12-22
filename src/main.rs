@@ -813,7 +813,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             command: Some(SpendCommand::Reset),
         } => spend::reset(&ctx),
         Command::Work(args) => work::work(&ctx, args).await,
-        Command::Review(args) => review::run(&ctx, args),
+        Command::Review(args) => review::run(ctx, args).await,
         Command::Usage { account, settings } => run::usage(&ctx, &account, settings.as_deref()),
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
@@ -918,6 +918,7 @@ async fn execute(cli: Cli) -> ExitCode {
             | Command::ShipWorker(_)
             | Command::AdjudicateWorker(_)
             | Command::Work(_)
+            | Command::Review(_)
             | Command::Claim(_)
             | Command::Answer(_)
             | Command::Submit(_)

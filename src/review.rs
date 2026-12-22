@@ -8,6 +8,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::types::{CardKind, VerdictWord};
 use crate::git::{self, Oid};
@@ -246,6 +247,7 @@ fn read_only(command: &mut Vec<String>, claude: bool) {
                     args.next();
                 }
             }
+            _ if arg.starts_with("-o") => continue,
             _ if key.trim() == "sandbox_mode"
                 && command.last().is_some_and(|v| v == "-c" || v == "--config") =>
             {
@@ -274,7 +276,14 @@ fn read_only(command: &mut Vec<String>, claude: bool) {
         }
         flags
     } else {
-        vec!["--sandbox", "read-only"]
+        vec![
+            "--sandbox",
+            "read-only",
+            "--output-last-message",
+            worktree::RESULT,
+            "--output-schema",
+            worktree::SCHEMA,
+        ]
     };
     if !claude && !command.iter().any(|a| a == "--json") {
         flags.push("--json");
@@ -282,7 +291,29 @@ fn read_only(command: &mut Vec<String>, claude: bool) {
     command.splice(at..at, flags.into_iter().map(String::from));
 }
 
-fn result(dir: &Path, claude: bool, last: &[u8]) -> Result<Judged, Error> {
+#[derive(Serialize)]
+enum Verdict {
+    #[serde(rename = "ACCEPT")]
+    Accept,
+    #[serde(rename = "FIX REQUIRED")]
+    Fix,
+}
+
+#[derive(Serialize)]
+struct Receipt<'a> {
+    repo: &'a str,
+    pull: Option<NonZeroU64>,
+    range: Option<String>,
+    base: &'a Oid,
+    head: &'a Oid,
+    round: NonZeroU32,
+    prev_head: Option<&'a Oid>,
+    verdict: Verdict,
+    gating: bool,
+    spend: spend::Record,
+}
+
+fn result(dir: &Path, claude: bool, last: &[u8]) -> Result<(Judged, Verdict), Error> {
     let path = dir.join(worktree::RESULT);
     let invalid = |e| Error::Review(Failure::Invalid(e));
     let judged: Judged = match fs::read(&path) {
@@ -305,10 +336,85 @@ fn result(dir: &Path, claude: bool, last: &[u8]) -> Result<Judged, Error> {
     if let Some(why) = judged.blocked {
         return Err(Error::Review(Failure::Blocked(why)));
     }
-    Ok(judged)
+    let verdict = match judged.verdict {
+        VerdictWord::Accept => Verdict::Accept,
+        VerdictWord::Fix if judged.findings.is_empty() => {
+            return Err(Error::Review(Failure::NoFindings));
+        }
+        VerdictWord::Fix => Verdict::Fix,
+        VerdictWord::Conflict => return Err(Error::Review(Failure::Conflict)),
+    };
+    Ok((judged, verdict))
 }
 
-pub(crate) fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
+// The directory may have been empty for two reviewers. Install only complete
+// files, and let only the owner of result.json proceed to the receipt.
+fn publish(out: &Path, name: &str, value: &impl Serialize) -> Result<(), Error> {
+    let path = out.join(name);
+    setup::prepared(out, value)?
+        .persist_noclobber(&path)
+        .map_err(|e| Error::io(&path, e.error))?;
+    Ok(())
+}
+
+fn recover(out: &Path, id: &Id, judged: &Judged) {
+    let name = format!("recovered-{id}.json");
+    match publish(out, &name, judged) {
+        Ok(()) => eprintln!(
+            "cm review: ungated result saved in {}",
+            out.join(name).display()
+        ),
+        Err(error) => {
+            eprintln!("cm review: could not save ungated result: {error}");
+            if let Err(error) = serde_json::to_writer(std::io::stderr().lock(), judged) {
+                tracing::warn!(%error, "printing unsaved review");
+            }
+            eprintln!();
+        }
+    }
+}
+
+pub(crate) async fn run(ctx: Ctx, args: Args) -> Result<(), Error> {
+    let mut interrupt = signal(SignalKind::interrupt())
+        .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
+    let mut terminate = signal(SignalKind::terminate())
+        .map_err(|e| Error::Input(format!("cannot listen for SIGTERM: {e}")))?;
+    let temp = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
+    let dir = temp.path().join("checkout");
+    let cancel = temp.path().join("cancel");
+    let context = opentelemetry::Context::current();
+    let mut task = tokio::task::spawn_blocking({
+        let cancel = cancel.clone();
+        move || {
+            let _guard = context.attach();
+            review(&ctx, args, &dir, &cancel)
+        }
+    });
+    // Keep the checkout until the supervisor has reaped the reviewer and
+    // accounted for the usage emitted before the signal.
+    tokio::select! {
+        done = &mut task => done,
+        _ = async { tokio::select! {
+            _ = interrupt.recv() => (),
+            _ = terminate.recv() => (),
+        }} => {
+            if let Err(error) = fs::write(&cancel, []) {
+                eprintln!("cm review: cannot stop reviewer: {}", Error::io(&cancel, error));
+            }
+            task.await
+        }
+    }
+    .map_err(|error| Error::Input(format!("review task: {error}")))?
+}
+
+fn uninterrupted(cancel: &Path) -> Result<(), Error> {
+    if cancel.try_exists().map_err(|e| Error::io(cancel, e))? {
+        return Err(Error::Review(Failure::Interrupted));
+    }
+    Ok(())
+}
+
+fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error> {
     let repo = &args.repo;
     if !crate::adjudicate::why::repository_name(repo)
         || repo.starts_with('-')
@@ -341,8 +447,7 @@ pub(crate) fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         return Err(Error::Review(Failure::Occupied(out.clone())));
     }
 
-    let temp = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
-    let dir = temp.path();
+    uninterrupted(cancel)?;
     git::clone_into(dir, &plan.origin)?;
     let (base, head) = subject.commits(dir, repo)?;
     if let Some(previous) = round.previous() {
@@ -377,8 +482,11 @@ pub(crate) fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         plan.profile.as_deref(),
         &trace,
         launch,
-        harness::Ends::Review { kit: &plan.kit },
-        || Ok(()),
+        harness::Ends::Review {
+            kit: &plan.kit,
+            cancel,
+        },
+        || uninterrupted(cancel),
     )?;
     let spend = spend::record(
         spend::Whose {
@@ -392,37 +500,44 @@ pub(crate) fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
         run.meter,
         run.session_id,
         &trace,
-    )?;
-    match run.status {
-        Ran::Exited(status) if status.success() => {}
-        Ran::Exited(status) => return Err(Error::Review(Failure::Failed(status))),
-        Ran::Cancelled | Ran::Cut { .. } => return Err(Error::Review(Failure::Interrupted)),
-    }
-    if git::head(dir)? != head || !git::bytes(dir, &["status", "--porcelain"])?.is_empty() {
-        return Err(Error::Review(Failure::Modified));
-    }
-    let judged = result(dir, claude, &run.last_line)?;
-    let verdict = match judged.verdict {
-        VerdictWord::Accept => "ACCEPT",
-        VerdictWord::Fix if judged.findings.is_empty() => {
-            return Err(Error::Review(Failure::NoFindings));
-        }
-        VerdictWord::Fix => "FIX REQUIRED",
-        VerdictWord::Conflict => return Err(Error::Review(Failure::Conflict)),
+    );
+    // A spend error must not discard a completed review. Read either harness's
+    // answer before propagating any error that would remove the checkout.
+    let completed = match run.status {
+        Ran::Exited(status) if status.success() => result(dir, claude, &run.last_line),
+        Ran::Exited(status) => Err(Error::Review(Failure::Failed(status))),
+        Ran::Cancelled | Ran::Cut { .. } => Err(Error::Review(Failure::Interrupted)),
     };
-    let receipt = serde_json::json!({
-        "repo": repo, "pull": args.pull, "range": args.range.map(|_| format!("{base}..{head}")),
-        "base": base, "head": head, "round": args.round, "prev_head": round.previous(),
-        "verdict": verdict,
-        "gating": true, "spend": spend,
-    });
-    // Concurrent reviews can both have seen an empty directory. Only the one
-    // that wins result.json may publish its receipt, always last.
-    let path = out.join("result.json");
-    let file = fs::File::create_new(&path).map_err(|e| Error::io(&path, e))?;
-    serde_json::to_writer(file, &judged)
-        .map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
-    setup::write(&out.join("receipt.json"), &receipt)?;
+    let (judged, verdict) = completed.inspect_err(|_| {
+        if let Err(error) = &spend {
+            eprintln!("cm review: recording spend: {error}");
+        }
+    })?;
+    let spend = spend
+        .and_then(|record| {
+            if git::head(dir)? != head || !git::bytes(dir, &["status", "--porcelain"])?.is_empty() {
+                return Err(Error::Review(Failure::Modified));
+            }
+            uninterrupted(cancel)?;
+            publish(out, "result.json", &judged)?;
+            Ok(record)
+        })
+        .inspect_err(|_| recover(out, &id, &judged))?;
+    let receipt = Receipt {
+        repo,
+        pull: args.pull,
+        range: args.range.map(|_| format!("{base}..{head}")),
+        base: &base,
+        head: &head,
+        round: args.round,
+        prev_head: round.previous(),
+        verdict,
+        gating: true,
+        spend,
+    };
+    uninterrupted(cancel)?;
+    publish(out, "receipt.json", &receipt)?;
+    trace.verdict(judged.verdict);
     trace.outcome("verdict");
     ctx.show(&receipt, || {
         format!(

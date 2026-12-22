@@ -1608,7 +1608,12 @@ pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<()
     let account = Account::parse(name).map_err(|error| Error::Input(error.to_string()))?;
     let entries = account_overrides(settings)?;
     let profile = profile::<&str>(account)?;
-    let reason = permission(account, profile.as_ref().map(|p| p.path.as_path()), entries)?;
+    let reason = permission(
+        name,
+        account,
+        profile.as_ref().map(|p| p.path.as_path()),
+        entries,
+    )?;
     ctx.show(
         &serde_json::json!({"account": name, "may_start": true, "reason": reason}),
         || format!("{account} may start ({reason})"),
@@ -1616,13 +1621,13 @@ pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<()
 }
 
 fn permission(
+    name: &str,
     account: Account<'_>,
     dir: Option<&Path>,
     mut entries: AccountEntries,
 ) -> Result<String, Error> {
-    let name = account.to_string();
-    let until = entries.push_through.remove(&name);
-    let gauge_override = entries.gauge_override.remove(&name);
+    let until = entries.push_through.remove(name);
+    let gauge_override = entries.gauge_override.remove(name);
     let mut gate = Gate::manual(account, dir, gauge_override.as_ref());
     let reason = match gate.permission(account, until.as_ref(), OffsetDateTime::now_utc()) {
         Permission::Start => "below weekly ceiling".to_owned(),
@@ -1650,10 +1655,10 @@ fn model_row<'a>(
     table: &'a crate::lanes::Lanes,
     lane: &str,
 ) -> Option<&'a types::LaneRowModelLane> {
-    table.body.lanes.iter().find_map(|row| match row {
-        types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
+    match table.row(lane)? {
+        types::LaneRow::ModelLane(row) => Some(row),
         _ => None,
-    })
+    }
 }
 
 /// Resolve the same model and weekly authorization as the runner, without needing
@@ -1669,7 +1674,7 @@ pub(crate) fn review_plan(
         model_row(&table, lane.as_str()).ok_or_else(|| Error::UnknownWorkerLane(lane.clone()))?;
     let runner = read_settings(settings)?;
     let kit = &row.kit;
-    let args = runner.harness(&kit.harness);
+    let command = runner.command(&kit.harness, &kit.model, &kit.effort);
     let profile_name = runner
         .lane(lane.as_str())
         .and_then(|s| s.profile.as_deref());
@@ -1680,36 +1685,34 @@ pub(crate) fn review_plan(
                 .map(|p| (account, p.map(|p| p.path)))
                 .map_err(|e| e.to_string())
         });
-    let entries = runner
-        .read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()));
+    let entries = runner.overrides(settings);
     let origins = runner.repository_origins();
-    match (args, account, entries, origins) {
-        (Some(args), Ok((account, profile)), Ok(entries), Ok(origins)) => {
+    match (command, account, entries, origins) {
+        (Some(command), Ok((account, profile)), Ok(entries), Ok(origins)) => {
             let origin = origins
                 .and_then(|mut map| map.remove(&repo.to_ascii_lowercase()))
                 .unwrap_or_else(|| format!("https://github.com/{repo}.git"));
-            let reason = permission(account, profile.as_deref(), entries)?;
+            let name = account.to_string();
+            let reason = permission(&name, account, profile.as_deref(), entries)?;
             eprintln!("cm review: {account} may start ({reason})");
             Ok(ReviewPlan {
                 kit: runner.kit(&kit.harness, &kit.model, &kit.effort),
-                command: args
-                    .iter()
-                    .map(|arg| fill(arg, &kit.model, &kit.effort))
-                    .collect(),
-                account: account.to_string(),
+                command,
+                account: name,
                 profile,
                 origin,
             })
         }
-        (args, account, entries, origins) => {
-            let mut problems = entries.err().unwrap_or_default();
-            if args.is_none() {
+        (command, account, entries, origins) => {
+            let mut problems = Vec::new();
+            if command.is_none() {
                 problems.push(format!(
                     "harness {} has no command in settings",
                     kit.harness
                 ));
             }
             problems.extend(account.err());
+            problems.extend(entries.err().map(|e| e.to_string()));
             problems.extend(origins.err().map(|e| e.to_string()));
             Err(Error::WorkerSettings {
                 lane: lane.clone(),

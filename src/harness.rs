@@ -98,7 +98,7 @@ pub(crate) enum Ends<'a> {
         retry_of: Option<&'a crate::Id>,
     },
     /// A standalone review has no lease. Reserve stdout for its receipt.
-    Review { kit: &'a Kit },
+    Review { kit: &'a Kit, cancel: &'a Path },
     /// A draft check has no lease and reserves stdout for the verdict.
     Draft {
         cancel: &'a Path,
@@ -151,7 +151,9 @@ pub fn ran(
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
             match ends {
-                Ends::WithResult { .. } | Ends::Draft { .. } | Ends::Review { .. } => {
+                // Review sets both destinations explicitly, including for wrappers.
+                Ends::Review { .. } => {}
+                Ends::WithResult { .. } | Ends::Draft { .. } => {
                     if !options_only().any(|arg| {
                         arg.starts_with("-o")
                             || arg == "--output-last-message"
@@ -215,8 +217,7 @@ pub fn ran(
             ..
         } => (lease_until, cancel),
         Ends::WithWrite { until, .. } => (Some(until), None),
-        Ends::Review { .. } => (None, None),
-        Ends::Draft { cancel, .. } => (None, Some(cancel)),
+        Ends::Review { cancel, .. } | Ends::Draft { cancel, .. } => (None, Some(cancel)),
     };
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let mut session_id = None;
