@@ -368,7 +368,7 @@ impl Pass<'_> {
                 let read = Gate::read(
                     account,
                     profile_dir,
-                    config.accounts.reserve(&key),
+                    config.accounts.reserve(duty.profile.as_ref()),
                     gauge_override,
                     self.notices,
                     wait,

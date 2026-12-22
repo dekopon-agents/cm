@@ -15,6 +15,7 @@ pub(crate) use check::CheckDraft;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::num::NonZeroUsize;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -220,9 +221,13 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             key,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
-        notices.publish(&status, |name| {
+        notices.publish(&status, |account| {
             let accounts = &config.as_ref().ok()?.accounts;
-            Some((accounts.gauge_override.get(name)?, accounts.reserve(name)))
+            let owner = accounts.gauge_override.get(&account.to_string())?;
+            let profile = profile::<&str>(account)
+                .inspect_err(|error| tracing::debug!(%error, "cannot check override for status"))
+                .ok()?;
+            Some((owner, accounts.reserve(profile.as_ref())))
         })?;
         if matches!(scope, Scope::Finished) {
             break;
@@ -777,7 +782,7 @@ impl Pass<'_> {
                 let Some((gate, windows)) = Gate::read(
                     account,
                     profile_dir,
-                    config.accounts.reserve(&key),
+                    config.accounts.reserve(model.profile.as_ref()),
                     config.accounts.gauge_override.get(&key),
                     self.notices,
                     self.interrupt.wait(Duration::ZERO),
@@ -1215,7 +1220,7 @@ impl Settings {
         }
         self.read_account_entries(|name| {
             if accounts.contains(name) {
-                Ok(())
+                Account::parse(name).map_err(|error| error.to_string())
             } else {
                 Err(format!("no lane in the lane table has account {name:?}"))
             }
@@ -1233,7 +1238,7 @@ impl Settings {
 
     fn read_account_entries(
         &self,
-        check_account: impl Fn(&str) -> Result<(), String>,
+        check_account: impl Fn(&str) -> Result<Account<'_>, String>,
     ) -> Result<AccountEntries, Vec<String>> {
         let push_through = read_entries(
             "push_through",
@@ -1275,10 +1280,12 @@ impl Settings {
             },
         );
         let mut problems = Vec::new();
-        let mut reserves = BTreeMap::new();
+        let mut codex_reserve = Reserve::default();
+        let mut claude_reserves = BTreeMap::new();
         for (name, value) in &self.reserve {
             let label = format!("reserve {name:?}");
-            if let Err(reason) = check_account(name) {
+            let checked = check_account(name);
+            if let Err(reason) = &checked {
                 problems.push(format!("{label}: {reason}"));
             }
             let Some(fields) = value.as_table() else {
@@ -1298,13 +1305,29 @@ impl Settings {
                     _ => problems.push(format!("{label}: unknown key {key:?}")),
                 }
             }
-            reserves.insert(name.clone(), reserve);
+            let Ok(account) = checked else { continue };
+            match profile::<&str>(account) {
+                Ok(None) => codex_reserve = reserve,
+                Ok(Some(profile)) => {
+                    if let Some((other, _)) =
+                        claude_reserves.insert(profile.identity, (name.clone(), reserve))
+                    {
+                        problems.push(format!(
+                            "{label}: {other:?} uses the same profile directory. Set one reserve for both"
+                        ));
+                    }
+                }
+                // Standalone checks need only the requested profile installed.
+                Err(Error::Io { why, .. }) if why.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => problems.push(format!("{label}: {error}")),
+            }
         }
         match (push_through, gauge_override) {
             (Ok(push_through), Ok(gauge_override)) if problems.is_empty() => Ok(AccountEntries {
                 push_through,
                 gauge_override,
-                reserves,
+                codex_reserve,
+                claude_reserves,
             }),
             (push_through, gauge_override) => Err([push_through.err(), gauge_override.err()]
                 .into_iter()
@@ -1321,12 +1344,22 @@ impl Settings {
 struct AccountEntries {
     push_through: BTreeMap<String, ResetTime>,
     gauge_override: BTreeMap<String, Override>,
-    reserves: BTreeMap<String, Reserve>,
+    // Reserves follow the directory across case variants and symlinks. Grants
+    // above still require the exact account name.
+    codex_reserve: Reserve,
+    claude_reserves: BTreeMap<(u64, u64), (String, Reserve)>,
 }
 
 impl AccountEntries {
-    fn reserve(&self, name: &str) -> Reserve {
-        self.reserves.get(name).copied().unwrap_or_default()
+    fn reserve<T>(&self, profile: Option<&Profile<T>>) -> Reserve {
+        match profile {
+            None => self.codex_reserve,
+            Some(profile) => self
+                .claude_reserves
+                .get(&profile.identity)
+                .map(|(_, reserve)| *reserve)
+                .unwrap_or_default(),
+        }
     }
 }
 
@@ -1343,7 +1376,7 @@ fn read_entries<T>(
     setting: &str,
     keys: &[&str],
     entries: &[toml::Value],
-    check_account: impl Fn(&str) -> Result<(), String>,
+    check_account: impl Fn(&str) -> Result<Account<'_>, String>,
     read: impl Fn(&toml::Table, Option<ResetTime>, &mut dyn FnMut(String)) -> Option<T>,
 ) -> Result<BTreeMap<String, T>, Vec<String>> {
     let mut accounts = BTreeMap::new();
@@ -1654,6 +1687,7 @@ fn ceiling_lane(text: &str, start: usize, end: usize) -> Option<String> {
 struct Profile<T> {
     name: T,
     path: PathBuf,
+    identity: (u64, u64),
 }
 
 impl<T> Profile<T> {
@@ -1675,6 +1709,7 @@ impl<T> Profile<T> {
         Ok(Self {
             name: name.into(),
             path,
+            identity: (dir.dev(), dir.ino()),
         })
     }
 }
@@ -1701,7 +1736,7 @@ fn account_overrides(settings: Option<&Path>) -> Result<AccountEntries, Error> {
 impl Settings {
     // Without the loop's full lane table, validate the names directly.
     fn named_account_entries(&self) -> Result<AccountEntries, Vec<String>> {
-        self.read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
+        self.read_account_entries(|key| Account::parse(key).map_err(|e| e.to_string()))
     }
 
     fn overrides(&self, path: &Path) -> Result<AccountEntries, Error> {
@@ -1721,7 +1756,7 @@ pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<()
     let mut gate = Gate::manual(
         account,
         profile.as_ref().map(|p| p.path.as_path()),
-        entries.reserve(name),
+        entries.reserve(profile.as_ref()),
         gauge_override.as_ref(),
     );
     let reason = match gate.permission(account, until.as_ref(), OffsetDateTime::now_utc()) {
@@ -1815,7 +1850,7 @@ impl WorkerPlan {
         };
         let account = account_for(profile.as_ref()).to_string();
         self.start = ManualStart::Metered {
-            reserve: overrides.reserve(&account),
+            reserve: overrides.reserve(profile.as_ref()),
             until: overrides.push_through.remove(&account),
             gauge_override: overrides.gauge_override.remove(&account),
             profile,
@@ -2034,7 +2069,7 @@ pub(crate) fn manual(
                 start: if configured.is_some() {
                     ManualStart::Metered {
                         reserve: if use_reserves {
-                            accounts.reserve(&account)
+                            accounts.reserve(profile.as_ref())
                         } else {
                             Reserve::default()
                         },

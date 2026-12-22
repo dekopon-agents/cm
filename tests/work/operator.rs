@@ -2999,6 +2999,40 @@ fn attempts_preserve_mixed_claude_keys_and_one_meter() {
 }
 
 #[test]
+fn direct_claude_profile_alias_cannot_bypass_the_five_hour_reserve() {
+    let op = Operator::new(false, FILES);
+    let profile = op.claude();
+    let alias = op.path(".claude-Testing");
+    if !alias.exists() {
+        std::os::unix::fs::symlink(profile, &alias).unwrap();
+    }
+    op.settings_prefix("[reserve]\n'claude:testing' = { five_hour = 10 }");
+    op.gauge(
+        "claude:Testing",
+        Some(&alias),
+        r#"echo '[{"usage":{"primary":{"windowMinutes":300,"usedPercent":90},"secondary":{"usedPercent":31}}}]'"#,
+    );
+    tool(&op.path("bin"), "claude", ASK);
+    let api = work_api(op.claim());
+    let out = op
+        .work(&api)
+        .env("CLAUDE_CONFIG_DIR", alias)
+        .args(["--launch", "recorded", "--worktree"])
+        .arg(&op.work)
+        .arg("--settings")
+        .arg(op.path("config/cm/settings.toml"))
+        .args(["--", "claude", "-"])
+        .output()
+        .unwrap();
+    let err = text(&out).1;
+    assert!(api.requests().is_empty(), "{err}");
+    assert!(
+        !out.status.success() && err.contains("90% 5-hour") && err.contains("ceiling 90%"),
+        "{err}"
+    );
+}
+
+#[test]
 fn five_hour_hold_precedes_both_manual_starts_and_direct_claims() {
     for (settings, script, detail) in common::five_hour_cases() {
         let op = Operator::new(false, FILES);

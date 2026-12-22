@@ -1897,6 +1897,28 @@ fn a_five_hour_hold_leaves_its_running_worker_to_finish() {
 }
 
 #[test]
+fn profile_alias_reserve_applies_to_loop_starts_and_override_status() {
+    let rig = Rig::new();
+    let profile = rig.path("home/.claude-example");
+    create(&profile);
+    std::os::unix::fs::symlink(profile, rig.path("home/.claude-alias")).unwrap();
+    rig.profiles(&[("review", "example"), ("test", "alias")]);
+    fs::write(rig.path("home/gauge-claude:alias.json"), "[]").unwrap();
+    let entry = override_entry("claude:alias", 31., &stamp(wall_seconds() + 3600));
+    let base = settings(&rig);
+    rig.settings(&format!(
+        "{entry}[reserve]\n'claude:example' = {{ weekly = 69 }}\n{base}"
+    ));
+    let api = rig.basic(vec![lane_demand("test", 1)]).serve();
+    let runner = rig.run(&api, "60");
+    let status = rig.status();
+    let log = text(&runner.stop()).1;
+    assert_eq!(status["unread"], json!(["claude:alias"]), "{log}");
+    assert!(start_lanes(&api).is_empty(), "{log}");
+    logging::has(&log, &["gauge_override 31%", "ceiling 31%"]);
+}
+
+#[test]
 fn loop_status_uses_the_same_fractional_ceiling_as_starts() {
     let rig = Rig::new();
     fs::write(rig.path("home/gauge-codex.json"), "[]").unwrap();

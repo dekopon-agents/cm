@@ -304,7 +304,7 @@ impl Judge {
             gate: Gate::manual(
                 account,
                 path,
-                overrides.reserve(&key),
+                overrides.reserve(profile.as_ref()),
                 overrides.gauge_override.get(&key),
             ),
         };
