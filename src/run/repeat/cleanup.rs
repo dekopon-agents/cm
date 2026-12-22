@@ -188,14 +188,15 @@ fn candidate(path: &Path, state: &Path) -> Result<Option<Build>, Error> {
         return Ok(None);
     };
     let retry = marker(state, path, &entry);
-    // Anyone can name a folder doc. Only rustdoc puts static.files in it, and
-    // Cargo allows no profile of that name, so a .fingerprint there proves nothing.
-    let proof = if is_doc(path) {
-        "static.files"
+    let marked = if is_doc(path) {
+        // Cargo reserves the name doc, so require rustdoc's own marker.
+        is_dir(&path.join("static.files"))?
     } else {
-        ".fingerprint"
+        // Cargo 1.100 stores fingerprints per unit but still locks the profile.
+        is_dir(&path.join(".fingerprint"))?
+            || metadata(&path.join(".cargo-lock"))?.is_some_and(|m| m.is_file())
     };
-    if !is_dir(&path.join(proof))? && metadata(&retry)?.is_none() {
+    if !marked && metadata(&retry)?.is_none() {
         return Ok(None);
     }
     // Source unpacked over a build, or directly into one, outweighs the space.
@@ -271,7 +272,7 @@ struct Build {
     retry: PathBuf,
 }
 
-// remove_dir_all can lose .fingerprint first. Keep the evidence outside the
+// remove_dir_all can lose the build markers first. Keep the evidence outside the
 // clone, tied to this directory, and never take a deletion path from it.
 fn marker(state: &Path, path: &Path, entry: &fs::Metadata) -> PathBuf {
     let key = crate::git::sha256(path.as_os_str().as_encoded_bytes());
