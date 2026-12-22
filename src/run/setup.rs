@@ -601,7 +601,7 @@ pub(super) fn log_path(logs: &Path, launch: &Id) -> PathBuf {
     logs.join(format!("{launch}.log"))
 }
 
-fn lock_log(log: &Path) -> Result<Option<fs::File>, Error> {
+pub(super) fn lock_log(log: &Path) -> Result<Option<fs::File>, Error> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)

@@ -620,6 +620,50 @@ pub(crate) fn fetch_reload(dir: &Path, cancelled: &AtomicBool) -> Result<Oid, Er
     })
 }
 
+/// Prove reachability from current origin tips, never stale tracking refs.
+pub(crate) fn unpublished(dir: &Path) -> Result<Option<Oid>, Error> {
+    let args = [
+        "ls-remote",
+        "--refs",
+        "origin",
+        "refs/heads/*",
+        "refs/tags/*",
+    ];
+    let listed = checked_text(dir, &args, run_class(dir, &args, Class::Network)?)?;
+    let tips = listed
+        .lines()
+        .map(|line| {
+            let (id, _) = line
+                .split_once('\t')
+                .ok_or_else(|| failed(dir, &args, "missing ref name".into()))?;
+            Oid::parse(id).map_err(|why| failed(dir, &args, why))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Bring newer tips into the object store without moving any refs in a
+    // clone we may need to keep. Include detached HEAD, side branches and stashes.
+    if !tips.is_empty() {
+        let mut fetch = vec![
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "origin",
+        ];
+        fetch.extend(tips.iter().map(Oid::as_str));
+        checked_bytes(dir, &fetch, run_class(dir, &fetch, Class::Network)?)?;
+    }
+    let mut revs = vec!["rev-list", "-1", "HEAD", "--all", "--reflog", "--not"];
+    revs.extend(tips.iter().map(Oid::as_str));
+    revs.push("--");
+    let commit = git(dir, &revs)?;
+    match commit.is_empty() {
+        true => Ok(None),
+        false => Oid::parse(&commit).map(Some).map_err(Error::Input),
+    }
+}
+
 /// Whether `origin` has the branch: `ls-remote` read for that full name exactly.
 pub fn remote_has(dir: &Path, branch: &str) -> Result<bool, Error> {
     let full = format!("refs/heads/{branch}");

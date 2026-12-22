@@ -14,7 +14,7 @@
 //! last start the hourly ceiling leaves.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions, TryLockError};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -237,15 +237,34 @@ fn starts(logs: &Path) -> Result<Vec<Started>, Error> {
 /// Whether a worker holds the log: its worker locks it before it starts and holds it until it
 /// exits. A start with no log never ran.
 fn locked(log: &Path) -> Result<bool, Error> {
-    let file = match OpenOptions::new().read(true).write(true).open(log) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(Error::io(log, error)),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(error)) => Err(Error::io(log, error)),
+    match super::super::setup::lock_log(log) {
+        Ok(lock) => Ok(lock.is_none()),
+        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+impl Table {
+    /// Only a recorded launch can own a session. Its name becomes a path component.
+    pub(super) fn sessions(&self, epoch: &Id) -> Result<Vec<(PathBuf, PathBuf, String)>, Error> {
+        let (Some(logs), Some(root)) = (&self.logs, &self.sessions) else {
+            return Ok(Vec::new());
+        };
+        if logs.as_os_str().is_empty() || root.as_os_str().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sessions = Vec::new();
+        for start in starts(logs)? {
+            if !start.running && same(&start.record.epoch, epoch.as_str()) {
+                let launch = start.launch.parse::<Id>().map_err(Error::Input)?;
+                sessions.push((
+                    root.join(launch.as_str()),
+                    super::log_path(logs, &launch),
+                    start.record.card,
+                ));
+            }
+        }
+        Ok(sessions)
     }
 }
 

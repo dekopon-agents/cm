@@ -532,7 +532,7 @@ kill -KILL "$$""#;
 }
 
 /// A missing or invalid result gives the claim back with the command's exit and the result's
-/// problem, after cleanup. An earlier attempt's result has already been cleared.
+/// problem. An earlier attempt's result has already been cleared.
 #[test]
 fn no_usable_result_gives_the_claim_back_with_the_exit_and_result_problem() {
     let mut wrong_reasons = Vec::new();
@@ -595,25 +595,9 @@ fn no_usable_result_gives_the_claim_back_with_the_exit_and_result_problem() {
             r#"{"summary":"An earlier attempt"}"#,
         )
         .unwrap();
-        let target = work.join("target");
-        let gone = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let seen = gone.clone();
-        let api = api(reply("work", "claim-1", &base, FAR), move |req, _| {
-            if req.path.ends_with("/release") {
-                *seen.lock().unwrap() = Some(!target.exists());
-            }
-            None
-        });
+        let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
         let made = format!("mkdir -p target/debug; {script}");
-        let out = run(
-            (&api.url, &tokens),
-            &work,
-            "lane-a",
-            &["--reap", "target"],
-            &made,
-            &[],
-            None,
-        );
+        let out = run((&api.url, &tokens), &work, "lane-a", &[], &made, &[], None);
         assert!(out.status.success(), "{row}: {:?}", text(&out));
         let sent = results(&api);
         assert_eq!(sent.len(), 1, "{row}");
@@ -628,11 +612,7 @@ fn no_usable_result_gives_the_claim_back_with_the_exit_and_result_problem() {
             ));
         }
         assert!(sent[0].json().get("usage").is_none(), "{row}");
-        assert_eq!(
-            *gone.lock().unwrap(),
-            Some(true),
-            "{row}: reaped after the report"
-        );
+        assert!(work.join("target/debug").is_dir(), "{row}");
     }
     assert!(wrong_reasons.is_empty(), "{}", wrong_reasons.join("\n"));
 }
@@ -1139,7 +1119,7 @@ fn a_card_named_when_another_is_claimable_claims_nothing() {
         (&api.url, &tokens),
         &work,
         "lane-a",
-        &["--reap", "target"],
+        &[],
         "touch ran",
         &[],
         None,

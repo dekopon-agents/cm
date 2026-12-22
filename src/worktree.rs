@@ -7,10 +7,9 @@
 
 mod retry;
 
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
@@ -29,8 +28,8 @@ pub(crate) const SCHEMA: &str = ".cm/result.schema.json";
 pub const RESULT: &str = ".cm/result.json";
 pub(crate) const MERGE: &str = "merge";
 
-/// The claim a worktree holds: what cm itself knows (the epoch, lane and launch, the reap
-/// paths, main's tip when it claimed, and the caller's word that the repository takes no
+/// The claim a worktree holds: what cm itself knows (the epoch, lane and launch,
+/// main's tip when it claimed, and the caller's word that the repository takes no
 /// pull requests), and the reply's own fields in the document's types. Where the worktree
 /// is put, and what a report may send, is read from these alone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +38,8 @@ pub struct ClaimFile {
     pub epoch: Id,
     pub lane: Id,
     pub launch: Id,
+    // Round-trip old claims through the strict decoder. Only the loop cleans clones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reap: Vec<String>,
     /// The floor a named work commit must be beyond. For manual direct work this is main
     /// as fetched before the harness starts, regardless of the checkout pin. Otherwise it
@@ -201,31 +202,6 @@ fn replied(text: &str, what: &str) -> Result<Oid, Error> {
     })
 }
 
-/// Step 1's rules for a path to reap: relative, no `..`, outside `.git` and `.cm`,
-/// holding no tracked file, and ignored by Git as a folder. One that does not exist
-/// yet is accepted.
-pub fn reapable(dir: &Path, path: &str) -> Result<(), Error> {
-    let bad = |why: &str| Err(Error::Input(format!("--reap {path}: {why}")));
-    let parts: Vec<Component> = Path::new(path).components().collect();
-    if path.is_empty() || Path::new(path).is_absolute() {
-        return bad("it must be a path inside the worktree");
-    }
-    if parts.iter().any(|c| !matches!(c, Component::Normal(_))) {
-        return bad("it may hold no `..` or `.`");
-    }
-    if matches!(parts.first(), Some(Component::Normal(first)) if *first == ".git" || *first == ".cm")
-    {
-        return bad("it may not be inside .git or .cm");
-    }
-    if !crate::git::literal(dir, &["ls-files", "-z", "--", path])?.is_empty() {
-        return bad("it holds a tracked file");
-    }
-    if !crate::git::ignored(dir, path)? {
-        return bad("Git does not ignore it as a folder");
-    }
-    Ok(())
-}
-
 /// No report is waiting in the worktree to be sent: until it is, nothing else is claimed or
 /// reported there.
 pub fn waiting(dir: &Path) -> Result<(), Error> {
@@ -240,17 +216,11 @@ pub fn waiting(dir: &Path) -> Result<(), Error> {
     }
 }
 
-/// Before anything is claimed: the worktree is a checkout's top, no report is waiting to
-/// be sent, and every reap path meets the rules. Report a pending checkout even
-/// for a hand claim. Only a worker defers reap checks until it populates it.
-pub fn ready(dir: &Path, reap: &[String], worker: bool) -> Result<bool, Error> {
+/// Check the checkout before claiming and report whether it still needs populating.
+pub fn ready(dir: &Path) -> Result<bool, Error> {
     crate::git::top(dir)?;
     waiting(dir)?;
-    let pending = pending_checkout(dir)?;
-    if !worker || !pending {
-        reap.iter().try_for_each(|path| reapable(dir, path))?;
-    }
-    Ok(pending)
+    pending_checkout(dir)
 }
 
 pub(crate) enum Checkout {
@@ -301,7 +271,11 @@ pub(crate) fn lock_pending(dir: &Path) -> Result<std::fs::File, Error> {
     }
 }
 
-fn check_locked(dir: &Path, lock: &std::fs::File, current: std::fs::Metadata) -> Result<(), Error> {
+pub(crate) fn check_locked(
+    dir: &Path,
+    lock: &std::fs::File,
+    current: std::fs::Metadata,
+) -> Result<(), Error> {
     use std::os::unix::fs::MetadataExt;
     let held = lock.metadata().map_err(|error| Error::io(dir, error))?;
     if (current.dev(), current.ino()) != (held.dev(), held.ino()) {
@@ -436,6 +410,50 @@ fn dirty(dir: &Path) -> Result<bool, Error> {
     check_index(dir, &crate::git::bytes(dir, &INDEX_ENTRIES)?)?;
     let status = ["status", "--porcelain", "-z", "--untracked-files=all"];
     Ok(!crate::git::bytes(dir, &status)?.is_empty())
+}
+
+pub(crate) fn disposable(dir: &Path) -> Result<(), Error> {
+    check_changes(dir)?;
+    check_operations(dir, OperationCheck::Submit)?;
+    if let Some(commit) = crate::git::unpublished(dir)? {
+        return Err(Error::Input(format!("commit {commit} is not on origin")));
+    }
+    Ok(())
+}
+
+/// A clean status alone can miss hidden edits or an unreadable directory.
+pub(crate) fn check_changes(dir: &Path) -> Result<(), Error> {
+    check_index(dir, &crate::git::bytes(dir, &INDEX_ENTRIES)?)?;
+    let args = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+        "--no-renames",
+    ];
+    let status = crate::git::run(dir, &args)?;
+    if !status.status.success() || !status.stderr.is_empty() {
+        return Err(Error::Tool {
+            command: "git status".into(),
+            why: format!("{}: {}", status.status, crate::git::stderr(&status)),
+        });
+    }
+    // Only the untracked records we leave in place are exempt.
+    if let Some(change) = status
+        .stdout
+        .split(|b| *b == 0)
+        .find(|line| !line.is_empty() && !line.starts_with(b"?? .cm/"))
+    {
+        let why = if change.starts_with(b"??") {
+            "untracked files"
+        } else {
+            "uncommitted changes"
+        };
+        return Err(Error::Input(why.into()));
+    }
+    Ok(())
 }
 
 /// What a Git operation in progress leaves: a path in the Git folder, or a ref (`true`),
@@ -1264,297 +1282,9 @@ pub fn opened(
     )))
 }
 
-/// What cm can know about one process's working directory. There is no third answer:
-/// anything else is unknown, and unknown skips the delete.
-#[derive(Debug, PartialEq, Eq)]
-enum Cwd {
-    /// The directory's device and inode as the kernel gives them, and the canonical path
-    /// of the one the process table names, when that path is this live directory.
-    At {
-        id: (u64, u64),
-        path: Option<PathBuf>,
-    },
-    /// Proof that the process no longer exists.
-    Gone,
-}
-
-/// A directory's device and inode.
-type Inode = (u64, u64);
-
-/// A directory by what it is, not by what it is called: its device and inode.
-fn identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path)
-        .ok()
-        .filter(std::fs::Metadata::is_dir)
-        .map(|m| (m.dev(), m.ino()))
-}
-
-/// The canonical path of `path`, when it names the live directory `id`.
-fn named(path: &Path, id: (u64, u64)) -> Option<PathBuf> {
-    let real = std::fs::canonicalize(path).ok()?;
-    (identity(&real) == Some(id)).then_some(real)
-}
-
-/// The tree at `dir`: its top's device and inode, and every directory in it by the same,
-/// found by one walk from its canonical path that follows no link below it. Each entry is
-/// read once, without following it. A directory gone during the walk is left out; any
-/// other failure to read one is an error.
-fn directories(dir: &Path) -> Result<(Inode, HashSet<Inode>), String> {
-    use std::os::unix::fs::MetadataExt;
-    let start = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let root = identity(&start).ok_or(format!("{} is not a directory", dir.display()))?;
-    let mut found = HashSet::from([root]);
-    let mut todo = vec![start];
-    while let Some(next) = todo.pop() {
-        let listed = match std::fs::read_dir(&next) {
-            Ok(listed) => listed,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("{} cannot be listed: {e}", next.display())),
-        };
-        for entry in listed {
-            let entry = entry.map_err(|e| format!("{} cannot be listed: {e}", next.display()))?;
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("{} cannot be read: {e}", entry.path().display())),
-            };
-            if meta.is_dir() {
-                found.insert((meta.dev(), meta.ino()));
-                todo.push(entry.path());
-            }
-        }
-    }
-    Ok((root, found))
-}
-
-/// Whether an ancestor of `path`, a canonical path, is the directory `top`: the second proof
-/// of inside, for a directory the walk missed because it moved while the walk ran. An
-/// ancestor that cannot be read is no answer.
-fn below(path: &Path, top: (u64, u64)) -> Result<bool, String> {
-    for ancestor in path.ancestors() {
-        match identity(ancestor) {
-            Some(id) if id == top => return Ok(true),
-            Some(_) => {}
-            None => return Err(format!("{} cannot be read", ancestor.display())),
-        }
-    }
-    Ok(false)
-}
-
-fn unreadable(name: &str, pid: &str) -> String {
-    format!("the working directory of {name} process {pid} cannot be read")
-}
-
-/// The one way cm reads a process's working directory. Where `/proc` is the process
-/// table, the link's text names a path, and the kernel's link, followed, says whether that
-/// path is the process's directory.
-#[cfg(target_os = "linux")]
-fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
-    let proc = PathBuf::from(format!("/proc/{pid}"));
-    let link = proc.join("cwd");
-    match (std::fs::read_link(&link), identity(&link)) {
-        (Ok(text), Some(id)) => Ok(Cwd::At {
-            id,
-            path: named(&text, id),
-        }),
-        (Ok(_), None) => Err(unreadable(name, pid)),
-        (Err(_), _) => match std::fs::symlink_metadata(&proc) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Cwd::Gone),
-            Ok(_) | Err(_) => Err(unreadable(name, pid)),
-        },
-    }
-}
-
-/// The one way cm reads a process's working directory. Elsewhere `lsof` must answer in
-/// full with one path, and the device and inode it gives beside it must be that path's;
-/// otherwise `ps` may prove the process gone.
-#[cfg(not(target_os = "linux"))]
-fn cwd_of(name: &str, pid: &str) -> Result<Cwd, String> {
-    let out = Spec::new("lsof")
-        .args(["-a", "-p", pid, "-d", "cwd", "-FDin"])
-        .start(
-            &format!("lsof -a -p {pid} -d cwd -FDin"),
-            Mode::run(Class::Probe),
-        )
-        .map_err(|e| e.probe_reason("lsof"))?;
-    if out.status.success() {
-        let field = |tag: u8| -> Vec<&[u8]> {
-            out.stdout
-                .split(|b| *b == b'\n')
-                .filter_map(|line| line.strip_prefix(&[tag]))
-                .collect()
-        };
-        let text = |v: &[u8]| std::str::from_utf8(v).ok().map(str::to_owned);
-        if let ([path], [device], [inode]) = (&field(b'n')[..], &field(b'D')[..], &field(b'i')[..])
-        {
-            let device =
-                text(device).and_then(|d| u64::from_str_radix(d.strip_prefix("0x")?, 16).ok());
-            let inode = text(inode).and_then(|i| i.parse::<u64>().ok());
-            if let Some(id) = device.zip(inode) {
-                let path = text(path).and_then(|p| named(Path::new(&p), id));
-                return Ok(Cwd::At { id, path });
-            }
-        }
-    }
-    let alive = Spec::new("ps")
-        .args(["-p", pid, "-o", "pid="])
-        .start(&format!("ps -p {pid} -o pid="), Mode::run(Class::Probe))
-        .map_err(|e| e.probe_reason("ps"))?;
-    match (
-        alive.status.code(),
-        alive.stdout.is_empty() && alive.stderr.is_empty(),
-    ) {
-        (Some(1), true) => Ok(Cwd::Gone),
-        _ => Err(unreadable(name, pid)),
-    }
-}
-
-/// `pgrep` leaves out its own ancestors on the BSDs unless it is given `-a`; procps gives
-/// `-a` another meaning and leaves out only itself.
-#[cfg(target_os = "linux")]
-const PGREP: &[&str] = &["-x"];
-#[cfg(not(target_os = "linux"))]
-const PGREP: &[&str] = &["-a", "-x"];
-
-/// The process ids `pgrep` gives for `name`: exit 1 with nothing printed on either stream
-/// is none; exit 0 with only process ids, and nothing on standard error, is those.
-/// Anything else is unknown.
-fn listed(name: &str) -> Result<Vec<String>, String> {
-    let mut args = PGREP.to_vec();
-    args.push(name);
-    let out = Spec::new("pgrep")
-        .args(args.iter().copied())
-        .start(
-            &format!("pgrep {}", args.join(" ")),
-            Mode::run(Class::Probe),
-        )
-        .map_err(|e| e.probe_reason("pgrep"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let pids: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
-    let ids = pids
-        .iter()
-        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    let quiet = out.stderr.is_empty();
-    match (out.status.code(), pids.is_empty(), ids && quiet) {
-        (Some(1), true, true) => Ok(pids),
-        (Some(0), false, true) => Ok(pids),
-        (Some(0 | 1), _, _) => Err(format!(
-            "pgrep -x {name} gave an answer that cannot be read: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        _ => Err(format!(
-            "pgrep -x {name} failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-    }
-}
-
-/// Every running `cargo` and `rustc` whose working directory is inside `dir`: by device
-/// and inode, it is one of the tree's directories, whatever it is called and wherever it
-/// is mounted. Outside must be proven twice: a path names that live directory, and no
-/// ancestor of that path is the tree's top. Err: could not tell.
-fn builds_inside(dir: &Path) -> Result<Vec<String>, String> {
-    let (top, tree) = directories(dir)?;
-    let mut inside = Vec::new();
-    for name in ["cargo", "rustc"] {
-        for pid in listed(name)? {
-            match cwd_of(name, &pid)? {
-                Cwd::At { id, .. } if tree.contains(&id) => inside.push(pid),
-                Cwd::At {
-                    path: Some(path), ..
-                } => {
-                    if below(&path, top)? {
-                        inside.push(pid);
-                    }
-                }
-                Cwd::Gone => {}
-                Cwd::At { path: None, .. } => return Err(unreadable(name, &pid)),
-            }
-        }
-    }
-    Ok(inside)
-}
-
-/// What the gate before one path's delete answers.
-#[derive(Debug, PartialEq, Eq)]
-enum Reap {
-    Delete,
-    /// The path is not there: nothing to do, and nothing to say.
-    Missing,
-    /// This path is skipped, with the reason; the next is still tried.
-    Skip(String),
-    /// A reason that holds for the whole folder: nothing more is deleted.
-    Stop(String),
-}
-
-/// The one gate before each delete: the path's own rules, read without following it;
-/// no build inside; the lease on `clock`; and `.cm/claim.json` still the one read.
-fn may_reap(dir: &Path, file: &ClaimFile, path: &str, clock: &impl Fn() -> u64) -> Reap {
-    let full = dir.join(path);
-    let meta = match std::fs::symlink_metadata(&full) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Reap::Missing,
-        Err(e) => return Reap::Skip(format!("{path}: {e}")),
-    };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Reap::Skip(format!("{path} is not a real directory"));
-    }
-    if let Err(why) = reapable(dir, path) {
-        return Reap::Skip(why.to_string());
-    }
-    match builds_inside(dir) {
-        Ok(pids) if pids.is_empty() => {}
-        Ok(pids) => {
-            return Reap::Stop(format!(
-                "cargo or rustc runs inside the worktree: {}",
-                pids.join(" ")
-            ));
-        }
-        Err(why) => {
-            return Reap::Stop(format!("could not tell whether a build runs there: {why}"));
-        }
-    }
-    if file.lease_until.is_some_and(|end| end <= clock()) {
-        return Reap::Stop("the claim's lease has ended by this machine's clock".to_owned());
-    }
-    let now = ClaimFile::read(dir)
-        .ok()
-        .and_then(|f| serde_json::to_value(f).ok());
-    match now.is_some() && now == serde_json::to_value(file).ok() {
-        true => Reap::Delete,
-        false => Reap::Stop(format!("{CLAIM} changed while cleaning up")),
-    }
-}
-
-/// Cleanup before a report that ends the claim: each reap path the claim file recorded
-/// is deleted only when [`may_reap`] says so, asked again for every path. Each refusal
-/// prints one `reap-skipped:` line. Neither changes the report.
-pub fn reap(dir: &Path, file: &ClaimFile, clock: impl Fn() -> u64) {
-    if file.reap.is_empty() {
-        return;
-    }
-    for path in &file.reap {
-        match may_reap(dir, file, path, &clock) {
-            Reap::Delete => {
-                if let Err(e) = std::fs::remove_dir_all(dir.join(path)) {
-                    eprintln!("reap-failed: {path}: {e}");
-                }
-            }
-            Reap::Missing => {}
-            Reap::Skip(why) => eprintln!("reap-skipped: {why}"),
-            Reap::Stop(why) => return eprintln!("reap-skipped: {why}"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        ClaimFile, below, commit_all, directories, identity, idle, patch_id, reap, reapable,
-        uncredentialed,
-    };
+    use super::{ClaimFile, commit_all, idle, patch_id, uncredentialed};
     use crate::git::{Oid, git};
     use std::process::Command;
 
@@ -1584,17 +1314,6 @@ mod tests {
         sh(&work, &["add", "."]);
         sh(&work, &["commit", "-q", "-m", "base"]);
         (dir, work)
-    }
-
-    #[test]
-    fn a_reap_path_must_be_an_ignored_folder_inside_the_worktree() {
-        let (_dir, work) = repository();
-        assert!(reapable(&work, "target").is_ok());
-        for bad in [
-            "/tmp", "../x", "./target", ".git/x", ".cm/x", "a.txt", "src", "",
-        ] {
-            assert!(reapable(&work, bad).is_err(), "{bad}");
-        }
     }
 
     #[test]
@@ -1678,7 +1397,7 @@ mod tests {
     #[test]
     fn a_check_claim_is_refused_before_any_worktree_is_made() {
         let (_dir, work) = repository();
-        let mut file = claim_file(&work, &[]);
+        let mut file = claim_file(&work);
         file.card_kind = crate::api::types::CardKind::Check;
         let empty = tempfile::tempdir().unwrap();
         let refused = super::check_out(empty.path(), &file, true, false, None, &[]).unwrap_err();
@@ -1690,12 +1409,12 @@ mod tests {
         assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
     }
 
-    fn claim_file(work: &std::path::Path, reap: &[&str]) -> ClaimFile {
+    fn claim_file(work: &std::path::Path) -> ClaimFile {
         let file = ClaimFile {
             epoch: "demo".parse().unwrap(),
             lane: "review".parse().unwrap(),
             launch: "launch-1".parse().unwrap(),
-            reap: reap.iter().map(|p| (*p).to_owned()).collect(),
+            reap: Vec::new(),
             tip: id(work, "HEAD"),
             direct: false,
             card: "card-1".to_owned(),
@@ -1715,26 +1434,6 @@ mod tests {
         )
         .unwrap();
         file
-    }
-
-    #[test]
-    fn the_lease_is_read_again_before_each_delete() {
-        let (_dir, work) = repository();
-        std::fs::write(work.join(".gitignore"), "/target/\n/out/\n").unwrap();
-        for path in ["target/debug", "out/x"] {
-            std::fs::create_dir_all(work.join(path)).unwrap();
-        }
-        let file = claim_file(&work, &["target", "out"]);
-        let calls = std::cell::Cell::new(0u64);
-        reap(&work, &file, || {
-            calls.set(calls.get() + 1);
-            match calls.get() {
-                1 => 50,
-                _ => 150,
-            }
-        });
-        assert!(!work.join("target").exists(), "a live lease deletes it");
-        assert!(work.join("out/x").exists(), "deleted after the lease ended");
     }
 
     /// Two changes, the same but for one file's bytes, under a branch per change.
@@ -1854,90 +1553,6 @@ mod tests {
         assert!(status.success());
         std::fs::write(work.join(name), "edited\n").unwrap();
         assert!(commit_all(&work, "work").is_err());
-    }
-
-    /// Cells Pr1 and Pr6: inside is by device and inode, whatever names the directory, and
-    /// a tree that cannot be read whole is no answer.
-    #[test]
-    fn a_directory_is_inside_by_what_it_is_not_by_its_name() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let tree = dir.path().join("tree");
-        let deep = tree.join("target/debug/deps");
-        let sibling = dir.path().join("sibling");
-        std::fs::create_dir_all(&deep).unwrap();
-        std::fs::create_dir_all(&sibling).unwrap();
-        let alias = dir.path().join("alias");
-        std::os::unix::fs::symlink(tree.join("target/debug"), &alias).unwrap();
-        std::os::unix::fs::symlink(&sibling, tree.join("out")).unwrap();
-        let (_, inside) = directories(&tree).unwrap();
-        assert!(inside.contains(&identity(&alias).unwrap()), "another name");
-        assert!(inside.contains(&identity(&deep).unwrap()), "a nested one");
-        assert!(
-            !inside.contains(&identity(&sibling).unwrap()),
-            "a sibling, by a link"
-        );
-        let locked = tree.join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unread = directories(&tree);
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(unread.is_err());
-    }
-
-    /// Case table 6, Id5: a tree named by a path so long that its entries' paths pass the
-    /// system's limit is walked whole, from its canonical path.
-    #[test]
-    fn a_tree_named_by_a_long_path_is_walked_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let tree = dir.path().join("tree");
-        let child = tree.join("c".repeat(40));
-        std::fs::create_dir_all(&child).unwrap();
-        let limit = match cfg!(target_os = "linux") {
-            true => 4096,
-            false => 1024,
-        };
-        let mut padded = tree.clone().into_os_string();
-        while padded.len() < limit - 20 {
-            padded.push("/.");
-        }
-        let (_, found) = directories(std::path::Path::new(&padded)).unwrap();
-        assert!(
-            found.contains(&identity(&child).unwrap()),
-            "a folder left out"
-        );
-    }
-
-    /// Id3: a folder that can be listed and not searched leaves its entries unread, which
-    /// is no answer, not a smaller tree.
-    #[test]
-    fn a_folder_that_cannot_be_searched_is_no_answer() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let shut = dir.path().join("tree/shut");
-        std::fs::create_dir_all(shut.join("inner")).unwrap();
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o444)).unwrap();
-        let walked = directories(&dir.path().join("tree"));
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(walked.is_err(), "{walked:?}");
-    }
-
-    /// Id8: a directory the walk did not see, under the top, is inside by its ancestors; one
-    /// beside the tree is not.
-    #[test]
-    fn a_directory_the_walk_missed_is_inside_by_its_ancestors() {
-        let dir = tempfile::tempdir().unwrap();
-        let tree = dir.path().join("tree");
-        std::fs::create_dir_all(&tree).unwrap();
-        let (top, found) = directories(&tree).unwrap();
-        let later = tree.join("later/deep");
-        let beside = dir.path().join("beside");
-        std::fs::create_dir_all(&later).unwrap();
-        std::fs::create_dir_all(&beside).unwrap();
-        let later = std::fs::canonicalize(&later).unwrap();
-        assert!(!found.contains(&identity(&later).unwrap()));
-        assert!(below(&later, top).unwrap());
-        assert!(!below(&std::fs::canonicalize(&beside).unwrap(), top).unwrap());
     }
 
     /// Case table 7, K4: credentials are cut from what cm prints or gives `gh`.

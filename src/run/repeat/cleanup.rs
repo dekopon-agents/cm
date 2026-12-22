@@ -1,255 +1,227 @@
-//! Reclaim builds only after both the card and its worker have finished.
+//! A launch log guards both cleanup steps. Exit frees scratch space, but
+//! only a terminal card can give up a retry source.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{History, Interrupt, Lane, Pass, SHIP, history};
+use super::{Interrupt, Lane, Pass, SHIP, history};
 use crate::api::types::StateView;
 use crate::error::Error;
+use crate::git;
 use crate::id::{Id, same};
-use crate::worktree::ClaimFile;
+use crate::worktree::{self, ClaimFile};
+
+pub(super) enum Stage {
+    WaitingForCard,
+    Finished,
+}
+
+enum Owner<'a> {
+    Worker { lane: &'a str, launch: &'a Id },
+    Session,
+}
+
+struct Sweep<'a> {
+    epoch: &'a Id,
+    lineage: &'a str,
+    finished: BTreeMap<String, bool>,
+    interrupt: &'a mut Interrupt,
+    clean: &'a mut BTreeMap<PathBuf, Stage>,
+}
 
 impl Pass<'_> {
-    pub(super) async fn clear_builds(
+    pub(super) async fn clear_clones(
         &mut self,
         epoch: &Id,
         lineage: &str,
         claims: &history::History,
     ) {
         let Ok(config) = self.config else { return };
-        for start @ (lane, launch, card) in self.history.claimed_starts(claims) {
+        let mut sweep = Sweep {
+            epoch,
+            lineage,
+            finished: BTreeMap::new(),
+            interrupt: self.interrupt,
+            clean: self.clean,
+        };
+        for (lane, launch, card) in self.history.claimed_starts(claims) {
             let Some(root) = config.runner.lane(lane).and_then(Lane::worktrees) else {
                 continue;
             };
-            if same(lane, SHIP) {
+            let dir = root.join(launch.as_str());
+            if same(lane, SHIP) || matches!(sweep.clean.get(&dir), Some(Stage::Finished)) {
                 continue;
             }
-            if let Err(error) = clear_clone(
-                self.history,
-                root,
-                epoch,
-                lineage,
-                start,
-                self.interrupt,
-                self.clean,
-            )
-            .await
-            {
-                tracing::info!(lane, %launch, card, "cm run: cannot clear builds: {error}");
+            let locks = match self.history.lock_logs(lane, launch) {
+                Ok(locks) => locks,
+                Err(error) => {
+                    tracing::info!(%launch, "cm run: cannot lock launch logs: {error}");
+                    continue;
+                }
+            };
+            if !locks.is_empty() {
+                sweep
+                    .visit(&dir, card, Owner::Worker { lane, launch })
+                    .await;
             }
-            if matches!(self.interrupt, Interrupt::Stopped) {
+            if matches!(sweep.interrupt, Interrupt::Stopped) {
+                return;
+            }
+        }
+        let Some(table) = &config.runner.adjudicate else {
+            return;
+        };
+        let sessions = match table.sessions(epoch) {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                tracing::info!("cm run: cannot find adjudicator sessions: {error}");
+                return;
+            }
+        };
+        for (dir, log, card) in sessions {
+            if let Err(error) = sweep.session(&dir, &log, &card).await {
+                tracing::info!("cm run: keeping session {}: {error}", dir.display());
+            }
+            if matches!(sweep.interrupt, Interrupt::Stopped) {
                 break;
             }
         }
     }
 }
 
-async fn clear_clone(
-    history: &History,
-    root: &Path,
-    epoch: &Id,
-    lineage: &str,
-    (lane, launch, card): (&str, &Id, &str),
-    interrupt: &mut Interrupt,
-    clean: &mut BTreeSet<PathBuf>,
-) -> Result<(), Error> {
-    let dir = root.join(launch.as_str());
-    if clean.contains(&dir) || !is_dir(&dir)? {
-        return Ok(());
-    }
-    let locks = history.lock_logs(lane, launch)?;
-    if locks.is_empty() || interrupt.wait(Duration::ZERO).await {
-        return Ok(());
-    }
-    let state = crate::setup::state_dir(epoch)?;
-    let builds = builds(&dir, &state)?;
-    if builds.is_empty() {
-        // The worker has exited, so nothing builds here again.
-        clean.insert(dir);
-        return Ok(());
-    }
-    if interrupt.wait(Duration::ZERO).await {
-        return Ok(());
-    }
-    // A submission or ask ends the claim but can leave the card live.
-    let view = history::standing(epoch, card).await?;
-    if view.lineage != lineage
-        || !same(&view.line.card, card)
-        || !matches!(
-            view.detail.standing,
-            StateView::JudgedView(_)
-                | StateView::DoneView(_)
-                | StateView::ForcedView(_)
-                | StateView::CancelledView(_)
-        )
-    {
-        return Ok(());
+impl Sweep<'_> {
+    async fn session(&mut self, dir: &Path, log: &Path, card: &str) -> Result<(), Error> {
+        if !is_dir(dir)? || !regular(log)? || metadata(&dir.join(".git"))?.is_some() {
+            return Ok(());
+        }
+        let Some(_lock) = super::super::setup::lock_log(log)? else {
+            return Ok(());
+        };
+        let mut todo = vec![dir.to_owned()];
+        while let Some(parent) = todo.pop() {
+            for child in directories(&parent)? {
+                if child.ends_with(".cm") {
+                    continue;
+                }
+                // Stop at the first checkout, including a linked worktree.
+                if metadata(&child.join(".git"))?.is_some() {
+                    self.visit(&child, card, Owner::Session).await;
+                    if matches!(self.interrupt, Interrupt::Stopped) {
+                        return Ok(());
+                    }
+                } else {
+                    todo.push(child);
+                }
+            }
+        }
+        Ok(())
     }
 
-    // A network read or an earlier removal may have taken some time.
-    // Check the clone immediately before each deletion.
-    for build in builds {
-        if interrupt.wait(Duration::ZERO).await
-            || !is_dir(&dir)?
-            || !is_dir(&dir.join(".cm"))?
-            || !metadata(&dir.join(crate::worktree::CLAIM))?.is_some_and(|m| m.is_file())
-        {
-            return Ok(());
+    async fn visit(&mut self, dir: &Path, card: &str, owner: Owner<'_>) {
+        if matches!(self.clean.get(dir), Some(Stage::Finished)) {
+            return;
         }
-        let claim = ClaimFile::held(&dir, launch)?;
-        if claim.epoch != *epoch || !same(claim.lane.as_str(), lane) || !same(&claim.card, card) {
-            return Ok(());
+        if let Err(error) = self.clear(dir, card, owner).await {
+            tracing::info!(card, "cm run: keeping {}: {error}", dir.display());
         }
-        build.clear(&dir, &state)?;
     }
-    // What is left holds a checkout. Do not walk it again on every pass.
-    clean.insert(dir);
-    Ok(())
+
+    async fn clear(&mut self, dir: &Path, card: &str, owner: Owner<'_>) -> Result<(), Error> {
+        if !is_dir(dir)? || !is_dir(&dir.join(".git"))? {
+            return Ok(());
+        }
+        // A path can be reused while we wait for the API or origin.
+        let lock = worktree::lock_pending(dir)?;
+        let owned = || -> Result<bool, Error> {
+            let current = dir.symlink_metadata().map_err(|e| Error::io(dir, e))?;
+            worktree::check_locked(dir, &lock, current)?;
+            if !is_dir(&dir.join(".git"))? {
+                return Ok(false);
+            }
+            let Owner::Worker { lane, launch } = owner else {
+                return Ok(true);
+            };
+            if !is_dir(&dir.join(".cm"))? || !regular(&dir.join(worktree::CLAIM))? {
+                return Ok(false);
+            }
+            let claim = ClaimFile::held(dir, launch)?;
+            Ok(claim.epoch == *self.epoch
+                && same(claim.lane.as_str(), lane)
+                && same(&claim.card, card)
+                && claim.card_kind != crate::api::types::CardKind::Ship)
+        };
+        if !owned()? || self.interrupt.wait(Duration::ZERO).await {
+            return Ok(());
+        }
+        if !self.clean.contains_key(dir) {
+            git::top(dir)?;
+            // One -f protects checkouts Git recognizes. A broken .git file
+            // would not get that protection, so check before cleaning too.
+            nested(dir)?;
+            if self.interrupt.wait(Duration::ZERO).await || !owned()? {
+                return Ok(());
+            }
+            git::git(dir, &["clean", "-dfqX", "-e", "!/.cm/", "-e", "!/.cm/*"])?;
+            self.clean.insert(dir.to_owned(), Stage::WaitingForCard);
+        }
+        let finished = match self.finished.entry(card.to_ascii_lowercase()) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let view = history::standing(self.epoch, card).await?;
+                *entry.insert(
+                    view.lineage == self.lineage
+                        && same(&view.line.card, card)
+                        && matches!(
+                            view.detail.standing,
+                            StateView::JudgedView(_)
+                                | StateView::DoneView(_)
+                                | StateView::ForcedView(_)
+                                | StateView::CancelledView(_)
+                        ),
+                )
+            }
+        };
+        if !finished || self.interrupt.wait(Duration::ZERO).await || !owned()? {
+            return Ok(());
+        }
+        // Report each retained clone once, even if origin cannot be reached.
+        self.clean.insert(dir.to_owned(), Stage::Finished);
+        git::top(dir)?;
+        worktree::disposable(dir)?;
+        // Recheck after the network round trip, still holding the launch log.
+        if self.interrupt.wait(Duration::ZERO).await || !owned()? {
+            return Ok(());
+        }
+        if nested(dir)? || metadata(&dir.join(".git/worktrees"))?.is_some() {
+            return Err(Error::Input("nested checkout or linked worktree".into()));
+        }
+        worktree::check_changes(dir)?;
+        if owned()? && !self.interrupt.wait(Duration::ZERO).await {
+            remove_clone(dir)?;
+        }
+        Ok(())
+    }
 }
 
-// Walk ordinary source directories once. At a target, switch to the bounded
-// search for unpacked checkouts instead of walking through build artifacts.
-fn builds(dir: &Path, state: &Path) -> Result<Vec<Build>, Error> {
-    let mut found = Vec::new();
+// Never descend into a nested checkout, including a worktree with a .git file.
+// Look up .git by name so that the filesystem determines case sensitivity.
+fn nested(dir: &Path) -> Result<bool, Error> {
+    let mut found = false;
     let mut todo = vec![dir.to_owned()];
     while let Some(parent) = todo.pop() {
-        for path in directories(&parent)? {
-            if !path.ends_with("target") {
-                todo.push(path);
-                continue;
-            }
-            if parent == dir {
-                scan_target(&path, state, &mut found, true)?;
-            } else if manifest(&parent)? {
-                // Avoid starting Git for empty targets on every later pass.
-                let mut candidates = Vec::new();
-                scan_target(&path, state, &mut candidates, true)?;
-                if !candidates.is_empty() && ignored(dir, &path)? {
-                    found.extend(candidates);
-                }
+        for child in directories(&parent)? {
+            if metadata(&child.join(".git"))?.is_some() {
+                git::bytes(&child, &["rev-parse", "--resolve-git-dir", ".git"])?;
+                found = true;
+            } else {
+                todo.push(child);
             }
         }
     }
     Ok(found)
-}
-
-fn ignored(dir: &Path, target: &Path) -> Result<bool, Error> {
-    let relative = target
-        .strip_prefix(dir)
-        .map_err(|e| Error::Input(e.to_string()))?;
-    let name = relative
-        .to_str()
-        .ok_or_else(|| Error::Input(format!("{} is not UTF-8", relative.display())))?;
-    crate::git::ignored(dir, name)
-}
-
-fn scan_target(
-    target: &Path,
-    state: &Path,
-    found: &mut Vec<Build>,
-    copies: bool,
-) -> Result<(), Error> {
-    for path in directories(target)? {
-        if let Some(build) = candidate(&path, state)? {
-            found.push(build);
-            continue;
-        }
-        // A cross-compilation target or a custom target directory holds profile
-        // folders, but may hold logs and source too. Take only the builds.
-        let children = directories(&path)?;
-        let mut profiles = Vec::new();
-        for child in children.iter().filter(|child| !is_doc(child)) {
-            profiles.extend(candidate(child, state)?);
-        }
-        if !profiles.is_empty() && !source(&path)? {
-            // This doc is only looked for beside profiles, so it must go first:
-            // an interrupted pass then leaves them for the next one to find.
-            found.extend(candidate(&path.join("doc"), state)?);
-        }
-        found.extend(profiles);
-        if copies {
-            for copy in std::iter::once(path).chain(children) {
-                let nested = copy.join("target");
-                if manifest(&copy)? && is_dir(&nested)? {
-                    scan_target(&nested, state, found, false)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn candidate(path: &Path, state: &Path) -> Result<Option<Build>, Error> {
-    let Some(entry) = metadata(path)?.filter(fs::Metadata::is_dir) else {
-        return Ok(None);
-    };
-    let retry = marker(state, path, &entry);
-    let marked = if is_doc(path) {
-        // Cargo reserves the name doc, so require rustdoc's own marker.
-        is_dir(&path.join("static.files"))?
-    } else {
-        // Cargo 1.100 stores fingerprints per unit but still locks the profile.
-        is_dir(&path.join(".fingerprint"))?
-            || metadata(&path.join(".cargo-lock"))?.is_some_and(|m| m.is_file())
-    };
-    if !marked && metadata(&retry)?.is_none() {
-        return Ok(None);
-    }
-    // Source unpacked over a build, or directly into one, outweighs the space.
-    if source(path)? {
-        return Ok(None);
-    }
-    for child in directories(path)? {
-        if source(&child)? {
-            return Ok(None);
-        }
-    }
-    Ok(Some(Build {
-        path: path.to_owned(),
-        retry,
-    }))
-}
-
-fn is_doc(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("doc"))
-}
-
-fn source(dir: &Path) -> Result<bool, Error> {
-    // A linked worktree has a .git file instead of a folder.
-    Ok(metadata(&dir.join(".git"))?.is_some() || metadata(&dir.join("Cargo.toml"))?.is_some())
-}
-
-// Cargo and rustdoc never write .git, so one at any depth is somebody's work.
-// Links are not followed, and a folder that cannot be read is an error. Each
-// folder is asked for .git by name, as Git does: a Mac's disk ignores case.
-fn holds_checkout(dir: &Path) -> Result<bool, Error> {
-    let mut todo = vec![dir.to_owned()];
-    while let Some(parent) = todo.pop() {
-        if metadata(&parent.join(".git"))?.is_some() {
-            return Ok(true);
-        }
-        let io = |error| Error::io(&parent, error);
-        for entry in fs::read_dir(&parent).map_err(io)? {
-            let entry = entry.map_err(io)?;
-            if entry.file_type().map_err(io)?.is_dir() {
-                todo.push(entry.path());
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn manifest(dir: &Path) -> Result<bool, Error> {
-    Ok(metadata(&dir.join("Cargo.toml"))?.is_some_and(|m| m.is_file()))
-}
-
-fn is_dir(path: &Path) -> Result<bool, Error> {
-    Ok(metadata(path)?.is_some_and(|m| m.is_dir()))
 }
 
 fn directories(parent: &Path) -> Result<Vec<PathBuf>, Error> {
@@ -257,62 +229,38 @@ fn directories(parent: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut dirs = Vec::new();
     for entry in fs::read_dir(parent).map_err(io)? {
         let entry = entry.map_err(io)?;
-        if entry.file_type().map_err(io)?.is_dir()
-            && entry.file_name() != ".git"
-            && entry.file_name() != ".cm"
-        {
+        if entry.file_type().map_err(io)?.is_dir() && entry.file_name() != ".git" {
             dirs.push(entry.path());
         }
     }
     Ok(dirs)
 }
 
-struct Build {
-    path: PathBuf,
-    retry: PathBuf,
-}
-
-// remove_dir_all can lose the build markers first. Keep the evidence outside the
-// clone, tied to this directory, and never take a deletion path from it.
-fn marker(state: &Path, path: &Path, entry: &fs::Metadata) -> PathBuf {
-    let key = crate::git::sha256(path.as_os_str().as_encoded_bytes());
-    state.join(format!("removing-{key}-{}-{}", entry.dev(), entry.ino()))
-}
-
-impl Build {
-    fn clear(&self, dir: &Path, state: &Path) -> Result<(), Error> {
-        // Recheck every intermediate directory from the clone down, without
-        // following a link that replaced a source or target directory.
-        let mut path = dir.to_owned();
-        let relative = self
-            .path
-            .strip_prefix(dir)
-            .map_err(|e| Error::Input(e.to_string()))?;
-        for part in relative {
-            if !is_dir(&path)? {
-                return Ok(());
-            }
-            path.push(part);
+fn remove_clone(dir: &Path) -> Result<(), Error> {
+    let io = |error| Error::io(dir, error);
+    let mut records = false;
+    for entry in fs::read_dir(dir).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        if entry.file_name() == ".cm" {
+            records = true;
+        } else if entry.file_type().map_err(io)?.is_dir() {
+            fs::remove_dir_all(entry.path()).map_err(io)?;
+        } else {
+            fs::remove_file(entry.path()).map_err(io)?;
         }
-        let Some(entry) = metadata(&path)?.filter(fs::Metadata::is_dir) else {
-            return Ok(());
-        };
-        if marker(state, &path, &entry) != self.retry {
-            return Ok(());
-        }
-        // Look here, not in the search: this walks the whole build, and the
-        // search also runs on every pass for cards that are still live.
-        if holds_checkout(&path)? {
-            return Ok(());
-        }
-        match fs::File::create_new(&self.retry) {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(Error::io(&self.retry, error)),
-        }
-        fs::remove_dir_all(&path).map_err(|e| Error::io(&path, e))?;
-        fs::remove_file(&self.retry).map_err(|e| Error::io(&self.retry, e))
     }
+    if !records {
+        fs::remove_dir(dir).map_err(io)?;
+    }
+    Ok(())
+}
+
+fn regular(path: &Path) -> Result<bool, Error> {
+    Ok(metadata(path)?.is_some_and(|m| m.is_file()))
+}
+
+fn is_dir(path: &Path) -> Result<bool, Error> {
+    Ok(metadata(path)?.is_some_and(|m| m.is_dir()))
 }
 
 fn metadata(path: &Path) -> Result<Option<fs::Metadata>, Error> {

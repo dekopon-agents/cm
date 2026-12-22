@@ -677,30 +677,6 @@ impl Failure {
             | Self::TimedOut { command, .. } => command,
         }
     }
-
-    pub(crate) fn probe_reason(&self, program: &str) -> String {
-        match self {
-            Self::TimedOut {
-                limit:
-                    Limit::Run {
-                        class: Class::Probe,
-                        effective,
-                    },
-                cleanup,
-                ..
-            } => {
-                let mut why = format!(
-                    "{program} gave no answer in {} seconds",
-                    effective.as_secs()
-                );
-                for error in cleanup {
-                    why.push_str(&format!("; {error}"));
-                }
-                why
-            }
-            _ => format!("{program}: {self}"),
-        }
-    }
 }
 
 impl fmt::Display for Failure {
