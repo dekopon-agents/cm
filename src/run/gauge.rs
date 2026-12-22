@@ -4,7 +4,9 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::path::Path;
 use std::process::ExitStatus;
+use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -350,22 +352,66 @@ fn check_codex<'a>(
     Ok(())
 }
 
+/// Only real readings can lift a vendor hold. Reserves do not affect it.
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+pub(super) struct Windows {
+    pub(super) primary: VendorWindow,
+    pub(super) weekly: VendorWindow,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+pub(super) enum VendorWindow {
+    #[default]
+    Unknown,
+    BelowLimit,
+    Full(Option<SystemTime>),
+}
+
+impl VendorWindow {
+    pub(super) fn with_full(self, reading: Self) -> Self {
+        match (self, reading) {
+            (Self::Full(old), Self::Full(new)) => Self::Full(old.max(new)),
+            (_, Self::Full(_)) => reading,
+            _ => self,
+        }
+    }
+
+    fn after_retry(self, first: Self) -> Self {
+        match self {
+            Self::BelowLimit => self,
+            _ => self.with_full(first),
+        }
+    }
+
+    fn read(usage: Option<&Usage>) -> Self {
+        match usage {
+            None => Self::Unknown,
+            Some(value) if value.used < 100.0 => Self::BelowLimit,
+            Some(value) => Self::Full(match &value.reset {
+                Ok(time) => Some(SystemTime::from(time.instant)),
+                Err(error) => {
+                    tracing::debug!(%error, "no reset for full usage window");
+                    None
+                }
+            }),
+        }
+    }
+}
+
 struct Usage {
     used: f64,
     reset: Result<ResetTime, NoReset>,
 }
 
 impl Usage {
-    fn parse(value: &Value, window: Window) -> Result<Self, ReadError> {
-        let used = value["usedPercent"]
-            .as_f64()
-            .ok_or(ReadError::MissingPercentage(window))?;
+    fn parse(value: &Value) -> Option<Self> {
+        let used = value["usedPercent"].as_f64()?;
         let reset = match &value["resetsAt"] {
             Value::Null => Err(NoReset::Missing),
             Value::String(text) => ResetTime::parse(text).map_err(NoReset::Invalid),
             _ => Err(NoReset::NotString),
         };
-        Ok(Self { used, reset })
+        Some(Self { used, reset })
     }
 
     fn detail(&self, window: Window) -> String {
@@ -382,16 +428,23 @@ struct Reading {
 }
 
 impl Reading {
-    fn from_json(stdout: &[u8]) -> Result<Self, ReadError> {
+    fn from_json(stdout: &[u8], windows: &mut Windows) -> Result<Self, ReadError> {
         let value: Value = serde_json::from_slice(stdout).map_err(ReadError::Json)?;
         let usage = &value[0]["usage"];
         let primary = &usage["primary"];
         let secondary = &usage["secondary"];
+        let short = Usage::parse(primary);
+        let week = Usage::parse(secondary);
+        // A vendor refusal tracks raw windows even on a partial read or when
+        // the primary has no duration. Validate the whole gauge separately.
+        windows.primary = VendorWindow::read(short.as_ref());
+        windows.weekly = VendorWindow::read(week.as_ref());
+
         let five_hour = (primary["windowMinutes"].as_f64() == Some(300.0))
-            .then(|| Usage::parse(primary, Window::FiveHour))
+            .then_some(short.ok_or(ReadError::MissingPercentage(Window::FiveHour)))
             .transpose()?;
         let weekly = (!secondary.is_null())
-            .then(|| Usage::parse(secondary, Window::Weekly))
+            .then_some(week.ok_or(ReadError::MissingPercentage(Window::Weekly)))
             .transpose()?;
         if five_hour.is_none() && weekly.is_none() {
             return Err(ReadError::NoWindows);
@@ -468,7 +521,7 @@ impl fmt::Display for Failure {
     }
 }
 
-fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
+fn read(profile_dir: Option<&Path>, windows: &mut Windows) -> Result<Reading, Failure> {
     let mut command = Spec::new("codexbar");
     let args: &[_] = match profile_dir {
         None => {
@@ -488,7 +541,7 @@ fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
         )
         .map_err(Failure::Run)?;
     let reading = match out.status.success() {
-        true => Reading::from_json(&out.stdout),
+        true => Reading::from_json(&out.stdout, windows),
         false => Err(ReadError::Exit(out.status)),
     };
     reading.map_err(|why| Failure::Answer {
@@ -567,15 +620,16 @@ impl<'o> Gate<'o> {
         gauge_override: Option<&'o Override>,
         notices: &mut Notices,
         interrupted: impl Future<Output = bool>,
-    ) -> Option<Self> {
-        let first = read(profile_dir);
+    ) -> Option<(Self, Windows)> {
+        let mut windows = Windows::default();
+        let first = read(profile_dir, &mut windows);
         if let Err(error) = &first
             && interrupted.await
         {
             tracing::debug!(%account, %error, "gauge retry interrupted");
             return None;
         }
-        let reading = Self::retry(account, profile_dir, first);
+        let reading = Self::retry(account, profile_dir, first, &mut windows);
         let gate = Self::new("cm run", account, reading, reserve, gauge_override);
         notices.gauge(
             account,
@@ -587,7 +641,7 @@ impl<'o> Gate<'o> {
                 )
             }),
         );
-        Some(gate)
+        Some((gate, windows))
     }
 
     pub(super) fn manual(
@@ -596,7 +650,9 @@ impl<'o> Gate<'o> {
         reserve: Reserve,
         gauge_override: Option<&'o Override>,
     ) -> Self {
-        let reading = Self::retry(account, profile_dir, read(profile_dir));
+        let mut windows = Windows::default();
+        let first = read(profile_dir, &mut windows);
+        let reading = Self::retry(account, profile_dir, first, &mut windows);
         Self::new("cm work", account, reading, reserve, gauge_override)
     }
 
@@ -604,10 +660,15 @@ impl<'o> Gate<'o> {
         account: Account<'_>,
         profile_dir: Option<&Path>,
         first: Result<Reading, Failure>,
+        windows: &mut Windows,
     ) -> Result<Reading, Box<Unread>> {
         first.or_else(|first| {
             tracing::debug!(%account, error = %first, "retrying gauge");
-            read(profile_dir).map_err(|retry| Box::new(Unread { first, retry }))
+            let previous = std::mem::take(windows);
+            let retry = read(profile_dir, windows);
+            windows.primary = windows.primary.after_retry(previous.primary);
+            windows.weekly = windows.weekly.after_retry(previous.weekly);
+            retry.map_err(|retry| Box::new(Unread { first, retry }))
         })
     }
 
@@ -770,7 +831,10 @@ mod tests {
     use serde_json::json;
 
     fn parse(usage: Value) -> Result<Reading, ReadError> {
-        Reading::from_json(json!([{"usage": usage}]).to_string().as_bytes())
+        Reading::from_json(
+            json!([{"usage": usage}]).to_string().as_bytes(),
+            &mut Windows::default(),
+        )
     }
 
     #[test]

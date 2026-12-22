@@ -185,9 +185,6 @@ fn minute() -> Duration {
     Duration::from_secs(60)
 }
 
-/// The check whose failure can stand for jobs that were cancelled or timed out behind it.
-const SUMMARY: &str = "quality (stable)";
-
 enum Checks {
     Passed,
     /// Still running, including the names of required checks not yet reported.
@@ -428,7 +425,11 @@ pub(super) async fn run(
         Ok(named) => named,
         Err(why) => return Ok(End::Release(why)),
     };
-    let pass = Pass::start(epoch, held, &claimed.card, named, dir, status).await?;
+    let summary = directs
+        .summaries
+        .get(&named.repo.to_ascii_lowercase())
+        .map(String::as_str);
+    let pass = Pass::start(epoch, held, &claimed.card, named, dir, status, summary).await?;
     // Keep the one-off check and ordinary release after the note read.
     if status.is_none()
         && let Some(why) = wrong_repository(&checkout_origin(dir)?, &pass.forge.repo)
@@ -442,6 +443,7 @@ pub(super) async fn run(
 }
 
 struct Pass<'a> {
+    summary: Option<&'a str>,
     status: Option<&'a Path>,
     card: String,
     epoch: &'a Id,
@@ -451,6 +453,8 @@ struct Pass<'a> {
     notes: Vec<String>,
     deadline: Instant,
     minute: Duration,
+    #[cfg(debug_assertions)]
+    stepped: Option<std::cell::Cell<Instant>>,
 }
 
 impl<'a> Pass<'a> {
@@ -465,9 +469,11 @@ impl<'a> Pass<'a> {
         named: Named,
         dir: &'a Path,
         status: Option<&'a Path>,
+        summary: Option<&'a str>,
     ) -> Result<Self, Error> {
         let minute = minute();
-        let deadline = Instant::now() + minute * 120;
+        let start = Instant::now();
+        let deadline = start + minute * 120;
         let view = call!(with(epoch, "read")?, get_card, epoch.as_str(), card)?;
         let asked: Vec<u64> = (view.history.iter())
             .filter_map(|row| match &row.event {
@@ -481,6 +487,7 @@ impl<'a> Pass<'a> {
         let notes = notes
             .filter(|n| !matches!(note(&n.note), Note::Closed) || asked.contains(&n.generation));
         Ok(Self {
+            summary,
             status,
             card: card.to_owned(),
             epoch,
@@ -494,6 +501,8 @@ impl<'a> Pass<'a> {
             notes: notes.map(|n| n.note).collect(),
             deadline,
             minute,
+            #[cfg(debug_assertions)]
+            stepped: std::env::var_os("CM_TEST_SHIP_STEP").map(|_| std::cell::Cell::new(start)),
         })
     }
 
@@ -609,8 +618,23 @@ impl<'a> Pass<'a> {
         Ok(())
     }
 
+    // Scripted forge answers take no simulated time. Only a poll wait advances
+    // the clock, including retries and the grace period for missing workflows.
+    fn now(&self) -> Instant {
+        #[cfg(debug_assertions)]
+        if let Some(clock) = &self.stepped {
+            return clock.get();
+        }
+        Instant::now()
+    }
+
     /// Waits a minute, or what is left of the two hours; false once they have run out.
     async fn wait(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if let Some(clock) = &self.stepped {
+            clock.set((clock.get() + self.minute).min(self.deadline));
+            return clock.get() < self.deadline;
+        }
         let left = self.deadline.saturating_duration_since(Instant::now());
         tokio::time::sleep(left.min(self.minute)).await;
         Instant::now() < self.deadline
@@ -825,7 +849,7 @@ impl<'a> Pass<'a> {
             // The jobs API may already show the new attempt while the required check still
             // names the one the retry note re-ran.
             if !timed && !self.reran(&job) {
-                if check.name == SUMMARY && check.state == "FAILURE" {
+                if Some(check.name.as_str()) == self.summary && check.state == "FAILURE" {
                     // A failed test job can itself cause its siblings to be cancelled.
                     match self.patient(|f| f.summary(&run, &job)).await? {
                         forge::Summary::Pending => {

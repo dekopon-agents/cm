@@ -169,7 +169,7 @@ to arrange for the result to appear in `.cm/result.json`.
 Preflight, review and ship harnesses must include `blocked` alongside `verdict` and
 `findings`. Set it to `null` if you checked anything. If you could check nothing,
 set it to a string explaining why. cm then ignores the verdict and findings and
-releases the claim. The attempt still counts, and no round is spent.
+releases the claim with its usage. This spends neither an attempt nor a round.
 
 ## Runner
 
@@ -275,6 +275,15 @@ uses the ship token and the target repository's merge queue, writes to
 `<logs>/<launch>.log` and can finish after the loop exits. A restarted loop
 counts workers still holding their log locks against that capacity.
 Enable the merge queue on every target branch. A missing queue pauses all shipping.
+
+For a queued repository, set `summary` to the required check that reports the results of
+other jobs. When it fails, ship inspects the jobs behind it for failures, cancellations
+and timeouts. Without this setting, ship treats each failed check as its own job.
+
+```toml
+[lanes.ship.repositories."dekopon-agents/dekopon"]
+summary = "quality (stable)"
+```
 
 A repository that takes direct commits instead ships without a queue:
 
@@ -392,6 +401,11 @@ To authorize starts past a weekly gauge ceiling, add a top-level `push_through` 
 settings file, before any tables. It never lifts a 5-hour hold. Delete the entry to withdraw
 authorization for the next pass.
 
+A vendor usage refusal stops all new workers and adjudicators on that account even with
+`push_through` or `gauge_override`, until the last full window resets or a reading shows
+all windows below 100%, or for 30 minutes if no window was full.
+The loop keeps refusals across restarts. A refusal before any token use costs no attempt.
+
 ```toml
 push_through = [
   { account = "codex", until = "2026-12-14T00:00:00Z" },
@@ -485,7 +499,8 @@ worker stops polling without sending a verdict or removing an existing queue ent
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
 pass to two, then four, up to ten minutes.
-A successful setup clears the streak. The loop checks for completed setups between starts
+A reader that checked nothing counts toward the same streak. Any other reader result
+or a successful setup for other work clears it. The loop checks for completed setups between starts
 and during API read outages. On restart it uses API start history and local setup records
 to recover the streak. It keeps the saved retry deadline or calculates it from the last
 failure if no deadline was saved.
@@ -503,33 +518,50 @@ API has the history, the board also shows each lane's total setup releases.
 
 ### Releases every N cards
 
-With a `[release]` table in the runner settings, the loop cuts a release of one repository
-each time `every` cards cm shipped have merged into its `main` since the newest release. It
-reads the table each pass, after the pass's starts, through the `gh` on `PATH`.
+Give each asset its own `[release.<name>]` table. Use lowercase letters, digits and
+hyphens for the name. The loop reads the settings each pass and uses `gh` on `PATH`
+after starting workers. Each asset cuts independently when `every` card merges have
+landed on its repository's `main` since its newest tag.
 
 ```toml
-[release]
-repository = "example-org/example-app"
+[release.dekopon]
+repository = "dekopon-agents/dekopon"
 every = 6
 workflow = "release.yml"
 tag_prefix = "v"
-chart_tag_prefix = "chart-"
+chart_tag_prefix = "chart-"       # optional, omit for a single tag
+floor = "semver-floor"           # default CI artifact name
 jobs = ["attest", "publish-image"]
 card_prefix = "card/"
-webhook_file = "release-webhook"   # optional: a file holding a Slack incoming webhook's address
-owner_cards = "/path/to/cards-checkout/folder"   # optional: where an owner card is written (from 1.0)
+webhook_file = "release-webhook"   # optional file holding a Slack incoming webhook address
+owner_cards = "/path/to/cards-checkout/folder"   # optional folder for owner cards
 ```
+
+Two assets in the same repository (such as `cm` and `cm-ci`) need distinct workflows,
+tag prefixes (including chart prefixes) and floor names. The loop reports conflicts at
+startup. Different repositories may reuse these values.
+
+Before upgrading, move the old `[release]` table to `[release.<name>]` and its deploy
+to `[release.<name>.deploy]`. The bare form is refused. For Dekopon use the release
+and ship entries above and set `store_schema` explicitly as below. Keep names stable.
+`release.json` and `deploy.json` keep entries by release name, including ones removed
+from the settings. At startup the standing loop checks both files even when no release
+is configured. If either uses the old single-release format, the loop names the file
+and stops without changing either file.
+
+After startup, a bad release table or an unreadable journal needed for a cut pauses
+release work. The loop logs the error, keeps renewing tokens and retries on the next
+pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
 
 The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when
 that is on `main`'s first-parent line, otherwise the commit's parent. A pull request counts
 when its merge commit is on that line after the source and its head branch starts with
-`card_prefix`. Other merges ride along in the release. The next chart version is the next
+`card_prefix`. Other merges ride along in the release. When configured, the chart takes the next
 patch of the newest chart tag.
 
-Nobody chooses the core version: it is the bump CI says the released commit needs. The loop
-reads the runs on `main`'s head and takes the newest successful one that uploaded a
-`semver-floor` artifact, one JSON file such as `{"bump": "minor"}`. `patch` and `minor` give
-that bump of the newest core tag; `major` gives a minor before 1.0. A floor from a run that did
+The loop reads the runs on `main`'s head and takes the newest successful one that uploaded
+this release's `floor` artifact. `patch` and `minor` bump the newest core tag accordingly.
+Before 1.0, `major` gives a minor. A floor from a run that did
 not succeed counts as none. While no successful run has uploaded one and a run on the head is
 still going, the pass waits. With no floor the release is the next minor. From 1.0 on, a
 `major` floor cuts nothing: the loop writes an owner card in `owner_cards`, a folder in a
@@ -542,46 +574,51 @@ floor whose download the forge refuses is read again next pass, not taken as mis
 log line and `release.json` say where the version came from: the floor and its run, or the
 fallback and why.
 
-The workflow takes `sha`, `version`, `chart_version` and `publish_commit` (empty for a preview).
-A preview run uploads a `release-preview` artifact holding one JSON file with `version`,
-`chart_version`, `source` and `commit`. Each run's `run-name` holds the word `preview` or
-`publish`, the version as its first `X.Y.Z`, and the 40-character `sha`, such as
-`Release ${{ inputs.version }} ${{ inputs.publish_commit == '' && 'preview' || 'publish' }} ${{ inputs.sha }}`.
+#### Release workflow contract
 
-The loop dispatches a preview of `main`'s head, then a publish of the artifact's `commit`,
-once the artifact names the version, source and chart version asked for and a full commit SHA.
-The publish is ready when both tags peel to that commit and each job named in `jobs` succeeded
-in the runs for the tags. A failed listed job is re-run, at most twice. Any other job that did
+- CI runs on a commit upload the configured `floor` artifact, one JSON file such as
+  `{"bump": "minor"}`.
+- The release workflow accepts `workflow_dispatch` inputs `sha` (the source commit),
+  `version`, `chart_version` only for a chart, and `publish_commit` (empty for preview).
+- Each run's `run-name` contains the word `preview` or `publish`, the version as its
+  first `X.Y.Z`, and the full 40-character source SHA. For example,
+  `Release ${{ inputs.version }} ${{ inputs.publish_commit == '' && 'preview' || 'publish' }} ${{ inputs.sha }}`.
+- The preview uploads `release-preview`, one JSON file containing the requested `version`
+  and, for a chart, `chart_version`, plus `source` equal to `sha` and `commit`, a
+  40-character SHA. The loop sends that commit as `publish_commit` to publish.
+- Publish pushes the core tag and any chart tag at `commit`. The runs those tags start
+  must include every job named in `jobs`, and all listed jobs must succeed.
+- Only for deploys, the core tag's GitHub release must list the exact configured `image`
+  under "Container images" with its `sha256:` digest beside or after it on the same line.
+
+A failed listed job is re-run, at most twice. Any other job that did
 not pass is named in the notice. Existing tags for the version, a failed run, a missing or
 mismatched artifact, a write the forge refuses (an HTTP 4xx other than credentials or rate) or
 a listed job still failing ends the release as failed. Nothing more is tried until `main` moves
 past the failed attempt's source.
 
-Each pass makes at most one write and logs a `cm run: release:` line saying where it stopped.
-It reads the release's state back from the workflow's runs, the tags and the runs for them,
-so a restarted loop carries on. `release.json` in the state directory records each write
-before it is made, and no loop makes another until the forge shows it. It also keeps the
-attempt in flight until it ends: a newer preview, dispatched by hand or not, does not replace
-it, and a listing without its preview, or without the publish the loop dispatched, makes the
-pass wait. It keeps the chart version its preview dispatch asked for, which the artifact must
-name, a publish already listed included. Its publish dispatch, of a preview it adopted too,
-keeps the chart version and commit it sends and the preview run that named them: from then on
-that preview stands for the attempt, a newer one of the same version and source included, and
-both tags must peel to that commit. It
-keeps the attempt a re-run was seen to reach: runs for the tags listed at an older attempt make
-the pass wait. A write with no clear
-answer that the forge still does not show after 30 minutes fails the attempt. A finished or
-failed release is logged once and posted as one line to the webhook. `release.json` keeps the
-line until the webhook takes it, trying again each pass.
+Each release makes at most one write per pass and logs a `cm run: release:` line saying
+where it stopped. The loop reads the workflow runs, tags and tag runs again after a restart.
+It records each write in `release.json` before making it. Until the forge shows the write,
+the loop waits on that release. A write still unconfirmed after 30 minutes fails the attempt.
+
+The attempt stays in flight until it ends. A newer preview cannot replace it, even at the
+same version and source. The loop remembers the requested chart version, if any, and
+requires the artifact to match even if a publish is already listed. When dispatching a
+publish, it records the commit, any chart version and the preview run that named them.
+All tags must peel to that commit. If a listing omits the preview or dispatched publish,
+or shows an older attempt of a re-run, the pass waits. A finished or failed release is
+logged once and posted as one line to the webhook. `release.json` keeps the line until
+the webhook takes it, trying again each pass.
 
 #### Deploying each release
 
-With `[release.deploy]` and `enabled = true`, the loop deploys its newest release once it is
+With `[release.<name>.deploy]` and `enabled = true`, the loop deploys its newest release once it is
 ready, as soon as it is, with no one approving it. It says the release is deployed only once the new
 version is the one serving; otherwise it names the step that failed and what it saw.
 
 ```toml
-[release.deploy]
+[release.dekopon.deploy]
 enabled = true
 repository = "example-org/example-deploy"
 workflow = "deploy.yml"
@@ -598,12 +635,12 @@ argo_apps = ["example-parent", "example"]        # the parent app, then the depl
 check_url = "https://gateway.example.net/webhooks/check"
 check_secret_file = "check-secret"
 check_text = "deploy check: answer with one word"
-store_schema = "crates/dekopon-gatewayd/store-schema"   # the default
+store_schema = "crates/dekopon-gatewayd/store-schema"   # optional rollback check
 ```
 
-`{core}` and `{chart}` are the release's versions without their tag prefixes; `{digest}` is
-the `sha256:` digest the GitHub release of the core tag names for `image`, on the line under
-"Container images" whose image tag is exactly `image`.
+Use `{core}` and `{chart}` for versions without their tag prefixes and `{digest}` for the
+image digest. Omit `{chart}` from all templates for a release without a chart. Omit
+`store_schema` to roll back without reading or comparing schema files.
 
 The deploy repository's workflow makes every write there. It takes `action` (`open`, `update`
 or `merge`), `file`, `branch`, `lines` (a JSON list), `expected_head` and `rollback`, and names
@@ -617,10 +654,12 @@ After the merge, the live check, within 30 minutes of the pull request's `merged
 that does not hold yet, or cannot be read, is read again each pass; once the 30 minutes pass, the
 deploy fails at the first step that does not hold, with what it saw or why it could not read it.
 
-1. The parent app is Synced at the merge commit; it is refreshed once if not after a minute.
-2. The deployed app is Synced at the merge commit and Healthy, and its last operation succeeded
-   on the new chart version. An operation still running on the old chart while the spec names
-   the new one for 2 minutes is terminated once.
+1. The parent app is Synced at the merge commit or a later commit on `main`'s first-parent
+   line whose pin file still holds every pin line of the release. If this step still waits
+   after a minute, the loop refreshes the parent once.
+2. The deployed app meets the same sync check and is Healthy, and its last operation succeeded.
+   For a chart, that operation must have used the new version. An operation still running on
+   the old chart while the spec names the new one for 2 minutes is terminated once.
 3. Every image of every pod in the deployed app's resource tree is the pinned digest.
 4. The probe workflow's push run for the merge commit succeeded.
 5. One request to the gateway's check transport, signed with `x-hub-signature-256` over the
@@ -631,7 +670,7 @@ deploy fails at the first step that does not hold, with what it saw or why it co
    comes back. The request runs beside the loop's passes, and a loop stopped while it is open
    fails the step as `no answer`.
 
-Each pass makes at most one write (a dispatch, the refresh, the terminate or the check) and
+Each deploy makes at most one write per pass (a dispatch, refresh, terminate or check) and
 logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,
 each write recorded before it is made, and which releases were deployed or failed: each is tried
 once. The outcome is one line in the log, posted to the release's webhook.
@@ -643,7 +682,7 @@ its own pins name, and runs the same live check on the rollback's merge commit. 
 
 - when `main` no longer holds the failed release's pin lines (the probe workflow reverted them,
   or a person did). The live check runs on `main`'s head and the release its pins name instead.
-- when the two releases do not declare the same store schema, the text of `store_schema` in the
+- when `store_schema` is set and the two releases declare different schemas in that file in the
   release repository at each core tag (a tag without the file, or with a blank one, declares
   none). A release refuses a newer store at start, so a rollback would stop both. The failed
   release stays up, and an owner card in `owner_cards` names it, the failed step and the schema
@@ -1017,9 +1056,10 @@ after an hour, and its tokens are removed when it ends. Each run's usage goes in
 under the lane `adjudicate`, priced from `[prices]`, whether or not it wrote.
 The runner takes no move of its own on the menu: what to escalate is the session's, by the
 skill. Each start writes `<logs>/<launch>.log` and `<launch>.yield.json`, naming the yield and
-its epoch, and these are all the loop remembers, across restarts too. A pass holds
-`<logs>/adjudicate.lock` while it reads and writes them, so loops sharing `logs` take turns. A session that ends with its yield
-still listed has stalled, and the next pass starts another. After `[run] adjudicate_tries`
+its epoch. The loop remembers these and usage refusals across restarts. A pass holds
+`<logs>/adjudicate.lock` while it reads and writes them, so loops sharing `logs` take turns. A session that ends
+with its yield still listed has stalled unless the vendor refused it before any token use.
+The loop retries when the account can start again. After `[run] adjudicate_tries`
 stalls (default 2), the loop escalates the yield itself, with a why naming the stalled starts,
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
 `[run] ceiling` per hour, counting every start under `logs`, and a session's account is held
