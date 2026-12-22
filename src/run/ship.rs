@@ -1,6 +1,6 @@
-//! The ship script, the only code that merges. It ships `R`, the head of the submission both
-//! reviews accepted, through the merge queue, and accepts only a merge whose tree is `R` put on
-//! the base it landed on. Each minute of the pass, one function decides from its own notes in
+//! The ship script, the only code that merges. It ships the accepted head `R` through the
+//! merge queue, and accepts only a merge whose tree is `R` put on the base it landed on.
+//! Each minute of the pass, one function decides from its own notes in
 //! order and one read of the pull request: a takeover, the read after a forge write that failed
 //! or went unanswered, and the deadline's last read all go through it. Before each forge write
 //! that is not harmless to repeat, a note names the forge's own ids, and a step goes forward
@@ -8,8 +8,10 @@
 //! A repository the settings name direct has no queue: `direct` lands it by a commit of its own.
 
 mod direct;
+mod machine;
 
 pub(crate) use direct::Directs;
+pub(crate) use machine::machine_wait;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -33,6 +35,7 @@ pub enum End {
     Ask(String),
     Release(String),
     SetupFailed(String),
+    Waiting(String),
     /// The base branch has no merge queue: only an epoch-wide run files a fault.
     NoQueue(String),
 }
@@ -189,9 +192,13 @@ enum Checks {
     Passed,
     /// Still running, including the names of required checks not yet reported.
     Pending(Vec<String>),
+    /// The machine wait ended, but other required checks are still pending.
+    OtherPending(Vec<String>),
     /// Ran as Actions jobs and did not pass: what the one re-run re-runs, or what it re-ran
     /// still shown.
     Missed(Vec<Missed>),
+    Unassigned(Vec<Missed>),
+    Resume(BTreeMap<String, u64>),
     /// Timed out or cancelled with no Actions job its link names: the first one's name.
     Late(String),
     Failed(String),
@@ -451,6 +458,7 @@ struct Pass<'a> {
     forge: Forge<'a>,
     reviewed: Oid,
     notes: Vec<String>,
+    refusals: BTreeMap<String, String>,
     deadline: Instant,
     minute: Duration,
     #[cfg(debug_assertions)]
@@ -499,6 +507,7 @@ impl<'a> Pass<'a> {
             },
             reviewed: named.reviewed,
             notes: notes.map(|n| n.note).collect(),
+            refusals: BTreeMap::new(),
             deadline,
             minute,
             #[cfg(debug_assertions)]
@@ -819,20 +828,35 @@ impl<'a> Pass<'a> {
         )))
     }
 
-    /// A failure the retry cannot re-run takes precedence over a pending check, and a re-run
-    /// waits for both the required checks and the runs they belong to. A check that ran as an
-    /// Actions job and did not pass is the one re-run's while it is unused; after it, only the
-    /// attempt it re-ran, still shown, is waited out, and any other failure is one.
+    /// Before spending the head's retry, distinguish a miss where every unsuccessful
+    /// job lacked a machine. An old check can outlive the attempt that reported it.
     async fn classify(&self, mut missing: BTreeSet<String>) -> Result<Checks, Halt> {
         let checks = self.patient(Forge::checks).await?;
+        let request = self.machine();
+        if let Some(ref request) = request {
+            let stale = request.stale_runs(&checks);
+            if !stale.is_empty() {
+                return Ok(Checks::Resume(stale));
+            }
+        }
+        let mut outstanding = request
+            .as_ref()
+            .map(machine::Request::outstanding)
+            .unwrap_or_default();
         let mut pending = false;
+        let mut unassigned = true;
         let mut late = None;
         let mut missed = Vec::new();
         for check in checks {
             missing.remove(check.name.as_str());
-            let timed = check.bucket == "cancel" || check.state == "TIMED_OUT";
+            let cancelled = check.bucket == "cancel" || check.state == "CANCELLED";
+            let timed = cancelled || check.state == "TIMED_OUT";
             if !timed && check.bucket != "fail" {
-                pending |= check.bucket == "pending";
+                if check.bucket == "pending" {
+                    pending = true;
+                } else {
+                    outstanding.remove(check.name.as_str());
+                }
                 continue;
             }
             let Some((run, job)) = check.ids().map(|(r, j)| (r.to_owned(), j.to_owned())) else {
@@ -848,13 +872,20 @@ impl<'a> Pass<'a> {
             }];
             // The jobs API may already show the new attempt while the required check still
             // names the one the retry note re-ran.
-            if !timed && !self.reran(&job) {
-                if Some(check.name.as_str()) == self.summary && check.state == "FAILURE" {
+            let mut needs_machine = false;
+            if !self.reran(&job) {
+                if cancelled {
+                    needs_machine = self.patient(|f| f.jobs(&run)).await?.unassigned(&job);
+                } else if Some(check.name.as_str()) == self.summary && check.state == "FAILURE" {
                     // A failed test job can itself cause its siblings to be cancelled.
-                    match self.patient(|f| f.summary(&run, &job)).await? {
+                    match self.patient(|f| f.jobs(&run)).await?.summary(&job) {
                         forge::Summary::Pending => {
                             pending = true;
                             continue;
+                        }
+                        forge::Summary::Unassigned(behind) => {
+                            jobs = behind;
+                            needs_machine = true;
                         }
                         forge::Summary::Failed(_) if self.retry().is_some() => {
                             return Ok(Checks::Failed(check.name));
@@ -865,10 +896,14 @@ impl<'a> Pass<'a> {
                             }
                         }
                     }
-                } else if self.retry().is_some() {
+                } else if !timed && self.retry().is_some() {
                     return Ok(Checks::Failed(check.name));
                 }
             }
+            if !needs_machine {
+                outstanding.remove(check.name.as_str());
+            }
+            unassigned &= needs_machine;
             missed.push(Missed {
                 name: check.name,
                 state: check.state,
@@ -879,15 +914,39 @@ impl<'a> Pass<'a> {
             });
         }
         if !missing.is_empty() || pending {
-            return Ok(Checks::Pending(missing.into_iter().collect()));
+            let missing = missing.into_iter().collect();
+            return Ok(if request.is_some() && outstanding.is_empty() {
+                Checks::OtherPending(missing)
+            } else {
+                Checks::Pending(missing)
+            });
         }
         if let Some(name) = late {
             return Ok(Checks::Late(name));
         }
         if !missed.is_empty() {
-            return Ok(Checks::Missed(missed));
+            return Ok(if unassigned {
+                Checks::Unassigned(missed)
+            } else {
+                Checks::Missed(missed)
+            });
         }
         Ok(Checks::Passed)
+    }
+
+    /// GitHub refuses a re-run while any job of the run is going, required or not.
+    async fn finished(&self, missed: &[Missed]) -> Result<Option<BTreeMap<String, u64>>, Halt> {
+        let mut attempts = BTreeMap::new();
+        for check in missed {
+            if !attempts.contains_key(&check.run) {
+                let run = self.patient(|f| f.run(&check.run)).await?;
+                if run.status != "completed" {
+                    return Ok(None);
+                }
+                attempts.insert(check.run.clone(), run.attempt);
+            }
+        }
+        Ok(Some(attempts))
     }
 
     /// Step 4, then step 5: the required checks on `R`, then the pull request read again, so
@@ -927,20 +986,28 @@ impl<'a> Pass<'a> {
                 self.over("passed").await?;
                 self.arm(&pull).await
             }
+            Checks::OtherPending(missing) => {
+                self.note(format!("machine wait ended for {}", self.reviewed))
+                    .await?;
+                Ok(Flow::PendingChecks { missing })
+            }
+            Checks::Resume(stale) => self.resume(stale).await,
+            Checks::Unassigned(missed) => {
+                let Some(runs) = self.finished(&missed).await? else {
+                    return Ok(Flow::Wait);
+                };
+                self.request_machine(&missed, runs).await
+            }
             Checks::Missed(missed) if self.retry().is_none() => {
-                let (mut runs, jobs): (Vec<&str>, Vec<&str>) = missed
-                    .iter()
-                    .map(|m| (m.run.as_str(), m.job.as_str()))
-                    .unzip();
-                runs.sort_unstable();
-                runs.dedup();
-                // The forge refuses a re-run while any job of the run is going, and the
-                // required checks do not show the others: wait for the run itself to complete.
-                for run in &runs {
-                    if !self.patient(|f| f.finished(run)).await? {
-                        return Ok(Flow::Wait);
+                let Some(attempts) = self.finished(&missed).await? else {
+                    if self.machine().is_some() {
+                        self.note(format!("machine wait ended for {}", self.reviewed))
+                            .await?;
                     }
-                }
+                    return Ok(Flow::Wait);
+                };
+                let runs: Vec<_> = attempts.keys().cloned().collect();
+                let jobs: Vec<_> = missed.iter().map(|m| m.job.as_str()).collect();
                 let told: Vec<String> = missed.iter().map(Missed::told).collect();
                 let what = format!(
                     "{RERAN}{}, jobs {}; {}",
@@ -953,7 +1020,7 @@ impl<'a> Pass<'a> {
                 // The note spends the retry, so no re-run is made twice; whether this one
                 // landed, the jobs' ids say, and the same ids still shown are waited out.
                 for run in runs {
-                    if let Err(why) = self.write(|f| f.rerun(run))? {
+                    if let Err(why) = self.write(|f| f.rerun(&run))? {
                         eprintln!("cm run: ship: the re-run of run {run} failed: {why}");
                     }
                 }
@@ -1093,10 +1160,22 @@ impl<'a> Pass<'a> {
             let ask = End::Ask(format!("{why}; {}", pull.described()));
             // A wait here is on the script's own entry: gone with no removal read yet, or
             // removed for the merge. A read that merely shows no entry settles no enqueue.
-            return match self.decide(&pull) {
-                Next::Checks if self.arming().is_none() => self.close(ask).await,
-                _ => Ok(ask),
-            };
+            if self.arming().is_some() || !matches!(self.decide(&pull), Next::Checks) {
+                return Ok(ask);
+            }
+            if self.now() >= self.deadline
+                && let Some(request) = self.machine()
+            {
+                match self.at_deadline(&request) {
+                    Ok(Some(end)) => return self.close(end).await,
+                    Ok(None) => {}
+                    Err(Halt::Out(read)) => {
+                        return self.close(End::Ask(format!("{why}; {read}"))).await;
+                    }
+                    Err(halt) => return Err(halt),
+                }
+            }
+            return self.close(ask).await;
         };
         let took = match self.take_out(&pull, &entry).await? {
             Ok(()) => format!("took its entry {entry} out of the queue"),

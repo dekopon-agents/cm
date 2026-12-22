@@ -112,7 +112,7 @@ after an owner continues a submission or gives a verdict. Later stages come from
 the local lane table. `--lanes` overrides the path in `config.toml`, which defaults
 to `lanes.toml` beside it. In the local plan, `+` groups parallel gates and `->`
 marks the next stage. Missing or conflicting plans leave later stages unknown.
-On merge, the original build lane determines reviews and ship.
+A merge's later gates aren't worked out here.
 
 A decision's `cm moves` or a `cm card first --dry-run` preview takes priority
 over waiting. The preview requires planned work the card can pass. When waiting
@@ -277,6 +277,11 @@ Enable the merge queue on every target branch. A missing queue pauses all shippi
 For a queued repository, set `summary` to the required check that reports the results of
 other jobs. When it fails, ship inspects the jobs behind it for failures, cancellations
 and timeouts. Without this setting, ship treats each failed check as its own job.
+If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
+to run the jobs again when the run finishes. This leaves the head's one retry for a
+real failure. The wait continues across two-hour passes without spending an attempt.
+`cm why` and `cm board --web` show the check, when the wait began and how many times
+ship has asked. If GitHub keeps refusing the re-run, ship asks for help.
 
 ```toml
 [lanes.ship.repositories."dekopon-agents/dekopon"]

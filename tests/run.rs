@@ -63,7 +63,7 @@ const CHECKS: &str = "pr checks 7 -R o/r --required --json name,state,bucket,lin
 const DEQUEUE: &str = "api graphql -f query=Dequeue(id) -f id=PR_7";
 const RERUN: &str = "run rerun 123 -R o/r --failed";
 /// The read of run 123's own status, which every job of it decides, required or not.
-const RUN: &str = "run view 123 -R o/r --json status";
+const RUN: &str = "run view 123 -R o/r --json status,attempt";
 const JOBS: &str = "api repos/o/r/actions/runs/123/jobs --paginate --slurp";
 const CARD: &str = "card-1~ship~1";
 const QUEUE: &str = "github-merge-queue";
@@ -74,7 +74,7 @@ fn enqueue(r: &str) -> String {
 
 fn status(r: &str) -> String {
     format!(
-        "api -X POST repos/o/r/statuses/{r} -f state=success -f context=cm/ship -f description=The head both reviews accepted, put in the merge queue"
+        "api -X POST repos/o/r/statuses/{r} -f state=success -f context=cm/ship -f description=The accepted head, put in the merge queue"
     )
 }
 
@@ -195,7 +195,11 @@ fn timed_out(job: u32) -> Value {
 }
 
 fn run_is(status: &str) -> Value {
-    ok(json!({"status": status}))
+    attempt(status, 1)
+}
+
+fn attempt(status: &str, attempt: u64) -> Value {
+    ok(json!({"status": status, "attempt": attempt}))
 }
 
 fn entered(id: &str) -> Value {
@@ -1335,6 +1339,369 @@ fn a_failed_summary_with_no_cancellation_behind_it_is_rerun_too() {
     assert_eq!(s.notes[0], retry(&w.r, "9", &[summary]));
 }
 
+fn unassigned(id: u32, name: &str) -> Value {
+    json!({"id":id,"name":name,"conclusion":"cancelled","steps":[],"runner_id":0,"runner_name":""})
+}
+
+fn no_machine(job: u32, other: &str) -> Value {
+    ok(json!([
+        {"jobs":[unassigned(7, "macOS"), {"id":job, "name":"CI result","conclusion":"failure"}]},
+        {"jobs":[{"id":8,"name":"test","conclusion":other}]}
+    ]))
+}
+
+fn green_summary() -> Value {
+    named_check("CI result", "SUCCESS", "pass", 50)
+}
+
+#[test]
+fn four_machine_requests_ship_without_spending_the_retry_or_repeating_stale_jobs() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    // For the first re-run the checks lag both a running and a finished newer attempt.
+    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 12));
+    c[1].1 = vec![
+        failed_summary(9),
+        failed_summary(9),
+        failed_summary(9),
+        failed_summary(10),
+        failed_summary(11),
+        failed_summary(12),
+        green_summary(),
+    ];
+    c.push((
+        JOBS.into(),
+        (9..=12).map(|job| no_machine(job, "success")).collect(),
+    ));
+    c.push((
+        RUN.into(),
+        vec![
+            run_is("completed"),
+            attempt("in_progress", 2),
+            attempt("completed", 2),
+            attempt("completed", 2),
+            attempt("completed", 3),
+            attempt("completed", 4),
+        ],
+    ));
+    c.push((RERUN.into(), vec![ok(json!({}))]));
+    let s = ship_with_summary(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(RERUN), 4);
+    assert_eq!(w.count(JOBS), 4);
+    assert_eq!(
+        s.notes[..4],
+        (1..=4)
+            .map(|n| machine_request(&w.r, n, 8 + n))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(s.notes[4], arming(&w.r, "none"));
+}
+
+#[test]
+fn a_real_failure_after_a_machine_wait_still_gets_one_retry() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 4));
+    c[1].1 = vec![failed_summary(9), failed_summary(10), green_summary()];
+    c.push((
+        JOBS.into(),
+        vec![
+            no_machine(9, "skipped"),
+            summary_jobs(10, "failure", Some("success")),
+        ],
+    ));
+    c.push((
+        RUN.into(),
+        vec![run_is("completed"), attempt("completed", 2)],
+    ));
+    c.push((RERUN.into(), vec![ok(json!({}))]));
+    let s = ship_with_summary(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(RERUN), 2);
+    assert_eq!(s.notes[0], machine_request(&w.r, 1, 9));
+    assert_eq!(
+        s.notes[1],
+        retry(
+            &w.r,
+            "10",
+            &[told("CI result", "FAILURE", "job macOS (failure)", 10)]
+        )
+    );
+}
+
+#[test]
+fn a_machine_request_interrupted_after_the_note_resends_under_that_note() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 2));
+    c[1].1 = vec![failed_summary(9), green_summary()];
+    c.push((RUN.into(), vec![run_is("completed")]));
+    c.push((RERUN.into(), vec![ok(json!({}))]));
+    let s = ship_with_summary(&w, &[machine_request(&w.r, 1, 9)], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(RERUN), 1);
+    assert_eq!(s.notes, [arming(&w.r, "none"), armed(&w.r, "E1")]);
+}
+
+#[test]
+fn a_machine_request_needs_its_note_and_a_completed_run() {
+    let w = world();
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![check("CANCELLED", "cancel", 9)]),
+        (JOBS, vec![ok(json!([{"jobs":[unassigned(9, "test")]}]))]),
+        (RUN, vec![run_is("in_progress"), run_is("completed")]),
+    ];
+    let s = ship_with(&w, &[], &c, |api| api.notes_fail = true);
+    s.released("the ship script failed");
+    assert_eq!(w.count(RUN), 2);
+    assert_eq!(w.count(RERUN), 0);
+}
+
+#[test]
+fn a_required_job_waits_for_a_machine_and_checks_for_conflict_each_time() {
+    let w = world();
+    let conflict = set(pr(&w.r), "mergeable", json!("CONFLICTING"));
+    let c = [
+        (READ, vec![ok(pr(&w.r)), ok(pr(&w.r)), ok(conflict)]),
+        (CHECKS, vec![check("CANCELLED", "cancel", 9)]),
+        (
+            JOBS,
+            vec![ok(
+                json!([{"jobs":[unassigned(9, "test"), {"id":8,"name":"optional","conclusion":"failure"}]}]),
+            )],
+        ),
+        (RUN, vec![run_is("completed")]),
+        (RERUN, vec![ok(json!({}))]),
+    ];
+    let s = ship(&w, &[], &c);
+    s.finding("conflict", "conflicts with the base");
+    assert_eq!(w.count(RERUN), 1);
+    assert_eq!(w.count(CHECKS), 1);
+    assert_eq!(
+        s.notes,
+        [machine_request(&w.r, 1, 9)
+            .replace("CI result", "test")
+            .replace("macOS", "test")]
+    );
+}
+
+#[test]
+fn a_machine_miss_mixed_with_failure_uses_the_retry_then_fixes() {
+    let w = world();
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![failed_summary(9), failed_summary(10)]),
+        (
+            JOBS,
+            vec![no_machine(9, "failure"), no_machine(10, "failure")],
+        ),
+        (RUN, vec![run_is("completed")]),
+        (RERUN, vec![ok(json!({}))]),
+    ];
+    let s = ship_with_summary(&w, &[], &c);
+    s.fixed("CI result");
+    assert!(s.notes[0].starts_with("retry used for "));
+    assert_eq!(w.count(RERUN), 1);
+}
+
+#[test]
+fn a_job_with_steps_or_a_runner_is_no_machine_wait() {
+    for (key, value) in [
+        ("steps", json!([{"name":"start"}])),
+        ("runner_id", json!(1)),
+        ("runner_name", json!("host")),
+    ] {
+        let w = world();
+        let jobs = |id| {
+            let mut job = unassigned(id, "test");
+            job[key] = value.clone();
+            ok(json!([{"jobs":[job]}]))
+        };
+        let c = [
+            (READ, vec![ok(pr(&w.r))]),
+            (
+                CHECKS,
+                vec![
+                    check("CANCELLED", "cancel", 9),
+                    check("CANCELLED", "cancel", 10),
+                ],
+            ),
+            (JOBS, vec![jobs(9), jobs(10)]),
+            (RUN, vec![run_is("completed")]),
+            (RERUN, vec![ok(json!({}))]),
+        ];
+        let s = ship(&w, &[], &c);
+        s.asked("timed out or was cancelled");
+        assert!(s.notes[0].starts_with("retry used for "));
+        assert_eq!(w.count(RERUN), 1);
+    }
+}
+
+#[test]
+fn a_machine_wait_ends_when_its_check_passes_before_another_one() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 4));
+    c[1].1 = vec![
+        check("CANCELLED", "cancel", 9),
+        ok(json!([
+            {"name":"test","state":"SUCCESS","bucket":"pass","link":first_run(10)},
+            {"name":"lint","state":"QUEUED","bucket":"pending","link":first_run(11)}
+        ])),
+        check("SUCCESS", "pass", 10),
+    ];
+    c.push((
+        JOBS.into(),
+        vec![ok(json!([{"jobs":[unassigned(9,"test")]}]))],
+    ));
+    c.push((RUN.into(), vec![run_is("completed")]));
+    c.push((RERUN.into(), vec![ok(json!({}))]));
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(RERUN), 1);
+    assert!(s.notes[0].starts_with("waiting for a machine: "));
+    assert_eq!(s.notes[1], format!("machine wait ended for {}", w.r));
+    assert_eq!(s.notes[2], arming(&w.r, "none"));
+}
+
+#[test]
+fn one_timeout_beside_a_required_job_without_a_machine_uses_the_retry() {
+    let w = world();
+    let pair = |job| {
+        ok(json!([
+            {"name":"test","state":"CANCELLED","bucket":"cancel","link":first_run(job)},
+            {"name":"lint","state":"TIMED_OUT","bucket":"fail","link":first_run(job+1)}
+        ]))
+    };
+    let jobs = |id| ok(json!([{"jobs":[unassigned(id,"test")]}]));
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![pair(9), pair(11)]),
+        (JOBS, vec![jobs(9), jobs(11)]),
+        (RUN, vec![run_is("completed")]),
+        (RERUN, vec![ok(json!({}))]),
+    ];
+    let s = ship(&w, &[], &c);
+    s.asked("timed out or was cancelled");
+    assert_eq!(w.count(RERUN), 1);
+    assert!(s.notes[0].starts_with("retry used for "));
+}
+
+#[test]
+fn a_machine_request_resumes_only_the_run_that_did_not_advance() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    let pair = ok(json!([
+        {"name":"test","state":"CANCELLED","bucket":"cancel","link":first_run(9)},
+        {"name":"lint","state":"CANCELLED","bucket":"cancel","link":first_run(10).replace("/123/", "/456/")}
+    ]));
+    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 4));
+    c[1].1 = vec![pair.clone(), pair, check("SUCCESS", "pass", 11)];
+    for (run, id, name) in [("123", 9, "test"), ("456", 10, "lint")] {
+        c.push((
+            JOBS.replace("123", run),
+            vec![ok(json!([{"jobs":[unassigned(id,name)]}]))],
+        ));
+        c.push((
+            RUN.replace("123", run),
+            vec![
+                run_is("completed"),
+                attempt("completed", if id == 9 { 2 } else { 1 }),
+            ],
+        ));
+        c.push((RERUN.replace("123", run), vec![ok(json!({}))]));
+    }
+    let s = ship(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(RERUN), 1);
+    assert_eq!(w.count(&RERUN.replace("123", "456")), 2);
+    assert!(s.notes[0].contains(r#""runs":{"123":1,"456":1}"#));
+    assert_eq!(s.notes[1], arming(&w.r, "none"));
+}
+
+#[test]
+fn conflict_on_the_final_read_precedes_a_machine_release() {
+    let w = world();
+    let mut reads = vec![ok(pr(&w.r)); 120];
+    reads.push(ok(set(pr(&w.r), "mergeable", json!("CONFLICTING"))));
+    let c = [
+        (READ, reads),
+        (
+            CHECKS,
+            vec![named_check("CI result", "QUEUED", "pending", 10)],
+        ),
+    ];
+    let s = ship_with_summary(&w, &[machine_request(&w.r, 1, 9)], &c);
+    s.finding("conflict", "conflicts with the base");
+    assert_eq!(w.count(CHECKS), 120);
+    assert_eq!(w.count(RUN), 0);
+}
+
+#[test]
+fn a_machine_wait_releases_at_the_deadline_and_the_next_pass_keeps_count() {
+    for status in ["in_progress", "completed"] {
+        let w = world();
+        let c = [
+            (READ, vec![ok(pr(&w.r))]),
+            (
+                CHECKS,
+                vec![
+                    failed_summary(9),
+                    named_check("CI result", "QUEUED", "pending", 10),
+                ],
+            ),
+            (
+                JOBS,
+                vec![no_machine(9, "success"), no_machine(10, "success")],
+            ),
+            (RUN, vec![run_is("completed"), attempt(status, 2)]),
+            (RERUN, vec![ok(json!({}))]),
+        ];
+        let s = ship_with_summary(&w, &[], &c);
+        assert_eq!(s.report.0, "release", "{:?}", s.said());
+        assert_eq!(s.report.1["setup"], true);
+        assert!(
+            s.report.1["reason"]
+                .as_str()
+                .unwrap()
+                .contains("waiting for a machine for CI result")
+        );
+        assert!(s.out.status.success());
+        assert_eq!(s.notes, [machine_request(&w.r, 1, 9)]);
+        assert_eq!(w.count(RERUN), 1);
+        std::fs::rename(w.path("gh"), w.path("first-pass")).unwrap();
+        let mut c = arms(&w, 1);
+        c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 2));
+        c[1].1 = vec![failed_summary(10), green_summary()];
+        c.push((JOBS.into(), vec![no_machine(10, "success")]));
+        c.push((RUN.into(), vec![attempt("completed", 2)]));
+        c.push((RERUN.into(), vec![ok(json!({}))]));
+        let second = ship_with_summary(&w, &s.notes, &calls(&c));
+        second.accepted(&w.merge);
+        assert_eq!(second.notes[0], machine_request(&w.r, 2, 10));
+    }
+}
+
+#[test]
+fn a_machine_request_refused_until_the_deadline_asks_with_the_forge_reason() {
+    let w = world();
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (CHECKS, vec![failed_summary(9)]),
+        (JOBS, vec![no_machine(9, "success")]),
+        (RUN, vec![run_is("completed")]),
+        (RERUN, vec![refused(1, "HTTP 403: re-run limit reached")]),
+    ];
+    let s = ship_with_summary(&w, &[], &c);
+    s.asked("HTTP 403: re-run limit reached");
+    assert_eq!(w.count(RERUN), 120);
+    assert_eq!(s.notes.len(), 2);
+    assert_eq!(s.notes[0], machine_request(&w.r, 1, 9));
+    assert!(s.notes[1].starts_with("closed: "));
+}
+
 /// S4.7: after the retry, a new job of the run times out.
 #[test]
 fn a_required_check_that_times_out_twice_is_an_ask() {
@@ -1411,6 +1778,7 @@ fn a_check_of_a_head_that_moved_meanwhile_is_not_rerun() {
     let c = [
         (READ, vec![ok(pr(&w.r)), ok(pr(&w.merge))]),
         (CHECKS, vec![check("CANCELLED", "cancel", 9)]),
+        (JOBS, vec![ok(json!([{"jobs":[]}]))]),
         (RERUN, vec![ok(json!({}))]),
     ];
     let s = ship(&w, &[], &c);
