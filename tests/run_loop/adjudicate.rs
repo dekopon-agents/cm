@@ -643,9 +643,11 @@ fn two_empty_usage_refusals_hold_the_account_without_escalating() {
         refusals::age(&rig, &launch, 1800);
         seen.insert(launch);
     }
-    // Both exemptions survive expiry and restart. The next real stalls still count.
+    // Another loop shares only the logs. The next two real stalls still count.
     fs::write(rig.path("home/event"), "command failed").unwrap();
-    let runner = rig.run(&api, "1");
+    let mut other = rig.cmd(&api);
+    other.env("XDG_STATE_HOME", rig.path("other-state"));
+    let runner = rig.run_with(other, "1");
     let posted = until(|| {
         requests(&api, MOVES)
             .into_iter()
@@ -689,4 +691,27 @@ fn a_worker_refusal_holds_adjudication_but_not_manual_usage() {
     let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
     runner.stop();
     until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+}
+
+#[test]
+fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
+    let rig = Rig::new();
+    rig.adjudicating("adjudicate_tries = 1");
+    create(&rig.path("home/.claude-blue"));
+    let settings = read(rig.dir.path(), "settings.toml").replace("codex-exec", "claude-print");
+    rig.settings(&(settings + "\nprofile = 'blue'\n"));
+    fs::write(rig.path("home/event"), refusals::paid_claude()).unwrap();
+    tool(
+        &rig.path("bin"),
+        "adjudicator",
+        "cat >/dev/null\ncat \"$HOME/event\"\nexit 1",
+    );
+    let (api, listed) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
+    until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+    passes(&api, 2);
+    let log = text(&runner.stop()).1;
+    assert!(listed.lock().unwrap().is_empty(), "{log}");
+    assert_eq!(rig.sessions().len(), 1);
 }

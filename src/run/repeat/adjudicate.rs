@@ -195,6 +195,12 @@ struct Started {
 
 const RECORD: &str = ".yield.json";
 
+/// Loops sharing adjudication logs count the same stalls, even though each
+/// loop applies account holds only for its own launches.
+fn exemption(logs: &Path, launch: &str) -> PathBuf {
+    logs.join(format!("{launch}.refused"))
+}
+
 /// Every start the logs hold. Read before the yields are, so a session that ended before
 /// the read and left its yield listed made no move.
 fn starts(logs: &Path) -> Result<Vec<Started>, Error> {
@@ -301,10 +307,8 @@ impl Pass<'_> {
             // on this yield enter the escalation and its evidence.
             let mut launches = Vec::new();
             for start in mine {
-                if !self
-                    .refusals
-                    .exempt(&start.launch.parse().map_err(Error::Input)?)?
-                {
+                let marker = exemption(duty.logs, &start.launch);
+                if !marker.try_exists().map_err(|e| Error::io(&marker, e))? {
                     launches.push(start.launch.as_str());
                 }
             }
@@ -472,6 +476,8 @@ fn start(
             "--card",
             &line.card,
         ])
+        .arg("--logs")
+        .arg(absolute(duty.logs.to_owned())?)
         .arg("--refusal")
         .arg(refusals.watch(&launch, duty.account()).argument()?)
         .arg("--skill")
@@ -639,6 +645,8 @@ pub(crate) struct AdjudicateWorker {
     /// The harness, model, effort and price its spend is recorded with.
     #[arg(long, value_parser = |s: &str| serde_json::from_str::<Box<Kit>>(s))]
     kit: Box<Kit>,
+    #[arg(long, hide = true)]
+    logs: PathBuf,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Watch>(s))]
     refusal: Watch,
     #[arg(last = true, required = true)]
@@ -704,6 +712,15 @@ impl AdjudicateWorker {
             .is_some()
         {
             self.refusal.refused(run.used_tokens);
+            if !run.used_tokens {
+                let marker = exemption(&self.logs, self.launch.as_str());
+                if let Err(error) = fs::write(&marker, []) {
+                    eprintln!(
+                        "cm adjudicate-worker: cannot record stall exemption {}: {error}",
+                        marker.display()
+                    );
+                }
+            }
         }
         let lane: Id = ADJUDICATE.parse().map_err(Error::Input)?;
         let whose = spend::Whose {

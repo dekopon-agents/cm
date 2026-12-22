@@ -2571,8 +2571,9 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             Ran::Exited(status) => format!("the worker's command ended with {status}"),
         };
         let mut outcome = harness::said(dir, kind);
-        let refusal = if matches!(outcome, Outcome::Missing(_) | Outcome::Invalid(_))
-            && let Some(account) = account.as_deref()
+        // The final event can refuse the account even after a valid result was written.
+        // Only a missing or invalid result needs a release reason in report_worker.
+        let refusal = if let Some(account) = account.as_deref()
             && let Some(message) = run.usage_refusal(account)
         {
             if loop_worker && let Some(watch) = &worker.refusal {

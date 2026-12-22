@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::ExitStatus;
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -279,14 +280,53 @@ fn check_codex<'a>(
 }
 
 /// Only real readings can lift a vendor hold. The weekly ceiling remains independent.
-#[derive(Clone, Copy)]
-pub(super) enum Windows {
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+pub(super) struct Windows {
+    pub(super) primary: Window,
+    pub(super) weekly: Window,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+pub(super) enum Window {
+    #[default]
+    Unknown,
     BelowLimit,
     Full(Option<SystemTime>),
 }
 
+impl Window {
+    pub(super) fn with_full(self, reading: Self) -> Self {
+        match (self, reading) {
+            (Self::Full(old), Self::Full(new)) => Self::Full(old.max(new)),
+            (_, Self::Full(_)) => reading,
+            _ => self,
+        }
+    }
+
+    fn after_retry(self, first: Self) -> Self {
+        match self {
+            Self::BelowLimit => self,
+            _ => self.with_full(first),
+        }
+    }
+
+    fn read(used: Option<f64>, reset: &Result<ResetTime, NoReset>) -> Self {
+        match used {
+            None => Self::Unknown,
+            Some(n) if n < 100.0 => Self::BelowLimit,
+            Some(_) => Self::Full(match reset {
+                Ok(time) => Some(SystemTime::from(time.instant)),
+                Err(error) => {
+                    tracing::debug!(%error, "no reset for full usage window");
+                    None
+                }
+            }),
+        }
+    }
+}
+
 struct Reading {
-    windows: Option<Windows>,
+    windows: Windows,
     used: f64,
     reset: Result<ResetTime, NoReset>,
 }
@@ -298,7 +338,7 @@ impl Reading {
             .as_array()
             .and_then(|providers| providers.first())
             .map(|provider| &provider["usage"])
-            .ok_or(ReadError::MissingPercentage(None))?;
+            .ok_or(ReadError::MissingPercentage(Window::Unknown))?;
         let weekly = &usage["secondary"];
         let used = weekly["usedPercent"].as_f64();
         let reset = |window: &Value| match &window["resetsAt"] {
@@ -307,36 +347,13 @@ impl Reading {
             _ => Err(NoReset::NotString),
         };
         let primary = &usage["primary"];
-        let short = primary["usedPercent"].as_f64();
-        let full = short.is_some_and(|n| n >= 100.0);
-        let short_reset = if full {
-            match reset(primary) {
-                Ok(time) => Some(SystemTime::from(time.instant)),
-                Err(error) => {
-                    tracing::debug!(%error, "no primary reset");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        // A full primary still matters if a weekly override permits the start.
-        let used = used.ok_or(ReadError::MissingPercentage(
-            full.then_some(Windows::Full(short_reset)),
-        ))?;
+        let primary = Window::read(primary["usedPercent"].as_f64(), &reset(primary));
+        // The primary still matters if a weekly override permits the start.
+        let used = used.ok_or(ReadError::MissingPercentage(primary))?;
         let reset = reset(weekly);
-        let windows = if used >= 100.0 {
-            let week = reset
-                .as_ref()
-                .ok()
-                .map(|time| SystemTime::from(time.instant));
-            Some(Windows::Full(week.max(short_reset)))
-        } else if full {
-            Some(Windows::Full(short_reset))
-        } else if primary.is_null() || short.is_some() {
-            Some(Windows::BelowLimit)
-        } else {
-            None
+        let windows = Windows {
+            primary,
+            weekly: Window::read(Some(used), &reset),
         };
         Ok(Self {
             used,
@@ -349,7 +366,7 @@ impl Reading {
 enum ReadError {
     Exit(ExitStatus),
     Json(serde_json::Error),
-    MissingPercentage(Option<Windows>),
+    MissingPercentage(Window),
 }
 
 impl fmt::Display for ReadError {
@@ -365,6 +382,18 @@ impl fmt::Display for ReadError {
 enum Failure {
     Run(spawn::Failure),
     Answer { why: ReadError, stderr: Vec<u8> },
+}
+
+impl Failure {
+    fn primary(&self) -> Window {
+        match self {
+            Self::Answer {
+                why: ReadError::MissingPercentage(primary),
+                ..
+            } => *primary,
+            _ => Window::Unknown,
+        }
+    }
 }
 
 impl fmt::Display for Failure {
@@ -445,7 +474,7 @@ impl fmt::Display for Unread {
 }
 
 pub(super) struct Gate<'o> {
-    pub(super) windows: Option<Windows>,
+    pub(super) windows: Windows,
     state: State,
     // Consulted only while the gauge is unread.
     gauge_override: Option<&'o Override>,
@@ -513,7 +542,13 @@ impl<'o> Gate<'o> {
     ) -> Result<Reading, Box<Unread>> {
         first.or_else(|first| {
             tracing::debug!(%account, error = %first, "retrying weekly gauge");
-            read(profile_dir).map_err(|retry| Box::new(Unread { first, retry }))
+            match read(profile_dir) {
+                Ok(mut retry) => {
+                    retry.windows.primary = retry.windows.primary.after_retry(first.primary());
+                    Ok(retry)
+                }
+                Err(retry) => Err(Box::new(Unread { first, retry })),
+            }
         })
     }
 
@@ -536,12 +571,9 @@ impl<'o> Gate<'o> {
             gauge_override,
             windows: match &reading {
                 Ok(reading) => reading.windows,
-                Err(unread) => match unread.retry {
-                    Failure::Answer {
-                        why: ReadError::MissingPercentage(full),
-                        ..
-                    } => full,
-                    _ => None,
+                Err(unread) => Windows {
+                    primary: unread.retry.primary().after_retry(unread.first.primary()),
+                    weekly: Window::Unknown,
                 },
             },
             state: if reading
@@ -661,7 +693,7 @@ mod tests {
             let until = ResetTime::parse(text).unwrap();
             for now in [boundary - tick, boundary, boundary + tick] {
                 let reading = Reading {
-                    windows: Some(Windows::BelowLimit),
+                    windows: Windows::default(),
                     used: 99.0,
                     reset: Err(NoReset::Missing),
                 };
@@ -680,7 +712,7 @@ mod tests {
     #[test]
     fn an_override_stands_in_below_the_ceiling_and_before_until_only() {
         let unread = || Failure::Answer {
-            why: ReadError::MissingPercentage(None),
+            why: ReadError::MissingPercentage(Window::Unknown),
             stderr: Vec::new(),
         };
         let tick = time::Duration::nanoseconds(1);

@@ -25,7 +25,13 @@ echo '{"ask":"finished"}' > .cm/result.json
 
 // Keep the one slot occupied until the first worker reports, including slow checkouts.
 fn serial(rig: &Rig) -> StandIn {
-    let state = rig.basic(vec![lane("build", &["one", "two", "three"], 1, 0)]);
+    one_at_a_time(
+        rig.basic(vec![lane("build", &["one", "two", "three"], 1, 0)]),
+        Api::answer,
+    )
+}
+
+fn one_at_a_time(state: Api, answer: fn(&Api, &Request) -> (u16, String)) -> StandIn {
     let busy = Cell::new(false);
     StandIn::start(move |req, _| {
         if req.path == DEMAND && busy.get() {
@@ -37,7 +43,7 @@ fn serial(rig: &Rig) -> StandIn {
         if req.path.ends_with("/release") || req.path.ends_with("/asks") {
             busy.set(false);
         }
-        state.answer(req)
+        answer(&state, req)
     })
 }
 
@@ -279,4 +285,182 @@ fn lookalikes_spend_attempts_and_do_not_hold() {
         assert!(!text(&runner.stop()).1.contains(LIMIT));
         calls(&api, "/claim-two/asks", 1);
     }
+}
+
+#[test]
+fn a_weekly_only_read_cannot_clear_a_full_primary_after_restart() {
+    let rig = Rig::new();
+    let reset = stamp(rig.now + 3600);
+    configure(&rig, "codex", &reset);
+    reading(&rig, "codex", (100, &reset), (3, &reset));
+    event(&rig, CODEX);
+    let api = serial(&rig);
+    let runner = rig.run(&api, "1");
+    calls(&api, "/release", 1);
+    next_pass(&api);
+    runner.stop();
+    fs::write(
+        rig.path("home/gauge-codex.json"),
+        r#"[{"usage":{"secondary":{"usedPercent":3}}}]"#,
+    )
+    .unwrap();
+    let runner = rig.run(&api, "1");
+    next_pass(&api);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+    reading(&rig, "codex", (3, &reset), (3, &reset));
+    calls(&api, "/claim-two/asks", 1);
+    runner.stop();
+}
+
+#[test]
+fn the_primary_reset_cannot_release_a_week_without_a_reset() {
+    let rig = Rig::new();
+    let account = "claude:blue";
+    let reset = stamp(rig.now + 3600);
+    configure(&rig, account, &reset);
+    let short = stamp(rig.now + 6);
+    fs::write(
+        rig.path("home/gauge-claude:blue.json"),
+        json!([{"usage":{
+            "primary":{"usedPercent":101,"resetsAt":short},
+            "secondary":{"usedPercent":100}
+        }}])
+        .to_string(),
+    )
+    .unwrap();
+    event(&rig, CLAUDE);
+    let api = serial(&rig);
+    let runner = rig.run(&api, "1");
+    calls(&api, "/release", 1);
+    next_pass(&api);
+    let log = text(&runner.stop()).1;
+    until(|| (SystemTime::now() >= UNIX_EPOCH + Duration::from_secs(rig.now + 6)).then_some(()));
+    let runner = rig.run(&api, "1");
+    next_pass(&api);
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    assert!(
+        log.contains("held until the next reading below 100%"),
+        "{log}"
+    );
+    reading(&rig, account, (3, &reset), (3, &reset));
+    calls(&api, "/claim-two/asks", 1);
+    runner.stop();
+}
+
+#[test]
+fn a_valid_blocked_result_survives_and_the_refusal_still_holds() {
+    let rig = Rig::new();
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+cat >/dev/null
+echo '{{"verdict":"accept","findings":[],"blocked":"missing source"}}' > .cm/result.json
+cat <<'EVENT'
+{CODEX}
+EVENT
+exit 1
+"#
+        ),
+    );
+    let state = rig.basic(vec![lane("build", &["read", "again"], 1, 0)]);
+    let api = one_at_a_time(state, |state, req| {
+        if req.path.ends_with("/claims") {
+            let mut reply = claimed(req, &state.base);
+            reply["card_kind"] = json!("review");
+            reply["judges"] = json!({"kind":"commit", "commit":state.base});
+            return (200, reply.to_string());
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    let body = calls(&api, "/release", 1)[0].json();
+    assert_eq!(body["setup"], true);
+    assert_eq!(
+        body["reason"],
+        "the reader could not check the subject: missing source"
+    );
+    next_pass(&api);
+    let log = text(&runner.stop()).1;
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    assert!(log.contains(LIMIT), "{log}");
+}
+
+pub(super) fn paid_claude() -> String {
+    let assistant = include_str!("claude/two-calls.jsonl")
+        .lines()
+        .nth(1)
+        .unwrap();
+    format!("{assistant}\n{CLAUDE}")
+}
+
+#[test]
+fn assistant_tokens_before_a_zero_result_still_cost_an_attempt() {
+    let rig = Rig::new();
+    configure(&rig, "claude:blue", &stamp(rig.now + 3600));
+    event(&rig, &paid_claude());
+    let api = serial(&rig);
+    let runner = rig.run(&api, "1");
+    let body = calls(&api, "/release", 1)[0].json();
+    next_pass(&api);
+    let log = text(&runner.stop()).1;
+    assert_ne!(body["setup"], true, "{body}");
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    assert!(log.contains(LIMIT), "{log}");
+}
+
+#[test]
+fn a_failed_weekly_retry_keeps_the_first_primary_reset() {
+    let rig = Rig::new();
+    let reset = stamp(rig.now + 3600);
+    configure(&rig, "codex", &reset);
+    let partial = json!([{"usage":{"primary":{"usedPercent":100,"resetsAt":reset}}}]);
+    tool(
+        &rig.path("bin"),
+        "codexbar",
+        &format!(
+            r#"
+mkdir "$HOME/first-read" 2>/dev/null || exit 1
+echo '{partial}'
+"#
+        ),
+    );
+    event(&rig, CODEX);
+    let api = serial(&rig);
+    let runner = rig.run(&api, "1");
+    calls(&api, "/release", 1);
+    next_pass(&api);
+    let log = text(&runner.stop()).1;
+    assert!(
+        log.contains(&format!("codex held until {reset}: {LIMIT}")),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_later_full_reading_updates_the_deadline_without_repeating_the_refusal() {
+    let rig = Rig::new();
+    let reset = stamp(rig.now + 7200);
+    configure(&rig, "codex", &reset);
+    event(&rig, CODEX);
+    let api = serial(&rig);
+    let runner = rig.run(&api, "1");
+    calls(&api, "/release", 1);
+    next_pass(&api);
+    let mut log = text(&runner.stop()).1;
+    assert!(log.contains(LIMIT), "{log}");
+    reading(&rig, "codex", (100, &reset), (3, &reset));
+    let runner = rig.run(&api, "1");
+    next_pass(&api);
+    next_pass(&api);
+    log += &text(&runner.stop()).1;
+    assert_eq!(log.matches(LIMIT).count(), 1, "{log}");
+    assert_eq!(
+        log.matches(&format!("codex usage hold updated, held until {reset}"))
+            .count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(requests(&api, "/starts").len(), 1);
 }

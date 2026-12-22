@@ -173,6 +173,20 @@ impl Events {
             .iter()
             .chain(event.models.iter().flat_map(|models| models.values()))
             .any(|value| Tokens::read(value).any());
+        // Claude can report zero in a refusal after paid assistant replies.
+        // Content blocks repeat reply usage, so use it only as evidence of work.
+        if !self.used_tokens && event.r#type.as_deref() == Some("assistant") {
+            #[derive(Deserialize)]
+            struct Assistant {
+                message: Message,
+            }
+            #[derive(Deserialize)]
+            struct Message {
+                usage: Value,
+            }
+            self.used_tokens = super::whole::<Assistant>(text)
+                .is_ok_and(|reply| Tokens::read(&reply.message.usage).any());
+        }
         let terminal = match event.r#type.as_deref() {
             Some("thread.started" | "turn.started") => None,
             Some("turn.completed") => Some(Final::Completed),
