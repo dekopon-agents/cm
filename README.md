@@ -630,8 +630,10 @@ After the merge, the live check, within 30 minutes of the pull request's `merged
 that does not hold yet, or cannot be read, is read again each pass; once the 30 minutes pass, the
 deploy fails at the first step that does not hold, with what it saw or why it could not read it.
 
-1. The parent app is Synced at the merge commit; it is refreshed once if not after a minute.
-2. The deployed app is Synced at the merge commit and Healthy, and its last operation succeeded.
+1. The parent app is Synced at the merge commit or a later commit on `main`'s first-parent
+   line whose pin file still holds every pin line of the release. If this step still waits
+   after a minute, the loop refreshes the parent once.
+2. The deployed app meets the same sync check and is Healthy, and its last operation succeeded.
    For a chart, that operation must have used the new version. An operation still running on
    the old chart while the spec names the new one for 2 minutes is terminated once.
 3. Every image of every pod in the deployed app's resource tree is the pinned digest.

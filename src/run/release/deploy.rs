@@ -3,13 +3,13 @@
 //! request pinning the release, `update` it when `main` moved, and `merge` it at its head once
 //! its render check passed. cm only dispatches it and reads the forge back.
 //!
-//! After the merge, the live check, all within [`DEADLINE`] of the pull request's merge, the
-//! turn held no longer than what is left of it: the parent Argo app is Synced at
-//! the merge commit (refreshed once after a minute); the deployed app is Synced there, Healthy
-//! and its last operation ran on the new chart (an operation stuck on the old chart for two
-//! minutes is terminated once); every pod in its resource tree runs the pinned digest; the
-//! probe workflow's push run for the merge commit succeeded; and one signed turn through the
-//! gateway's check transport answered. Only then is the release deployed.
+//! The live check runs within [`DEADLINE`] of the pull request's merge. Each Argo app must be
+//! Synced at the merge or a later first-parent commit of `main` that still holds the pin lines.
+//! The parent is refreshed once after a minute if needed. The deployed app must be Healthy
+//! and its last operation must have succeeded, on the new chart if any. An operation stuck on the old
+//! chart for two minutes is terminated once. Every pod must run the pinned digest and the
+//! probe workflow's push run for the merge commit must have succeeded. Finally, the gateway's
+//! check transport must answer one signed turn within the time left.
 //!
 //! A live check that fails puts the previous release back by itself, and tells the owner after
 //! in one line. The previous release is the one whose pin lines the failed deploy's merge
@@ -46,7 +46,7 @@ use crate::id::Id;
 
 /// The live check, from the pull request's merge, and any wait for its render check.
 const DEADLINE: Duration = Duration::from_secs(30 * 60);
-/// The parent app is refreshed once if it is not Synced at the merge commit by then.
+/// The parent app is refreshed once if its sync check has not passed by then.
 const REFRESH: Duration = Duration::from_secs(60);
 /// An operation on the old chart while the spec names the new one is terminated once after this.
 const STUCK: Duration = Duration::from_secs(2 * 60);
@@ -1054,12 +1054,35 @@ impl App {
         self.status.as_ref()?.operation_state.as_ref()
     }
 
-    fn synced_at(&self, commit: &str) -> bool {
-        self.sync().is_some_and(|sync| {
-            sync.status == "Synced"
-                && (sync.revision.as_deref() == Some(commit)
-                    || sync.revisions.iter().any(|r| r == commit))
-        })
+    /// A later sync counts only if its own pin file still holds the release's lines.
+    /// Walk from main all the way to the merge to prove the revision is between them.
+    fn synced_at(
+        &self,
+        merge: &str,
+        gh: &Gh,
+        file: &str,
+        lines: &[String],
+    ) -> Result<bool, Failed> {
+        let Some(sync) = self.sync().filter(|sync| sync.status == "Synced") else {
+            return Ok(false);
+        };
+        let at = |sha: &str| {
+            sync.revision.as_deref() == Some(sha) || sync.revisions.iter().any(|r| r == sha)
+        };
+        if at(merge) {
+            return Ok(true);
+        }
+        let mut commit = gh.main()?;
+        let mut pinned = false;
+        while commit != merge {
+            if !pinned && at(&commit) {
+                pinned = gh
+                    .file(file, &commit)?
+                    .is_some_and(|text| holds(&text, lines));
+            }
+            commit = gh.parent(&commit)?;
+        }
+        Ok(pinned)
     }
 
     fn healthy(&self) -> bool {
@@ -1560,7 +1583,10 @@ impl Deployer {
         let argo = Argo::new(s).map_err(at(Check::Parent))?;
 
         let parent = argo.app(parent_app).await.map_err(at(Check::Parent))?;
-        if !parent.synced_at(&live.merge) {
+        if !parent
+            .synced_at(&live.merge, gh, &s.file, &flight.lines)
+            .map_err(at(Check::Parent))?
+        {
             if !live.refreshed
                 && now().saturating_sub(live.since) >= REFRESH.as_secs()
                 && !left(live.since).is_zero()
@@ -1601,7 +1627,9 @@ impl Deployer {
                 chart,
             }));
         }
-        if !(app.synced_at(&live.merge)
+        if !(app
+            .synced_at(&live.merge, gh, &s.file, &flight.lines)
+            .map_err(at(Check::App))?
             && app.healthy()
             && app.ran(flight.chart_version.as_deref()))
         {
