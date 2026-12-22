@@ -548,6 +548,81 @@ fn a_build_that_cannot_be_read_through_is_kept() {
 }
 
 #[test]
+fn cargo_builds_are_cleared_in_debug_and_release() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let tree = claim_clone(&rig, &mut service, "build", "done");
+    create(&tree.join("src"));
+    fs::write(
+        tree.join("Cargo.toml"),
+        "[package]\nname = \"tiny\"\nedition = \"2024\"\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(tree.join("src/lib.rs"), "").unwrap();
+    let target = tree.join("target");
+    for (profile, folder) in [("dev", "debug"), ("release", "release")] {
+        let out = Command::new(env!("CARGO"))
+            .args(["build", "--offline", "--profile", profile, "--target-dir"])
+            .arg(&target)
+            .current_dir(&tree)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert!(target.join(folder).join("libtiny.rlib").is_file());
+    }
+    let api = serve(service);
+    let stderr = pass(&rig, &api, 1);
+    for folder in ["debug", "release"] {
+        assert!(!target.join(folder).exists(), "{folder}: {stderr}");
+    }
+}
+
+#[test]
+fn profiles_with_per_unit_fingerprints_are_cleared() {
+    let rig = Rig::new();
+    let mut service = rig.basic(vec![]);
+    let target = claim_clone(&rig, &mut service, "build", "done").join("target");
+    let profiles = ["debug", "release", "wasm32-unknown-unknown/debug"];
+    for profile in profiles {
+        let build = target.join(profile);
+        create(&build.join("build/tiny/0123456789abcdef/fingerprint"));
+        fs::write(build.join(".cargo-lock"), "").unwrap();
+    }
+    let live = claim_clone(&rig, &mut service, "build", "submitted").join("target/debug");
+    create(&live);
+    fs::write(live.join(".cargo-lock"), "").unwrap();
+
+    let kept = [
+        "unmarked/notes",
+        "directory/.cargo-lock/notes",
+        "linked/notes",
+        "doc/.cargo-lock",
+        "doc/guide.md",
+        "source/.cargo-lock",
+        "source/Cargo.toml",
+        "checkout/.cargo-lock",
+        "checkout/one/two/three/.git",
+    ];
+    for path in kept {
+        let file = target.join(path);
+        create(file.parent().unwrap());
+        fs::write(file, "keep").unwrap();
+    }
+    symlink(live.join(".cargo-lock"), target.join("linked/.cargo-lock")).unwrap();
+
+    let api = serve(service);
+    let stderr = pass(&rig, &api, 1);
+    for profile in profiles {
+        assert!(!target.join(profile).exists(), "{profile}: {stderr}");
+    }
+    for path in kept {
+        assert_eq!(fs::read_to_string(target.join(path)).unwrap(), "keep");
+    }
+    assert!(live.join(".cargo-lock").is_file());
+    assert!(target.join("linked/.cargo-lock").is_symlink());
+}
+
+#[test]
 fn only_docs_that_rustdoc_made_are_removed() {
     let rig = Rig::new();
     let mut service = rig.basic(vec![]);
