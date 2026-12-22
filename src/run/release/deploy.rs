@@ -41,6 +41,7 @@ use tokio::task::JoinHandle;
 
 use super::turn::{self, Heard};
 use super::{Answer, Failed, Gh, GitRef, PART, Run, Runs, UNSEEN, now, post};
+use crate::error::Error;
 use crate::id::Id;
 
 /// The live check, from the pull request's merge, and any wait for its render check.
@@ -52,7 +53,7 @@ const STUCK: Duration = Duration::from_secs(2 * 60);
 /// The ended deploys `deploy.json` keeps.
 const ENDED: usize = 20;
 
-/// The `[release.deploy]` table. Off unless `enabled = true`.
+/// The `[release.<name>.deploy]` table. Off unless `enabled = true`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Settings {
@@ -92,18 +93,13 @@ pub(super) struct Settings {
     check_text: String,
     /// The file in the release repository, at a core tag, naming the store schema that release
     /// runs on. A rollback crosses no schema move.
-    #[serde(default = "store_schema")]
-    store_schema: String,
-}
-
-fn store_schema() -> String {
-    "crates/dekopon-gatewayd/store-schema".to_owned()
+    store_schema: Option<String>,
 }
 
 /// What the deploy fills its templates with.
 struct Pins<'a> {
     core: &'a str,
-    chart: &'a str,
+    chart: Option<&'a str>,
     digest: &'a str,
 }
 
@@ -111,7 +107,7 @@ impl Pins<'_> {
     fn fill(&self, template: &str) -> String {
         template
             .replace("{core}", self.core)
-            .replace("{chart}", self.chart)
+            .replace("{chart}", self.chart.unwrap_or_default())
             .replace("{digest}", self.digest)
     }
 }
@@ -158,15 +154,17 @@ struct Pinned {
     /// Its core tag.
     tag: String,
     /// What the templates were filled with: the core and chart versions and the digest.
-    holes: [String; 3],
+    core: String,
+    chart: Option<String>,
+    digest: String,
 }
 
 /// The holes the pin file `text` fills through `templates`, in [`HOLES`] order: each template
 /// matches one of its lines, trimmed, and every hole reads the same wherever it is. A template
 /// that matches lines reading two ways takes the ones not also in `unchanged`, the pin file the
 /// other release left: a line both hold is not a pin either of them wrote. None when a template
-/// matches no line, or still reads two ways, or a hole is in none of them, or reads two ways.
-fn pinned(templates: &[String], text: &str, unchanged: &str) -> Option<[String; 3]> {
+/// matches no line or the pins still read two ways. A missing hole stays empty.
+fn pinned(templates: &[String], text: &str, unchanged: &str) -> Option<[Option<String>; 3]> {
     let mut holes: [Option<String>; 3] = Default::default();
     for template in templates {
         let matches = |left: Option<&str>| {
@@ -191,28 +189,31 @@ fn pinned(templates: &[String], text: &str, unchanged: &str) -> Option<[String; 
             }
         }
     }
-    let [Some(core), Some(chart), Some(digest)] = holes else {
-        return None;
-    };
-    Some([core, chart, digest])
+    Some(holes)
 }
 
 impl Pinned {
     /// The release the pin file `text` pins, as [`pinned`] reads it.
-    fn read(release: &super::Settings, s: &Settings, text: &str, unchanged: &str) -> Option<Self> {
-        let holes = pinned(&s.lines, text, unchanged)?;
+    fn read(release: &super::Release, s: &Settings, text: &str, unchanged: &str) -> Option<Self> {
+        let [Some(core), chart, Some(digest)] = pinned(&s.lines, text, unchanged)? else {
+            return None;
+        };
+        if chart.is_some() != release.chart_tag_prefix.is_some() {
+            return None;
+        }
         Some(Self {
-            tag: format!("{}{}", release.tag_prefix, holes[0]),
-            holes,
+            tag: format!("{}{core}", release.tag_prefix),
+            core,
+            chart,
+            digest,
         })
     }
 
     fn pins(&self) -> Pins<'_> {
-        let [core, chart, digest] = &self.holes;
         Pins {
-            core,
-            chart,
-            digest,
+            core: &self.core,
+            chart: self.chart.as_deref(),
+            digest: &self.digest,
         }
     }
 
@@ -221,7 +222,7 @@ impl Pinned {
         let pins = self.pins();
         Flight {
             core: self.tag.clone(),
-            chart_version: pins.chart.to_owned(),
+            chart_version: pins.chart.map(str::to_owned),
             digest: pins.digest.to_owned(),
             branch: pins.fill(&s.branch),
             lines: s.lines.iter().map(|line| pins.fill(line)).collect(),
@@ -325,7 +326,8 @@ struct Flight {
     /// The release's core tag.
     core: String,
     /// The chart version the deployed app must run on.
-    chart_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chart_version: Option<String>,
     /// `sha256:<hex>`, the image the pods must run.
     digest: String,
     branch: String,
@@ -648,10 +650,7 @@ enum Problem {
     Argo(String),
     /// A file the settings name.
     File(String),
-    State {
-        path: PathBuf,
-        why: String,
-    },
+    State(Box<Error>),
 }
 
 impl From<Failed> for Problem {
@@ -670,14 +669,14 @@ impl fmt::Display for Problem {
             ),
             Self::Argo(why) => write!(f, "Argo CD: {why}"),
             Self::File(why) => f.write_str(why),
-            Self::State { path, why } => write!(f, "{}: {why}", path.display()),
+            Self::State(error) => write!(f, "{error}"),
         }
     }
 }
 
 /// What `deploy.json` in the state directory keeps.
-#[derive(Default, Deserialize, Serialize)]
-struct Kept {
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(super) struct Kept {
     flight: Option<Flight>,
     /// The newest deploys that ended, newest last.
     #[serde(default)]
@@ -688,13 +687,13 @@ struct Kept {
 }
 
 /// An owner card to file in `owner_cards`.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct OwnerCard {
     card: Id,
     text: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Ended {
     /// The core tag of the release.
     tag: String,
@@ -702,48 +701,17 @@ struct Ended {
     untold: Option<String>,
 }
 
-struct Store {
-    path: PathBuf,
+struct Store<'a> {
+    file: &'a mut super::state::File<Kept>,
+    name: &'a str,
     kept: Kept,
 }
 
-impl Store {
-    fn open(epoch: &Id) -> Result<Self, Problem> {
-        let path = crate::setup::state_dir(epoch)
-            .map_err(|e| Problem::State {
-                path: PathBuf::from("the state directory"),
-                why: e.to_string(),
-            })?
-            .join("deploy.json");
-        let kept = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| Problem::State {
-                path: path.clone(),
-                why: e.to_string(),
-            })?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Kept::default(),
-            Err(e) => {
-                return Err(Problem::State {
-                    path,
-                    why: e.to_string(),
-                });
-            }
-        };
-        Ok(Self { path, kept })
-    }
-
-    fn save(&self) -> Result<(), Problem> {
-        let state = |e: &dyn fmt::Display| Problem::State {
-            path: self.path.clone(),
-            why: e.to_string(),
-        };
-        let text = serde_json::to_string_pretty(&self.kept).map_err(|e| state(&e))?;
-        let part = self.path.with_extension("part");
-        self.path
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| fs::write(&part, text))
-            .and_then(|()| fs::rename(&part, &self.path))
-            .map_err(|e| state(&e))
+impl Store<'_> {
+    fn save(&mut self) -> Result<(), Problem> {
+        self.file
+            .put(self.name, self.kept.clone())
+            .map_err(|e| Problem::State(Box::new(e)))
     }
 
     fn keep(&mut self, flight: Flight) -> Result<(), Problem> {
@@ -752,7 +720,7 @@ impl Store {
     }
 
     /// Ends the deploy of `tag`: logs its line, and keeps it for the webhook when there is one.
-    fn end(&mut self, release: &super::Settings, tag: &str, line: String) -> Result<Step, Problem> {
+    fn end(&mut self, release: &super::Release, tag: &str, line: String) -> Result<Step, Problem> {
         tracing::info!("cm run: deploy: {line}");
         self.kept.flight = None;
         self.kept.ended.push(Ended {
@@ -770,7 +738,7 @@ impl Store {
     /// again.
     fn fail(
         &mut self,
-        release: &super::Settings,
+        release: &super::Release,
         tag: &str,
         failure: Failure,
     ) -> Result<Step, Problem> {
@@ -1099,10 +1067,11 @@ impl App {
         health.is_some_and(|h| h.status == "Healthy")
     }
 
-    /// Its last operation succeeded on `chart`.
-    fn ran(&self, chart: &str) -> bool {
-        self.operation()
-            .is_some_and(|op| op.phase == "Succeeded" && op.chart() == Some(chart))
+    /// Its last operation succeeded, on the requested chart when there is one.
+    fn ran(&self, chart: Option<&str>) -> bool {
+        self.operation().is_some_and(|op| {
+            op.phase == "Succeeded" && chart.is_none_or(|v| op.chart() == Some(v))
+        })
     }
 
     /// The chart an operation still running is stuck on while the spec names `chart`.
@@ -1276,19 +1245,16 @@ impl Deployer {
     pub(super) async fn pass(
         &mut self,
         epoch: &Id,
-        release: &super::Settings,
+        release: &super::Release,
         s: &Settings,
         dir: &Path,
-        released: Option<&[String; 2]>,
+        released: Option<&super::Tags>,
+        file: &mut super::state::File<Kept>,
     ) {
         let repo = &release.repository;
-        let mut store = match Store::open(epoch) {
-            Ok(store) => store,
-            Err(problem) => {
-                tracing::info!("cm run: deploy: {repo}: {problem}");
-                return;
-            }
-        };
+        let name = &release.name;
+        let kept = file.get(name).cloned().unwrap_or_default();
+        let mut store = Store { file, name, kept };
         match self.step(release, s, dir, &mut store, released).await {
             Ok(Some(Step::Ended) | None) => {}
             Ok(Some(step)) => tracing::info!("cm run: deploy: {repo}: {step}"),
@@ -1300,11 +1266,11 @@ impl Deployer {
 
     async fn step(
         &mut self,
-        release: &super::Settings,
+        release: &super::Release,
         s: &Settings,
         dir: &Path,
-        store: &mut Store,
-        released: Option<&[String; 2]>,
+        store: &mut Store<'_>,
+        released: Option<&super::Tags>,
     ) -> Result<Option<Step>, Problem> {
         let gh = Gh {
             dir,
@@ -1315,8 +1281,10 @@ impl Deployer {
             repo: &release.repository,
         };
         let Some(mut flight) = store.kept.flight.clone() else {
-            let Some([core, chart]) = released else {
-                return Ok(None);
+            let (core, chart) = match released {
+                Some(super::Tags::Core([core])) => (core, None),
+                Some(super::Tags::WithChart([core, chart])) => (core, Some(chart.as_str())),
+                None => return Ok(None),
             };
             if store.kept.ended.iter().any(|e| e.tag == *core) {
                 return Ok(None);
@@ -1482,10 +1450,10 @@ impl Deployer {
     /// the one turn.
     async fn live(
         &mut self,
-        release: &super::Settings,
+        release: &super::Release,
         s: &Settings,
         gh: &Gh<'_>,
-        store: &mut Store,
+        store: &mut Store<'_>,
         mut flight: Flight,
         mut live: Live,
     ) -> Result<Step, Problem> {
@@ -1517,16 +1485,20 @@ impl Deployer {
                 let line = back.told(&release.repository, &outcome);
                 return store.end(release, &back.core, line);
             }
+            let chart = flight
+                .chart_version
+                .map(|v| format!("chart {v}, "))
+                .unwrap_or_default();
             let line = format!(
-                "{}: deployed {tag} (chart {}, {}) at {}",
-                release.repository, flight.chart_version, flight.digest, live.merge
+                "{}: deployed {tag} ({chart}{}) at {}",
+                release.repository, flight.digest, live.merge
             );
             return store.end(release, &tag, line);
         }
         // The minutes left are read again at each write and at each step that does not hold:
         // a slow read must not carry a write past them.
         let since = live.since;
-        let unmet = |store: &mut Store, check, saw| {
+        let unmet = |store: &mut Store<'_>, check, saw| {
             if left(since).is_zero() {
                 store.fail(release, &tag, Failure::Live { check, saw })
             } else {
@@ -1580,7 +1552,7 @@ impl Deployer {
     async fn steps(
         s: &Settings,
         gh: &Gh<'_>,
-        store: &mut Store,
+        store: &mut Store<'_>,
         flight: &mut Flight,
         live: &mut Live,
     ) -> Result<(), Unheld> {
@@ -1604,7 +1576,11 @@ impl Deployer {
         }
 
         let app = argo.app(app_name).await.map_err(at(Check::App))?;
-        let stuck = app.stuck(&flight.chart_version).map(str::to_owned);
+        let stuck = flight
+            .chart_version
+            .as_deref()
+            .and_then(|v| app.stuck(v))
+            .map(str::to_owned);
         let since = stuck.as_ref().map(|_| live.stuck.unwrap_or_else(now));
         if since != live.stuck {
             live.stuck = since;
@@ -1625,7 +1601,10 @@ impl Deployer {
                 chart,
             }));
         }
-        if !(app.synced_at(&live.merge) && app.healthy() && app.ran(&flight.chart_version)) {
+        if !(app.synced_at(&live.merge)
+            && app.healthy()
+            && app.ran(flight.chart_version.as_deref()))
+        {
             return Err(at(Check::App)(app.saw(app_name)));
         }
 
@@ -1688,7 +1667,7 @@ fn at<E: fmt::Display>(check: Check) -> impl FnOnce(E) -> Unheld {
 }
 
 /// Keeps the live check as it stands, before a write.
-fn keep(store: &mut Store, flight: &mut Flight, live: &Live) -> Result<(), Unheld> {
+fn keep(store: &mut Store<'_>, flight: &mut Flight, live: &Live) -> Result<(), Unheld> {
     flight.stage = Stage::Live(live.clone());
     store.keep(flight.clone()).map_err(Unheld::State)
 }
@@ -1696,19 +1675,19 @@ fn keep(store: &mut Store, flight: &mut Flight, live: &Live) -> Result<(), Unhel
 /// Starts the deploy of the release `core` and `chart`: reads the image's digest, then
 /// dispatches `open` at `main`'s head.
 fn start(
-    release: &super::Settings,
+    release: &super::Release,
     s: &Settings,
     source: &Gh,
     gh: &Gh,
-    store: &mut Store,
+    store: &mut Store<'_>,
     core: &str,
-    chart: &str,
+    chart: Option<&str>,
 ) -> Result<Step, Problem> {
     let pins = Pins {
         core: core.strip_prefix(&release.tag_prefix).unwrap_or(core),
         chart: chart
-            .strip_prefix(&release.chart_tag_prefix)
-            .unwrap_or(chart),
+            .zip(release.chart_tag_prefix.as_deref())
+            .map(|(tag, prefix)| tag.strip_prefix(prefix).unwrap_or(tag)),
         digest: "",
     };
     let image = pins.fill(&s.image);
@@ -1726,7 +1705,7 @@ fn start(
     let head = gh.main()?;
     let flight = Flight {
         core: core.to_owned(),
-        chart_version: pins.chart.to_owned(),
+        chart_version: pins.chart.map(str::to_owned),
         digest: digest.clone(),
         branch: pins.fill(&s.branch),
         lines: s.lines.iter().map(|line| pins.fill(line)).collect(),
@@ -1757,11 +1736,11 @@ fn start(
 /// lines do not read as a release, and the failed release stays up. Reads only until the one
 /// write, so a pass cut short decides again.
 fn roll_back(
-    release: &super::Settings,
+    release: &super::Release,
     s: &Settings,
     gh: &Gh<'_>,
     source: &Gh<'_>,
-    store: &mut Store,
+    store: &mut Store<'_>,
     flight: Flight,
     back: Back,
 ) -> Result<Step, Problem> {
@@ -1785,9 +1764,14 @@ fn roll_back(
         );
         return store.end(release, &back.core, line);
     };
-    let was = source.file(&s.store_schema, &previous.tag)?;
-    let is = source.file(&s.store_schema, &back.core)?;
-    if let Some(moved) = schema_move(&previous.tag, was.as_deref(), &back.core, is.as_deref()) {
+    let moved = if let Some(path) = &s.store_schema {
+        let was = source.file(path, &previous.tag)?;
+        let is = source.file(path, &back.core)?;
+        schema_move(&previous.tag, was.as_deref(), &back.core, is.as_deref())
+    } else {
+        None
+    };
+    if let Some(moved) = moved {
         // The deploy ends now and its line goes out; the card is filed on its own, after.
         let card = match owner_card(release, &back, &moved) {
             Ok(owner) => {
@@ -1834,10 +1818,10 @@ fn roll_back(
 /// `main`, at `main` and pinning `pinned`, no longer pins the release that failed as `back`
 /// says: the release it pins is checked from `main`'s head, and nothing is opened.
 fn found(
-    release: &super::Settings,
+    release: &super::Release,
     s: &Settings,
     gh: &Gh<'_>,
-    store: &mut Store,
+    store: &mut Store<'_>,
     main: String,
     pinned: &str,
     back: Back,
@@ -1879,12 +1863,25 @@ fn schema_move(was_tag: &str, was: Option<&str>, is_tag: &str, is: Option<&str>)
     }
 }
 
+// The dot separates the release name from the tag. Escape bytes such as
+// '/' with '~' and two hex digits. Git refs cannot contain a literal '~'.
+fn schema_card_id(name: &str, tag: &str) -> Result<Id, String> {
+    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.');
+    let tag = utf8_percent_encode(tag, ESCAPE)
+        .to_string()
+        .replace('%', "~");
+    format!("deploy-{name}.{tag}-stays-up-across-a-schema-move").parse()
+}
+
 /// The owner card for a failed release that stays up because its rollback would cross a store
 /// schema move.
-fn owner_card(release: &super::Settings, back: &Back, moved: &str) -> Result<OwnerCard, String> {
+fn owner_card(release: &super::Release, back: &Back, moved: &str) -> Result<OwnerCard, String> {
     let repo = &release.repository;
     let core = &back.core;
-    let card: Id = format!("deploy-of-{core}-stays-up-across-a-schema-move").parse()?;
+    let card = schema_card_id(&release.name, core)?;
     let text = format!(
         "+++\ntitle = \"Decide what runs after the failed deploy of {repo} {core}\"\n\
          repo = \"{repo}\"\nclasses = [\"owner-question\"]\n+++\n\n\
@@ -1898,7 +1895,7 @@ fn owner_card(release: &super::Settings, back: &Back, moved: &str) -> Result<Own
 
 /// Files each owner card not filed yet. One that fails stays for the next pass, and nothing
 /// else waits for it.
-async fn file_cards(epoch: &Id, release: &super::Settings, store: &mut Store) {
+async fn file_cards(epoch: &Id, release: &super::Release, store: &mut Store<'_>) {
     let repo = &release.repository;
     if store.kept.cards.is_empty() {
         return;
@@ -1927,10 +1924,10 @@ async fn file_cards(epoch: &Id, release: &super::Settings, store: &mut Store) {
 /// running. The write is kept before it is made; one not made is taken back.
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
-    release: &super::Settings,
+    release: &super::Release,
     s: &Settings,
     gh: &Gh,
-    store: &mut Store,
+    store: &mut Store<'_>,
     mut flight: Flight,
     action: Action,
     head: String,
@@ -2021,7 +2018,7 @@ fn dispatch(
 
 /// Posts each ended deploy's line the webhook has not taken yet; one it refuses is tried again
 /// next pass.
-async fn tell(release: &super::Settings, store: &mut Store) {
+async fn tell(release: &super::Release, store: &mut Store<'_>) {
     let repo = &release.repository;
     let mut changed = false;
     for ended in &mut store.kept.ended {
@@ -2047,6 +2044,16 @@ async fn tell(release: &super::Settings, store: &mut Store) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_cards_escape_tag_paths_without_colliding_with_flat_tags() {
+        let nested = schema_card_id("app", "service/v1.2.3").unwrap();
+        assert_eq!(
+            nested.as_str(),
+            "deploy-app.service~2Fv1.2.3-stays-up-across-a-schema-move"
+        );
+        assert_ne!(nested, schema_card_id("app", "service-v1.2.3").unwrap());
+    }
 
     #[test]
     fn the_digest_is_the_one_for_the_whole_image_tag() {
@@ -2116,8 +2123,9 @@ mod tests {
             file("0.122.0", "1.4.0", "sha256:01"),
             file("0.123.0", "1.4.1", "sha256:02"),
         );
-        let read =
-            |core: &str, chart: &str, digest: &str| Some([core, chart, digest].map(str::to_owned));
+        let read = |core: &str, chart: &str, digest: &str| {
+            Some([core, chart, digest].map(|v| Some(v.to_owned())))
+        };
         assert_eq!(
             pinned(&templates, &old, &new),
             read("0.122.0", "1.4.0", "sha256:01")
@@ -2161,7 +2169,7 @@ mod tests {
     fn templates_fill_core_chart_and_digest() {
         let pins = Pins {
             core: "0.123.0",
-            chart: "1.4.1",
+            chart: Some("1.4.1"),
             digest: "sha256:ab",
         };
         assert_eq!(

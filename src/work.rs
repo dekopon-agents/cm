@@ -6,6 +6,7 @@
 pub(crate) mod answer;
 
 use std::collections::BTreeMap;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -814,11 +815,10 @@ impl CloneOrigins {
         self.origin(self.base_repository.as_deref())
     }
 
-    fn check_base(&self, repository: Option<&str>) -> Result<(), Error> {
+    fn check_base(&self, repository: Option<&str>, base_origin: &str) -> Result<(), Error> {
         let Some(repository) = repository else {
             return Ok(());
         };
-        let base_origin = self.base_origin();
         let origin = self.origin(Some(repository));
         if origin != base_origin {
             return Err(Error::BaseOriginMismatch {
@@ -976,35 +976,111 @@ impl ClaimRequest<'_> {
         stopped(&held, error, Stop::Work(None)).await
     }
 
+    /// A prior claim is authoritative. For a new preflight, only change the
+    /// usual claim order when its pinned subject maps to another origin.
+    async fn preflight_origin<'a>(
+        &self,
+        origins: &'a CloneOrigins,
+        mode: Take<'_>,
+    ) -> Result<Option<&'a str>, Error> {
+        let (Take::LoopWorker, Some(card), Some(ledger)) =
+            (mode, self.card, origins.ledger.as_deref())
+        else {
+            return Ok(None);
+        };
+        // A custom lane can serve preflight gates too. Confirm the role
+        // in the view before following the subject.
+        if origins.base_repository.is_some()
+            || !(same(self.lane.as_str(), "preflight")
+                || card.as_str().to_ascii_lowercase().contains("~pre~"))
+        {
+            return Ok(None);
+        }
+        let gate = crate::plan::view(self.epoch, card).await?;
+        let types::RoleView::PreflightView(preflight) = gate.detail.role else {
+            return Ok(None);
+        };
+        let subject: Id = gate
+            .line
+            .subject
+            .ok_or_else(|| Error::BadReply {
+                operation: "get_card",
+                why: format!("preflight {card} has no subject"),
+            })?
+            .parse()
+            .map_err(Error::Input)?;
+        let view = crate::plan::view(self.epoch, &subject).await?;
+        let types::RoleView::WorkView(work) = view.detail.role else {
+            return Ok(None);
+        };
+        if work.pin != preflight.pin {
+            return Ok(None);
+        }
+        let repo = pinned_repository(
+            origins.origin(Some(ledger)),
+            self.epoch,
+            &subject,
+            &work.file,
+        )?;
+        let origin = origins.origin(repo.as_deref());
+        Ok((origin != origins.fallback).then_some(origin))
+    }
+
+    /// Keep the origin with the tip we sent so the claim's actual target
+    /// is checked against the clone, even if the subject changed meanwhile.
+    async fn send_for_clone<'a>(
+        &mut self,
+        dir: &Path,
+        reap: &[String],
+        origins: &'a CloneOrigins,
+        mode: Take<'_>,
+    ) -> Result<(Option<types::ClaimReply>, Option<(&'a str, Oid)>), Error> {
+        let preflight = self
+            .preflight_origin(origins, mode)
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!(
+                    "cm: launch {}: cannot determine preflight origin: {error}",
+                    self.launch
+                );
+                None
+            });
+        let origin = match preflight {
+            Some(origin) => origin,
+            None => match self.send(None, None).await {
+                Err(Error::Refused(types::Problem::Plain(problem)))
+                    if problem.code == types::ProblemPlainCode::NoBase
+                        && !same(self.lane.as_str(), worktree::MERGE) =>
+                {
+                    // The refusal wrote nothing. Keep the launch and retry with a client base.
+                    eprintln!(
+                        "cm: launch {}: {}; retrying the claim with the selected origin's main tip",
+                        self.launch,
+                        types::Problem::Plain(problem)
+                    );
+                    origins.base_origin()
+                }
+                reply => return Ok((reply?, None)),
+            },
+        };
+        let (main, fresh) = mode
+            .clone_into(dir, origin)
+            .and_then(|fresh| ready_tip(dir, reap, mode).map(|main| (main, fresh)))
+            .inspect_err(|error| {
+                setup::publish(self.status, &Setup::failed(Stage::BeforeClaim, error));
+            })?;
+        let reply = self.send(Some(main.to_string()), fresh).await?;
+        Ok((reply, Some((origin, main))))
+    }
+
     async fn claim_then_clone(
         &mut self,
         dir: &Path,
         reap: &[String],
         origins: &CloneOrigins,
         mode: Take<'_>,
-        status: Option<&Path>,
     ) -> Result<(Option<types::ClaimReply>, Option<CheckoutTip>), Error> {
-        let (reply, client_tip) = match self.send(None, None).await {
-            Err(Error::Refused(types::Problem::Plain(problem)))
-                if problem.code == types::ProblemPlainCode::NoBase
-                    && !same(self.lane.as_str(), worktree::MERGE) =>
-            {
-                // The refusal wrote nothing. Keep the launch and retry with a client base.
-                eprintln!(
-                    "cm: launch {}: {}; retrying the claim with the selected origin's main tip",
-                    self.launch,
-                    types::Problem::Plain(problem)
-                );
-                let (main, fresh) = mode
-                    .clone_into(dir, origins.base_origin())
-                    .and_then(|fresh| ready_tip(dir, reap, mode).map(|main| (main, fresh)))
-                    .inspect_err(|error| {
-                        setup::publish(status, &Setup::failed(Stage::BeforeClaim, error));
-                    })?;
-                (self.send(Some(main.to_string()), fresh).await?, Some(main))
-            }
-            reply => (reply?, None),
-        };
+        let (reply, client_tip) = self.send_for_clone(dir, reap, origins, mode).await?;
         let Some(types::ClaimReply::Claimed(claimed)) = &reply else {
             return Ok((reply, None));
         };
@@ -1030,8 +1106,8 @@ impl ClaimRequest<'_> {
                     why: Box::new(why),
                 };
                 match client_tip {
-                    Some(main) => origins
-                        .check_base(repository)
+                    Some((base_origin, main)) => origins
+                        .check_base(repository, base_origin)
                         .map(|()| CheckoutTip::BeforeClaim(main))
                         .map_err(|why| (why, Some(dir))),
                     None => match clone_after_claim(dir, origin, mode) {
@@ -1056,7 +1132,7 @@ impl ClaimRequest<'_> {
                     },
                     _ => Setup::failed(Stage::AfterClaim, &error),
                 };
-                setup::publish(status, &outcome);
+                setup::publish(self.status, &outcome);
                 let held = Held::Bare {
                     epoch: self.epoch.clone(),
                     lane: self.lane.clone(),
@@ -1073,6 +1149,60 @@ impl ClaimRequest<'_> {
             }
         }
     }
+}
+
+/// The ledger setting names an origin, not the cards directory. Find the
+/// subject in the pinned tree and only trust the bytes the API registered.
+fn pinned_repository(
+    ledger: &str,
+    epoch: &Id,
+    subject: &Id,
+    pin: &types::Pin,
+) -> Result<Option<String>, Error> {
+    let (_, commit) = pin
+        .reference
+        .rsplit_once('@')
+        .ok_or_else(|| Error::BadReply {
+            operation: "get_card",
+            why: format!("the file pin {} names no commit", pin.reference),
+        })?;
+    let commit = Oid::parse(commit).map_err(Error::Input)?;
+    let scratch;
+    let root = if Path::new(ledger).is_absolute() {
+        PathBuf::from(ledger)
+    } else {
+        scratch = tempfile::tempdir().map_err(|e| Error::io(&std::env::temp_dir(), e))?;
+        let dir = scratch.path().join("ledger");
+        worktree::clone_for_work(&dir, ledger)?;
+        dir
+    };
+    let names = crate::git::bytes(
+        &root,
+        &[
+            "ls-tree",
+            "-rz",
+            "--full-tree",
+            "--name-only",
+            commit.as_str(),
+        ],
+    )?;
+    let suffix = format!("{epoch}/{subject}.md");
+    for name in names.split(|b| *b == 0) {
+        let path = Path::new(std::ffi::OsStr::from_bytes(name));
+        if !path.ends_with(&suffix) {
+            continue;
+        }
+        let path = std::str::from_utf8(name).map_err(|e| Error::Input(e.to_string()))?;
+        let file = crate::git::revision(&root, path, &commit)?;
+        if file.hash.eq_ignore_ascii_case(&pin.hash) {
+            return crate::plan::Header::read(&file.text)
+                .map(|header| header.repo)
+                .map_err(|why| Error::Input(format!("{path} at {commit}: {why}")));
+        }
+    }
+    Err(Error::Input(format!(
+        "no {suffix} at {commit} matches its registered hash"
+    )))
 }
 
 /// Whether a claim reviews a bug card's `replace`. Its commit holds the successor's card
@@ -1252,7 +1382,7 @@ async fn take(
     let acquired = match clone {
         Some((dir, origins)) => {
             request
-                .claim_then_clone(dir, &args.reap, origins, mode, status)
+                .claim_then_clone(dir, &args.reap, origins, mode)
                 .await
         }
         None => {
@@ -1325,7 +1455,10 @@ async fn take(
                     && let Some(WorkerClone::Pending(origins)) = &plan.clone
                 {
                     origins
-                        .check_base(file.target.as_ref().map(|t| t.repository.as_str()))
+                        .check_base(
+                            file.target.as_ref().map(|t| t.repository.as_str()),
+                            origins.base_origin(),
+                        )
                         .map_err(Preparation::Setup)?;
                 }
                 // Main may have moved since this launch first sent its client base.

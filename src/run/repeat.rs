@@ -25,7 +25,7 @@ use tracing::Instrument;
 
 use super::gauge::{Account, Gate, Override, Permission, ResetTime};
 use super::history::{self, Budget, Targets};
-use super::release;
+use super::release::{self, PrepareError};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
 use super::ship::{Directs, Source};
 use super::wait::{Idle, Notices, Read};
@@ -95,17 +95,19 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
-    let mut reload = args.reload_from.map(reload::Reload::start);
+    let mut reload_from = args.reload_from;
+    let mut reload = None;
     let every = Duration::from_secs(every);
     let mut setups = SetupLanes::default();
     let mut history = History::open(epoch)?;
-    let mut notices = Notices::default();
+    let status = super::Status::path(settings);
+    let mut notices = Notices::new(epoch, &status)?;
     let mut idle = Idle::default();
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
     let mut clean = BTreeSet::new();
-    let mut releaser = release::Releaser::default();
     let mut outbox_unreadable = false;
+    let mut releasers = BTreeMap::<String, release::Releaser>::new();
     while !interrupt.wait(Duration::ZERO).await {
         let pass_lock = if matches!(scope, Scope::Standing) {
             let Some(lock) = named::standing_pass(&dir)? else {
@@ -126,6 +128,30 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         let began = Instant::now();
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
+        // Refuse invalid release settings or old state before any work at boot. A bad
+        // edit after startup must not stop token renewal or unrelated workers.
+        let mut runner =
+            read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")));
+        let release_table = runner
+            .as_mut()
+            .ok()
+            .and_then(|runner| runner.release.take());
+        let releases = if matches!(scope, Scope::Standing) && (starting || release_table.is_some())
+        {
+            match release::prepare(&dir, release_table) {
+                Ok(prepared) => Some(prepared),
+                Err(PrepareError::Invalid(error)) if starting => return Err(error),
+                Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) => {
+                    tracing::info!("cm run: release: {error}, trying again next pass");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(checkout) = reload_from.take() {
+            reload = Some(reload::Reload::start(checkout));
+        }
         let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
         // Even an unreadable table must not prevent renewal of existing tokens.
         let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
@@ -143,7 +169,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
-        let config = table.and_then(|table| Config::read(table, settings));
+        let config = table.and_then(|table| Config::read(table, settings, runner?));
         let adjudicator = config
             .as_ref()
             .ok()
@@ -211,17 +237,27 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             key,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
+        notices.publish(&status, config.as_ref().ok().map(|c| &c.gauge_override))?;
         if matches!(scope, Scope::Finished) {
             break;
         }
         setups.print_holds(&mut setup_holds);
         // After the pass's starts, so the release never delays a worker.
         if matches!(scope, Scope::Standing)
-            && let Ok(config) = &config
-            && let Some(release) = &config.runner.release
-            && !interrupt.wait(Duration::ZERO).await
+            && config.is_ok()
+            && let Some((settings, mut files)) = releases
         {
-            releaser.pass(epoch, release, Path::new(".")).await;
+            for release in settings {
+                if interrupt.wait(Duration::ZERO).await {
+                    break;
+                }
+                releasers
+                    .entry(release.name.clone())
+                    .or_default()
+                    .pass(epoch, &release, Path::new("."), &mut files)
+                    .instrument(tracing::info_span!("release", name = %release.name))
+                    .await;
+            }
         }
         drop(timer);
         drop(pass_lock);
@@ -323,9 +359,7 @@ impl Config {
         })
     }
 
-    fn read(table: crate::lanes::Lanes, settings: &Path) -> Result<Self, Error> {
-        let runner =
-            read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")))?;
+    fn read(table: crate::lanes::Lanes, settings: &Path, runner: Settings) -> Result<Self, Error> {
         let invalid = |error| Error::Input(format!("settings: {}: {error}", settings.display()));
         let repositories = runner.repository_origins().map_err(invalid)?;
         if repositories.is_none() && runner.lane(MERGE).is_some() {
@@ -1057,7 +1091,7 @@ impl Settings {
         }
     }
 
-    /// The repositories `[lanes.ship]` names direct, with the workflows each waits for. Two
+    /// Queue summaries and direct repositories from `[lanes.ship]`. Two
     /// entries naming one repository, and either key on another lane, are reported together.
     fn directs(&self) -> Result<Directs, Error> {
         let mut problems = Vec::new();
@@ -1072,7 +1106,7 @@ impl Settings {
         }
         let mut directs = Directs {
             wait_minutes: DIRECT_WAIT_MINUTES,
-            repositories: BTreeMap::new(),
+            ..Directs::default()
         };
         if let Some(ship) = self.lane(SHIP) {
             directs.wait_minutes = ship.direct_wait_minutes.unwrap_or(DIRECT_WAIT_MINUTES);
@@ -1083,6 +1117,9 @@ impl Settings {
                     problems.push(format!(
                         "[lanes.ship.repositories] entry {name:?} names the same repository as {first:?}"
                     ));
+                }
+                if let Some(summary) = &repository.summary {
+                    directs.summaries.insert(key.clone(), summary.clone());
                 }
                 if repository.direct {
                     directs
@@ -1339,18 +1376,19 @@ struct Lane {
     logs: Option<PathBuf>,
     profile: Option<String>,
     ceiling: Option<toml::Value>,
-    /// Ship's: each repository it lands by a direct commit rather than a merge queue.
+    /// Queue summaries and direct landings configured for ship.
     #[serde(default)]
     repositories: BTreeMap<String, ShipRepository>,
     /// Ship's: how long a direct landing waits for its runs.
     direct_wait_minutes: Option<u32>,
 }
 
-/// A repository under `[lanes.ship.repositories]`: landed by a direct commit, and the
-/// workflows whose runs on it ship waits for.
+/// A repository's queue summary or direct landing settings.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShipRepository {
+    summary: Option<String>,
+    #[serde(default)]
     direct: bool,
     #[serde(default)]
     workflows: Vec<String>,
@@ -1359,7 +1397,7 @@ struct ShipRepository {
 /// How many minutes a direct landing waits for its runs when the settings do not say.
 const DIRECT_WAIT_MINUTES: u32 = 45;
 
-/// `[lanes.ship]`'s direct repositories in the settings file `path`, for a one-off pass.
+/// Ship settings for a one-off pass.
 pub(crate) fn directs(path: &Path) -> Result<Directs, Error> {
     read_settings(path)
         .map_err(|error| Error::Input(format!("settings: {error}")))?
@@ -1409,6 +1447,18 @@ fn ceiling_value(value: &toml::Value) -> Result<NonZeroUsize, Error> {
     }
 }
 
+pub(super) fn settings_detail(message: &str) -> String {
+    if let Some(detail) = message.strip_prefix("invalid type: ") {
+        // Serde's type errors can quote the unexpected value even without the source line.
+        match detail.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("invalid type, expected {expected}"),
+            None => "invalid type".to_owned(),
+        }
+    } else {
+        message.to_owned()
+    }
+}
+
 /// The settings' `[telemetry]`, read once as the loop starts. Settings that cannot be read leave
 /// traces off, and each pass says why; a headers file that cannot be used stops the loop.
 pub(super) fn telemetry(path: &Path) -> Result<Option<crate::telemetry::Configured>, Error> {
@@ -1450,14 +1500,8 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
             && let Some(key) = error.span().and_then(|span| text.get(span))
         {
             format!("{message} {key}")
-        } else if let Some(detail) = message.strip_prefix("invalid type: ") {
-            // Serde's type errors can quote the unexpected value even without the source line.
-            match detail.rsplit_once(", expected ") {
-                Some((_, expected)) => format!("invalid type, expected {expected}"),
-                None => "invalid type".to_owned(),
-            }
         } else {
-            message.to_owned()
+            settings_detail(message)
         };
 
         // Count characters up to the byte span, starting at 1:1 for a file-wide error.
@@ -2341,9 +2385,8 @@ fn launch_worker(
                 command.arg("--named");
             }
             if !directs.is_empty() {
-                let arg = serde_json::to_string(directs).map_err(|e| {
-                    Error::Input(format!("could not pass direct repositories: {e}"))
-                })?;
+                let arg = serde_json::to_string(directs)
+                    .map_err(|e| Error::Input(format!("could not pass ship settings: {e}")))?;
                 command.arg("--direct").arg(arg);
             }
             let mut started = serde_json::json!({"lane": lane, "launch": launch, "card": card});

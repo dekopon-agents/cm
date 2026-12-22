@@ -165,6 +165,14 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         )
     }
 
+    fn status(&self) -> Value {
+        let path = self.path("settings.toml.status.json");
+        until(|| {
+            path.exists()
+                .then(|| serde_json::from_slice(&fs::read(&path).unwrap()).unwrap())
+        })
+    }
+
     fn settings(&self, text: &str) {
         fs::write(self.path("settings.toml"), text).unwrap();
     }
@@ -1947,6 +1955,35 @@ fn renewal_precedes_demand_and_a_due_admin_is_left_as_it_is() {
             assert!(stderr.contains("admin.jwt"), "{stderr}");
         }
     }
+}
+
+#[test]
+fn status_keeps_the_last_good_demand_read_across_failures_and_restart() {
+    let rig = Rig::new();
+    let state = rig.basic(vec![]);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            return (503, problem("store", "demand is down"));
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "60");
+    let first = rig.status();
+    assert_eq!(first["epoch"], "demo");
+    assert!(first["demand_at"].is_null());
+    runner.stop();
+
+    let up = rig.basic(vec![]).serve();
+    let runner = rig.run(&up, "1");
+    let at = until(|| rig.status()["demand_at"].as_u64());
+    assert!(at >= rig.now);
+    until(|| (rig.status()["demand_at"].as_u64()? > at).then_some(()));
+    runner.stop();
+    let good = rig.status();
+    let runner = rig.run(&api, "1");
+    calls(&api, DEMAND, 3);
+    runner.stop();
+    assert_eq!(rig.status()["demand_at"], good["demand_at"]);
 }
 
 #[test]
