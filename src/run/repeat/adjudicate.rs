@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use super::super::gauge::{Account, Gate, Permission};
+use super::super::wait::Running;
 use super::super::{RUN_WORKER_LAUNCH, stamp};
 use super::{Config, Pass, Profile, detach, fill, profile, worker_command};
 use crate::Ctx;
@@ -257,6 +258,7 @@ impl Pass<'_> {
         };
         let duty = match Duty::read(config, epoch) {
             None => {
+                self.notices.status.running.clear();
                 self.notices.adjudication(None);
                 return;
             }
@@ -285,6 +287,14 @@ impl Pass<'_> {
             return Ok(());
         };
         let mut started = starts(duty.logs)?;
+        self.notices.status.running = started
+            .iter()
+            .filter(|s| s.running && same(&s.record.epoch, epoch.as_str()))
+            .map(|s| Running {
+                card: s.record.card.clone(),
+                opened: s.record.opened,
+            })
+            .collect();
         let listed = call!(with(epoch, "read")?, list_yields, epoch.as_str())?;
         let account = duty.account();
         let mut gate = None;
@@ -379,6 +389,10 @@ impl Pass<'_> {
                         "cm run: {ADJUDICATE}: started {launch} for {}",
                         line.card
                     );
+                    self.notices.status.running.push(Running {
+                        card: line.card.clone(),
+                        opened: line.opened,
+                    });
                     started.push(Started {
                         launch: launch.to_string(),
                         record: Record::new(epoch, line, now),

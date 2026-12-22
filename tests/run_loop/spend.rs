@@ -81,6 +81,7 @@ fn spend_holds_all_starts_and_stalls_once_until_terminal_reset() {
     calls(&api, "/health", 1);
     record(&path, Some(5.));
     calls(&api, "/health", 3);
+    assert_eq!(rig.status()["held_since_reset"], 0);
     assert!(requests(&api, "/starts").is_empty());
     assert!(requests(&api, "/stalls").is_empty());
     assert!(!rig.path("home/gauge-calls").exists());
@@ -92,6 +93,7 @@ fn spend_holds_all_starts_and_stalls_once_until_terminal_reset() {
     calls(&api, "/build/starts", 1);
     calls(&api, "/ship/starts", 1);
     calls(&api, "/stalls", 2);
+    until(|| rig.status()["held_since_reset"].is_null().then_some(()));
     let log = text(&runner.stop()).1;
     assert!(log.contains("board unavailable"), "{log}");
     assert_eq!(log.matches("cm run: owner note:").count(), 1, "{log}");
@@ -199,6 +201,7 @@ fn unreadable_spend_holds_only_a_configured_loop() {
     calls(&api, "/health", 1);
     assert!(requests(&api, "/starts").is_empty());
     assert!(requests(&api, "/stalls").is_empty());
+    assert!(rig.status()["held_since_reset"].is_null());
     rig.settings(&settings);
     calls(&api, "/asks", 1);
     let log = text(&runner.stop()).1;

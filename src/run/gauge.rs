@@ -151,7 +151,7 @@ pub(super) struct Override {
 }
 
 impl Override {
-    fn standing(&self, account: Account<'_>, now: OffsetDateTime) -> Standing<'_> {
+    pub(super) fn standing(&self, account: Account<'_>, now: OffsetDateTime) -> Standing<'_> {
         if self.until.reached(now) {
             Standing::Ended(self)
         } else if self.used < account.ceiling() {
