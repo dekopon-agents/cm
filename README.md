@@ -386,8 +386,15 @@ The loop logs one owner note when an override starts standing in and one when it
 
 With `[repositories]`, a model worker claims without a base commit, then clones the origin
 mapped to the claim's target repository. It uses the lane's origin if the repository is
-unmapped or the claim has no target. If a preflight is claimed before cloning and has no
-target base, its verdict names the selected origin's main tip. If the API refuses the claim
+unmapped or the claim has no target.
+
+Loop preflights with `ledger` set first read the subject's pinned card file in the ledger.
+If `repo` maps to a different origin from the lane's, the worker clones that origin and
+sends its current `main` tip with the first claim. If the file cannot be read or verified,
+the worker logs why and follows the usual claim order. If a preflight is claimed before
+cloning and has no target base, its verdict names the selected origin's main tip.
+
+If the API refuses a claim
 with `no_base`, the worker retries under the same launch with the main tip of the lane's
 origin. If the reply maps the card to a different origin, the worker records the repository
 name and releases the claim before starting the harness. The next loop start for that card
