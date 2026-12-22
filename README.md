@@ -677,15 +677,19 @@ Use `cm spend --json` for unrounded amounts. A failed API read stops the report.
 Set `spend_limit_usd = 5000` under `[run]` in the runner settings to have
 `cm run --loop` hold new starts, including ship, at $5,000. The limit is optional
 and accepts any finite non-negative dollar amount. The loop checks before each
-new start. In-flight starts and workers finish, so the recorded total can go over
-the limit. Unknown costs do not count. If the history is unreadable, the loop
-holds starts until it can read it again. The loop skips stall filing during either hold.
+new start. It reads unsent runs first, then adds the stage totals from one request
+per readable epoch. Those totals cover every page. If the API has stored a run
+but cm lacks its receipt, the limit can count it twice until a retry succeeds.
+In-flight starts and workers finish, so the recorded total can go over the limit.
+Unknown costs do not count. If a file or API read fails, the loop holds starts
+until it can read again. The loop skips stall filing during either hold.
 
 Run `cm spend reset` and type `reset` on a terminal to start counting from zero.
 The command saves the current Unix time in `spend.reset` on this machine without
 erasing any records. Runs ending in that second or later count toward the new
-total, including runs from other machines. A reset from an older version keeps
-excluding the same local lines, even after import.
+total, including runs from other machines. For an older byte offset, cm uses the
+end time of the first line at or after that offset for both sources. Until such
+a line exists, it uses the reset file's modification time.
 The loop checks again on the next pass. The limit does not apply to `cm run --once`
 or manual `cm work`.
 
@@ -696,8 +700,10 @@ seconds, epoch, card, lane, launch, harness, model, effort, `session_id`, last u
 for the harness. A retry that runs the harness again adds another line. Resending a
 report adds none. If `cm work` is killed, the run can be missing.
 
-The line also keeps the run ID chosen before launch, the packet hash and any pins,
-the client version and the harness's own JSON in `record`. For Claude this is the
+The API run ID and the outbox line's `delivery.id` match the `attempt` in
+`cm spend attempts --json`. If cm could not record the start, it generates a
+fresh run ID. The line also keeps the packet hash, pins, client version and
+the harness's own JSON in `record`. For Claude this is the
 whole last line that supplied usage, which can include the result text.
 `session_id` names the transcript, `<session_id>.jsonl` under `projects/` in the
 worker's Claude profile. With `stream-json` it can be available even if the run

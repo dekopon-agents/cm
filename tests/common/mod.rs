@@ -143,6 +143,57 @@ impl StandIn {
     }
 }
 
+/// One epoch's run store. Totals cover the selection before pagination.
+#[derive(Default)]
+pub struct RunStore(std::cell::RefCell<std::collections::BTreeMap<String, serde_json::Value>>);
+
+impl RunStore {
+    pub fn answer(&self, req: &Request) -> serde_json::Value {
+        use serde_json::json;
+        if req.method == "POST" {
+            let run = req.json();
+            let id = run["id"].as_str().unwrap().to_owned();
+            if let Some(previous) = self.0.borrow_mut().insert(id.clone(), run.clone()) {
+                assert_eq!(previous, run);
+            }
+            return json!({"id":id});
+        }
+        assert_eq!(req.method, "GET");
+        let mut since = 0;
+        let mut after = 0;
+        if let Some((_, query)) = req.path.split_once('?') {
+            for pair in query.split('&') {
+                let (key, value) = pair.split_once('=').unwrap();
+                match key {
+                    "since" => since = value.parse().unwrap(),
+                    "after" => after = value.parse().unwrap(),
+                    _ => panic!("unexpected runs query: {pair}"),
+                }
+            }
+        }
+        let rows = self.0.borrow();
+        let mut runs: Vec<_> = rows
+            .values()
+            .filter(|r| r["ended"].as_u64().unwrap() >= since)
+            .collect();
+        runs.sort_by_key(|r| r["ended"].as_u64().unwrap());
+        let mut stages = json!({});
+        for run in &runs {
+            let stage = &mut stages[run["stage"].as_str().unwrap()];
+            stage["runs"] = json!(stage["runs"].as_u64().unwrap_or_default() + 1);
+            if let Some(cost) = run["cost_usd"].as_f64() {
+                stage["cost_usd"] = json!(stage["cost_usd"].as_f64().unwrap_or_default() + cost);
+            }
+        }
+        let end = runs.len().min(after + 32);
+        let mut page = json!({"runs":runs[after..end],"by_stage":stages,"by_model":{}});
+        if end < runs.len() {
+            page["next"] = json!(end.to_string());
+        }
+        page
+    }
+}
+
 pub fn problem(code: &str, sentence: &str) -> String {
     serde_json::json!({"code": code, "sentence": sentence}).to_string()
 }

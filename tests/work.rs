@@ -52,6 +52,7 @@ fn api(
     report: impl Fn(&Request, usize) -> Option<(u16, String)> + Send + 'static,
 ) -> StandIn {
     let store = std::sync::Mutex::new(Store::default());
+    let runs = RunStore::default();
     StandIn::start(move |req, n| {
         if req.path.ends_with("/claims") {
             return (200, claimed.to_string());
@@ -59,8 +60,8 @@ fn api(
         if let Some(answer) = report(req, n) {
             return answer;
         }
-        if req.path.ends_with("/runs") {
-            return (200, json!({"id":req.json()["id"]}).to_string());
+        if req.path.starts_with("/v1/epochs/demo/runs") {
+            return (200, runs.answer(req).to_string());
         }
         if let Some(answer) = store.lock().unwrap().answer(req) {
             return answer;
@@ -3310,7 +3311,9 @@ fn a_cached_check_claim_never_starts_the_worker() {
 
 #[test]
 fn unavailable_attempt_storage_cannot_stop_reporting_or_spend() {
-    for at_start in [true, false] {
+    let mut ids = std::collections::BTreeSet::new();
+    // Two failed starts with otherwise identical launch metadata need distinct IDs.
+    for at_start in [true, true, false] {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, base) = scene(dir.path(), "lane-a", FILES);
         let state = tokens.join("state/cm");
@@ -3337,7 +3340,19 @@ echo '{"ask":"decision"}' > .cm/result.json"#;
         );
         assert!(results(&api)[0].path.ends_with("/asks"));
         assert_eq!(results(&api)[0].json()["usage"]["input_tokens"], 7);
-        assert_eq!(records(&tokens)[0]["usage"]["input_tokens"], 7);
+        let row = &records(&tokens)[0];
+        assert_eq!(row["usage"]["input_tokens"], 7);
+        let stored = api
+            .requests()
+            .into_iter()
+            .find(|r| r.path.ends_with("/runs"))
+            .unwrap()
+            .json();
+        assert_eq!(stored["id"], row["delivery"]["id"]);
+        assert_eq!(stored["input_tokens"], 7);
+        let id = stored["id"].as_str().unwrap();
+        assert_eq!(id.len(), 32);
+        assert!(ids.insert(id.to_owned()));
     }
 }
 

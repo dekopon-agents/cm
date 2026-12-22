@@ -179,7 +179,7 @@ pub fn ran(
     let relay = trace.harness_child(&mut command, executable, options, launch);
     let mut stream = (trace.on() && launch.claude(executable)).then(|| Stream::new(trace, launch));
     let packet_hash = crate::git::sha256(&packet);
-    let attempt = attempt::begin(launch, ends, &packet);
+    let attempt = attempt::begin(launch, ends, &packet_hash);
     let mut child = command
         .current_dir(dir)
         .supervised(program, authorize)
@@ -363,7 +363,7 @@ struct Session {
 
 fn json_line(line: &[u8]) -> Value {
     serde_json::from_slice(line).unwrap_or_else(|error| {
-        eprintln!("cm: could not keep harness JSON: {error}");
+        diagnose(format_args!("could not keep harness JSON: {error}"));
         Value::Null
     })
 }

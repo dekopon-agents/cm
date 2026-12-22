@@ -263,7 +263,7 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
             base,
             copy_age: Some(0),
             starts: RefCell::default(),
-            runs: RefCell::default(),
+            runs: RunStore::default(),
         }
     }
 
@@ -423,7 +423,7 @@ struct Api {
     base: String,
     copy_age: Option<u64>,
     starts: RefCell<BTreeMap<String, BTreeSet<String>>>,
-    runs: RefCell<BTreeMap<String, Value>>,
+    runs: RunStore,
 }
 
 impl Api {
@@ -435,17 +435,7 @@ impl Api {
         let path = req.path.split('?').next().unwrap();
         let lane = path.split('/').nth(5).unwrap_or_default();
         let body = match path {
-            "/v1/epochs/demo/runs" if req.method == "POST" => {
-                let run = req.json();
-                let id = run["id"].as_str().unwrap().to_owned();
-                if let Some(previous) = self.runs.borrow_mut().insert(id.clone(), run.clone()) {
-                    assert_eq!(previous, run);
-                }
-                json!({"id":id})
-            }
-            "/v1/epochs/demo/runs" => {
-                json!({"runs":self.runs.borrow().values().collect::<Vec<_>>(),"by_stage":{},"by_model":{}})
-            }
+            "/v1/epochs/demo/runs" => self.runs.answer(req),
             DEMAND => {
                 let mut demand = self.demand.clone();
                 let starts = self.starts.borrow();

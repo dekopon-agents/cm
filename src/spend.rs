@@ -1,7 +1,7 @@
 //! One observation per harness execution. The local outbox precedes every send.
 
 mod outbox;
-pub(crate) use outbox::{push, retry};
+pub(crate) use outbox::{current, push, retry};
 
 mod card_work;
 pub(crate) use card_work::show as card_work;
@@ -328,17 +328,6 @@ struct Report {
     by_card: Vec<Row>,
 }
 
-pub(crate) async fn current() -> Result<(u64, f64, Sources), Error> {
-    let mut total = Total::default();
-    let mut sources = Sources::default();
-    let reset = runs(&path()?, &outbox::epochs()?, true, |run, source| {
-        sources.add(source);
-        total.add(run.cost_usd);
-    })
-    .await?;
-    Ok((reset, total.cost_usd, sources))
-}
-
 impl Report {
     async fn read(path: &Path, epochs: &[Id]) -> Result<Self, Error> {
         let mut sources = Sources::default();
@@ -503,8 +492,9 @@ mod tests {
         )
         .unwrap();
         let report = Report::read(&path, &[]).await.unwrap();
-        assert_eq!(report.total.cost_usd, 1.25);
-        assert_eq!(report.by_card[0].total.runs, 1);
+        // Both records ended in the inclusive reset second.
+        assert_eq!(report.total.cost_usd, 2.5);
+        assert_eq!(report.by_card[0].total.runs, 2);
         fs::write(&path, "").unwrap();
         assert!(matches!(
             Report::read(&path, &[]).await,

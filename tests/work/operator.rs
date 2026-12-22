@@ -139,6 +139,7 @@ test "${{CLAUDE_CONFIG_DIR:-}}" = '{profile}'
 
     fn command(&self, api: &StandIn, program: &str) -> Command {
         let mut cmd = Command::new(program);
+        common::telemetry::isolate(&mut cmd);
         cmd.current_dir(self.dir.path())
             .env("HOME", self.dir.path())
             .env("XDG_STATE_HOME", self.tokens.join("state"))
@@ -2912,7 +2913,13 @@ echo '{"ask":"PRIVATE_SENTINEL"}' > .cm/result.json
             .output()
             .unwrap();
         assert!(out.status.success(), "{case}: {:?}", text(&out));
-        let requests = api.requests();
+        let requests = api.workflow();
+        let stored = api
+            .requests()
+            .into_iter()
+            .find(|r| r.path.ends_with("/runs"))
+            .unwrap()
+            .json();
         let work = op.clone_of(&requests[0]);
         let start: Value =
             serde_json::from_slice(&std::fs::read(work.join(".cm/before")).unwrap()).unwrap();
@@ -2950,7 +2957,11 @@ echo '{"ask":"PRIVATE_SENTINEL"}' > .cm/result.json
         }
         let spend = records(&op.tokens);
         assert_eq!(spend.len(), 1);
-        assert!(spend[0]["session_id"].is_null());
+        assert_eq!(spend[0]["session_id"], "thread-owned");
+        assert_eq!(stored["session"], "thread-owned");
+        assert_eq!(stored["id"], row["attempt"]);
+        assert_eq!(stored["pins"], row["pins"]);
+        assert_eq!(stored["packet_hash"], row["packet_sha256"]);
         assert!(requests[2].path.ends_with("/asks"));
         if matches!(case, "resumed" | "ambiguous" | "journal-only") {
             assert!(seen["usage"].is_null(), "{case}: {seen}");
@@ -2978,6 +2989,7 @@ fn attempts_preserve_mixed_claude_keys_and_one_meter() {
     let op = Operator::new(false, FILES);
     let profile = op.claude();
     op.gauge("claude:testing", Some(&profile), &weekly(0, None));
+    token(&op.tokens, "demo", "read", None);
     let api = work_api(op.claim());
     let event = json!({"type":"result","result":"PRIVATE_SENTINEL","session_id":"session-1",
         "usage":{"input_tokens":3,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":5},
@@ -3006,12 +3018,12 @@ fn attempts_preserve_mixed_claude_keys_and_one_meter() {
     assert_eq!(seen["usage"]["input_tokens"], 3);
     assert_eq!(seen["usage"]["cached_input_tokens"], 5);
     assert_eq!(seen["total_cost_usd"], 0.3);
-    let out = cm_command()
-        .env("XDG_STATE_HOME", state)
-        .args(["spend", "--json"])
-        .output()
-        .unwrap();
+    let stored = api.requests()[2].json();
+    assert_eq!(stored["id"], rows[0]["attempt"]);
+    assert_eq!(stored["record"], event);
+    let out = op.cmd(&api).args(["spend", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
     let spend: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(spend["total"], json!({"runs":1,"cost_usd":0.3,"unknown":0}));
-    assert_eq!(api.requests()[2].json()["usage"]["input_tokens"], 8);
+    assert_eq!(api.workflow()[2].json()["usage"]["input_tokens"], 8);
 }

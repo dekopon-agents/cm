@@ -176,7 +176,10 @@ enum Command {
     },
     /// Show list-price USD totals across all epochs since the last reset.
     #[command(
-        after_help = r#"Unsent runs are in $XDG_STATE_HOME/cm/spend.jsonl (default ~/.local/state/cm/spend.jsonl).
+        after_help = r#"Retries pending sends, then reads all pages for each epoch with a read token.
+Includes unsent lines from the local outbox. Use cm spend push to import old lines.
+
+Example: cm spend --json
 
 Example settings.toml prices in USD per million tokens
 [prices]
@@ -337,6 +340,9 @@ enum ApiCommand {
 #[derive(Subcommand)]
 enum SpendCommand {
     /// Import old spend lines and retry outstanding sends.
+    #[command(
+        after_help = "Sends one request per pending run. A second push skips stored runs.\nExample: cm spend push --settings settings.toml"
+    )]
     Push {
         /// Runner settings for pricing old runs with unknown cost.
         #[arg(long)]
@@ -551,7 +557,7 @@ enum CardCommand {
         #[arg(long)]
         card: Id,
     },
-    /// Local agent work by kind for one card, or by shipped card with medians (read, gh).
+    /// Agent work by kind for one card, or by shipped card with medians (read, gh).
     Work {
         #[arg(long)]
         card: Option<Id>,

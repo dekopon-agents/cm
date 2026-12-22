@@ -138,7 +138,8 @@ fn lines<T: serde::de::DeserializeOwned>(
 }
 
 enum Scan<'a> {
-    Read(&'a Reset),
+    Read,
+    Counter,
     Retry,
     Push(&'a BTreeMap<String, Price>),
 }
@@ -146,17 +147,30 @@ enum Scan<'a> {
 #[derive(Default)]
 struct Outbox {
     runs: Vec<Run>,
-    before_reset: BTreeSet<RunId>,
+    since: Option<u64>,
 }
 
 fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
     let mut outbox = Outbox::default();
+    let mut legacy = None;
+    if matches!(scan, Scan::Counter)
+        && let Some((modified, reset)) = setup::read(&path.with_extension("reset"))?
+    {
+        outbox.since = Some(match reset {
+            Reset::Time { since } => since,
+            Reset::Offset(start) => {
+                // At EOF the marker is the only clock we have until a run follows it.
+                legacy = Some(start);
+                modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| Error::Input(format!("spend.reset modification time: {e}")))?
+                    .as_secs()
+            }
+        });
+    }
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(e)
-            if e.kind() == ErrorKind::NotFound
-                && !matches!(scan, Scan::Read(Reset::Offset(1..))) =>
-        {
+        Err(e) if e.kind() == ErrorKind::NotFound && legacy.unwrap_or_default() == 0 => {
             return Ok(outbox);
         }
         Err(e) => return Err(Error::io(path, e)),
@@ -185,15 +199,10 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
     let length = lines(path, file, |offset, row: Record| {
         let old = row.delivery.is_none();
         let mut run = row.into_run(offset)?;
-        if let Scan::Read(reset) = scan {
-            match reset {
-                Reset::Offset(start) if offset < *start => {
-                    outbox.before_reset.insert(run.id);
-                    return Ok(());
-                }
-                Reset::Time { since } if run.ended < *since => return Ok(()),
-                _ => {}
-            }
+        // Even an acknowledged line can set the boundary for both sources.
+        if legacy.is_some_and(|start| offset >= start) {
+            outbox.since = Some(run.ended);
+            legacy = None;
         }
         match entries.get(&run.id) {
             Some(Entry::Sent { .. }) => return Ok(()),
@@ -207,7 +216,7 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
             }
             None if old => match scan {
                 Scan::Retry => return Ok(()),
-                Scan::Read(_) => {}
+                Scan::Read | Scan::Counter => {}
                 Scan::Push(prices) => {
                     if run.cost_usd.is_none()
                         && let (Some(price), Some(input_tokens), Some(output_tokens)) =
@@ -234,20 +243,24 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
             },
             None => {}
         }
-        if matches!(scan, Scan::Read(_)) {
+        if matches!(scan, Scan::Read | Scan::Counter) {
             run.record = serde_json::Value::Null;
         }
         outbox.runs.push(run);
         Ok(())
     })?;
-    if let Scan::Read(Reset::Offset(offset)) = scan
-        && *offset > length
+    if let Some(offset) = legacy
+        && offset > length
     {
         return Err(Error::SpendResetPastEnd {
             path: path.to_owned(),
-            offset: *offset,
+            offset,
             length,
         });
+    }
+    // A line before the offset can end in the very same second.
+    if let Some(since) = outbox.since {
+        outbox.runs.retain(|run| run.ended >= since);
     }
     Ok(outbox)
 }
@@ -348,34 +361,54 @@ impl fmt::Display for Sources {
 }
 
 pub(super) fn epochs() -> Result<Vec<Id>, Error> {
-    match tokens::readable() {
-        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        result => result,
-    }
+    let mut epochs = match tokens::readable() {
+        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result?,
+    };
+    // A case-sensitive token directory can hold two spellings of one epoch.
+    let mut seen = BTreeSet::new();
+    epochs.retain(|epoch| seen.insert(epoch.as_str().to_ascii_lowercase()));
+    Ok(epochs)
 }
 
-/// Snapshot pending runs first. A send racing the read can then appear in
-/// both sources, never in neither. The same applies to a lost receipt.
+/// Read pending runs before the API. A racing delivery or a lost receipt can
+/// then hold starts early, but cannot leave a run out of both totals.
+pub(crate) async fn current() -> Result<(u64, f64, Sources), Error> {
+    let Outbox { runs, since } = scan(&super::path()?, Scan::Counter)?;
+    let mut sources = Sources::default();
+    let mut amount = 0.;
+    for run in runs {
+        sources.outbox += 1;
+        amount += run.cost_usd.unwrap_or_default();
+    }
+    for epoch in epochs()? {
+        // Every page carries the totals for the entire selection.
+        let page = call!(
+            with(&epoch, "read")?,
+            list_runs,
+            epoch.as_str(),
+            None,
+            None,
+            since,
+            None
+        )?;
+        for stage in page.by_stage.values() {
+            sources.api += stage.runs;
+            amount += stage.cost_usd.unwrap_or_default();
+        }
+    }
+    Ok((since.unwrap_or_default(), amount, sources))
+}
+
+/// Reports need individual runs and can eliminate duplicates by ID.
 pub(super) async fn runs(
     path: &Path,
     epochs: &[Id],
     counter: bool,
     mut visit: impl FnMut(Run, Source),
-) -> Result<u64, Error> {
-    let reset = if counter {
-        setup::read(&path.with_extension("reset"))?.map(|(_, r)| r)
-    } else {
-        None
-    }
-    .unwrap_or(Reset::Offset(0));
-    let Outbox {
-        runs,
-        before_reset: mut seen,
-    } = scan(path, Scan::Read(&reset))?;
-    let since = match reset {
-        Reset::Time { since } => Some(since),
-        Reset::Offset(_) => None,
-    };
+) -> Result<(), Error> {
+    let Outbox { runs, since } = scan(path, if counter { Scan::Counter } else { Scan::Read })?;
+    let mut seen = BTreeSet::new();
     for epoch in epochs {
         let mut after = None;
         let mut cursors = BTreeSet::new();
@@ -415,8 +448,5 @@ pub(super) async fn runs(
             visit(run, Source::Outbox);
         }
     }
-    Ok(match reset {
-        Reset::Time { since } => since,
-        Reset::Offset(offset) => offset,
-    })
+    Ok(())
 }

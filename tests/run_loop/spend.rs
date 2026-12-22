@@ -347,7 +347,7 @@ fn push_imports_once_and_keeps_the_price_across_a_lost_reply() {
 }
 
 #[test]
-fn spend_and_limit_count_an_unacknowledged_run_once_from_the_api_or_file() {
+fn spend_deduplicates_a_lost_receipt_and_the_limit_counts_both_until_retry() {
     let rig = Rig::new();
     limit(&rig, "5");
     create(&rig.path("state/cm"));
@@ -355,44 +355,54 @@ fn spend_and_limit_count_an_unacknowledged_run_once_from_the_api_or_file() {
     let old = json!({"epoch":"demo","card":"item","lane":"build","launch":"same","ended_at":42,"cost_usd":5.});
     fs::write(&path, format!("{old}\n")).unwrap();
     let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let lost = Cell::new(0);
     let api = StandIn::start(move |req, _| {
         let answer = state.answer(req);
-        if req.method == "POST" && req.path.ends_with("/runs") {
+        if req.method == "POST" && req.path.ends_with("/runs") && lost.get() < 3 {
+            lost.set(lost.get() + 1);
             return (200, json!({"id":"another"}).to_string());
         }
         answer
     });
     let local = spend_json(&rig, &api, &[]);
     assert_eq!(local["sources"], json!({"api":0,"outbox":1}));
-    for source in ["0 from API, 1 from outbox", "1 from API, 0 from outbox"] {
+    let held = |amount, source| {
         let health = requests(&api, "/health").len();
         let runner = rig.run(&api, "60");
         calls(&api, "/health", health + 1);
         let log = text(&runner.stop()).1;
-        logging::has(&log, &["$5.00", source]);
+        logging::has(&log, &[amount, source]);
         assert!(requests(&api, "/starts").is_empty());
-        assert_eq!(spend_json(&rig, &api, &["push"])["unsent"], 1);
-    }
+    };
+    held("spent $5.00", "0 from API, 1 from outbox");
+    assert_eq!(spend_json(&rig, &api, &["push"])["unsent"], 1);
+    held("spent $10.00", "1 from API, 1 from outbox");
     let remote = spend_json(&rig, &api, &[]);
     assert_eq!(remote["sources"], json!({"api":1,"outbox":0}));
     for field in ["total", "by_card", "by_lane", "by_model", "since"] {
         assert_eq!(local[field], remote[field]);
     }
-    assert!(posts(&api).len() >= 4);
+    assert_eq!(posts(&api).len(), 3);
+    held("spent $5.00", "1 from API, 0 from outbox");
+    assert_eq!(posts(&api).len(), 4);
 }
 
 #[test]
-fn spend_pages_all_readable_epochs_and_a_failed_page_holds_starts() {
+fn spend_pages_all_readable_epochs_and_a_failed_first_page_holds_starts() {
     let rig = Rig::new();
-    limit(&rig, "100");
+    limit(&rig, "6");
     token(&rig.path("tokens"), "another", "read", None);
+    if !rig.path("tokens/Another").exists() {
+        token(&rig.path("tokens"), "Another", "read", None);
+    }
     let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
     let fail = rig.path("fail");
     let api = StandIn::start(move |req, _| {
         if req.path.contains("/runs") {
-            let epoch = req.path.split('/').nth(3).unwrap();
+            let raw = req.path.split('/').nth(3).unwrap().to_ascii_lowercase();
+            let epoch = raw.as_str();
             let second = req.path.ends_with("?after=more");
-            if second && fail.exists() {
+            if epoch == "demo" && fail.exists() {
                 return (503, problem("store", "missing page"));
             }
             let id = match (epoch, second) {
@@ -402,7 +412,8 @@ fn spend_pages_all_readable_epochs_and_a_failed_page_holds_starts() {
             };
             let run = json!({"id":format!("{id:032x}"),"epoch":epoch,"stage":"build","card":"item","client_version":"old",
                 "harness":"test","model":"example","effort":"high","record":null,"cost_usd":2.,"ended":12});
-            let mut page = json!({"runs":[run],"by_model":{},"by_stage":{}});
+            let count = if epoch == "another" { 2 } else { 1 };
+            let mut page = json!({"runs":[run],"by_model":{},"by_stage":{"build":{"runs":count,"cost_usd":2. * count as f64}}});
             if epoch == "another" && !second {
                 page["next"] = json!("more");
             }
@@ -413,12 +424,91 @@ fn spend_pages_all_readable_epochs_and_a_failed_page_holds_starts() {
     let report = spend_json(&rig, &api, &[]);
     assert_eq!(report["total"]["cost_usd"], 6.);
     assert_eq!(report["sources"]["api"], 3);
-    fs::write(rig.path("fail"), "").unwrap();
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 1);
     let log = text(&runner.stop()).1;
+    logging::has(&log, &["spent $6.00", "3 from API"]);
+    assert_eq!(requests(&api, "/runs").len(), 5);
+    fs::write(rig.path("fail"), "").unwrap();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 2);
+    let log = text(&runner.stop()).1;
     assert!(log.contains("missing page"), "{log}");
     assert!(requests(&api, "/starts").is_empty());
+}
+
+#[test]
+fn the_limit_reads_one_page_for_a_hundred_acknowledged_runs() {
+    let rig = Rig::new();
+    limit(&rig, "100");
+    let path = rig.path("state/cm/spend.jsonl");
+    create(path.parent().unwrap());
+    let mut lines = String::new();
+    for n in 0..100 {
+        let (stage, cost) = if n % 2 == 0 {
+            ("build", 1.25)
+        } else {
+            ("review", 0.75)
+        };
+        let row = json!({"epoch":"demo","card":"item","lane":stage,"launch":"same",
+                         "ended_at":42,"cost_usd":cost});
+        lines.push_str(&format!("{row}\n"));
+    }
+    fs::write(&path, &lines).unwrap();
+    // Even the first row counts. It ended in the same second as the next one.
+    let offset = lines.find('\n').unwrap() + 1;
+    fs::write(path.with_extension("reset"), offset.to_string()).unwrap();
+    let api = rig.basic(vec![lane("build", &["one"], 1, 0)]).serve();
+    let local = spend_json(&rig, &api, &[]);
+    assert_eq!(local["sources"], json!({"api":0,"outbox":100}));
+    assert_eq!(
+        spend_json(&rig, &api, &["push"]),
+        json!({"stored":100,"unsent":0})
+    );
+    let remote = spend_json(&rig, &api, &[]);
+    assert_eq!(remote["total"], local["total"]);
+    assert_eq!(remote["total"]["cost_usd"], 100.);
+    assert_eq!(remote["sources"], json!({"api":100,"outbox":0}));
+    let before = requests(&api, "/runs").len();
+    assert_eq!(before, 1 + 100 + 4);
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 1);
+    assert_eq!(rig.status()["held_since_reset"], 42);
+    let log = text(&runner.stop()).1;
+    logging::has(&log, &["spent $100.00", "100 from API, 0 from outbox"]);
+    assert!(requests(&api, "/starts").is_empty());
+    let calls = requests(&api, "/runs");
+    assert_eq!(calls.len(), before + 1);
+    assert_eq!(calls[before].path, "/v1/epochs/demo/runs?since=42");
+}
+
+#[test]
+fn old_reset_at_eof_uses_marker_time_until_the_next_line() {
+    let rig = Rig::new();
+    let path = rig.path("state/cm/spend.jsonl");
+    record(&path, Some(10.));
+    let marker = path.with_extension("reset");
+    fs::write(&marker, path.metadata().unwrap().len().to_string()).unwrap();
+    let time = marker
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let api = rig.basic(vec![]).serve();
+    assert_eq!(spend_json(&rig, &api, &[])["total"]["runs"], 0);
+    assert_eq!(
+        requests(&api, "/runs")[0].path,
+        format!("/v1/epochs/demo/runs?since={time}")
+    );
+    record(&path, Some(1.));
+    assert_eq!(spend_json(&rig, &api, &[])["total"]["cost_usd"], 11.);
+    assert_eq!(
+        requests(&api, "/runs")[1].path,
+        "/v1/epochs/demo/runs?since=42"
+    );
 }
 
 #[test]
