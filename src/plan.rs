@@ -2,9 +2,11 @@
 //! steps, on the generated client.
 
 mod first;
+mod moves;
 mod neighbours;
 mod why;
 pub use first::first;
+pub use moves::{Move, limbo};
 pub(crate) use neighbours::Header;
 pub use neighbours::{Alone, Check, alone};
 pub use why::why;
@@ -541,6 +543,16 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
         if let Some(commit) = &seen.merge_commit {
             text.push_str(&format!(", merged as {commit}"));
         }
+        if let types::RoleView::WorkView(work) = &seen.detail.role
+            && let Some(pin) = &work.moved_from
+        {
+            text.push_str(&format!(", moved from {}", moves::name(pin)));
+        }
+        if let types::StateView::CancelledView(cancelled) = &seen.detail.standing
+            && let Some(mark) = &cancelled.moved
+        {
+            text.push_str(&format!(", moved to {}", mark.to));
+        }
         if !waits.is_empty() {
             text.push_str(&format!(", waits on {}", waits.join(", ")));
         }
@@ -736,12 +748,17 @@ pub async fn health(ctx: &Ctx) -> Result<(), Error> {
     ctx.show(&health, || {
         let ago = |s: Option<u64>| s.map_or("never".to_owned(), |s| format!("{s}s ago"));
         format!(
-            "cm-api {}, schema {}, oldest cm {}; runner polled {}, newest copy {}",
+            "cm-api {}, schema {}, oldest cm {}; runner polled {}, newest copy {}; open epochs: {}",
             health.version,
             health.schema,
             health.min_client,
             ago(health.runner_polled_ago),
-            ago(health.copy_age)
+            ago(health.copy_age),
+            if health.open.is_empty() {
+                "none".to_owned()
+            } else {
+                health.open.join(", ")
+            }
         )
     })
 }

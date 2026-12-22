@@ -56,6 +56,35 @@ statement must say what is promised. cm checks the structure and the lowercase S
 the exact draft bytes. It does not judge the claims. After an edit, review the promises
 and update the digest. On failure, cm names the problem on stderr and exits nonzero.
 
+## Moving planned cards
+
+`cm health` lists the open epochs. Run `cm card move` on `main` in the card files'
+checkout. Set `CM_CARDS_DIR` to the folder containing `<epoch>/<id>.md`. It defaults
+to `cards/` if that directory exists, otherwise the current directory.
+
+```sh
+cm --epoch rain card move --to sun --reason "finish together" --lane green=blue one two
+```
+
+Include all live work cards connected by waits in either direction. cm names missing
+cards before writing. It keeps each lane unless you map it with `--lane old=new`.
+The command needs read and plan tokens, with admin in place of plan if a selected
+card has a prior submission.
+
+cm reads the pinned files, rewrites their names and `relies_on` from live waits
+(including replacements), pushes one commit to main, then sends one move. If the
+API refuses `move_stale`, run the command again. cm reads the new pins and can
+replace its earlier output in a new commit. Local edits to the destination files
+stop the move. `cm card show` gives the other name on each side of a move.
+
+Use `--to limbo` to park the cards without writing files. `cm limbo list` shows
+arrivals in order, including entries that have since moved on. To restore parked
+cards, give the old names from that list.
+
+```sh
+cm card move --from limbo --to sun --reason "ready" cmrn:rain:card/one cmrn:rain:card/two
+```
+
 ## What a card still needs
 
 `cm why <card> [--epoch <epoch>] [--lanes <file>] [--json]` follows the card's waits, including
