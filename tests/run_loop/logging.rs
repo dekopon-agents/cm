@@ -49,8 +49,14 @@ fn two_passes_explain_launches_holds_and_unused_capacity() {
         calls(&api, "/asks", 1);
         calls(&api, "/health", 2);
         let (stdout, log) = text(&runner.stop());
+        let (start, rest) = log.split_once('\n').unwrap();
+        let version = format!(" INFO cm run: start, cm {} (", env!("CARGO_PKG_VERSION"));
         assert!(
-            log.lines().all(|line| line.contains(r#"epoch="demo""#)),
+            start.contains(&version) && start.contains("commit"),
+            "{log}"
+        );
+        assert!(
+            rest.lines().all(|line| line.contains(r#"epoch="demo""#)),
             "{log}"
         );
         let claim = claims[0].json();

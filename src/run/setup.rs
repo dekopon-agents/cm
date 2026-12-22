@@ -170,6 +170,32 @@ impl History {
         }
     }
 
+    // The API records only the launch. A successor needs its card even if
+    // the caller died between sending the start and receiving the reply.
+    pub(super) fn save_target(logs: &Path, launch: &Id, card: &str) -> Result<(), Error> {
+        fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
+        setup::write(&setup::path(logs, launch).with_extension("card"), &card)
+    }
+
+    pub(super) fn target(&self, key: &str) -> Option<String> {
+        let start = self.starts.get(key)?;
+        if let Source::Confirmed { card, .. } = &start.source {
+            return Some(card.clone());
+        }
+        self.logs(start, &mut BTreeMap::new())
+            .iter()
+            .find_map(|dir| {
+                let path = setup::path(dir, &start.launch).with_extension("card");
+                match setup::read::<Id>(&path) {
+                    Ok(record) => record.map(|(_, id)| id.to_string()),
+                    Err(error) => {
+                        super::logging::diagnostic!("cm run: cannot read launch target: {error}");
+                        None
+                    }
+                }
+            })
+    }
+
     pub(super) fn confirm(&mut self, lane: &str, launch: &Id, logs: &Path, card: &str) {
         self.starts.insert(
             launch.as_str().to_ascii_lowercase(),
@@ -270,8 +296,14 @@ impl History {
         self.pending.clear();
         // A ship can wait in the queue long after publishing Ready. Its log
         // stays locked until exit, including across a loop restart.
-        self.running_ships
-            .retain(|launch, log| worker_running(log, super::SHIP, launch));
+        self.running_ships.retain(|launch, log| {
+            // A ship can publish NoQueue while its release is still in flight.
+            // Re-read Ready below even while the worker holds the log lock.
+            if matches!(self.outcomes.get(launch), Some((_, Outcome::Ready))) {
+                self.outcomes.remove(launch);
+            }
+            worker_running(log, super::SHIP, launch)
+        });
         let mut dirs = BTreeMap::new();
         for (key, start) in &self.starts {
             if self.outcomes.contains_key(key) {
@@ -338,28 +370,37 @@ impl History {
         self.running_ships.len()
     }
 
-    /// Reconsider a released gate as soon as the table or checkout covers it.
-    /// The same setup record and claim identify it on restart.
-    pub(super) fn unlisted_ships(
+    /// Reconsider an unlisted gate once settings cover it. A missing queue
+    /// blocks only the gate this process tried, until this named run ends.
+    pub(super) fn blocked_ships(
         &self,
         claims: &super::history::History,
-        repositories: &BTreeMap<String, String>,
-        checkout: Option<&Path>,
-    ) -> BTreeSet<String> {
+        source: super::ship::Source<'_>,
+    ) -> BTreeMap<String, String> {
+        let (origins, checkout) = match source {
+            super::ship::Source::Repositories { origins, checkout } => (Some(origins), checkout),
+            super::ship::Source::Checkout(_) => (None, None),
+        };
         let fallback = super::ship::fallback(checkout);
         self.outcomes
             .iter()
             .filter_map(|(launch, (_, outcome))| {
-                let Outcome::Unlisted { repository } = outcome else {
-                    return None;
+                let reason = match outcome {
+                    Outcome::Unlisted { repository }
+                        if !origins?.contains_key(&repository.to_ascii_lowercase())
+                            && fallback(repository).is_none() =>
+                    {
+                        format!("{repository} is missing from [repositories]")
+                    }
+                    Outcome::NoQueue { reason }
+                        if matches!(self.starts.get(launch)?.source, Source::Confirmed { .. }) =>
+                    {
+                        reason.clone()
+                    }
+                    _ => return None,
                 };
-                if repositories.contains_key(&repository.to_ascii_lowercase())
-                    || fallback(repository).is_some()
-                {
-                    return None;
-                }
                 let card = ship_card(claims, &self.starts, launch)?;
-                Some(card.to_ascii_lowercase())
+                Some((card.to_ascii_lowercase(), reason))
             })
             .collect()
     }
@@ -444,7 +485,7 @@ impl History {
                 Outcome::Unlisted { .. } | Outcome::RetryBase { .. } | Outcome::NotInOrigin { .. },
             ) => Some((*at, Stage::AfterClaim)),
             (at, Outcome::Unclaimed) => Some((*at, Stage::BeforeClaim)),
-            (_, Outcome::Ready) => None,
+            (_, Outcome::Ready | Outcome::NoQueue { .. }) => None,
         }
     }
 
@@ -472,7 +513,7 @@ impl History {
                 | Outcome::NotInOrigin { .. } => {
                     continue;
                 }
-                Outcome::Ready => {
+                Outcome::Ready | Outcome::NoQueue { .. } => {
                     streaks.failing.remove(&key);
                 }
                 Outcome::Failed { reason, .. } => {
@@ -891,6 +932,32 @@ mod tests {
             lanes.starts(&history, "ship", next + every),
             Starts::Retry
         ));
+    }
+
+    #[test]
+    fn running_ship_blocks_a_gate_as_soon_as_it_reports_no_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = history(dir.path());
+        let launch = "ship-start".parse().unwrap();
+        history.confirm("ship", &launch, dir.path(), "gate");
+        let log = fs::File::create(log_path(dir.path(), &launch)).unwrap();
+        log.try_lock().unwrap();
+        let path = setup::path(dir.path(), &launch);
+        setup::write(&path, &Outcome::Ready).unwrap();
+        history.refresh();
+        assert_eq!(history.running_ships(), 1);
+        setup::write(
+            &path,
+            &Outcome::NoQueue {
+                reason: "no queue".into(),
+            },
+        )
+        .unwrap();
+        history.refresh();
+        assert_eq!(history.running_ships(), 1);
+        let claims = super::super::history::History::default();
+        let source = super::super::ship::Source::Checkout(dir.path());
+        assert!(history.blocked_ships(&claims, source).contains_key("gate"));
     }
 
     #[test]

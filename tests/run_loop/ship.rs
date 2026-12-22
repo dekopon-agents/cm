@@ -5,7 +5,7 @@ const GATE: &str = "change~ship~1";
 const START: &str = "/ship/starts";
 const CLAIM: &str = "/ship/claims";
 
-fn configure(rig: &Rig, ceiling: usize) {
+pub(super) fn configure(rig: &Rig, ceiling: usize) {
     token(&rig.path("tokens"), "demo", "work", Some("ship"));
     rig.settings(
         &(default_harnesses()
@@ -39,7 +39,7 @@ fn claim(head: &str) -> (u16, String) {
     ship_claim(GATE, "gate", "o/r", head)
 }
 
-fn ship_claim(card: &str, id: &str, repo: &str, head: &str) -> (u16, String) {
+pub(super) fn ship_claim(card: &str, id: &str, repo: &str, head: &str) -> (u16, String) {
     let reply = json!({"kind":"claimed", "repeated":false, "claim":format!("claim-{id}"), "card":card,
         "card_kind":"ship", "generation":1, "lease_until":4_000_000_000u64, "pins":[],
         "target":{"repository":repo, "branch":"card/demo/change"},
@@ -48,7 +48,7 @@ fn ship_claim(card: &str, id: &str, repo: &str, head: &str) -> (u16, String) {
     (200, reply.to_string())
 }
 
-fn gate(card: &str) -> (u16, String) {
+pub(super) fn gate(card: &str) -> (u16, String) {
     let view = json!({
         "detail":{"counters":{"asks":0,"attempts":0,"replaced":0,"rounds":0},
             "edits":0,"generation":1,"notes":[],"submissions":0,
@@ -75,6 +75,53 @@ fn ships_checkout_alongside_mapped_repositories() {
 fn ships_two_repositories_together_without_a_fixed_checkout() {
     ship_repositories(&["one", "two"], 2);
 }
+
+pub(super) fn queue(home: &Path, name: &str, head: &str, merge: &str) {
+    let mut pull = json!({"id":name, "state":"OPEN", "mergeable":"MERGEABLE",
+            "baseRefName":"main", "headRefOid":head, "isMergeQueueEnabled":true,
+            "mergeCommit":null, "mergeQueueEntry":null, "timelineItems":{"nodes":[]}});
+    for state in ["open", "queued", "merged"] {
+        if state == "queued" {
+            pull["mergeQueueEntry"] = json!({"id":"E","state":"QUEUED",
+                    "headCommit":{"oid":head},"enqueuer":{"login":"bot"}});
+        } else if state == "merged" {
+            pull["state"] = json!("MERGED");
+            pull["mergeCommit"] = json!({"oid":merge});
+            pull["mergeQueueEntry"] = Value::Null;
+        }
+        let reply = json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":pull}}});
+        fs::write(home.join(format!("{name}-{state}")), reply.to_string()).unwrap();
+    }
+}
+
+pub(super) const QUEUE: &str = r#"
+case "$*" in
+  *"query Pull"*)
+    for arg do case "$arg" in name=*) name=${arg#name=} ;; esac; done
+    if test -e "$HOME/$name-enqueued"; then
+      if test -e "$HOME/wait" && ! test -e "$HOME/go"; then cat "$HOME/$name-queued"
+      else cat "$HOME/$name-merged"; fi
+    else cat "$HOME/$name-open"; fi ;;
+  "api repos/"*"/rules/branches/main --paginate --slurp") echo '[[]]' ;;
+  "pr checks 7 -R o/one "*)
+    if test -e "$HOME/inspected"; then
+      echo '[{"name":"CI result","state":"SUCCESS","bucket":"pass","link":""}]'
+    else
+      echo '[{"name":"CI result","state":"FAILURE","bucket":"fail","link":"/actions/runs/123/job/9"}]'
+    fi ;;
+  "api repos/o/one/actions/runs/123/jobs --paginate --slurp")
+    touch "$HOME/inspected"
+    echo '[{"jobs":[{"id":9,"name":"CI result","conclusion":"failure"},{"id":10,"name":"build","conclusion":"cancelled"},{"id":11,"name":"test","conclusion":null}]}]' ;;
+  "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
+  *"statuses/"*) echo '{}' ;;
+  *"mutation Enqueue"*)
+    for arg do case "$arg" in id=*) name=${arg#id=} ;; head=*) head=${arg#head=} ;; esac; done
+    git rev-parse --absolute-git-dir > "$HOME/$name-git-dir"
+    echo "$head" > "$HOME/$name-enqueued"
+    echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"E"}}}}' ;;
+  *) exit 4 ;;
+esac
+"#;
 
 fn ship_repositories(cards: &'static [&str], capacity: u32) {
     let rig = Rig::new();
@@ -104,59 +151,13 @@ fn ship_repositories(cards: &'static [&str], capacity: u32) {
         sh(&work, &["push", "origin", "HEAD:refs/pull/7/head"]);
         sh(&work, &["checkout", "-q", "main"]);
         let merge = commit(&work, &[("reviewed", name)], "squashed");
-        let mut pull = json!({"id":name, "state":"OPEN", "mergeable":"MERGEABLE",
-            "baseRefName":"main", "headRefOid":head, "isMergeQueueEnabled":true,
-            "mergeCommit":null, "mergeQueueEntry":null, "timelineItems":{"nodes":[]}});
-        for state in ["open", "queued", "merged"] {
-            if state == "queued" {
-                pull["mergeQueueEntry"] = json!({"id":"E","state":"QUEUED",
-                    "headCommit":{"oid":head},"enqueuer":{"login":"bot"}});
-            } else if state == "merged" {
-                pull["state"] = json!("MERGED");
-                pull["mergeCommit"] = json!({"oid":merge});
-                pull["mergeQueueEntry"] = Value::Null;
-            }
-            let reply =
-                json!({"data":{"viewer":{"login":"bot"},"repository":{"pullRequest":pull}}});
-            fs::write(rig.path(&format!("home/{name}-{state}")), reply.to_string()).unwrap();
-        }
+        queue(&rig.path("home"), name, &head, &merge);
         commits.insert(name, (head, merge));
     }
     // No direct repositories. The queued worker still needs its summary.
     settings.push_str("\n[lanes.ship.repositories.'O/one']\nsummary = 'CI result'\n");
     rig.settings(&settings);
-    tool(
-        &rig.path("bin"),
-        "gh",
-        r#"
-case "$*" in
-  *"query Pull"*)
-    for arg do case "$arg" in name=*) name=${arg#name=} ;; esac; done
-    if test -e "$HOME/$name-enqueued"; then
-      if test -e "$HOME/wait" && ! test -e "$HOME/go"; then cat "$HOME/$name-queued"
-      else cat "$HOME/$name-merged"; fi
-    else cat "$HOME/$name-open"; fi ;;
-  "api repos/"*"/rules/branches/main --paginate --slurp") echo '[[]]' ;;
-  "pr checks 7 -R o/one "*)
-    if test -e "$HOME/inspected"; then
-      echo '[{"name":"CI result","state":"SUCCESS","bucket":"pass","link":""}]'
-    else
-      echo '[{"name":"CI result","state":"FAILURE","bucket":"fail","link":"/actions/runs/123/job/9"}]'
-    fi ;;
-  "api repos/o/one/actions/runs/123/jobs --paginate --slurp")
-    touch "$HOME/inspected"
-    echo '[{"jobs":[{"id":9,"name":"CI result","conclusion":"failure"},{"id":10,"name":"build","conclusion":"cancelled"},{"id":11,"name":"test","conclusion":null}]}]' ;;
-  "pr checks "*) echo '[{"name":"test","state":"SUCCESS","bucket":"pass","link":""}]' ;;
-  *"statuses/"*) echo '{}' ;;
-  *"mutation Enqueue"*)
-    for arg do case "$arg" in id=*) name=${arg#id=} ;; head=*) head=${arg#head=} ;; esac; done
-    git rev-parse --absolute-git-dir > "$HOME/$name-git-dir"
-    echo "$head" > "$HOME/$name-enqueued"
-    echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"E"}}}}' ;;
-  *) exit 4 ;;
-esac
-"#,
-    );
+    tool(&rig.path("bin"), "gh", QUEUE);
     let state = rig.basic(Vec::new());
     let expected = commits.clone();
     let done = RefCell::new(BTreeSet::new());
@@ -281,7 +282,7 @@ enum Finish {
     CancelDuringStatus,
 }
 
-fn checkout_origin(rig: &Rig, path: &str) {
+pub(super) fn checkout_origin(rig: &Rig, path: &str) {
     let origin = rig.path(path);
     create(origin.parent().unwrap());
     std::os::unix::fs::symlink(rig.path("origin.git"), &origin).unwrap();
@@ -729,6 +730,41 @@ fn replay_unlisted(rig: &Rig) -> Api {
     )
     .unwrap();
     state
+}
+
+#[test]
+fn a_quiet_unlisted_gate_stalls_unless_reserved() {
+    for pending in [true, false] {
+        let rig = Rig::new();
+        let mut state = replay_unlisted(&rig);
+        for event in &mut state.events {
+            event["at"] = json!(rig.now - 2 * 86400);
+        }
+        if pending {
+            state.events.push(start_event(5, "ship", rig.now));
+            state.demand["lanes"][0]["starts_pending"] = json!(1);
+            fs::write(
+                rig.path("logs/ship/old-5.setup.card"),
+                json!(GATE).to_string(),
+            )
+            .unwrap();
+        }
+        let api = StandIn::start(move |req, _| {
+            if req.path.ends_with(&format!("/cards/{GATE}")) {
+                return gate(GATE);
+            }
+            state.answer(req)
+        });
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let log = text(&runner.stop()).1;
+        assert!(requests(&api, START).is_empty(), "{log}");
+        let stalls = requests(&api, "/stalls");
+        assert_eq!(stalls.len(), usize::from(!pending), "{log}");
+        if !pending {
+            assert_eq!(stalls[0].json()["card"], GATE);
+        }
+    }
 }
 
 #[test]

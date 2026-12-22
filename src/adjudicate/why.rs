@@ -132,6 +132,8 @@ pub enum Problem {
     NotToml(String),
     MoveDiffers { written: String, given: MoveWord },
     HasProvenance,
+    WrongCandidate { epoch: String, id: u64 },
+    MissingPacket,
     Form { cited: String, form: &'static str },
     NoCheckout { cited: String, why: String },
     NoCommit { cited: String, why: String },
@@ -147,6 +149,10 @@ impl fmt::Display for Problem {
             Self::MoveDiffers { written, given } => {
                 write!(f, "its move is {written}, but the command takes {given}")
             }
+            Self::WrongCandidate { epoch, id } => {
+                write!(f, "[candidate] must name epoch {epoch} and id {id}")
+            }
+            Self::MissingPacket => f.write_str("packet must be a SHA-256"),
             Self::HasProvenance => {
                 f.write_str("it has a provenance table: cm writes that, so leave it out")
             }
@@ -159,7 +165,7 @@ impl fmt::Display for Problem {
             }
             Self::PacketChanged { read, now } => write!(
                 f,
-                "the packet read was {read}, but it is {now} now: read `cm packet` again, and \
+                "the packet read was {read}, but it is {now} now: read the packet again, and \
                  decide on what it shows"
             ),
         }
@@ -195,6 +201,21 @@ pub fn check(
     if table.contains_key("provenance") {
         problems.push(Problem::HasProvenance);
     }
+    let resolved = evidence(&table, here, checkouts, &mut problems);
+    match problems.is_empty() {
+        true => Ok(Checked { text, resolved }),
+        false => Err(Error::Why(problems)),
+    }
+}
+
+/// Both decisions use the same evidence. The API checks the rest of the why
+/// (including references to its own cards and events).
+pub(crate) fn evidence(
+    table: &toml::Table,
+    here: &Path,
+    checkouts: &[Checkout],
+    problems: &mut Vec<Problem>,
+) -> Vec<(String, String)> {
     let evidence = table
         .get("evidence")
         .and_then(toml::Value::as_array)
@@ -221,15 +242,12 @@ pub fn check(
             }),
         }
     }
-    match problems.is_empty() {
-        true => Ok(Checked { text, resolved }),
-        false => Err(Error::Why(problems)),
-    }
+    resolved
 }
 
 /// The folder `repository` is checked out in: the one given for it, else `here` when it is
 /// a checkout whose `origin` is that repository, or any checkout for a citation naming none.
-fn folder(
+pub(crate) fn folder(
     repository: Option<&str>,
     cited: &str,
     here: &Path,

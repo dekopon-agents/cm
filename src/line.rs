@@ -574,7 +574,7 @@ fn stop_header(header: &Header, stem: &str) -> bool {
 
 /// A gate's judgement in a row: the gate, its verdict, and its first `fizzle:` line. A
 /// verdict, or a forced ship of the gate, which carries a verdict of its own and its reason.
-fn judged(row: &Logged) -> Option<(&str, Option<VerdictWord>, String)> {
+pub(crate) fn judged(row: &Logged) -> Option<(&str, Option<VerdictWord>, String)> {
     match &row.event {
         Some(EventView::VerdictView(verdict)) => Some((
             verdict.card.as_str(),
@@ -624,12 +624,13 @@ fn shipped_at(events: &[Logged], made: &Created) -> Option<Mark> {
         .map(|row| Mark::of(made.epoch, row))
 }
 
-/// When a card's last write landed: its last event, by sequence; its creation if its
-/// history holds none. A stop card's answer, and a shipped version's date when its epoch's
-/// events hold no event that shipped it.
+/// Date a stop card's answer or a shipment missing from the epoch's events by the last
+/// event in the card's history, falling back to creation. Anyone with a write token can
+/// add a card note after shipment, so it cannot restart the refusal count.
 fn last(made: &Created, view: &CardView) -> Mark {
     view.history
         .iter()
+        .filter(|e| e.verb != VerbWord::CardNote)
         .max_by_key(|e| e.seq)
         .map_or(made.mark, |e| Mark::of(made.epoch, e))
 }
@@ -938,15 +939,6 @@ impl Checkout {
         pin: &types::Pin,
     ) -> Result<(String, FileBody), Error> {
         self.tip()?;
-        let reference = &pin.reference;
-        let commit = reference
-            .rsplit_once('@')
-            .ok_or_else(|| format!("its file reference {reference} pins no commit"))
-            .and_then(|(_, commit)| {
-                Oid::parse(commit)
-                    .map_err(|why| format!("its file reference {reference} pins no commit: {why}"))
-            })
-            .map_err(Error::Input)?;
         let name = format!("{card}.md");
         let mut paths: Vec<String> = Vec::new();
         for path in [
@@ -959,19 +951,7 @@ impl Checkout {
                 paths.push(path);
             }
         }
-        let mut misses = Vec::new();
-        for path in paths {
-            match git::revision(&self.root, &path, &commit) {
-                Ok(body) if body.hash.eq_ignore_ascii_case(&pin.hash) => return Ok((path, body)),
-                Ok(body) => misses.push(format!("{path} hashes to {}", body.hash)),
-                Err(why) => misses.push(why.to_string()),
-            }
-        }
-        Err(Error::Input(format!(
-            "no file at {commit} hashes to its registered hash {}: {}",
-            pin.hash,
-            misses.join("; ")
-        )))
+        git::pinned(&self.root, pin, paths)
     }
 
     /// What origin's main holds at `path`, if anything.
@@ -1128,10 +1108,51 @@ async fn create(new: &New<'_>, epoch: &Id, card: &str, file: types::FileBody) ->
     Ok(())
 }
 
+/// The last child put in front under this bug, across all its claims. Read the create
+/// event so a later re-pin or a change in the child's standing cannot change the answer.
+pub(crate) async fn front_commit(epoch: &Id, bug: &str) -> Result<Oid, Error> {
+    let events = call!(
+        with(epoch, "read")?,
+        list_events,
+        epoch.as_str(),
+        None,
+        None
+    )?;
+    let file = events
+        .entries
+        .iter()
+        .rev()
+        .find_map(|row| {
+            let EventView::CreateView(created) = row.event.as_ref()? else {
+                return None;
+            };
+            let parent = created.parent.as_ref()?;
+            (parent.front && same(&parent.card, bug)).then_some(&created.file)
+        })
+        .ok_or_else(|| {
+            Error::Input(format!(
+                "replace needs a child registered with cm child --front under {bug}"
+            ))
+        })?;
+    let (_, commit) = file
+        .reference
+        .rsplit_once('@')
+        .ok_or_else(|| Error::BadReply {
+            operation: "list_events",
+            why: format!("the file pin {} names no commit", file.reference),
+        })?;
+    Oid::parse(commit).map_err(|why| Error::BadReply {
+        operation: "list_events",
+        why: format!(
+            "the file pin {} has an invalid commit: {why}",
+            file.reference
+        ),
+    })
+}
+
 /// The card a bare claim on `lane` holds, when it is a working bug card: found on the board
 /// by its open claim. `None` when no working bug card on the lane holds it. A working bug
-/// card on the lane whose view gives no claim id could be the one: the child is refused, so
-/// it can't join or miss a line unseen.
+/// card on the lane whose view gives no claim id could be the one, so stop in that case.
 pub async fn claimed_bug(epoch: &Id, lane: &Id, claim: &str) -> Result<Option<String>, Error> {
     let client = with(epoch, "read")?;
     let board = call!(client, get_board, epoch.as_str(), None)?;
@@ -1153,7 +1174,7 @@ pub async fn claimed_bug(epoch: &Id, lane: &Id, claim: &str) -> Result<Option<St
     match unnamed.is_empty() {
         true => Ok(None),
         false => Err(Error::Input(format!(
-            "the API gives no claim id for the working bug card {} on {lane}, so cm can't tell whether claim {claim} is written under it and joins its subject's card line: nothing was registered",
+            "the API gives no claim id for the working bug card {} on {lane}, so cm can't tell whether claim {claim} holds it",
             unnamed.join(", ")
         ))),
     }

@@ -419,7 +419,8 @@ impl Api {
         let path = req.path.split('?').next().unwrap_or_default();
         match (req.method.as_str(), path) {
             ("GET", "/health") => {
-                let mut health = json!({"version": "0.1.0", "schema": 1, "min_client": "0.20.0"});
+                let mut health =
+                    json!({"version": "0.1.0", "schema": 1, "open": [], "min_client": "0.20.0"});
                 if let Some(age) = self.copy_age {
                     health["copy_age"] = json!(age);
                 }

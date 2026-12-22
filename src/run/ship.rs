@@ -33,7 +33,7 @@ pub enum End {
     Ask(String),
     Release(String),
     SetupFailed(String),
-    /// The base branch has no merge queue: given back, and a fault filed on the lane.
+    /// The base branch has no merge queue: only an epoch-wide run files a fault.
     NoQueue(String),
 }
 
