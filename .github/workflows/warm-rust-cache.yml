@@ -1,0 +1,60 @@
+name: Warm Rust host cache
+
+# See ../rust-cache.md for offline checks and the opt-in experiment.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'cm-ci/**'
+      - 'openapi/**'
+      - 'README.md' # included by tests/run_loop/logging.rs
+      - '**/build.rs'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '**/.cargo/**'
+      - 'rust-toolchain.toml'
+      - 'clippy.toml'
+      - '.github/workflows/**'
+      - '.github/scripts/**'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  warm:
+    name: Warm host dependencies
+    if: github.ref == 'refs/heads/main' && vars.CM_WARM_RUST_CACHE == 'true' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: warm-rust-cache-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      # Keep setup and cache inputs identical to ci.yml's check job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - id: cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: cm
+          key: ${{ hashFiles('rust-toolchain.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Record host cache inputs
+        env:
+          TOOLCHAIN_KEY: ${{ hashFiles('rust-toolchain.toml') }}
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          echo "commit=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+          echo "shared-key=cm key=$TOOLCHAIN_KEY cache-hit=$CACHE_HIT"
+          rustc -vV
+          sha256sum Cargo.lock Cargo.toml cm-ci/Cargo.toml
+      - name: Compile lint dependencies
+        run: time cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Compile tests without running them
+        run: time cargo test --workspace --locked --no-run

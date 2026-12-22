@@ -2,10 +2,15 @@
 //! confirmed, its local launch. Interrupts are observed only outside that sequence.
 
 mod adjudicate;
+mod check;
 mod cleanup;
+mod named;
 mod reload;
 
+use named::Scope;
+
 pub(crate) use adjudicate::AdjudicateWorker;
+pub(crate) use check::CheckDraft;
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
@@ -72,19 +77,25 @@ impl Drop for PassTimer {
     }
 }
 
-pub(super) async fn run(
-    ctx: &Ctx,
-    epoch: &Id,
-    every: u64,
-    key: &Path,
-    lanes: &Path,
-    settings: &Path,
-    reload_from: Option<PathBuf>,
-) -> Result<(), Error> {
+pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(), Error> {
+    let (Some(every), Some(key), Some(lanes), Some(settings)) = (
+        args.every,
+        args.key.as_deref(),
+        args.lanes.as_deref(),
+        args.settings.as_deref(),
+    ) else {
+        return Err(Error::Input(
+            "--loop requires --every, --key, --lanes and --settings".to_owned(),
+        ));
+    };
+    let dir = setup::state_dir(epoch)?;
+    let mut scope = Scope::open(&dir, epoch, args.card).await?;
+    let mut starting = true;
+    let mut held = false;
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
-    let mut reload = reload_from.map(reload::Reload::start);
+    let mut reload = args.reload_from.map(reload::Reload::start);
     let every = Duration::from_secs(every);
     let mut setups = SetupLanes::default();
     let mut history = History::open(epoch)?;
@@ -96,16 +107,39 @@ pub(super) async fn run(
     let mut clean = BTreeSet::new();
     let mut releaser = release::Releaser::default();
     while !interrupt.wait(Duration::ZERO).await {
+        let pass_lock = if matches!(scope, Scope::Standing) {
+            let Some(lock) = named::standing_pass(&dir)? else {
+                if !held {
+                    tracing::info!("cm run: holding starts while a named run holds {epoch}");
+                    held = true;
+                }
+                if interrupt.wait(every).await {
+                    break;
+                }
+                continue;
+            };
+            held = false;
+            Some(lock)
+        } else {
+            None
+        };
         let began = Instant::now();
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
-        tracing::info!("cm run: pass at {}", stamp(tokens::now()));
         let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
         // Even an unreadable table must not prevent renewal of existing tokens.
         let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
         if let Err(error) = renew(key, epoch, rows) {
+            if matches!(scope, Scope::Named(_)) {
+                return Err(Error::Input(format!("cm run: renewal: {error}")));
+            }
             tracing::info!("cm run: renewal: {error}");
         }
+        if starting && let Scope::Named(family) = &scope {
+            family.validate(epoch).await?;
+        }
+        starting = false;
+        tracing::info!("cm run: pass at {}", stamp(tokens::now()));
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
@@ -136,12 +170,17 @@ pub(super) async fn run(
                 }
             }
         }
+        if let Scope::Named(family) = &mut scope {
+            family.begin_pass();
+        }
         let mut setup_holds = BTreeSet::new();
         let pass = Pass {
+            scope: &mut scope,
             config: config.as_ref(),
             notices: &mut notices,
             idle: &mut idle,
             weekly_holds: BTreeSet::new(),
+            named_blocks: BTreeMap::new(),
             targets: &mut targets,
             interrupt: &mut interrupt,
             setups: &mut setups,
@@ -154,15 +193,20 @@ pub(super) async fn run(
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
         notices.publish(&status, config.as_ref().ok().map(|c| &c.gauge_override))?;
+        if matches!(scope, Scope::Finished) {
+            break;
+        }
         setups.print_holds(&mut setup_holds);
         // After the pass's starts, so the release never delays a worker.
-        if let Ok(config) = &config
+        if matches!(scope, Scope::Standing)
+            && let Ok(config) = &config
             && let Some(release) = &config.runner.release
             && !interrupt.wait(Duration::ZERO).await
         {
             releaser.pass(epoch, release, Path::new(".")).await;
         }
         drop(timer);
+        drop(pass_lock);
         let stopped = match &mut reload {
             Some(reload) => reload.between_passes(&mut interrupt, began, every).await,
             None => interrupt.wait(every.saturating_sub(began.elapsed())).await,
@@ -208,10 +252,12 @@ fn renew(key: &Path, epoch: &Id, rows: &[types::LaneRow]) -> Result<(), Error> {
 }
 
 pub(super) struct Pass<'a> {
+    scope: &'a mut Scope,
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
     idle: &'a mut Idle,
     weekly_holds: BTreeSet<String>,
+    named_blocks: BTreeMap<String, String>,
     targets: &'a mut Targets,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
@@ -285,11 +331,16 @@ impl Config {
 struct PlannedLane<'a, 'c> {
     row: &'a types::LaneDemand,
     cards: Vec<&'a str>,
+    unknown_target: bool,
     ready: Ready<'c>,
     budget: Budget,
 }
 
 impl Pass<'_> {
+    pub(super) fn standing(&self) -> bool {
+        matches!(self.scope, Scope::Standing)
+    }
+
     pub(super) fn read<T>(&mut self, read: Read, result: &Result<T, Error>) {
         self.notices.read(read, result);
     }
@@ -336,13 +387,20 @@ impl Pass<'_> {
         if self.interrupted().await {
             return Ok(());
         }
-        let history = history::History::read(&events.entries);
+        let mut history = history::History::read(&events.entries);
+        self.targets.refresh(events, demand.received, |launch| {
+            if history.claimed_card(launch).is_some() {
+                return None;
+            }
+            self.history.target(launch)
+        });
         self.history.stop_cancelled(&history);
-        self.clear_builds(epoch, &events.lineage, &history).await;
-        self.targets.refresh(events, demand.received);
-        if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
-            self.notices.demand(lanes);
-            return Ok(());
+        if self.standing() {
+            self.clear_builds(epoch, &events.lineage, &history).await;
+            if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
+                self.notices.demand(lanes);
+                return Ok(());
+            }
         }
         let board = async { call!(with(epoch, "read")?, get_board, epoch.as_str(), None) }.await;
         self.read(Read::Board, &board);
@@ -352,7 +410,6 @@ impl Pass<'_> {
         let mut faulted = Vec::new();
         let in_flight = if let Ok(board) = board {
             self.notices.demand(lanes);
-            self.idle(lanes, &board.cards, demand.received);
             faulted = board
                 .lanes
                 .into_iter()
@@ -365,30 +422,81 @@ impl Pass<'_> {
                     lane: row.lane,
                 })
                 .collect();
-            if let Err((span, error)) = super::faults(
-                ctx,
-                epoch,
+            super::detect_faults(
                 lanes,
                 &events.entries,
                 demand.received,
                 &mut faulted,
-                Some(&*self.history),
-            )
-            .await
+                Some(self.history),
+            );
+            if let Ok(config) = self.config
+                && let Some(Ready::Ship { source, .. }) = config.ship()
             {
-                span.in_scope(|| tracing::info!("cm run: faults: {error}"));
+                history.blocked_ships = self.history.blocked_ships(&history, source);
             }
-            if self.notices.spend_held() {
+            if let Scope::Named(family) = self.scope {
+                let read = family.select(epoch, &events.lineage, &board.cards).await;
+                self.notices.read(Read::Ancestry, &read);
+                if read.is_err() {
+                    return Ok(());
+                }
+                self.notices.read(Read::Configuration, &self.config);
+                let Ok(config) = self.config else {
+                    return Ok(());
+                };
+                self.named_blocks = family.blockers(
+                    &board.cards,
+                    lanes,
+                    &faulted,
+                    config,
+                    &history.blocked_ships,
+                );
+                if family
+                    .finished(epoch, &board.cards, &mut self.named_blocks, false)
+                    .await
+                {
+                    *self.scope = Scope::Finished;
+                    return Ok(());
+                }
+            } else {
+                self.idle(lanes, &board.cards, demand.received);
+                if let Err((span, error)) = super::file_faults(ctx, epoch, &mut faulted).await {
+                    span.in_scope(|| tracing::info!("cm run: faults: {error}"));
+                }
+            }
+            // A named run still needs to distinguish pending starts from work held by spend.
+            if self.notices.spend_held() && (self.standing() || self.notices.spend_limit.is_none())
+            {
                 return Ok(());
             }
+            let before = self.named_blocks.len();
             let in_flight = self
                 .starts(ctx, epoch, lanes, (events, history), demand, &faulted)
                 .await;
             self.refresh_outcomes();
+            if let Scope::Named(family) = self.scope {
+                if self.named_blocks.len() > before
+                    && !in_flight.iter().any(|card| family.includes(card))
+                    && family
+                        .finished(epoch, &board.cards, &mut self.named_blocks, true)
+                        .await
+                {
+                    *self.scope = Scope::Finished;
+                }
+                return Ok(());
+            }
             in_flight
+        } else if !self.standing() {
+            return Ok(());
         } else {
             // The board gates starts. Demand and events still suffice for stalls.
-            super::pending_cards(lanes, &events.entries, demand, Some(self.history))
+            super::pending_cards(
+                lanes,
+                &events.entries,
+                demand,
+                Some(self.history),
+                self.targets,
+            )
         };
         if self.interrupted().await {
             return Ok(());
@@ -456,6 +564,21 @@ impl Pass<'_> {
         self.notices.spend_held()
     }
 
+    fn block_named(&mut self, row: &types::LaneDemand, reason: String) {
+        let Scope::Named(family) = self.scope else {
+            return;
+        };
+        for card in row
+            .claimable
+            .iter()
+            .filter(|card| family.on_lane(card, &row.lane))
+        {
+            self.named_blocks
+                .entry(card.to_ascii_lowercase())
+                .or_insert_with(|| reason.clone());
+        }
+    }
+
     async fn starts<'a>(
         &mut self,
         ctx: &Ctx,
@@ -469,27 +592,22 @@ impl Pass<'_> {
         let mut planned = Vec::new();
         for row in lanes.iter().filter(|row| row.capacity_left.is_some()) {
             let lane = row.lane.as_str();
-            if row.claimable.is_empty() {
+            if !row.claimable.iter().any(|card| self.scope.includes(card)) {
                 continue;
             }
             if self.interrupt.wait(Duration::ZERO).await {
                 return in_flight;
             }
-            if same(lane, SHIP)
-                && let Ok(config) = self.config
-                && let Some(Ready::Ship {
-                    source: Source::Repositories { origins, checkout },
-                    ..
-                }) = config.ship()
-            {
-                history.unlisted_ships = self.history.unlisted_ships(&history, origins, checkout);
-            }
             let pending = history.pending(&events.entries, row, demand, Some(self.history));
-            in_flight.extend(row.claimable.iter().take(pending).map(String::as_str));
-            let mut cards =
-                history.candidates(row, &events.entries, demand, pending, self.targets, |id| {
-                    demand.stopped_before_claim(self.history.stopped(id))
-                });
+            let (mut cards, reserved, unknown_target) = history.candidates(
+                row,
+                (&events.entries, demand),
+                pending,
+                self.targets,
+                |card| self.scope.includes(card),
+                |id| demand.stopped_before_claim(self.history.stopped(id)),
+            );
+            in_flight.extend(reserved);
             if pending >= row.claimable.len() && cards.is_empty() {
                 tracing::debug!(lane, pending, "starts already pending");
                 continue;
@@ -553,6 +671,15 @@ impl Pass<'_> {
                 }
                 continue;
             }
+            if let Some((amount, limit)) = self.notices.spend_limit {
+                if !unknown_target && !cards.is_empty() {
+                    self.block_named(
+                        row,
+                        format!("held by spend limit ${limit:.2} (spent ${amount:.2})"),
+                    );
+                }
+                continue;
+            }
             let ready = if let Some(ship) = ship {
                 ship
             } else {
@@ -578,6 +705,7 @@ impl Pass<'_> {
             planned.push(PlannedLane {
                 row,
                 cards,
+                unknown_target,
                 ready,
                 budget,
             });
@@ -631,7 +759,7 @@ impl Pass<'_> {
                 }
             };
             let account_name = meter.as_ref().map(|(account, _, _)| account.to_string());
-            for card in plan.cards {
+            for &card in &plan.cards {
                 if plan.budget.slots() == 0 {
                     if let Some((limit, release)) = plan.budget.hold() {
                         self.notices.ceiling(lane, limit, release);
@@ -674,6 +802,7 @@ impl Pass<'_> {
                 let trace = telemetry::Reserved::new();
                 let start = tracing::info_span!("start", lane, card, %launch, account = account_name.as_deref());
                 let started = async {
+                    History::save_target(ready.logs(), &launch, card)?;
                     let authorize = || {
                         setup = self.refresh_starts(lane);
                         if matches!(setup, Starts::Hold) {
@@ -718,8 +847,8 @@ impl Pass<'_> {
                         (lane, card),
                         ready,
                         &launch,
-                        &events.entries,
-                        self.history,
+                        (&events.entries, self.history),
+                        self.scope,
                     )
                     .map(Some)
                 }
@@ -747,13 +876,23 @@ impl Pass<'_> {
                     }
                 }
             }
-            if let Some((account, _, _)) = meter
+            if let Some((account, gauge, _)) = meter
                 && plan
                     .row
                     .claimable
                     .iter()
                     .any(|card| !in_flight.contains(card.as_str()))
             {
+                if !self.standing()
+                    && !plan.unknown_target
+                    && !plan.cards.is_empty()
+                    && let Some(detail) = gauge.ceiling_hold()
+                {
+                    self.block_named(
+                        plan.row,
+                        format!("held by {account} weekly gauge: {detail}"),
+                    );
+                }
                 waiting.push((lane, account));
             }
         }
@@ -951,6 +1090,11 @@ impl Settings {
             .get(name)
             .filter(|args| args.first().is_some_and(|program| !program.is_empty()))
             .map(Vec::as_slice)
+    }
+
+    fn command(&self, harness: &str, model: &str, effort: &str) -> Option<Vec<String>> {
+        self.harness(harness)
+            .map(|args| args.iter().map(|arg| fill(arg, model, effort)).collect())
     }
 
     fn ceiling(&self, lane: &str) -> Result<NonZeroUsize, Error> {
@@ -1448,9 +1592,17 @@ fn account_overrides(settings: Option<&Path>) -> Result<AccountEntries, Error> {
     let Some(path) = settings else {
         return Ok(AccountEntries::default());
     };
-    read_settings(path)?
-        .read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
-        .map_err(|problems| Error::Input(format!("{}: {}", path.display(), problems.join(". "))))
+    read_settings(path)?.overrides(path)
+}
+
+impl Settings {
+    // Without the loop's full lane table, validate the names directly.
+    fn overrides(&self, path: &Path) -> Result<AccountEntries, Error> {
+        self.read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
+            .map_err(|problems| {
+                Error::Input(format!("{}: {}", path.display(), problems.join(". ")))
+            })
+    }
 }
 
 /// A standalone check has no lane table. Only the requested profile needs to exist locally.
@@ -1606,14 +1758,27 @@ pub(crate) struct WorkerGate<'a> {
 pub(crate) type Announce<'a> = Box<dyn FnOnce() + 'a>;
 
 impl<'a> WorkerGate<'a> {
+    fn permission(&mut self) -> Permission<'a, 'a> {
+        self.gate
+            .permission(self.account, self.until, OffsetDateTime::now_utc())
+    }
+
+    fn held(&self, lane: &Id) -> Error {
+        let account = self.account;
+        if let Some(detail) = self.gate.hold() {
+            eprintln!("cm work: {account} held ({detail}), lane {lane}");
+        }
+        Error::WorkerStartHeld {
+            lane: lane.clone(),
+            account: account.to_string(),
+        }
+    }
+
     /// Terminal output can block past the end of the authorization, so nothing is printed for an
     /// allowed request here. The caller sends it, then runs the announcement.
     pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<Announce<'a>>, Error> {
         let account = self.account;
-        match self
-            .gate
-            .permission(account, self.until, OffsetDateTime::now_utc())
-        {
+        match self.permission() {
             Permission::Start => Ok(None),
             Permission::Override(owner) => Ok(Some(Box::new(move || {
                 eprintln!(
@@ -1623,15 +1788,7 @@ impl<'a> WorkerGate<'a> {
             Permission::PushThrough(until) => Ok(Some(Box::new(move || {
                 self.gate.announce(account, until);
             }))),
-            Permission::Hold => {
-                if let Some(detail) = self.gate.hold() {
-                    eprintln!("cm work: {account} held ({detail}), lane {lane}");
-                }
-                Err(Error::WorkerStartHeld {
-                    lane: lane.clone(),
-                    account: account.to_string(),
-                })
-            }
+            Permission::Hold => Err(self.held(lane)),
         }
     }
 }
@@ -1704,8 +1861,7 @@ pub(crate) fn manual(
         Some((harness, model, effort)) => {
             let command = runner
                 .as_ref()
-                .and_then(|s| s.harness(harness))
-                .map(|args| args.iter().map(|arg| fill(arg, model, effort)).collect())
+                .and_then(|s| s.command(harness, model, effort))
                 .ok_or_else(|| format!("harness {harness} has no command in settings"));
             let name = config.and_then(|lane| lane.profile.as_deref());
             let profile = Account::for_harness(harness, name)
@@ -1822,7 +1978,7 @@ impl<'a> Model<'a> {
         let repositories = config.repositories.as_ref();
         let settings = &config.runner;
         let config = settings.lane(lane);
-        let command = settings.harness(&kit.harness);
+        let command = settings.command(&kit.harness, &kit.model, &kit.effort);
         let origin = origin(config);
         let worktrees = config.and_then(Lane::worktrees);
         let logs = config.and_then(Lane::logs);
@@ -1847,10 +2003,7 @@ impl<'a> Model<'a> {
                     .collect(),
                 logs,
                 profile,
-                command: args
-                    .iter()
-                    .map(|arg| fill(arg, &kit.model, &kit.effort))
-                    .collect(),
+                command: args,
                 runner_kit: serde_json::to_string(&settings.kit(
                     &kit.harness,
                     &kit.model,
@@ -2136,8 +2289,8 @@ fn launch_worker(
     (lane, card): (&str, &str),
     ready: &Ready<'_>,
     launch: &Id,
-    events: &[types::Logged],
-    history: &History,
+    (events, history): (&[types::Logged], &History),
+    scope: &Scope,
 ) -> Result<Launch, Error> {
     let ready = match ready {
         Ready::Ship {
@@ -2151,6 +2304,9 @@ fn launch_worker(
                 .args(["ship-worker", "--launch", launch.as_str(), "--card", card])
                 .arg("--setup-status")
                 .arg(setup::path(logs, launch));
+            if matches!(scope, Scope::Named(_)) {
+                command.arg("--named");
+            }
             if !directs.is_empty() {
                 let arg = serde_json::to_string(directs).map_err(|e| {
                     Error::Input(format!("could not pass direct repositories: {e}"))

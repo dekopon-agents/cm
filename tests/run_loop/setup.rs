@@ -299,8 +299,6 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
     let state = rig.basic(Vec::new());
     let events = RefCell::new(state.events.clone());
     let served = judged.clone();
-    // Another demand read can land during checkout. The review becomes
-    // claimable again only when the failed setup releases it.
     let claimable = Cell::new(true);
     let api = StandIn::start(move |req, _| {
         if req.path == DEMAND {
@@ -316,14 +314,15 @@ printf '{"verdict":"accept","findings":[],"blocked":null}' > .cm/result.json
         if req.path == EVENTS {
             return event_page(&events);
         }
-        if req.path.ends_with("/release") {
-            claimable.set(true);
-        }
         if req.path.ends_with("/claims") {
+            // A slow checkout can span another pass. Only a release offers the review again.
             claimable.set(false);
             let target = repositories::target("review", "a/x");
             let claimed = repositories::reply("review", "review", Some(target), Some(&served));
             return (200, claimed.to_string());
+        }
+        if req.path.ends_with("/claim-review/release") {
+            claimable.set(true);
         }
         if req.path == "/v1/epochs/demo/cards/review" {
             return (

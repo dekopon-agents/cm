@@ -675,9 +675,15 @@ pub fn locate(file: &Path) -> Result<(PathBuf, String), Error> {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         Some(_) | None => PathBuf::from("."),
     };
-    let root = PathBuf::from(git(&parent, &["rev-parse", "--show-toplevel"])?);
-    let prefix = git(&parent, &["rev-parse", "--show-prefix"])?;
+    let (root, prefix) = folder(&parent)?;
     Ok((root, format!("{prefix}{name}")))
+}
+
+/// A checkout's root and the Git path prefix for files in this folder.
+pub(crate) fn folder(dir: &Path) -> Result<(PathBuf, String), Error> {
+    let root = PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?);
+    let prefix = git(dir, &["rev-parse", "--show-prefix"])?;
+    Ok((root, prefix))
 }
 
 /// The SHA-256 of `bytes`, in lowercase hex.
@@ -715,12 +721,46 @@ pub fn revision(root: &Path, path: &str, commit: &Oid) -> Result<FileBody, Error
     let blob = bytes(root, &["cat-file", "blob", &id]).map_err(|_| missing())?;
     let text = String::from_utf8(blob)
         .map_err(|_| Error::Input(format!("{path} at {commit} is not UTF-8")))?;
-    Ok(FileBody {
+    Ok(file_body(path.to_owned(), commit, text))
+}
+
+pub(crate) fn file_body(path: String, commit: &Oid, text: String) -> FileBody {
+    FileBody {
         commit: commit.to_string(),
         hash: sha256(text.as_bytes()),
-        path: path.to_owned(),
+        path,
         text,
-    })
+    }
+}
+
+/// Read a registered file from its commit, accepting only the bytes the pin names.
+pub(crate) fn pinned(
+    root: &Path,
+    pin: &crate::api::types::Pin,
+    paths: Vec<String>,
+) -> Result<(String, FileBody), Error> {
+    let reference = &pin.reference;
+    let commit = reference
+        .rsplit_once('@')
+        .ok_or_else(|| format!("its file reference {reference} pins no commit"))
+        .and_then(|(_, commit)| {
+            Oid::parse(commit)
+                .map_err(|why| format!("its file reference {reference} pins no commit: {why}"))
+        })
+        .map_err(Error::Input)?;
+    let mut misses = Vec::new();
+    for path in paths {
+        match revision(root, &path, &commit) {
+            Ok(body) if body.hash.eq_ignore_ascii_case(&pin.hash) => return Ok((path, body)),
+            Ok(body) => misses.push(format!("{path} hashes to {}", body.hash)),
+            Err(why) => misses.push(why.to_string()),
+        }
+    }
+    Err(Error::Input(format!(
+        "no file at {commit} hashes to its registered hash {}: {}",
+        pin.hash,
+        misses.join("; ")
+    )))
 }
 
 /// When `commit` was committed, in seconds since 1970, as its committer line says: read by
@@ -756,6 +796,29 @@ pub fn registered(file: &Path, at: &str) -> Result<FileBody, Error> {
     revision(&root, &path, &commit)
 }
 
+/// A check names the supplied commit but judges the bytes on disk, even on a draft branch.
+pub(crate) fn draft_body(file: &Path, at: &Oid) -> Result<FileBody, Error> {
+    let (_, path) = locate(file)?;
+    let (_, text) = read_draft(file)?;
+    Ok(file_body(path, at, text))
+}
+
+fn read_draft(file: &Path) -> Result<(&'static str, String), Error> {
+    let shown = file.display();
+    let meta = std::fs::symlink_metadata(file).map_err(|e| Error::io(file, e))?;
+    if !meta.is_file() {
+        return Err(Error::Input(format!("{shown} is not a regular file")));
+    }
+    let bytes = std::fs::read(file).map_err(|e| Error::io(file, e))?;
+    let text =
+        String::from_utf8(bytes).map_err(|e| Error::Input(format!("{shown} is not UTF-8: {e}")))?;
+    let mode = match meta.permissions().mode() & 0o111 {
+        0 => "100644",
+        _ => "100755",
+    };
+    Ok((mode, text))
+}
+
 /// A card file named on the command line, read once and checked, for `publish`: the
 /// checkout it is in, its path from the root, and its bytes as read. The checkout must be on
 /// `main`, and the file a regular UTF-8 file.
@@ -770,18 +833,7 @@ impl Draft {
     pub fn read(file: &Path) -> Result<Self, Error> {
         let (root, path) = locate(file)?;
         on_main(&root)?;
-        let shown = file.display();
-        let meta = std::fs::symlink_metadata(file).map_err(|e| Error::io(file, e))?;
-        if !meta.is_file() {
-            return Err(Error::Input(format!("{shown} is not a regular file")));
-        }
-        let bytes = std::fs::read(file).map_err(|e| Error::io(file, e))?;
-        let text = String::from_utf8(bytes)
-            .map_err(|e| Error::Input(format!("{shown} is not UTF-8: {e}")))?;
-        let mode = match meta.permissions().mode() & 0o111 {
-            0 => "100644",
-            _ => "100755",
-        };
+        let (mode, text) = read_draft(file)?;
         Ok(Self {
             root,
             path,
@@ -860,19 +912,14 @@ fn land(
             };
         }
         if checkout == Checkout::Follows {
-            let local = head(root)?;
-            if !ancestor(root, &local, &tip)? {
-                return Err(Error::Input(format!(
-                    "this checkout's main {local} holds commits origin's main {tip} lacks: push or drop them, then register"
-                )));
-            }
+            can_follow(root, &tip)?;
             if retry {
                 fast_forward(root, &tip)?;
             }
         }
         let blob = blob(root, bytes)?;
         let entry = format!("{mode},{blob},{path}");
-        let commit = one_file(root, &tip, path, &entry, body)?;
+        let commit = commit_files(root, &tip, &format!("Add {path}"), &[&entry], body)?;
         match push_main(root, &commit) {
             Ok(Pushed::Landed) => {
                 if checkout == Checkout::Follows {
@@ -891,6 +938,94 @@ fn land(
     Err(Error::Input(format!(
         "origin's main moved during both pushes of {path}: nothing was registered; run it again"
     )))
+}
+
+fn can_follow(root: &Path, tip: &Oid) -> Result<(), Error> {
+    let local = head(root)?;
+    if !ancestor(root, &local, tip)? {
+        return Err(Error::Input(format!(
+            "this checkout's main {local} holds commits origin's main {tip} lacks: push or drop them, then register"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) struct MovedFile {
+    pub path: String,
+    pub text: String,
+    pub from: String,
+}
+
+/// A move may have pushed its files before the API refused a stale source pin.
+/// Only replace a file last written by the same move, and never a local edit.
+pub(crate) fn publish_move(root: &Path, mut tip: Oid, files: &[MovedFile]) -> Result<Oid, Error> {
+    let marks: Vec<_> = files
+        .iter()
+        .map(|f| format!("Move {} to {}", f.from, f.path))
+        .collect();
+    for retry in [false, true] {
+        if retry {
+            tip = main_tip(root)?;
+        }
+        on_main(root)?;
+        can_follow(root, &tip)?;
+        let mut conflicts = Vec::new();
+        for (file, mark) in files.iter().zip(&marks) {
+            let path = &file.path;
+            if !literal(
+                root,
+                &["status", "--porcelain", "--ignored", "-uall", "--", path],
+            )?
+            .is_empty()
+            {
+                conflicts.push(format!("{path} has local changes"));
+            }
+            if !literal(root, &["ls-tree", "--full-tree", tip.as_str(), "--", path])?.is_empty() {
+                let changed = last_change(root, &tip, path)?;
+                let message = git(root, &["show", "-s", "--format=%B", changed.as_str()])?;
+                if !message.starts_with("Move planned cards\n\n")
+                    || !message.lines().any(|line| line == mark)
+                {
+                    conflicts.push(format!("origin's main already holds {path} at {changed}"));
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            return Err(Error::Input(conflicts.join("\n")));
+        }
+        let mut entries = Vec::new();
+        for file in files {
+            let blob = blob(root, file.text.as_bytes())?;
+            entries.push(format!("100644,{blob},{}", file.path));
+        }
+        let entries: Vec<_> = entries.iter().map(String::as_str).collect();
+        let commit = commit_files(
+            root,
+            &tip,
+            "Move planned cards",
+            &entries,
+            Some(&marks.join("\n")),
+        )?;
+        match push_main(root, &commit) {
+            Ok(Pushed::Landed) => {
+                if let Err(error) = fast_forward(root, &commit) {
+                    eprintln!(
+                        "cm: origin's main holds {commit}, but this checkout's main did not follow it: {error}"
+                    );
+                }
+                return Ok(commit);
+            }
+            Ok(Pushed::Moved) => {}
+            Err(error) => {
+                return Err(Error::Input(format!(
+                    "{error}\nthe push of {commit} may have landed. No move was sent"
+                )));
+            }
+        }
+    }
+    Err(Error::Input(
+        "origin's main moved during both pushes. No move was sent".into(),
+    ))
 }
 
 /// The checkout's `main` fast-forwards to `to`. A file Git ignores is not in Git, so it is
@@ -935,13 +1070,13 @@ fn on_main(root: &Path) -> Result<(), Error> {
     }
 }
 
-/// A commit on `tip` that adds `entry` (`<mode>,<blob>,<path>`) and changes nothing else,
+/// A commit on `tip` that sets `entries` (`<mode>,<blob>,<path>`) and changes nothing else,
 /// built in an index of its own, so neither the checkout's index nor its `main` moves.
-fn one_file(
+fn commit_files(
     root: &Path,
     tip: &Oid,
-    path: &str,
-    entry: &str,
+    subject: &str,
+    entries: &[&str],
     body: Option<&str>,
 ) -> Result<Oid, Error> {
     let scratch = tempfile::Builder::new()
@@ -957,10 +1092,11 @@ fn one_file(
         checked_text(root, args, out)
     };
     indexed(&["read-tree", tip.as_str()])?;
-    indexed(&["update-index", "--add", "--cacheinfo", entry])?;
+    for entry in entries {
+        indexed(&["update-index", "--add", "--cacheinfo", entry])?;
+    }
     let tree = indexed(&["write-tree"])?;
-    let subject = format!("Add {path}");
-    let mut args = vec!["commit-tree", &tree, "-p", tip.as_str(), "-m", &subject];
+    let mut args = vec!["commit-tree", &tree, "-p", tip.as_str(), "-m", subject];
     if let Some(body) = body {
         args.extend(["-m", body]);
     }

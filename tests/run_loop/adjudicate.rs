@@ -59,6 +59,9 @@ if [ -z "$skip" ]; then
     exit 1
 fi
 cp "$CM_TOKEN_DIR/demo/adjudicate.jwt" adjudicate-seen.jwt
+echo '{"type":"thread.started","thread_id":"thread-j"}'
+mkdir -p "$CODEX_HOME/sessions"
+printf '%s\n' '{"type":"session_meta","payload":{"id":"thread-j"}}' '{"type":"turn_context","payload":{"turn_id":"j","model":"actual-j","effort":"low"}}' > "$CODEX_HOME/sessions/rollout-date-thread-j.jsonl"
 echo '{"type":"turn.completed","usage":{"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}}'
 if [ -f "$HOME/decide" ]; then
     sha=$(cm packet --card a~bug~1 | tail -n 1 | cut -d ' ' -f 2)
@@ -76,7 +79,7 @@ fn yield_line(card: &str, opened: u64) -> Value {
 }
 
 fn yield_view(card: &str) -> Value {
-    json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
+    let mut view = json!({"detail": {"counters": {"asks": 0, "attempts": 0, "replaced": 0, "rounds": 0},
         "edits": 0, "generation": 3, "notes": [],
         "role": {"kind": "bug", "why": "cap_rounds",
             "reason": "Round two said fix: no test covers the empty lane.",
@@ -85,7 +88,15 @@ fn yield_view(card: &str) -> Value {
         "standing": {"kind": "planned"}, "submissions": 0},
         "history": [],
         "line": {"card": card, "lane": "owner", "stale": [], "state": "planned", "waits_on": []},
-        "lineage": "l-1"})
+        "lineage": "l-1"});
+    if card == YIELD {
+        view["line"]["subject"] = json!("a");
+    } else if card == "a" {
+        view["detail"]["role"] = json!({"kind":"work","pin":1,"moves":0,"commits":[],
+            "file":{"reference":"card/a@rev","hash":"01"},
+            "relies_on":[{"reference":"rule/test@rev","hash":"02"}]});
+    }
+    view
 }
 
 /// The yields listed now; a move on one takes it off the list.
@@ -278,6 +289,15 @@ fn sessions_that_end_without_a_move_are_tried_again_then_escalated_by_the_loop()
     let sessions = rig.sessions();
     let launches: Vec<&str> = sessions.iter().map(|(l, _)| l.as_str()).collect();
     assert_eq!(launches.len(), 2, "{log}");
+    let rows = attempts(&rig.path("state"));
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0]["attempt"], rows[1]["attempt"]);
+    for launch in &launches {
+        assert!(
+            rows.iter()
+                .any(|r| r["launch"] == *launch && r["opened"] == 41)
+        );
+    }
     let posts = requests(&api, MOVES)
         .into_iter()
         .filter(|req| req.method == "POST")
@@ -393,6 +413,22 @@ fn a_codex_exec_session_runs_outside_a_checkout_and_its_spend_is_recorded() {
     assert!(!args.contains("--output"), "{args}");
     assert!(read(&folder, "prompt-seen").contains(SKILL));
 
+    let rows = attempts(&rig.path("state"));
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["stage"], "adjudication");
+    assert_eq!(row["launch"], launch.as_str());
+    assert_eq!(row["generation"], 3);
+    assert_eq!(row["requested"]["model"], "model-j");
+    assert_eq!(
+        row["pins"],
+        json!([{"reference":"card/a@rev","hash":"01"},{"reference":"rule/test@rev","hash":"02"}])
+    );
+    assert_eq!(row["evidence"]["model"], "actual-j");
+    assert_eq!(row["evidence"]["effort"], "low");
+    assert_eq!(row["packet_sha256"], sha256(&read(&folder, "prompt-seen")));
+    assert_eq!(row["outcome"], json!({"exit":0}));
+    assert_eq!(row["evidence"]["usage"]["input_tokens"], 1_000_000);
     assert_eq!(record["epoch"], "demo");
     assert_eq!(record["card"], YIELD);
     assert_eq!(record["lane"], "adjudicate");

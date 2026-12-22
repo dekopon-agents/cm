@@ -31,8 +31,8 @@ pub struct ClaimArgs {
     /// launch id, records the start with the work token, and prints the id.
     #[arg(long)]
     launch: Option<Id>,
-    /// Only this card, or a gate, bug or child card under it. Needed with --worktree, so
-    /// a worktree is only ever put on the card it was made for.
+    /// Take this card or a gate, bug or child card under it, in or out of turn.
+    /// Required with --worktree.
     #[arg(long)]
     card: Option<Id>,
     /// The commit of the target repository the worker's checkout is at (without --worktree).
@@ -139,6 +139,15 @@ impl Held {
         match self {
             Self::Worktree { file, .. } => &file.claim,
             Self::Bare { claim, .. } => claim,
+        }
+    }
+
+    async fn claimed_bug(&self) -> Result<Option<String>, Error> {
+        match self {
+            Self::Worktree { file, .. } => Ok(Some(file.card.clone())),
+            Self::Bare {
+                epoch, lane, claim, ..
+            } => crate::line::claimed_bug(epoch, lane, claim).await,
         }
     }
 
@@ -932,7 +941,6 @@ impl ClaimRequest<'_> {
             }
             _ => None,
         };
-        // Decide before a named refusal can turn into a head diagnostic.
         // An unanswered request may have acquired a claim.
         if let Some(clone) = fresh
             && (check.is_some()
@@ -1259,16 +1267,6 @@ async fn take(
         }
     };
     let (reply, tip) = acquired?;
-    if manual
-        && reply.is_none()
-        && let Some(card) = &args.card
-    {
-        match check_head(ctx, &args.lane, card).await {
-            Err(error @ Error::LaneHead { .. }) => return Err(error),
-            Err(error) => eprintln!("cm: checking the current head for {card}: {error}"),
-            Ok(()) => {}
-        }
-    }
     let mut merge_tip = None;
     if let (Some(types::ClaimReply::Claimed(claimed)), Some(dir), Some(tip)) =
         (&reply, &args.worktree, tip)
@@ -2012,21 +2010,52 @@ pub struct BugResultArgs {
     /// `resume` or `replace`; neither for a lane's bug card.
     #[arg(value_enum)]
     result: Option<Remedy>,
-    /// The commit the result was made at; in a worktree, its HEAD by default, and refused
-    /// unless origin/main holds it after a fetch, since the gate that judges it fetches it.
+    /// For replace, optional and must match the newest front child's registered commit.
+    /// Otherwise defaults to HEAD in a worktree, where origin/main must hold it.
     #[arg(long)]
     commit: Option<String>,
     #[arg(long)]
     usage: Option<String>,
 }
 
-/// A bug card's result to post, at a commit origin's main holds.
-fn remedied(
+/// A replace is reviewed in the ledger, even when the bug worker ran in another repository.
+async fn replacement(
+    epoch: &Id,
+    bug: &str,
+    supplied: Option<&str>,
+    usage: Option<types::Usage>,
+) -> Result<types::ResultBody, Error> {
+    let commit = crate::line::front_commit(epoch, bug).await?;
+    if let Some(given) = supplied
+        && given != commit.as_str()
+    {
+        return Err(Error::Input(format!(
+            "--commit {given} differs from the newest front child's registered commit {commit}"
+        )));
+    }
+    Ok(bug_report(
+        Some(types::RemedyWord::Replace),
+        commit.into(),
+        usage,
+    ))
+}
+
+async fn remedied(
     held: &Held,
     result: Option<types::RemedyWord>,
     commit: Option<String>,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
+    if result == Some(types::RemedyWord::Replace) {
+        let bug = held.claimed_bug().await?.ok_or_else(|| {
+            Error::Input(format!(
+                "no working bug card on {} holds claim {}",
+                held.lane(),
+                held.claim()
+            ))
+        })?;
+        return replacement(held.epoch(), &bug, commit.as_deref(), usage).await;
+    }
     let commit = match (held, commit) {
         (Held::Worktree { dir, .. }, commit) => {
             crate::git::published(dir, commit.as_deref().unwrap_or("HEAD"))?.to_string()
@@ -2058,7 +2087,7 @@ fn bug_report(
 pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
-    let body = remedied(&held, args.result.map(Into::into), args.commit, usage)?;
+    let body = remedied(&held, args.result.map(Into::into), args.commit, usage).await?;
     ctx.answer(&deliver(&held, Signer::Lane, Report::result(body)).await?)
 }
 
@@ -2158,12 +2187,7 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
         .any(|p| same(p, args.on.as_str()))
     {
         // The card it is written under: a bug card's subject's line is the child's too.
-        let under = match &held {
-            Held::Worktree { file, .. } => Some(file.card.clone()),
-            Held::Bare {
-                epoch, lane, claim, ..
-            } => crate::line::claimed_bug(epoch, lane, claim).await?,
-        };
+        let under = held.claimed_bug().await?;
         crate::line::check(crate::line::New {
             card: &card,
             lane: &args.on,
@@ -2212,8 +2236,8 @@ pub struct Worker {
     /// A recorded launch. Omit to record a new start.
     #[arg(long)]
     launch: Option<Id>,
-    /// Only this card, or a gate, bug or child card under it. A new manual launch
-    /// takes the lane's head when omitted.
+    /// Take this card or a gate, bug or child card under it, in or out of turn.
+    /// Omit to take the lane's head.
     #[arg(long)]
     card: Option<Id>,
     /// Lane table for manual work. Defaults to the user's cm config or lanes.toml beside it.
@@ -2249,34 +2273,6 @@ pub struct Worker {
     /// leaves its result in `.cm/result.json` following `.cm/result.schema.json`.
     #[arg(last = true)]
     command: Vec<String>,
-}
-
-/// Demand gives only ids, so we can recognize descendants only by a `~` after
-/// the entire requested id, which may itself name a bug or gate.
-fn matches_card(head: &str, requested: &str) -> bool {
-    head.split_at_checked(requested.len())
-        .is_some_and(|(id, rest)| same(id, requested) && (rest.is_empty() || rest.starts_with('~')))
-}
-
-/// Check demand before a new named launch or after a named manual claim was refused.
-/// An existing launch may already hold a claim, so leave its first request alone.
-async fn check_head(ctx: &Ctx, lane: &Id, requested: &Id) -> Result<(), Error> {
-    let epoch = ctx.epoch()?;
-    let demand = call!(with(epoch, "run")?, get_demand, epoch.as_str())?;
-    if let Some(row) = demand
-        .lanes
-        .iter()
-        .find(|row| same(&row.lane, lane.as_str()))
-        && let Some(head) = row.claimable.first()
-        && !matches_card(head, requested.as_str())
-    {
-        return Err(Error::LaneHead {
-            lane: lane.clone(),
-            requested: requested.clone(),
-            head: head.clone(),
-        });
-    }
-    Ok(())
 }
 
 struct WorkerConfig {
@@ -2343,11 +2339,7 @@ fn plan(
         return Ok((plan, None));
     }
     let needs_settings = worker.command.is_empty() || checkout.needs_origin()?;
-    let table = worker
-        .lanes
-        .clone()
-        .map_or_else(|| ctx.config()?.lanes(), Ok)
-        .and_then(|path| run::read_lanes(&path).map(|table| (path, table)));
+    let table = ctx.lane_table(worker.lanes.as_deref());
     if let Checkout::Existing(dir) = &checkout
         && !needs_settings
         && worker.lanes.is_none()
@@ -2419,11 +2411,6 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         return Err(Error::Input("merge work needs a new clone".to_owned()));
     }
     let (plan, config) = plan(ctx, &worker, launch.id(), checkout, loop_worker)?;
-    if let Launch::New(_) = launch
-        && let Some(card) = &worker.card
-    {
-        check_head(ctx, &worker.lane, card).await?;
-    }
     let dir = &plan.dir;
     let retry = if let (Launch::New(id), Some(config)) = (&launch, &config) {
         config.retry(ctx, &worker, id, dir)?
@@ -2467,6 +2454,8 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let Taken { merge_tip, .. } = taken;
     let file = ClaimFile::held(dir, launch.id())?;
     let lease_until = file.lease_until;
+    let generation = file.generation;
+    let pins = file.pins.clone();
     let kind = file.card_kind;
     let note = worker.start_note.zip(claim.card).filter(|(_, card)| {
         merge_tip.is_none() && kind == CardKind::Work && same(&file.card, card.as_str())
@@ -2492,7 +2481,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     };
     enum OnRefusal {
         Retry,
-        Ask,
+        Ask(Option<Id>),
     }
     let mut on_refusal = OnRefusal::Retry;
     loop {
@@ -2511,10 +2500,20 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             dir,
             &plan.command,
             plan.profile_dir(),
-            cancellation.as_deref(),
             &trace,
             launch,
-            harness::Ends::WithResult { lease_until },
+            harness::Ends::WithResult {
+                cancel: cancellation.as_deref(),
+                lease_until,
+                generation,
+                pins: &pins,
+                kit: plan.kit.as_ref(),
+                retry_of: match &on_refusal {
+                    OnRefusal::Retry => None,
+                    OnRefusal::Ask(previous) => previous.as_ref(),
+                },
+            },
+            || Ok(()),
         )
         .map(|mut run| {
             let usage = run.meter.as_ref().and_then(crate::spend::Meter::api);
@@ -2576,7 +2575,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
                     "cm work: provider refused and {problem}, retrying once in the same clone"
                 );
                 trace.failed(Failure::ProviderRefused);
-                on_refusal = OnRefusal::Ask;
+                on_refusal = OnRefusal::Ask(run.attempt_id);
                 continue;
             }
             outcome = refusal_ask(dir, kit, line);
@@ -2671,7 +2670,9 @@ async fn report_worker(
         Outcome::Verdict { verdict, findings } => {
             judged(held, verdict, findings, None, None, usage.clone()).map(Report::result)
         }
-        Outcome::Result(result) => remedied(held, result, None, usage.clone()).map(Report::result),
+        Outcome::Result(result) => remedied(held, result, None, usage.clone())
+            .await
+            .map(Report::result),
     };
     match report {
         Ok(report) => delivered(held, Signer::Lane, report, Error::unfinal)

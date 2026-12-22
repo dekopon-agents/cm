@@ -37,7 +37,8 @@ fn an_answer_with_one_extra_key_is_an_error_naming_it() {
     let api = StandIn::start(|_, _| {
         (
             200,
-            r#"{"version":"0.1.0","schema":1,"min_client":"0.20.0","added":true}"#.to_owned(),
+            r#"{"version":"0.1.0","schema":1,"open":[],"min_client":"0.20.0","added":true}"#
+                .to_owned(),
         )
     });
     let dir = tempfile::tempdir().unwrap();
@@ -5227,6 +5228,154 @@ fn card_view(generation: u64, submissions: u32) -> serde_json::Value {
         "lineage": "l-1"})
 }
 
+#[test]
+fn card_note_uses_the_selected_token_and_prints_the_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    for scope in ["plan", "admin", "adjudicate", "run"] {
+        token(dir.path(), "demo", scope, None);
+    }
+    token(dir.path(), "demo", "work", Some("lane-b"));
+    let reply = |repeated| {
+        json!({"opened": [], "repeated": repeated,
+        "receipt": {"kind": "card_noted", "card": "Card-1", "actor": "writer", "at": 1234567890}})
+    };
+    let api = StandIn::start(move |_, n| (200, reply(n > 0).to_string()));
+    for name in ["plan", "admin", "adjudicate", "run", "lane-b"] {
+        let mut args = vec![
+            "--epoch",
+            "demo",
+            "card",
+            "note",
+            "--card",
+            "card-1",
+            "--note",
+            "two words",
+        ];
+        if name != "plan" {
+            args.extend(["--as", name]);
+        }
+        let out = cm(&api.url, dir.path(), &args);
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{name}: {stderr}");
+        for field in ["Card-1", "writer", "1234567890"] {
+            assert!(stdout.contains(field), "{name}: {stdout}");
+        }
+        let requests = api.requests();
+        let sent = requests.last().unwrap();
+        assert_eq!(sent.method, "POST");
+        assert_eq!(sent.path, "/v1/epochs/demo/cards/card-1/notes");
+        assert_eq!(sent.json(), json!({"note": "two words"}));
+        let file = dir.path().join(format!("demo/{name}.jwt"));
+        let secret = std::fs::read_to_string(file).unwrap();
+        assert!(sent.header("authorization") == Some(format!("Bearer {}", secret.trim()).as_str()));
+        if name == "plan" {
+            args.push("--json");
+            let retry = cm(&api.url, dir.path(), &args);
+            assert!(retry.status.success(), "{:?}", text(&retry));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&retry.stdout).unwrap(),
+                reply(true)
+            );
+        }
+    }
+    assert_eq!(api.requests().len(), 6);
+}
+
+#[test]
+fn card_note_reports_the_missing_file_or_the_api_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = [
+        "--epoch", "demo", "card", "note", "--card", "card-1", "--note", "words", "--as",
+    ];
+    let write = |api: &StandIn, name| {
+        let out = cm(&api.url, dir.path(), &[&args[..], &[name]].concat());
+        assert!(!out.status.success());
+        text(&out).1
+    };
+    let api = StandIn::start(|_, _| (403, problem("wrong_scope", "read cannot write")));
+    token(dir.path(), "demo", "plan", None);
+    let missing = write(&api, "lane-b");
+    assert!(
+        missing.contains(&dir.path().join("demo/lane-b.jwt").display().to_string()),
+        "{missing}"
+    );
+    assert!(write(&api, "../plan").contains("is not an id"));
+    assert!(api.requests().is_empty());
+    token(dir.path(), "demo", "read", None);
+    let refused = write(&api, "read");
+    assert!(refused.contains("read cannot write"), "{refused}");
+    let read = std::fs::read_to_string(dir.path().join("demo/read.jwt")).unwrap();
+    assert!(
+        api.requests()[0].header("authorization")
+            == Some(format!("Bearer {}", read.trim()).as_str())
+    );
+    for (status, code, words) in [
+        (409, "epoch_closed", "demo is closed"),
+        (404, "no_such_card", "card-1 is unknown"),
+    ] {
+        let api = StandIn::start(move |_, _| (status, problem(code, words)));
+        let refused = write(&api, "plan");
+        assert!(
+            refused.contains(code) && refused.contains(words),
+            "{refused}"
+        );
+        assert_eq!(api.requests().len(), 1);
+    }
+}
+
+#[test]
+fn card_show_interleaves_notes_by_sequence_and_keeps_json_separate() {
+    let mut view = card_view(3, 0);
+    view["detail"]["notes"] =
+        json!([{"generation": 3, "note": "next step", "actor": "worker", "at": 120}]);
+    view["detail"]["card_notes"] = json!([
+        {"seq": 2, "note": "first", "actor": "planner", "at": 60},
+        {"seq": 5, "note": "last", "actor": "observer", "at": 120},
+    ]);
+    view["history"] = json!([
+        {"seq": 2, "at": 60, "actor": "planner", "verb": "card_note",
+         "event": {"verb": "card_note", "card": "card-1", "note": "first"}},
+        {"seq": 3, "at": 90, "actor": "runner", "verb": "start", "lane": "lane-a", "launch": "launch-1"},
+        {"seq": 5, "at": 120, "actor": "observer", "verb": "card_note",
+         "event": {"verb": "card_note", "card": "card-1", "note": "last"}},
+        {"seq": 4, "at": 120, "actor": "worker", "verb": "note",
+         "event": {"verb": "note", "card": "card-1", "generation": 3, "note": "next step"}},
+    ]);
+    let api = StandIn::start(move |_, _| (200, view.to_string()));
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let mut args = vec!["--epoch", "demo", "card", "show", "--card", "card-1"];
+    let out = cm(&api.url, dir.path(), &args);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        text(&out).0,
+        "card-1 on lane-a: working\n4 events in its history\n\
+        1970-01-01 00:01 UTC planner (card note): first\n\
+        1970-01-01 00:02 UTC worker (claim 3): next step\n\
+        1970-01-01 00:02 UTC observer (card note): last\n"
+    );
+    args.push("--json");
+    let out = cm(&api.url, dir.path(), &args);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let shown: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(shown["detail"]["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["detail"]["notes"][0]["note"], "next step");
+    assert_eq!(shown["detail"]["card_notes"][1]["note"], "last");
+    assert_eq!(shown["history"][2]["seq"], 5);
+}
+
+#[test]
+fn claim_note_help_points_to_card_note() {
+    let out = cm_command().args(["note", "--help"]).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("claim note for the card's next worker"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("cm card note"), "{stdout}");
+}
+
 /// The service writes `opened: []` on a write's event and leaves it out of a start's; the
 /// generated type leaves an empty list out. Both read back as given: an absent key, a `null`
 /// and `[]` are the same value (the smoke's card history, at fixer 7's first gate).
@@ -5245,6 +5394,16 @@ fn a_card_history_with_an_empty_opened_list_reads() {
     ];
     let out = cm(&api.url, dir.path(), &args);
     assert!(out.status.success(), "{:?}", text(&out));
+    let out = cm(
+        &api.url,
+        dir.path(),
+        &["--epoch", "demo", "card", "show", "--card", "card-1"],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(
+        text(&out).0,
+        "card-1 on lane-a: working\n2 events in its history\n"
+    );
 }
 
 /// Every force carries what its caller read of the card: a release and a ship the lineage,

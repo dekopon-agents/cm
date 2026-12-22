@@ -24,6 +24,94 @@ the epoch recorded with the claim when `--epoch` is omitted.
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
 `main` merges through a merge queue.
 
+## Check a draft's promises offline
+
+`cm card promises` checks a writer's JSON declaration against a local draft. It prints the
+checked declaration as JSON, preserving promise order and wording. It needs no configuration,
+token, Git checkout or model. It writes neither file and registers nothing. Preflight and
+card creation do not require a declaration.
+
+Try this pair in an empty directory. The digest includes the final newline.
+
+```sh
+printf 'Print the total in cents.\n' > draft.md
+cat > promises.json <<'EOF'
+{
+  "version": 1,
+  "card_sha256": "51dcbc30b805843d496fb042f99a832fb11377f23ee15d575d7d6f77770606c8",
+  "ambition": "Show the exact amount due.",
+  "source": "unknown",
+  "promises": [
+    {"id": "sum", "statement": "Add the items.", "verification": "2 and 3 give 5."},
+    {"id": "unit", "statement": "Report cents.", "verification": "unknown"}
+  ]
+}
+EOF
+cm card promises --file draft.md --declaration promises.json
+```
+
+Version 1 requires exactly the fields shown and at least one promise. Use nonblank strings
+and distinct ids. Write `"unknown"` for a gap in ambition, source or verification. Each
+statement must say what is promised. cm checks the structure and the lowercase SHA-256 of
+the exact draft bytes. It does not judge the claims. After an edit, review the promises
+and update the digest. On failure, cm names the problem on stderr and exits nonzero.
+
+## Moving planned cards
+
+`cm health` lists the open epochs. Run `cm card move` on `main` in the card files'
+checkout. Set `CM_CARDS_DIR` to the folder containing `<epoch>/<id>.md`. It defaults
+to `cards/` if that directory exists, otherwise the current directory.
+
+```sh
+cm --epoch rain card move --to sun --reason "finish together" --lane green=blue one two
+```
+
+Include all live work cards connected by waits in either direction. cm names missing
+cards before writing. It keeps each lane unless you map it with `--lane old=new`.
+The command needs read and plan tokens, with admin in place of plan if a selected
+card has a prior submission.
+
+cm reads the pinned files, rewrites their names and `relies_on` from live waits
+(including replacements), pushes one commit to main, then sends one move. If the
+API refuses `move_stale`, run the command again. cm reads the new pins and can
+replace its earlier output in a new commit. Local edits to the destination files
+stop the move. `cm card show` gives the other name on each side of a move.
+
+Use `--to limbo` to park the cards without writing files. `cm limbo list` shows
+arrivals in order, including entries that have since moved on. To restore parked
+cards, give the old names from that list.
+
+```sh
+cm card move --from limbo --to sun --reason "ready" cmrn:rain:card/one cmrn:rain:card/two
+```
+
+## What a card still needs
+
+`cm why <card> [--epoch <epoch>] [--lanes <file>] [--json]` follows the card's waits, including
+dependencies and preflight. Each card names its waits. Shared dependencies are
+expanded once, indented under the first card that needs them. A suffix like
+`~pre~1` continues the parent card's name. Text shows the count and first three
+claimable cards ahead in queue order. JSON keeps every name and the full IDs.
+
+The current submission includes accepted gates that have left the board, even
+after an owner continues a submission or gives a verdict. Later stages come from
+the local lane table. `--lanes` overrides the path in `config.toml`, which defaults
+to `lanes.toml` beside it. In the local plan, `+` groups parallel gates and `->`
+marks the next stage. Missing or conflicting plans leave later stages unknown.
+On merge, the original build lane determines reviews and ship.
+
+A decision's `cm moves` or a `cm card first --dry-run` preview takes priority
+over waiting. The preview requires planned work the card can pass. When waiting
+for a worker, cm tries `/health` once for the age of the last demand read.
+Even a manual `cm demand` updates that age. Only the operator can tell you
+whether the loop is stopped. JSON reports `demand` as `{"seconds_ago":300}`,
+`"never"` or `"unavailable"`, and `null` when no lookup was needed.
+
+A shipped or cancelled card needs no next action. JSON gives the same ordered
+`steps`, `local_plan` and `next`. If the reads disagree, cm reads again once.
+A second disagreement reports the card as changing and leaves `next` null.
+All requests are GETs and only the read token is needed.
+
 ## Manual work
 
 `cm work --lane <name>` starts a launch with the lane's work token and claims its head. Use a
@@ -36,9 +124,8 @@ The worktree defaults to `<worktrees>/<launch>`. For a missing folder, including
 cm claims first and selects the origin by repository as described below. Manual clones
 reject inline credentials even without the table.
 An adopting lane requires a matching direct grant on fetched `origin/main` before its work
-harness starts. Before a new named manual launch and after a named manual claim is refused
-as unclaimable, cm uses the run token to check demand. If the lane serves another card first,
-cm names both cards. To retry a recorded launch, use the command printed when cm began
+harness starts. With `cm work` or `cm claim`, `--card A` takes A or a gate, bug or child card
+under it in or out of turn. To retry a recorded launch, use the command printed when cm began
 recording the start.
 
 A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
@@ -78,6 +165,29 @@ Start the runner with
 For launchd, put the absolute path to `cm` and its arguments in `ProgramArguments`, set
 `WorkingDirectory` to the loop directory, and point both `StandardOutPath` and
 `StandardErrorPath` at the same absolute path to `loop.log`.
+
+To drive specific cards with the same lane settings, repeat `--card` (requires cm-api 0.2.11 or newer).
+
+```sh
+cm run --loop --card A --card B --every 30 --key signing.pem --lanes lanes.toml --settings settings.toml
+```
+
+The loop follows gates, bugs and children of A and B through shipment. It exits when none
+remain live or all remaining cards are blocked. It names cards that need a person, wait on
+outside work, or cannot start because of a paused lane, a detected fault, missing settings,
+the spend limit or an account's weekly ceiling. It waits for running workers, pending starts,
+lane capacity, hourly ceilings and unreadable gauges. The named run honors cancellations
+and renews tokens. It stops on renewal failure. It skips filing faults
+and stalls, adjudication, releases and daily copies. If a ship gate needs a missing merge
+queue, the named run returns the claim and skips that gate for the rest of the run.
+
+For the hold to work, the standing loop must already be running this version of cm or newer.
+Both loops must run on the same machine for the same epoch and share the same
+`XDG_STATE_HOME` (runner state defaults to `~/.local/state/cm`). The standing loop
+finishes its current pass, holds new starts and lets existing workers finish. It resumes
+on its next pass after the named run exits, even if killed. A second named run reports
+the holder and exits. Use `--reload-from` only on the standing loop. Replacing the named
+process would release its locks.
 
 Each pass rereads both configuration files and renews tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship
@@ -187,9 +297,9 @@ with a client base. Once a claim succeeds, checkout and work can overlap with
 the next claim. A worker that exits without a claim frees its card and slot on
 the next pass. For ten minutes after a start, both modes check events for a claim
 that arrived after demand and leave its card and slot to that worker. Until a
-claim arrives, the loop remembers the requested card in memory. For pending
-starts it cannot identify, including after a restart, it skips the first remaining
-cards in demand order. The one-off count still charges every start in the last hour.
+claim arrives, the loop can recover the requested card from the launch’s
+`.setup.card` file beside its log. For pending starts it cannot identify, including
+older launches without this record, it skips the first remaining cards in demand order. The one-off count still charges every start in the last hour.
 
 Use an absolute local path or a network address for each origin. Each model lane requires an
 `origin`. The optional `[repositories]` table uses case-insensitive repository names, with
@@ -287,8 +397,14 @@ failures after claiming spend no attempt (API 0.2.2). If Git leaves a
 new launch directory, the worker can keep an unanswered release in `.cm/unsent.json` for
 `cm work --resend --worktree <clone>`, even if Git failed to check out files.
 
-A review of a bug card's `replace` judges the commit holding the successor's card file, so the
-worker clones the repository the top-level `ledger` setting names instead of the card's.
+A bug card's `replace` names the commit where its most recently created child in front was
+registered with `cm child --front`, even under an earlier claim. `cm` reads that commit from
+the child's create event because the review needs the successor's card file in the ledger.
+`cm bug-result replace` needs no `--commit`. If supplied there or to `cm answer replace`,
+it must match the registered commit. A `resume` or a lane bug's result still defaults to
+the worktree's `HEAD`.
+
+For a `replace` review the worker clones the repository the top-level `ledger` setting names.
 `ledger` must name a `[repositories]` entry; without it, such a review clones the lane's
 origin. When a worker lays out a review's, ship gate's or preflight's worktree and origin
 refuses the commit as an object it does not hold (Git's `not our ref`), the worker gives the
@@ -544,6 +660,38 @@ applying the input rate and prices hits, writes and output at their own rates.
 If hits and writes together exceed input, or usage or a price is missing, the cost
 is unknown. Claude reports uncached input separately. The file keeps each harness's
 original input count. Changing prices affects future launches only.
+
+### Reconciling harness attempts
+
+Run `cm spend attempts` to list local worker, adjudication and draft-check starts
+across all epochs, including starts before a spend reset. Each invocation gets a
+fresh ID before spawn. A worker retry after a refusal points to its previous ID
+in `retry_of`. Adjudication retries share the yield's opening event when known.
+Drafts carry a check ID without a launch.
+
+- `running` means the writer still holds the start open for completion.
+- `interrupted` means the writer is gone and there is no receipt. The child may
+  or may not have started.
+- `held` means draft authorization expired during setup and the judge never ran.
+- `spawn_failed` means CM could not start the child.
+- `terminal` records how supervision ended, including exit, signal, cancellation
+  or cutoff. It does not imply the server received a report.
+
+`cm spend attempts --json` returns one row per start with the available identities,
+generation, pins and SHA-256 of the exact stdin packet. Compare `requested` with
+`evidence.model` and `evidence.effort`. For Codex, CM checks the reported thread's
+journal under `$CODEX_HOME/sessions` (default `~/.codex/sessions`) for the named
+turn or the only unambiguous turn. Unknown or conflicting fields stay null.
+CM ignores cumulative journal counters. If the journal shows an earlier turn
+or the turn is ambiguous, CM also leaves the terminal token total unresolved.
+Claude's `usage.reasoning_output_tokens` is the reported aggregate thinking count.
+The separate `model_usage` map breaks down contributions.
+Count `usage` and `total_cost_usd` once per attempt, without adding the breakdown.
+
+The private files in `$XDG_STATE_HOME/cm/attempts/` keep metadata only. CM keeps
+the first receipt and warns on conflicting repeats. Capture errors produce a
+diagnostic and can leave gaps. These records do not affect spend limits or API
+reports.
 
 ### Watch for operator actions
 
@@ -830,6 +978,70 @@ stalls (default 2), the loop escalates the yield itself, with a why naming the s
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
 `[run] ceiling` per hour, counting every start under `logs`, and a session's account is held
 by the weekly gauge and the spend limit like a lane's.
+
+## Reviewing rewrites
+
+`cm clobber list --epoch demo` shows each candidate and its current verdict. Add
+`--unjudged` for just the candidates awaiting a verdict, or `--json` to see the full
+records. Both list and packet use the read token.
+
+Set `CM_CARDS_DIR` to the cards folder in a local checkout, or pass `--cards <folder>`.
+It contains `<epoch>/<card>.md`. Run in the candidate repository with a matching origin,
+or give its checkout explicitly. Both checkouts must have the relevant Git history.
+
+```sh
+cm clobber packet --epoch demo --id 7 --checkout owner/project=/path/to/project
+```
+
+The packet includes the card files at their registered commits, checked against their
+hashes. It shows where the rewritten lines came from and where they were just before
+the later change, the corresponding diff hunks, the later commit message and the PR
+body (read with `gh` when a PR is recorded). Its last line gives the SHA-256 of all
+preceding bytes. With `--json` the fields are `packet` and `hash`.
+
+For a verdict, use the hash and candidate in a TOML file such as this one, replacing
+the example references with the commits and lines you checked.
+
+```toml
+verdict = "clobber"
+code = "superseded"
+packet = "<64 hex digits>"
+rule = "The replacement handles a different input format."
+confidence = "medium"
+falsifier = "A caller still uses the old format."
+
+[candidate]
+epoch = "demo"
+id = 7
+
+[[evidence]]
+kind = "path"
+ref = "owner/project:src/input.rs:2-8@abc1234"
+says = "The parser for the old format was removed."
+
+[[alternatives]]
+verdict = "not-clobber"
+kind = "refactor"
+why_not = "The new parser rejects the old format."
+```
+
+Use `alternatives = []` before the first table if there were none. Set `CM_MODEL`
+and `CM_SKILL_REVISION` or supply `--model` and `--skill-revision`. Mint the epoch's
+label token with `cm token mint` using `--scope label`. Judge also needs the read
+token to rebuild the packet. Give the same checkout options as for packet, plus
+any other checkouts cited in the why.
+
+```sh
+cm clobber judge --epoch demo --id 7 --why why.toml --checkout owner/project=/path/to/project
+cm clobber correct --epoch demo --id 7 --verdict not-clobber --kind rollback --reason "We reverted to restore service."
+```
+
+Judge resolves evidence as for `cm decide` before contacting the API. It sends the
+original TOML once if the packet still matches. The API checks the full why and
+accepts only one verdict. An admin correction appends the owner's reason verbatim.
+For either command, `clobber` takes a code (`wrong-problem`, `wrong-shape`,
+`over-built`, `taste`, `superseded`) and `not-clobber` takes a kind (`follow-on`,
+`own-fix`, `refactor`, `mechanical`, `rollback`).
 
 ## cm-ci in a workflow
 

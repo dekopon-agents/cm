@@ -421,7 +421,10 @@ enum State {
         reading: Result<Reading, Box<Unread>>,
         announced: bool,
     },
-    Held(String),
+    Held {
+        detail: String,
+        read: bool,
+    },
 }
 
 impl<'o> Gate<'o> {
@@ -515,9 +518,16 @@ impl<'o> Gate<'o> {
             .map_or(Standing::Absent, |owner| owner.standing(account, now))
     }
 
+    pub(super) fn ceiling_hold(&self) -> Option<&str> {
+        match &self.state {
+            State::Held { detail, read: true } => Some(detail),
+            _ => None,
+        }
+    }
+
     pub(super) fn hold(&self) -> Option<&str> {
         match &self.state {
-            State::Held(detail) => Some(detail),
+            State::Held { detail, .. } => Some(detail),
             _ => None,
         }
     }
@@ -531,7 +541,7 @@ impl<'o> Gate<'o> {
         let reading = match &self.state {
             State::BelowCeiling => return Permission::Start,
             State::AtCeiling { reading, .. } => reading,
-            State::Held(_) => return Permission::Hold,
+            State::Held { .. } => return Permission::Hold,
         };
         let usage = match reading {
             Ok(value) => match &value.reset {
@@ -558,7 +568,10 @@ impl<'o> Gate<'o> {
             None => String::new(),
         };
         let ceiling = account.ceiling();
-        self.state = State::Held(format!("{usage}, ceiling {ceiling}%{refusal}"));
+        self.state = State::Held {
+            detail: format!("{usage}, ceiling {ceiling}%{refusal}"),
+            read: reading.is_ok(),
+        };
         Permission::Hold
     }
 
