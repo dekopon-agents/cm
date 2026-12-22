@@ -6,7 +6,6 @@
 //! the runs pass, and stays open after a revert for the builder's next submission.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -332,11 +331,11 @@ impl Pass<'_> {
     /// red, or `wait` minutes run out; the forge's patience ends with them. A workflow with no
     /// run after the grace minutes passed.
     async fn runs(&mut self, landed: &Oid, workflows: &[String], wait: u32) -> Result<Runs, Halt> {
-        let start = Instant::now();
+        let start = self.now();
         self.deadline = start + self.minute.saturating_mul(wait);
         let grace = self.minute.saturating_mul(GRACE);
         loop {
-            let last = Instant::now() >= self.deadline;
+            let last = self.now() >= self.deadline;
             let listed = self.patient(|f| f.runs(landed)).await?;
             let mut passed = Vec::new();
             let mut pending = Vec::new();
@@ -345,7 +344,7 @@ impl Pass<'_> {
                     .filter(|run| run.workflow_name == *name)
                     .max_by_key(|run| run.database_id);
                 let Some(run) = newest else {
-                    if start.elapsed() >= grace {
+                    if self.now().duration_since(start) >= grace {
                         passed.push(format!(
                             "{name}: no run after {GRACE} minutes, counted as passed"
                         ));

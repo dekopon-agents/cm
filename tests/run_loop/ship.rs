@@ -76,6 +76,12 @@ fn ships_two_repositories_together_without_a_fixed_checkout() {
     ship_repositories(&["one", "two"], 2);
 }
 
+#[test]
+fn a_pass_with_a_free_slot_does_not_claim_a_queued_ship_again() {
+    // The local worker limit alone would hide a duplicate with only two slots.
+    ship_repositories(&["one", "two"], 3);
+}
+
 pub(super) fn queue(home: &Path, name: &str, head: &str, merge: &str) {
     let mut pull = json!({"id":name, "state":"OPEN", "mergeable":"MERGEABLE",
             "baseRefName":"main", "headRefOid":head, "isMergeQueueEnabled":true,
@@ -114,6 +120,12 @@ case "$*" in
 esac
 "#;
 
+#[derive(PartialEq)]
+enum ShipState {
+    Held,
+    Done,
+}
+
 fn ship_repositories(cards: &'static [&str], capacity: u32) {
     let rig = Rig::new();
     configure(&rig, 6);
@@ -149,31 +161,37 @@ fn ship_repositories(cards: &'static [&str], capacity: u32) {
     tool(&rig.path("bin"), "gh", QUEUE);
     let state = rig.basic(Vec::new());
     let expected = commits.clone();
-    let done = RefCell::new(BTreeSet::new());
-    let api = StandIn::start(move |req, _| {
+    let ships = RefCell::new(BTreeMap::new());
+    let (sent, demand) = mpsc::channel();
+    let api = StandIn::start(move |req, n| {
         let path = req.path.as_str();
+        let mut ships = ships.borrow_mut();
+        let held = ships.values().filter(|s| **s == ShipState::Held).count() as u32;
         if path == DEMAND {
-            // A setup release leaves the first card at the front of every pass.
+            // A release restores the card at its original position.
             let offered: Vec<_> = cards
                 .iter()
                 .copied()
-                .filter(|card| !done.borrow().contains(*card))
+                .filter(|card| !ships.contains_key(*card))
                 .collect();
-            return (
-                200,
-                json!({"lanes":[lane("ship", &offered, capacity, 0)]}).to_string(),
-            );
+            let row = lane("ship", &offered, capacity - held, 0);
+            sent.send((n, row.clone())).unwrap();
+            return (200, json!({"lanes":[row]}).to_string());
         }
         if path.ends_with(CLAIM) {
             let body = req.json();
             let card = body["card"].as_str().unwrap();
+            if held == capacity || ships.contains_key(card) || !cards.contains(&card) {
+                return (409, problem("nothing_claimable", "ship unavailable"));
+            }
+            ships.insert(card.to_owned(), ShipState::Held);
             let head = commits.get(card).map_or(&state.base, |(head, _)| head);
             return ship_claim(card, card, &format!("o/{card}"), head);
         }
         if path.contains("/cards/") {
             return gate(path.rsplit('/').next().unwrap());
         }
-        if path.ends_with("/notes") || path.ends_with("/result") {
+        if path.ends_with("/notes") || path.ends_with("/result") || path.ends_with("/release") {
             let card = path
                 .split('/')
                 .nth(5)
@@ -182,8 +200,11 @@ fn ship_repositories(cards: &'static [&str], capacity: u32) {
                 .unwrap();
             let receipt = if path.ends_with("/notes") {
                 json!({"kind":"noted","card":card})
+            } else if path.ends_with("/release") {
+                ships.remove(card);
+                json!({"kind":"released","card":card})
             } else {
-                done.borrow_mut().insert(card.to_owned());
+                ships.insert(card.to_owned(), ShipState::Done);
                 json!({"kind":"judged","card":card,"verdict":"accept"})
             };
             return (
@@ -204,20 +225,40 @@ fn ship_repositories(cards: &'static [&str], capacity: u32) {
             release["reason"].as_str().unwrap().contains("o/missing"),
             "{release}"
         );
+        let released = api
+            .requests()
+            .iter()
+            .position(|r| r.path.ends_with("/release"))
+            .unwrap();
+        let (_, row) = until(|| demand.try_iter().find(|(n, _)| *n > released));
+        assert_eq!(row, lane("ship", cards, capacity, 0));
     } else {
         calls(&api, "/health", 1);
         assert_eq!(requests(&api, START).len(), 2);
         until(|| rig.path("home/one-enqueued").exists().then_some(()));
         until(|| rig.path("home/two-enqueued").exists().then_some(()));
-        calls(&api, "/health", requests(&api, "/health").len() + 1);
-        assert_eq!(requests(&api, START).len(), 2);
+        // Wait for a fresh demand read and the health check that ends that pass.
+        let pass = requests(&api, DEMAND).len() + 1;
+        calls(&api, DEMAND, pass);
+        calls(&api, "/health", pass);
+        let starts = requests(&api, START).len();
+        let claims = requests(&api, CLAIM).len();
         fs::write(rig.path("home/go"), "").unwrap();
+        assert_eq!(claims, 2);
+        assert_eq!(starts, 2);
+        assert_eq!(
+            demand.try_iter().nth(pass - 1).unwrap().1,
+            lane("ship", &[], capacity - 2, 0)
+        );
     }
-    until(|| {
-        (requests(&api, "/result").len() == expected.len()
-            || requests(&api, "/release").len() > releases)
-            .then_some(())
-    });
+    // Each repository can need its own clone and queue wait.
+    for count in 1..=expected.len() {
+        until(|| {
+            (requests(&api, "/result").len() >= count
+                || requests(&api, "/release").len() > releases)
+                .then_some(())
+        });
+    }
     let stderr = text(&runner.stop()).1;
     let mut claims: Vec<_> = requests(&api, CLAIM)
         .iter()
@@ -228,6 +269,7 @@ fn ship_repositories(cards: &'static [&str], capacity: u32) {
     }
     assert_eq!(claims, cards, "{stderr}");
     assert_eq!(requests(&api, "/release").len(), releases);
+    assert_eq!(requests(&api, "/result").len(), expected.len());
     for (name, (head, merge)) in expected {
         let git_dir = fs::read_to_string(rig.path(&format!("home/{name}-git-dir"))).unwrap();
         assert!(!Path::new(git_dir.trim()).exists(), "{git_dir}");
