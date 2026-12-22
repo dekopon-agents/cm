@@ -212,6 +212,20 @@ fn trigger_cutoff(path: &Path) -> u64 {
 
 #[test]
 fn watcher_death_still_cleans_up_at_exit_and_cutoff() {
+    // A surviving descendant could keep a pipe open past the test's bound.
+    // Include diagnostics even if cm fails before the worker starts.
+    struct Stderr(PathBuf);
+    impl Drop for Stderr {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                match std::fs::read(&self.0) {
+                    Ok(bytes) => eprintln!("cm stderr: {}", String::from_utf8_lossy(&bytes)),
+                    Err(error) => eprintln!("reading cm stderr: {error}"),
+                }
+            }
+        }
+    }
+
     std::thread::scope(|scope| {
         for cut in [
             false,
@@ -228,12 +242,13 @@ echo $$ > .cm/harness-pid
 while [ ! -e .cm/exit ] && kill -0 "$!" 2>/dev/null; do sleep 0.03; done
 "#;
                 let trigger = dir.path().join("cutoff");
+                let stderr = Stderr(dir.path().join("stderr"));
                 let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
                 let mut cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
                     .env("CM_TEST_LEASE_CUTOFF", &trigger)
                     .args(["sh", "-c", script])
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stderr(std::fs::File::create(&stderr.0).unwrap())
                     .spawn()
                     .unwrap();
                 let group = running_group(&mut cm, &work);
