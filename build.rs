@@ -158,18 +158,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     routes.push_str("_ => \"unknown\", } }\n");
     let mut settings = progenitor::GenerationSettings::default();
     settings.with_interface(progenitor::InterfaceStyle::Positional);
-    settings.with_patch(
-        "RecipeKind",
-        progenitor::TypePatch::default().with_derive("clap::ValueEnum"),
-    );
-    settings.with_patch(
-        "MoveWord",
-        progenitor::TypePatch::default().with_derive("clap::ValueEnum"),
-    );
-    settings.with_patch(
-        "VerdictWord",
-        progenitor::TypePatch::default().with_derive("clap::ValueEnum"),
-    );
+    for name in ["RecipeKind", "MoveWord", "VerdictWord", "MaturityWord"] {
+        settings.with_patch(
+            name,
+            progenitor::TypePatch::default().with_derive("clap::ValueEnum"),
+        );
+    }
     let generator = progenitor::Generator::build(&settings, &spec)?;
     let code = prettyplease::unparse(&syn::parse2(generator.generate_sdk().into_stream())?);
     std::fs::write(out.join("api.rs"), code)?;

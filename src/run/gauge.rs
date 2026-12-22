@@ -65,6 +65,13 @@ pub(super) struct Reserve {
     pub(super) weekly: Option<f64>,
 }
 
+impl Reserve {
+    pub(super) fn weekly_ceiling(self, account: Account<'_>) -> f64 {
+        self.weekly
+            .map_or_else(|| account.weekly_ceiling(), |r| 100.0 - r)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Window {
     FiveHour,
@@ -172,7 +179,7 @@ pub(super) struct Override {
 }
 
 impl Override {
-    fn standing(&self, ceiling: f64, now: OffsetDateTime) -> Standing<'_> {
+    pub(super) fn standing(&self, ceiling: f64, now: OffsetDateTime) -> Standing<'_> {
         if self.until.reached(now) {
             Standing::Ended(self)
         } else if self.used < ceiling {
@@ -551,9 +558,7 @@ impl<'o> Gate<'o> {
         reserve: Reserve,
         gauge_override: Option<&'o Override>,
     ) -> Self {
-        let weekly_ceiling = reserve
-            .weekly
-            .map_or_else(|| account.weekly_ceiling(), |r| 100.0 - r);
+        let weekly_ceiling = reserve.weekly_ceiling(account);
         let five_hour_ceiling = 100.0 - reserve.five_hour;
         let weekly = reading.as_ref().ok().and_then(|r| r.weekly.as_ref());
         let five_hour = reading.as_ref().ok().and_then(|r| r.five_hour.as_ref());

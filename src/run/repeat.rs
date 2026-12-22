@@ -99,7 +99,8 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let every = Duration::from_secs(every);
     let mut setups = SetupLanes::default();
     let mut history = History::open(epoch)?;
-    let mut notices = Notices::default();
+    let status = super::Status::path(settings);
+    let mut notices = Notices::new(epoch, &status)?;
     let mut idle = Idle::default();
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
@@ -191,6 +192,10 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             key,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
+        notices.publish(&status, |name| {
+            let accounts = &config.as_ref().ok()?.accounts;
+            Some((accounts.gauge_override.get(name)?, accounts.reserve(name)))
+        })?;
         if matches!(scope, Scope::Finished) {
             break;
         }

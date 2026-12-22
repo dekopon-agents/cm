@@ -1,7 +1,7 @@
-//! The plan, run, read and admin commands: each one call, or for `epoch apply` three
-//! steps, on the generated client.
+//! The plan, run, read and admin commands on the generated client.
 
 mod first;
+pub mod ideas;
 mod moves;
 mod neighbours;
 mod why;
@@ -131,12 +131,6 @@ pub async fn close(ctx: &Ctx) -> Result<(), Error> {
 pub async fn prune(ctx: &Ctx) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     ctx.answer(&call!(with(epoch, "admin")?, prune_epoch, epoch.as_str())?)
-}
-
-pub async fn register_idea(ctx: &Ctx, idea: Id, file: &Path, at: &str) -> Result<(), Error> {
-    let body = git::registered(file, at)?;
-    let plan = with(ctx.epoch()?, "plan")?;
-    ctx.answer(&call!(plan, register_idea, idea.as_str(), &body)?)
 }
 
 /// A card's registration: first the live cards of its repository beside it, and a stop

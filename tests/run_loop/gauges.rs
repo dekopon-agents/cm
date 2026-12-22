@@ -227,6 +227,10 @@ fn an_override_ending_during_a_stretch_is_said_once_and_holds_the_next_pass() {
         api.answer(req)
     });
     let runner = rig.run(&api, "1");
+    calls(&api, DEMAND, 2);
+    assert_eq!(rig.status()["unread"], json!([]));
+    calls(&api, DEMAND, 4);
+    assert_eq!(rig.status()["unread"], json!(["claude:example"]));
     calls(&api, "/health", 5);
     calls(&api, "/asks", 2);
     let log = text(&runner.stop()).1;
@@ -268,6 +272,7 @@ fn an_override_ending_during_client_setup_holds_the_first_start() {
 
     calls(&api, "/health", 1);
     let log = text(&runner.stop()).1;
+    assert_eq!(rig.status()["unread"], json!(["claude:example"]));
     assert!(start_lanes(&api).is_empty(), "{log}");
     let notes = owner_notes(&log);
     assert_eq!(notes.len(), 1, "{log}");
@@ -1291,6 +1296,10 @@ fn unread_survives_idle_passes_and_recovers_even_at_the_ceiling() {
         api.answer(req)
     });
     let runner = rig.run(&api, "1");
+    calls(&api, DEMAND, 3);
+    assert_eq!(rig.status()["unread"], json!(["codex"]));
+    calls(&api, DEMAND, 5);
+    assert_eq!(rig.status()["unread"], json!([]));
     calls(&api, "/health", 6);
     let log = text(&runner.stop()).1;
     assert!(start_lanes(&api).is_empty());

@@ -24,6 +24,20 @@ the epoch recorded with the claim when `--epoch` is omitted.
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
 `main` merges through a merge queue.
 
+## Ideas
+
+`cm idea register --at <commit> <file>...` reads the files at a commit on `origin/main` with
+each idea's `id` from the TOML header between `+++` lines. It checks for cycles before sending
+anything, then uses the plan token to register each idea after its `depends_on` and `into`
+targets in the batch. If the API refuses a file, cm stops and names the ideas already registered.
+For one file, `--file <file>` still works. An explicit `--idea <id>` must match the header.
+
+With the read token, `cm idea list` shows each idea's maturity, title and live card count across
+epochs. Use `--maturity build --without-live-card` to find build ideas with no planned, working
+or submitted card. `--json` keeps the API response shape. `cm idea show <id>` includes every
+revision and card. `cm idea standing` prints a Markdown page with links relative to the idea
+files. It names ideas without a checked header on stderr and omits them from the page.
+
 ## Check a draft's promises offline
 
 `cm card promises` checks a writer's JSON declaration against a local draft. It prints the
@@ -410,8 +424,15 @@ The loop logs one owner note when an override starts standing in and one when it
 
 With `[repositories]`, a model worker claims without a base commit, then clones the origin
 mapped to the claim's target repository. It uses the lane's origin if the repository is
-unmapped or the claim has no target. If a preflight is claimed before cloning and has no
-target base, its verdict names the selected origin's main tip. If the API refuses the claim
+unmapped or the claim has no target.
+
+Loop preflights with `ledger` set first read the subject's pinned card file in the ledger.
+If `repo` maps to a different origin from the lane's, the worker clones that origin and
+sends its current `main` tip with the first claim. If the file cannot be read or verified,
+the worker logs why and follows the usual claim order. If a preflight is claimed before
+cloning and has no target base, its verdict names the selected origin's main tip.
+
+If the API refuses a claim
 with `no_base`, the worker retries under the same launch with the main tip of the lane's
 origin. If the reply maps the card to a different origin, the worker records the repository
 name and releases the claim before starting the harness. The next loop start for that card
@@ -716,6 +737,41 @@ The private files in `$XDG_STATE_HOME/cm/attempts/` keep metadata only. CM keeps
 the first receipt and warns on conflicting repeats. Capture errors produce a
 diagnostic and can leave gaps. These records do not affect spend limits or API
 reports.
+
+### Watch for operator actions
+
+`cm watch` polls immediately and every 60 seconds. It prints one line and exits
+successfully on the first new condition. Use `--json` for one object with `epoch`,
+`kind` and the details of that condition.
+
+```sh
+cm watch --loop first/settings.toml --loop second/settings.toml --log actions.log
+```
+
+Repeat `--epoch <name>` to select epochs. Omit it to watch every epoch with a
+read token, regardless of the configured default. Give each local loop its own
+settings file and pass it with `--loop`. Each pass of `cm run --loop` replaces
+`<settings>.status.json` beside that file. Wait for the first pass before watching.
+Without `--loop`, the watch has no local holds, runner ages or running sessions to consult.
+
+- A listed yield wakes only when its age exceeds `--yield-grace` (1800 seconds)
+  and no watched loop is adjudicating that opening of the yield. This includes
+  round caps on `owner`.
+- Other planned cards on `owner`, including escalations, wake immediately.
+  Work filed by `triage` or `plan` goes to the log once instead.
+- A loop wakes when its last successful demand read is older than `--stale`
+  (900 seconds). Until the first success, time runs from the loop's first pass.
+  Each loop also reports its spend limit and each account held after two failed
+  gauge reads. A live override below the ceiling clears that hold. The watch
+  uses these reports without checking gauges itself.
+- Five consecutive failed API calls across epochs wake with the last error.
+  The watch reports that outage once. It can report another after a successful
+  poll of any epoch involved in those five failures.
+
+`--log` appends ships and a heartbeat every `--heartbeat` seconds (10800 by
+default). Neither ends the watch. Run the command again after a wake. It keeps
+the conditions already reported and the ship cursor beside the token folder
+in `<token-folder>.watch.json`. A condition can wake again once it clears.
 
 ### Every epoch on one page
 

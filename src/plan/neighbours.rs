@@ -123,7 +123,7 @@ impl fmt::Display for Unread {
     }
 }
 
-/// Why a card file's header could not be read.
+/// Why a file's header could not be read.
 #[derive(Debug)]
 pub enum Unheaded {
     /// The file does not open with a `+++` line.
@@ -187,6 +187,11 @@ pub(crate) struct Header {
     adopt: Option<serde::de::IgnoredAny>,
 }
 
+/// The opening TOML header shared by cards and ideas.
+pub(super) fn read_header<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Unheaded> {
+    toml::from_str(&text[header_range(text)?]).map_err(Unheaded::Toml)
+}
+
 /// Byte range of the TOML, so a move can leave the delimiters and body untouched.
 pub(super) fn header_range(text: &str) -> Result<std::ops::Range<usize>, Unheaded> {
     let mut lines = text.split_inclusive('\n');
@@ -206,7 +211,7 @@ pub(super) fn header_range(text: &str) -> Result<std::ops::Range<usize>, Unheade
 
 impl Header {
     pub(crate) fn read(text: &str) -> Result<Self, Unheaded> {
-        toml::from_str(&text[header_range(text)?]).map_err(Unheaded::Toml)
+        read_header(text)
     }
 
     fn never(&self) -> bool {
