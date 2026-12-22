@@ -298,12 +298,14 @@ fn nested_checkouts_survive_both_steps_and_links_are_not_followed() {
     symlink(&nested, tree.join("cache/link")).unwrap();
     let broken = claim_clone(&rig, &mut service, "build", "broken");
     fs::write(broken.join("cache/.git"), "gitdir: missing").unwrap();
+    fs::write(broken.join("other.md"), "scratch").unwrap();
     let api = serve(service);
     let stderr = pass(&rig, &api, 1);
     assert!(nested.join("cache/output").is_file(), "{stderr}");
     assert_eq!(fs::read_to_string(linked.join("draft")).unwrap(), "edit");
     assert!(!tree.join("cache").exists());
     assert!(broken.join("cache/output").is_file());
+    assert!(!broken.join("other.md").exists());
     assert!(stderr.contains("keeping trees/build/broken:"), "{stderr}");
 }
 
@@ -411,5 +413,256 @@ fn adjudicator_clones_wait_for_the_log_then_the_card() {
                 .join("one/cache/output")
                 .exists()
         );
+    }
+}
+
+// Run each preservation case against both kinds of clone.
+fn finished_pair(rig: &Rig, service: &mut Api) -> [PathBuf; 2] {
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&format!(
+        "{settings}\n[adjudicate]\nlogs = 'logs/judge'\nsessions = 'sessions'\n"
+    ));
+    create(&rig.path("logs/judge"));
+    fs::write(rig.path("logs/judge/session.log"), "log").unwrap();
+    let record = json!({"epoch":"demo", "card":"done", "opened":1, "at":rig.now});
+    fs::write(
+        rig.path("logs/judge/session.yield.json"),
+        record.to_string(),
+    )
+    .unwrap();
+    let session = rig.path("sessions/session/repo");
+    clone_at(rig, &session);
+    [claim_clone(rig, service, "build", "done"), session]
+}
+
+#[test]
+fn outer_ignore_rules_cannot_clean_inside_a_tracked_nested_checkout() {
+    let rig = scene();
+    commit(
+        &rig.path("work"),
+        &[("examples/sample", "outer"), ("demo[1]/sample", "outer")],
+        "Track files inside the future checkouts",
+    );
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    let names = ["examples", "demo[1]", "target/deep/inner", "samples/inner"];
+    for tree in &trees {
+        create(&tree.join("target/deep/inner"));
+        fs::write(tree.join("target/deep/inner/sample"), "tracked").unwrap();
+        sh(tree, &["add", "-f", "target/deep/inner/sample"]);
+        fs::write(tree.join("target/deep/log"), "scratch").unwrap();
+        create(&tree.join("samples/inner"));
+        fs::write(tree.join("samples/draft"), "work").unwrap();
+        fs::write(
+            tree.join(".git/info/exclude"),
+            "samples/*\n!samples/draft\n",
+        )
+        .unwrap();
+        for name in names {
+            let nested = tree.join(name);
+            sh(&nested, &["init", "-q"]);
+            fs::write(nested.join("notes.md"), "original").unwrap();
+            sh(&nested, &["add", "-f", "notes.md"]);
+            fs::write(nested.join("notes.md"), "local edit").unwrap();
+            create(&nested.join("cache"));
+            fs::write(nested.join("cache/file"), "local").unwrap();
+        }
+        create(&tree.join("demo1"));
+        fs::write(tree.join("demo1/notes.md"), "scratch").unwrap();
+    }
+    let stderr = pass(&rig, &serve(service), 1);
+    for tree in trees {
+        for name in names {
+            let nested = tree.join(name);
+            assert_eq!(
+                fs::read_to_string(nested.join("notes.md")).ok().as_deref(),
+                Some("local edit"),
+                "{stderr}"
+            );
+            assert!(nested.join("cache/file").exists());
+        }
+        assert!(!tree.join("demo1/notes.md").exists());
+        assert!(!tree.join("target/deep/log").exists());
+        assert!(tree.join("samples/draft").exists());
+        assert!(!tree.join("cache").exists());
+    }
+}
+
+fn with_submodule() -> Rig {
+    let rig = scene();
+    let work = rig.path("work");
+    sh(
+        &work,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &rig.path("origin.git").to_string_lossy(),
+            "vendor",
+        ],
+    );
+    commit(&work, &[], "Add a submodule");
+    rig
+}
+
+#[test]
+fn files_in_uninitialized_submodules_keep_the_clone() {
+    let rig = with_submodule();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    let empty = claim_clone(&rig, &mut service, "build", "empty");
+    for tree in &trees {
+        fs::write(tree.join("vendor/draft.rs"), "draft").unwrap();
+    }
+    let stderr = pass(&rig, &serve(service), 1);
+    assert!(!empty.join(".git").exists(), "{stderr}");
+    for tree in trees {
+        assert!(tree.join("vendor/draft.rs").exists(), "{stderr}");
+        assert!(tree.join(".git").exists());
+        assert!(!tree.join("cache").exists());
+    }
+}
+
+#[test]
+fn deinitialized_module_repositories_keep_the_clone() {
+    let rig = with_submodule();
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    for tree in &trees {
+        let update = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ];
+        sh(tree, &update);
+        let module = tree.join("vendor");
+        sh(&module, &["checkout", "-qb", "saved"]);
+        sh(
+            &module,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-qm",
+                "unpublished",
+                "--allow-empty",
+            ],
+        );
+        sh(tree, &update);
+        sh(tree, &["submodule", "deinit", "-q", "vendor"]);
+    }
+    let stderr = pass(&rig, &serve(service), 1);
+    for tree in trees {
+        assert!(tree.join(".git/modules/vendor").is_dir(), "{stderr}");
+        assert_eq!(
+            sh(
+                &tree,
+                &[
+                    "--git-dir=.git/modules/vendor",
+                    "log",
+                    "-1",
+                    "--format=%s",
+                    "saved"
+                ]
+            ),
+            "unpublished"
+        );
+        assert!(!tree.join("cache").exists());
+    }
+}
+
+#[test]
+fn a_pull_request_head_proves_publication_after_squash_and_branch_deletion() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let tree = claim_clone(&rig, &mut service, "build", "done");
+    sh(&tree, &["checkout", "-qb", "topic"]);
+    fs::write(tree.join("source"), "published").unwrap();
+    sh(&tree, &["commit", "-qam", "topic"]);
+    sh(
+        &tree,
+        &["push", "-q", "origin", "topic", "HEAD:refs/pull/1/head"],
+    );
+    let work = rig.path("work");
+    sh(&work, &["fetch", "-q", "origin"]);
+    sh(&work, &["merge", "--squash", "origin/topic"]);
+    commit(&work, &[], "Squash topic");
+    sh(&work, &["push", "-q", "origin", "--delete", "topic"]);
+    // The advertised pull request already proves publication, even if
+    // downloading the newer main would fail.
+    let api = serve(service);
+    let command = rig.git_wrapper(&api, r#"case " $* " in *" fetch "*) exit 1 ;; esac"#);
+    let runner = rig.run_with(command, "60");
+    calls(&api, "/health", 1);
+    let stderr = text(&runner.stop()).1;
+    assert!(!tree.join(".git").exists(), "{stderr}");
+    assert!(tree.join(".cm/claim.json").is_file());
+}
+
+#[test]
+fn deleted_unrelated_branches_and_tracking_reflogs_are_not_local_work() {
+    let rig = scene();
+    let work = rig.path("work");
+    sh(&work, &["checkout", "-qb", "other"]);
+    sh(&work, &["commit", "--allow-empty", "-qm", "elsewhere"]);
+    sh(&work, &["push", "-q", "origin", "other"]);
+    let mut service = rig.basic(vec![]);
+    let trees = finished_pair(&rig, &mut service);
+    sh(&work, &["commit", "--allow-empty", "-qm", "also elsewhere"]);
+    sh(&work, &["push", "-q", "origin", "other"]);
+    for tree in &trees {
+        sh(tree, &["fetch", "-q", "origin"]);
+        sh(tree, &["update-ref", "refs/remotes/origin/other", "HEAD"]);
+    }
+    let stale = claim_clone(&rig, &mut service, "build", "stale-branch");
+    sh(&work, &["push", "-q", "origin", "--delete", "other"]);
+    let stderr = pass(&rig, &serve(service), 1);
+    for tree in trees.into_iter().chain([stale]) {
+        assert!(!tree.join(".git").exists(), "{stderr}");
+    }
+}
+
+#[test]
+fn local_reflogs_tags_and_stashes_still_count_as_work() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let mut trees = Vec::new();
+    for name in ["head-log", "branch-log", "tag", "stash"] {
+        let tree = claim_clone(&rig, &mut service, "build", name);
+        match name {
+            "stash" => {
+                fs::write(tree.join("source"), "pending").unwrap();
+                sh(&tree, &["stash", "push", "-q"]);
+            }
+            "head-log" => {
+                sh(&tree, &["checkout", "--detach", "-q"]);
+                sh(
+                    &tree,
+                    &["commit", "--allow-empty", "-qm", "only in HEAD log"],
+                );
+                sh(&tree, &["checkout", "-q", "main"]);
+            }
+            _ => {
+                let id = sh(&tree, &["commit-tree", "HEAD^{tree}", "-m", "saved"]);
+                if name == "tag" {
+                    sh(&tree, &["tag", "saved", &id]);
+                } else {
+                    sh(&tree, &["branch", "side", &id]);
+                    sh(&tree, &["branch", "-f", "side", "HEAD"]);
+                }
+            }
+        }
+        trees.push(tree);
+    }
+    let stderr = pass(&rig, &serve(service), 1);
+    for tree in trees {
+        assert!(tree.join(".git").is_dir(), "{stderr}");
+        assert!(!tree.join("cache").exists());
     }
 }

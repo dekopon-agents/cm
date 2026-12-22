@@ -158,13 +158,11 @@ impl Sweep<'_> {
         }
         if !self.clean.contains_key(dir) {
             git::top(dir)?;
-            // One -f protects checkouts Git recognizes. A broken .git file
-            // would not get that protection, so check before cleaning too.
-            nested(dir)?;
+            let protected = nested(dir)?;
             if self.interrupt.wait(Duration::ZERO).await || !owned()? {
                 return Ok(());
             }
-            git::git(dir, &["clean", "-dfqX", "-e", "!/.cm/", "-e", "!/.cm/*"])?;
+            git::clean_ignored(dir, &protected)?;
             self.clean.insert(dir.to_owned(), Stage::WaitingForCard);
         }
         let finished = match self.finished.entry(card.to_ascii_lowercase()) {
@@ -195,7 +193,7 @@ impl Sweep<'_> {
         if self.interrupt.wait(Duration::ZERO).await || !owned()? {
             return Ok(());
         }
-        if nested(dir)? || metadata(&dir.join(".git/worktrees"))?.is_some() {
+        if !nested(dir)?.is_empty() || metadata(&dir.join(".git/worktrees"))?.is_some() {
             return Err(Error::Input("nested checkout or linked worktree".into()));
         }
         worktree::check_changes(dir)?;
@@ -208,14 +206,13 @@ impl Sweep<'_> {
 
 // Never descend into a nested checkout, including a worktree with a .git file.
 // Look up .git by name so that the filesystem determines case sensitivity.
-fn nested(dir: &Path) -> Result<bool, Error> {
-    let mut found = false;
+fn nested(dir: &Path) -> Result<Vec<PathBuf>, Error> {
+    let mut found = Vec::new();
     let mut todo = vec![dir.to_owned()];
     while let Some(parent) = todo.pop() {
         for child in directories(&parent)? {
             if metadata(&child.join(".git"))?.is_some() {
-                git::bytes(&child, &["rev-parse", "--resolve-git-dir", ".git"])?;
-                found = true;
+                found.push(child);
             } else {
                 todo.push(child);
             }

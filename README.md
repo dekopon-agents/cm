@@ -476,7 +476,10 @@ After a worker exits, the standing loop removes Git-ignored scratch files from i
 clone, including logs under an ignored `target/`. Keep work you want to recover in
 tracked or unignored files. Once the card finishes, the loop removes the clone
 except for its `.cm` records. It keeps the clone and logs why if it finds pending
-changes, untracked files, nested checkouts or commits it cannot verify on origin.
+changes, untracked files, nested checkouts, saved submodule repositories or
+commits it cannot verify on origin. The loop checks origin's current branches,
+tags and pull request heads, so a squash merge can leave proof of publication
+even after the branch is deleted. Remote-tracking refs alone prove nothing.
 The same cleanup applies to individual clones in an adjudicator session. Session
 notes and records stay. Ship clones and hand-launched workers are exempt.
 

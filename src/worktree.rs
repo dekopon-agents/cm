@@ -453,6 +453,36 @@ pub(crate) fn check_changes(dir: &Path) -> Result<(), Error> {
         };
         return Err(Error::Input(why.into()));
     }
+    // Status skips untracked files inside an uninitialized gitlink, even
+    // with --ignore-submodules=none. A fresh clone leaves that directory empty.
+    let entries = crate::git::bytes(dir, &["ls-files", "--stage", "-z"])?;
+    for entry in entries
+        .split(|b| *b == 0)
+        .filter(|e| e.starts_with(b"160000 "))
+    {
+        let path = entry
+            .splitn(2, |b| *b == b'\t')
+            .nth(1)
+            .ok_or_else(|| Error::Input("missing submodule path in git ls-files".into()))?;
+        let path = dir.join(OsStr::from_bytes(path));
+        let mut files = std::fs::read_dir(&path).map_err(|e| Error::io(&path, e))?;
+        if files
+            .next()
+            .transpose()
+            .map_err(|e| Error::io(&path, e))?
+            .is_some()
+        {
+            return Err(Error::Input(format!(
+                "files in submodule {}",
+                path.display()
+            )));
+        }
+    }
+    // Deinit removes the checkout but leaves its private branches here.
+    let modules = dir.join(".git/modules");
+    if std::fs::exists(&modules).map_err(|e| Error::io(&modules, e))? {
+        return Err(Error::Input("unverified submodule repositories".into()));
+    }
     Ok(())
 }
 
