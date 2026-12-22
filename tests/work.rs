@@ -776,7 +776,7 @@ fn a_summary_written_before_the_lease_cutoff_is_submitted() {
 }
 
 #[test]
-fn a_blocked_reader_spends_an_attempt_but_no_round() {
+fn a_blocked_reader_spends_neither_an_attempt_nor_a_round() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -784,7 +784,7 @@ fn a_blocked_reader_spends_an_attempt_but_no_round() {
         let dir = tempfile::tempdir().unwrap();
         let (work, tokens, base) = scene(dir.path(), kind, FILES);
         let claim = reply(kind, "claim-1", &base, FAR);
-        // One attempt left. The service charges it on claim and a round on verdict.
+        // One attempt left. Only an ordinary release charges it.
         let attempts = Arc::new(AtomicUsize::new(2));
         let rounds = Arc::new(AtomicUsize::new(1));
         let api = {
@@ -795,15 +795,17 @@ fn a_blocked_reader_spends_an_attempt_but_no_round() {
                     200,
                     json!({"kind":"capped","repeated":false,"bugs":[]}).to_string(),
                 ),
-                Some("claims") => {
-                    attempts.fetch_add(1, Relaxed);
-                    (200, claim.to_string())
-                }
+                Some("claims") => (200, claim.to_string()),
                 Some("result") => {
                     rounds.fetch_add(1, Relaxed);
                     (200, receipt("judged"))
                 }
-                Some("release") => (200, receipt("released")),
+                Some("release") => {
+                    if req.json()["setup"] != true {
+                        attempts.fetch_add(1, Relaxed);
+                    }
+                    (200, receipt("released"))
+                }
                 _ => panic!("unexpected request: {}", req.path),
             })
         };
@@ -815,10 +817,10 @@ fn a_blocked_reader_spends_an_attempt_but_no_round() {
         assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/release");
         assert_eq!(
             sent[0].json(),
-            json!({"reason": "the reader could not check the subject: the tool host timed out"}),
+            json!({"setup":true,"reason": "the reader could not check the subject: the tool host timed out"}),
             "{kind}"
         );
-        assert_eq!(attempts.load(Relaxed), 3, "{kind}");
+        assert_eq!(attempts.load(Relaxed), 2, "{kind}");
         assert_eq!(rounds.load(Relaxed), 1, "{kind}");
 
         let retry = cm(
@@ -830,7 +832,11 @@ fn a_blocked_reader_spends_an_attempt_but_no_round() {
             ],
         );
         assert!(retry.status.success(), "{kind}: {:?}", text(&retry));
-        assert!(text(&retry).0.contains("attempt cap"), "{:?}", text(&retry));
+        assert!(
+            !text(&retry).0.contains("attempt cap"),
+            "{:?}",
+            text(&retry)
+        );
     }
 }
 
@@ -865,6 +871,7 @@ exit 1"#;
         "the reader could not check the subject: code would not open"
     );
     assert_eq!(sent[0].json()["usage"]["output_tokens"], 2);
+    assert_eq!(sent[0].json()["setup"], true);
     for attempt in results(&down) {
         assert_eq!(attempt.path, sent[0].path);
         assert_eq!(attempt.json(), sent[0].json());

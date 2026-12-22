@@ -167,7 +167,7 @@ to arrange for the result to appear in `.cm/result.json`.
 Preflight, review and ship harnesses must include `blocked` alongside `verdict` and
 `findings`. Set it to `null` if you checked anything. If you could check nothing,
 set it to a string explaining why. cm then ignores the verdict and findings and
-releases the claim. The attempt still counts, and no round is spent.
+releases the claim with its usage. This spends neither an attempt nor a round.
 
 ## Runner
 
@@ -377,6 +377,11 @@ unless the loop is holding all starts for spend.
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
 settings file. Delete the entry to withdraw authorization for the next pass.
 
+A vendor usage refusal stops all new workers and adjudicators on that account even with
+`push_through` or `gauge_override`, until the last full window resets or a reading shows
+all windows below 100%, or for 30 minutes if no window was full.
+The loop keeps refusals across restarts. A refusal before any token use costs no attempt.
+
 ```toml
 push_through = [
   { account = "codex", until = "2026-12-14T00:00:00Z" },
@@ -470,7 +475,8 @@ worker stops polling without sending a verdict or removing an existing queue ent
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
 pass to two, then four, up to ten minutes.
-A successful setup clears the streak. The loop checks for completed setups between starts
+A reader that checked nothing counts toward the same streak. Any other reader result
+or a successful setup for other work clears it. The loop checks for completed setups between starts
 and during API read outages. On restart it uses API start history and local setup records
 to recover the streak. It keeps the saved retry deadline or calculates it from the last
 failure if no deadline was saved.
@@ -1024,9 +1030,10 @@ after an hour, and its tokens are removed when it ends. Each run's usage goes in
 under the lane `adjudicate`, priced from `[prices]`, whether or not it wrote.
 The runner takes no move of its own on the menu: what to escalate is the session's, by the
 skill. Each start writes `<logs>/<launch>.log` and `<launch>.yield.json`, naming the yield and
-its epoch, and these are all the loop remembers, across restarts too. A pass holds
-`<logs>/adjudicate.lock` while it reads and writes them, so loops sharing `logs` take turns. A session that ends with its yield
-still listed has stalled, and the next pass starts another. After `[run] adjudicate_tries`
+its epoch. The loop remembers these and usage refusals across restarts. A pass holds
+`<logs>/adjudicate.lock` while it reads and writes them, so loops sharing `logs` take turns. A session that ends
+with its yield still listed has stalled unless the vendor refused it before any token use.
+The loop retries when the account can start again. After `[run] adjudicate_tries`
 stalls (default 2), the loop escalates the yield itself, with a why naming the stalled starts,
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
 `[run] ceiling` per hour, counting every start under `logs`, and a session's account is held

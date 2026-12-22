@@ -7,9 +7,9 @@
 //! rule of its own into the menu: what to escalate is the session's, by the skill.
 //!
 //! Each start leaves `<logs>/<launch>.log`, locked by its worker for as long as it runs,
-//! and `<launch>.yield.json` beside it, naming the yield and its epoch. The two are the
-//! duty's whole memory, so a restarted loop counts running, stalled and recent starts as the
-//! last did. A pass holds `<logs>/adjudicate.lock` from reading them to writing its own, so
+//! and `<launch>.yield.json` beside it, naming the yield and its epoch. A restarted loop
+//! checks those logs and the usage refusals before counting stalls. A pass holds
+//! `<logs>/adjudicate.lock` from reading them to writing its own, so
 //! two loops sharing the folder never both start a session for one yield, or both take the
 //! last start the hourly ceiling leaves.
 
@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 use super::super::gauge::{Account, Gate, Permission};
 use super::super::wait::Running;
 use super::super::{RUN_WORKER_LAUNCH, stamp};
-use super::{Config, Pass, Profile, detach, fill, profile, worker_command};
+use super::{Config, Pass, Profile, Refusals, Watch, detach, fill, profile, worker_command};
 use crate::Ctx;
 use crate::adjudicate::{self, Built, why};
 use crate::api::{self, types};
@@ -196,6 +196,12 @@ struct Started {
 
 const RECORD: &str = ".yield.json";
 
+/// Loops sharing adjudication logs count the same stalls, even though each
+/// loop applies account holds only for its own launches.
+fn exemption(logs: &Path, launch: &str) -> PathBuf {
+    logs.join(format!("{launch}.refused"))
+}
+
 /// Every start the logs hold. Read before the yields are, so a session that ended before
 /// the read and left its yield listed made no move.
 fn starts(logs: &Path) -> Result<Vec<Started>, Error> {
@@ -303,15 +309,20 @@ impl Pass<'_> {
             if self.interrupt.wait(Duration::ZERO).await {
                 return Ok(());
             }
-            let mine: Vec<&Started> = started
-                .iter()
-                .filter(|s| s.record.of(epoch, line))
-                .collect();
-            if mine.iter().any(|start| start.running) {
+            let mine = started.iter().filter(|s| s.record.of(epoch, line));
+            if mine.clone().any(|start| start.running) {
                 continue;
             }
-            if mine.len() >= duty.tries {
-                let launches: Vec<&str> = mine.iter().map(|start| start.launch.as_str()).collect();
+            // Refused starts still count toward the hourly ceiling. Only stalls
+            // on this yield enter the escalation and its evidence.
+            let mut launches = Vec::new();
+            for start in mine {
+                let marker = exemption(duty.logs, &start.launch);
+                if !marker.try_exists().map_err(|e| Error::io(&marker, e))? {
+                    launches.push(start.launch.as_str());
+                }
+            }
+            if launches.len() >= duty.tries {
                 match escalate(epoch, self.key, line, &launches, duty.tries).await {
                     Ok(written) => {
                         tracing::info!(
@@ -357,6 +368,7 @@ impl Pass<'_> {
                 let Some(read) = read.await else {
                     return Ok(());
                 };
+                self.refusals.observe(account, read.windows);
                 gate = Some(read);
             }
             // The gauge can take a while: what it held up is read again after it, and the
@@ -372,6 +384,9 @@ impl Pass<'_> {
             let Some(gauge) = gate.as_mut() else {
                 break;
             };
+            if self.refused(Some(&account.to_string())) {
+                break;
+            }
             let until = config.push_through.get(&account.to_string());
             match gauge.permission(account, until, OffsetDateTime::now_utc()) {
                 Permission::Start | Permission::Override(_) => {}
@@ -381,7 +396,7 @@ impl Pass<'_> {
                     break;
                 }
             }
-            match start(epoch, self.key, duty, line, now) {
+            match start(epoch, self.key, duty, line, now, self.refusals) {
                 Ok(launch) => {
                     tracing::info!(
                         card = line.card,
@@ -427,6 +442,7 @@ fn start(
     duty: &Duty<'_>,
     line: &types::YieldLine,
     now: u64,
+    refusals: &Refusals,
 ) -> Result<Id, Error> {
     let launch = Id::random().map_err(|e| Error::Input(format!("no launch randomness: {e}")))?;
     let absolute = |path: PathBuf| std::path::absolute(&path).map_err(|e| Error::io(&path, e));
@@ -474,6 +490,10 @@ fn start(
             "--card",
             &line.card,
         ])
+        .arg("--logs")
+        .arg(absolute(duty.logs.to_owned())?)
+        .arg("--refusal")
+        .arg(refusals.watch(&launch, duty.account()).argument()?)
         .arg("--skill")
         .arg(&duty.skill)
         .args([
@@ -639,6 +659,10 @@ pub(crate) struct AdjudicateWorker {
     /// The harness, model, effort and price its spend is recorded with.
     #[arg(long, value_parser = |s: &str| serde_json::from_str::<Box<Kit>>(s))]
     kit: Box<Kit>,
+    #[arg(long, hide = true)]
+    logs: PathBuf,
+    #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Watch>(s))]
+    refusal: Watch,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -696,6 +720,22 @@ impl AdjudicateWorker {
             },
             || Ok(()),
         )?;
+        if account
+            .as_deref()
+            .and_then(|name| run.usage_refusal(name))
+            .is_some()
+        {
+            self.refusal.refused(run.used_tokens);
+            if !run.used_tokens {
+                let marker = exemption(&self.logs, self.launch.as_str());
+                if let Err(error) = fs::write(&marker, []) {
+                    eprintln!(
+                        "cm adjudicate-worker: cannot record stall exemption {}: {error}",
+                        marker.display()
+                    );
+                }
+            }
+        }
         let lane: Id = ADJUDICATE.parse().map_err(Error::Input)?;
         let whose = spend::Whose {
             epoch,

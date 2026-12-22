@@ -1203,3 +1203,92 @@ fn nothing_claimable_frees_the_card_and_budget_on_the_next_pass() {
     assert_eq!(second["card"], "one");
     assert_ne!(first["launch"], second["launch"]);
 }
+
+#[test]
+fn three_blocked_reads_back_off_then_fix_spends_a_round() {
+    let rig = Rig::new();
+    let state = rig.basic(Vec::new());
+    let entries = RefCell::new(state.events.clone());
+    let ready = Cell::new(true);
+    let releases = Cell::new(0);
+    let attempts = Cell::new(2);
+    let fix = rig.path("home/fix");
+    tool(
+        &rig.path("bin"),
+        "harness",
+        r#"
+cat >/dev/null
+echo '{"usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}}'
+if [ -f "$HOME/fix" ]; then
+    echo '{"verdict":"fix","findings":[{"row":"checks","text":"missing test"}],"blocked":null}'
+else
+    echo '{"verdict":"accept","findings":[],"blocked":"could not open the code"}'
+fi > .cm/result.json
+"#,
+    );
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            let cards: &[&str] = if ready.get() { &["read"] } else { &[] };
+            return (
+                200,
+                json!({"lanes":[lane("build", cards, 1, 0)]}).to_string(),
+            );
+        }
+        if req.path == EVENTS {
+            return event_page(&entries);
+        }
+        if req.path.ends_with("/starts") {
+            ready.set(false);
+            record_start(&entries, req, seconds());
+        }
+        if req.path.ends_with("/claims") {
+            assert!(attempts.get() < 3, "attempt cap reached");
+            let mut reply = claimed(req, &state.base);
+            reply["card_kind"] = json!("review");
+            reply["judges"] = json!({"kind":"commit", "commit":state.base});
+            if releases.get() == 3 {
+                fs::write(&fix, "").unwrap();
+            }
+            return (200, reply.to_string());
+        }
+        if req.path.ends_with("/release") {
+            if req.json()["setup"] != true {
+                attempts.set(attempts.get() + 1);
+            }
+            releases.set(releases.get() + 1);
+            ready.set(true);
+        }
+        if req.path.ends_with("/result") {
+            let receipt = json!({"kind":"judged", "card":"read", "verdict":"fix"});
+            return (
+                200,
+                json!({"repeated":false, "receipt":receipt, "opened":[]}).to_string(),
+            );
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    let releases = calls(&api, "/release", 3);
+    for req in releases {
+        assert_eq!(req.json()["setup"], true);
+        assert_eq!(
+            req.json()["usage"],
+            json!({"input_tokens":10,"cached_input_tokens":4,"output_tokens":2})
+        );
+    }
+    let results = calls(&api, "/result", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].json()["verdict"], "fix");
+    assert_eq!(requests(&api, "/starts").len(), 4);
+    assert!(
+        log.contains("setup failing (3 in a row): could not open the code"),
+        "{log}"
+    );
+    let third = &requests(&api, "/starts")[2].json();
+    let retry = retry_file(&rig, third["launch"].as_str().unwrap());
+    let saved: Value = serde_json::from_slice(&fs::read(retry).unwrap()).unwrap();
+    assert_eq!(saved["count"], 3);
+    let deadline: SystemTime = serde_json::from_value(saved["at"].clone()).unwrap();
+    assert!(SystemTime::now() >= deadline);
+}
