@@ -149,7 +149,8 @@ cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason "acceptanc
 `cm card show --card <card>` prints each write that changed the card, oldest first: when, who,
 the states on each side, the counters it moved and why. Then it prints each lane the card went
 down and why. The heading names the event the record starts from. Earlier writes are only in
-the `history` that `--json` prints. From a longer list:
+the `history` that `--json` prints. With `--line` it prints
+[the card's line](#a-card-line-refused-twice) instead. From a longer list:
 
 ```text
 transitions, recorded from event 2 (earlier writes are only in the history):
@@ -986,24 +987,60 @@ so you can look up its work separately.
 
 ### A card line refused twice
 
-A card line is every work card whose id, less one trailing `-<digits>`, is the same
-(`topic`, `topic-2`, `topic-4`), with the children written under their bug cards. Before
-`cm card create` or `cm child` registers a card off the `owner` and `mac` lanes, it reads the
-line in its own epoch, every epoch with a read token, and the card file's folder and every folder
-beside it that the API knows as an epoch, whatever the card file's own folder is called. An epoch
-that can't be read, or whose events were pruned, stops the registration, a closed one beside a
-drafts folder included. A card file is read at its pin, in the epoch's folder or the new file's,
-and trusted only when its bytes hash to the registered hash. It counts the line's refusals since it last shipped
-or the owner last answered its stop card, in each epoch's own order. A refusal is a preflight's
-`fix`, forced or not, or a review that spent the round cap; asks, stalls, faults, releases and
-the merge lane's cap are not. At two, nothing is registered or pushed: cm prints the line's history,
-and files one stop card, `<line>-stopped`, on `owner` in the epoch of the newest version, its file
-beside that version's, alone on origin's main without moving the checkout. If a stop card is already waiting, cm names it and files
-nothing; if it can't file one, it prints the card's text and why. A card on `owner` named
-`<line>-stopped` or `<line>-stopped-<n>` with the class `owner-question` is the line's stop card
-whatever its title, so one filed by hand counts. Where the owner has already answered, the refusal
-ends with the `cm answer` command that records it on the stop card. Once the stop card ships, the
-next version registers, and the owner's answer is printed above its output.
+A card line is every version of one piece of work. The API keeps it from what each registration
+says, never from a card's name. On a work lane, `cm card create` and `cm child` take exactly one
+of two options:
+
+- `--follows <card>` if this is another try at that card's work, so its refusals count;
+- `--new-line` if it isn't.
+
+```sh
+cm card create --lane build --new-line --file cards/topic.md
+cm card create --lane build --follows topic --file cards/topic-2.md
+```
+
+With neither, or both, the card is refused before anything is pushed. A card on `owner` or `mac`
+is no version of a line and takes neither. The card of `cm decide replace` follows the card its
+yield is filed on.
+
+`cm card show --card <card> --line` prints the line of any of its cards:
+
+```text
+v1 topic build cancelled; preflight, topic~bug~1: fizzle: the file it edits is generated
+v2 topic-2 build cancelled; round cap, topic-2~bug~1: Round three said fix.
+owner (0123456): keep the first half and try once more
+v3 topic-3 build planned; preflight, topic-3~bug~1: fizzle: acceptance 2 can't be run
+refusals since the owner's answer on topic-2: 1
+```
+
+A refusal is a preflight's `fix` or a review that spent the round cap, with its bug card and
+reason. With `--json` it is the API's read. The line of an epoch whose events were pruned is
+unavailable.
+
+Before cm registers a card that follows another, it counts the line's refusals since the newest of
+three: a version shipped, the owner's answer was noted on a version, or a stop card was filed that
+the owner has since answered. Below two it goes on, and prints the owner's answer if the count
+restarts from one. At two it registers and pushes nothing. It prints the line and files a stop
+card, `<line>-stopped`, on `owner`, its file beside the newest version's, alone on origin's main
+without moving the checkout. If one filed since the restart is waiting, cm names it and files
+nothing; if it can't file one, it prints the card's text and why. A line that can't be read
+registers nothing.
+
+A card on `owner` named `<line>-stopped` or `<line>-stopped-<n>` with the class `owner-question`
+is the line's stop card whatever its title, so one filed by hand counts. cm reads the class from
+the card's file at its pin, so `cm card show --line` counts past an answered stop card only in the
+checkout that holds the card files, and elsewhere says it can't.
+
+The owner's answer restarts the count in one of two ways. Where a stop card waits, ship it with
+the `cm answer` command the refusal prints: that answers the refusals it was filed for. An answer
+given any other way goes on the version that failed, with the admin token:
+
+```sh
+cm card note --card topic-2 --answer "$commit" --note "keep the first half and try once more"
+```
+
+`--answer` is the full id of the commit that holds the answer, and `--note` the owner's words. Use
+it for the owner's own answer only. A card on `owner` or `mac` is refused.
 
 `cm card cancel` and `cm card bug` read first and send nothing when they would end work in
 progress. A cancel is refused when the card, or with `--dependents cancel` a card that waits on
@@ -1147,11 +1184,12 @@ cm decide --card 'a~bug~1' replace --file a-2.md --at HEAD --on build \
 ```
 
 cm reads the file at the commit, which origin/main must hold. Its filename without the
-extension names the new card. Before checking the why, cm uses the read token to
-[count refusals](#a-card-line-refused-twice) as for a child under this yield, even if the
-name changes. It prints the owner's answer if that restarted the count. At two refusals
-cm prints the history, sends no move and files no stop card. Otherwise the move includes
-the file and lane as for `cm child --front` and replaces the subject in one write.
+extension names the new card, which follows the card the yield is filed on unless its lane is
+`owner` or `mac`. Before checking the why, cm uses the read token to
+[count that line's refusals](#a-card-line-refused-twice). It prints the owner's answer if the
+count restarts from one. At two refusals cm prints the line, sends no move and files no stop
+card. Otherwise the move includes the file and lane as for `cm child --front` and replaces the
+subject in one write.
 
 A refused replace wrote nothing on the yield. If the new file was refused, correct it,
 push it and run replace again with the new commit. If the line is stopped or replace is

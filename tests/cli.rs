@@ -566,16 +566,9 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "plan", None);
     token(&tokens, "demo", "read", None);
-    let api = StandIn::start(|req, _| {
-        match no_history(req) {
-        Some(answer) => answer,
-        None => (
-            200,
-            json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"}, "opened": []})
-                .to_string(),
-        ),
-    }
-    });
+    let created = json!({"repeated": false, "receipt": {"kind": "created", "card": "card-1"},
+        "opened": []});
+    let api = StandIn::start(move |_, _| (200, created.to_string()));
     let file = work.join("cards/card-1.md");
     let out = cm(
         &api.url,
@@ -585,6 +578,7 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
             "demo",
             "card",
             "create",
+            "--new-line",
             "--lane",
             "lane-a",
             "--file",
@@ -607,6 +601,7 @@ fn a_file_is_registered_only_from_a_commit_on_origin_main() {
             "demo",
             "card",
             "create",
+            "--new-line",
             "--lane",
             "lane-a",
             "--file",
@@ -643,10 +638,7 @@ struct Publish {
 
 impl Publish {
     fn new() -> Self {
-        Self::with(StandIn::start(|req, _| match no_history(req) {
-            Some(answer) => answer,
-            None => (200, created_reply(false)),
-        }))
+        Self::with(StandIn::start(|_, _| (200, created_reply(false))))
     }
 
     /// As `new`, against `api`.
@@ -664,7 +656,7 @@ impl Publish {
         }
     }
 
-    /// The card creations sent: an empty board read is no registration.
+    /// The card creations sent.
     fn created(&self) -> Vec<Request> {
         creations(&self.api)
     }
@@ -681,6 +673,7 @@ impl Publish {
             "demo",
             "card",
             "create",
+            "--new-line",
             "--lane",
             "lane-a",
             "--file",
@@ -695,7 +688,8 @@ impl Publish {
     /// `create`, with `more` after its arguments.
     fn create_with(&self, path: &str, more: &[&str]) -> std::process::Output {
         let file = self.work.join(path);
-        let mut args = vec!["--epoch", "demo", "card", "create", "--lane", "lane-a"];
+        let mut args = vec!["--epoch", "demo", "card", "create", "--new-line"];
+        args.extend(["--lane", "lane-a"]);
         args.extend(["--file", file.to_str().unwrap()]);
         args.extend(more);
         cm(&self.api.url, &self.tokens, &args)
@@ -832,9 +826,6 @@ fn a_card_file_main_holds_unchanged_registers_where_it_last_changed_and_pushes_n
 fn a_creation_whose_reply_was_lost_runs_again_as_the_same_card() {
     let first = std::sync::Mutex::new(None);
     let rig = Publish::with(StandIn::start_with(move |req, _| {
-        if let Some(answer) = no_history(req) {
-            return answer.into();
-        }
         let mut first = first.lock().unwrap();
         match first.as_ref() {
             None => {
@@ -864,8 +855,8 @@ fn a_creation_whose_reply_was_lost_runs_again_as_the_same_card() {
 
 #[test]
 fn a_file_corrected_after_the_api_refused_it_is_told_how_to_register() {
-    let rig = Publish::with(StandIn::start(|req, _| {
-        no_history(req).unwrap_or_else(|| (409, problem("no_header", "the file has no header")))
+    let rig = Publish::with(StandIn::start(|_, _| {
+        (409, problem("no_header", "the file has no header"))
     }));
     std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
     let out = rig.create("cards/card-2.md", None);
@@ -900,19 +891,7 @@ fn a_file_corrected_after_the_api_refused_it_is_told_how_to_register() {
 #[test]
 fn a_new_card_registers_without_a_word_of_the_planned_card_of_its_repository() {
     let header = |title: &str| format!("+++\ntitle = \"{title}\"\nrepo = \"o/r\"\n+++\n\nWork.\n");
-    let rig = Publish::with(StandIn::start(|req, _| {
-        if board_read(req) {
-            let mut board: serde_json::Value = serde_json::from_str(&empty_board()).unwrap();
-            board["cards"] = json!([{"card": "other", "lane": "lane-a", "stale": [],
-                "state": "planned", "waits_on": []}]);
-            return (200, board.to_string());
-        }
-        match (no_history(req), req.method.as_str()) {
-            (Some(answer), _) => answer,
-            (None, "GET") => (404, problem("no_such_card", "no such card")),
-            (None, _) => (200, created_reply(false)),
-        }
-    }));
+    let rig = Publish::with(StandIn::start(|_, _| (200, created_reply(false))));
     commit(
         &rig.work,
         &[("cards/other.md", &header("The other card"))],
@@ -946,10 +925,8 @@ fn a_new_card_registers_without_a_word_of_the_planned_card_of_its_repository() {
         .map(|sent| sent.json()["file"]["commit"].clone())
         .collect();
     assert_eq!(commits, [pushed.as_str(), at.as_str()]);
-    // Of the API it read the epoch's history and board, for the line, and no card.
-    for read in rig.api.requests().iter().filter(|r| r.method == "GET") {
-        assert!(board_read(read) || events_read(read), "{}", read.path);
-    }
+    // A card that starts a line reads nothing of the API.
+    assert!(rig.api.requests().iter().all(|r| r.method == "PUT"));
 }
 
 #[test]
@@ -974,7 +951,21 @@ fn without_a_read_token_nothing_is_pushed_or_registered() {
     std::fs::remove_file(rig.tokens.join("demo/read.jwt")).unwrap();
     let before = rig.origin_main();
     std::fs::write(rig.work.join("cards/card-2.md"), "two\n").unwrap();
-    let out = rig.create("cards/card-2.md", None);
+    // The line of the card it follows is read first.
+    let file = rig.work.join("cards/card-2.md");
+    let args = [
+        "--epoch",
+        "demo",
+        "card",
+        "create",
+        "--follows",
+        "card-1",
+        "--lane",
+        "lane-a",
+        "--file",
+        file.to_str().unwrap(),
+    ];
+    let out = cm(&rig.api.url, &rig.tokens, &args);
     assert!(!out.status.success());
     assert!(text(&out).1.contains("read.jwt"), "{:?}", text(&out));
     assert!(rig.api.requests().is_empty());

@@ -251,7 +251,7 @@ fn a_replace_posts_the_registered_child_commit_for_review_in_the_ledger() {
 set -e
 case "$(cat)" in
     bug)
-        "$TEST_CM" child --worktree . --launch "${PWD##*/}" --on build --front \
+        "$TEST_CM" child --worktree . --launch "${PWD##*/}" --on build --front --new-line \
             --file "$CHILD_FILE" --at "$CHILD_COMMIT"
         printf '{"result":"replace","reason":"split in two"}' > .cm/result.json ;;
     review)

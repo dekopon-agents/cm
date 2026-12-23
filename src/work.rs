@@ -2334,30 +2334,20 @@ pub struct ChildArgs {
     /// Put the child in front of the bug card's subject: the subject waits for it.
     #[arg(long)]
     front: bool,
+    #[command(flatten)]
+    said: crate::line::Said,
 }
 
 pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
+    let follows = args.said.follows(&args.on)?;
     let held = Held::new(ctx, &args.holder)?;
     let card = crate::stem(&args.file, args.card)?;
-    // A child on a person's lane is no version of any line: nothing more is read for it.
-    if !crate::board::PEOPLE
-        .iter()
-        .any(|p| same(p, args.on.as_str()))
-    {
-        // The card it is written under: a bug card's subject's line is the child's too.
-        let under = held.claimed_bug().await?;
-        crate::line::check(crate::line::New {
-            card: &card,
-            lane: &args.on,
-            file: &args.file,
-            epoch: held.epoch(),
-            under: under.as_deref(),
-        })
-        .await?;
+    if let Some(follows) = &follows {
+        crate::line::check(held.epoch(), follows, &args.file).await?;
     }
     let body = types::ChildBody {
         file: crate::git::registered(&args.file, &args.at)?,
-        follows: None,
+        follows: follows.map(Id::into),
         front: args.front,
         lane: args.on.to_string(),
     };

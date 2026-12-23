@@ -737,21 +737,51 @@ pub(crate) fn file_body(path: String, commit: &Oid, text: String) -> FileBody {
     }
 }
 
-/// Read a registered file from its commit, accepting only the bytes the pin names.
-pub(crate) fn pinned(
-    root: &Path,
-    pin: &crate::api::types::Pin,
-    paths: Vec<String>,
-) -> Result<(String, FileBody), Error> {
+/// The commit a pin's reference (`…@<commit>`) names.
+fn pin_commit(pin: &crate::api::types::Pin) -> Result<Oid, Error> {
     let reference = &pin.reference;
-    let commit = reference
+    reference
         .rsplit_once('@')
         .ok_or_else(|| format!("its file reference {reference} pins no commit"))
         .and_then(|(_, commit)| {
             Oid::parse(commit)
                 .map_err(|why| format!("its file reference {reference} pins no commit: {why}"))
         })
-        .map_err(Error::Input)?;
+        .map_err(Error::Input)
+}
+
+/// Read a registered file called `name` from its commit, in whichever folder it is there.
+pub(crate) fn pinned_by_name(
+    root: &Path,
+    pin: &crate::api::types::Pin,
+    name: &str,
+) -> Result<FileBody, Error> {
+    let commit = pin_commit(pin)?;
+    let tree = ["ls-tree", "-r", "-z", "--name-only", "--full-tree"];
+    let listed = literal(root, &[&tree[..], &[commit.as_str()]].concat())?;
+    // A path that is not UTF-8 is none the API could have been given.
+    let paths: Vec<String> = listed
+        .split(|b| *b == 0)
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .filter(|path| {
+            let file = path.rsplit_once('/').map_or(*path, |(_, file)| file);
+            file.eq_ignore_ascii_case(name)
+        })
+        .map(str::to_owned)
+        .collect();
+    if paths.is_empty() {
+        return Err(Error::Input(format!("{commit} holds no file {name}")));
+    }
+    pinned(root, pin, paths).map(|(_, body)| body)
+}
+
+/// Read a registered file from its commit, accepting only the bytes the pin names.
+pub(crate) fn pinned(
+    root: &Path,
+    pin: &crate::api::types::Pin,
+    paths: Vec<String>,
+) -> Result<(String, FileBody), Error> {
+    let commit = pin_commit(pin)?;
     let mut misses = Vec::new();
     for path in paths {
         match revision(root, &path, &commit) {
