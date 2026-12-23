@@ -666,3 +666,65 @@ fn local_reflogs_tags_and_stashes_still_count_as_work() {
         assert!(!tree.join("cache").exists());
     }
 }
+
+#[test]
+fn an_ignored_gitignore_keeps_the_untracked_file_it_reveals() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let [worker, session] = finished_pair(&rig, &mut service);
+    let unfinished = claim_clone(&rig, &mut service, "build", "submitted");
+    let released = service.events.len() as u64 + 1;
+    service
+        .events
+        .push(release_event(released, rig.now, "submitted", 1));
+    sh(&unfinished, &["checkout", "-qb", "card/demo/submitted"]);
+    let trees = [&worker, &session, &unfinished];
+    let status = |tree: &Path| sh(tree, &["status", "--porcelain", "--untracked-files=all"]);
+    for tree in trees {
+        let fixtures = tree.join("fixtures");
+        create(&fixtures);
+        // The file ignores itself, and alone reveals what *.json hides.
+        fs::write(fixtures.join(".gitignore"), "*\n!example.json\n").unwrap();
+        fs::write(fixtures.join("example.json"), "work").unwrap();
+        fs::write(fixtures.join("other.json"), "scratch").unwrap();
+        assert!(status(tree).contains("?? fixtures/example.json"));
+    }
+    let mut retry = rig.basic(vec![lane("build", &["submitted"], 1, 0)]);
+    retry.events.clone_from(&service.events);
+
+    let api = serve(service);
+    for n in 1..=2 {
+        // A fresh loop has no memory of the last sweep, so it cleans again.
+        let stderr = pass(&rig, &api, n);
+        for tree in trees {
+            assert!(tree.join(".git").is_dir(), "sweep {n}: {stderr}");
+            assert!(tree.join("source").is_file());
+            assert!(
+                status(tree).contains("?? fixtures/example.json"),
+                "sweep {n}: {stderr}"
+            );
+            for scratch in ["cache", "fixtures/other.json"] {
+                assert!(!tree.join(scratch).exists(), "sweep {n}: {stderr}");
+            }
+            fs::write(tree.join("fixtures/other.json"), "scratch").unwrap();
+        }
+    }
+
+    let api = serve(retry);
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    let stderr = text(&runner.stop()).1;
+    let launch = requests(&api, "/claims")[0].json()["launch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let retry = rig.path("trees/build").join(launch);
+    assert_eq!(
+        fs::read_to_string(retry.join("fixtures/example.json"))
+            .ok()
+            .as_deref(),
+        Some("work"),
+        "{stderr}"
+    );
+    assert!(!retry.join("fixtures/other.json").exists());
+}

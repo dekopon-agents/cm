@@ -511,6 +511,9 @@ pub(crate) fn clean_ignored(dir: &Path, nested: &[PathBuf]) -> Result<(), Error>
     for pattern in &patterns {
         args.extend(["-e", pattern]);
     }
+    // An ignored .gitignore can be all that makes untracked work visible to
+    // the next sweep and to a retry. Last, so no pattern above overrides it.
+    args.extend(["-e", "!.gitignore"]);
     bytes(dir, &args).map(drop)
 }
 

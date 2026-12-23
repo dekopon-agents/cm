@@ -473,8 +473,9 @@ cutoff. The worker leaves the clone intact and skips reporting. A cancelled ship
 worker stops polling without sending a verdict or removing an existing queue entry.
 
 After a worker exits, the standing loop removes Git-ignored scratch files from its
-clone, including logs under an ignored `target/`. Keep work you want to recover in
-tracked or unignored files. Once the card finishes, the loop removes the clone
+clone, including logs under an ignored `target/`. Ignored `.gitignore` files stay,
+because they can be all that makes untracked work visible. Keep work you want to
+recover in tracked or unignored files. Once the card finishes, the loop removes the clone
 except for its `.cm` records. It keeps the clone and logs why if it finds pending
 changes, untracked files, nested checkouts, saved submodule repositories or
 commits it cannot verify on origin. The loop checks origin's current branches,
