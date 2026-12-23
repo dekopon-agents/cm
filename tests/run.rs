@@ -1506,6 +1506,139 @@ fn a_machine_miss_mixed_with_failure_uses_the_retry_then_fixes() {
     assert_eq!(w.count(RERUN), 1);
 }
 
+fn cancelled_summary(job: u32) -> Value {
+    named_check("CI result", "CANCELLED", "cancel", job)
+}
+
+/// The summary itself found no machine, after the job behind it ended `other`.
+fn summary_without_a_machine(job: u32, other: Option<&str>) -> Value {
+    ok(json!([
+        {"jobs":[unassigned(job, "CI result")]},
+        {"jobs":[{"id":8,"name":"test","conclusion":other}]}
+    ]))
+}
+
+#[test]
+fn a_failure_behind_a_summary_without_a_machine_uses_the_retry() {
+    let w = world();
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (
+            CHECKS,
+            // The first read still has the test going, so the check is read again.
+            vec![
+                cancelled_summary(9),
+                cancelled_summary(9),
+                cancelled_summary(10),
+            ],
+        ),
+        (
+            JOBS,
+            vec![
+                summary_without_a_machine(9, None),
+                summary_without_a_machine(9, Some("failure")),
+                summary_without_a_machine(10, Some("failure")),
+            ],
+        ),
+        (RUN, vec![run_is("completed")]),
+        (RERUN, vec![ok(json!({}))]),
+    ];
+    let s = ship_with_summary(&w, &[], &c);
+    s.asked("timed out or was cancelled");
+    assert_eq!(w.count(RERUN), 1);
+    let jobs = "jobs CI result (cancelled), test (failure)";
+    assert_eq!(
+        s.notes[0],
+        retry(&w.r, "9", &[told("CI result", "CANCELLED", jobs, 9)])
+    );
+    assert!(!s.notes.iter().any(|n| n.contains("for a machine: ")));
+}
+
+#[test]
+fn a_summary_without_a_machine_is_asked_for_again() {
+    let w = world();
+    let mut c = arms(&w, 1);
+    c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 2));
+    c[1].1 = vec![cancelled_summary(9), green_summary()];
+    c.push((
+        JOBS.into(),
+        vec![summary_without_a_machine(9, Some("success"))],
+    ));
+    c.push((RUN.into(), vec![run_is("completed")]));
+    c.push((RERUN.into(), vec![ok(json!({}))]));
+    let s = ship_with_summary(&w, &[], &calls(&c));
+    s.accepted(&w.merge);
+    assert_eq!(w.count(RERUN), 1);
+    assert_eq!(
+        s.notes[0],
+        machine_request(&w.r, 1, 9).replace("macOS", "CI result")
+    );
+}
+
+/// The report at the deadline when the newest attempt's summary found no machine and the job
+/// behind it ended `other`.
+fn deadline_report(other: &str) -> String {
+    let w = world();
+    let c = [
+        (READ, vec![ok(pr(&w.r))]),
+        (
+            CHECKS,
+            vec![named_check("CI result", "QUEUED", "pending", 10)],
+        ),
+        (JOBS, vec![summary_without_a_machine(10, Some(other))]),
+        (RUN, vec![attempt("completed", 2)]),
+    ];
+    let s = ship_with_summary(&w, &[machine_request(&w.r, 1, 9)], &c);
+    assert_eq!(w.count(RERUN), 0);
+    s.report.0
+}
+
+#[test]
+fn a_failure_behind_a_summary_without_a_machine_is_an_ask_at_the_deadline() {
+    assert_eq!(deadline_report("failure"), "asks");
+}
+
+#[test]
+fn a_summary_without_a_machine_is_a_release_at_the_deadline() {
+    assert_eq!(deadline_report("success"), "release");
+}
+
+/// The check already names job 10 while the jobs API still answers with the attempt before.
+#[test]
+fn jobs_that_lag_the_check_are_read_again_and_spend_no_retry() {
+    for summary in [true, false] {
+        let w = world();
+        let name = if summary { "CI result" } else { "test" };
+        let missed = |job| match summary {
+            true => failed_summary(job),
+            false => check("CANCELLED", "cancel", job),
+        };
+        let jobs = |job| match summary {
+            true => no_machine(job, "success"),
+            false => ok(json!([{"jobs":[unassigned(job, name)]}])),
+        };
+        let mut c = arms(&w, 1);
+        c[0].1.splice(0..0, std::iter::repeat_n(ok(pr(&w.r)), 5));
+        c[1].1 = vec![
+            missed(9),
+            missed(10),
+            missed(10),
+            named_check(name, "SUCCESS", "pass", 11),
+        ];
+        c.push((JOBS.into(), vec![jobs(9), jobs(9), jobs(10)]));
+        c.push((
+            RUN.into(),
+            vec![run_is("completed"), attempt("completed", 2)],
+        ));
+        c.push((RERUN.into(), vec![ok(json!({}))]));
+        let s = ship_with_summary(&w, &[], &calls(&c));
+        s.accepted(&w.merge);
+        assert_eq!(w.count(RERUN), 2);
+        assert!(!s.notes.iter().any(|n| n.starts_with("retry used for ")));
+        assert!(s.notes[1].contains(r#""tries":2"#));
+    }
+}
+
 #[test]
 fn a_job_with_steps_or_a_runner_is_no_machine_wait() {
     for (key, value) in [

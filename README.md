@@ -275,8 +275,9 @@ counts workers still holding their log locks against that capacity.
 Enable the merge queue on every target branch. A missing queue pauses all shipping.
 
 For a queued repository, set `summary` to the required check that reports the results of
-other jobs. When it fails, ship inspects the jobs behind it for failures, cancellations
-and timeouts. Without this setting, ship treats each failed check as its own job.
+other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
+failures, cancellations and timeouts. Without this setting, ship treats each failed check
+as its own job.
 If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
 to run the jobs again when the run finishes. This leaves the head's one retry for a
 real failure. The wait continues across two-hour passes without spending an attempt.

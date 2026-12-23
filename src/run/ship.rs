@@ -874,25 +874,35 @@ impl<'a> Pass<'a> {
             // names the one the retry note re-ran.
             let mut needs_machine = false;
             if !self.reran(&job) {
-                if cancelled {
-                    needs_machine = self.patient(|f| f.jobs(&run)).await?.unassigned(&job);
-                } else if Some(check.name.as_str()) == self.summary && check.state == "FAILURE" {
-                    // A failed test job can itself cause its siblings to be cancelled.
-                    match self.patient(|f| f.jobs(&run)).await?.summary(&job) {
-                        forge::Summary::Pending => {
-                            pending = true;
-                            continue;
-                        }
-                        forge::Summary::Unassigned(behind) => {
-                            jobs = behind;
-                            needs_machine = true;
-                        }
-                        forge::Summary::Failed(_) if self.retry().is_some() => {
-                            return Ok(Checks::Failed(check.name));
-                        }
-                        forge::Summary::Failed(behind) | forge::Summary::Late(behind) => {
-                            if !behind.is_empty() {
+                let summary = Some(check.name.as_str()) == self.summary;
+                if cancelled || (summary && check.state == "FAILURE") {
+                    let shown = self.patient(|f| f.jobs(&run)).await?;
+                    // The API still shows another attempt: nothing yet to judge this one by.
+                    if !shown.holds(&job) {
+                        pending = true;
+                        continue;
+                    }
+                    needs_machine = cancelled && shown.unassigned(&job);
+                    // A failed test job can itself cause its siblings to be cancelled, and can
+                    // stand behind a summary that found no machine.
+                    if summary && (needs_machine || !cancelled) {
+                        match shown.summary(&job) {
+                            forge::Summary::Pending => {
+                                pending = true;
+                                continue;
+                            }
+                            forge::Summary::Unassigned(behind) => {
                                 jobs = behind;
+                                needs_machine = true;
+                            }
+                            forge::Summary::Failed(_) if !timed && self.retry().is_some() => {
+                                return Ok(Checks::Failed(check.name));
+                            }
+                            forge::Summary::Failed(behind) | forge::Summary::Late(behind) => {
+                                needs_machine = false;
+                                if !behind.is_empty() {
+                                    jobs = behind;
+                                }
                             }
                         }
                     }

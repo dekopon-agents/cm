@@ -398,6 +398,11 @@ pub enum Latest {
 }
 
 impl Jobs {
+    /// The jobs API can answer with the attempt before the one a check already names.
+    pub fn holds(&self, id: &str) -> bool {
+        self.jobs.iter().any(|job| job.id.to_string() == id)
+    }
+
     pub fn unassigned(&self, id: &str) -> bool {
         self.jobs
             .iter()
@@ -413,19 +418,22 @@ impl Jobs {
             job.conclusion.as_deref(),
             Some("success" | "skipped" | "neutral")
         ) {
-            Latest::Passed
-        } else if job.unassigned()
-            || (Some(name) == summary
-                && matches!(self.summary(&job.id.to_string()), Summary::Unassigned(_)))
-        {
-            Latest::Unassigned
+            return Latest::Passed;
+        }
+        let unassigned = if Some(name) == summary {
+            matches!(self.summary(&job.id.to_string()), Summary::Unassigned(_))
         } else {
-            Latest::Other
+            job.unassigned()
+        };
+        match unassigned {
+            true => Latest::Unassigned,
+            false => Latest::Other,
         }
     }
 
     /// Only the summary itself may report failure. A job still running could yet
     /// fail independently. Require the summary itself before inferring a machine wait.
+    /// A summary that was itself cancelled counts among the jobs that did not pass.
     pub fn summary(&self, summary: &str) -> Summary {
         let mut found = false;
         let mut unassigned = true;
@@ -437,11 +445,10 @@ impl Jobs {
                 pending = true;
                 continue;
             };
+            let own = job.id.to_string() == summary;
+            found |= own;
             match conclusion.as_str() {
-                "failure" if job.id.to_string() == summary => {
-                    found = true;
-                    continue;
-                }
+                "failure" if own => continue,
                 "success" | "skipped" | "neutral" => continue,
                 "cancelled" | "timed_out" => {}
                 _ => failed = true,
