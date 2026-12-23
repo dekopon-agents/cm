@@ -735,3 +735,26 @@ fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
     assert!(listed.lock().unwrap().is_empty(), "{log}");
     assert_eq!(rig.sessions().len(), 1);
 }
+
+#[test]
+fn a_claude_adjudicator_runs_without_the_file_diff_watcher() {
+    let rig = Rig::new();
+    rig.adjudicating("");
+    create(&rig.path("home/.claude-blue"));
+    let settings = read(rig.dir.path(), "settings.toml").replace("codex-exec", "claude-print");
+    rig.settings(&(settings + "\nprofile = 'blue'\n"));
+    tool(
+        &rig.path("bin"),
+        "adjudicator",
+        "cat >/dev/null\nprintf '%s' \"${CLAUDE_CODE_BASH_EDIT_DIFF:-none}\" > edit-diff-seen",
+    );
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let mut command = rig.cmd(&api);
+    command.env("CLAUDE_CODE_BASH_EDIT_DIFF", "1");
+    let runner = rig.run_with(command, "60");
+    let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
+    until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+    runner.stop();
+    let folder = rig.path(&format!("sessions/{launch}"));
+    assert_eq!(read(&folder, "edit-diff-seen"), "0");
+}
