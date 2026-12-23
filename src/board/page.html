@@ -27,6 +27,7 @@ h3 { font-size: .95rem; }
 ul { list-style: none; }
 header, .head { display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: baseline; }
 .quiet { color: var(--quiet); }
+.machine { color: light-dark(#895500, #ffc04d); overflow-wrap: anywhere; }
 .problem { border-left: 3px solid var(--critical); padding-left: .6rem; margin: .4rem 0;
   overflow-wrap: anywhere; }
 .epoch { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--line); }
@@ -90,6 +91,7 @@ function row(card, lane, under) {
   if (card.lane !== lane && !ready) notes.push(`on ${card.lane}`);
   if (card.of && card.of !== under) notes.push(`for ${card.of}`);
   line.append(el("span", "quiet", notes.join(" · ")));
+  if (card.machine_wait) line.append(" · ", el("span", "machine", card.machine_wait));
   return line;
 }
 

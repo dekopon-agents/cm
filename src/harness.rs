@@ -49,6 +49,7 @@ pub struct Run {
     /// Claude's `session_id` or the thread id from Codex's `thread.started`.
     pub session_id: Option<String>,
     pub(crate) last_line: Vec<u8>,
+    pub(crate) used_tokens: bool,
 }
 
 impl Run {
@@ -67,6 +68,36 @@ impl Run {
 
         let event: Event = crate::strict::subset(&self.last_line).ok()?;
         (event.kind == "turn.failed").then_some(event.error.message)
+    }
+
+    /// Match the provider's final event, never text in a reply or a partial stream.
+    pub(crate) fn usage_refusal(&self, account: &str) -> Option<String> {
+        let Ran::Exited(status) = self.status else {
+            return None;
+        };
+        let code = status.code()?;
+        if account == "codex" {
+            return self
+                .turn_failure()
+                .filter(|message| message.starts_with("You've hit your usage limit"));
+        }
+        if !account.starts_with("claude:") || code != 1 {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct ResultLine {
+            r#type: String,
+            is_error: bool,
+            api_error_status: u16,
+            api_error: String,
+            result: Option<String>,
+        }
+        let event = whole::<ResultLine>(std::str::from_utf8(&self.last_line).ok()?).ok()?;
+        (event.r#type == "result"
+            && event.is_error
+            && event.api_error_status == 429
+            && event.api_error == "usage_limit_reached")
+            .then(|| event.result.unwrap_or(event.api_error))
     }
 
     /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
@@ -225,9 +256,7 @@ pub fn ran(
         if let Some(stream) = &mut stream {
             stream.read(line);
         }
-        if attempt.is_some() {
-            evidence.read(line);
-        }
+        evidence.read(line);
         if let Some(id) = session(line, ends) {
             session_id = Some(id);
         }
@@ -268,6 +297,7 @@ pub fn ran(
     if let Some(stream) = stream {
         stream.finish();
     }
+    let used_tokens = evidence.used_tokens;
     let attempt_id = attempt.map(|start| {
         start.finish(attempt::Status::Terminal {
             outcome: attempt::Outcome::from(waited.as_ref().map(|(status, _)| status)),
@@ -286,6 +316,7 @@ pub fn ran(
         meter: last,
         session_id,
         last_line: line,
+        used_tokens,
     })
 }
 
@@ -399,6 +430,7 @@ mod tests {
             status: Ran::Exited(ExitStatus::from_raw(0)),
             meter: None,
             session_id: None,
+            used_tokens: false,
             last_line: format!("{raw}\r\n").into_bytes(),
         };
         assert_eq!(run.codex_refusal(), Some(raw.as_str()));
@@ -422,6 +454,34 @@ mod tests {
         assert_eq!(run.codex_refusal(), None);
         run.status = Ran::Cancelled;
         assert_eq!(run.codex_refusal(), None);
+    }
+
+    #[test]
+    fn incomplete_runs_cannot_refuse_an_account() {
+        let mut run = Run {
+            attempt_id: None,
+            status: Ran::Exited(ExitStatus::from_raw(256)),
+            meter: None,
+            session_id: None,
+            used_tokens: false,
+            last_line:
+                json!({"type":"turn.failed","error":{"message":"You've hit your usage limit"}})
+                    .to_string()
+                    .into_bytes(),
+        };
+        assert!(run.usage_refusal("codex").is_some());
+        assert!(run.usage_refusal("claude:blue").is_none());
+        for status in [
+            Ran::Cancelled,
+            Ran::Exited(ExitStatus::from_raw(libc::SIGTERM)),
+            Ran::Cut {
+                cutoff: 1,
+                program: "codex".into(),
+            },
+        ] {
+            run.status = status;
+            assert!(run.usage_refusal("codex").is_none());
+        }
     }
 
     #[test]

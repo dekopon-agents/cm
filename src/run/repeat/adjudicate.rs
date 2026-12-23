@@ -7,9 +7,9 @@
 //! rule of its own into the menu: what to escalate is the session's, by the skill.
 //!
 //! Each start leaves `<logs>/<launch>.log`, locked by its worker for as long as it runs,
-//! and `<launch>.yield.json` beside it, naming the yield and its epoch. The two are the
-//! duty's whole memory, so a restarted loop counts running, stalled and recent starts as the
-//! last did. A pass holds `<logs>/adjudicate.lock` from reading them to writing its own, so
+//! and `<launch>.yield.json` beside it, naming the yield and its epoch. A restarted loop
+//! checks those logs and the usage refusals before counting stalls. A pass holds
+//! `<logs>/adjudicate.lock` from reading them to writing its own, so
 //! two loops sharing the folder never both start a session for one yield, or both take the
 //! last start the hourly ceiling leaves.
 
@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use super::super::gauge::{Account, Gate, Permission};
+use super::super::wait::Running;
 use super::super::{RUN_WORKER_LAUNCH, stamp};
-use super::{Config, Pass, Profile, detach, fill, profile, worker_command};
+use super::{Config, Pass, Profile, Refusals, Watch, detach, fill, profile, worker_command};
 use crate::Ctx;
 use crate::adjudicate::{self, Built, why};
 use crate::api::{self, types};
@@ -195,6 +196,12 @@ struct Started {
 
 const RECORD: &str = ".yield.json";
 
+/// Loops sharing adjudication logs count the same stalls, even though each
+/// loop applies account holds only for its own launches.
+fn exemption(logs: &Path, launch: &str) -> PathBuf {
+    logs.join(format!("{launch}.refused"))
+}
+
 /// Every start the logs hold. Read before the yields are, so a session that ended before
 /// the read and left its yield listed made no move.
 fn starts(logs: &Path) -> Result<Vec<Started>, Error> {
@@ -257,6 +264,7 @@ impl Pass<'_> {
         };
         let duty = match Duty::read(config, epoch) {
             None => {
+                self.notices.status.running.clear();
                 self.notices.adjudication(None);
                 return;
             }
@@ -285,6 +293,14 @@ impl Pass<'_> {
             return Ok(());
         };
         let mut started = starts(duty.logs)?;
+        self.notices.status.running = started
+            .iter()
+            .filter(|s| s.running && same(&s.record.epoch, epoch.as_str()))
+            .map(|s| Running {
+                card: s.record.card.clone(),
+                opened: s.record.opened,
+            })
+            .collect();
         let listed = call!(with(epoch, "read")?, list_yields, epoch.as_str())?;
         let account = duty.account();
         let mut gate = None;
@@ -293,15 +309,20 @@ impl Pass<'_> {
             if self.interrupt.wait(Duration::ZERO).await {
                 return Ok(());
             }
-            let mine: Vec<&Started> = started
-                .iter()
-                .filter(|s| s.record.of(epoch, line))
-                .collect();
-            if mine.iter().any(|start| start.running) {
+            let mine = started.iter().filter(|s| s.record.of(epoch, line));
+            if mine.clone().any(|start| start.running) {
                 continue;
             }
-            if mine.len() >= duty.tries {
-                let launches: Vec<&str> = mine.iter().map(|start| start.launch.as_str()).collect();
+            // Refused starts still count toward the hourly ceiling. Only stalls
+            // on this yield enter the escalation and its evidence.
+            let mut launches = Vec::new();
+            for start in mine {
+                let marker = exemption(duty.logs, &start.launch);
+                if !marker.try_exists().map_err(|e| Error::io(&marker, e))? {
+                    launches.push(start.launch.as_str());
+                }
+            }
+            if launches.len() >= duty.tries {
                 match escalate(epoch, self.key, line, &launches, duty.tries).await {
                     Ok(written) => {
                         tracing::info!(
@@ -347,6 +368,7 @@ impl Pass<'_> {
                 let Some(read) = read.await else {
                     return Ok(());
                 };
+                self.refusals.observe(account, read.windows);
                 gate = Some(read);
             }
             // The gauge can take a while: what it held up is read again after it, and the
@@ -362,6 +384,9 @@ impl Pass<'_> {
             let Some(gauge) = gate.as_mut() else {
                 break;
             };
+            if self.refused(Some(&account.to_string())) {
+                break;
+            }
             let until = config.push_through.get(&account.to_string());
             match gauge.permission(account, until, OffsetDateTime::now_utc()) {
                 Permission::Start | Permission::Override(_) => {}
@@ -371,7 +396,7 @@ impl Pass<'_> {
                     break;
                 }
             }
-            match start(epoch, self.key, duty, line, now) {
+            match start(epoch, self.key, duty, line, now, self.refusals) {
                 Ok(launch) => {
                     tracing::info!(
                         card = line.card,
@@ -379,6 +404,10 @@ impl Pass<'_> {
                         "cm run: {ADJUDICATE}: started {launch} for {}",
                         line.card
                     );
+                    self.notices.status.running.push(Running {
+                        card: line.card.clone(),
+                        opened: line.opened,
+                    });
                     started.push(Started {
                         launch: launch.to_string(),
                         record: Record::new(epoch, line, now),
@@ -413,6 +442,7 @@ fn start(
     duty: &Duty<'_>,
     line: &types::YieldLine,
     now: u64,
+    refusals: &Refusals,
 ) -> Result<Id, Error> {
     let launch = Id::random().map_err(|e| Error::Input(format!("no launch randomness: {e}")))?;
     let absolute = |path: PathBuf| std::path::absolute(&path).map_err(|e| Error::io(&path, e));
@@ -460,6 +490,10 @@ fn start(
             "--card",
             &line.card,
         ])
+        .arg("--logs")
+        .arg(absolute(duty.logs.to_owned())?)
+        .arg("--refusal")
+        .arg(refusals.watch(&launch, duty.account()).argument()?)
         .arg("--skill")
         .arg(&duty.skill)
         .args([
@@ -625,6 +659,10 @@ pub(crate) struct AdjudicateWorker {
     /// The harness, model, effort and price its spend is recorded with.
     #[arg(long, value_parser = |s: &str| serde_json::from_str::<Box<Kit>>(s))]
     kit: Box<Kit>,
+    #[arg(long, hide = true)]
+    logs: PathBuf,
+    #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Watch>(s))]
+    refusal: Watch,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -682,6 +720,22 @@ impl AdjudicateWorker {
             },
             || Ok(()),
         )?;
+        if account
+            .as_deref()
+            .and_then(|name| run.usage_refusal(name))
+            .is_some()
+        {
+            self.refusal.refused(run.used_tokens);
+            if !run.used_tokens {
+                let marker = exemption(&self.logs, self.launch.as_str());
+                if let Err(error) = fs::write(&marker, []) {
+                    eprintln!(
+                        "cm adjudicate-worker: cannot record stall exemption {}: {error}",
+                        marker.display()
+                    );
+                }
+            }
+        }
         let lane: Id = ADJUDICATE.parse().map_err(Error::Input)?;
         let whose = spend::Whose {
             epoch,
@@ -718,8 +772,9 @@ fn prompt(epoch: &Id, card: &Id, path: &Path, skill: &str, built: &Built) -> Str
     let version = crate::CLI_VERSION;
     let (packet, hash) = (&built.packet, &built.hash);
     format!(
-        "You adjudicate one yield of epoch {epoch}: {card}. Make one write on it, with `cm decide` \
-         or `cm escalate`, and then end the session. Make no other write.
+        "You adjudicate one yield of epoch {epoch}: {card}. Make one successful write on it, with \
+         `cm decide` or `cm escalate`, and then end the session. The only other write allowed is \
+         publishing a replacement as described below.
 
 The `cm` on your PATH is cm {version}, reading this session's tokens. Wherever the skill below \
 shows another form of a command, use these:
@@ -729,7 +784,15 @@ started. Its last line is the SHA-256 a write is given. Read it again before you
 have changed, and decide on what it shows.
 - `cm moves --card {card}` lists the moves that would go through now, and those refused.
 - `cm decide --card {card} <drop|resume> --why-file <file> --packet-sha256 <sha256>` takes a move.
+- `cm decide --card {card} replace --file <path> --at <commit> --on <lane> --why-file <file> --packet-sha256 <sha256>` \
+replaces the subject when `cm moves` lists replace.
 - `cm escalate --card {card} --why-file <file> --packet-sha256 <sha256>` escalates the yield.
+
+For replace, you may first commit and push the new card's file and its why to main in the \
+repository that holds the cards. This does not count as your one write on the yield. A refused \
+replace wrote nothing on the yield. If the new file was refused, correct it, push it and run \
+replace again with the new commit. If the line is stopped or replace is not listed, escalate \
+the yield.
 
 The why file is the TOML document the skill describes, without a `[provenance]` table: cm adds \
 that. No command here takes `--generation` or `--reason`. Give `--checkout <owner>/<name>=<folder>` \

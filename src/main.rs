@@ -33,6 +33,7 @@ mod strict;
 mod telemetry;
 mod tokens;
 mod upgrade;
+mod watch;
 mod work;
 mod worktree;
 
@@ -79,9 +80,9 @@ says. Git runs as you: a commit, checkout, fetch or push cm makes in a worktree 
 repository's hooks and uses your identity, signing, filters and credentials."
 )]
 struct Cli {
-    /// The epoch and its token folder. Defaults to CM_EPOCH, then the user's cm config.
+    /// The epoch and its token folder. Except for watch, defaults to CM_EPOCH, then the user's cm config.
     #[arg(long, global = true)]
-    epoch: Option<Id>,
+    epoch: Vec<Id>,
     /// Print one JSON object.
     #[arg(long, global = true)]
     json: bool,
@@ -106,7 +107,7 @@ enum Command {
     Epoch(EpochCommand),
     /// Ideas.
     #[command(subcommand)]
-    Idea(IdeaCommand),
+    Idea(plan::ideas::Command),
     /// Inspect and judge changes to landed work.
     #[command(subcommand)]
     Clobber(clobber::Command),
@@ -224,6 +225,9 @@ Example settings.toml prices in USD per million tokens
     /// can wait two hours. Run that pass in the background or allow enough time for it
     /// to finish. Both shipping modes need the ship token.
     Run(run::RunArgs),
+    /// Wait for an operator decision, silent loop, start hold or API outage (read tokens).
+    /// Repeat --epoch to select epochs. Without it, watch every epoch with a read token.
+    Watch(watch::Args),
     #[command(hide = true)]
     ShipWorker(run::ShipWorker),
     #[command(hide = true)]
@@ -273,19 +277,31 @@ Example settings.toml prices in USD per million tokens
         #[arg(long)]
         lane: Id,
     },
-    /// Take a move on a yield, with its why (adjudicate token; read for the packet).
+    /// Take a move on a yield with its why (adjudicate and read tokens).
     ///
-    /// Before anything is sent, every commit and `path:line@commit` the why's evidence cites
+    /// Before a move is sent, every commit and `path:line@commit` the why's evidence cites
     /// must resolve in a local checkout, and the packet `cm packet --card` builds now must
     /// still hash to --packet-sha256; otherwise each problem is named and nothing is sent. cm
     /// adds a `[provenance]` table: cm's version, the model and effort from CM_MODEL and
     /// CM_EFFORT, the session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, the packet's
     /// SHA-256, and the full commit each citation resolved to.
+    #[command(
+        after_help = "Replace requires --file, --at and --on. Omit them for other moves.\n\
+        When cm moves lists replace, use the hash from cm packet\n  \
+        cm decide --card 'a~bug~1' replace --file a-2.md --at HEAD --on build \
+        --why-file why.toml --packet-sha256 \"$hash\"\n\n\
+        Before checking the why, cm reads the published file and counts refusals on the subject's line.\n\
+        At two it prints the history and stops without filing a stop card.\n\
+        A refused replace wrote nothing on the yield. If the file was refused, correct it, push it and\n\
+        retry with the new commit. For a stopped line or unlisted move, use `cm escalate`."
+    )]
     Decide {
         #[arg(long)]
         card: Id,
         #[arg(value_enum, value_name = "MOVE")]
         move_word: api::types::MoveWord,
+        #[command(flatten)]
+        replacement: adjudicate::ReplacementArgs,
         #[command(flatten)]
         why: adjudicate::WhyArgs,
     },
@@ -387,20 +403,6 @@ enum EpochCommand {
     Close,
     /// Prune a closed epoch's events (admin).
     Prune,
-}
-
-#[derive(Subcommand)]
-enum IdeaCommand {
-    /// Register an idea's revision from a file at a commit on origin/main (plan).
-    Register {
-        /// The idea's id; the file's name without its extension by default.
-        #[arg(long)]
-        idea: Option<Id>,
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long)]
-        at: String,
-    },
 }
 
 #[derive(Subcommand)]
@@ -725,8 +727,13 @@ pub fn stem(file: &std::path::Path, given: Option<Id>) -> Result<Id, Error> {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, Error> {
+    if cli.epoch.len() > 1 && !matches!(cli.command, Command::Watch(_)) {
+        return Err(Error::Input(
+            "only watch accepts more than one --epoch".into(),
+        ));
+    }
     let ctx = Ctx {
-        epoch: cli.epoch,
+        epoch: cli.epoch.first().cloned(),
         default_epoch: OnceCell::new(),
         config: OnceCell::new(),
         json: cli.json,
@@ -766,9 +773,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Epoch(EpochCommand::Prune) => plan::prune(&ctx).await,
         Command::Limbo(LimboCommand::List) => plan::limbo(&ctx).await,
         Command::Card(CardCommand::Move(args)) => args.run(&ctx).await,
-        Command::Idea(IdeaCommand::Register { idea, file, at }) => {
-            plan::register_idea(&ctx, stem(&file, idea)?, &file, &at).await
-        }
+        Command::Idea(command) => plan::ideas::run(&ctx, command).await,
         Command::Card(CardCommand::Promises { file, declaration }) => {
             promises::check(&file, &declaration)
         }
@@ -832,6 +837,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Run(args) => run::run(&ctx, args).await,
         Command::ShipWorker(worker) => worker.run(&ctx).await,
         Command::AdjudicateWorker(worker) => worker.run(&ctx).await,
+        Command::Watch(args) => args.run(&ctx, cli.epoch).await,
         Command::Board { web: false } => plan::board(&ctx).await,
         Command::Board { web: true } => board::serve::serve(&ctx).await,
         Command::Packet {
@@ -852,10 +858,18 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Decide {
             card,
             move_word,
+            replacement,
             why,
-        } => adjudicate::take(&ctx, &card, move_word, why).await,
+        } => adjudicate::take(&ctx, &card, move_word, replacement, why).await,
         Command::Escalate { card, why } => {
-            adjudicate::take(&ctx, &card, api::types::MoveWord::Escalate, why).await
+            adjudicate::take(
+                &ctx,
+                &card,
+                api::types::MoveWord::Escalate,
+                Default::default(),
+                why,
+            )
+            .await
         }
         Command::Events { after, lineage } => plan::events(&ctx, after, lineage).await,
         Command::Health => plan::health(&ctx).await,
