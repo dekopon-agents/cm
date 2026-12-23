@@ -13,6 +13,7 @@ mod setup;
 mod ship;
 mod wait;
 
+pub(crate) use gauge::Account;
 pub(crate) use refusal::Watch;
 pub(crate) use repeat::{AdjudicateWorker, CheckDraft, WorkerPlan, manual, read_lanes, usage};
 pub(crate) use setup::wait_for_claims;

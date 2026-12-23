@@ -24,6 +24,43 @@ the epoch recorded with the claim when `--epoch` is omitted.
 The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0` and its release.
 `main` merges through a merge queue.
 
+## A subscription login for the API
+
+The API reads each subscription's usage with a login of its own, never the one the `claude` or
+`codex` CLI uses. `cm auth login <account>` makes that login in cm's own process, checks it and
+stores it in 1Password. It needs no token and no API, and starts no vendor program. Run it
+yourself in a terminal. It refuses without one on stdin and stderr.
+
+```sh
+cm auth login claude:example --no-store
+cm auth login claude:example
+cm auth login codex
+```
+
+For `claude:<profile>`, open the address cm prints and paste back the code. The login asks for
+the scope `user:profile` alone. For `codex`, enter the code cm prints on the page it names. cm
+then checks, in this order:
+
+1. Scopes (Claude): the vendor granted exactly what was asked.
+2. Identity: the login is in the organisation the account's own CLI is logged in to, read from
+   `~/.claude-<profile>/.claude.json` or `~/.codex/auth.json`.
+3. Usage: one read, with the User-Agent the API sends, answers with a five-hour or a weekly
+   window. cm prints the windows' names and no numbers.
+4. Denial (Claude): a one-token model request is refused with 401 or 403.
+
+The first check that fails is named, the login is dropped and cm exits non-zero. No token,
+organisation id or account id is printed.
+
+`--no-store` starts no `op` and drops the login at the end. It reads usage six times, ten
+seconds apart, and fails if any read is rate limited.
+
+Otherwise cm starts `op item edit cm-api-login-<name> --vault cm-api` once, which asks for one
+Touch ID, with the whole item as JSON on its stdin. In the name `:` becomes `-`, so
+`claude:example` is `cm-api-login-claude-example`. The item, a Secure Note whose concealed field
+`credential` holds the login, must already exist. cm keeps no copy. It prints the first 8 hex
+digits of the stored document's SHA-256 and the reload command to run next. The reload's answer
+shows the same digits once the API holds the login.
+
 ## Ideas
 
 `cm idea register --at <commit> <file>...` reads the files at a commit on `origin/main` with
