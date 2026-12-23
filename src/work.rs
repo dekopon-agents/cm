@@ -1725,7 +1725,12 @@ fn pin(adopted: &Adopted) -> types::Pin {
 /// push of `head` may have landed, saying so with the one command that finishes.
 enum Pushing {
     Stop(Error),
-    Unsure { said: Error, head: Oid },
+    /// The card was cancelled, so nothing is pushed or reported.
+    Cancelled,
+    Unsure {
+        said: Error,
+        head: Oid,
+    },
 }
 
 impl From<Error> for Pushing {
@@ -1742,22 +1747,56 @@ type Worked = (types::RevisionBody, Vec<Adopted>, Option<Oid>);
 /// on main.
 type Ready = (types::ResultBody, Vec<Adopted>, Option<Oid>);
 
-/// Makes a read the push waits on again while its command fails, as it does without a network,
-/// up to `until`. With no such time it is made once. What the read answered is final, a refusal
-/// cm makes of it included.
-async fn reread<T>(until: Option<u64>, read: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
-    let mut wait = Duration::from_secs(1);
-    loop {
-        match read() {
-            Err(error @ Error::Tool { .. })
-                if until.is_some_and(|end| crate::tokens::now() + wait.as_secs() < end) =>
-            {
-                eprintln!("cm: {error}; trying again in {}s", wait.as_secs());
-                tokio::time::sleep(wait).await;
-                wait = (wait * 2).min(Duration::from_secs(60));
-            }
-            read => return read,
+/// What `cm work` knows of a push. A `cm submit` by hand knows none of it.
+#[derive(Clone, Copy, Default)]
+struct Bounds<'a> {
+    /// Where a merge card's branch stood when its clone was made.
+    merge_tip: Option<&'a Oid>,
+    /// When the reads before the push are no longer tried again. With none they are made once.
+    until: Option<u64>,
+    /// The file the loop makes once the card is cancelled.
+    cancellation: Option<&'a Path>,
+}
+
+impl Bounds<'_> {
+    /// Stops a push for a card that was cancelled since its harness ended.
+    fn uncancelled(&self) -> Result<(), Pushing> {
+        match cancelled(self.cancellation)? {
+            true => Err(Pushing::Cancelled),
+            false => Ok(()),
         }
+    }
+
+    /// Makes a read the push waits on again while its command fails, as it does without a
+    /// network, up to `until` or the card's cancellation. What the read answered is final, a
+    /// refusal cm makes of it included.
+    async fn reread<T>(&self, read: impl Fn() -> Result<T, Error>) -> Result<T, Pushing> {
+        let mut wait = Duration::from_secs(1);
+        loop {
+            let answer = read();
+            self.uncancelled()?;
+            match answer {
+                Err(error @ Error::Tool { .. })
+                    if self
+                        .until
+                        .is_some_and(|end| crate::tokens::now() + wait.as_secs() < end) =>
+                {
+                    eprintln!("cm: {error}; trying again in {}s", wait.as_secs());
+                    tokio::time::sleep(wait).await;
+                    self.uncancelled()?;
+                    wait = (wait * 2).min(Duration::from_secs(60));
+                }
+                answer => return Ok(answer?),
+            }
+        }
+    }
+}
+
+/// Whether the loop has made the file that says the card was cancelled.
+fn cancelled(marker: Option<&Path>) -> Result<bool, Error> {
+    match marker {
+        Some(path) => path.try_exists().map_err(|error| Error::io(path, error)),
+        None => Ok(false),
     }
 }
 
@@ -1766,14 +1805,13 @@ async fn reread<T>(until: Option<u64>, read: impl Fn() -> Result<T, Error>) -> R
 /// pushed to main, and each adopted file as that commit holds it. Every refusal cm can make
 /// comes before the push. Once a direct push may have landed, a failure ends with the one
 /// command that finishes; a plain submit never picks up from an earlier one. On a pull-request
-/// card the reads of main and of the pull request are tried again up to `until` ([`reread`]).
+/// card the reads of main and of the pull request are tried again ([`Bounds::reread`]).
 async fn worked(
     dir: &Path,
     file: &ClaimFile,
     args: &SubmitArgs,
     adopts: Vec<Adopt>,
-    merge_tip: Option<&Oid>,
-    until: Option<u64>,
+    bounds: Bounds<'_>,
 ) -> Result<Worked, Pushing> {
     let summary = args.summary.as_deref().ok_or(Error::Input(
         "a work card's submission needs --summary".to_owned(),
@@ -1789,7 +1827,9 @@ async fn worked(
     public(summary)?;
     let place = file.place()?;
     let merge = match &place {
-        Place::Merge(_, accepted) => Some((accepted, merge_tip.ok_or(Error::MergeNeedsLoop)?)),
+        Place::Merge(_, accepted) => {
+            Some((accepted, bounds.merge_tip.ok_or(Error::MergeNeedsLoop)?))
+        }
         _ => None,
     };
     let branch = match &place {
@@ -1807,7 +1847,7 @@ async fn worked(
             }
             worktree::commit_all(dir, summary)?;
             let head = file.head(dir)?;
-            let tip = reread(until, || crate::git::main_tip(dir)).await?;
+            let tip = bounds.reread(|| crate::git::main_tip(dir)).await?;
             if let Some((accepted, _)) = merge
                 && !worktree::merge_history(dir, accepted, &head, &tip)?
             {
@@ -1818,17 +1858,19 @@ async fn worked(
             }
             let merge_base = crate::git::merge_base(dir, &tip, &head)?;
             let patch = worktree::patch_id(dir, &merge_base, &head, merge.is_some())?;
-            let listed = reread(until, || match target.pull {
-                Some(number) => worktree::adopted(dir, &repo.shown, number, name).map(Some),
-                None => worktree::proposed(dir, &repo.shown, name, &head),
-            })
-            .await?;
+            let listed = bounds
+                .reread(|| match target.pull {
+                    Some(number) => worktree::adopted(dir, &repo.shown, number, name).map(Some),
+                    None => worktree::proposed(dir, &repo.shown, name, &head),
+                })
+                .await?;
             if merge.is_some() && listed.is_none() {
                 return Err(Error::Input(format!(
                     "the merge branch {name} has no open pull request"
                 ))
                 .into());
             }
+            // `reread` has just looked for a cancellation, so the push needs no look of its own.
             worktree::push_to(dir, &repo, name, &head, merge.map(|(_, start)| start))?;
             let pull = worktree::opened(dir, &repo.shown, name, &head, listed, title, summary)?;
             Ok((
@@ -1851,7 +1893,7 @@ async fn worked(
                 )
                 .into());
             }
-            let pushed = push_to_main(dir, file, &adopts, args)?;
+            let pushed = push_to_main(dir, file, &adopts, args, bounds)?;
             let files = read(dir, adopts, &pushed)
                 .map_err(|e| Pushing::Stop(on_main(e, dir, file, &pushed, args)))?;
             Ok((commit_revision(pushed.to_string()), files, Some(pushed)))
@@ -1921,6 +1963,7 @@ fn push_to_main(
     file: &ClaimFile,
     adopts: &[Adopt],
     args: &SubmitArgs,
+    bounds: Bounds<'_>,
 ) -> Result<Oid, Pushing> {
     for _ in 0..3 {
         let tip = crate::git::main_tip(dir)?;
@@ -1963,6 +2006,7 @@ fn push_to_main(
                 ))
             })?;
         }
+        bounds.uncancelled()?;
         match crate::git::push_main(dir, &head) {
             Ok(crate::git::Pushed::Landed) => return Ok(head),
             Ok(crate::git::Pushed::Moved) => {}
@@ -2004,8 +2048,7 @@ async fn prepared(
     held: &Held,
     args: &SubmitArgs,
     usage: Option<types::Usage>,
-    merge_tip: Option<&Oid>,
-    until: Option<u64>,
+    bounds: Bounds<'_>,
 ) -> Result<Ready, Pushing> {
     let (revision, files, pushed) = match (held, &args.commit) {
         (Held::Worktree { file, .. }, _) if file.card_kind != CardKind::Work => {
@@ -2025,7 +2068,7 @@ async fn prepared(
         }
         (Held::Worktree { dir, file }, None) => {
             let adopts = adoptions(file, &args.adopt)?;
-            worked(dir, file, args, adopts, merge_tip, until).await?
+            worked(dir, file, args, adopts, bounds).await?
         }
         (Held::Bare { .. }, Some(commit)) => (commit_revision(commit.clone()), Vec::new(), None),
         (Held::Bare { .. }, None) => {
@@ -2080,9 +2123,12 @@ pub async fn submit(ctx: &Ctx, args: SubmitArgs) -> Result<(), Error> {
     if same(held.lane().as_str(), worktree::MERGE) {
         return Err(Error::MergeNeedsLoop);
     }
-    match prepared(&held, &args, usage, None, None).await {
+    match prepared(&held, &args, usage, Bounds::default()).await {
         Ok(ready) => ctx.answer(&sent(&held, ready, &args, Error::retried).await?),
         Err(Pushing::Stop(error) | Pushing::Unsure { said: error, .. }) => Err(error),
+        Err(Pushing::Cancelled) => Err(Error::Input(
+            "the card was cancelled: nothing was pushed".to_owned(),
+        )),
     }
 }
 
@@ -2676,9 +2722,11 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
     let account = plan.configured_account().or_else(telemetry::account);
     let launch = held.launch(account.as_deref());
     let cancellation = worker.setup_status.as_deref().map(setup::cancellation);
-    let check_cancellation = || match &cancellation {
-        Some(path) => path.try_exists().map_err(|error| Error::io(path, error)),
-        None => Ok(false),
+    let bounds = Bounds {
+        merge_tip: merge_tip.as_ref(),
+        // The harness is cut at the same time, so what is left is for the report.
+        until: lease_until.map(|end| end.saturating_sub(harness::LEFT)),
+        cancellation: cancellation.as_deref(),
     };
     enum OnRefusal {
         Retry,
@@ -2691,8 +2739,13 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
             trace.text("gen_ai.request.model", &kit.model);
             trace.text("cm.effort", &kit.effort);
         }
-        let cancelled =
-            || check_cancellation().inspect_err(|_| trace.failed(Failure::CancellationCheck));
+        let cancelled = || {
+            cancelled(bounds.cancellation).inspect_err(|_| trace.failed(Failure::CancellationCheck))
+        };
+        let left_alone = || {
+            trace.outcome("cancelled");
+            eprintln!("cm work: card cancelled, leaving the worktree without reporting");
+        };
         if cancelled()? {
             trace.outcome("cancelled");
             return Ok(());
@@ -2752,8 +2805,7 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }
         let ended = match run.status {
             Ran::Cancelled => {
-                trace.outcome("cancelled");
-                eprintln!("cm work: card cancelled, leaving the worktree without reporting");
+                left_alone();
                 return Ok(());
             }
             Ran::Exited(status) if !status.success() => {
@@ -2822,17 +2874,15 @@ pub async fn work(ctx: &Ctx, args: WorkArgs) -> Result<(), Error> {
         }
         let result = trace
             .in_scope(report_worker(
-                &held,
-                run.status,
-                usage,
-                outcome,
-                refusal,
-                ended,
-                merge_tip.as_ref(),
+                &held, run.status, usage, outcome, refusal, ended, bounds,
             ))
             .await;
         let written = match result {
-            Ok(written) => written,
+            Ok(Some(written)) => written,
+            Ok(None) => {
+                left_alone();
+                return Ok(());
+            }
             Err((failure, error)) => {
                 trace.failed(ending.err().unwrap_or(failure));
                 return Err(error);
@@ -2861,8 +2911,9 @@ fn refusal_ask(dir: &Path, kit: &crate::spend::Kit, line: &str) -> Outcome {
 }
 
 // A preparation error can lead to a successful release. Keep the worker's
-// failure separate from the outcome of sending that release.
-type WorkerReport = Result<types::Written, (Failure, Error)>;
+// failure separate from the outcome of sending that release. There is no receipt when the card
+// was cancelled before its push: nothing is reported.
+type WorkerReport = Result<Option<types::Written>, (Failure, Error)>;
 
 async fn report_worker(
     held: &Held,
@@ -2871,7 +2922,7 @@ async fn report_worker(
     outcome: Outcome,
     refusal: Option<String>,
     ended: String,
-    merge_tip: Option<&Oid>,
+    bounds: Bounds<'_>,
 ) -> WorkerReport {
     let closing = |reason: String| types::Closing {
         reason,
@@ -2893,7 +2944,7 @@ async fn report_worker(
         }
         Outcome::Ask(ask) => Ok(Report::Ask { body: closing(ask) }),
         Outcome::Submit { summary, adopt } => {
-            return submitted(held, summary, adopt, usage, merge_tip).await;
+            return submitted(held, summary, adopt, usage, bounds).await;
         }
         Outcome::Blocked(why) => Ok(Report::setup_release(
             format!("the reader could not check the subject: {why}"),
@@ -2909,6 +2960,7 @@ async fn report_worker(
     match report {
         Ok(report) => delivered(held, Signer::Lane, report, Error::unfinal)
             .await
+            .map(Some)
             .map_err(|error| (Failure::Report, error)),
         Err(stop) => stopped(held, stop, Stop::Work(usage))
             .await
@@ -2923,7 +2975,7 @@ async fn submitted(
     summary: String,
     adopt: Vec<String>,
     usage: Option<types::Usage>,
-    merge_tip: Option<&Oid>,
+    bounds: Bounds<'_>,
 ) -> WorkerReport {
     let mut args = SubmitArgs {
         holder: Holder::default(),
@@ -2937,25 +2989,20 @@ async fn submitted(
             )
         }),
     };
-    // The harness is cut at the same time, so what is left is for the report.
-    let until = match held {
-        Held::Worktree { file, .. } => file
-            .lease_until
-            .map(|end| end.saturating_sub(harness::LEFT)),
-        Held::Bare { .. } => None,
-    };
-    let ready = match prepared(held, &args, usage.clone(), merge_tip, until).await {
+    let ready = match prepared(held, &args, usage.clone(), bounds).await {
         Err(Pushing::Unsure { said, head }) => {
             eprintln!("cm: {said}");
             args.commit = Some(head.to_string());
-            prepared(held, &args, usage.clone(), merge_tip, until).await
+            prepared(held, &args, usage.clone(), bounds).await
         }
         ready => ready,
     };
     match ready {
         Ok(ready) => sent(held, ready, &args, Error::unfinal)
             .await
+            .map(Some)
             .map_err(|error| (Failure::Report, error)),
+        Err(Pushing::Cancelled) => Ok(None),
         Err(Pushing::Stop(stop) | Pushing::Unsure { said: stop, .. }) => {
             stopped(held, stop, Stop::Work(usage))
                 .await

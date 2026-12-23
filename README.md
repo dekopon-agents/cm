@@ -552,6 +552,7 @@ don't give the lane's `worktrees`.
 A worker with a finished result reads `main` and the pull request before it pushes a branch. If
 `git fetch` or `gh` fails there, it tries again, at most a minute apart, until ten minutes before
 the lease ends. It never repeats a push, and a direct commit to `main` stops at the first failure.
+If the card is cancelled in the meantime, it pushes and reports nothing.
 
 When a loop pass sees a card cancellation, it asks that card's worker to stop, even
 after a loop restart. The harness gets the same five-second grace period as at lease
