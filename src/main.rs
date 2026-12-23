@@ -437,6 +437,9 @@ enum EpochCommand {
     /// it to a running epoch, it prints the lanes the table adds and drops (read); without a
     /// read token it says it can't compare, and sends it. A lane is dropped only once it holds
     /// no live card, and its name can't be used again in that epoch.
+    ///
+    /// A claude-print kit names its models by full ID, such as claude-opus-5-6. A table with
+    /// an alias such as opus is refused before anything is sent.
     #[command(after_help = "For example:\n  cm --epoch demo epoch apply epochs/demo.toml")]
     Apply { file: PathBuf },
     /// Close the epoch once every card in it has shipped or been cancelled (admin).
