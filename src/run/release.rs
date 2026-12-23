@@ -2314,6 +2314,7 @@ async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, 
     let draft = git::Draft::read(&file)?;
     let body = types::CardBody {
         file: git::publish(&draft)?,
+        follows: None,
         lane: "owner".to_owned(),
     };
     call!(plan, create_card, epoch.as_str(), card.as_str(), &body)?;
