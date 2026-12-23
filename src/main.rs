@@ -24,6 +24,7 @@ mod lanes;
 mod line;
 mod plan;
 mod promises;
+mod review;
 mod run;
 mod setup;
 mod spawn;
@@ -165,6 +166,8 @@ enum Command {
     /// A report that gets no answer, or is refused for
     /// its token or this cm's version, is kept in .cm/unsent.json, and `--resend` sends it.
     Work(work::WorkArgs),
+    /// Review a pull request or commit range in a fresh clone, without a claim.
+    Review(review::Args),
     /// Check the 5-hour and weekly limits for an account (no token or API).
     /// Only reported windows apply. Each ceiling is 100% minus the [reserve] percentage.
     /// Defaults keep 0% for 5 hours and 5% for Codex or 10% for Claude weekly.
@@ -818,6 +821,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             command: Some(SpendCommand::Reset),
         } => spend::reset(&ctx),
         Command::Work(args) => work::work(&ctx, args).await,
+        Command::Review(args) => review::run(ctx, args).await,
         Command::Usage { account, settings } => run::usage(&ctx, &account, settings.as_deref()),
         Command::Note { holder, note } => work::note(&ctx, &holder, note).await,
         Command::Submit(args) => work::submit(&ctx, args).await,
@@ -931,6 +935,7 @@ async fn execute(cli: Cli) -> ExitCode {
             | Command::ShipWorker(_)
             | Command::AdjudicateWorker(_)
             | Command::Work(_)
+            | Command::Review(_)
             | Command::Claim(_)
             | Command::Answer(_)
             | Command::Submit(_)

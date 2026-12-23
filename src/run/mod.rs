@@ -14,7 +14,9 @@ mod ship;
 mod wait;
 
 pub(crate) use refusal::Watch;
-pub(crate) use repeat::{AdjudicateWorker, CheckDraft, WorkerPlan, manual, read_lanes, usage};
+pub(crate) use repeat::{
+    AdjudicateWorker, CheckDraft, WorkerPlan, manual, read_lanes, review_plan, usage,
+};
 pub(crate) use setup::wait_for_claims;
 pub(crate) use ship::machine_wait;
 pub(crate) use wait::Status;

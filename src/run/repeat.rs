@@ -1714,16 +1714,31 @@ impl Settings {
 /// A standalone check has no lane table. Only the requested profile needs to exist locally.
 pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<(), Error> {
     let account = Account::parse(name).map_err(|error| Error::Input(error.to_string()))?;
-    let mut entries = account_overrides(settings)?;
-    let until = entries.push_through.remove(name);
-    let gauge_override = entries.gauge_override.remove(name);
+    let entries = account_overrides(settings)?;
     let profile = profile::<&str>(account)?;
-    let mut gate = Gate::manual(
+    let reason = permission(
+        name,
         account,
         profile.as_ref().map(|p| p.path.as_path()),
         entries.reserve(name),
-        gauge_override.as_ref(),
-    );
+        entries,
+    )?;
+    ctx.show(
+        &serde_json::json!({"account": name, "may_start": true, "reason": reason}),
+        || format!("{account} may start ({reason})"),
+    )
+}
+
+fn permission(
+    name: &str,
+    account: Account<'_>,
+    dir: Option<&Path>,
+    reserve: Reserve,
+    mut entries: AccountEntries,
+) -> Result<String, Error> {
+    let until = entries.push_through.remove(name);
+    let gauge_override = entries.gauge_override.remove(name);
+    let mut gate = Gate::manual(account, dir, reserve, gauge_override.as_ref());
     let reason = match gate.permission(account, until.as_ref(), OffsetDateTime::now_utc()) {
         Permission::Start => "below all applicable ceilings".to_owned(),
         Permission::Override(owner) => format!("gauge override {owner}"),
@@ -1737,10 +1752,92 @@ pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<()
             });
         }
     };
-    ctx.show(
-        &serde_json::json!({"account": name, "may_start": true, "reason": reason}),
-        || format!("{account} may start ({reason})"),
-    )
+    Ok(reason)
+}
+
+pub(crate) struct ReviewPlan {
+    pub(crate) kit: Kit,
+    pub(crate) command: Vec<String>,
+    pub(crate) account: String,
+    pub(crate) profile: Option<PathBuf>,
+    pub(crate) origin: String,
+}
+
+fn model_row<'a>(
+    table: &'a crate::lanes::Lanes,
+    lane: &str,
+) -> Option<&'a types::LaneRowModelLane> {
+    match table.row(lane)? {
+        types::LaneRow::ModelLane(row) => Some(row),
+        _ => None,
+    }
+}
+
+/// Resolve the same model and usage authorization as the runner, without needing
+/// worker directories or treating an unrelated fallback origin as the requested repo.
+pub(crate) fn review_plan(
+    lane: &Id,
+    repo: &str,
+    lanes: &Path,
+    settings: &Path,
+    use_reserves: bool,
+) -> Result<ReviewPlan, Error> {
+    let table = read_lanes(lanes)?;
+    let row =
+        model_row(&table, lane.as_str()).ok_or_else(|| Error::UnknownWorkerLane(lane.clone()))?;
+    let runner = read_settings(settings)?;
+    let kit = &row.kit;
+    let command = runner.command(&kit.harness, &kit.model, &kit.effort);
+    let profile_name = runner
+        .lane(lane.as_str())
+        .and_then(|s| s.profile.as_deref());
+    let account = Account::for_harness(&kit.harness, profile_name)
+        .map_err(|e| e.to_string())
+        .and_then(|account| {
+            profile::<&str>(account)
+                .map(|p| (account, p.map(|p| p.path)))
+                .map_err(|e| e.to_string())
+        });
+    let entries = runner.overrides(settings);
+    let origins = runner.repository_origins();
+    match (command, account, entries, origins) {
+        (Some(command), Ok((account, profile)), Ok(entries), Ok(origins)) => {
+            let origin = origins
+                .and_then(|mut map| map.remove(&repo.to_ascii_lowercase()))
+                .unwrap_or_else(|| format!("https://github.com/{repo}.git"));
+            let name = account.to_string();
+            let reserve = if use_reserves {
+                entries.reserve(&name)
+            } else {
+                Reserve::default()
+            };
+            let reason = permission(&name, account, profile.as_deref(), reserve, entries)?;
+            eprintln!("cm review: {account} may start ({reason})");
+            Ok(ReviewPlan {
+                kit: runner.kit(&kit.harness, &kit.model, &kit.effort),
+                command,
+                account: name,
+                profile,
+                origin,
+            })
+        }
+        (command, account, entries, origins) => {
+            let mut problems = Vec::new();
+            if command.is_none() {
+                problems.push(format!(
+                    "harness {} has no command in settings",
+                    kit.harness
+                ));
+            }
+            problems.extend(account.err());
+            problems.extend(entries.err().map(|e| e.to_string()));
+            problems.extend(origins.err().map(|e| e.to_string()));
+            Err(Error::WorkerSettings {
+                lane: lane.clone(),
+                problems,
+            })
+        }
+    }
 }
 
 pub(crate) struct WorkerPlan {
@@ -2097,10 +2194,7 @@ struct Model<'a> {
 
 impl<'a> Model<'a> {
     fn lane(config: &'a Config, lane: &str) -> Result<Self, Error> {
-        let row = config.table.body.lanes.iter().find_map(|row| match row {
-            types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
-            _ => None,
-        });
+        let row = model_row(&config.table, lane);
         let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
         let kit = &row.kit;
         let repositories = config.repositories.as_ref();
