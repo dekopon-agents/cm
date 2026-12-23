@@ -64,8 +64,6 @@ pub enum Error {
     },
     /// What the command was given does not hold.
     Input(String),
-    /// A write that changes a card was given no usable reason: nothing was sent.
-    Reason(crate::reason::Problem),
     Review(crate::review::Failure),
     /// `connector add` found a file where it would write the secret: nothing was sent.
     SecretExists(PathBuf),
@@ -210,7 +208,6 @@ impl Error {
             | Self::BadReply { .. }
             | Self::Tool { .. }
             | Self::Io { .. }
-            | Self::Reason(_)
             | Self::Review(_)
             | Self::Input(_)
             | Self::SecretExists(_)
@@ -267,7 +264,6 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Reason(problem) => problem.fmt(f),
             Self::Review(why) => write!(f, "review: {why}"),
             Self::Refused(p) | Self::Token(p) => write!(f, "refused {p}"),
             Self::Upgrade { min, sentence } => {
