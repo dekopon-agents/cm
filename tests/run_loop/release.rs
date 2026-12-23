@@ -1696,6 +1696,8 @@ fn a_major_floor_from_1_0_cuts_nothing_and_files_one_owner_card() {
         &rig.path("ledger/origin.git"),
         &["show", &format!("main:cards/{card}.md")],
     );
+    let header = format!("+++\nname = \"cmrn:demo:card/{card}\"\nrelies_on = []\n");
+    assert!(file.starts_with(&header), "{file}");
     assert!(file.contains("classes = [\"owner-question\"]"), "{file}");
     assert!(file.contains(&head) && file.contains("v1.4.0"), "{file}");
     has_line(

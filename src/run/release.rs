@@ -27,6 +27,7 @@ use crate::api::{self, types};
 use crate::error::Error;
 use crate::git;
 use crate::id::Id;
+use crate::line::card_name;
 use crate::plan::{call, with};
 use crate::spawn::Class;
 
@@ -2298,8 +2299,9 @@ async fn file_owner_card(epoch: &Id, s: &Release, held: &Held) -> Result<Id, Err
     file_card(epoch, s, card, &text).await
 }
 
-/// Writes `text` as the owner card `card`'s file in `owner_cards`, pushes it to its
-/// repository's `main` and creates the card on the `owner` lane.
+/// Writes `text`, headed as the card it is filed as, in `owner_cards` as the owner card
+/// `card`'s file, pushes it to its repository's `main` and creates the card on the `owner`
+/// lane.
 async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, Error> {
     let folder = s.owner_cards.as_ref().ok_or_else(|| {
         Error::Input(format!(
@@ -2310,7 +2312,7 @@ async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, 
     // The client first: without a plan token, nothing is written or pushed.
     let plan = with(epoch, "plan")?;
     let file = folder.join(format!("{card}.md"));
-    write_new(&file, text)?;
+    write_new(&file, &headed(epoch, &card, text))?;
     let draft = git::Draft::read(&file)?;
     let body = types::CardBody {
         file: git::publish(&draft)?,
@@ -2319,6 +2321,18 @@ async fn file_card(epoch: &Id, s: &Release, card: Id, text: &str) -> Result<Id, 
     };
     call!(plan, create_card, epoch.as_str(), card.as_str(), &body)?;
     Ok(card)
+}
+
+/// `text` with the header lines every card needs and the loop's owner cards share, right under
+/// its opening `+++`: the `name` it is filed under, and that it relies on nothing. Written when
+/// the card is filed, so one an older cm left queued gets them too.
+fn headed(epoch: &Id, card: &Id, text: &str) -> String {
+    let name = card_name(epoch, card.as_str());
+    text.replacen(
+        "+++\n",
+        &format!("+++\nname = \"{name}\"\nrelies_on = []\n"),
+        1,
+    )
 }
 
 /// Creates `file` holding `text`. A file already there is taken only when it is a regular file

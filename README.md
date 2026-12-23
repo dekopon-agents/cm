@@ -999,7 +999,10 @@ or the owner last answered its stop card, in each epoch's own order. A refusal i
 the merge lane's cap are not. At two, nothing is registered or pushed: cm prints the line's history,
 and files one stop card, `<line>-stopped`, on `owner` in the epoch of the newest version, its file
 beside that version's, alone on origin's main without moving the checkout. If a stop card is already waiting, cm names it and files
-nothing; if it can't file one, it prints the card's text and why. Once the stop card ships, the
+nothing; if it can't file one, it prints the card's text and why. A card on `owner` named
+`<line>-stopped` or `<line>-stopped-<n>` with the class `owner-question` is the line's stop card
+whatever its title, so one filed by hand counts. Where the owner has already answered, the refusal
+ends with the `cm answer` command that records it on the stop card. Once the stop card ships, the
 next version registers, and the owner's answer is printed above its output.
 
 `cm card cancel` and `cm card bug` read first and send nothing when they would end work in
