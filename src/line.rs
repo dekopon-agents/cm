@@ -43,7 +43,7 @@ struct RefusedLine {
     epochs: Vec<Epoch>,
     versions: Vec<Version>,
     refusals: usize,
-    live: Option<String>,
+    live: Option<StopCard>,
 }
 
 impl RefusedLine {
@@ -87,8 +87,7 @@ async fn count(new: &New<'_>) -> Result<Option<RefusedLine>, Error> {
     }
     let live = stops
         .into_iter()
-        .find(|s| matches!(s.standing, Standing::Live))
-        .map(|s| s.card);
+        .find(|s| matches!(s.standing, Standing::Live));
     Ok(Some(RefusedLine {
         checkout,
         epochs,
@@ -104,8 +103,9 @@ pub async fn check(new: New<'_>) -> Result<(), Error> {
         return Ok(());
     };
     let stop = match line.live {
-        Some(card) => Stop::Live {
+        Some(StopCard { card, epoch, .. }) => Stop::Live {
             card,
+            epoch,
             history: rows(&line.versions, None),
         },
         None => file(&new, &mut line).await,
@@ -139,8 +139,12 @@ pub enum Stop {
         epoch: Id,
         history: String,
     },
-    /// Already waiting for the owner: nothing filed.
-    Live { card: String, history: String },
+    /// Already waiting for the owner in that epoch: nothing filed.
+    Live {
+        card: String,
+        epoch: Id,
+        history: String,
+    },
     /// Written but not filed: its text, and why.
     Unfiled {
         card: String,
@@ -163,7 +167,7 @@ impl fmt::Display for Stopped {
         };
         let (card, history) = match stop {
             Stop::Filed { card, history, .. }
-            | Stop::Live { card, history }
+            | Stop::Live { card, history, .. }
             | Stop::Unfiled { card, history, .. } => (card, history),
         };
         writeln!(f, "the card line's versions:\n{history}")?;
@@ -173,9 +177,13 @@ impl fmt::Display for Stopped {
         )?;
         match stop {
             Stop::Filed { card, epoch, .. } => {
-                write!(f, "\nfiled {card} on owner in epoch {epoch}")
+                write!(f, "\nfiled {card} on owner in epoch {epoch}")?;
+                answer_with(f, epoch, card)
             }
-            Stop::Live { card, .. } => write!(f, "\n{card} is already waiting: nothing filed"),
+            Stop::Live { card, epoch, .. } => {
+                write!(f, "\n{card} is already waiting: nothing filed")?;
+                answer_with(f, epoch, card)
+            }
             Stop::Unfiled {
                 card, text, why, ..
             } => write!(
@@ -184,6 +192,14 @@ impl fmt::Display for Stopped {
             ),
         }
     }
+}
+
+/// How the operator records an answer the owner has already given to the stop card.
+fn answer_with(f: &mut fmt::Formatter<'_>, epoch: &Id, card: &str) -> fmt::Result {
+    write!(
+        f,
+        "\nIf the owner has already answered, the operator records it with: cm --epoch {epoch} answer --card {card} ship --commit <commit that holds the answer> --summary \"<the answer>\". Then register this version again."
+    )
 }
 
 /// One epoch as read: its events and its board.
@@ -545,7 +561,7 @@ impl Line {
 
     /// Every stop card of the line: an `owner` card `<stem>-stopped` or `<stem>-stopped-<n>`
     /// whose file, the one at the commit it was registered at whose bytes hash to its
-    /// registered hash, is a stop card of the line, read.
+    /// registered hash, has the class `owner-question`, read. Its title is its writer's own.
     async fn stops(
         &self,
         token: &Id,
@@ -556,13 +572,14 @@ impl Line {
         let mut stops = Vec::new();
         for made in &self.created {
             let card = made.card.to_ascii_lowercase();
-            let Some(stem) = self.stems.iter().find(|stem| {
+            let named = self.stems.iter().any(|stem| {
                 after(&card, &format!("{stem}-stopped")).is_some_and(|rest| {
                     rest.is_empty() || rest.strip_prefix('-').is_some_and(digits)
                 })
-            }) else {
+            });
+            if !named {
                 continue;
-            };
+            }
             let epoch = &epochs[made.epoch];
             let view = read_card(&client, epoch, &made.card).await?;
             if !same(&view.line.lane, "owner") {
@@ -579,7 +596,8 @@ impl Line {
                         made.card, epoch.name
                     ))
                 })?;
-            if !stop_header(&header, stem) {
+            let asks = |class: &String| class.eq_ignore_ascii_case("owner-question");
+            if !header.classes.iter().any(asks) {
                 continue;
             }
             let standing = match view.line.state {
@@ -592,6 +610,7 @@ impl Line {
             };
             stops.push(StopCard {
                 card: made.card.clone(),
+                epoch: epoch.name.clone(),
                 standing,
             });
         }
@@ -607,20 +626,6 @@ async fn read_card(client: &api::Client, epoch: &Epoch, card: &str) -> Result<Ca
             epoch.name
         ))
     })
-}
-
-/// Whether a card file's header is the stop card's of the line `stem`, as [`text`] writes it.
-fn stop_header(header: &Header, stem: &str) -> bool {
-    let asks = header
-        .classes
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case("owner-question"));
-    let titled = header
-        .title
-        .as_deref()
-        .and_then(|t| after(t, &format!("The card line {stem} stopped after ")))
-        .is_some();
-    asks && titled
 }
 
 /// A gate's judgement in a row: the gate, its verdict, and its first `fizzle:` line. A
@@ -821,6 +826,7 @@ enum Ending {
 /// A stop card of the line.
 struct StopCard {
     card: String,
+    epoch: Id,
     standing: Standing,
 }
 
@@ -905,28 +911,39 @@ fn rows(versions: &[Version], costs: Option<&Costs>) -> String {
     rows.join("\n")
 }
 
-/// The stop card's text.
-fn text(stem: &str, repo: &str, refusals: usize, versions: &[Version], history: &str) -> String {
-    let settles =
-        versions
-            .last()
-            .and_then(|v| v.open_bug.as_deref())
-            .map_or(String::new(), |bug| {
-                format!(
-                    " Its newest version's bug card {bug} is open: answering this settles it too."
-                )
-            });
+/// The stop card's text, as the card `id` of `epoch`.
+fn text(
+    epoch: &Id,
+    id: &str,
+    stem: &str,
+    repo: &str,
+    refusals: usize,
+    versions: &[Version],
+    history: &str,
+) -> String {
+    let open_bug = versions
+        .last()
+        .and_then(|v| v.open_bug.as_deref())
+        .map_or(String::new(), |bug| {
+            format!(" Its newest version's bug card {bug} is open.")
+        });
     format!(
-        "+++\ntitle = {title}\nclasses = [\"owner-question\"]\nrepo = {repo}\nrelies_on = []\n+++\n\n\
-         The card line {stem} was refused {refusals} times and stops until the owner answers this card.{settles}\n\n\
+        "+++\nname = {name}\ntitle = {title}\nclasses = [\"owner-question\"]\nrepo = {repo}\nrelies_on = []\n+++\n\n\
+         The card line {stem} was refused {refusals} times and stops until the owner answers this card.{open_bug}\n\n\
          {history}\n\n\
          ## Outcome\n\nThe owner says what happens to the line: drop it, or what the next version must change.\n\n\
          ## Acceptance\n\nAn answer from the owner.\n",
+        name = toml_string(&card_name(epoch, id)),
         title = toml_string(&format!(
             "The card line {stem} stopped after {refusals} refusals: what next?"
         )),
         repo = toml_string(repo),
     )
+}
+
+/// The `name` the API requires in the header of the file of `card` in `epoch`.
+pub(crate) fn card_name(epoch: &Id, card: &str) -> String {
+    format!("cmrn:{epoch}:card/{card}")
 }
 
 /// `text` as a TOML basic string.
@@ -1066,27 +1083,32 @@ async fn file(new: &New<'_>, line: &mut RefusedLine) -> Stop {
                 newest.card
             ))
         });
-    let text = text(
-        &stem,
-        repo.as_deref().unwrap_or("(unknown)"),
-        line.refusals,
-        versions,
-        &history,
-    );
+    let repo_name = repo.as_deref().unwrap_or("(unknown)").to_owned();
+    let text = |id: &str| {
+        text(
+            &newest.epoch,
+            id,
+            &stem,
+            &repo_name,
+            line.refusals,
+            versions,
+            &history,
+        )
+    };
     let unfiled = |card: String, why: Error| Stop::Unfiled {
-        card,
         history: history.clone(),
-        text: text.clone(),
+        text: text(&card),
+        card,
         why: Box::new(why),
     };
-    let (card, path) = match free_id(&stem, &folder, &line.epochs, checkout, &text) {
+    let (card, path) = match free_id(&stem, &folder, &line.epochs, checkout, text) {
         Ok(free) => free,
         Err(why) => return unfiled(format!("{stem}-stopped"), why),
     };
     if let Err(why) = repo {
         return unfiled(card, why);
     }
-    match register(new, &path, &text, checkout) {
+    match register(new, &path, &text(&card), checkout) {
         Ok(file) => match create(new, &newest.epoch, &card, file).await {
             Ok(()) => Stop::Filed {
                 card,
@@ -1100,14 +1122,14 @@ async fn file(new: &New<'_>, line: &mut RefusedLine) -> Stop {
 }
 
 /// The first of `<stem>-stopped`, `<stem>-stopped-2`, … that no epoch created and origin's
-/// main holds no other file for in `folder`: one it holds as `text` is a retry of the same
-/// filing. With its file's path.
+/// main holds no other file for in `folder`: one it holds as that id's own `text` is a retry of
+/// the same filing. With its file's path.
 fn free_id(
     stem: &str,
     folder: &Path,
     epochs: &[Epoch],
     checkout: &mut Checkout,
-    text: &str,
+    text: impl Fn(&str) -> String,
 ) -> Result<(String, String), Error> {
     let taken: BTreeSet<String> = created(epochs)
         .into_iter()
@@ -1122,7 +1144,7 @@ fn free_id(
         let path = utf8(folder.join(format!("{id}.md")))?;
         match checkout.on_main(&path)? {
             None => return Ok((id, path)),
-            Some(held) if held == text => return Ok((id, path)),
+            Some(held) if held == text(&id) => return Ok((id, path)),
             Some(_) => {}
         }
     }

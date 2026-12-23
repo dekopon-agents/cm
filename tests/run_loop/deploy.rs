@@ -1468,6 +1468,12 @@ fn across_a_schema_move(was: Option<&str>) -> (Rig, StandIn, String, PathBuf) {
     (rig, api, merge, cards)
 }
 
+/// The owner card file `file` opens with the name of the card it is, and relies on nothing.
+fn names_itself(file: &str, card: &str) {
+    let header = format!("+++\nname = \"cmrn:demo:card/{card}\"\nrelies_on = []\n");
+    assert!(file.starts_with(&header), "{file}");
+}
+
 fn stays_up(was: Option<&str>, declared: &str) {
     let (rig, api, merge, _) = across_a_schema_move(was);
     let log = passes(&rig, &api, 6);
@@ -1482,6 +1488,7 @@ fn stays_up(was: Option<&str>, declared: &str) {
         &rig.path("ledger/origin.git"),
         &["show", &format!("main:cards/{CARD}.md")],
     );
+    names_itself(&file, CARD);
     let moved = format!("v0.122.0 declares store schema {declared} and v0.123.0 declares \"4\"");
     for text in [
         "classes = [\"owner-question\"]",
@@ -1595,6 +1602,9 @@ fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() 
     let opened = deploy_writes(&rig);
     assert_eq!(opened.len(), 3, "{opened:?}");
     assert!(opened[2].contains("-f rollback=false"), "{}", opened[2]);
+    // The text waits as cm 0.25.0 also kept it, with no name.
+    let waiting = &journal(&rig, "deploy")["dekopon"]["cards"][0]["text"];
+    assert!(!waiting.as_str().unwrap().contains("name = "), "{waiting}");
     // Once the folder and the token are there, the card is filed, once.
     let ledger = repository(&rig.path("ledger"), &[("cards/README", "cards\n")]);
     token(&rig.path("tokens"), "demo", "plan", None);
@@ -1608,7 +1618,9 @@ fn an_owner_card_not_filed_holds_back_neither_the_notice_nor_the_next_release() 
     ));
     let log = passes(&rig, &api, 2);
     has(&log, &format!("filed the owner card {CARD}"));
-    assert_eq!(requests(&api, &card).len(), 1);
+    let filed = requests(&api, &card);
+    assert_eq!(filed.len(), 1);
+    names_itself(filed[0].json()["file"]["text"].as_str().unwrap(), CARD);
     assert_eq!(deploy_told(&api).len(), 1);
 }
 
@@ -1794,6 +1806,7 @@ fn same_tag_schema_moves_file_separate_owner_cards() {
             &rig.path("ledger/origin.git"),
             &["show", &format!("main:cards/{id}.md")],
         );
+        names_itself(&file, &id);
         assert!(file.contains("step 4 (the probe)"), "{file}");
         assert_eq!(
             requests(&api, &format!("/v1/epochs/demo/cards/{id}")).len(),

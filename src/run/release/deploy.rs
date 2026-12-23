@@ -690,6 +690,7 @@ pub(super) struct Kept {
 #[derive(Clone, Deserialize, Serialize)]
 struct OwnerCard {
     card: Id,
+    /// Its file's text, less the `name` and `relies_on` it is given when it is filed.
     text: String,
 }
 
