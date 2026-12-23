@@ -26,6 +26,7 @@ mod lanes;
 mod line;
 mod plan;
 mod promises;
+mod reason;
 mod review;
 mod run;
 mod setup;
@@ -338,9 +339,15 @@ Example settings.toml prices in USD per million tokens
     /// Release, ship, cancel or reset a counter of a card, with a reason (admin token).
     Force(plan::ForceArgs),
     /// Put a daily copy back (admin token).
+    #[command(
+        after_help = "For example:\n  cm restore --copy <copy> --reason \"the store lost this morning's writes\""
+    )]
     Restore {
         #[arg(long)]
         copy: String,
+        /// Why the copy is put back, in one line. Required, and kept in the history.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Packet faults and the claims they touched.
     #[command(subcommand)]
@@ -505,6 +512,9 @@ enum CardCommand {
         at: Option<String>,
     },
     /// Move a planned card to another lane, or swap it with a card on its belt (plan, read).
+    #[command(
+        after_help = "For example:\n  cm card edit --card card-9 --lane build --reason \"it needs the build lane's model\""
+    )]
     Edit {
         #[arg(long)]
         card: Id,
@@ -512,6 +522,10 @@ enum CardCommand {
         lane: Option<Id>,
         #[arg(long)]
         swap: Option<Id>,
+        /// Why the card moves, in one line. Required with --lane, and kept in the card's
+        /// history. A swap takes none.
+        #[arg(long, conflicts_with = "swap")]
+        reason: Option<String>,
     },
     /// Move a waiting work card ahead of every other waiting card on its lane, keeping their
     /// order, and print the cards it passed, the cards being worked on its lane and the
@@ -528,6 +542,9 @@ enum CardCommand {
     /// Re-pinning is also how a rubric replaced for cause drops the accepts read under the
     /// old one: accept the new rubric, then re-pin each card whose accepts should go, and
     /// the re-pin drops them.
+    #[command(
+        after_help = "For example:\n  cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason \"acceptance 2 named a file that moved\""
+    )]
     Repin {
         #[arg(long)]
         card: Id,
@@ -535,6 +552,10 @@ enum CardCommand {
         file: PathBuf,
         #[arg(long)]
         at: String,
+        /// Why the card moves to this revision, in one line. Required, and kept in the
+        /// card's history.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Cancel a card, saying what becomes of the cards that rely on it (plan, read).
     ///
@@ -568,7 +589,12 @@ enum CardCommand {
         #[arg(long = "as", value_name = "NAME", default_value = "plan")]
         name: Id,
     },
-    /// One card with its history and notes in write order (read).
+    /// One card with its transitions, lanes and notes in write order (read).
+    ///
+    /// Each transition is a write that changed the card: when, who, from what state to what,
+    /// the counters it moved and why. The lane trail is each lane the card went down and why.
+    /// Both begin at the first write recorded with them, which is named: earlier writes are
+    /// only in the history that --json prints.
     Show {
         #[arg(long)]
         card: Id,
@@ -801,15 +827,21 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             let card = stem(&file, card)?;
             plan::create_card(&ctx, card, &lane, &file, at.as_deref()).await
         }
-        Command::Card(CardCommand::Edit { card, lane, swap }) => {
-            plan::edit(&ctx, &card, lane, swap).await
-        }
+        Command::Card(CardCommand::Edit {
+            card,
+            lane,
+            swap,
+            reason,
+        }) => plan::edit(&ctx, &card, lane, swap, reason).await,
         Command::Card(CardCommand::First { card, dry_run }) => {
             plan::first(&ctx, &card, dry_run).await
         }
-        Command::Card(CardCommand::Repin { card, file, at }) => {
-            plan::repin(&ctx, &card, &file, &at).await
-        }
+        Command::Card(CardCommand::Repin {
+            card,
+            file,
+            at,
+            reason,
+        }) => plan::repin(&ctx, &card, &file, &at, reason).await,
         Command::Card(CardCommand::Cancel {
             card,
             reason,
@@ -905,7 +937,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             first: _,
         }) => plan::accept_revision(&ctx, kind, &id, &file, &at, replaces).await,
         Command::Force(args) => plan::force(&ctx, args).await,
-        Command::Restore { copy } => plan::restore(&ctx, copy).await,
+        Command::Restore { copy, reason } => plan::restore(&ctx, copy, reason).await,
         Command::Taint(TaintCommand::Report(args)) => plan::taint(&ctx, args).await,
         Command::Taint(TaintCommand::List { bug, of }) => plan::tainted(&ctx, bug, of).await,
         Command::Upgrade { version } => {

@@ -1180,6 +1180,7 @@ async fn create(new: &New<'_>, epoch: &Id, card: &str, file: types::FileBody) ->
     let id: Id = card.parse().map_err(Error::Input)?;
     let body = types::CardBody {
         file,
+        follows: None,
         lane: "owner".to_owned(),
     };
     call!(plan, create_card, epoch.as_str(), id.as_str(), &body)?;
