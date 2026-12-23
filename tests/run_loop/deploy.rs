@@ -865,6 +865,17 @@ fn a_failing_render_check_stops_before_the_merge_and_says_so() {
     has(&log, &line);
     assert_eq!(deploy_writes(&rig), vec![dispatch("open", &sha(40))]);
     assert!(told(&api).iter().any(|t| t.starts_with(&line)));
+    let stuck = stuck::told_stuck(&rig);
+    let [entry] = stuck.as_slice() else {
+        panic!("{stuck:?}");
+    };
+    assert!(
+        entry["what"].as_str().unwrap().starts_with(&line),
+        "{entry}"
+    );
+    let named = ["release", "part", "state", "version"].map(|key| entry[key].as_str().unwrap());
+    assert_eq!(named, ["dekopon", "deploy", "failed", "0.123.0"]);
+    stuck::watched_once(&rig, "part=deploy");
 }
 
 #[test]
@@ -1356,6 +1367,12 @@ fn a_deploy_failing_step_3_is_rolled_back_once_checked_and_told_once() {
     let kept = &journal(&rig, "deploy")["dekopon"];
     assert_eq!(kept["flight"], Value::Null);
     assert_eq!(kept["ended"][0]["tag"], "v0.123.0");
+    // The app runs, and the deploy still needs someone.
+    let stuck = stuck::told_stuck(&rig);
+    assert_eq!(stuck.len(), 1, "{stuck:?}");
+    let named = ["part", "state", "version"].map(|key| stuck[0][key].as_str().unwrap());
+    assert_eq!(named, ["deploy", "failed", "0.123.0"]);
+    assert!(stuck[0]["what"].as_str().unwrap().contains("Rolled back"));
 }
 
 #[test]

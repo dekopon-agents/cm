@@ -465,3 +465,75 @@ fn a_loop_that_never_read_demand_is_timed_from_its_first_pass() {
         "{out}"
     );
 }
+
+#[test]
+fn each_failed_or_stalled_release_or_deploy_ends_one_watch_and_is_told_again_only_when_new() {
+    let dir = rig();
+    let root = dir.path().to_owned();
+    let entry = |part: &str, state: &str, version: &str, what: &str, since: u64| {
+        json!({"release":"example","part":part,"state":state,"version":version,"what":what,
+            "since":since})
+    };
+    let entries = [
+        entry(
+            "release",
+            "failed",
+            "0.4.1",
+            "the preview run 801 ended failure",
+            10,
+        ),
+        entry(
+            "deploy",
+            "failed",
+            "0.4.0",
+            "step 3 (the pods): old digest",
+            20,
+        ),
+        entry(
+            "release",
+            "stalled",
+            "0.4.2",
+            "waiting for the preview run 802",
+            30,
+        ),
+        entry("release", "stalled", "unknown", "gh: HTTP 502", 40),
+    ];
+    let save_with = |root: &Path, releases: &[Value]| {
+        let mut now = status(now());
+        now["releases"] = json!(releases);
+        save(root, "loop", &now);
+    };
+    save_with(&root, &entries);
+    let api = StandIn::start(|req, _| quiet(req));
+    let args = ["--loop", "loop"];
+    for told in &entries {
+        let line = wake(&root, &api, &args);
+        assert!(line.contains("kind=release"), "{line}");
+        for key in ["release", "part", "state", "version", "what"] {
+            let word = told[key].as_str().unwrap();
+            assert!(line.contains(key) && line.contains(word), "{word}: {line}");
+        }
+    }
+    // None is told twice: one that failed again later is what ends the next watch.
+    let path = root.clone();
+    let polls = Cell::new(0);
+    let again = entry(
+        "release",
+        "failed",
+        "0.4.1",
+        "the preview run 803 ended failure",
+        50,
+    );
+    let api = StandIn::start(move |req, _| {
+        polls.set(polls.get() + 1);
+        if polls.get() == 6 {
+            let mut now = entries.to_vec();
+            now[0] = again.clone();
+            save_with(&path, &now);
+        }
+        quiet(req)
+    });
+    let line = wake(&root, &api, &args);
+    assert!(line.contains("run 803"), "{line}");
+    assert!(api.requests().len() >= 6);
+}

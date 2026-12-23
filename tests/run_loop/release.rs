@@ -128,7 +128,8 @@ fn line(commits: &[(String, &str)], below: &str) -> Vec<Value> {
         .map(|(i, (oid, branch))| {
             let parent = commits.get(i + 1).map_or(below, |(p, _)| p.as_str());
             let number = u64::from_str_radix(&oid[32..], 16).unwrap();
-            json!({"oid": oid, "parents": {"nodes": [{"oid": parent}]},
+            json!({"oid": oid, "message": format!("Merge {branch}"),
+                "parents": {"nodes": [{"oid": parent}]},
                 "associatedPullRequests": {"nodes": [{"number": number, "headRefName": branch,
                     "baseRefName": "main", "mergeCommit": {"oid": oid}}]}})
         })
@@ -2089,3 +2090,7 @@ fn boot_refuses_bare_release_bad_names_and_all_shared_selectors() {
 
 #[path = "deploy.rs"]
 mod deploy;
+#[path = "release_paths.rs"]
+mod release_paths;
+#[path = "stuck.rs"]
+mod stuck;

@@ -48,6 +48,8 @@ section. A later successful rerun cannot justify an earlier skip.
    to a commit. In `checkout`, record that SHA, its merge base with origin/main and the version
    string under the package's manifest path. For example, `refs/tags/cm-ci-0.1.0` requires
    `"cm-ci/Cargo.toml": "0.1.0"`. A `cm-0.22.0` tag requires `"Cargo.toml": "0.22.0"`.
+   A `cm` tag may sit on a commit that only puts the version on top of main. Record that
+   commit's `parents` and `changed_files` too.
    The candidate runs the existing checkout and version job first. Bad versions or ancestry
    stop there. A valid tag needs only the queue proof below to omit the callable job.
    Otherwise the build needs both version and successful callable CI. Each build still checks

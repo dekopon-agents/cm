@@ -1,7 +1,9 @@
 //! `cm-ci`: checks and reports for CI and release workflows.
 
+mod git;
 mod registry;
 mod trial;
+mod version;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -9,7 +11,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use reqwest::{Client, redirect};
 
+use git::Git;
 use registry::{Chain, Check, Expect, Login};
+use version::Version;
 
 #[derive(Parser)]
 #[command(name = "cm-ci", version, about = "CI and release checks")]
@@ -25,6 +29,22 @@ enum Command {
     PrivatePackage(PrivatePackage),
     /// Compare CI schedules from one Actions attempt's jobs JSON on stdin.
     TrialReport { sha: String, attempt: u64 },
+    /// Makes the commit a release of cm tags, in the checkout it is run from, and prints it as
+    /// the release loop's preview. It is <SHA> when Cargo.toml there already says <VERSION>,
+    /// else one commit on top that only says it: the same one each time. Pushes nothing.
+    VersionCommit {
+        /// The commit on origin/main to release, in full.
+        sha: String,
+        /// X.Y.Z, not below what Cargo.toml says at that commit.
+        version: Version,
+        /// Refuse when the commit made is not this one.
+        #[arg(long, value_name = "SHA")]
+        expect: Option<String>,
+    },
+    /// Checks that a cm-X.Y.Z tag at a commit is a release, and prints its version: Cargo.toml
+    /// there says it, and the commit is on origin/main or changes only the version in
+    /// Cargo.toml and Cargo.lock on top of one that is.
+    CheckTag { tag: String, commit: String },
 }
 
 #[derive(clap::Args)]
@@ -46,10 +66,43 @@ struct PrivatePackage {
     packages: Vec<String>,
 }
 
+/// Prints `answer`, or each refusal.
+fn answered(answer: Result<String, Vec<version::Refusal>>) -> ExitCode {
+    match answer {
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(refused) => {
+            for refusal in refused {
+                eprintln!("cm-ci: {refusal}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args = match Cli::parse().command {
         Command::PrivatePackage(args) => args,
         Command::TrialReport { sha, attempt } => return trial::run(&sha, attempt),
+        Command::VersionCommit {
+            sha,
+            version,
+            expect,
+        } => {
+            let made = version::commit(&Git::new("."), &sha, version, expect.as_deref());
+            let preview = |commit| {
+                serde_json::json!({
+                    "version": version.to_string(), "source": sha, "commit": commit})
+                .to_string()
+            };
+            return answered(made.map(preview).map_err(|refusal| vec![refusal]));
+        }
+        Command::CheckTag { tag, commit } => {
+            let checked = version::check(&Git::new("."), &tag, &commit);
+            return answered(checked.map(|version| version.to_string()));
+        }
     };
     let login = Login::from_env(|name| std::env::var(name));
     let check = Check::new(

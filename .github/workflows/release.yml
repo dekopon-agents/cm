@@ -1,7 +1,8 @@
 name: Release
 
 # Pushing a cm-X.Y.Z tag releases it. The tag must match Cargo.toml's version and point at a commit
-# on main. A release created with GITHUB_TOKEN fires no workflow, so this run also pushes the tap formula.
+# on main, or at one that only puts that version on top of a commit on main, as dispatch-release.yml
+# makes it. A release created with GITHUB_TOKEN fires no workflow, so this run also pushes the tap formula.
 
 on:
   push:
@@ -33,24 +34,19 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: cm
+          key: ${{ hashFiles('rust-toolchain.toml') }}
+          save-if: false
       - id: version
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ ! $TAG =~ ^cm-([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "::error::tag '$TAG' is not cm-<major>.<minor>.<patch>"
-            exit 1
-          fi
-          version=${BASH_REMATCH[1]}
-          declared=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [[ $declared != "$version" ]]; then
-            echo "::error::tag $TAG does not match Cargo.toml version $declared"
-            exit 1
-          fi
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
-            || { echo "::error::$TAG does not point at a commit on main"; exit 1; }
+          version=$(cargo run --locked --quiet -p cm-ci -- check-tag "$TAG" "$GITHUB_SHA")
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "::notice::releasing $TAG from $GITHUB_SHA"
 

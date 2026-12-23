@@ -26,7 +26,8 @@ of these you did not run.
   this repository; a change to the document lands with the client code that uses it.
 - `src/api.rs` is the generated client and the one way commands call the API. `src/strict.rs`
   refuses an answer with a key the document does not give.
-- `src/spawn.rs` is the only place that starts a process: `clippy.toml` bans `Command` elsewhere.
+- `src/spawn.rs` is the only place that starts a process, and `cm-ci/src/git.rs` the only one in
+  `cm-ci`: `clippy.toml` bans `Command` elsewhere.
 - `src/run/`, `src/work/`, `src/worktree/`, `src/git/` and `src/harness/`: the runner, one worker
   from claim to report, and the Git it wraps. `src/tokens.rs`: minting and renewal.
 - `tests/` runs the built binary against `tests/common`, a stand-in API that answers with the
@@ -34,10 +35,29 @@ of these you did not run.
 
 ## Releases
 
-`Cargo.toml`'s version is the release. The **Cut release** workflow tags a commit on `main` as
-`cm-X.Y.Z`; `release.yml` checks that the tag matches `Cargo.toml` and sits on `main`, then builds,
-publishes and updates the Homebrew tap. `cm-ci-X.Y.Z` tags release `cm-ci` through
-`release-cm-ci.yml`. The 0.19 line, which wrote campaign folders on disk, stays at the tag `cm-0.19.0`.
+The release loop (`cm run --loop`, README "Releases every N cards") cuts cm's releases. Nobody
+edits the version in `Cargo.toml` by hand: a release puts it on the tag's own commit, one on top of
+`main` that never lands there. So `main`'s version lags the newest release. The version itself
+comes from the floor CI uploads on `main`: `cm api floor` asks for a minor when the newest release
+could not read every answer the vendored document allows, and otherwise for a patch.
+
+A person cuts a release with the same workflow, **Dispatch release**, in two runs:
+
+```sh
+gh workflow run dispatch-release.yml -f sha=<full SHA on main> -f version=X.Y.Z
+gh run download <run id> -n release-preview   # its "commit" is what the tag would go on
+gh workflow run dispatch-release.yml -f sha=<the same SHA> -f version=X.Y.Z -f publish_commit=<commit>
+```
+
+The first run, the preview, pushes nothing. It refuses a version below `Cargo.toml`'s at that
+commit. The second makes the same commit again, refuses if it differs, and pushes the tag
+`cm-X.Y.Z`. `release.yml` then checks that the tag is on `main`, or on a commit that only puts its
+version on top of one that is, builds, publishes and updates the Homebrew tap. The tap follows the
+newest release.
+
+`cm-ci-X.Y.Z` tags on `main` release `cm-ci` through `release-cm-ci.yml`, at the version
+`cm-ci/Cargo.toml` says there. The 0.19 line, which wrote campaign
+folders on disk, stays at the tag `cm-0.19.0` and its release.
 
 ## Pull requests
 
