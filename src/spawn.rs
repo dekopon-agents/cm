@@ -17,7 +17,6 @@ use crate::error::Error;
 pub(crate) enum Class {
     Local,
     Network,
-    Build,
     Probe,
     Gauge,
 }
@@ -27,7 +26,6 @@ impl Class {
         Duration::from_secs(match self {
             Self::Local => 60,
             Self::Network => 600,
-            Self::Build => 1800,
             Self::Probe => 10,
             Self::Gauge => 30,
         })
@@ -937,6 +935,18 @@ pub(crate) fn reset_sigchld() -> io::Result<()> {
         libc::SIG_ERR => Err(io::Error::last_os_error()),
         _ => Ok(()),
     }
+}
+
+/// Whether a process has this id. One this user cannot signal counts, and so does an exited
+/// one its parent has not reaped.
+#[allow(unsafe_code, reason = "ask whether a process exists")]
+pub(crate) fn alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: Signal 0 checks for the process and delivers nothing.
+    let sent = unsafe { libc::kill(pid, 0) };
+    sent == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// After exec, Tokio has forgotten the previous loop's detached children.

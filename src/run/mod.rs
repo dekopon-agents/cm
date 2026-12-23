@@ -20,6 +20,7 @@ pub(crate) use ship::machine_wait;
 pub(crate) use wait::Status;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -75,18 +76,26 @@ pub struct RunArgs {
     /// Drive this card and its descendants. Repeat for more cards. Hold the local standing
     /// loop and skip epoch duties. Exit when nothing remains or all remaining work is blocked,
     /// including by the spend limit or an account's weekly ceiling. Wait for capacity and
-    /// hourly ceilings. Incompatible with --reload-from.
+    /// hourly ceilings. Incompatible with --refresh-from-brew.
     #[arg(
         long,
         requires = "loop",
-        conflicts_with = "reload_from",
+        conflicts_with = "refresh_from_brew",
         value_name = "CARD"
     )]
     card: Vec<Id>,
-    /// Between passes, fast-forward this dedicated cm checkout to a newer origin/main,
-    /// build a locked release and continue as that version. Requires Git and Cargo.
-    #[arg(long, requires = "loop", value_name = "CHECKOUT")]
-    reload_from: Option<PathBuf>,
+    /// Between passes, at most every ten minutes, update Homebrew, upgrade
+    /// dekopon-agents/tap/cm alone and continue as its version if that is newer.
+    ///
+    /// Needs brew on PATH and cm installed with brew install dekopon-agents/tap/cm. A pinned
+    /// formula, a version that is not newer, one that fails cm api check and a Homebrew that
+    /// fails each keep the running version, with the reason logged once. Without this option
+    /// the loop and its workers keep the version they started with.
+    #[arg(long, requires = "loop")]
+    refresh_from_brew: bool,
+    #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_parser = replaced)]
+    #[expect(dead_code, reason = "every value is refused")]
+    reload_from: Option<Infallible>,
     /// Seconds between pass starts.
     #[arg(long, requires = "loop", value_parser = clap::value_parser!(u64).range(1..))]
     every: Option<u64>,
@@ -144,6 +153,11 @@ pub struct RunArgs {
     /// Every duty but the script lanes, given a checkout or not.
     #[arg(long, conflicts_with = "loop")]
     no_ship: bool,
+}
+
+fn replaced(_checkout: &str) -> Result<Infallible, &'static str> {
+    Err("--refresh-from-brew replaces --reload-from: \
+         it takes each new release from Homebrew and needs no checkout")
 }
 
 /// Where the loop sends traces when no `OTEL_*` endpoint is set: its settings' `[telemetry]`.

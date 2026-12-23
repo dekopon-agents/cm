@@ -4,8 +4,8 @@
 mod adjudicate;
 mod check;
 mod cleanup;
+mod image;
 mod named;
-mod reload;
 
 use named::Scope;
 
@@ -96,8 +96,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
-    let mut reload_from = args.reload_from;
-    let mut reload = None;
+    let (cm, mut refresh) = image::start(&dir, args.refresh_from_brew)?;
     let every = Duration::from_secs(every);
     let mut setups = SetupLanes::default();
     let mut refusals = Refusals::open(&dir, settings)?;
@@ -150,9 +149,6 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         } else {
             None
         };
-        if let Some(checkout) = reload_from.take() {
-            reload = Some(reload::Reload::start(checkout));
-        }
         let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
         // Even an unreadable table must not prevent renewal of existing tokens.
         let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
@@ -218,6 +214,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             began: pass_time,
             every,
             key,
+            cm: &cm,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
         notices.publish(&status, config.as_ref().ok().map(|c| &c.gauge_override))?;
@@ -245,8 +242,8 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         }
         drop(timer);
         drop(pass_lock);
-        let stopped = match &mut reload {
-            Some(reload) => reload.between_passes(&mut interrupt, began, every).await,
+        let stopped = match &mut refresh {
+            Some(refresh) => refresh.between_passes(&mut interrupt, began, every).await,
             None => interrupt.wait(every.saturating_sub(began.elapsed())).await,
         };
         if stopped {
@@ -308,6 +305,8 @@ pub(super) struct Pass<'a> {
     every: Duration,
     /// The signing key, for the tokens each adjudicator session is handed.
     key: &'a Path,
+    /// This loop's own copy of cm, which every worker starts from.
+    cm: &'a Path,
 }
 
 struct Config {
@@ -892,7 +891,7 @@ impl Pass<'_> {
                     let _timing = telemetry::Start::finished(&trace).attach();
                     launch_worker(
                         ctx,
-                        epoch,
+                        (epoch, self.cm),
                         (lane, card),
                         ready,
                         (&launch, self.refusals),
@@ -2105,7 +2104,7 @@ impl<'a> Model<'a> {
 
     fn spawn(
         &self,
-        epoch: &Id,
+        (epoch, cm): (&Id, &Path),
         (lane, card): (&str, &str),
         (launch, watch): (&Id, Watch),
         clone: &Path,
@@ -2125,7 +2124,7 @@ impl<'a> Model<'a> {
                 outcome,
             });
         }
-        let mut command = worker_command(epoch)?;
+        let mut command = worker_command(epoch, cm)?;
         command.arg("work");
         for log in history.pending(lane) {
             let path = std::path::absolute(log).map_err(|error| Error::io(log, error))?;
@@ -2192,8 +2191,7 @@ impl<'a> Model<'a> {
     }
 }
 
-fn worker_command(epoch: &Id) -> Result<Spec, Error> {
-    let cm = std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
+fn worker_command(epoch: &Id, cm: &Path) -> Result<Spec, Error> {
     let tokens = tokens::root()?;
     let tokens = std::path::absolute(&tokens).map_err(|e| Error::io(&tokens, e))?;
     let mut command = Spec::new(cm);
@@ -2348,7 +2346,7 @@ async fn confirm_start(
 
 fn launch_worker(
     ctx: &Ctx,
-    epoch: &Id,
+    (epoch, cm): (&Id, &Path),
     (lane, card): (&str, &str),
     ready: &Ready<'_>,
     (launch, refusals): (&Id, &Refusals),
@@ -2362,7 +2360,7 @@ fn launch_worker(
             directs,
         } => {
             fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
-            let mut command = worker_command(epoch)?;
+            let mut command = worker_command(epoch, cm)?;
             command
                 .args(["ship-worker", "--launch", launch.as_str(), "--card", card])
                 .arg("--setup-status")
@@ -2410,7 +2408,7 @@ fn launch_worker(
         .filter(|warning| !warning.noted)
         .map(|warning| warning.line.as_str());
     let worker = ready.spawn(
-        epoch,
+        (epoch, cm),
         (lane, card),
         (launch, refusals.watch(launch, ready.account())),
         &clone,

@@ -200,8 +200,8 @@ Both loops must run on the same machine for the same epoch and share the same
 `XDG_STATE_HOME` (runner state defaults to `~/.local/state/cm`). The standing loop
 finishes its current pass, holds new starts and lets existing workers finish. It resumes
 on its next pass after the named run exits, even if killed. A second named run reports
-the holder and exits. Use `--reload-from` only on the standing loop. Replacing the named
-process would release its locks.
+the holder and exits. Use `--refresh-from-brew` only on the standing loop. A named run keeps
+the version it started with, and replacing its process would release its locks.
 
 Each pass rereads both configuration files and renews tokens due within six hours. Before
 checking demand, the loop also creates missing work tokens for model lanes and the ship
@@ -215,19 +215,36 @@ origin and directories. Model lanes use either `codex-exec` or `claude-print`. F
 `adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
 on the origin's `main` grants direct commits for the claim's target repository.
 
-Add `--reload-from <checkout>` to give the loop its own clean, trusted checkout of cm.
-The loop and its workers run from copies under `target/cm-loop`. After each pass the loop
-fetches `origin/main`. If the fetched commit is a strict descendant of the running build,
-the loop fast-forwards the checkout, runs `cargo build --release --locked` and checks the
-release's reported commit. It runs the release's `cm api check`, which compares the API
-document the release was built from with the live API's `/openapi.json` and refuses a
-release that cannot read every answer the API can send. It then replaces itself with a copy
-of that release using the same arguments. Running workers finish on their original version.
+Each loop starts its workers from its own copy of cm, in `loops/<n>` under the epoch's runner
+state, so a `brew upgrade` or `brew cleanup` changes nothing for a loop that is running.
+Add `--refresh-from-brew` to have the loop follow releases:
 
-The loop needs Git, Cargo and a build whose `cm --version` shows a commit. A failed
-reload leaves the current version running. The loop logs the failure once and retries
-after later passes, even if the checkout already advanced. Without `--reload-from`
-the loop does no update checks.
+```sh
+brew install dekopon-agents/tap/cm
+cm run --loop --refresh-from-brew --every 60 --key signing.pem --lanes lanes.toml --settings settings.toml
+```
+
+Between passes, and no sooner than ten minutes after the last refresh, the loop runs `brew
+update`, then `brew upgrade` for `dekopon-agents/tap/cm` alone if the formula has a newer
+version than the loop runs. `brew update` also refreshes Homebrew itself and its other taps,
+and no other package is upgraded. The loop copies the installed binary into its folder and
+checks that the copy reports the formula's version and a commit. It then runs the copy's `cm
+api check`, which compares the API document the release was built from with the live API's
+`/openapi.json` and refuses a release that cannot read every answer the API can send. Last,
+the loop replaces itself with the copy, using the same arguments. Running workers finish on
+the version they started with.
+
+The loop needs `brew` on its `PATH`, and no checkout or compiler. The running version stays when:
+
+- the formula is pinned (the loop never unpins it) or its version is not newer
+- Homebrew's `cm` came from another formula
+- the new binary fails a check or does not start
+- Homebrew is missing, fails, holds its lock for another process or does not answer in time
+
+`cm run: keeping cm …` gives the reason once, until it changes, and the loop tries again at the
+next refresh. `cm run: running cm …` and `cm run: handing over from cm … to cm …` name each
+version, its commit and the file it came from. To go back, start the loop without the option.
+Several loops can share one Homebrew: one upgrades, and the others copy what it installed.
 
 ```toml
 ledger = "owner/card-files"
@@ -355,7 +372,7 @@ Pass `--settings <file>` to honor the file's `push_through` and `gauge_override`
 described below.
 
 The loop logs one event per line to stderr at `info` by default. Its first line,
-`cm run: start, cm <version> (commit <sha>)`, names the build, and a reload starts with its own.
+`cm run: start, cm <version> (commit <sha>)`, names the build, and a handoff starts with its own.
 It records pass starts and durations, worker PIDs and log paths, token renewals, faults and stalls.
 Use `RUST_LOG=cm=debug cm run --loop …` for API routes, statuses and timings, demand,
 event counts, gauge readings and starts blocked by capacity or pending launches.
@@ -897,7 +914,7 @@ The headers file holds one `Name=value` header per line and its mode must be at 
 cm skips blank lines, trims whitespace around the name and value, and keeps the last value
 for each name (case insensitive). Everything after the first `=` is part of the value.
 A bad line or a wider mode stops the loop at startup. The error names the file and each
-bad line without printing values. The loop reads `[telemetry]` at startup and on reload.
+bad line without printing values. The loop reads `[telemetry]` at startup and at a handoff.
 Workers receive the endpoint and file path and read the file again. If it has become
 unusable, the worker reports the error and continues without traces.
 

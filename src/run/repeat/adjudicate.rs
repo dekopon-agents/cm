@@ -396,7 +396,7 @@ impl Pass<'_> {
                     break;
                 }
             }
-            match start(epoch, self.key, duty, line, now, self.refusals) {
+            match start((epoch, self.cm), self.key, duty, line, now, self.refusals) {
                 Ok(launch) => {
                     tracing::info!(
                         card = line.card,
@@ -437,7 +437,7 @@ impl Pass<'_> {
 /// which holds the log until it exits. A start that fails after the record counts as a
 /// stall, so it is tried again and, past the limit, escalated.
 fn start(
-    epoch: &Id,
+    (epoch, cm): (&Id, &Path),
     key: &Path,
     duty: &Duty<'_>,
     line: &types::YieldLine,
@@ -466,8 +466,7 @@ fn start(
     let part = path.with_extension("part");
     fs::write(&part, text).map_err(|e| Error::io(&part, e))?;
     fs::rename(&part, &path).map_err(|e| Error::io(&path, e))?;
-    let cm = std::env::current_exe().map_err(|e| Error::Input(format!("cannot find cm: {e}")))?;
-    let mut command = worker_command(epoch)?;
+    let mut command = worker_command(epoch, cm)?;
     // The session's `cm` is this one, reading the session's tokens alone.
     let mut path =
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
