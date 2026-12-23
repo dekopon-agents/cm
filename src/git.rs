@@ -111,9 +111,13 @@ pub(crate) fn base_command(dir: &Path) -> Spec {
 
 /// Keep an explicit SSH choice from the environment or Git's effective configuration.
 /// On the default OpenSSH path, stop password, key passphrase and host-key questions.
-pub fn command(dir: &Path) -> Result<Spec, Error> {
+/// Only a `Class::Network` command opens a connection, so only it asks Git for the choice.
+pub(crate) fn command(dir: &Path, class: Class) -> Result<Spec, Error> {
     let mut command = base_command(dir);
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+    if class == Class::Network
+        && std::env::var_os("GIT_SSH_COMMAND").is_none()
+        && std::env::var_os("GIT_SSH").is_none()
+    {
         let args = ["config", "--get", "core.sshCommand"];
         let configured = command
             .clone()
@@ -153,7 +157,7 @@ fn failed(dir: &Path, args: &[&str], why: String) -> Error {
 }
 
 fn run_class(dir: &Path, args: &[&str], class: Class) -> Result<Output, Error> {
-    Ok(command(dir)?
+    Ok(command(dir, class)?
         .args(args)
         .start(&shown(dir, args), Mode::run(class))?)
 }
@@ -252,7 +256,7 @@ pub(crate) fn push_to(
         "--quiet"
     };
     let said = ["push", reporting, "--no-follow-tags", shown, &refspec];
-    let mut push = command(dir)?;
+    let mut push = command(dir, Class::Network)?;
     let hooks = start
         .map(|start| guard_push(dir, &mut push, start))
         .transpose()?;
@@ -609,7 +613,7 @@ pub(crate) fn fetch_reload(dir: &Path, cancelled: &AtomicBool) -> Result<Oid, Er
     fetch_tip(dir, "main", History::Reload, |args, class| {
         // Keep local cleanup available after an interrupted fetch.
         if class == Class::Network {
-            Ok(command(dir)?.args(args).start_until(
+            Ok(command(dir, class)?.args(args).start_until(
                 &shown(dir, args),
                 Mode::run(class),
                 cancelled,
@@ -1039,7 +1043,7 @@ fn fast_forward(root: &Path, to: &Oid) -> Result<String, Error> {
 /// file again, and with no `.gitattributes` filter.
 fn blob(root: &Path, bytes: &[u8]) -> Result<String, Error> {
     let args = ["hash-object", "-w", "--no-filters", "--stdin"];
-    let out = command(root)?.args(args).start(
+    let out = command(root, Class::Local)?.args(args).start(
         &shown(root, &args),
         Mode::Run {
             class: Class::Local,
