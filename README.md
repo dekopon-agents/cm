@@ -240,7 +240,10 @@ codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reas
 
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
-"owner/card-files" = "/path/to/card-files.git"
+"owner/card-files" = "https://forge.example/owner/card-files.git"
+
+[references]
+"owner/card-files" = "/path/to/card-files-checkout"
 
 [lanes.example-worker]
 origin = "/path/to/repository.git"
@@ -329,6 +332,15 @@ Use an absolute local path or a network address for each origin. Each model lane
 one entry per repository. With the table present, use Git's credential helpers or SSH keys
 for authentication. Mapped origins and lane fallbacks must omit inline credentials. The
 `worktrees` and `logs` directories can be relative to the runner's working directory.
+
+If a repository is slow to clone, add an optional `[references]` entry naming a copy of it
+on this machine by absolute path. The repository needs a `[repositories]` entry too. When the
+loop's workers and ships clone that origin, or a preflight reads the ledger from it, they take
+the objects the copy holds from there and the rest from the origin. The new clone keeps its own
+objects, so the copy can change or go away. The commit still comes from the origin, so an old
+copy only saves less time. If the path holds no repository Git can use, such as a missing or
+shallow one, the clone is an ordinary one. Manual starts do not use these entries.
+
 A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.
@@ -415,6 +427,11 @@ The loop logs one owner note when an override starts standing in and one when it
 With `[repositories]`, a model worker claims without a base commit, then clones the origin
 mapped to the claim's target repository. It uses the lane's origin if the repository is
 unmapped or the claim has no target.
+
+If a loop worker's clone after its claim, or a ship's, fails or reaches its ten-minute limit,
+cm removes what that try left and clones once more without `[references]`. A second failure
+gives the claim back. A clone before the claim gets one try, so a damaged local copy fails
+those starts, with Git's error in the setup record, until you remove its `[references]` line.
 
 Loop preflights with `ledger` set first read the subject's pinned card file in the ledger.
 If `repo` maps to a different origin from the lane's, the worker clones that origin and

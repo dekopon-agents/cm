@@ -392,7 +392,9 @@ impl History {
         source: super::ship::Source<'_>,
     ) -> BTreeMap<String, String> {
         let (origins, checkout) = match source {
-            super::ship::Source::Repositories { origins, checkout } => (Some(origins), checkout),
+            super::ship::Source::Repositories {
+                origins, checkout, ..
+            } => (Some(origins), checkout),
             super::ship::Source::Checkout(_) => (None, None),
         };
         let fallback = super::ship::fallback(checkout);

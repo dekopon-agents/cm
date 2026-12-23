@@ -2,13 +2,16 @@
 //! <commit>:<path>`, and only a commit the remote's main holds, fetched by its full name
 //! and compared by id, is read.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::api::types::FileBody;
@@ -134,11 +137,43 @@ pub fn command(dir: &Path) -> Result<Spec, Error> {
 
 /// Git reads the new destination's template configuration before opening the transport.
 /// Leave its SSH choice to Git, since a lookup in the parent cannot see that config.
-pub fn clone_command(parent: &Path) -> Spec {
+pub fn clone_command(parent: &Path, reference: Option<&Path>) -> Spec {
     let mut command = base_command(parent);
     // Use Git's transport for local paths too, so attempts share no objects on disk.
-    command.args(["clone", "--no-local", "--"]);
+    command.args(["clone", "--no-local"]);
+    borrow(&mut command, reference);
+    command.arg("--");
     command
+}
+
+/// Take the objects `reference` holds from there instead of the origin, then copy them in,
+/// so the clone does not need it afterwards. Git clones plainly if it cannot use that path.
+pub(crate) fn borrow(clone: &mut Spec, reference: Option<&Path>) {
+    if let Some(reference) = reference {
+        clone
+            .arg("--reference-if-able")
+            .arg(reference)
+            .arg("--dissociate");
+    }
+}
+
+/// The settings' `[references]`: by origin, a repository on this machine that a clone of
+/// that origin can borrow objects from.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct References(BTreeMap<String, PathBuf>);
+
+impl References {
+    pub(crate) fn insert(&mut self, origin: &str, path: &Path) {
+        self.0.insert(origin.to_owned(), path.to_owned());
+    }
+
+    pub(crate) fn of(&self, origin: &str) -> Option<&Path> {
+        self.0.get(origin).map(PathBuf::as_path)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 fn shown(dir: &Path, args: &[&str]) -> String {
@@ -200,16 +235,23 @@ fn redact_git_output(text: &str) -> String {
 
 /// A clone for one launch. Use Git's transport for local paths too, so attempts
 /// share no objects on disk. The loop's Ctrl-C must let a confirmed start finish.
-pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
+pub(crate) fn clone_into(dir: &Path, origin: &str, reference: Option<&Path>) -> Result<(), Error> {
     let parent = dir
         .parent()
         .ok_or_else(|| Error::Input(format!("{} has no parent for a clone", dir.display())))?;
     std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     let shown = format!("git clone into {}", dir.display());
-    let output = clone_command(parent)
+    let output = clone_command(parent, reference)
         .arg(origin)
         .arg(dir)
-        .start(&shown, Mode::run(Class::Network))?;
+        .start(
+            &shown,
+            Mode::Run {
+                class: Class::Network,
+                shorter: clone_limit(),
+                stdin: None,
+            },
+        )?;
     match output.status.success() {
         true => Ok(()),
         false => Err(Error::Tool {
@@ -217,6 +259,38 @@ pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
             why: format!("{}: {}", output.status, stderr(&output)),
         }),
     }
+}
+
+/// A clone for a claim already held: a failed first try costs the claim, so it gets a second,
+/// plain one at the same path. `clear` removes what the first left there, or says why it
+/// must not, which leaves the first failure standing.
+pub(crate) fn clone_twice(
+    dir: &Path,
+    origin: &str,
+    reference: Option<&Path>,
+    clear: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let Err(first) = clone_into(dir, origin, reference) else {
+        return Ok(());
+    };
+    if let Err(error) = clear() {
+        eprintln!("cm: not cloning again: {error}");
+        return Err(first);
+    }
+    eprintln!("cm: {first}\ncm: cloning into {} once more", dir.display());
+    clone_into(dir, origin, None)
+}
+
+/// Tests cannot wait out the network limit.
+fn clone_limit() -> Option<Duration> {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("CM_TEST_CLONE_LIMIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Some(Duration::from_millis(ms));
+    }
+    None
 }
 
 /// `git push origin` of `refspec` to `url`, a push URL cm read earlier, and to nowhere

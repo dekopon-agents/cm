@@ -37,7 +37,7 @@ use super::{
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
-use crate::git;
+use crate::git::{self, References};
 use crate::id::{Id, same};
 use crate::plan::{call, with};
 use crate::setup::{self, Outcome, Stage};
@@ -314,9 +314,15 @@ struct Config {
     table: crate::lanes::Lanes,
     runner: Settings,
     directs: Directs,
-    repositories: Option<BTreeMap<String, String>>,
+    repositories: Option<Repositories>,
     push_through: BTreeMap<String, ResetTime>,
     gauge_override: BTreeMap<String, Override>,
+}
+
+/// `[repositories]`, by lowercase name, and the `[references]` for their origins.
+struct Repositories {
+    origins: BTreeMap<String, String>,
+    references: References,
 }
 
 impl Config {
@@ -336,7 +342,8 @@ impl Config {
             .checkout
             .as_deref()
             .filter(|p| !p.as_os_str().is_empty());
-        let source = Source::new(self.repositories.as_ref(), checkout)?;
+        let repositories = self.repositories.as_ref();
+        let source = Source::new(repositories.map(|r| (&r.origins, &r.references)), checkout)?;
         Some(Ready::Ship {
             source,
             logs,
@@ -975,6 +982,9 @@ struct Settings {
     gauge_override: Vec<toml::Value>,
     adjudicate: Option<adjudicate::Table>,
     repositories: Option<BTreeMap<String, toml::Value>>,
+    /// For a `[repositories]` name, a repository on this machine its clones can borrow from.
+    #[serde(default)]
+    references: BTreeMap<String, toml::Value>,
     release: Option<release::Settings>,
     /// Read once, as the loop starts: [`telemetry`].
     telemetry: Option<crate::telemetry::Settings>,
@@ -1034,19 +1044,11 @@ impl Settings {
         }
     }
 
-    fn repository_origins(&self) -> Result<Option<BTreeMap<String, String>>, Error> {
-        let Some(entries) = &self.repositories else {
-            return match &self.ledger {
-                Some(ledger) => Err(Error::Input(format!(
-                    "ledger {ledger:?} has no [repositories] entry"
-                ))),
-                None => Ok(None),
-            };
-        };
+    fn repository_origins(&self) -> Result<Option<Repositories>, Error> {
         let mut origins = BTreeMap::new();
         let mut seen = BTreeMap::new();
         let mut problems = Vec::new();
-        for (repository, origin) in entries {
+        for (repository, origin) in self.repositories.iter().flatten() {
             let key = repository.to_ascii_lowercase();
             if let Some(first) = seen.insert(key.clone(), repository) {
                 problems.push(format!(
@@ -1070,12 +1072,32 @@ impl Settings {
         {
             problems.push(format!("ledger {ledger:?} has no [repositories] entry"));
         }
+        let mut references = References::default();
+        for (repository, path) in &self.references {
+            let key = repository.to_ascii_lowercase();
+            if !seen.contains_key(&key) {
+                problems.push(format!(
+                    "references entry {repository:?} has no [repositories] entry"
+                ));
+            }
+            match path.as_str().map(Path::new) {
+                Some(path) if path.is_absolute() => {
+                    if let Some(origin) = origins.get(&key) {
+                        references.insert(origin, path);
+                    }
+                }
+                _ => problems.push(format!(
+                    "references entry {repository:?}: must be an absolute path"
+                )),
+            }
+        }
         // The worker receives the entire map and its fallback in its process arguments.
         for (lane, settings) in &self.lanes {
-            if settings
-                .origin
-                .as_deref()
-                .is_some_and(has_inline_credentials)
+            if self.repositories.is_some()
+                && settings
+                    .origin
+                    .as_deref()
+                    .is_some_and(has_inline_credentials)
             {
                 problems.push(format!(
                     "lane {lane:?}: origin must not contain inline credentials"
@@ -1083,7 +1105,10 @@ impl Settings {
             }
         }
         if problems.is_empty() {
-            Ok(Some(origins))
+            Ok(self.repositories.is_some().then_some(Repositories {
+                origins,
+                references,
+            }))
         } else {
             Err(Error::Input(problems.join(". ")))
         }
@@ -1946,9 +1971,10 @@ pub(crate) fn manual(
                     (Some(fallback), Some(repositories)) => {
                         Some(WorkerClone::AfterClaim(CloneOrigins {
                             fallback,
-                            repositories,
+                            repositories: repositories.origins,
                             base_repository: None,
                             ledger,
+                            references: References::default(),
                         }))
                     }
                     (Some(origin), None) => Some(WorkerClone::BeforeClaim(origin)),
@@ -1957,9 +1983,10 @@ pub(crate) fn manual(
                             &dir,
                             &["config", "--local", "--get", "remote.origin.url"],
                         )?,
-                        repositories,
+                        repositories: repositories.origins,
                         base_repository: None,
                         ledger,
+                        references: References::default(),
                     })),
                     (None, None) => None,
                 },
@@ -2017,7 +2044,7 @@ impl Ready<'_> {
 
 struct Model<'a> {
     origin: &'a str,
-    repositories: Option<&'a BTreeMap<String, String>>,
+    repositories: Option<&'a Repositories>,
     ledger: Option<&'a str>,
     worktrees: &'a Path,
     attempt_roots: BTreeSet<&'a Path>,
@@ -2116,7 +2143,7 @@ impl<'a> Model<'a> {
         let status = setup::path(self.logs, launch);
         let status = std::path::absolute(&status).map_err(|e| Error::io(&status, e))?;
         if self.repositories.is_none()
-            && let Err(error) = git::clone_into(clone, self.origin)
+            && let Err(error) = git::clone_into(clone, self.origin, None)
         {
             let outcome = Outcome::failed(Stage::BeforeClaim, &error);
             setup::publish(Some(&status), &outcome);
@@ -2143,7 +2170,8 @@ impl<'a> Model<'a> {
             Some(repositories) => {
                 let origins = CloneOrigins {
                     fallback: self.origin.to_owned(),
-                    repositories: repositories.clone(),
+                    repositories: repositories.origins.clone(),
+                    references: repositories.references.clone(),
                     base_repository: history.base_repository(card).map(str::to_owned),
                     ledger: self.ledger.map(str::to_owned),
                 };
@@ -2382,10 +2410,20 @@ fn launch_worker(
                     started["checkout"] = serde_json::json!(dir);
                     format!("checkout={}", dir.display())
                 }
-                Source::Repositories { origins, checkout } => {
+                Source::Repositories {
+                    origins,
+                    references,
+                    checkout,
+                } => {
                     let arg = serde_json::to_string(origins)
                         .map_err(|e| Error::Input(format!("could not pass ship origins: {e}")))?;
                     command.arg("--repositories").arg(arg);
+                    if !references.is_empty() {
+                        let arg = serde_json::to_string(references).map_err(|e| {
+                            Error::Input(format!("could not pass ship references: {e}"))
+                        })?;
+                        command.arg("--references").arg(arg);
+                    }
                     if let Some(dir) = checkout {
                         command.arg("--checkout").arg(dir);
                     }
@@ -2504,7 +2542,7 @@ mod tests {
                 .map_err(|error| error.to_string())
         };
         let mapped = named("ledger = 'O/Trail'\n[repositories]\n'o/trail' = '/trail.git'\n");
-        assert!(matches!(mapped, Ok(Some(origins)) if origins.contains_key("o/trail")));
+        assert!(matches!(mapped, Ok(Some(named)) if named.origins.contains_key("o/trail")));
         let Err(said) = named(
             "ledger = 'o/missing'\n[repositories]\n'o/trail' = '/trail.git'\n'o/x' = 'relative'\n",
         ) else {
@@ -2515,10 +2553,15 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("repositories entry \"o/x\""), "{said}");
-        let Err(said) = named("ledger = 'o/trail'\n") else {
-            panic!("a ledger without [repositories] reads");
+        let Err(said) = named("ledger = 'o/trail'\n[references]\n'o/copied' = '/copy'\n") else {
+            panic!("a ledger and a reference without [repositories] read");
         };
-        assert!(said.contains("has no [repositories] entry"), "{said}");
+        for name in ["ledger \"o/trail\"", "references entry \"o/copied\""] {
+            assert!(
+                said.contains(&format!("{name} has no [repositories] entry")),
+                "{said}"
+            );
+        }
     }
 
     #[test]

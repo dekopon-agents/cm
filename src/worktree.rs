@@ -310,6 +310,35 @@ fn check_locked(dir: &Path, lock: &std::fs::File, current: std::fs::Metadata) ->
     Ok(())
 }
 
+/// Remove what `dir` holds and keep `dir`.
+pub(crate) fn empty(dir: &Path) -> Result<(), Error> {
+    for entry in std::fs::read_dir(dir).map_err(|error| Error::io(dir, error))? {
+        let entry = entry.map_err(|error| Error::io(dir, error))?;
+        let path = entry.path();
+        let io = |error| Error::io(&path, error);
+        if entry.file_type().map_err(io)?.is_dir() {
+            std::fs::remove_dir_all(&path).map_err(io)?;
+        } else {
+            std::fs::remove_file(&path).map_err(io)?;
+        }
+    }
+    Ok(())
+}
+
+/// A loop worker's clone after its claim, tried twice. cm creates the folder itself and holds
+/// it open, so it can tell its own from one that was there before or took its place. On a
+/// failure, whether the folder is still this launch's own and Git left a clone in it.
+pub(crate) fn clone_claimed(
+    dir: &Path,
+    origin: &str,
+    reference: Option<&Path>,
+) -> Result<(), (Error, bool)> {
+    let own = NewClone::create(dir).map_err(|error| (error, false))?;
+    let clear = || own.as_ref().map_or(Ok(()), NewClone::clear);
+    crate::git::clone_twice(dir, origin, reference, clear)
+        .map_err(|error| (error, own.is_some_and(NewClone::holds_clone)))
+}
+
 /// Only the call that created the directory can discard it. An interrupted call
 /// leaves the clone for a retry, even while it still has a pending checkout.
 pub(crate) struct NewClone {
@@ -318,6 +347,47 @@ pub(crate) struct NewClone {
 }
 
 impl NewClone {
+    /// None if something is at `dir` already.
+    fn create(dir: &Path) -> Result<Option<Self>, Error> {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+        }
+        match std::fs::create_dir(dir) {
+            Ok(()) => Ok(Some(Self {
+                dir: dir.to_owned(),
+                lock: lock_pending(dir)?,
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(error) => Err(Error::io(dir, error)),
+        }
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        let current = self.dir.symlink_metadata();
+        check_locked(
+            &self.dir,
+            &self.lock,
+            current.map_err(|error| Error::io(&self.dir, error))?,
+        )
+    }
+
+    fn clear(&self) -> Result<(), Error> {
+        self.check()?;
+        empty(&self.dir)
+    }
+
+    /// Git leaves a clone whose checkout failed, and nothing in the folder otherwise. Then the
+    /// folder goes too, as it would have if Git had created it.
+    fn holds_clone(self) -> bool {
+        match self.check() {
+            Ok(()) => std::fs::remove_dir(&self.dir).is_err(),
+            Err(error) => {
+                eprintln!("cm: {error}");
+                false
+            }
+        }
+    }
+
     pub(crate) fn discard(self) {
         if let Err(error) = self.remove() {
             eprintln!("cm: could not remove unused clone: {error}");
@@ -326,11 +396,7 @@ impl NewClone {
 
     fn remove(self) -> Result<(), Error> {
         let io = |error| Error::io(&self.dir, error);
-        check_locked(
-            &self.dir,
-            &self.lock,
-            self.dir.symlink_metadata().map_err(io)?,
-        )?;
+        self.check()?;
         for entry in std::fs::read_dir(&self.dir).map_err(io)? {
             if entry.map_err(io)?.file_name() != ".git" {
                 return Err(Error::Input(format!("{} is in use", self.dir.display())));
@@ -348,7 +414,11 @@ impl NewClone {
 
 /// Clone only into a new folder. Git records that it has yet to populate the checkout so
 /// a resumed launch can finish setup without mistaking the empty index for local edits.
-pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<NewClone, Error> {
+pub(crate) fn clone_for_work(
+    dir: &Path,
+    origin: &str,
+    reference: Option<&Path>,
+) -> Result<NewClone, Error> {
     let dir = std::path::absolute(dir).map_err(|error| Error::io(dir, error))?;
     let parent = dir
         .parent()
@@ -357,9 +427,12 @@ pub(crate) fn clone_for_work(dir: &Path, origin: &str) -> Result<NewClone, Error
     std::fs::create_dir(&dir).map_err(|error| Error::io(&dir, error))?;
     let lock = lock_pending(&dir)?;
     let shown = format!("git clone into {}", dir.display());
-    let cloned = crate::git::base_command(parent)
+    let mut clone = crate::git::base_command(parent);
+    clone
         .args(["clone", "--no-local", "--no-checkout", "--config"])
-        .arg(format!("{PENDING_CHECKOUT}=true"))
+        .arg(format!("{PENDING_CHECKOUT}=true"));
+    crate::git::borrow(&mut clone, reference);
+    let cloned = clone
         .args(["--", origin])
         .arg(&dir)
         .start(&shown, Mode::run(Class::Network))
@@ -1552,8 +1625,8 @@ pub fn reap(dir: &Path, file: &ClaimFile, clock: impl Fn() -> u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClaimFile, below, commit_all, directories, identity, idle, patch_id, reap, reapable,
-        uncredentialed,
+        ClaimFile, NewClone, below, commit_all, directories, identity, idle, patch_id, reap,
+        reapable, uncredentialed,
     };
     use crate::git::{Oid, git};
     use std::process::Command;
@@ -1571,6 +1644,33 @@ mod tests {
 
     fn id(work: &std::path::Path, at: &str) -> Oid {
         Oid::parse(&git(work, &["rev-parse", at]).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_failed_clone_clears_only_the_folder_it_created() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("trees/launch");
+        let own = NewClone::create(&dir).unwrap().unwrap();
+        assert!(NewClone::create(&dir).unwrap().is_none(), "was there");
+        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        std::fs::write(dir.join("left"), "").unwrap();
+        std::os::unix::fs::symlink(root.path(), dir.join("link")).unwrap();
+        own.clear().unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::rename(&dir, root.path().join("moved")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("other"), "kept").unwrap();
+        assert!(own.clear().is_err());
+        assert!(!own.holds_clone());
+        assert!(dir.join("other").exists());
+        // Git leaves nothing after most failures. The folder cm made for it goes too.
+        let dir = root.path().join("trees/next");
+        assert!(!NewClone::create(&dir).unwrap().unwrap().holds_clone());
+        assert!(!dir.exists());
+        let own = NewClone::create(&dir).unwrap().unwrap();
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        assert!(own.holds_clone());
+        assert!(dir.join(".git").exists());
     }
 
     fn repository() -> (tempfile::TempDir, std::path::PathBuf) {
