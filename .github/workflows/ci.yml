@@ -43,3 +43,20 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
           rustup target add x86_64-unknown-linux-musl
           cargo build --locked --target x86_64-unknown-linux-musl
+      # The least bump a release of this commit needs, which the release loop reads. Only a commit
+      # that landed, or the merge queue is about to land, has one: not a pull request's, and not a
+      # tag's, for which release.yml calls this workflow on a push of the tag.
+      - name: "Floor: fetch the release tags"
+        if: github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        run: git fetch --depth=1 --no-tags origin '+refs/tags/cm-*:refs/tags/cm-*'
+      - name: "Floor: measure it from the newest cm tag"
+        if: github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        run: target/debug/cm api floor > semver-floor.json
+      - name: "Floor: upload it"
+        if: github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: semver-floor
+          path: semver-floor.json
+          if-no-files-found: error
+          overwrite: true # a re-run of the whole job uploads it again

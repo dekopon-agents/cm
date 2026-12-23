@@ -157,6 +157,12 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             .as_mut()
             .ok()
             .and_then(|runner| runner.release.take());
+        let no_release = runner.is_ok() && release_table.is_none();
+        let named: Vec<String> = (release_table.iter().flatten())
+            .filter(|(_, row)| row.is_table())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut unprepared = None;
         let releases = if matches!(scope, Scope::Standing) && (starting || release_table.is_some())
         {
             match release::prepare(&dir, release_table) {
@@ -164,6 +170,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
                 Err(PrepareError::Invalid(error)) if starting => return Err(error),
                 Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) => {
                     tracing::info!("cm run: release: {error}, trying again next pass");
+                    unprepared = Some(error.to_string());
                     None
                 }
             }
@@ -240,31 +247,42 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             key,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
-        notices.publish(&status, |name| {
+        let overrides = |name: &str| {
             let accounts = &config.as_ref().ok()?.accounts;
             Some((accounts.gauge_override.get(name)?, accounts.reserve(name)))
-        })?;
+        };
+        notices.publish(&status, overrides)?;
         if matches!(scope, Scope::Finished) {
             break;
         }
         refusals.refresh()?;
         setups.print_holds(&mut setup_holds);
-        // After the pass's starts, so the release never delays a worker.
-        if matches!(scope, Scope::Standing)
-            && config.is_ok()
-            && let Some((settings, mut files)) = releases
-        {
-            for release in settings {
-                if interrupt.wait(Duration::ZERO).await {
-                    break;
+        // After the pass's starts, so the release never delays a worker. The status is written
+        // again after it, so what the pass found is told now and not a pass later.
+        if matches!(scope, Scope::Standing) && config.is_ok() {
+            if let Some((settings, mut files)) = releases {
+                let names: Vec<&str> = settings.iter().map(|s| s.name.as_str()).collect();
+                notices.status.releases.keep(&names);
+                for release in &settings {
+                    if interrupt.wait(Duration::ZERO).await {
+                        break;
+                    }
+                    let row = releasers
+                        .entry(release.name.clone())
+                        .or_default()
+                        .pass(tick, epoch, release, Path::new("."), &mut files)
+                        .instrument(tracing::info_span!("release", name = %release.name))
+                        .await;
+                    let now = tokens::now();
+                    notices.status.releases.observe(&release.name, row, now);
                 }
-                releasers
-                    .entry(release.name.clone())
-                    .or_default()
-                    .pass(tick, epoch, &release, Path::new("."), &mut files)
-                    .instrument(tracing::info_span!("release", name = %release.name))
-                    .await;
+            } else if no_release {
+                notices.status.releases.keep(&[]);
+            } else if let Some(why) = unprepared {
+                let now = tokens::now();
+                notices.status.releases.unprepared(named, &why, now);
             }
+            notices.publish(&status, overrides)?;
         }
         drop(timer);
         drop(pass_lock);

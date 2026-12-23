@@ -11,15 +11,18 @@ mod repeat;
 mod reviews;
 mod setup;
 mod ship;
+mod stuck;
 mod wait;
 
 pub(crate) use gauge::Account;
 pub(crate) use refusal::Watch;
+pub(crate) use release::Version;
 pub(crate) use repeat::{
     AdjudicateWorker, CheckDraft, WorkerPlan, manual, read_lanes, review_plan, usage,
 };
 pub(crate) use setup::wait_for_claims;
 pub(crate) use ship::machine_wait;
+pub(crate) use stuck::Stuck;
 pub(crate) use wait::Status;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,7 +129,9 @@ pub struct RunArgs {
     ///
     /// Give each asset its own [release.<name>] with repository, every, workflow, tag_prefix,
     /// card_prefix and jobs. Set floor to change its CI artifact name. Add chart_tag_prefix
-    /// for a chart and [release.<name>.deploy] to configure deployment.
+    /// for a chart and [release.<name>.deploy] to configure deployment. Set paths, such as
+    /// ["src/", "!docs/"], to count and release only commits that change those path prefixes;
+    /// a leading ! excludes one.
     ///
     /// Under [reserve], set percentages per account, for example
     /// "claude:example" = { five_hour = 10, weekly = 40 }. Each window holds starts at

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::gauge::{Account, Override, Reserve, Standing, Why, Window};
 use super::stamp;
+use super::stuck::Releases;
 use crate::api::types;
 use crate::error::Error;
 use crate::id::{Id, same};
@@ -70,6 +71,8 @@ pub(crate) struct Status {
     pub running: Vec<Running>,
     pub held_since_reset: Option<u64>,
     pub unread: BTreeSet<String>,
+    #[serde(flatten)]
+    pub releases: Releases,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,9 +117,9 @@ fn one_line(detail: impl Display) -> String {
 impl Notices {
     pub(super) fn new(epoch: &Id, path: &Path) -> Result<Self, Error> {
         let previous = setup::read::<Status>(path)?.filter(|(_, s)| s.epoch == *epoch);
-        let (since, demand_at) = match previous {
-            Some((_, s)) => (s.since, s.demand_at),
-            None => (tokens::now(), None),
+        let (since, demand_at, releases) = match previous {
+            Some((_, s)) => (s.since, s.demand_at, s.releases),
+            None => (tokens::now(), None, Releases::default()),
         };
         Ok(Self {
             status: Status {
@@ -126,6 +129,7 @@ impl Notices {
                 running: Vec::new(),
                 held_since_reset: None,
                 unread: BTreeSet::new(),
+                releases,
             },
             unread: BTreeMap::new(),
             spend_limit: None,

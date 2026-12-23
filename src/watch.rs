@@ -15,7 +15,7 @@ use crate::api::{self, types::StateWord};
 use crate::error::Error;
 use crate::id::{Id, same};
 use crate::plan::{call, view, with};
-use crate::run::Status;
+use crate::run::{Status, Stuck};
 use crate::{setup, tokens};
 
 #[derive(clap::Args)]
@@ -58,6 +58,11 @@ enum Cause {
     GaugeUnread {
         settings: PathBuf,
         account: String,
+    },
+    Release {
+        settings: PathBuf,
+        #[serde(flatten)]
+        stuck: Stuck,
     },
     ApiDown,
 }
@@ -164,6 +169,12 @@ impl Local {
             active.push(Cause::GaugeUnread {
                 settings: settings.clone(),
                 account: account.clone(),
+            });
+        }
+        for stuck in &status.releases.stuck {
+            active.push(Cause::Release {
+                settings: settings.clone(),
+                stuck: stuck.clone(),
             });
         }
         active
