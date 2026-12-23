@@ -1,6 +1,7 @@
 //! Every shipped card's landed commit, against every later commit on the
 //! default branch. Counting is Git's and [`diff`]'s, never a judgment.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,7 @@ fn repository(text: &str) -> Result<String, String> {
 enum Skip {
     NeverSubmitted,
     NeverMerged,
+    Unnamed,
     OffBranch,
     Answer,
 }
@@ -56,6 +58,7 @@ impl fmt::Display for Skip {
         f.write_str(match self {
             Self::NeverSubmitted => "shipped with no submission",
             Self::NeverMerged => "pull request never merged",
+            Self::Unnamed => "pull request merged, but the forge names no merge commit",
             Self::OffBranch => "commit not on this default branch",
             Self::Answer => "a person's answer, not landed work",
         })
@@ -326,7 +329,7 @@ impl Scan<'_> {
                             continue;
                         }
                         match (submitted, number.flatten()) {
-                            (_, Some(number)) => self.merged(number)?.ok_or(Skip::NeverMerged),
+                            (_, Some(number)) => self.merged(number)?,
                             (Some(types::RevisionBody::CommitBody(_)), _)
                                 if line::person(&view.line.lane) =>
                             {
@@ -358,8 +361,8 @@ impl Scan<'_> {
         Ok((landed, skipped))
     }
 
-    /// The commit a pull request merged as, by the forge.
-    fn merged(&self, number: u64) -> Result<Option<Oid>, Error> {
+    /// The commit a pull request merged as, by the forge, or why there is none.
+    fn merged(&self, number: u64) -> Result<Result<Oid, Skip>, Error> {
         let forge = Forge {
             dir: self.root,
             repo: self.repo.to_owned(),
@@ -369,10 +372,9 @@ impl Scan<'_> {
             .pull()
             .map_err(|why| Error::Input(format!("{} pull request {number}: {why}", self.repo)))?;
         match (pull.state, pull.merge_commit) {
-            (State::Merged, Some(commit)) => {
-                Oid::parse(&commit.oid).map(Some).map_err(Error::Input)
-            }
-            (State::Merged | State::Open | State::Closed, _) => Ok(None),
+            (State::Merged, Some(commit)) => Oid::parse(&commit.oid).map(Ok).map_err(Error::Input),
+            (State::Merged, None) => Ok(Err(Skip::Unnamed)),
+            (State::Open | State::Closed, _) => Ok(Err(Skip::NeverMerged)),
         }
     }
 
@@ -387,7 +389,7 @@ impl Scan<'_> {
         let parent = |at: usize| Some(&self.chain.get(at.checked_sub(1)?)?.id);
         // The landed cards so far, each with its commit's place in the chain.
         let mut open: Vec<(&Landed, usize)> = Vec::new();
-        let mut added = BTreeMap::new();
+        let mut owned = BTreeMap::new();
         let (mut pairs, mut walked) = (Vec::new(), 0);
         for (place, later) in self.chain.iter().enumerate() {
             let here = cards.get(later.id.as_str()).map_or(&[][..], Vec::as_slice);
@@ -397,25 +399,27 @@ impl Scan<'_> {
             {
                 walked += 1;
                 let floor = open.first().and_then(|(_, at)| parent(*at));
-                let tallies = diff::tally(self.root, &later.id, before, floor, &ignored)?;
+                let taken = diff::taken(self.root, &later.id, before, floor, &ignored)?;
                 for (card, at) in open.iter().filter(|(_, at)| since(*at) <= window) {
-                    let tally = tallies
+                    let taken = taken
                         .get(card.commit.as_str())
-                        .copied()
-                        .unwrap_or_default();
+                        .map_or(&[][..], Vec::as_slice);
                     let reverted = reverts(&later.message, card, self.repo);
-                    if !reverted && tally.rewritten < self.settings.min_lines.max(1) {
+                    let min = self.settings.min_lines.max(1);
+                    // Filtering to the card's own lines only takes some away.
+                    if !reverted && (taken.len() as u64) < min {
                         continue;
                     }
-                    let lines = match added.get(at) {
-                        Some(lines) => *lines,
-                        None => {
-                            let lines =
-                                diff::added(self.root, &card.commit, parent(*at), &ignored)?;
-                            added.insert(*at, lines);
-                            lines
+                    let own = match owned.entry(*at) {
+                        Entry::Occupied(own) => own.into_mut(),
+                        Entry::Vacant(place) => {
+                            place.insert(diff::Own::of(self.root, &card.commit, &ignored)?)
                         }
                     };
+                    let (tally, lines) = (own.tally(taken), own.count());
+                    if !reverted && tally.rewritten < min {
+                        continue;
+                    }
                     let share = u64::from(self.settings.min_share);
                     if !reverted && tally.rewritten * 100 < lines * share {
                         continue;
@@ -478,19 +482,22 @@ impl Scan<'_> {
             .map(|r| &r.candidate)
             .map(|c| (c.card.to_ascii_lowercase(), c.clobbering_commit.as_str()))
             .collect();
+        // Every held pair is marked before the forge is asked, which can fail.
         let mut fresh = Vec::new();
         for pair in pairs {
-            let c = &mut pair.candidate;
-            if held.contains(&(c.card.to_ascii_lowercase(), c.clobbering_commit.as_str())) {
-                pair.standing = Standing::Held;
-                continue;
+            let c = &pair.candidate;
+            match held.contains(&(c.card.to_ascii_lowercase(), c.clobbering_commit.as_str())) {
+                true => pair.standing = Standing::Held,
+                false => fresh.push(pair),
             }
+        }
+        for pair in &mut fresh {
+            let c = &mut pair.candidate;
             if c.pr.is_none() && c.clobbering_card.is_none() {
                 let commit = Oid::parse(&c.clobbering_commit).map_err(Error::Input)?;
                 c.pr = forge::landed_by(self.root, self.repo, &commit)
                     .map_err(|why| Error::Input(format!("the pull request of {commit}: {why}")))?;
             }
-            fresh.push(pair);
         }
         if dry_run || fresh.is_empty() {
             return Ok(());

@@ -367,6 +367,84 @@ fn moves_and_whitespace_are_not_rewrites() {
     assert_eq!(report["commits_walked"], 2);
 }
 
+/// A card that moved 150 lines to another file and added 20 has 20 lines of its own.
+#[test]
+fn lines_a_card_only_moved_are_not_its_lines() {
+    let old = lines("old", 150);
+    let split = |world: &mut World| {
+        let text = old.clone() + &lines("first", 20);
+        world.commit(&[("a.rs", ""), ("b/a.rs", &text)], "split")
+    };
+    let demo = |first: &str| {
+        let mut demo = Epoch::new("demo");
+        demo.ship("first", first);
+        vec![demo]
+    };
+    let counts = |pair: &Value| {
+        let c = &pair["candidate"];
+        ["rewritten_lines", "moved_lines", "card_lines", "extent"].map(|key| c[key].clone())
+    };
+
+    // Both files keep a line, so that Git sees no rename.
+    let mut world = World::starting(&[("a.rs", &old), ("b/a.rs", "mod a;\n")]);
+    let first = split(&mut world);
+    let moved = lines("other", 60) + &old.lines().skip(60).collect::<Vec<_>>().join("\n");
+    let text = format!("{moved}\n{}", lines("first", 20));
+    world.commit(&[("b/a.rs", &text)], "rewrite what the card moved");
+    assert_eq!(world.pairs(demo(&first)), [Value::Null; 0]);
+    let own: String = lines("first", 20)
+        .lines()
+        .skip(10)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let text = format!("{moved}\n{}{own}", lines("second", 10));
+    let second = world.commit(&[("b/a.rs", &text)], "rewrite half of what it added");
+    let pairs = world.pairs(demo(&first));
+    assert_eq!(pairs.len(), 1, "{pairs:?}");
+    assert_eq!(pairs[0]["candidate"]["clobbering_commit"], *second);
+    assert_eq!(
+        counts(&pairs[0]),
+        [json!(10), json!(0), json!(20), json!("most")]
+    );
+
+    let mut world = World::starting(&[("a.rs", &old), ("b/a.rs", "mod a;\n")]);
+    let first = split(&mut world);
+    world.commit(
+        &[("a.rs", &old), ("b/a.rs", "mod a;\n")],
+        &format!("Revert \"split\"\n\nThis reverts commit {first}."),
+    );
+    let pairs = world.pairs(demo(&first));
+    assert_eq!(pairs.len(), 1, "{pairs:?}");
+    assert_eq!(pairs[0]["candidate"]["who"], "revert");
+    assert_eq!(
+        counts(&pairs[0]),
+        [json!(20), json!(0), json!(20), json!("all")]
+    );
+}
+
+#[test]
+fn a_held_pair_is_named_even_when_the_forge_cannot_be_read() {
+    let mut world = World::new();
+    let (first, second) = rewritten(&mut world, 30);
+    let third = world.commit(&[("a.rs", &lines("third", 100))], "third");
+    let mut demo = Epoch::new("demo");
+    demo.ship("first", &first);
+    let api = world.api(vec![demo]);
+    world.settings("[clobber]\nmin_share = 50\n");
+    let out = world.scan(&api, &[]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    world.settings("");
+    tool(&world.root().join("bin"), "gh", "exit 1");
+    let out = world.scan(&api, &["--dry-run"]);
+    let (plain, err) = text(&out);
+    assert!(!out.status.success() && err.contains(&second), "{err}");
+    for (commit, standing) in [(&second, "not recorded"), (&third, "already held")] {
+        let row = plain.lines().find(|l| l.contains(&**commit)).unwrap();
+        assert!(row.ends_with(standing), "{plain}");
+    }
+    assert!(plain.contains("1 already held"), "{plain}");
+}
+
 #[test]
 fn a_card_on_the_same_line_is_not_a_pair() {
     let mut world = World::new();
@@ -439,13 +517,14 @@ fn forced_ships_resolve_through_the_forge_or_their_commit() {
     world.gh(
         "[]",
         &format!(
-            "case \"$*\" in *number=5*) echo '{}' ;; *number=6*) echo '{}' ;; *) exit 1 ;; esac",
+            "case \"$*\" in *number=5*) echo '{}' ;; *number=6*) echo '{}' ;; *number=7*) echo '{}' ;; *) exit 1 ;; esac",
             read("MERGED", json!({"oid": forced})),
-            read("CLOSED", Value::Null)
+            read("CLOSED", Value::Null),
+            read("MERGED", Value::Null)
         ),
     );
     let mut demo = Epoch::new("demo");
-    for (card, number) in [("merged", 5), ("closed", 6)] {
+    for (card, number) in [("merged", 5), ("closed", 6), ("unnamed", 7)] {
         demo.create(card, None);
         demo.pull(card, "o/r", number);
         demo.force(card);
@@ -472,9 +551,10 @@ fn forced_ships_resolve_through_the_forge_or_their_commit() {
     assert_eq!(
         report["skipped"],
         json!({"never-submitted": ["demo:nothing"], "never-merged": ["demo:closed"],
+            "unnamed": ["demo:unnamed"],
             "off-branch": ["demo:off"], "answer": ["demo:answer"]})
     );
-    assert_eq!(report["cards_read"], 6);
+    assert_eq!(report["cards_read"], 7);
     let found: Vec<_> = report["pairs"]
         .as_array()
         .unwrap()

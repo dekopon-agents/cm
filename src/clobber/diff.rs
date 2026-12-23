@@ -23,11 +23,16 @@ pub(super) fn render(
     let parent = git::commit(root, &format!("{later}^"))?;
     let message = git::git(root, &["show", "-s", "--format=%B", later.as_str(), "--"])?;
     let change = patch(root, &later)?;
+    let own = Own::of(root, &landed, ignored)?;
+    let taken = taken(root, &later, &parent, None, ignored)?;
     let (mut original, mut rewritten) = (Lines::new(), Lines::new());
-    for line in blame(root, &parent, None, &deleted(&change, ignored).rewritten)? {
-        if line.commit == landed.as_str() {
-            original.entry(line.from).or_default().insert(line.source);
-            rewritten.entry(line.path).or_default().insert(line.number);
+    for taken in taken.get(landed.as_str()).into_iter().flatten() {
+        let line = &taken.line;
+        if own.holds(line) && !taken.moved {
+            let from = original.entry(line.from.clone()).or_default();
+            from.insert(line.source);
+            let at = rewritten.entry(line.path.clone()).or_default();
+            at.insert(line.number);
         }
     }
     if rewritten.is_empty() && c.rewritten_lines > 0 {
@@ -46,66 +51,86 @@ pub(super) fn render(
 }
 
 /// What one later commit did to the lines of a landed one.
-#[derive(Default, Clone, Copy)]
 pub(super) struct Tally {
     pub(super) rewritten: u64,
     /// Lines the later commit adds back somewhere, whitespace aside.
     pub(super) moved: u64,
 }
 
+/// A line a later commit took away, and whether it adds it back somewhere.
+pub(super) struct Taken {
+    line: Blamed,
+    moved: bool,
+}
+
 /// The lines `later` took from `parent`, by the commit that blame gives each to.
 /// Blame need not look behind `floor`, the parent of the oldest landed commit.
-pub(super) fn tally(
+pub(super) fn taken(
     root: &Path,
     later: &Oid,
     parent: &Oid,
     floor: Option<&Oid>,
     ignored: &Ignored,
-) -> Result<BTreeMap<String, Tally>, Error> {
-    let gone = deleted(&patch(root, later)?, ignored);
-    if gone.rewritten.is_empty() && gone.moved.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let mut all = gone.rewritten;
+) -> Result<BTreeMap<String, Vec<Taken>>, Error> {
+    let gone = counted(&patch(root, later)?, Side::Deleted, ignored);
+    let mut all = gone.changed;
     for (path, lines) in &gone.moved {
         all.entry(path.clone()).or_default().extend(lines);
     }
-    let mut tallies = BTreeMap::<String, Tally>::new();
+    let mut taken = BTreeMap::<String, Vec<Taken>>::new();
     for line in blame(root, parent, floor, &all)? {
-        let tally = tallies.entry(line.commit).or_default();
         let moved = gone.moved.get(&line.path);
-        if moved.is_some_and(|lines| lines.contains(&line.number)) {
-            tally.moved += 1;
-        } else {
-            tally.rewritten += 1;
-        }
+        let moved = moved.is_some_and(|lines| lines.contains(&line.number));
+        let of = taken.entry(line.commit.clone()).or_default();
+        of.push(Taken { line, moved });
     }
-    Ok(tallies)
+    Ok(taken)
 }
 
-/// How many lines a landed commit added, by the filters that count the ones
-/// rewritten. Blame at the commit itself leaves out what it only reformatted.
-/// Its `parent` is `None` for a root commit.
-pub(super) fn added(
-    root: &Path,
-    landed: &Oid,
-    parent: Option<&Oid>,
-    ignored: &Ignored,
-) -> Result<u64, Error> {
-    let mut lines = Lines::new();
-    for hunk in &patch(root, landed)? {
-        if ignored.path(&hunk.new) {
-            continue;
-        }
-        for (n, line) in hunk.changes(Side::Added) {
-            if !trivial(&normalized(line)) {
-                lines.entry(hunk.new.clone()).or_default().insert(n);
+/// The lines that are a landed commit's own work, by their place in it. Both a
+/// pair's share and its rewritten lines are counted in these.
+pub(super) struct Own(Lines);
+
+impl Own {
+    /// What `landed` added, by the filters that count the lines rewritten: a line
+    /// it moved from another file, or only reformatted, was there before it.
+    /// Blame finds the copies within one file.
+    pub(super) fn of(root: &Path, landed: &Oid, ignored: &Ignored) -> Result<Self, Error> {
+        let args = ["rev-list", "--first-parent", "--skip=1", "--max-count=1"];
+        let before = git::git(root, &[&args[..], &[landed.as_str(), "--"]].concat())?;
+        // A root commit has no parent.
+        let before = match before.trim() {
+            "" => None,
+            id => Some(Oid::parse(id).map_err(Error::Input)?),
+        };
+        let lines = counted(&patch(root, landed)?, Side::Added, ignored).changed;
+        let mut own = Lines::new();
+        for line in blame(root, landed, before.as_ref(), &lines)? {
+            if line.commit == landed.as_str() {
+                own.entry(line.path).or_default().insert(line.number);
             }
         }
+        Ok(Self(own))
     }
-    let own = blame(root, landed, parent, &lines)?;
-    let own = own.iter().filter(|line| line.commit == landed.as_str());
-    Ok(own.count() as u64)
+
+    pub(super) fn count(&self) -> u64 {
+        self.0.values().map(|lines| lines.len() as u64).sum()
+    }
+
+    fn holds(&self, line: &Blamed) -> bool {
+        let lines = self.0.get(&line.from);
+        lines.is_some_and(|lines| lines.contains(&line.source))
+    }
+
+    /// Counts the lines blame gave to this commit.
+    pub(super) fn tally(&self, taken: &[Taken]) -> Tally {
+        let own = taken.iter().filter(|taken| self.holds(&taken.line));
+        let (moved, rewritten): (Vec<_>, Vec<_>) = own.partition(|taken| taken.moved);
+        Tally {
+            rewritten: rewritten.len() as u64,
+            moved: moved.len() as u64,
+        }
+    }
 }
 
 fn ranges(text: &mut String, files: &Lines, at: &Oid) {
@@ -140,6 +165,13 @@ struct Hunk {
 }
 
 impl Hunk {
+    fn path(&self, side: Side) -> &String {
+        match side {
+            Side::Added => &self.new,
+            Side::Deleted => &self.old,
+        }
+    }
+
     /// Skip the opposite side and Git's "No newline" markers. Context
     /// advances the line number on both sides but is never evidence.
     fn changes(&self, side: Side) -> impl Iterator<Item = (usize, &str)> {
@@ -159,10 +191,7 @@ impl Hunk {
 fn select(text: &mut String, hunks: &[Hunk], side: Side, files: &Lines) {
     let mut previous = None;
     for hunk in hunks {
-        let path = match side {
-            Side::Added => &hunk.new,
-            Side::Deleted => &hunk.old,
-        };
+        let path = hunk.path(side);
         let Some(lines) = files.get(path) else {
             continue;
         };
@@ -243,39 +272,45 @@ fn trivial(key: &str) -> bool {
     key.chars().all(|c| "{}[]()".contains(c))
 }
 
-/// The lines a commit took away that count, less the trivial and the ignored.
+/// One side's lines of a commit's diff that count, less the trivial and the ignored.
 #[derive(Default)]
-struct Deleted {
-    rewritten: Lines,
+struct Counted {
+    changed: Lines,
+    /// Those the other side holds too, whitespace aside.
     moved: Lines,
 }
 
-/// Moves can cross file boundaries, so collect additions throughout C
-/// before inspecting any deletion.
-fn deleted(change: &[Hunk], ignored: &Ignored) -> Deleted {
-    let added: HashSet<_> = change
+/// Moves can cross file boundaries, so collect the other side throughout the
+/// commit before inspecting any line.
+fn counted(change: &[Hunk], side: Side, ignored: &Ignored) -> Counted {
+    let other = match side {
+        Side::Added => Side::Deleted,
+        Side::Deleted => Side::Added,
+    };
+    let kept: HashSet<_> = change
         .iter()
-        .flat_map(|h| h.changes(Side::Added))
+        .flat_map(|h| h.changes(other))
         .map(|(_, s)| normalized(s))
         .collect();
-    let mut deleted = Deleted::default();
+    let mut counted = Counted::default();
     for hunk in change {
-        if ignored.path(&hunk.old) {
+        let path = hunk.path(side);
+        if ignored.path(path) {
             continue;
         }
-        for (n, line) in hunk.changes(Side::Deleted) {
+        for (n, line) in hunk.changes(side) {
             let key = normalized(line);
             if trivial(&key) {
                 continue;
             }
-            let lines = match added.contains(&key) {
-                true => &mut deleted.moved,
-                false => &mut deleted.rewritten,
+            let lines = match kept.contains(&key) {
+                true => &mut counted.moved,
+                false => &mut counted.changed,
             };
-            lines.entry(hunk.old.clone()).or_default().insert(n);
+            lines.entry(path.clone()).or_default().insert(n);
         }
     }
-    deleted
+    counted
 }
 
 /// A line of a file, and the commit, path and line it came from.

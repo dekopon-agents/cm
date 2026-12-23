@@ -1214,8 +1214,9 @@ card's merge. Blame gives each deleted or changed line back to the commit it cam
 
 A pair of a card and a later commit is recorded when the commit rewrote enough of the
 card's lines, or says it reverts the card's commit. These don't count: blank and
-bracket-only lines, lines the commit adds back anywhere with other whitespace, lockfiles,
-snapshots and the paths you ignore. A commit of the card's own line, such as a later
+bracket-only lines, lines the commit adds back anywhere (whitespace aside), lockfiles,
+snapshots and the paths you ignore. The card's lines are counted the same way, so a line it
+only moved or reformatted is not its own. A commit of the card's own line, such as a later
 version or a fix written under its bug card, is never a pair.
 
 ```sh

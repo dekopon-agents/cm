@@ -190,17 +190,21 @@ fn load(ctx: &Ctx, given: Option<&Path>) -> Result<Loaded, Error> {
 }
 
 /// The epoch the later card shipped in: ids repeat across epochs, and a scan reads them all.
+/// A card shipped by force has no merge commit in cm, so it is taken only when no epoch's
+/// shipped as `commit`.
 async fn shipped_in(epoch: &Id, card: &Id, commit: &str) -> Result<(Id, types::CardView), Error> {
     use types::{Problem, ProblemPlainCode};
     let others = tokens::readable()?.into_iter().filter(|e| e != epoch);
+    let mut forced = None;
     for name in std::iter::once(epoch.clone()).chain(others) {
         let seen = call!(with(epoch, "read")?, get_card, name.as_str(), card.as_str());
         match seen {
-            Ok(view)
-                if view.line.state == types::StateWord::Shipped
-                    && view.merge_commit.as_deref().is_none_or(|at| at == commit) =>
-            {
-                return Ok((name, view));
+            Ok(view) if view.line.state == types::StateWord::Shipped => {
+                match view.merge_commit.as_deref() {
+                    Some(at) if at == commit => return Ok((name, view)),
+                    Some(_) => {}
+                    None => forced = forced.or(Some((name, view))),
+                }
             }
             Ok(_) => {}
             Err(Error::Refused(Problem::Plain(p)))
@@ -211,9 +215,11 @@ async fn shipped_in(epoch: &Id, card: &Id, commit: &str) -> Result<(Id, types::C
             Err(why) => return Err(why),
         }
     }
-    Err(Error::Input(format!(
-        "no epoch with a read token has a card {card} shipped as {commit}"
-    )))
+    forced.ok_or_else(|| {
+        Error::Input(format!(
+            "no epoch with a read token has a card {card} shipped as {commit}"
+        ))
+    })
 }
 
 async fn list(epoch: &Id, unjudged: bool) -> Result<types::Clobbers, Error> {

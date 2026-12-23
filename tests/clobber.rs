@@ -305,10 +305,12 @@ fn packet_reads_the_later_card_in_the_epoch_it_shipped_in() {
     let (first, list) = (h.first.clone(), listed(&h.row));
     let mut shipped = card("second", &pin, "The next epoch's request");
     shipped["merge_commit"] = h.row["candidate"]["clobbering_commit"].clone();
-    // The same id in the landed card's own epoch, moved on or shipped as another commit.
+    // The same id in the landed card's own epoch, moved on, shipped as another commit, or
+    // shipped by force, which leaves no commit in cm.
     for (state, merge) in [
         ("cancelled", Value::Null),
         ("shipped", json!("1".repeat(40))),
+        ("shipped", Value::Null),
     ] {
         let mut other = h.second.clone();
         other["line"]["state"] = json!(state);
@@ -348,6 +350,26 @@ fn packet_leaves_out_the_paths_the_scan_ignores() {
         "{:?}",
         text(&out)
     );
+}
+
+#[test]
+fn packet_leaves_out_lines_the_card_only_moved() {
+    let mut h = History::new();
+    let base = std::fs::read_to_string(h.work.join("new name")).unwrap();
+    let moved = "context 8\ncontext 9\ncontext 10\n";
+    let landed = commit(
+        &h.work,
+        &[
+            ("new name", &base.replace(moved, "")),
+            ("split", &format!("{moved}fresh one\nfresh two\n")),
+        ],
+        "split",
+    );
+    let later = commit(&h.work, &[("split", "unlike\n")], "rewrite");
+    h.row = record(&landed, &later);
+    let value = h.packet(&h.api(200));
+    let packet = value["packet"].as_str().unwrap();
+    assert!(packet.contains(&format!("\nsplit:4-5@{landed}\nsplit:4-5@{landed}\n")));
 }
 
 #[test]
