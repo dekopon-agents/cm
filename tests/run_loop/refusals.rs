@@ -4,7 +4,7 @@ use super::*;
 use gauges::stamp;
 
 pub(super) const CODEX: &str = r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Please try again."}}"#;
-const CLAUDE: &str = r#"{"type":"result","is_error":true,"api_error_status":429,"api_error":"usage_limit_reached","result":"Limit reached. Try later.","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}"#;
+pub(super) const CLAUDE: &str = r#"{"type":"result","is_error":true,"api_error_status":429,"api_error":"usage_limit_reached","result":"Limit reached. Try later.","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}"#;
 const LIMIT: &str = "the vendor refused: usage limit";
 
 fn event(rig: &Rig, output: &str) {
@@ -31,7 +31,7 @@ fn serial(rig: &Rig) -> StandIn {
     )
 }
 
-fn one_at_a_time(state: Api, answer: fn(&Api, &Request) -> (u16, String)) -> StandIn {
+pub(super) fn one_at_a_time(state: Api, answer: fn(&Api, &Request) -> (u16, String)) -> StandIn {
     let busy = Cell::new(false);
     StandIn::start(move |req, _| {
         if req.path == DEMAND && busy.get() {
@@ -47,7 +47,7 @@ fn one_at_a_time(state: Api, answer: fn(&Api, &Request) -> (u16, String)) -> Sta
     })
 }
 
-fn next_pass(api: &StandIn) {
+pub(super) fn next_pass(api: &StandIn) {
     let next = requests(api, DEMAND).len() + 1;
     calls(api, DEMAND, next);
     calls(api, "/health", next);

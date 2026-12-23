@@ -1017,7 +1017,7 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid, merge: bool) -> Result<Oid, 
         }
         return Err(Error::Input(format!("no change between {base} and {head}")));
     }
-    let out = crate::git::command(dir)?
+    let out = crate::git::command(dir, Class::Local)?
         .args(["patch-id", "--verbatim"])
         .start(
             "git patch-id --verbatim",
@@ -1092,10 +1092,9 @@ struct Pull {
 const PULL_FIELDS: &str = "url,headRefOid,isCrossRepository,state";
 
 fn pulls<T: serde::de::DeserializeOwned + Serialize>(text: &str, args: &str) -> Result<T, Error> {
-    crate::strict::subset(text.as_bytes()).map_err(|e| Error::Tool {
-        command: format!("gh {args}"),
-        why: format!("its answer does not read: {e}"),
-    })
+    // An answer, though unreadable: only a command that failed is an `Error::Tool`, tried again.
+    crate::strict::subset(text.as_bytes())
+        .map_err(|e| Error::Input(format!("gh {args}: its answer does not read: {e}")))
 }
 
 /// `url` without the credentials an `http`, `https` or `file` URL may carry before its host

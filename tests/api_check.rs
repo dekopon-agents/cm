@@ -49,6 +49,17 @@ fn refused(live: Value) -> String {
 #[test]
 fn the_vendored_document_with_moves_limbo_card_notes_and_run_provenance_is_accepted() {
     let live = document();
+    let schemas = &live["components"]["schemas"];
+    assert!(
+        schemas["MoveWord"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("replace"))
+    );
+    assert_eq!(
+        schemas["MoveBody"]["properties"]["card"]["$ref"],
+        "#/components/schemas/ChildBody"
+    );
     assert_eq!(
         live["paths"]["/v1/moves"]["post"]["operationId"],
         "move_cards"
@@ -66,7 +77,14 @@ fn the_vendored_document_with_moves_limbo_card_notes_and_run_provenance_is_accep
         "get_run_provenance"
     );
     let codes = &live["components"]["schemas"]["Problem_Plain"]["properties"]["code"]["enum"];
-    for code in ["move_open", "move_split", "move_stale", "no_such_run"] {
+    for code in [
+        "move_open",
+        "move_split",
+        "move_stale",
+        "no_such_run",
+        "lane_holds_cards",
+        "lane_was_dropped",
+    ] {
         assert!(codes.as_array().unwrap().contains(&json!(code)));
     }
     accepted(live);

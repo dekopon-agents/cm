@@ -251,10 +251,25 @@ fn a_yield_starts_one_session_with_its_own_adjudicate_token_and_the_skill_as_rea
 
     let prompt = read(&folder, "prompt-seen");
     assert!(prompt.contains(SKILL), "{prompt}");
-    assert!(
-        prompt.contains(&format!("cm escalate --card {YIELD}")),
-        "{prompt}"
-    );
+    let why = "--why-file <file> --packet-sha256 <sha256>";
+    for command in [
+        format!("cm decide --card {YIELD} <drop|resume> {why}"),
+        format!("cm decide --card {YIELD} replace --file <path> --at <commit> --on <lane> {why}"),
+        format!("cm escalate --card {YIELD} {why}"),
+    ] {
+        assert!(prompt.contains(&command), "{prompt}");
+    }
+    for instruction in [
+        "when `cm moves` lists replace",
+        "may first commit and push the new card's file and its why to main in the repository that holds the cards",
+        "does not count as your one write on the yield",
+        "A refused replace wrote nothing on the yield",
+        "If the new file was refused, correct it, push it and run replace again with the new commit",
+        "If the line is stopped or replace is not listed, escalate the yield",
+    ] {
+        assert!(prompt.contains(instruction), "{prompt}");
+    }
+    assert!(!prompt.contains("Make no other write"), "{prompt}");
     assert!(
         prompt.contains("Round two said fix: no test covers the empty lane."),
         "{prompt}"
@@ -719,4 +734,181 @@ fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
     let log = text(&runner.stop()).1;
     assert!(listed.lock().unwrap().is_empty(), "{log}");
     assert_eq!(rig.sessions().len(), 1);
+}
+
+#[test]
+fn five_hour_ceiling_holds_adjudication() {
+    for (settings, script, _) in common::five_hour_cases() {
+        let rig = Rig::new();
+        rig.adjudicating("");
+        if let Some(settings) = settings {
+            let base = fs::read_to_string(rig.path("settings.toml")).unwrap();
+            rig.settings(&format!("{settings}\n{base}"));
+        }
+        tool(&rig.path("bin"), "codexbar", &script);
+        let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+        let runner = rig.run(&api, "1");
+        calls(&api, "/health", 1);
+        tool(
+            &rig.path("bin"),
+            "codexbar",
+            r#"printf '[{"usage":{"primary":{"windowMinutes":300,"usedPercent":101}}}]'"#,
+        );
+        calls(&api, "/health", 2);
+        let log = text(&runner.stop()).1;
+        assert!(rig.sessions().is_empty(), "{log}");
+        assert_eq!(log.matches("cm run: adjudicate held").count(), 1, "{log}");
+        logging::has(
+            &log,
+            &[
+                "cm run: adjudicate held",
+                "codex 5-hour gauge",
+                "2099-05-29T03:00:00Z",
+            ],
+        );
+    }
+}
+
+/// Sessions that say which profile they got, for a kit listing `one` and then `two`.
+fn listing(rig: &Rig, more: &str) {
+    rig.adjudicating_with("", r#"["unused"]"#, more);
+    tool(
+        &rig.path("bin"),
+        "adjudicator",
+        "cat >/dev/null\nprintf 'profile=%s\\n' \"${CLAUDE_CONFIG_DIR##*/}\"",
+    );
+    for name in ["one", "two"] {
+        create(&rig.path(&format!("home/.claude-{name}")));
+    }
+    let settings = read(rig.dir.path(), "settings.toml")
+        .replace(
+            "[harnesses]",
+            "[harnesses]\nclaude-print = [\"adjudicator\"]",
+        )
+        .replace("harness = \"codex-exec\"", "harness = \"claude-print\"");
+    rig.settings(&(settings + "profiles = ['one', 'two']\n"));
+}
+
+#[test]
+fn a_session_starts_on_the_second_account_while_the_first_is_held() {
+    let rig = Rig::new();
+    // Only the kit lists the account this reserve names.
+    listing(&rig, "[reserve]\n'claude:one' = { weekly = 50 }");
+    rig.reads("one", r#"[{"usage":{"secondary":{"usedPercent":50}}}]"#);
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "60");
+    let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
+    until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+    let log = text(&runner.stop()).1;
+    let session = fs::read_to_string(rig.path(&format!("logs/adjudicate/{launch}.log"))).unwrap();
+    assert!(session.contains("profile=.claude-two"), "{session}\n{log}");
+    logging::has(
+        &log,
+        &[
+            &format!("cm run: adjudicate: started {launch} for {YIELD} on claude:two"),
+            r#"account="claude:two""#,
+        ],
+    );
+    assert!(!log.contains("adjudicate held"), "{log}");
+}
+
+/// One pass starts a worker and a session. Each account is read once for both, and before
+/// either starts.
+#[test]
+fn a_pass_with_a_card_and_a_yield_reads_each_account_once_before_any_start() {
+    for (lane_lists, kit_lists, reads) in [
+        ("['one', 'two']", "['one', 'two']", ["one", "two"]),
+        // The session's account is one no lane lists.
+        ("['two']", "['one', 'three']", ["one", "two"]),
+    ] {
+        let rig = Rig::new();
+        rig.configure(&[("build", "claude-print", "model-b", "low")]);
+        let build = rig.lane_settings("build", &format!("profiles = {lane_lists}"));
+        listing(&rig, &build);
+        create(&rig.path("home/.claude-three"));
+        let settings = read(rig.dir.path(), "settings.toml");
+        let kit = settings.strip_suffix("['one', 'two']\n").unwrap();
+        rig.settings(&format!("{kit}{kit_lists}\n"));
+        let first = if kit_lists.contains("three") { 0 } else { 95 };
+        tool(
+            &rig.path("bin"),
+            "codexbar",
+            &format!(
+                r#"profile=${{CLAUDE_CONFIG_DIR##*/.claude-}}
+if [ -n "$(ls {logs:?} 2>/dev/null)" ]; then profile="$profile after a start"; fi
+echo "$profile" >> "$HOME/reads"
+used=0
+if [ "$profile" = one ]; then used={first}; fi
+printf '[{{"usage":{{"secondary":{{"usedPercent":%s}}}}}}]\n' "$used"
+"#,
+                logs = rig.path("logs/build"),
+            ),
+        );
+        let state = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+        let (api, _) = serve_with_workers(state, vec![yield_line(YIELD, 41)]);
+        let runner = rig.run(&api, "60");
+        calls(&api, "/build/starts", 1);
+        let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
+        until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+        let log = text(&runner.stop()).1;
+        let mut seen: Vec<_> = read(&rig.path("home"), "reads")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        seen.sort();
+        assert_eq!(seen, reads, "{log}");
+    }
+}
+
+#[test]
+fn adjudication_is_held_once_for_every_listed_account() {
+    let rig = Rig::new();
+    listing(&rig, "");
+    rig.reads("one", r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#);
+    rig.reads(
+        "two",
+        r#"[{"usage":{"primary":{"windowMinutes":300,"usedPercent":100}}}]"#,
+    );
+    let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    passes(&api, 3);
+    let log = text(&runner.stop()).1;
+    assert!(rig.sessions().is_empty(), "{log}");
+    let holds: Vec<_> = run_lines(&log)
+        .filter(|line| line.starts_with("cm run: adjudicate held"))
+        .collect();
+    assert_eq!(
+        holds,
+        [
+            "cm run: adjudicate held (claude:one weekly gauge: 95% weekly, codexbar gave no resetsAt, ceiling 90%; \
+             claude:two 5-hour gauge: 100% 5-hour, codexbar gave no resetsAt, ceiling 100%)"
+        ],
+        "{log}"
+    );
+}
+
+#[test]
+fn a_bad_list_on_a_kit_stops_only_adjudication() {
+    let rig = Rig::new();
+    listing(&rig, &rig.lane_settings("build", ""));
+    let settings = read(rig.dir.path(), "settings.toml")
+        .replace("[\"unused\"]", "[\"harness\", \"{model}\", \"{effort}\"]")
+        .replace("['one', 'two']", "['one', 'memory', 'gone', 'one']");
+    rig.settings(&settings);
+    let state = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+    let (api, _) = serve_with_workers(state, vec![yield_line(YIELD, 41)]);
+    let runner = rig.run(&api, "1");
+    calls(&api, "/asks", 1);
+    calls(&api, "/health", 2);
+    let log = text(&runner.stop()).1;
+    assert!(rig.sessions().is_empty(), "{log}");
+    logging::has(
+        &log,
+        &[
+            "cm run: adjudicate held (settings: ",
+            r#"profiles names "one" twice"#,
+            r#"refused Claude profile "memory""#,
+            ".claude-gone: ",
+        ],
+    );
 }

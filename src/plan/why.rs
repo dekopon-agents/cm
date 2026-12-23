@@ -66,6 +66,8 @@ struct Step {
     #[serde(skip_serializing_if = "Option::is_none")]
     for_card: Option<String>,
     waits_on: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_wait: Option<String>,
     #[serde(flatten)]
     role: Role,
     queue: Option<Place>,
@@ -248,7 +250,7 @@ fn verdict(card: &CardView) -> Option<VerdictWord> {
 
 fn plan(table: &Result<Lanes, Error>, card: &CardView, children: &[CardView]) -> Plan {
     if same(&card.line.lane, crate::worktree::MERGE) {
-        return Plan::Unknown("merge uses the original build lane's reviews and ship gate".into());
+        return Plan::Unknown("a merge's later gates aren't worked out here".into());
     }
     let table = match table {
         Ok(table) => table,
@@ -337,6 +339,7 @@ async fn snapshot(
     let mut local_plan = None;
     let mut pending = vec![(0, None, view(epoch, card).await?)];
     while let Some((depth, for_card, card)) = pending.pop() {
+        let machine_wait = crate::run::machine_wait(&card);
         let role = match &card.detail.role {
             RoleView::WorkView(_) => Role::Work,
             RoleView::BugView(b) => Role::Bug { why: b.why },
@@ -380,6 +383,7 @@ async fn snapshot(
             waits_on = card.line.waits_on.into_iter().map(|w| w.card).collect();
         }
         steps.push(Step {
+            machine_wait,
             waits_on,
             depth,
             for_card,
@@ -574,6 +578,9 @@ impl Step {
                 }
             }
             None => {}
+        }
+        if let Some(wait) = &self.machine_wait {
+            row.push_str(&format!(", {wait}"));
         }
         if !self.waits_on.is_empty() {
             row.push_str(", waits on");

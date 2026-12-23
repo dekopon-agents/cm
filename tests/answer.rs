@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const CARD: &str = "question";
 const BUG: &str = "subject~bug~1";
+const ANSWER: &[&str] = &["--summary", "Answer"];
 const GET: &str = "/v1/epochs/demo/cards/";
 const EVENTS: &str = "/v1/epochs/demo/events";
 const START: &str = "/v1/epochs/demo/lanes/owner/starts";
@@ -194,6 +195,7 @@ fn answers_a_bug_with_either_word() {
             .env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
             .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
             .args(["--card", BUG, word, "--commit", COMMIT])
+            .args(["--summary", "The file moved."])
             .output()
             .unwrap();
         let all = spans(&otlp, "/v1/traces", "claim-1");
@@ -203,22 +205,20 @@ fn answers_a_bug_with_either_word() {
         assert_eq!(attribute(report, "cm.commit")["stringValue"], COMMIT);
         assert!(out.status.success(), "{:?}", text(&out));
         let steps = match word {
-            "replace" => &[EVENTS, START, CLAIM, RESULT][..],
-            _ => &[START, CLAIM, RESULT],
+            "replace" => &[EVENTS, START, CLAIM, NOTE, RESULT][..],
+            _ => &[START, CLAIM, NOTE, RESULT],
         };
         let sent = conversation(&api, tokens.path(), BUG, steps);
         new_claim(&sent, BUG, &out);
         assert!(sent[0].header("traceparent").is_some());
-        for (request, name) in sent[1..]
-            .iter()
-            .zip(["cm.start", "cm.claim", "cm.bug_result"])
-        {
-            sent_in(request, named(&all, name));
+        for (at, name) in [(1, "cm.start"), (2, "cm.claim"), (4, "cm.bug_result")] {
+            sent_in(&sent[at], named(&all, name));
         }
+        assert_eq!(sent[3].json(), json!({"note": "The file moved."}));
         assert_eq!(
-            sent[3].json(),
+            sent[4].json(),
             json!({
-                "kind": "result", "result": word, "revision": revision(), "adopts": []
+                "kind": "result", "result": word, "reason": "The file moved.", "revision": revision(), "adopts": []
             })
         );
     }
@@ -294,16 +294,27 @@ fn bug_result_uses_the_newest_front_child_across_generations() {
     common::sh(&work, &["remote", "remove", "origin"]);
     for holder in [tree, ["--lane", "owner", "--claim", "claim-1"]] {
         let before = api.writes().len();
-        let out = run(&["bug-result", "replace", "--commit", &other], &holder);
+        let out = run(
+            &[
+                "bug-result",
+                "replace",
+                "--reason",
+                "It split.",
+                "--commit",
+                &other,
+            ],
+            &holder,
+        );
         assert!(!out.status.success(), "{:?}", text(&out));
         assert!(text(&out).1.contains(COMMIT), "{:?}", text(&out));
         assert_eq!(api.writes().len(), before);
-        let out = run(&["bug-result", "replace"], &holder);
+        let out = run(&["bug-result", "replace", "--reason", "It split."], &holder);
         assert!(out.status.success(), "{:?}", text(&out));
         let writes = api.writes();
         assert_eq!(writes.len(), before + 1);
         assert_eq!(writes[before].path, RESULT);
         assert_eq!(writes[before].json()["revision"], revision());
+        assert_eq!(writes[before].json()["reason"], "It split.");
     }
 }
 
@@ -326,6 +337,8 @@ fn replace_requires_a_front_child_with_a_commit_before_any_write() {
                 "demo",
                 "bug-result",
                 "replace",
+                "--reason",
+                "It split.",
                 "--lane",
                 "owner",
                 "--claim",
@@ -340,7 +353,13 @@ fn replace_requires_a_front_child_with_a_commit_before_any_write() {
             EVENTS => events(entries.clone()),
             _ => standard(req, &view(BUG, "bug")),
         });
-        let out = answer(&api, tokens.path(), BUG, "replace", &[]);
+        let out = answer(
+            &api,
+            tokens.path(),
+            BUG,
+            "replace",
+            &["--summary", "It split."],
+        );
         assert!(!out.status.success(), "{:?}", text(&out));
         assert!(text(&out).1.contains(reason), "{:?}", text(&out));
         conversation(&api, tokens.path(), BUG, &[EVENTS]);
@@ -536,7 +555,7 @@ fn nothing_claimable_is_a_failure_and_ends_the_command() {
         ),
         _ => standard(req, &view(BUG, "bug")),
     });
-    let out = answer(&api, tokens.path(), BUG, "resume", &[]);
+    let out = answer(&api, tokens.path(), BUG, "resume", ANSWER);
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(
         text(&out).1.contains("nothing claimable"),
@@ -640,9 +659,13 @@ fn releases_with_the_refusal_and_reports_written_steps() {
 #[test]
 fn release_history_keeps_the_transport_diagnostic_without_the_claim_url() {
     let tokens = tokens();
-    for (path, step, extra) in [
-        (NOTE, "summary note", &["--summary", "Answer"][..]),
-        (RESULT, "answer report", &[]),
+    for (path, step, writes) in [
+        (NOTE, "summary note", &[START, CLAIM, NOTE, RELEASE][..]),
+        (
+            RESULT,
+            "answer report",
+            &[START, CLAIM, NOTE, RESULT, RELEASE],
+        ),
     ] {
         let api = StandIn::start_with(move |req, _| {
             if req.path == path {
@@ -651,9 +674,9 @@ fn release_history_keeps_the_transport_diagnostic_without_the_claim_url() {
                 standard(req, &view(BUG, "bug")).into()
             }
         });
-        let out = answer(&api, tokens.path(), BUG, "resume", extra);
+        let out = answer(&api, tokens.path(), BUG, "resume", ANSWER);
         assert!(!out.status.success(), "{:?}", text(&out));
-        let sent = conversation(&api, tokens.path(), BUG, &[START, CLAIM, path, RELEASE]);
+        let sent = conversation(&api, tokens.path(), BUG, writes);
         new_claim(&sent, BUG, &out);
         let release = sent.last().unwrap().json();
         let reason = release["reason"].as_str().unwrap();
@@ -689,8 +712,16 @@ fn lost_or_unusable_result_then_closed_release_reports_uncertainty() {
             _ => standard(req, &view(BUG, "bug")).into(),
         });
         let mut cmd = command(&api, tokens.path());
-        cmd.args(["--card", BUG, "resume", "--commit", COMMIT]);
-        let mut writes = vec![START, CLAIM, RESULT];
+        cmd.args([
+            "--card",
+            BUG,
+            "resume",
+            "--commit",
+            COMMIT,
+            "--summary",
+            "Answer",
+        ]);
+        let mut writes = vec![START, CLAIM, NOTE, RESULT];
         if result == "disconnect" {
             cmd.env("CM_PATIENCE_SECONDS", "2");
             writes.push(RESULT);
@@ -700,7 +731,7 @@ fn lost_or_unusable_result_then_closed_release_reports_uncertainty() {
         assert!(!out.status.success(), "{:?}", text(&out));
         let sent = conversation(&api, tokens.path(), BUG, &writes);
         if result == "disconnect" {
-            assert_eq!(sent[3].json(), sent[4].json());
+            assert_eq!(sent[4].json(), sent[5].json());
         }
         new_claim(&sent, BUG, &out);
         let stderr = text(&out).1;
@@ -717,14 +748,22 @@ fn lost_or_unusable_result_then_closed_release_reports_uncertainty() {
 fn lost_result_stays_uncertain_after_a_retry_is_refused() {
     let tokens = tokens();
     let api = StandIn::start_with(|req, n| match req.path.as_str() {
-        RESULT if n == 3 => Reply::Disconnect,
+        RESULT if n == 4 => Reply::Disconnect,
         RESULT => (401, problem("token_expired", "renew the token")).into(),
         RELEASE => claim_closed().into(),
         _ => standard(req, &view(BUG, "bug")).into(),
     });
     let out = command(&api, tokens.path())
         .env("CM_PATIENCE_SECONDS", "2")
-        .args(["--card", BUG, "resume", "--commit", COMMIT])
+        .args([
+            "--card",
+            BUG,
+            "resume",
+            "--commit",
+            COMMIT,
+            "--summary",
+            "Answer",
+        ])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -732,10 +771,10 @@ fn lost_result_stays_uncertain_after_a_retry_is_refused() {
         &api,
         tokens.path(),
         BUG,
-        &[START, CLAIM, RESULT, RESULT, RELEASE],
+        &[START, CLAIM, NOTE, RESULT, RESULT, RELEASE],
     );
     new_claim(&sent, BUG, &out);
-    assert_eq!(sent[3].json(), sent[4].json());
+    assert_eq!(sent[4].json(), sent[5].json());
     let stderr = text(&out).1;
     assert!(
         stderr.contains("the answer may have been recorded"),
@@ -754,13 +793,21 @@ fn lost_release_stays_uncertain_after_a_token_refusal() {
     let tokens = tokens();
     let api = StandIn::start_with(|req, n| match req.path.as_str() {
         RESULT => (409, problem("not_holder", "cannot resume this card")).into(),
-        RELEASE if n == 4 => Reply::Disconnect,
+        RELEASE if n == 5 => Reply::Disconnect,
         RELEASE => (401, problem("token_expired", "renew the token")).into(),
         _ => standard(req, &view(BUG, "bug")).into(),
     });
     let out = command(&api, tokens.path())
         .env("CM_PATIENCE_SECONDS", "2")
-        .args(["--card", BUG, "resume", "--commit", COMMIT])
+        .args([
+            "--card",
+            BUG,
+            "resume",
+            "--commit",
+            COMMIT,
+            "--summary",
+            "Answer",
+        ])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -768,11 +815,11 @@ fn lost_release_stays_uncertain_after_a_token_refusal() {
         &api,
         tokens.path(),
         BUG,
-        &[START, CLAIM, RESULT, RELEASE, RELEASE],
+        &[START, CLAIM, NOTE, RESULT, RELEASE, RELEASE],
     );
     new_claim(&sent, BUG, &out);
-    let release = sent[4].json();
-    assert_eq!(sent[5].json(), release);
+    let release = sent[5].json();
+    assert_eq!(sent[6].json(), release);
     let stderr = text(&out).1;
     assert!(
         stderr.contains("release failed: refused token_expired"),
@@ -798,13 +845,21 @@ fn release_retry_receipt_or_closed_claim_ends_recovery() {
     for closed in [false, true] {
         let api = StandIn::start_with(move |req, n| match req.path.as_str() {
             RESULT => (409, problem("not_holder", "cannot resume this card")).into(),
-            RELEASE if n == 4 => Reply::Disconnect,
+            RELEASE if n == 5 => Reply::Disconnect,
             RELEASE if closed => claim_closed().into(),
             _ => standard(req, &view(BUG, "bug")).into(),
         });
         let out = command(&api, tokens.path())
             .env("CM_PATIENCE_SECONDS", "2")
-            .args(["--card", BUG, "resume", "--commit", COMMIT])
+            .args([
+                "--card",
+                BUG,
+                "resume",
+                "--commit",
+                COMMIT,
+                "--summary",
+                "Answer",
+            ])
             .output()
             .unwrap();
         assert!(!out.status.success());
@@ -812,10 +867,10 @@ fn release_retry_receipt_or_closed_claim_ends_recovery() {
             &api,
             tokens.path(),
             BUG,
-            &[START, CLAIM, RESULT, RELEASE, RELEASE],
+            &[START, CLAIM, NOTE, RESULT, RELEASE, RELEASE],
         );
         new_claim(&sent, BUG, &out);
-        assert_eq!(sent[4].json(), sent[5].json());
+        assert_eq!(sent[5].json(), sent[6].json());
         let stderr = text(&out).1;
         assert!(stderr.contains("refused not_holder"), "{stderr}");
         assert!(!stderr.contains("cm --epoch demo release"), "{stderr}");
@@ -943,7 +998,15 @@ fn retries_with_the_printed_launch_after_a_lost_claim_reply() {
         });
         let first = if cancel {
             let mut child = command(&api, tokens.path())
-                .args(["--card", BUG, "resume", "--commit", COMMIT])
+                .args([
+                    "--card",
+                    BUG,
+                    "resume",
+                    "--commit",
+                    COMMIT,
+                    "--summary",
+                    "Answer",
+                ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -956,26 +1019,81 @@ fn retries_with_the_printed_launch_after_a_lost_claim_reply() {
             killed.unwrap();
             out
         } else {
-            answer(&api, tokens.path(), BUG, "resume", &[])
+            answer(&api, tokens.path(), BUG, "resume", ANSWER)
         };
         assert!(!first.status.success());
         let first_sent = conversation(&api, tokens.path(), BUG, &[START, CLAIM]);
         new_claim(&first_sent, BUG, &first);
         let body = first_sent[2].json();
         let launch = body["launch"].as_str().unwrap();
-        let second = answer(&api, tokens.path(), BUG, "resume", &["--launch", launch]);
+        let second = answer(
+            &api,
+            tokens.path(),
+            BUG,
+            "resume",
+            &["--launch", launch, "--summary", "Answer"],
+        );
         assert!(second.status.success(), "{:?}", text(&second));
         let sent = api.requests();
-        assert_eq!(sent.len(), 6);
+        assert_eq!(sent.len(), 7);
         assert_eq!(sent[3].path, first_sent[0].path);
         assert_eq!(sent[3].method, "GET");
         assert!(sent[3].header("authorization") == first_sent[0].header("authorization"));
         assert_eq!(sent[4].path, CLAIM);
         assert_eq!(sent[4].json(), body);
-        assert_eq!(sent[5].path, RESULT);
+        assert_eq!(sent[5].path, NOTE);
+        assert_eq!(sent[6].path, RESULT);
         for req in &sent[4..] {
             assert_eq!(req.method, "POST");
             assert!(req.header("authorization") == first_sent[1].header("authorization"));
+        }
+    }
+}
+
+#[test]
+fn a_bug_result_word_needs_a_one_line_reason_before_any_request() {
+    let tokens = tokens();
+    let api = held_bug(vec![child(1, BUG, true, COMMIT)]);
+    let run = |extra: &[&str]| {
+        let args = ["--epoch", "demo", "bug-result", "--lane", "owner"];
+        let holder = ["--claim", "claim-1", "--commit", COMMIT];
+        let out = common::cm(
+            &api.url,
+            tokens.path(),
+            &[&args[..], &holder, extra].concat(),
+        );
+        assert!(!out.status.success(), "{extra:?}: {:?}", text(&out));
+        text(&out).1
+    };
+    for word in ["resume", "replace"] {
+        for (extra, wanted) in [
+            (&[][..], "Add --reason \"…\": it is what"),
+            (&["--reason", " "], "Add --reason \"…\": it is what"),
+            (&["--reason", "a\nb"], "Add --reason \"…\" on one line"),
+        ] {
+            let said = run(&[&[word], extra].concat());
+            assert!(said.contains(wanted), "{said}");
+        }
+    }
+    // A lane's bug card gives no word, so it has none to explain.
+    assert!(run(&["--reason", "Fixed."]).contains("<RESULT>"));
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn an_answer_to_a_cards_bug_needs_a_one_line_summary_before_the_claim() {
+    let tokens = tokens();
+    for word in ["resume", "replace"] {
+        for (extra, wanted) in [
+            (&[][..], "Add --summary \"…\": it is what"),
+            (&["--summary", " "], "Add --summary \"…\": it is what"),
+            (&["--summary", "a\nb"], "Add --summary \"…\" on one line"),
+        ] {
+            let api = StandIn::start(|req, _| standard(req, &view(BUG, "bug")));
+            let out = answer(&api, tokens.path(), BUG, word, extra);
+            assert!(!out.status.success(), "{:?}", text(&out));
+            assert!(text(&out).1.contains(wanted), "{:?}", text(&out));
+            conversation(&api, tokens.path(), BUG, &[]);
         }
     }
 }

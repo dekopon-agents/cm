@@ -171,7 +171,9 @@ fn clone_twice(first: First) {
     });
     let mut command = rig.git_wrapper(&api, CLONES);
     if first == First::HitsLimit {
-        command.env("CM_TEST_CLONE_LIMIT_MS", "5000");
+        command
+            .env("CM_TEST_CLONE_LIMIT_MS", "5000")
+            .env("CM_TEST_GRACE_MS", "500");
     }
     let runner = rig.run_with(command, "60");
     let end = match first {

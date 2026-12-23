@@ -595,7 +595,7 @@ fn a_shared_dependency_is_named_twice_but_expanded_once() {
 }
 
 #[test]
-fn merge_reviews_belong_to_the_build_lane() {
+fn merge_leaves_later_gates_unknown() {
     let (mut a, mut pre) = preflight();
     a["line"]["lane"] = json!("merge");
     a["line"]["waits_on"] = json!([]);
@@ -609,7 +609,7 @@ fn merge_reviews_belong_to_the_build_lane() {
         &[
             "preflight accepted",
             "local plan: later stages unknown",
-            "merge uses the original build lane",
+            "a merge's later gates aren't worked out here",
             "next: wait for the merge worker on a",
         ],
     );
@@ -928,4 +928,40 @@ fn a_new_pause_or_wait_invalidates_promotion() {
             board,
         );
     }
+}
+
+#[test]
+fn the_ship_step_shows_only_a_live_machine_wait_in_text_and_json() {
+    let mut gate = gate_on("a", "work", vec![]);
+    gate["line"]["lane"] = json!("ship");
+    gate["line"]["state"] = json!("planned");
+    gate["detail"]["role"]["gate"] = json!("ship");
+    gate["detail"]["notes"] = common::machine_notes();
+    let queues = vec![queue("ship", &[("a", Value::Null)])];
+    let next = "next: wait for the ship worker on a";
+    let data = explain(
+        vec![gate.clone()],
+        queues.clone(),
+        None,
+        &["a on ship: planned", common::MACHINE_WAIT, next],
+    );
+    assert_eq!(data["steps"][0]["machine_wait"], common::MACHINE_WAIT);
+
+    let mut over = gate.clone();
+    over["detail"]["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"generation":2,"note":"arming the merge queue for head after removal none"}));
+    let data = explain(vec![over], queues, None, &["open, claimable\ndemand", next]);
+    assert!(data["steps"][0].get("machine_wait").is_none());
+
+    gate["line"]["state"] = json!("shipped");
+    gate["detail"]["standing"] = json!({"kind":"judged","verdict":"accept"});
+    let data = explain(
+        vec![gate],
+        vec![],
+        None,
+        &["a on ship: shipped, submission 1 stage 1 accepted"],
+    );
+    assert!(data["steps"][0].get("machine_wait").is_none());
 }
