@@ -245,11 +245,21 @@ lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = {ad
         self.run_with_args(command, every, &[])
     }
 
-    fn run_with_args(&self, mut command: Command, every: &str, extra: &[&str]) -> Runner {
+    fn run_with_args(&self, command: Command, every: &str, extra: &[&str]) -> Runner {
+        self.run_with_settings(command, every, "settings.toml", extra)
+    }
+
+    fn run_with_settings(
+        &self,
+        mut command: Command,
+        every: &str,
+        settings: &str,
+        extra: &[&str],
+    ) -> Runner {
         let child = command
             .args(["run", "--loop", "--every", every, "--key"])
             .arg(&self.key)
-            .args(["--lanes", "lanes.toml", "--settings", "settings.toml"])
+            .args(["--lanes", "lanes.toml", "--settings", settings])
             .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

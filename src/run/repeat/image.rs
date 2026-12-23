@@ -2,9 +2,12 @@
 //!
 //! Homebrew's path can hold another version from one worker to the next, and `brew cleanup`
 //! deletes the old one. So each loop keeps its own copy of cm in its own folder,
-//! `<state>/<epoch>/loops/<n>`, and starts every worker from it. With `--refresh-from-brew`
-//! the loop runs from that copy too, and there are two slots: a handoff fills the slot not
-//! in use, then replaces the process. A worker already running keeps the file it started from.
+//! `<state>/<epoch>/loops/<n>`, and starts every worker from it.
+//!
+//! An epoch's one loop with `--refresh-from-brew` runs from its copy too. Its folder is always
+//! `loops/refresh`, and it has two slots: a handoff fills the slot not in use, then replaces
+//! the process. A worker already running keeps the file it started from. A file lock says which
+//! process has the folder. Exec and exit let go of it and workers do not inherit it.
 //!
 //! A release takes a slot's name only once it passed every check, and `working.json` names the
 //! last one that finished a pass here. A restart starts from the file it was launched as, which
@@ -12,7 +15,7 @@
 //! first and goes back to the last that worked if it is refused.
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,10 +26,11 @@ use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 
 use super::Interrupt;
-use super::named::lock_file;
+use super::named::{hold_pass, lock_file};
 use super::release::Version;
 use crate::error::Error;
 use crate::git::{self, Oid};
+use crate::id::Id;
 use crate::spawn::{self, Class, Mode, Spec};
 
 const FORMULA: &str = "dekopon-agents/tap/cm";
@@ -142,6 +146,29 @@ pub(super) fn handed_over() -> bool {
     Handoff::received().is_some()
 }
 
+/// The folder of the epoch's loop that refreshes, held by this process.
+struct Hold {
+    home: PathBuf,
+    /// Held until this is dropped or the process is replaced.
+    _lock: File,
+}
+
+impl Hold {
+    fn path(dir: &Path) -> PathBuf {
+        dir.join("loops/refresh")
+    }
+
+    /// None while another process has it.
+    fn take(dir: &Path) -> Result<Option<Self>, Error> {
+        let home = Self::path(dir);
+        let Some(lock) = hold_pass(&home, "lock")? else {
+            return Ok(None);
+        };
+        let home = home.canonicalize().map_err(|e| Error::io(&home, e))?;
+        Ok(Some(Self { home, _lock: lock }))
+    }
+}
+
 /// The last version that finished a pass in this folder, as `working.json` keeps it. A later
 /// version must still read it, or it could not go back.
 #[derive(Deserialize, Serialize)]
@@ -200,24 +227,31 @@ impl Working {
 /// None once interrupted.
 pub(super) async fn start(
     dir: &Path,
+    epoch: &Id,
     refresh: bool,
     interrupt: &mut Interrupt,
 ) -> Result<Option<(PathBuf, Option<Refresh>)>, Error> {
-    if refresh && let Some(handoff) = Handoff::received() {
+    if !refresh {
+        // This loop runs whatever it was started as, so it needs one slot and no record.
+        let [slot, _] = slots(&claim(dir)?);
+        let part = place(&own_file()?, &slot, Take::Share)?;
+        fs::rename(part, &slot).map_err(|e| Error::io(&slot, e))?;
+        return Ok(Some((slot, None)));
+    }
+    let hold = Hold::take(dir)?.ok_or_else(|| {
+        Error::Input(format!(
+            "another loop with --refresh-from-brew already runs for {epoch} on this machine: \
+             stop it first, or start this one without the option"
+        ))
+    })?;
+    if let Some(handoff) = Handoff::received() {
         let cm = handoff.cm.clone();
-        return Ok(Some((cm, Some(Refresh::new(handoff)?))));
+        return Ok(Some((cm, Some(Refresh::new(handoff, hold)?))));
     }
     let source = own_file()?;
-    let home = claim(dir)?;
-    let [a, b] = slots(&home);
-    if !refresh {
-        // This loop runs whatever it was started as, so there is no version to go back to.
-        remove(&Working::path(&home))?;
-        fs::rename(place(&source, &a, Take::Share)?, &a).map_err(|e| Error::io(&a, e))?;
-        return Ok(Some((a, None)));
-    }
+    let [a, b] = slots(&hold.home);
     let version = running()?;
-    let cause = match Working::read(&home) {
+    let cause = match Working::read(&hold.home) {
         Some(working) if working.runs(version) => {
             if interrupt.wait(Duration::ZERO).await {
                 return Ok(None);
@@ -278,11 +312,15 @@ pub(super) async fn start(
 /// that last worked here, and returns if there is none or it is this one.
 pub(super) fn refused_arguments(dir: &Path, refused: &str) -> Result<(), Error> {
     // The version gone back to can refuse them too.
-    if handed_over() || !dir.join("loops").is_dir() {
+    if handed_over() || !Hold::path(dir).is_dir() {
         return Ok(());
     }
+    // Another loop runs, so nothing takes this one's place.
+    let Some(hold) = Hold::take(dir)? else {
+        return Ok(());
+    };
     let version = running()?;
-    match Working::read(&claim(dir)?) {
+    match Working::read(&hold.home) {
         Some(working) if !working.runs(version) => {
             let why = Unfit::Start(Error::Tool {
                 command: START_CHECK.to_owned(),
@@ -320,8 +358,8 @@ fn slots(home: &Path) -> [PathBuf; 2] {
     ["a/cm", "b/cm"].map(|slot| home.join(slot))
 }
 
-/// A folder no other running loop uses: the first whose owner has exited. Exec keeps the
-/// process id, so a loop keeps its folder through a handoff.
+/// A folder for a loop that keeps its version: the first whose owner has exited. The loop that
+/// refreshes has its own, see [`Hold`].
 fn claim(dir: &Path) -> Result<PathBuf, Error> {
     let loops = dir.join("loops");
     let lock = lock_file(&loops, "lock")?;
@@ -475,7 +513,7 @@ struct Candidate {
 
 pub(super) struct Refresh {
     version: Version,
-    home: PathBuf,
+    hold: Hold,
     cm: PathBuf,
     /// The file the running slot was copied from.
     source: PathBuf,
@@ -488,7 +526,7 @@ pub(super) struct Refresh {
 }
 
 impl Refresh {
-    fn new(handoff: Handoff) -> Result<Self, Error> {
+    fn new(handoff: Handoff, hold: Hold) -> Result<Self, Error> {
         let Handoff {
             cm,
             source,
@@ -498,7 +536,7 @@ impl Refresh {
         } = handoff;
         let refresh = Self {
             version: running()?,
-            home: cm.ancestors().nth(2).unwrap_or(&cm).to_owned(),
+            hold,
             cm,
             source,
             recorded: false,
@@ -535,7 +573,7 @@ impl Refresh {
 
     /// The slot not in use.
     fn next(&self) -> PathBuf {
-        let [a, b] = slots(&self.home);
+        let [a, b] = slots(&self.hold.home);
         if self.cm == a { b } else { a }
     }
 
@@ -548,7 +586,7 @@ impl Refresh {
                 version: self.version,
                 revision: REVISION.to_owned(),
             }
-            .write(&self.home)
+            .write(&self.hold.home)
             .map_err(Held::Record)?;
             self.recorded = true;
         }

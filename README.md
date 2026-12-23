@@ -380,7 +380,9 @@ on the origin's `main` grants direct commits for the claim's target repository.
 
 Each loop starts its workers from its own copy of cm, in `loops/<n>` under the epoch's runner
 state, so a `brew upgrade` or `brew cleanup` changes nothing for a loop that is running.
-Add `--refresh-from-brew` to have the loop follow releases:
+Add `--refresh-from-brew` to have the loop follow releases. An epoch has one such loop on a
+machine, and its copies and the record of the last version that worked are always in
+`loops/refresh`:
 
 ```sh
 brew install dekopon-agents/tap/cm
@@ -406,6 +408,14 @@ nothing, so you can run it on an edited settings file too:
 cm: release: [release.app]: unknown field `renamed`, expected one of …. lane build: harness codex-exec has no command in settings
 ```
 
+While that loop runs, a second one with the option for the same epoch is refused at start:
+
+```text
+cm: another loop with --refresh-from-brew already runs for demo on this machine: stop it first, or start this one without the option
+```
+
+Workers of a stopped loop do not count, so a restart need not wait for them.
+
 A restarted loop runs the version its launcher names. If that is not the last one that finished a
 pass here, the loop first runs the copy's `cm api check` and `--check`, and goes back to the last
 that worked if either refuses it. A release that refuses an argument goes back the same way.
@@ -420,7 +430,8 @@ The loop needs `brew` on its `PATH`, and no checkout or compiler. The running ve
 `cm run: keeping cm …` gives the reason once, until it changes, and the loop tries again at the
 next refresh. `cm run: running cm …` and `cm run: handing over from cm … to cm …` name each
 version, its commit and the file it came from. To go back, start the loop without the option.
-Several loops can share one Homebrew: one upgrades, and the others copy what it installed.
+Loops of different epochs can share one Homebrew: one upgrades, and the others copy what it
+installed.
 
 ```toml
 ledger = "owner/card-files"

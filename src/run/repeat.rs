@@ -113,7 +113,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
-    let started = image::start(&dir, args.refresh_from_brew, &mut interrupt).await?;
+    let started = image::start(&dir, epoch, args.refresh_from_brew, &mut interrupt).await?;
     let Some((cm, mut refresh)) = started else {
         return Ok(());
     };

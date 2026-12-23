@@ -145,18 +145,29 @@ impl Brew {
     }
 
     fn start(&self, api: &StandIn, env: &[(&str, &str)], extra: &[&str]) -> Runner {
-        let mut command = self.rig.command(api, &self.path("opt/cm/bin/cm"));
+        self.start_for(("demo", "settings.toml"), api, env, extra)
+    }
+
+    fn start_for(
+        &self,
+        (epoch, settings): (&str, &str),
+        api: &StandIn,
+        env: &[(&str, &str)],
+        extra: &[&str],
+    ) -> Runner {
+        let mut command = self.rig.without_epoch(api, &self.path("opt/cm/bin/cm"));
         // Never this machine's own Homebrew, even where a test takes the stand-in away.
         let path = std::env::var_os("PATH").unwrap();
         let path = std::env::split_paths(&path).filter(|dir| !dir.join("brew").exists());
         let path = std::env::join_paths([self.rig.path("bin")].into_iter().chain(path)).unwrap();
         command
+            .args(["--epoch", epoch])
             .env("PATH", path)
             .env("TEST_CM", env!("CARGO_BIN_EXE_cm"))
             .env("CM_RUN_VERSION", OLD)
             .env("CM_REFRESH_MS", "200")
             .envs(env.iter().copied());
-        self.rig.run_with_args(command, "1", extra)
+        self.rig.run_with_settings(command, "1", settings, extra)
     }
 
     /// The first card, if given, at once and `card-2` when `second` exists.
@@ -221,8 +232,21 @@ fn count(log: &str, text: &str) -> usize {
 #[test]
 fn two_loops_take_one_upgrade_and_then_stay() {
     let brew = Brew::new();
-    let api = brew.serve(&[]);
-    let runners = [0, 1].map(|_| brew.start(&api, &[], &["--refresh-from-brew"]));
+    let api = brew.api(&[]);
+    let api = StandIn::start(move |req, _| {
+        let path = req.path.replace("/epochs/other/", "/epochs/demo/");
+        api(&Request {
+            path,
+            ..req.clone()
+        })
+    });
+    // Each epoch's loop has its own settings, and so its own status file.
+    for scope in ["run", "read"] {
+        token(&brew.rig.path("tokens"), "other", scope, None);
+    }
+    fs::copy(brew.rig.path("settings.toml"), brew.rig.path("other.toml")).unwrap();
+    let epochs = [("demo", "settings.toml"), ("other", "other.toml")];
+    let runners = epochs.map(|of| brew.start_for(of, &api, &[], &["--refresh-from-brew"]));
     let pids = runners.each_ref().map(|r| r.0.as_ref().unwrap().id());
     for pid in pids {
         brew.checked(pid, 0, 2);
@@ -239,20 +263,21 @@ fn two_loops_take_one_upgrade_and_then_stay() {
     let loops = brew.lines("loops");
     assert_eq!(loops.len(), 2, "{loops:?}");
     assert_eq!(brew.lines("brew/upgrades"), [NEW]);
-    let mut homes = BTreeSet::new();
-    for (pid, log) in pids.iter().zip(&logs) {
+    for ((pid, log), (epoch, settings)) in pids.iter().zip(&logs).zip(epochs) {
         let line = loops
             .iter()
             .find(|line| line.starts_with(&format!("{NEW} {pid} ")))
             .unwrap_or_else(|| panic!("{pid} in {loops:?}"));
         let slot = line.split(' ').nth(2).unwrap();
-        let home = slot.strip_suffix("/b/cm").expect(slot);
-        homes.insert(home.to_owned());
+        assert!(
+            slot.ends_with(&format!("/{epoch}/loops/refresh/b/cm")),
+            "{slot}"
+        );
         let key = brew.rig.key.display();
         assert!(
             line.ends_with(&format!(
-                "--epoch demo run --loop --every 1 --key {key} --lanes lanes.toml \
-                 --settings settings.toml --refresh-from-brew"
+                "--epoch {epoch} run --loop --every 1 --key {key} --lanes lanes.toml \
+                 --settings {settings} --refresh-from-brew"
             )),
             "{line}"
         );
@@ -282,7 +307,6 @@ fn two_loops_take_one_upgrade_and_then_stay() {
             assert_eq!(same.count(), 1, "{log}");
         }
     }
-    assert_eq!(homes.len(), 2, "each loop has its own folder: {homes:?}");
 }
 
 #[test]
@@ -309,7 +333,7 @@ fn a_worker_outlives_the_handoff_and_a_cleanup_and_the_next_runs_the_new_version
     assert!(worker.starts_with(NEW), "{worker}");
     let first = &brew.lines("workers")[0];
     assert!(
-        first.starts_with(OLD) && first.contains("/loops/0/a/cm"),
+        first.starts_with(OLD) && first.contains("/loops/refresh/a/cm"),
         "{first}"
     );
     runner.stop();
@@ -422,7 +446,7 @@ fn whatever_stops_a_refresh_keeps_the_running_version() {
             "unable to record what runs",
             |brew| {
                 brew.release(NEW, "");
-                create(&brew.rig.path("state/cm/demo/loops/0/working.json"));
+                create(&brew.rig.path("state/cm/demo/loops/refresh/working.json"));
             },
             &[],
             "it could not be recorded as working",
@@ -475,7 +499,7 @@ fn whatever_stops_a_refresh_keeps_the_running_version() {
                 calls(&api, "/health", 4);
                 let worker = brew.next_worker(&api);
                 assert!(
-                    worker.starts_with(OLD) && worker.contains("/loops/0/a/cm"),
+                    worker.starts_with(OLD) && worker.contains("/loops/refresh/a/cm"),
                     "{name}: {worker}"
                 );
                 calls(&api, "/health", requests(&api, "/health").len() + 2);
@@ -571,7 +595,7 @@ fn a_loop_killed_between_the_copy_and_the_handoff_starts_again() {
     let api = brew.serve(&[]);
     let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
     until(|| brew.rig.path("home/checking").exists().then_some(()));
-    let state = brew.rig.path("state/cm/demo/loops/0");
+    let state = brew.rig.path("state/cm/demo/loops/refresh");
     // Unchecked, so it does not have the slot's name yet.
     assert!(state.join("b/cm.part").is_file() && !state.join("b/cm").exists());
     drop(runner);
@@ -582,7 +606,7 @@ fn a_loop_killed_between_the_copy_and_the_handoff_starts_again() {
     let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
     let worker = brew.next_worker(&api);
     assert!(
-        worker.starts_with(NEW) && worker.contains("/loops/0/b/cm"),
+        worker.starts_with(NEW) && worker.contains("/loops/refresh/b/cm"),
         "{worker}"
     );
     let log = text(&runner.stop()).1;
@@ -627,7 +651,7 @@ fn a_restart_checks_a_version_the_loop_has_not_run() {
                 until(|| (brew.called("update") >= updates + 2).then_some(()));
                 let worker = brew.next_worker(&api);
                 assert!(
-                    worker.starts_with(OLD) && worker.contains("/loops/0/a/cm"),
+                    worker.starts_with(OLD) && worker.contains("/loops/refresh/a/cm"),
                     "{name}: {worker}"
                 );
                 fs::write(brew.rig.path("home/fixed"), "").unwrap();
@@ -638,13 +662,156 @@ fn a_restart_checks_a_version_the_loop_has_not_run() {
                 });
                 calls(&api, "/health", requests(&api, "/health").len() + 1);
                 let log = text(&runner.stop()).1;
-                logging::has(&log, &["running cm 0.30.0 (", "/loops/0/a/cm"]);
+                logging::has(&log, &["running cm 0.30.0 (", "/loops/refresh/a/cm"]);
                 logging::has(&log, &["keeping cm 0.30.0 (", why, "next refresh"]);
                 assert_eq!(count(&log, "keeping cm 0.30.0 ("), 1, "{name}: {log}");
-                logging::has(&log, &["running cm 0.31.0 (", "/loops/0/b/cm"]);
+                logging::has(&log, &["running cm 0.31.0 (", "/loops/refresh/b/cm"]);
             });
         }
     });
+}
+
+/// The launcher's path holds a release the loop refused, and `between` happens before the
+/// loop is started from it again.
+fn a_refused_release_stays_refused_after(between: impl FnOnce(&Brew, &StandIn)) {
+    let brew = Brew::new();
+    brew.script_old();
+    let refuse = r#"if [ "$1" = api ]; then echo "cm: it moved" >&2; exit 1; fi"#;
+    brew.release(NEW, refuse);
+    let state = brew.api(&[]);
+    let api = StandIn::start(move |req, _| match req.path.as_str() {
+        "/v1/epochs/demo/cards/A" => {
+            let mut view = expired_view(&json!("past"), 1);
+            view["line"] = named::card("A", "build");
+            (200, view.to_string())
+        }
+        "/health" => named::health("0.2.11"),
+        _ => state(req),
+    });
+    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    // The second refresh starts once the first has refused the release.
+    until(|| (brew.called("update") >= 2).then_some(()));
+    let log = text(&runner.stop()).1;
+    logging::has(&log, &["keeping cm 0.30.0 (", "cm api check: it moved"]);
+
+    between(&brew, &api);
+
+    let before = brew.lines("loops").len();
+    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    let worker = brew.next_worker(&api);
+    let log = text(&runner.stop()).1;
+    assert!(worker.starts_with(OLD), "{worker}: {log}");
+    logging::has(&log, &["running cm 0.30.0 ("]);
+    logging::has(&log, &["keeping cm 0.30.0 (", "cm api check: it moved"]);
+    assert_eq!(count(&log, "running cm 0.31.0 ("), 0, "{log}");
+    // The launcher's process, then the version it went back to.
+    let loops = &brew.lines("loops")[before..];
+    assert_eq!(loops.len(), 2, "{loops:?}");
+    assert!(loops[1].starts_with(OLD), "{loops:?}");
+}
+
+#[test]
+fn a_refused_release_stays_refused_after_a_loop_without_the_option() {
+    a_refused_release_stays_refused_after(|brew, api| {
+        let passes = requests(api, "/health").len();
+        let runner = brew.start(api, &[], &[]);
+        calls(api, "/health", passes + 2);
+        runner.stop();
+    });
+}
+
+#[test]
+fn a_refused_release_stays_refused_after_a_named_run() {
+    a_refused_release_stays_refused_after(|brew, api| {
+        let log = text(&brew.start(api, &[], &["--card", "A"]).finish()).1;
+        assert!(log.contains("nothing live under A"), "{log}");
+    });
+}
+
+#[test]
+fn a_refused_release_stays_refused_when_the_stopped_loops_process_id_is_in_use() {
+    a_refused_release_stays_refused_after(|brew, _| {
+        // Where a folder's owner was once kept, for each folder there is.
+        for home in fs::read_dir(brew.rig.path("state/cm/demo/loops")).unwrap() {
+            let home = home.unwrap().path();
+            if home.is_dir() {
+                fs::write(home.join("pid"), std::process::id().to_string()).unwrap();
+            }
+        }
+    });
+}
+
+/// The first loop is as it was started, then as a handoff left it.
+#[test]
+fn a_second_refreshing_loop_is_refused_and_the_first_goes_on() {
+    const REFUSED: &str = ": cm: another loop with --refresh-from-brew already runs for demo on \
+        this machine: stop it first, or start this one without the option";
+    for handoff in [false, true] {
+        let brew = Brew::new();
+        brew.script_old();
+        if handoff {
+            brew.release(NEW, "");
+        }
+        let api = brew.serve(&[]);
+        // The first asks Homebrew once, so any later call is another loop's.
+        let once = [("CM_REFRESH_MS", "600000")];
+        let first = brew.start(&api, &once, &["--refresh-from-brew"]);
+        // The launcher's process, its copy and the version handed over to.
+        let own = 2 + usize::from(handoff);
+        until(|| (brew.called("info") == 1 && brew.lines("loops").len() == own).then_some(()));
+        calls(&api, "/health", requests(&api, "/health").len() + 2);
+        let asked = brew.lines("brew/calls");
+
+        let out = brew.start(&api, &[], &["--refresh-from-brew"]).output();
+        assert_eq!(out.status.code(), Some(1), "{:?}", text(&out));
+        let log = text(&out).1;
+        assert!(log.contains(REFUSED), "{log}");
+        assert!(!log.contains(PASS_LINE), "{log}");
+
+        // A check takes no folder, so it is not refused.
+        let check = ["--check", "--refresh-from-brew"];
+        brew.start(&api, &[], &check).finish();
+
+        // A release that refuses an argument does not go back to the version that works here.
+        let gone = r#"case " $* " in *" run --loop "*) set -- "$@" --gone ;; esac"#;
+        fs::write(
+            brew.path("opt/cm/bin/cm"),
+            format!("#!/bin/sh\n{}\n", script("0.32.0", gone)),
+        )
+        .unwrap();
+        let out = brew.start(&api, &[], &["--refresh-from-brew"]).output();
+        assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+        assert!(text(&out).1.contains("unexpected argument '--gone' found"));
+
+        calls(&api, "/health", requests(&api, "/health").len() + 2);
+        let log = text(&first.stop()).1;
+        assert_eq!(brew.lines("brew/calls"), asked);
+        // The two refused each started once, and nothing took their place.
+        let loops = brew.lines("loops");
+        assert_eq!(loops.len(), own + 2, "{loops:?}");
+        assert_eq!(count(&log, "handing over"), usize::from(handoff), "{log}");
+    }
+}
+
+#[test]
+fn a_restart_is_accepted_while_a_worker_of_the_stopped_loop_runs() {
+    let brew = Brew::new();
+    fs::write(brew.rig.path("home/hold-worker"), "").unwrap();
+    let api = brew.serve(&["card-1"]);
+    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    let claim = calls(&api, "/claims", 1)[0].json();
+    let launch = claim["launch"].as_str().unwrap();
+    let ready = brew.rig.path(&format!("trees/build/{launch}/worker-ready"));
+    until(|| ready.exists().then_some(()));
+    runner.stop();
+
+    let updates = brew.called("update");
+    let runner = brew.start(&api, &[], &["--refresh-from-brew"]);
+    until(|| (brew.called("update") > updates).then_some(()));
+    assert!(requests(&api, "/asks").is_empty(), "the worker still runs");
+    fs::write(brew.rig.path("home/let-worker-finish"), "").unwrap();
+    calls(&api, "/claim-card-1/asks", 1);
+    runner.stop();
 }
 
 #[test]
@@ -652,7 +819,7 @@ fn a_restart_on_the_version_that_worked_keeps_its_file() {
     let brew = Brew::new();
     brew.script_old();
     let api = brew.serve(&[]);
-    let slot = brew.rig.path("state/cm/demo/loops/0/a/cm");
+    let slot = brew.rig.path("state/cm/demo/loops/refresh/a/cm");
     let files = [0, 1].map(|_| {
         let updates = brew.called("update");
         let runner = brew.start(&api, &[], &["--refresh-from-brew"]);

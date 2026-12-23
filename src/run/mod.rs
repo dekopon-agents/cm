@@ -93,7 +93,8 @@ pub struct RunArgs {
     /// Between passes, at most every ten minutes, update Homebrew, upgrade
     /// dekopon-agents/tap/cm alone and continue as its version if that is newer.
     ///
-    /// Needs brew on PATH and cm installed with brew install dekopon-agents/tap/cm. A pinned
+    /// An epoch has at most one such loop on a machine, and a second is refused at start. Needs
+    /// brew on PATH and cm installed with brew install dekopon-agents/tap/cm. A pinned
     /// formula, a version that is not newer, one that fails cm api check or --check with these
     /// arguments and a Homebrew that fails each keep the running version, with the reason
     /// logged once. A restart checks a version this loop has not run the same way, and goes
