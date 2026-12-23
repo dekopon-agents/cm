@@ -206,6 +206,104 @@ fn the_api_address_comes_from_the_config_unless_cm_api_is_set() {
     assert_eq!(configured.requests().len(), 1);
 }
 
+/// Each address is tried with the stand-in as the proxy for every host, so a request to any
+/// of them, sent in the clear or as a `CONNECT`, is one the stand-in keeps.
+#[test]
+fn an_address_that_would_carry_a_token_in_the_clear_is_refused_before_anything_is_sent() {
+    let api = StandIn::start(|_, _| (404, problem("no_such_card", "no card")));
+    let port = api.url.rsplit(':').next().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    token(dir.path(), "demo", "read", None);
+    let config = dir.path().join("cm/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let command = |args: &[&str]| {
+        let mut command = cm_command();
+        for unset in ["CM_API", "NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
+            command.env_remove(unset);
+        }
+        for proxy in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+            command.env(proxy, &api.url);
+        }
+        command
+            .env("CM_TOKEN_DIR", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(args);
+        command
+    };
+    let show = ["--epoch", "demo", "card", "show", "--card", "card-9"];
+    // What `address` came to from CM_API, then from the config: stderr, and what was sent.
+    let tried = |address: &str| {
+        std::fs::write(&config, "").unwrap();
+        let given = command(&show).env("CM_API", address).output().unwrap();
+        let given = (
+            text(&given).1,
+            std::mem::take(&mut *api.seen.lock().unwrap()),
+        );
+        std::fs::write(&config, format!("api = {address:?}\n")).unwrap();
+        let configured = command(&show).output().unwrap();
+        let configured = (
+            text(&configured).1,
+            std::mem::take(&mut *api.seen.lock().unwrap()),
+        );
+        [
+            ("CM_API", given),
+            ("api in the user's cm config", configured),
+        ]
+    };
+
+    let in_the_clear = r#"has the scheme "http":"#;
+    for (address, why) in [
+        ("http://cm.example.test", in_the_clear),
+        ("HTTP://cm.example.test/", in_the_clear),
+        (&format!("http://localhost:{port}"), in_the_clear),
+        ("http://127.0.0.1.example.test", in_the_clear),
+        ("http://127.0.0.1@cm.example.test", in_the_clear),
+        ("http://128.0.0.1", in_the_clear),
+        ("http://0.0.0.0", in_the_clear),
+        ("http://[::2]", in_the_clear),
+        ("ftp://127.0.0.1", r#"has the scheme "ftp":"#),
+        (
+            "cm.example.test:443",
+            r#"has the scheme "cm.example.test":"#,
+        ),
+        ("cm.example.test", "has no scheme:"),
+        ("", "has no scheme:"),
+        ("https://", r#"has the scheme "https" and cannot be read"#),
+        ("http://", r#"has the scheme "http" and cannot be read"#),
+    ] {
+        for (source, (err, sent)) in tried(address) {
+            assert!(sent.is_empty(), "{address:?} from {source}: {sent:?}");
+            let start = format!("cm: the API's address, from {source}, {why}");
+            assert!(err.starts_with(&start), "{address:?}: {err}");
+            assert!(err.contains("Use https://<host>"), "{address:?}: {err}");
+        }
+    }
+    for (address, method) in [
+        (&*format!("http://127.0.0.1:{port}"), "GET"),
+        ("http://127.255.255.254", "GET"),
+        (&format!("http://[::1]:{port}/"), "GET"),
+        ("https://cm.example.test", "CONNECT"),
+    ] {
+        for (source, (err, sent)) in tried(address) {
+            assert!(!err.contains("nothing was sent"), "{address:?}: {err}");
+            let sent: Vec<_> = sent.iter().map(|r| r.method.as_str()).collect();
+            assert_eq!(sent, [method], "{address:?} from {source}: {err}");
+        }
+    }
+
+    // The commands that read the address with no token, or before they serve, get it too.
+    for args in [&["health"][..], &["upgrade"], &["board", "--web"]] {
+        let out = command(args)
+            .env("CM_API", "http://cm.example.test")
+            .output()
+            .unwrap();
+        let err = text(&out).1;
+        assert!(!out.status.success(), "{args:?}");
+        assert!(err.contains(in_the_clear), "{args:?}: {err}");
+    }
+    assert!(api.requests().is_empty());
+}
+
 #[test]
 fn a_command_on_a_route_with_no_epoch_still_needs_one() {
     let api = StandIn::start(|_, _| (200, "{}".to_owned()));

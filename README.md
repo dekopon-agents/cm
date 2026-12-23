@@ -4,8 +4,9 @@
 time from the API's OpenAPI document, vendored as [`openapi/cm-api.json`](openapi/cm-api.json), so
 a route the two sides disagree on does not compile, and an answer with a key the document does not
 give is an error naming it. `cm --help` lists the commands. The API's address is `CM_API`, else
-`api = "<url>"` in the user's `config.toml` (below). Tokens are minted locally from an Ed25519
-key (`cm key new`, `cm token mint`, `cm token renew`) and read
+`api = "<url>"` in the user's `config.toml` (below). It must be `https://`: `http://` is taken only
+to a loopback IP address, such as `http://127.0.0.1:8080`, and not to `localhost`. Tokens are
+minted locally from an Ed25519 key (`cm key new`, `cm token mint`, `cm token renew`) and read
 on every call from `<CM_TOKEN_DIR or ~/.config/cm/tokens>/<epoch>/<name>.jwt`. `cm upgrade` puts
 the release the API asks for in place of this binary, after checking its sha256 file.
 

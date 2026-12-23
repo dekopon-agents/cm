@@ -101,20 +101,73 @@ impl ClientHooks for Client {
     }
 }
 
-/// The API's address: `CM_API`, else `api` in the user's cm config.
+/// Where the API's address was read.
+#[derive(Debug, Clone, Copy)]
+pub enum AddressSource {
+    Environment,
+    Config,
+}
+
+type NotAUrl = <reqwest::Url as std::str::FromStr>::Err;
+
+/// Why a token is not sent to an address.
+#[derive(Debug)]
+pub enum AddressProblem {
+    NoScheme,
+    /// It has a scheme, and what follows is not a host and path.
+    Unreadable {
+        scheme: String,
+        why: NotAUrl,
+    },
+    /// The scheme is not `https`, nor `http` to a loopback IP address.
+    Scheme(String),
+}
+
+/// The API's address: `CM_API`, else `api` in the user's cm config. An address that would
+/// carry a token in the clear is an error.
 pub fn base() -> Result<String, Error> {
-    let base = match std::env::var("CM_API") {
-        Ok(base) => base,
+    let (base, source) = match std::env::var("CM_API") {
+        Ok(base) => (base, AddressSource::Environment),
         Err(std::env::VarError::NotPresent) => {
-            crate::config::Config::read()?.api.ok_or_else(|| {
+            let api = crate::config::Config::read()?.api.ok_or_else(|| {
                 Error::Input(
                     "the API's address: set CM_API or api in the user's cm config".to_owned(),
                 )
-            })?
+            })?;
+            (api, AddressSource::Config)
         }
         Err(error) => return Err(Error::Input(format!("CM_API: {error}"))),
     };
-    Ok(base.trim_end_matches('/').to_owned())
+    let base = base.trim_end_matches('/');
+    match private(base) {
+        Ok(()) => Ok(base.to_owned()),
+        Err(why) => Err(Error::Address { source, why }),
+    }
+}
+
+/// Whether what is sent to `base` stays private: over `https`, or over `http` to a loopback
+/// IP address. A name such as `localhost` can resolve to another machine, so it is not one.
+fn private(base: &str) -> Result<(), AddressProblem> {
+    let url = reqwest::Url::parse(base).map_err(|why| match why {
+        NotAUrl::RelativeUrlWithoutBase => AddressProblem::NoScheme,
+        why => AddressProblem::Unreadable {
+            scheme: base.split(':').next().unwrap_or_default().to_owned(),
+            why,
+        },
+    })?;
+    // An IPv6 host is written in brackets.
+    let loopback = url
+        .host_str()
+        .and_then(|host| {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            host.parse::<std::net::IpAddr>().ok()
+        })
+        .is_some_and(|ip| ip.is_loopback());
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        scheme => Err(AddressProblem::Scheme(scheme.to_owned())),
+    }
 }
 
 /// reqwest drops the token when a redirect leaves the API but would forward the trace, and
@@ -131,6 +184,7 @@ fn within_the_api(attempt: redirect::Attempt<'_>) -> redirect::Action {
 
 /// A client that sends `cm-version`, and the token's bearer header when given one.
 pub fn client(token: Option<&Token>) -> Result<Client, Error> {
+    let base = base()?;
     let mut headers = HeaderMap::new();
     headers.insert("cm-version", HeaderValue::from_static(VERSION));
     if let Some(token) = token {
@@ -150,7 +204,7 @@ pub fn client(token: Option<&Token>) -> Result<Client, Error> {
         })
         .build()
         .map_err(|e| Error::Unreachable(e.to_string()))?;
-    Ok(Client::new_with_client(&base()?, http))
+    Ok(Client::new_with_client(&base, http))
 }
 
 /// A refusal as a person reads it: its code and sentence, and a closed claim's card.
