@@ -20,7 +20,7 @@ use crate::api::{
 };
 use crate::worktree::ClaimFile;
 use crate::{Ctx, Error, Id, setup, tokens};
-use outbox::{Sources, runs};
+use outbox::{Reader, Sources, runs};
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -329,12 +329,12 @@ struct Report {
 }
 
 impl Report {
-    async fn read(path: &Path, epochs: &[Id]) -> Result<Self, Error> {
+    async fn read(path: &Path, reader: Option<&Reader>) -> Result<Self, Error> {
         let mut sources = Sources::default();
         let mut since = None;
         let mut total = Total::default();
         let (mut models, mut lanes, mut cards) = (Groups::new(), Groups::new(), Groups::new());
-        runs(path, epochs, true, |r, source| {
+        runs(path, reader, true, |r, source| {
             sources.add(source);
             since = Some(r.ended.min(since.unwrap_or(r.ended)));
             let card = format!("{}/{}", r.epoch, r.card).to_ascii_lowercase();
@@ -382,7 +382,7 @@ impl Report {
 pub(crate) async fn show(ctx: &Ctx) -> Result<(), Error> {
     let path = path()?;
     retry(None).await?;
-    let report = Report::read(&path, &outbox::epochs()?).await?;
+    let report = Report::read(&path, Reader::all(|| ctx.epoch())?.as_ref()).await?;
     ctx.show(&report, || report.plain())
 }
 
@@ -460,7 +460,7 @@ mod tests {
             .append(&path)
             .unwrap();
         }
-        let report = Report::read(&path, &[]).await.unwrap();
+        let report = Report::read(&path, None).await.unwrap();
         assert!(
             report
                 .plain()
@@ -491,13 +491,13 @@ mod tests {
             (2 * line.len()).to_string(),
         )
         .unwrap();
-        let report = Report::read(&path, &[]).await.unwrap();
+        let report = Report::read(&path, None).await.unwrap();
         // Both records ended in the inclusive reset second.
         assert_eq!(report.total.cost_usd, 2.5);
         assert_eq!(report.by_card[0].total.runs, 2);
         fs::write(&path, "").unwrap();
         assert!(matches!(
-            Report::read(&path, &[]).await,
+            Report::read(&path, None).await,
             Err(Error::SpendResetPastEnd { .. })
         ));
     }
@@ -537,7 +537,7 @@ mod tests {
                 });
             }
         });
-        let report = Report::read(&path, &[]).await.unwrap();
+        let report = Report::read(&path, None).await.unwrap();
         assert_eq!(report.since, Some(77));
         assert_eq!(report.total.runs, 2);
         assert_eq!(report.total.cost_usd, 3.75);

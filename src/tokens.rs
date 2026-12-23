@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::fs::{DirBuilder, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -238,18 +238,36 @@ pub fn readable() -> Result<Vec<Id>, Error> {
     let mut epochs = Vec::new();
     for entry in std::fs::read_dir(&root).map_err(|e| Error::io(&root, e))? {
         let entry = entry.map_err(|e| Error::io(&root, e))?;
-        if let Some(Ok(epoch)) = entry.file_name().to_str().map(str::parse::<Id>) {
-            let path = entry.path().join("read.jwt");
-            match path.metadata() {
-                Ok(meta) if meta.is_file() => epochs.push(epoch),
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) => {}
-                Err(error) => return Err(Error::io(&path, error)),
-            }
+        if let Some(Ok(epoch)) = entry.file_name().to_str().map(str::parse::<Id>)
+            && entry.path().join("read.jwt").is_file()
+        {
+            epochs.push(epoch);
+        }
+    }
+    epochs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    Ok(epochs)
+}
+
+/// Every epoch with a token folder, whichever tokens it holds. An entry that can't be
+/// looked at is an error, never an epoch left out.
+pub(crate) fn folders() -> Result<Vec<Id>, Error> {
+    let root = root()?;
+    let entries = match std::fs::read_dir(&root) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(|e| Error::io(&root, e))?,
+    };
+    let mut epochs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io(&root, e))?;
+        let Some(Ok(epoch)) = entry.file_name().to_str().map(str::parse::<Id>) else {
+            continue;
+        };
+        let path = entry.path();
+        if std::fs::metadata(&path)
+            .map_err(|e| Error::io(&path, e))?
+            .is_dir()
+        {
+            epochs.push(epoch);
         }
     }
     epochs.sort_by(|a, b| a.as_str().cmp(b.as_str()));

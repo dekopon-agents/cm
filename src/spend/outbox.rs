@@ -11,6 +11,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{Counts, Price, Record, Reset, Run, RunId};
+use crate::api::types::RunPage;
+use crate::line::no_such_epoch;
 use crate::plan::{call, with};
 use crate::run::logging::diagnostic;
 use crate::{Ctx, Error, Id, api, git, setup, tokens};
@@ -265,8 +267,18 @@ fn scan(path: &Path, scan: Scan<'_>) -> Result<Outbox, Error> {
     Ok(outbox)
 }
 
-async fn post(path: &Path, run: &Run, adjudicator: Option<(&Id, &Path)>) -> Result<(), Error> {
+enum Posted {
+    Stored,
+    /// This machine has no token folder for the run's epoch, so nothing was sent.
+    NoFolder,
+}
+
+async fn post(path: &Path, run: &Run, adjudicator: Option<(&Id, &Path)>) -> Result<Posted, Error> {
     let epoch: Id = run.epoch.parse().map_err(Error::Input)?;
+    let folder = tokens::folder(&epoch)?;
+    if !folder.try_exists().map_err(|e| Error::io(&folder, e))? {
+        return Ok(Posted::NoFolder);
+    }
     let lane: Id = run.stage.parse().map_err(Error::Input)?;
     let client = match with(&epoch, lane.as_str()) {
         Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => {
@@ -291,7 +303,8 @@ async fn post(path: &Path, run: &Run, adjudicator: Option<(&Id, &Path)>) -> Resu
     append(
         &path.with_extension("delivery"),
         &Entry::Sent { id: run.id.clone() },
-    )
+    )?;
+    Ok(Posted::Stored)
 }
 
 #[derive(Default, Serialize)]
@@ -302,15 +315,18 @@ struct Pushed {
 
 async fn send(path: &Path, pending: Vec<Run>, adjudicator: Option<(&Id, &Path)>) -> Pushed {
     let mut result = Pushed::default();
+    let mut said = false;
     for run in pending {
         match post(path, &run, adjudicator).await {
-            Ok(()) => result.stored += 1,
+            Ok(Posted::Stored) => result.stored += 1,
+            Ok(Posted::NoFolder) => result.unsent += 1,
             Err(error) => {
-                if result.unsent == 0 {
-                    diagnostic!("cm: run {} kept in outbox: {error}", run.id.as_str());
-                } else {
+                if said {
                     tracing::debug!("cm: run {} kept in outbox: {error}", run.id.as_str());
+                } else {
+                    diagnostic!("cm: run {} kept in outbox: {error}", run.id.as_str());
                 }
+                said = true;
                 result.unsent += 1;
             }
         }
@@ -360,20 +376,67 @@ impl fmt::Display for Sources {
     }
 }
 
-pub(super) fn epochs() -> Result<Vec<Id>, Error> {
-    let mut epochs = match tokens::readable() {
-        Err(Error::Io { why, .. }) if why.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        result => result?,
-    };
-    // A case-sensitive token directory can hold two spellings of one epoch.
-    let mut seen = BTreeSet::new();
-    epochs.retain(|epoch| seen.insert(epoch.as_str().to_ascii_lowercase()));
-    Ok(epochs)
+/// Epochs whose runs the API is asked for, all with one read token: the API takes any
+/// epoch's for every epoch.
+pub(super) struct Reader {
+    client: api::Client,
+    epochs: Vec<Id>,
+}
+
+impl Reader {
+    /// `epochs`, read with the read token of `token`, the epoch the command or loop runs in.
+    pub(super) fn new(token: &Id, epochs: Vec<Id>) -> Result<Self, Error> {
+        Ok(Self {
+            client: with(token, "read")?,
+            epochs,
+        })
+    }
+
+    /// Every epoch with a token folder here. With none there is nothing to ask the API, and
+    /// no epoch is needed.
+    pub(super) fn all<'a>(
+        token: impl FnOnce() -> Result<&'a Id, Error>,
+    ) -> Result<Option<Self>, Error> {
+        let mut epochs = tokens::folders()?;
+        // A case-sensitive token directory can hold two spellings of one epoch.
+        let mut seen = BTreeSet::new();
+        epochs.retain(|epoch| seen.insert(epoch.as_str().to_ascii_lowercase()));
+        if epochs.is_empty() {
+            return Ok(None);
+        }
+        Self::new(token()?, epochs).map(Some)
+    }
+
+    /// One page of `epoch`'s runs, or `None` for a folder left over from an epoch the API
+    /// doesn't know, which has no runs.
+    async fn page(
+        &self,
+        epoch: &Id,
+        since: Option<u64>,
+        after: Option<&str>,
+    ) -> Result<Option<RunPage>, Error> {
+        match call!(
+            self.client,
+            list_runs,
+            epoch.as_str(),
+            after,
+            None,
+            since,
+            None
+        ) {
+            Ok(page) => Ok(Some(page)),
+            Err(error) if no_such_epoch(&error) => Ok(None),
+            Err(why) => Err(Error::RunsUnread {
+                epoch: epoch.clone(),
+                why: Box::new(why),
+            }),
+        }
+    }
 }
 
 /// Read pending runs before the API. A racing delivery or a lost receipt can
 /// then hold starts early, but cannot leave a run out of both totals.
-pub(crate) async fn current() -> Result<(u64, f64, Sources), Error> {
+pub(crate) async fn current(token: &Id) -> Result<(u64, f64, Sources), Error> {
     let Outbox { runs, since } = scan(&super::path()?, Scan::Counter)?;
     let mut sources = Sources::default();
     let mut amount = 0.;
@@ -381,20 +444,16 @@ pub(crate) async fn current() -> Result<(u64, f64, Sources), Error> {
         sources.outbox += 1;
         amount += run.cost_usd.unwrap_or_default();
     }
-    for epoch in epochs()? {
-        // Every page carries the totals for the entire selection.
-        let page = call!(
-            with(&epoch, "read")?,
-            list_runs,
-            epoch.as_str(),
-            None,
-            None,
-            since,
-            None
-        )?;
-        for stage in page.by_stage.values() {
-            sources.api += stage.runs;
-            amount += stage.cost_usd.unwrap_or_default();
+    if let Some(reader) = Reader::all(|| Ok(token))? {
+        for epoch in &reader.epochs {
+            // Every page carries the totals for the entire selection.
+            let Some(page) = reader.page(epoch, since, None).await? else {
+                continue;
+            };
+            for stage in page.by_stage.values() {
+                sources.api += stage.runs;
+                amount += stage.cost_usd.unwrap_or_default();
+            }
         }
     }
     Ok((since.unwrap_or_default(), amount, sources))
@@ -403,25 +462,19 @@ pub(crate) async fn current() -> Result<(u64, f64, Sources), Error> {
 /// Reports need individual runs and can eliminate duplicates by ID.
 pub(super) async fn runs(
     path: &Path,
-    epochs: &[Id],
+    reader: Option<&Reader>,
     counter: bool,
     mut visit: impl FnMut(Run, Source),
 ) -> Result<(), Error> {
     let Outbox { runs, since } = scan(path, if counter { Scan::Counter } else { Scan::Read })?;
     let mut seen = BTreeSet::new();
-    for epoch in epochs {
+    for (reader, epoch) in reader
+        .into_iter()
+        .flat_map(|r| r.epochs.iter().map(move |epoch| (r, epoch)))
+    {
         let mut after = None;
         let mut cursors = BTreeSet::new();
-        loop {
-            let page = call!(
-                with(epoch, "read")?,
-                list_runs,
-                epoch.as_str(),
-                after.as_deref(),
-                None,
-                since,
-                None
-            )?;
+        while let Some(page) = reader.page(epoch, since, after.as_deref()).await? {
             for run in page.runs {
                 if !crate::id::same(&run.epoch, epoch.as_str()) {
                     return Err(Error::BadReply {

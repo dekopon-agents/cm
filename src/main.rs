@@ -176,7 +176,8 @@ enum Command {
     },
     /// Show list-price USD totals across all epochs since the last reset.
     #[command(
-        after_help = r#"Retries pending sends, then reads all pages for each epoch with a read token.
+        after_help = r#"Retries pending sends, then reads every page of runs for each epoch with a token folder,
+all with the read token of --epoch. Without any token folder it reads the outbox alone.
 Includes unsent lines from the local outbox. Use cm spend push to import old lines.
 
 Example: cm spend --json
@@ -353,7 +354,7 @@ enum ApiCommand {
 enum SpendCommand {
     /// Import old spend lines and retry outstanding sends.
     #[command(
-        after_help = "Sends one request per pending run. A second push skips stored runs.\nExample: cm spend push --settings settings.toml"
+        after_help = "Sends one request per pending run, with its own epoch's token. Renew a finished epoch's tokens first\n(cm --epoch <epoch> token renew --key <file> --within 24h). Runs of an epoch with no token folder stay unsent.\nA second push skips stored runs.\nExample: cm spend push --settings settings.toml"
     )]
     Push {
         /// Runner settings for pricing old runs with unknown cost.

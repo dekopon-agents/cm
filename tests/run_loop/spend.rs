@@ -433,7 +433,8 @@ fn spend_pages_all_readable_epochs_and_a_failed_first_page_holds_starts() {
     let runner = rig.run(&api, "60");
     calls(&api, "/health", 2);
     let log = text(&runner.stop()).1;
-    assert!(log.contains("missing page"), "{log}");
+    let line = logging::has(&log, &["missing page"]);
+    assert!(line.contains("epoch demo's runs can't be read"), "{line}");
     assert!(requests(&api, "/starts").is_empty());
 }
 
@@ -550,4 +551,143 @@ fn oversized_record_stays_whole_and_does_not_block_later_runs() {
     );
     assert_eq!(sent[0].json()["client_version"], "previous");
     assert_eq!(fs::read_to_string(file).unwrap(), lines);
+}
+
+/// An outbox line written with its run id, as cm writes one now.
+fn pending(epoch: &str, id: u8, cost: f64) -> String {
+    let row = json!({"epoch":epoch,"card":"item","lane":"build","launch":"same","ended_at":42,
+        "cost_usd":cost,"delivery":{"id":format!("{id:032x}"),"generation":1,
+        "client_version":"previous","packet_hash":"a"}});
+    format!("{row}\n")
+}
+
+#[test]
+fn one_read_token_reads_every_epoch_with_a_token_folder() {
+    let rig = Rig::new();
+    limit(&rig, "100");
+    let tokens = rig.path("tokens");
+    // A finished epoch's own read token ran out. Another epoch's folder holds a work token
+    // alone, and the API knows no epoch by the last folder's name.
+    token_for(&tokens, "finished", "read", None, "-1h");
+    token(&tokens, "workonly", "work", Some("build"));
+    token(&tokens, "leftover", "read", None);
+    let path = rig.path("state/cm/spend.jsonl");
+    create(path.parent().unwrap());
+    fs::write(&path, pending("workonly", 1, 3.)).unwrap();
+    let state = rig.basic(vec![lane("build", &["one"], 1, 0)]);
+    let (finished, workonly) = (RunStore::default(), RunStore::default());
+    let mut old = json!({"id":format!("{:032x}", 2),"epoch":"finished","card":"item","stage":"build",
+        "harness":"test","model":"example","effort":"high","ended":42,"client_version":"old",
+        "record":null,"cost_usd":4.});
+    let store = |run: &Value| Request {
+        method: "POST".into(),
+        path: String::new(),
+        headers: vec![],
+        body: run.to_string().into_bytes(),
+    };
+    finished.answer(&store(&old));
+    old["id"] = json!(format!("{:032x}", 3));
+    finished.answer(&store(&old));
+    let api = StandIn::start(move |req, _| {
+        if let Some(refused) = run_out(req) {
+            return refused;
+        }
+        let page = match req.path.split('/').nth(3) {
+            Some("finished") => finished.answer(req),
+            Some("workonly") => workonly.answer(req),
+            Some("leftover") => return (404, problem("no_such_epoch", "no such epoch")),
+            _ => return state.answer(req),
+        };
+        (200, page.to_string())
+    });
+    // The first report sends the pending run. It stays in the total read from the API.
+    for _ in 0..2 {
+        let report = spend_json(&rig, &api, &[]);
+        assert_eq!(
+            report["total"],
+            json!({"cost_usd":11.,"runs":3,"unknown":0})
+        );
+        assert_eq!(report["sources"], json!({"api":3,"outbox":0}));
+    }
+    assert_eq!(posts(&api).len(), 1);
+    let runner = rig.run(&api, "60");
+    calls(&api, "/starts", 1);
+    calls(&api, "/asks", 1);
+    calls(&api, "/health", 1);
+    let log = text(&runner.stop()).1;
+    assert!(!log.contains("can't be read"), "{log}");
+    rig.settings(
+        &fs::read_to_string(rig.path("settings.toml"))
+            .unwrap()
+            .replace("spend_limit_usd = 100", "spend_limit_usd = 11"),
+    );
+    let runner = rig.run(&api, "60");
+    calls(&api, "/health", 2);
+    let log = text(&runner.stop()).1;
+    logging::has(&log, &["spent $11.00", "from API"]);
+    assert_eq!(requests(&api, "/starts").len(), 1);
+}
+
+#[test]
+fn a_run_of_an_epoch_with_no_token_folder_stays_unsent_without_a_word() {
+    let rig = Rig::new();
+    let path = rig.path("state/cm/spend.jsonl");
+    create(path.parent().unwrap());
+    fs::write(&path, pending("absent", 1, 2.)).unwrap();
+    let state = rig.basic(vec![]);
+    let refuse = rig.path("refuse");
+    let api = StandIn::start(move |req, _| {
+        if req.method == "POST" && refuse.exists() {
+            return (503, problem("store", "offline"));
+        }
+        state.answer(req)
+    });
+    let mut command = rig.cmd(&api);
+    command.env("RUST_LOG", "debug");
+    let runner = rig.run_with(command, "1");
+    calls(&api, "/health", 2);
+    let log = text(&runner.stop()).1;
+    assert!(posts(&api).is_empty(), "{log}");
+    assert!(!log.contains("outbox"), "{log}");
+    assert!(!log.contains("absent"), "{log}");
+    let out = rig.cmd(&api).args(["spend", "--json"]).output().unwrap();
+    assert_eq!(text(&out).1, "");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["total"]["cost_usd"], 2.);
+    assert_eq!(report["sources"], json!({"api":0,"outbox":1}));
+    assert_eq!(
+        spend_json(&rig, &api, &["push"]),
+        json!({"stored":0,"unsent":1})
+    );
+    // It doesn't use up the one line a pass has for a send that fails.
+    fs::write(&path, pending("absent", 1, 2.) + &pending("demo", 2, 1.)).unwrap();
+    fs::write(rig.path("refuse"), "").unwrap();
+    let out = rig.cmd(&api).args(["spend", "--json"]).output().unwrap();
+    let said = text(&out).1;
+    assert_eq!(said.matches("kept in outbox").count(), 1, "{said}");
+    assert!(said.contains("offline"), "{said}");
+}
+
+#[test]
+fn a_sum_that_rounds_under_the_limit_holds_wherever_its_runs_are() {
+    // In floating point 0.7 and 0.2 add up to just under 0.9.
+    for epochs in [["other", "other"], ["demo", "other"], ["demo", "demo"]] {
+        let rig = Rig::new();
+        limit(&rig, "0.9");
+        let path = rig.path("state/cm/spend.jsonl");
+        create(path.parent().unwrap());
+        fs::write(
+            &path,
+            pending(epochs[0], 1, 0.7) + &pending(epochs[1], 2, 0.2),
+        )
+        .unwrap();
+        let api = rig.basic(vec![lane("build", &["one"], 1, 0)]).serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let log = text(&runner.stop()).1;
+        logging::has(&log, &["spent $0.90 (limit $0.90)"]);
+        assert!(requests(&api, "/starts").is_empty(), "{epochs:?}: {log}");
+        let stored = epochs.iter().filter(|epoch| **epoch == "demo").count();
+        assert_eq!(posts(&api).len(), stored);
+    }
 }

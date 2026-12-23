@@ -194,6 +194,19 @@ impl RunStore {
     }
 }
 
+/// What the API answers a call whose token has run out.
+pub fn run_out(req: &Request) -> Option<(u16, String)> {
+    use base64::Engine;
+    let token = req.header("authorization")?.strip_prefix("Bearer ")?;
+    let body = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.split('.').nth(1).unwrap())
+        .unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    (claims["exp"].as_u64().unwrap() <= now)
+        .then(|| (401, problem("token_expired", "the token has expired")))
+}
+
 pub fn problem(code: &str, sentence: &str) -> String {
     serde_json::json!({"code": code, "sentence": sentence}).to_string()
 }
@@ -365,6 +378,11 @@ pub fn commit(work: &Path, files: &[(&str, &str)], message: &str) -> String {
 
 /// Mints a token with a fresh key into `tokens`.
 pub fn token(tokens: &Path, epoch: &str, scope: &str, lane: Option<&str>) {
+    token_for(tokens, epoch, scope, lane, "1h");
+}
+
+/// `token`, good for `time`: one in the past makes a token that has run out.
+pub fn token_for(tokens: &Path, epoch: &str, scope: &str, lane: Option<&str>, time: &str) {
     let key = tokens.join("signing.pem");
     if !key.exists() {
         let out = cm(
@@ -384,7 +402,7 @@ pub fn token(tokens: &Path, epoch: &str, scope: &str, lane: Option<&str>) {
         "--scope",
         scope,
         "--for",
-        "1h",
+        time,
     ];
     if let Some(lane) = lane {
         args.extend(["--lane", lane]);

@@ -32,6 +32,10 @@ pub(super) enum Read {
     Spend,
 }
 
+/// The API and the outbox add the same costs in another order, so a sum that is the limit can
+/// come out just under it. It holds all the same.
+const ROUNDING: f64 = 1e-6;
+
 /// One loop serves one epoch. Keep its last successful read across restarts,
 /// including the beginning of the wait if it has never reached the API.
 #[derive(Serialize, Deserialize)]
@@ -152,13 +156,13 @@ impl Notices {
             self.failed.remove(&Read::Spend);
             return;
         };
-        let reading = crate::spend::current().await;
+        let reading = crate::spend::current(&self.status.epoch).await;
         self.read(Read::Spend, &reading);
         let Ok((reset, amount, sources)) = reading else {
             return;
         };
         tracing::debug!("cm run: spent ${amount:.2} ({sources})");
-        if amount < limit {
+        if limit - amount > ROUNDING {
             self.status.held_since_reset = None;
             return;
         }

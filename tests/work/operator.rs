@@ -2771,6 +2771,8 @@ fn a_claude_session_joins_lines_written_before_it_was_kept() {
     let out = op
         .cmd(&api)
         .env("XDG_STATE_HOME", op.tokens.join("state"))
+        // No token folder: the report is the file alone.
+        .env("CM_TOKEN_DIR", op.path("no-tokens"))
         .args(["spend", "--json"])
         .output()
         .unwrap();
@@ -3021,7 +3023,15 @@ fn attempts_preserve_mixed_claude_keys_and_one_meter() {
     let stored = api.requests()[2].json();
     assert_eq!(stored["id"], rows[0]["attempt"]);
     assert_eq!(stored["record"], event);
-    let out = op.cmd(&api).args(["spend", "--json"]).output().unwrap();
+    // The fixture keeps its state folder among the token folders, where it'd pass for an epoch.
+    let tokens = op.path("read-tokens");
+    token(&tokens, "demo", "read", None);
+    let out = op
+        .cmd(&api)
+        .env("CM_TOKEN_DIR", &tokens)
+        .args(["spend", "--json"])
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     let spend: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(spend["total"], json!({"runs":1,"cost_usd":0.3,"unknown":0}));

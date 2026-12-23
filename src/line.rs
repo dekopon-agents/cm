@@ -47,8 +47,9 @@ struct RefusedLine {
 }
 
 impl RefusedLine {
-    async fn history(&self) -> String {
-        let costs = costs(&self.epochs, &self.versions).await;
+    /// The versions, priced from runs read with the read token of `epoch`, the command's.
+    async fn history(&self, epoch: &Id) -> String {
+        let costs = costs(epoch, &self.epochs, &self.versions).await;
         rows(&self.versions, Some(&costs))
     }
 }
@@ -118,7 +119,7 @@ pub async fn check(new: New<'_>) -> Result<(), Error> {
 pub async fn check_replace(new: New<'_>) -> Result<(), Error> {
     if let Some(line) = count(&new).await? {
         return Err(Error::LineStopped(Box::new(Stopped::Escalate {
-            history: line.history().await,
+            history: line.history(new.epoch).await,
         })));
     }
     Ok(())
@@ -330,7 +331,7 @@ fn unread(name: &Id, purpose: Purpose, why: Error) -> Error {
 }
 
 /// Whether the API answered that it knows no such epoch.
-fn no_such_epoch(error: &Error) -> bool {
+pub(crate) fn no_such_epoch(error: &Error) -> bool {
     matches!(error, Error::Refused(Problem::Plain(p)) if p.code == ProblemPlainCode::NoSuchEpoch)
 }
 
@@ -845,8 +846,9 @@ pub fn utc(at: u64) -> String {
 /// What `cm card work` charges each version, by epoch and card, or why it can't be said.
 type Costs = Result<BTreeMap<(usize, String), Charged>, Error>;
 
-/// The versions' costs from the runs charged by cm card work.
-async fn costs(epochs: &[Epoch], versions: &[Version]) -> Costs {
+/// The versions' costs from the runs `cm card work` charges, every epoch's read with the
+/// read token of `token`.
+async fn costs(token: &Id, epochs: &[Epoch], versions: &[Version]) -> Costs {
     let mut costs = BTreeMap::new();
     for (index, epoch) in epochs.iter().enumerate() {
         let cards: Vec<&str> = versions
@@ -857,7 +859,14 @@ async fn costs(epochs: &[Epoch], versions: &[Version]) -> Costs {
         if cards.is_empty() {
             continue;
         }
-        for (card, cost) in charged(&epoch.name, &epoch.board.cards, &epoch.events, &cards).await? {
+        let charged = charged(
+            token,
+            &epoch.name,
+            &epoch.board.cards,
+            &epoch.events,
+            &cards,
+        );
+        for (card, cost) in charged.await? {
             costs.insert((index, card), cost);
         }
     }
@@ -1032,7 +1041,7 @@ fn utf8(path: PathBuf) -> Result<String, Error> {
 /// whatever finds that version finds its stop card. Whatever stops the filing is said, with
 /// the card's text.
 async fn file(new: &New<'_>, line: &mut RefusedLine) -> Stop {
-    let history = line.history().await;
+    let history = line.history(new.epoch).await;
     let versions = &line.versions;
     let checkout = &mut line.checkout;
     let (Some(oldest), Some(newest)) = (versions.first(), versions.last()) else {

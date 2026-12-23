@@ -48,6 +48,8 @@ struct World {
     work: PathBuf,
     /// Epochs whose reads the API refuses as closed.
     closed: Vec<String>,
+    /// Runs the API stores, in every epoch.
+    runs: Vec<Value>,
 }
 
 impl World {
@@ -293,6 +295,9 @@ impl World {
     }
 
     fn answer_to(&mut self, req: &Request) -> (u16, String) {
+        if let Some(refused) = run_out(req) {
+            return refused;
+        }
         let path = req.path.split('?').next().unwrap().to_owned();
         let parts: Vec<&str> = path.trim_start_matches("/v1/epochs/").split('/').collect();
         let unknown = || (404, problem("no_such_epoch", "no such epoch"));
@@ -304,10 +309,13 @@ impl World {
             return unknown();
         }
         match (req.method.as_str(), &parts[1..]) {
-            ("GET", ["runs"]) => (
-                200,
-                json!({"runs":[],"by_model":{},"by_stage":{}}).to_string(),
-            ),
+            ("GET", ["runs"]) => {
+                let runs: Vec<_> = self.runs.iter().filter(|r| r["epoch"] == name).collect();
+                (
+                    200,
+                    json!({"runs":runs,"by_model":{},"by_stage":{}}).to_string(),
+                )
+            }
             ("GET", ["events"]) => {
                 let entries = self.epochs[&name].events.clone();
                 (
@@ -955,6 +963,31 @@ fn refusals_in_two_epochs_stop_the_line_in_either() {
     let stderr = refused(&out);
     assert!(stderr.contains("x-stopped is already waiting"), "{stderr}");
     assert_eq!(rig.created(), ["two/x-stopped on owner"]);
+}
+
+#[test]
+fn a_stop_card_prices_a_finished_epoch_whose_read_token_has_run_out() {
+    let rig = Rig::with_files(&[("cards/old/x.md", FILE)]);
+    rig.with(|w| {
+        w.create("old", "x", "lane-a", None);
+        w.refuse("old", "x", 1);
+        w.cancel("old", "x", "moved to demo");
+        w.create("demo", "x-2", "lane-a", None);
+        w.refuse("demo", "x-2", 1);
+        for (epoch, card, id, cost) in [("old", "x", 1, 0.5), ("demo", "x-2", 2, 0.25)] {
+            w.runs
+                .push(json!({"id":format!("{id:032x}"),"epoch":epoch,"card":card,
+                "stage":"build","harness":"test","model":"example","effort":"high","ended":1,
+                "client_version":"old","record":null,"cost_usd":cost}));
+        }
+    });
+    token_for(&rig.tokens, "old", "read", None, "-1h");
+    refused(&rig.create("x-3"));
+    let stop = rig.stop_text();
+    let rows: Vec<&str> = stop.lines().filter(|l| l.starts_with("- ")).collect();
+    assert!(rows[0].starts_with("- x (epoch old)"), "{stop}");
+    assert!(rows[0].ends_with("$0.50 over 1 run"), "{stop}");
+    assert!(rows[1].ends_with("$0.25 over 1 run"), "{stop}");
 }
 
 #[test]

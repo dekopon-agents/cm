@@ -55,6 +55,8 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         token(root, "demo", "read", None);
+        // Any request for another epoch's runs is unexpected below.
+        token(root, "other", "read", None);
         fs::create_dir(root.join("cm")).unwrap();
         fs::write(root.join("cm/spend.jsonl"), &self.spend).unwrap();
         fs::write(root.join("cm/spend.reset"), self.spend.len().to_string()).unwrap();

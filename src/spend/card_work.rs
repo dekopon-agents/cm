@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use self::history::{History, Kind};
-use super::{Run, Sources, runs};
+use super::{Reader, Run, Sources, runs};
 use crate::api::{
     self,
     types::{CardLine, Logged, StateWord, VerbWord},
@@ -257,8 +257,10 @@ pub(crate) struct Charged {
 }
 
 /// What `cm card work` charges each of `cards` in `epoch`, from the same run records,
-/// each run attributed as it attributes them. Keyed by the card's lowercase id.
+/// each run attributed as it attributes them, read with the read token of `token`. Keyed
+/// by the card's lowercase id.
 pub(crate) async fn charged(
+    token: &Id,
     epoch: &Id,
     board: &[CardLine],
     events: &[Logged],
@@ -271,7 +273,7 @@ pub(crate) async fn charged(
         .collect();
     runs(
         &super::path()?,
-        std::slice::from_ref(epoch),
+        Some(&Reader::new(token, vec![epoch.clone()])?),
         false,
         |run, _| {
             if !same(&run.epoch, epoch.as_str()) {
@@ -328,7 +330,7 @@ pub(crate) async fn show(ctx: &Ctx, requested: Option<&Id>) -> Result<(), Error>
     let mut sources = Sources::default();
     runs(
         &super::path()?,
-        &super::outbox::epochs()?,
+        Some(&Reader::new(epoch, vec![epoch.clone()])?),
         false,
         |run, source| {
             if !same(&run.epoch, epoch.as_str()) {

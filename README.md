@@ -675,19 +675,24 @@ the rollback's live check result and both merge commits.
 
 ### Spend
 
-`cm spend` reads runs from every epoch with a `read` token on this machine and adds
-unsent runs from the local outbox. It counts each run ID once, even if the API stored
+`cm spend` reads the runs of every epoch with a token folder on this machine and adds
+unsent runs from the local outbox. It reads them all with one `read` token, that of the
+epoch the command runs in, so an epoch whose own tokens have run out still counts. A folder
+the API knows no epoch by adds nothing, and with no token folder at all the report is the
+outbox alone. It counts each run ID once, even if the API stored
 a run and the reply was lost. It shows how many runs came from each source, known
 list prices in US dollars since the last reset, and how many costs were unknown.
 The breakdowns by model, lane and card (epoch/card) are in descending order of cost.
-Use `cm spend --json` for unrounded amounts. A failed API read stops the report.
+Use `cm spend --json` for unrounded amounts. A failed API read stops the report and names
+the epoch.
 
 Set `spend_limit_usd = 5000` under `[run]` in the runner settings to have
 `cm run --loop` hold new starts, including ship, at $5,000. The limit is optional
 and accepts any finite non-negative dollar amount. The loop checks before each
 new start. It reads unsent runs first, then adds the stage totals from one request
-per readable epoch. Those totals cover every page. If the API has stored a run
-but cm lacks its receipt, the limit can count it twice until a retry succeeds.
+for each epoch `cm spend` reads, with the loop's own `read` token. Those totals cover
+every page. If the API has stored a run but cm lacks its receipt, the limit can count it
+twice until a retry succeeds.
 In-flight starts and workers finish, so the recorded total can go over the limit.
 Unknown costs do not count. If a file or API read fails, the loop holds starts
 until it can read again. The loop skips stall filing during either hold.
@@ -722,7 +727,8 @@ if any, and `session_id` is the thread ID.
 cm sends the run to the API after appending it. `spend.delivery` beside the outbox
 keeps acknowledgements. A failed send leaves the run for the next loop pass or
 `cm spend`, which retry outstanding sends in file order. A request over the API's
-1 MiB limit stays whole and counted locally. Later runs can still go through.
+1 MiB limit stays whole and counted locally. Later runs can still go through. A run
+whose epoch has no token folder here stays unsent, and only its count says so.
 A worker sends with its work token and an adjudicator with its session token.
 For retries cm looks for the same grant and falls back to the run token.
 A loop configured to adjudicate can sign a short-lived retry for its own epoch
@@ -733,7 +739,9 @@ stored and unsent counts with the old line count. Old lines have no harness JSON
 If an old cost is unknown and the model now has a price, cm uses it at import.
 Use `cm spend push --settings <file>` to select the runner settings explicitly.
 The first import fixes that price and version for retries. A second push skips
-acknowledged lines. Keep the file in order because the ID of an old run includes
+acknowledged lines. Each line goes with its own epoch's token, so renew a finished
+epoch's tokens first with `cm --epoch <epoch> token renew --key <file> --within 24h`.
+Keep the file in order because the ID of an old run includes
 its byte position.
 
 Claude supplies `total_cost_usd` alongside usage. Codex needs `exec --json` and a
@@ -842,7 +850,7 @@ answers only a GET whose `Host` is the address it printed, so `localhost` doesn'
 `cm card work --card X` shows the card total and a breakdown by preflight,
 build, review, merge and bug triage. Omit `--card` to compare shipped work cards
 in the selected epoch, highest known cost first, with a median for each numeric
-column. Both forms accept `--json`. They use the API and the local outbox,
+column. Both forms accept `--json`. They use that epoch's runs in the API and the outbox,
 including runs before a reset, and `gh pr view` for pull requests. The source counts
 cover the runs charged to the displayed cards.
 
