@@ -164,12 +164,38 @@ A dropped lane's name can't be used again in that epoch (`lane_was_dropped`).
 ## Why a card changed
 
 `cm card repin`, `cm card edit --lane` and `cm restore` need `--reason`, one line that stays in
-the history. A swap and `cm card first` take none.
+the history. A swap and `cm card first` take none, and `cm card repin --behind` writes its own.
 
 ```sh
 cm card edit --card card-9 --lane build --reason "it needs the build lane's model"
 cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason "acceptance 2 named a file that moved"
 ```
+
+After pushing corrected card files, one command re-pins every planned work card whose file on
+`origin/main` differs from its pin:
+
+```sh
+cm --epoch demo card repin --behind --cards cards
+```
+
+`--cards`, or `CM_CARDS_DIR`, is the folder holding `<epoch>/<card>.md` in a local checkout. cm
+fetches that checkout's `origin/main` once and looks in every epoch folder main holds, using the
+read and plan tokens of `--epoch`. It prints one line for each card it re-pins and each it leaves
+alone, and nothing for a card already at main's text:
+
+```text
+repinned demo:card-9 <old commit> -> <new commit> (changed at <commit>)
+demo:card-7: file moved on main while working; re-pinned when planned again
+demo:card-5: file gone from main
+notes: the API knows no such epoch
+demo:card-3: not re-pinned: refused not_planned: <the API's sentence>
+```
+
+A card someone re-pinned after the fetch, to a newer commit, is left alone and named. A refusal
+doesn't stop the others, but cm then exits non-zero, as it does when it can't read main or the
+API. Running it again is safe. A re-pin cancels the card's preflight, starts a new one and drops
+the accepts it had, so `--dry-run` prints the same lines and sends nothing. The reason names the
+commit that changed the file, unless you give `--reason`.
 
 `cm card show --card <card>` prints each write that changed the card, oldest first: when, who,
 the states on each side, the counters it moved and why. Then it prints each lane the card went
@@ -347,10 +373,12 @@ script in the table. New and renewed tokens last 24 hours. The loop skips `owner
 script. IDs are compared without regard to ASCII case.
 
 The lane table uses the same format as `cm epoch apply` and supplies each lane's harness,
-model and effort. The runner settings map each harness to its command and each lane to its fallback
-origin and directories. Model lanes use either `codex-exec` or `claude-print`. For lanes with
-`adopts = true`, the runner starts `cm work --direct`. The worker checks that `.cm-direct.toml`
-on the origin's `main` grants direct commits for the claim's target repository.
+model and effort. A `claude-print` kit, its `also` engines included, names each model by its
+full ID, such as `claude-opus-5-6`. cm refuses a table with an alias like `opus`, whose model
+can change without an edit. The runner settings map each harness to its command and each lane
+to its fallback origin and directories. Model lanes use either `codex-exec` or `claude-print`.
+For lanes with `adopts = true`, the runner starts `cm work --direct`. The worker checks that
+`.cm-direct.toml` on the origin's `main` grants direct commits for the claim's target repository.
 
 Add `--reload-from <checkout>` to give the loop its own clean, trusted checkout of cm.
 The loop and its workers run from copies under `target/cm-loop`. After each pass the loop
@@ -375,6 +403,9 @@ ceiling = 6
 [harnesses]
 codex-exec = ["codex", "exec", "--json", "--model", "{model}", "-c", 'model_reasoning_effort="{effort}"', "-"]
 
+[prices]
+"example-model" = { input = 2, cached_input = 0.5, cache_write = 3, output = 8 }
+
 [repositories]
 "owner/another-repository" = "/path/to/another-repository.git"
 "owner/card-files" = "https://forge.example/owner/card-files.git"
@@ -392,6 +423,11 @@ ceiling = 2
 checkout = "/path/to/checkout"
 logs = "/path/to/ship-logs"
 ```
+
+`[prices]` needs a row for every model a model lane's kit names, `also` engines and Claude
+models included, in US dollars per million tokens. The loop reports a lane without one as a
+fault, `model example-model has no [prices] row`, and starts nothing on it until a pass finds
+the row. Other lanes go on. A model the harness uses by itself for side work needs no row.
 
 Shipping is optional. Set `logs` under `[lanes.ship]` and provide a `checkout`, a
 `[repositories]` table or both. In the example, the checkout serves `owner/repository`
@@ -871,21 +907,44 @@ file = "apps/example/pins.yaml"
 branch = "pins/example-{core}"
 lines = ["appVersion: {core}", "chartVersion: {chart}", "image: {digest}"]
 render_check = "render"
-probe_workflow = "probe.yml"
 image = "ghcr.io/example-org/example-app:v{core}"
 argo_url = "https://argo.example.net"
 argo_token_file = "argo-token"
 argo_header_files = ["proxy-id-header"]   # optional: each file holds one `Name: value`
 argo_apps = ["example-parent", "example"]        # the parent app, then the deployed app
-check_url = "https://gateway.example.net/webhooks/check"
-check_secret_file = "check-secret"
-check_text = "deploy check: answer with one word"
 store_schema = "crates/dekopon-gatewayd/store-schema"   # optional rollback check
+
+[release.dekopon.deploy.client]    # optional: wait for a client that reads this release
+row = "example-client"             # another [release.<name>] in these settings
+document = "openapi/api.json"      # the API document that client is built from, in its repository
+serves = "api/openapi.json"        # the API document this release serves, in its own
+
+[[release.dekopon.deploy.after]]   # the live checks after Argo CD's, in order; there may be none
+kind = "http"
+url = "https://app.example.net/health"
+header_files = ["proxy-id-header"]   # optional, as argo_header_files
+pointer = "/version"
+equals = "{core}"
+
+[[release.dekopon.deploy.after]]
+kind = "probe"
+workflow = "probe.yml"
+
+[[release.dekopon.deploy.after]]
+kind = "turn"
+url = "https://gateway.example.net/webhooks/check"
+secret_file = "check-secret"
+text = "deploy check: answer with one word"
 ```
 
 Use `{core}` and `{chart}` for versions without their tag prefixes and `{digest}` for the
 image digest. Omit `{chart}` from all templates for a release without a chart. Omit
 `store_schema` to roll back without reading or comparing schema files.
+
+The keys `probe_workflow`, `check_url`, `check_secret_file` and `check_text` are refused at startup:
+each is now a key of a `probe` or `turn` check in `after`. A cm older than `after` refuses the new
+form too, so take the whole `deploy` table out before moving a loop from one to the other, and put
+it back in the new form once the loop runs the new cm.
 
 The deploy repository's workflow makes every write there. It takes `action` (`open`, `update`
 or `merge`), `file`, `branch`, `lines` (a JSON list), `expected_head` and `rollback`, and names
@@ -895,17 +954,29 @@ if `main` moved, then `merge` at the head. A run of the same dispatch already ma
 queued or running for the branch, is followed instead of dispatching. A failed render check (a
 release that needs a config change in the deploy repository) stops the deploy there.
 
+With a `client` table, a deploy opens nothing until a released client can read what it would serve.
+Each pass the loop takes the newest ready release of `row`, reads `document` at its tag and `serves`
+at the tag it would deploy, and compares them as `cm api check` does: every route the client calls
+is served, and it can read every answer. Until then it logs why and looks again next pass, and a
+newer release of either row is judged in its turn. While there is no such release, or a document
+is missing or does not read, the deploy waits too. After two hours the hold is a stalled deploy. A
+rollback waits for no client.
+
 After the merge, the live check, within 30 minutes of looking from the pull request's
 `merged_at`. A step that does not hold yet, or cannot be read, is read again each pass; once the
-30 minutes are spent, the deploy fails at the first step that does not hold, with what it saw or
-why it could not read it.
+30 minutes are spent, the deploy fails, naming each step that does not hold with what it saw or
+why it could not read it. Steps 1 to 3 are read in order, each once the one before it holds, and the
+`after` checks once all three do, so a check not looked at yet is not named. Holding too late does not
+count: when the 30 minutes run out before the end of the first look in which every step holds, the
+deploy fails, naming the turn it did not send, or with no turn the steps that held last.
 
 Only the time the loop spent looking counts. Time when it was not running, when the machine slept,
 or when Argo CD or the forge gave no answer at all (no connection, or no whole answer in time) is
 left out, and a pass with no answer never fails the deploy. An answer that refuses, such as a 403
 or a 502, or that cannot be read still counts. The wait between two passes counts when both looked
 and were answered, up to `--every`. So a loop held from its deploys, by a named run or by settings
-that do not read, does not use up the time.
+that do not read, does not use up the time. An `http` check is different: it asks the app being
+deployed, so its silence counts, and fails the deploy once the 30 minutes are spent.
 
 1. The parent app is Synced at the merge commit or a later commit on `main`'s first-parent
    line whose pin file still holds every pin line of the release. If this step still waits
@@ -921,17 +992,34 @@ that do not read, does not use up the time.
 3. In the deployed app's resource tree, every pod image from the repository that `image` names is
    the pinned digest, and at least one pod runs it. Images from other repositories, such as an
    init container's or a scheduled job's, are ignored. Repositories are compared as written.
-4. The probe workflow's push run for the merge commit succeeded.
-5. One request to the gateway's check transport, signed with `x-hub-signature-256` over the
-   body `{"text": check_text, "timestamp": <Unix seconds>}`, answers
-   exactly `200 {"outcome":"answered"}` within 10 minutes, or what is left of the 30. Any other
-   answer, a redirect included (neither Argo CD's nor the check's is followed), fails the step,
-   and the notice names the status and the body's `outcome` and `errorType`; the reply's text never
-   comes back. The request runs beside the loop's passes, and the time it is open is not taken
-   from the 30 minutes. A request cut off because the loop stopped or handed over to a newer `cm`
-   is made once more, after steps 1 to 4 hold again; while the gateway answers that one `busy`, it
-   is tried again within the time left, then fails the step. A second cut fails the step as
-   `no answer`.
+
+Then the checks in `after`, numbered on from 4. Every `http` and `probe` check is read each pass,
+whether or not the others hold. A rollback runs the same list, filled with the restored release's
+values. Each kind, what makes it `true`, and what else it can be:
+
+- `http`: one GET of `url`, with a header from each of `header_files`, is answered 200 within 10
+  seconds with JSON whose value at the JSON pointer `pointer` is `equals`. A string is compared as
+  its text, any other value as its JSON (`true`, `3`). `url` and `equals` take the pin lines'
+  `{core}`, `{chart}` and `{digest}`. A 200 with another value, or none there, is `false`; any other
+  answer, a redirect included (it is not followed), or none, is `unknown`.
+- `probe`: the newest push run of `workflow` in the deploy repository for the merge commit
+  succeeded. No run yet, or one still going, is `false`; one that ended any other way fails the
+  deploy at once. A read the forge refused, or did not answer, is `unknown`.
+- `turn`: one request to `url`, the gateway's check transport, signed with `x-hub-signature-256` by
+  the secret in `secret_file` over the body `{"text": text, "timestamp": <Unix seconds>}`, answers
+  exactly `200 {"outcome":"answered"}` within 10 minutes, or what is left of the 30. It is sent once,
+  when every other check is `true`, and spends money, so a list holds at most one and it comes last;
+  any other list is refused at startup. Any other answer, a redirect included (neither Argo CD's nor
+  the check's is followed), fails the step, and the notice names the status and the body's `outcome`
+  and `errorType`; the reply's text never comes back. The request runs beside the loop's passes, and
+  the time it is open is not taken from the 30 minutes. A request cut off because the loop stopped or
+  handed over to a newer `cm` is made once more, after the other steps hold again; while the gateway
+  answers that one `busy`, it is tried again within the time left, then fails the step. A second cut
+  fails the step as `no answer`.
+
+`deploy.json` keeps where each condition stands: its `status` (`true`, `false` or `unknown`), a
+one-line `reason` and `since`, when the status last changed. The live check's are the `checks` of the
+deploy in flight, and the wait for a client is `client`. A read that fails is `unknown`, never `true`.
 
 Each deploy makes at most one write per pass (a dispatch, refresh, terminate or check) and
 logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,
@@ -1007,7 +1095,8 @@ Codex includes cache hits and writes in its input count. cm subtracts both befor
 applying the input rate and prices hits, writes and output at their own rates.
 If hits and writes together exceed input, or usage or a price is missing, the cost
 is unknown. Claude reports uncached input separately. The file keeps each harness's
-original input count. Changing prices affects future launches only.
+original input count. Changing prices affects future launches only. The loop starts no lane
+whose kit names a model without a row, but a Claude run's cost is still the one Claude reports.
 
 ### Reconciling harness attempts
 
@@ -1335,13 +1424,15 @@ sessions = "/path/to/adjudicate"
 
 [adjudicate.epochs.example]
 harness = "claude-print"
-model = "opus"
+model = "claude-opus-5-6"
 effort = "high"
 profile = "example"
 ```
 
 A `claude-print` kit takes `profiles`, in order of preference, in place of `profile`, as a lane
-does.
+does. As in a lane table, it names its model by full ID, and every kit's model needs a
+`[prices]` row. Otherwise the loop says what is wrong and starts no adjudicator for the epoch,
+while the lanes go on.
 
 Each pass, for each yield `cm yields` lists that has no session running, the loop starts one
 fresh session with the epoch's harness from `[harnesses]`, in its own folder under `sessions`.

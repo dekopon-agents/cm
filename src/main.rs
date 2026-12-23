@@ -437,6 +437,9 @@ enum EpochCommand {
     /// it to a running epoch, it prints the lanes the table adds and drops (read); without a
     /// read token it says it can't compare, and sends it. A lane is dropped only once it holds
     /// no live card, and its name can't be used again in that epoch.
+    ///
+    /// A claude-print kit names its models by full ID, such as claude-opus-5-6. A table with
+    /// an alias such as opus is refused before anything is sent.
     #[command(after_help = "For example:\n  cm --epoch demo epoch apply epochs/demo.toml")]
     Apply { file: PathBuf },
     /// Close the epoch once every card in it has shipped or been cancelled (admin).
@@ -547,25 +550,45 @@ enum CardCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Move a card to a newer revision of its file (plan, read).
+    /// Move a card to a newer revision of its file, or with --behind every planned card whose
+    /// file changed on main (plan, read).
+    ///
+    /// After pushing corrected card files, run it once with --behind. It fetches the cards
+    /// checkout's origin/main and, in every epoch folder main holds, re-pins each planned work
+    /// card whose file there differs from its pin, printing a line for each. The tokens are
+    /// --epoch's. It only prints a working or submitted card whose file moved, a card whose
+    /// file is gone from main and a folder the API knows no epoch by. A refused re-pin is
+    /// printed and the rest go on, and then it exits non-zero. Cards already at main's text are
+    /// left alone, so nothing printed means nothing was behind. A re-pin cancels the card's
+    /// preflight, starts a new one, and drops the accepts it had.
     ///
     /// Re-pinning is also how a rubric replaced for cause drops the accepts read under the
     /// old one: accept the new rubric, then re-pin each card whose accepts should go, and
     /// the re-pin drops them.
     #[command(
-        after_help = "For example:\n  cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason \"acceptance 2 named a file that moved\""
+        after_help = "For example:\n  cm card repin --card card-9 --file cards/card-9.md --at HEAD --reason \"acceptance 2 named a file that moved\"\n  cm card repin --behind --cards cards --dry-run"
     )]
     Repin {
-        #[arg(long)]
-        card: Id,
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long)]
-        at: String,
-        /// Why the card moves to this revision, in one line. Required, and kept in the
-        /// card's history.
+        #[arg(long, required_unless_present = "behind")]
+        card: Option<Id>,
+        #[arg(long, required_unless_present = "behind")]
+        file: Option<PathBuf>,
+        #[arg(long, required_unless_present = "behind")]
+        at: Option<String>,
+        /// Why the card moves to this revision, in one line, kept in the card's history.
+        /// Required, except with --behind, which by default names the commit that changed
+        /// the file.
         #[arg(long)]
         reason: Option<String>,
+        /// Re-pin every planned work card whose file on origin/main differs from its pin.
+        #[arg(long, conflicts_with_all = ["card", "file", "at"])]
+        behind: bool,
+        /// Cards folder containing <epoch>/<card>.md. Defaults to CM_CARDS_DIR.
+        #[arg(long, value_name = "FOLDER", requires = "behind")]
+        cards: Option<PathBuf>,
+        /// Print the same lines and send nothing (read).
+        #[arg(long, requires = "behind")]
+        dry_run: bool,
     },
     /// Cancel a card, saying what becomes of the cards that rely on it (plan, read).
     ///
@@ -851,7 +874,18 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             file,
             at,
             reason,
-        }) => plan::repin(&ctx, &card, &file, &at, reason).await,
+            behind,
+            cards,
+            dry_run,
+        }) => match (behind, card, file, at) {
+            (true, ..) => plan::repin_behind(&ctx, cards, reason, dry_run).await,
+            (false, Some(card), Some(file), Some(at)) => {
+                plan::repin(&ctx, &card, &file, &at, reason).await
+            }
+            (false, ..) => Err(Error::Input(
+                "give --card, --file and --at, or --behind".to_owned(),
+            )),
+        },
         Command::Card(CardCommand::Cancel {
             card,
             reason,

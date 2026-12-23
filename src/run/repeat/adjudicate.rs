@@ -35,6 +35,7 @@ use crate::api::{self, types};
 use crate::error::Error;
 use crate::harness::{self, Ends, Ran};
 use crate::id::{Id, same};
+use crate::lanes;
 use crate::plan::{call, with};
 use crate::spend::{self, Kit};
 use crate::telemetry::{self, Launch, Span};
@@ -118,10 +119,10 @@ impl<'a> Duty<'a> {
     /// when they start some but say too little to.
     fn read(config: &'a Config, epoch: &Id) -> Option<Result<Self, String>> {
         let table = config.runner.adjudicate.as_ref()?;
-        let kit = table
+        let (name, kit) = table
             .epochs
             .iter()
-            .find_map(|(name, kit)| same(name, epoch.as_str()).then_some(kit))?;
+            .find(|(name, _)| same(name, epoch.as_str()))?;
         let given = |path: &'a Option<PathBuf>, key: &str| {
             path.as_deref()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -140,29 +141,39 @@ impl<'a> Duty<'a> {
             })
             .ok_or_else(|| format!("harness {} has no command in settings", kit.harness));
         let logins = logins(&kit.harness, kit.named());
+        // An alias is to be replaced, so its missing price is not worth a word.
+        let model = lanes::alias(&kit.harness, &kit.model)
+            .or_else(|| config.runner.unpriced(&kit.model))
+            .map_or(Ok(()), |why| {
+                Err(format!("[adjudicate.epochs.{name}]: {why}"))
+            });
         match (
             skill,
             given(&table.logs, "logs"),
             given(&table.sessions, "sessions"),
             command,
             logins,
+            model,
         ) {
-            (Ok(skill), Ok(logs), Ok(sessions), Ok(command), Ok(logins)) => Some(Ok(Self {
-                skill,
-                logs,
-                sessions,
-                kit,
-                priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
-                command,
-                logins,
-                tries: config.runner.run.adjudicate_tries,
-                ceiling: config.runner.run.ceiling,
-            })),
-            (skill, logs, sessions, command, logins) => Some(Err([
+            (Ok(skill), Ok(logs), Ok(sessions), Ok(command), Ok(logins), Ok(())) => {
+                Some(Ok(Self {
+                    skill,
+                    logs,
+                    sessions,
+                    kit,
+                    priced: config.runner.kit(&kit.harness, &kit.model, &kit.effort),
+                    command,
+                    logins,
+                    tries: config.runner.run.adjudicate_tries,
+                    ceiling: config.runner.run.ceiling,
+                }))
+            }
+            (skill, logs, sessions, command, logins, model) => Some(Err([
                 skill.err(),
                 logs.err(),
                 sessions.err(),
                 command.err(),
+                model.err(),
             ]
             .into_iter()
             .flatten()

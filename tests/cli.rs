@@ -1781,6 +1781,41 @@ fn a_hand_claim_records_its_start_under_the_work_token_first() {
 }
 
 #[test]
+fn epoch_apply_refuses_a_model_alias_before_it_sends_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = LANES.replace(
+        r#"harness = "codex", model = "model-a""#,
+        r#"harness = "claude-print", model = "opus""#,
+    );
+    let work = repository(
+        dir.path(),
+        &[
+            ("epochs/demo.toml", table.as_str()),
+            ("recipes/frame.md", "{{card}}\n"),
+            ("recipes/rubric.toml", "rows\n"),
+        ],
+    );
+    let tokens = dir.path().join("tokens");
+    for scope in ["plan", "admin"] {
+        token(&tokens, "demo", scope, None);
+    }
+    let api = StandIn::start(|_, _| (500, String::new()));
+    let table = work.join("epochs/demo.toml");
+    let out = cm(
+        &api.url,
+        &tokens,
+        &["--epoch", "demo", "epoch", "apply", table.to_str().unwrap()],
+    );
+    assert!(!out.status.success());
+    let stderr = text(&out).1;
+    assert!(
+        stderr.contains("lane row 1 (lane-a): model opus is not a full Claude model ID"),
+        "{stderr}"
+    );
+    assert!(api.requests().is_empty(), "{stderr}");
+}
+
+#[test]
 fn epoch_apply_sends_the_committed_table_and_never_a_local_edit() {
     let dir = tempfile::tempdir().unwrap();
     let committed = LANES.replace(

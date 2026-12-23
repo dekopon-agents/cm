@@ -31,11 +31,14 @@ impl Review {
         fs::create_dir(root.join(".claude-test")).unwrap();
         fs::write(config.join("config.toml"), "epoch = 'example'").unwrap();
         let mut table = String::from("[files]\n\"template/review\" = 'review.md'\n");
-        for (lane, harness) in [("review-gpt", "codex-exec"), ("other", "claude-print")] {
+        for (lane, harness, model) in [
+            ("review-gpt", "codex-exec", "sample"),
+            ("other", "claude-print", "claude-sample"),
+        ] {
             table.push_str(&format!(r#"
 [[lanes]]
 worker = "model"
-kit = {{ harness = "{harness}", model = "sample", effort = "high", recipe = {{ template = "review", rules = [], skills = [] }} }}
+kit = {{ harness = "{harness}", model = "{model}", effort = "high", recipe = {{ template = "review", rules = [], skills = [] }} }}
 limits = {{ capacity = 1, lease = 3600, attempts = 3 }}
 lane = {{ name = "{lane}", asks = 2, preflight = false, after = [], adopts = false }}
 "#));
@@ -213,7 +216,12 @@ esac
         assert_eq!(receipt["spend"], last);
         assert_eq!(last["epoch"], "example");
         assert_eq!(last["card"], format!("review:o/r@{}", &self.head[..12]));
-        assert_eq!(last["model"], "sample");
+        let model = if last["harness"] == "claude-print" {
+            "claude-sample"
+        } else {
+            "sample"
+        };
+        assert_eq!(last["model"], model);
         assert_eq!(last["effort"], "high");
         assert!(self.read("args").contains("sample high"));
         assert!(!self.read("args").contains("dangerously"));
