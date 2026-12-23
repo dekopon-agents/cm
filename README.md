@@ -415,6 +415,9 @@ For a queued repository, set `summary` to the required check that reports the re
 other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
 failures, cancellations and timeouts. Without this setting, ship treats each failed check
 as its own job.
+When the queue drops a pull request because a required check timed out or was cancelled,
+and none failed, ship puts the same reviewed head in once more. A second drop asks, naming
+both.
 If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
 to run the jobs again when the run finishes. This leaves the head's one retry for a
 real failure. The wait continues across two-hour passes without spending an attempt.
@@ -443,9 +446,9 @@ force to origin's one URL (once more if main moved), and waits up to
 based on another branch lands nothing. A workflow with no run after five minutes counts
 as passed, since its path filters matched nothing. When the runs pass and the forge's
 own main holds the commit, the pull request is closed with a comment naming it. A red
-run lands a revert as a new commit and sends the card back with the run's id; a
-cancelled run asks instead. Each commit is noted on the ship card before its push, so a
-rerun after a crash never lands twice.
+run lands a revert as a new commit and ends the gate in `conflict`, naming the run and the
+revert, as a queue's failed checks do; a cancelled run asks instead. Each commit is noted
+on the ship card before its push, so a rerun after a crash never lands twice.
 `cm run --once --settings <file>` reads these too.
 Ships use no model or usage gauge. The `logs` and `checkout` paths can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::forge::{self, Entry, Failed, Forge, Mergeable, Pull, Removal, State};
+use super::forge::{self, Cause, Entry, Failed, Forge, Mergeable, Pull, Removal, State};
 use crate::api::{self, types};
 use crate::error::Error;
 use crate::git::{self, Oid};
@@ -67,6 +67,8 @@ impl From<Failed> for Halt {
 const MOVED: &str = "the branch changed after review";
 const CLOSED: &str = "the pull request was closed without a merge";
 const CONFLICT: &str = "conflicts with the base";
+/// The merge with the base was made, and checks on it failed: which ones follow.
+const BROKEN: &str = "the merge with the base fails checks: ";
 
 /// What the claim names: the repository, the pull request's number and `R`.
 struct Named {
@@ -114,6 +116,13 @@ enum Note<'a> {
         head: &'a str,
         entry: &'a str,
     },
+    /// Before a head's one more entry: the removal that calls for it, and that drop in words.
+    /// It is bought once: a pass that reads this note goes on for the same removal only.
+    Again {
+        head: &'a str,
+        removal: &'a str,
+        drop: &'a str,
+    },
     /// Step 4's one re-run for a head, before the forge write: the runs and jobs it re-runs,
     /// then each check it re-runs, its failed jobs and its first run's address.
     Retry {
@@ -137,6 +146,7 @@ enum Note<'a> {
 const ARMING: &str = "arming the merge queue for ";
 const AFTER: &str = " after removal ";
 const ARMED: &str = "armed the merge queue for ";
+const AGAIN: &str = "one more entry for ";
 const RETRY: &str = "retry used for ";
 const RERAN: &str = "rerun of runs ";
 const OVER: &str = "rerun for ";
@@ -151,6 +161,15 @@ fn note(text: &str) -> Note<'_> {
     }
     if let Some((head, entry)) = split(ARMED, ", entry ") {
         return Note::Armed { head, entry };
+    }
+    if let Some((head, rest)) = split(AGAIN, AFTER)
+        && let Some((removal, drop)) = rest.split_once(": ")
+    {
+        return Note::Again {
+            head,
+            removal,
+            drop,
+        };
     }
     if let Some((head, what)) = split(RETRY, ": ") {
         return Note::Retry { head, what };
@@ -248,6 +267,11 @@ enum Next {
     Adopt(String),
     /// Take this script's entry out of the queue: the head moved.
     TakeOut(String),
+    /// Note that `R` gets its one more entry, after this removal and for this drop.
+    Again {
+        removal: String,
+        drop: String,
+    },
     /// Read the required checks on `R`, then arm or re-run.
     Checks,
 }
@@ -551,11 +575,17 @@ impl<'a> Pass<'a> {
     }
 
     /// The newest open "arming" note for `R`: the removal it names, and whether a note since
-    /// names the entry its enqueue made, armed or being taken out. With none, the enqueue's
-    /// outcome is unknown until the forge shows an entry, a removal or a merge.
+    /// answers its enqueue, naming the entry it made, armed or being taken out, or the removal
+    /// one more entry follows. With none, the enqueue's outcome is unknown until the forge
+    /// shows an entry, a removal or a merge.
     fn arming(&self) -> Option<(&str, bool)> {
         let open = self.open();
-        let named = |n: &String| matches!(note(n), Note::Armed { .. } | Note::Taking { .. });
+        let named = |n: &String| {
+            matches!(
+                note(n),
+                Note::Armed { .. } | Note::Taking { .. } | Note::Again { .. }
+            )
+        };
         open.iter()
             .enumerate()
             .rev()
@@ -565,6 +595,18 @@ impl<'a> Pass<'a> {
                 }
                 _ => None,
             })
+    }
+
+    /// The removal `R`'s one more entry follows, and that drop in words, once it is bought.
+    fn again(&self) -> Option<(&str, &str)> {
+        self.open().iter().find_map(|n| match note(n) {
+            Note::Again {
+                head,
+                removal,
+                drop,
+            } if head == self.head() => Some((removal, drop)),
+            _ => None,
+        })
     }
 
     /// What step 4's open re-run for `R` re-ran, if one is open.
@@ -730,6 +772,12 @@ impl<'a> Pass<'a> {
                 ))),
                 Err(why) => Flow::Failed(why),
             },
+            // Noted, the same read now calls for the checks and the entry.
+            Next::Again { removal, drop } => {
+                self.note(format!("{AGAIN}{}{AFTER}{removal}: {drop}", self.reviewed))
+                    .await?;
+                Flow::Decide(Box::new(pull))
+            }
             Next::Checks => self.checks(&pull).await?,
         })
     }
@@ -767,7 +815,8 @@ impl<'a> Pass<'a> {
             match pull.removal().filter(|r| r.id != after) {
                 Some(removal) => return self.dropped(pull, removal),
                 // An entry a note since names, armed or being taken out, gone with no removal
-                // and no merge: the forge has not caught up. Never a reason to arm.
+                // and no merge, or the removal one more entry follows not shown: the forge has
+                // not caught up. Never a reason to arm.
                 None if named => return Next::Wait,
                 None => {}
             }
@@ -793,9 +842,10 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// A removal after the open arming note: why the entry is gone, from the forge's words. The
-    /// script never buys a second entry, so a drop that is not a merge or a conflict is an ask,
-    /// its own dequeue's included: the actor says whose it was.
+    /// A removal after the open arming note: why the entry is gone, from the forge's words. A
+    /// queue whose required checks timed out or were cancelled, none failed, buys `R` one more
+    /// entry. Any other drop that is not a merge or a conflict is an ask, its own dequeue's
+    /// included: the actor says whose it was. So is any after that entry, naming both.
     fn dropped(&self, pull: &Pull, removal: &Removal) -> Next {
         let reason = removal.reason.as_deref().unwrap_or("no reason given");
         let actor = removal
@@ -806,18 +856,30 @@ impl<'a> Pass<'a> {
         if reason == "merged" {
             return Next::Wait;
         }
-        if !removal.failures.is_empty() {
-            return Next::End(End::Conflict(format!(
-                "the merge with the base fails checks: {}",
-                removal.failures.join(", ")
-            )));
+        let cause = removal.cause();
+        if let Cause::Failed(names) = &cause {
+            return Next::End(End::Conflict(format!("{BROKEN}{}", names.join(", "))));
         }
         if pull.mergeable == Mergeable::Conflicting || reason == "merge_conflict" {
             return Next::End(End::Conflict(CONFLICT.to_owned()));
         }
-        Next::End(End::Ask(format!(
-            "the merge queue dropped the pull request ({reason}, by {actor}), and this script never enqueues a head twice"
-        )))
+        let drop = match &cause {
+            Cause::Late(checks) => format!("{reason}, by {actor}; {}", checks.join(", ")),
+            Cause::Failed(_) | Cause::Unknown => format!("{reason}, by {actor}"),
+        };
+        match (self.again(), cause) {
+            (Some((bought, _)), _) if bought == removal.id => Next::Checks,
+            (Some((_, first)), _) => Next::End(End::Ask(format!(
+                "the merge queue dropped the pull request ({drop}) after dropping it once before ({first}), and this script enqueues a head again only once"
+            ))),
+            (None, Cause::Late(_)) => Next::Again {
+                removal: removal.id.clone(),
+                drop,
+            },
+            (None, Cause::Failed(_) | Cause::Unknown) => Next::End(End::Ask(format!(
+                "the merge queue dropped the pull request ({drop}), and this script enqueues a head again only when required checks timed out or were cancelled and none failed"
+            ))),
+        }
     }
 
     /// Before spending the head's retry, distinguish a miss where every unsuccessful
@@ -1202,13 +1264,17 @@ impl<'a> Pass<'a> {
     }
 
     /// What a read in step 8 ends in by itself: the ending it decides, or its merge proved or
-    /// asked about. Any other decision belongs to the minutes step 8 does not reopen.
+    /// asked about, or a drop this pass is too late to buy one more entry for. Any other
+    /// decision belongs to the minutes step 8 does not reopen.
     fn ending(&self, pull: &Pull, why: &str) -> Option<End> {
         match self.decide(pull) {
             Next::End(end) => Some(end),
             Next::Accept => Some(self.accept(pull).unwrap_or_else(|read| {
                 End::Ask(format!("{why}; the merge could not be read: {read}"))
             })),
+            Next::Again { drop, .. } => Some(End::Ask(format!(
+                "{why}; the merge queue dropped the pull request ({drop}), and this pass ended before it could enqueue the head again"
+            ))),
             _ => None,
         }
     }
