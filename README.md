@@ -144,15 +144,17 @@ recording the start.
 
 A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
 the command, including on `--launch <id>` without a command, it resolves the harness and
-account from the current files. It checks that account's weekly gauge, `push_through` and
-`gauge_override` once, just before the first start or claim request. API retries reuse that decision.
+account from the current files. It checks that account's 5-hour and weekly windows,
+`push_through` and `gauge_override` once, just before the first start or claim request.
+Pass `--settings <file>` explicitly to apply its `[reserve]` percentages. Otherwise the
+default reserves apply. API retries reuse that decision.
 
 To supply your own command, use `--launch <id> -- <command>` with a recorded launch.
-This also works on a lane without a kit. Before claiming, cm checks the weekly gauge for
+This also works on a lane without a kit. Before claiming, cm checks both usage windows for
 `codex` or `claude` when you run either program directly. It matches the executable's
 file name ignoring ASCII case, including when you give a path. For `claude`,
 set `CLAUDE_CONFIG_DIR` to an existing `~/.claude-<profile>` directory. Without that
-profile, cm refuses the launch. Pass `--settings <file>` to honor `push_through` and
+profile, cm refuses the launch. Pass `--settings <file>` to honor `[reserve]`, `push_through` and
 `gauge_override` for the command's account. Other programs run without a gauge check.
 
 If a claim supplies no base and cm needs to create a branch, it starts that branch at
@@ -168,6 +170,48 @@ Preflight, review and ship harnesses must include `blocked` alongside `verdict` 
 `findings`. Set it to `null` if you checked anything. If you could check nothing,
 set it to a string explaining why. cm then ignores the verdict and findings and
 releases the claim with its usage. This spends neither an attempt nor a round.
+
+## Standalone reviews
+
+Use `cm review` to check a pull request or a commit range without claiming work.
+Supply a local brief and a fresh output directory for each run.
+
+```sh
+cm review --repo owner/project --pull 42 --brief brief.md --out first
+cm review --repo owner/project --range main~2..main --brief brief.md --out range
+cm review --repo owner/project --pull 42 --brief brief.md --out second \
+  --round 2 --prev-head "$(jq -r .head first/receipt.json)" --findings first/result.json
+```
+
+The command reads the same epoch, lane table and runner settings as manual work.
+Use `--lane` to select a model kit (default `review-gpt`), or `--lanes` and
+`--settings` to select the files. It checks the kit's account as `cm usage` does
+with those settings before cloning, but `[reserve]` applies only when you give
+`--settings`. A mapped repository uses its configured
+origin. Otherwise cm clones the named GitHub repository. Pull requests need
+`gh` to read the base and head commits.
+
+The reviewer runs in a temporary detached checkout. Codex gets a read-only
+sandbox and Claude gets only Read, Grep and Glob. Configured wrappers must
+honor those options. The packet includes the brief, the diff and whole numbered
+files at the head under a 120,000-byte limit for the diff and files together.
+Files that do not fit are listed. An empty, oversized or non-text diff stops
+the review. Rounds above one need the previous full head and findings, and
+show the diff since that head first.
+
+`result.json` holds the gate verdict, findings and a null `blocked` field.
+`receipt.json` identifies the repository, pull request or resolved range, base,
+head, round and the exact record appended to local spend. A successful command
+can report either `ACCEPT` or `FIX REQUIRED`. For a merge, require `ACCEPT`,
+`gating: true`, the intended repository and the exact current head. A blocked
+or failed run produces no receipt. `--json` prints the receipt.
+
+cm publishes each complete file only if its name is still available, with
+`receipt.json` last. If recording spend, checking Git or publishing the result
+fails after a verdict, look for `recovered-<launch>.json` in the output directory.
+If cm cannot save that file, it prints the result on stderr. If only the receipt
+fails, `result.json` is already available. Keep those findings for reference and
+use a fresh directory for another run. Only a successful run can approve a merge.
 
 ## Runner
 
@@ -189,7 +233,7 @@ cm run --loop --card A --card B --every 30 --key signing.pem --lanes lanes.toml 
 The loop follows gates, bugs and children of A and B through shipment. It exits when none
 remain live or all remaining cards are blocked. It names cards that need a person, wait on
 outside work, or cannot start because of a paused lane, a detected fault, missing settings,
-the spend limit or an account's weekly ceiling. It waits for running workers, pending starts,
+the spend limit or either account ceiling. It waits for running workers, pending starts,
 lane capacity, hourly ceilings and unreadable gauges. The named run honors cancellations
 and renews tokens. It stops on renewal failure. It skips filing faults
 and stalls, adjudication, releases and daily copies. If a ship gate needs a missing merge
@@ -327,7 +371,7 @@ run lands a revert as a new commit and sends the card back with the run's id; a
 cancelled run asks instead. Each commit is noted on the ship card before its push, so a
 rerun after a crash never lands twice.
 `cm run --once --settings <file>` reads these too.
-Ships use no model or weekly gauge. The `logs` and `checkout` paths can be relative to
+Ships use no model or usage gauge. The `logs` and `checkout` paths can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting
 ship work once until the reason changes.
 
@@ -357,8 +401,30 @@ A `claude-print` lane requires a `profile` that names an existing
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.
 
 Before the pass sends any starts, it reads each account needed for those starts with
-`codexbar`. The weekly ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
-Both the loop and manual `cm work` retry a failed read once immediately. If both
+`codexbar`. It checks the 5-hour window (`usage.primary` with `windowMinutes = 300`) and
+the weekly window (`usage.secondary`). An account can have either or both. At or above
+either ceiling, cm pauses new starts on that account. Each pass reads again. Starts
+resume as soon as the reading shows room, even if the settings haven't changed.
+A reset time alone never clears a hold.
+
+Use `[reserve]` in the runner settings to keep a percentage of each window for yourself.
+Each value is a number from 0 to 100. The ceiling is 100 minus the reserve, so a
+reserve of 100 holds even at 0% used. For example, this profile stops at 90% of
+its 5-hour allowance or 60% of its weekly allowance.
+
+```toml
+[reserve]
+"claude:example" = { five_hour = 10, weekly = 40 }
+codex = { weekly = 5 }
+```
+
+The default 5-hour reserve is 0%. The weekly reserve defaults to 5% for Codex
+and 10% for Claude. A reserve for an absent window has no effect. Use accounts
+from the lane table. The same limits apply to adjudication, `cm work`, `cm review`,
+`cm card check` and `cm usage`.
+
+If neither window is present or any present window lacks a numeric `usedPercent`,
+the whole reading fails. cm retries a failed read once immediately. If both
 attempts fail, the account starts no new work even with `push_through`, unless a
 `gauge_override` described below stands in for the reading. Running
 workers and other accounts continue. The loop logs one owner note per affected
@@ -366,10 +432,9 @@ account and logs the first successful read, even if usage is still at the ceilin
 
 For a standalone start, use `cm usage codex && codex exec …` or check a Claude profile
 with `cm usage claude:example`. The command prints one line and exits zero only when
-the account may start. It uses the same weekly limits and retries a failed read once.
+the account may start. It checks both windows and retries a failed read once.
 It needs no cm token, epoch, API or lane table. By default only the limits apply.
-Pass `--settings <file>` to honor the file's `push_through` and `gauge_override` entries
-described below.
+Pass `--settings <file>` to honor the file's `[reserve]`, `push_through` and `gauge_override` entries.
 
 The loop logs one event per line to stderr at `info` by default. Its first line,
 `cm run: start, cm <version> (commit <sha>)`, names the build, and a handoff starts with its own.
@@ -379,10 +444,10 @@ event counts, gauge readings and starts blocked by capacity or pending launches.
 Only the loop uses this filter. Harness output still goes to the worker's launch log.
 
 For each lane with work left, the loop logs
-a hold once for a fault, a weekly account gauge or an hourly ceiling. A different
-account or a new time when a slot frees changes the reason. Changes in gauge readings,
+a hold once for a fault, an account gauge or an hourly ceiling. A different
+account, window or time when a slot frees changes the reason. Changes in gauge readings,
 resets and error wording do not. A worker launch, a pass with no claimable cards on
-the lane or a restart lets the loop announce that hold again. An observed weekly
+the lane or a restart lets the loop announce that hold again. An observed gauge
 hold also covers full lanes on that account. Capacity alone produces no hold line.
 
 If demand, events or the board cannot be read, the loop skips starts and logs the
@@ -393,12 +458,13 @@ After a day without an epoch write other than starts, both modes file at most on
 stall per lane per pass. They try cards in claimable order until a filing succeeds.
 They skip cards covered by pending or newly confirmed starts and lanes where the
 pass filed a fault. A newer card write or lease end delays that card's stall.
-The loop also skips lanes it holds this pass for a weekly account gauge or failed
+The loop also skips lanes it holds this pass for an account gauge or failed
 setups. An existing pause, an hourly ceiling or a failed board read still allows stalls
 unless the loop is holding all starts for spend.
 
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
-settings file. Delete the entry to withdraw authorization for the next pass.
+settings file, before any tables. It never lifts a 5-hour hold. Delete the entry to withdraw
+authorization for the next pass.
 
 A vendor usage refusal stops all new workers and adjudicators on that account even with
 `push_through` or `gauge_override`, until the last full window resets or a reading shows
@@ -432,7 +498,7 @@ gauge_override = [
 It stands in only after both attempts to read the gauge fail, and only before `until`. Set
 `until` no later than the account's next weekly reset: cm cannot see that reset while the
 gauge is unread, and refuses an `until` more than seven days away. A real reading always
-wins. An override at or over the account's ceiling allows no start, even with `push_through`.
+wins. An override at or over the account's weekly ceiling allows no start, even with `push_through`.
 The loop logs one owner note when an override starts standing in and one when it has ended.
 
 With `[repositories]`, a model worker claims without a base commit, then clones the origin
@@ -504,7 +570,7 @@ and during API read outages. On restart it uses API start history and local setu
 to recover the streak. It keeps the saved retry deadline or calculates it from the last
 failure if no deadline was saved.
 
-After client setup, the loop checks the setup hold and weekly gauge authorization again
+After client setup, the loop checks the setup hold and gauge authorization again
 immediately before sending a start for the first time. The start is then in flight.
 A third failure recorded later holds the next start on that lane. The loop still retries
 the same launch if it gets no answer.
@@ -717,7 +783,7 @@ without erasing any records. Workers that finish later count toward the new tota
 The loop checks again on the next pass. The limit does not apply to `cm run --once`
 or manual `cm work`.
 
-When a harness ends, `cm work` appends one JSON line to `$XDG_STATE_HOME/cm/spend.jsonl`
+When a harness ends, `cm work` and `cm review` append one JSON line to `$XDG_STATE_HOME/cm/spend.jsonl`
 (default `~/.local/state/cm/spend.jsonl`). Each line records the end time in Unix
 seconds, epoch, card, lane, launch, harness, model, effort, `session_id`, last usage and
 `cost_usd`. Missing values are `null`. An explicit command supplies only the program name
@@ -727,7 +793,8 @@ report adds none. If `cm work` is killed, the run can be missing.
 `session_id` is the one Claude prints. It names the transcript, `<session_id>.jsonl` under
 `projects/` in the worker's Claude profile. With `--output-format json` Claude prints it only
 with its result, so a run stopped before then has `null`. With `stream-json` every message
-carries it. Codex runs have `null`, and lines written by older versions lack the field.
+carries it. Standalone Codex reviews use the thread ID from `thread.started`
+when available. Other Codex runs have `null`, and older lines lack the field.
 
 Claude supplies `total_cost_usd` alongside usage. Codex needs `exec --json` and a
 `[prices]` entry in the runner's `settings.toml` for the exact model name. These
@@ -746,7 +813,7 @@ original input count. Changing prices affects future launches only.
 
 ### Reconciling harness attempts
 
-Run `cm spend attempts` to list local worker, adjudication and draft-check starts
+Run `cm spend attempts` to list local worker, adjudication, review and draft-check starts
 across all epochs, including starts before a spend reset. Each invocation gets a
 fresh ID before spawn. A worker retry after a refusal points to its previous ID
 in `retry_of`. Adjudication retries share the yield's opening event when known.
@@ -1085,7 +1152,7 @@ The loop retries when the account can start again. After `[run] adjudicate_tries
 stalls (default 2), the loop escalates the yield itself, with a why naming the stalled starts,
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
 `[run] ceiling` per hour, counting every start under `logs`, and a session's account is held
-by the weekly gauge and the spend limit like a lane's.
+by both usage windows and the spend limit like a lane's.
 
 ## Reviewing rewrites
 

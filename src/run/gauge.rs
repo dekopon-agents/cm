@@ -1,4 +1,4 @@
-//! Weekly allowances for one loop pass. Only Codex binds a push-through to the gauge reset.
+//! Account allowances for one loop pass. Only Codex binds a push-through to the gauge reset.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -13,8 +13,6 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use super::wait::Notices;
 use crate::spawn::{self, Class, Limit, Mode, Spec};
 
-const CODEX_CEILING: f64 = 95.0;
-const CLAUDE_CEILING: f64 = 90.0;
 const RESET_TOLERANCE: time::Duration = time::Duration::hours(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,12 +50,56 @@ impl<'a> Account<'a> {
             (harness, _) => Err(AccountError::UnsupportedHarness(harness.to_owned())),
         }
     }
+}
 
-    fn ceiling(self) -> f64 {
-        match self {
-            Self::Codex => CODEX_CEILING,
-            Self::Claude(_) => CLAUDE_CEILING,
-        }
+#[derive(Clone, Copy, Default)]
+pub(super) struct Reserve {
+    pub(super) five_hour: f64,
+    pub(super) weekly: Option<f64>,
+}
+
+impl Reserve {
+    pub(super) fn weekly_ceiling(self, account: Account<'_>) -> Ceiling {
+        Ceiling::from_reserve(self.weekly.unwrap_or(match account {
+            Account::Codex => 5.0,
+            Account::Claude(_) => 10.0,
+        }))
+    }
+}
+
+pub(super) struct Ceiling(f64);
+
+impl Ceiling {
+    fn from_reserve(reserve: f64) -> Self {
+        Self(100.0 - reserve)
+    }
+
+    fn reached(&self, used: f64) -> bool {
+        // Subtraction can put a decimal boundary just above the reading
+        // (100 - 66.6 versus 33.4). Hold on the safe side of that gap.
+        self.0 <= 0.0 || used >= self.0 - 1e-9
+    }
+}
+
+impl fmt::Display for Ceiling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let percent = format!("{:.9}", self.0);
+        f.write_str(percent.trim_end_matches('0').trim_end_matches('.'))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Window {
+    FiveHour,
+    Weekly,
+}
+
+impl fmt::Display for Window {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::FiveHour => "5-hour",
+            Self::Weekly => "weekly",
+        })
     }
 }
 
@@ -153,13 +195,13 @@ pub(super) struct Override {
 }
 
 impl Override {
-    pub(super) fn standing(&self, account: Account<'_>, now: OffsetDateTime) -> Standing<'_> {
+    pub(super) fn standing(&self, ceiling: &Ceiling, now: OffsetDateTime) -> Standing<'_> {
         if self.until.reached(now) {
             Standing::Ended(self)
-        } else if self.used < account.ceiling() {
-            Standing::BelowCeiling(self)
-        } else {
+        } else if ceiling.reached(self.used) {
             Standing::AtCeiling(self)
+        } else {
+            Standing::BelowCeiling(self)
         }
     }
 }
@@ -243,7 +285,7 @@ impl fmt::Display for Hold<'_> {
 fn check<'a>(
     account: Account<'_>,
     until: &'a ResetTime,
-    reading: &'a Result<Reading, Box<Unread>>,
+    reading: &'a Result<Usage, Box<Unread>>,
     now: OffsetDateTime,
 ) -> Result<(), Hold<'a>> {
     match (account, reading) {
@@ -279,22 +321,22 @@ fn check_codex<'a>(
     Ok(())
 }
 
-/// Only real readings can lift a vendor hold. The weekly ceiling remains independent.
+/// Only real readings can lift a vendor hold. Reserves do not affect it.
 #[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
 pub(super) struct Windows {
-    pub(super) primary: Window,
-    pub(super) weekly: Window,
+    pub(super) primary: VendorWindow,
+    pub(super) weekly: VendorWindow,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
-pub(super) enum Window {
+pub(super) enum VendorWindow {
     #[default]
     Unknown,
     BelowLimit,
     Full(Option<SystemTime>),
 }
 
-impl Window {
+impl VendorWindow {
     pub(super) fn with_full(self, reading: Self) -> Self {
         match (self, reading) {
             (Self::Full(old), Self::Full(new)) => Self::Full(old.max(new)),
@@ -310,11 +352,11 @@ impl Window {
         }
     }
 
-    fn read(used: Option<f64>, reset: &Result<ResetTime, NoReset>) -> Self {
-        match used {
+    fn read(usage: Option<&Usage>) -> Self {
+        match usage {
             None => Self::Unknown,
-            Some(n) if n < 100.0 => Self::BelowLimit,
-            Some(_) => Self::Full(match reset {
+            Some(value) if value.used < 100.0 => Self::BelowLimit,
+            Some(value) => Self::Full(match &value.reset {
                 Ok(time) => Some(SystemTime::from(time.instant)),
                 Err(error) => {
                     tracing::debug!(%error, "no reset for full usage window");
@@ -325,47 +367,65 @@ impl Window {
     }
 }
 
-struct Reading {
-    windows: Windows,
+struct Usage {
     used: f64,
     reset: Result<ResetTime, NoReset>,
 }
 
-impl Reading {
-    fn from_json(stdout: &[u8]) -> Result<Self, ReadError> {
-        let value: Value = serde_json::from_slice(stdout).map_err(ReadError::Json)?;
-        let usage = value
-            .as_array()
-            .and_then(|providers| providers.first())
-            .map(|provider| &provider["usage"])
-            .ok_or(ReadError::MissingPercentage(Window::Unknown))?;
-        let weekly = &usage["secondary"];
-        let used = weekly["usedPercent"].as_f64();
-        let reset = |window: &Value| match &window["resetsAt"] {
+impl Usage {
+    fn parse(value: &Value) -> Option<Self> {
+        let used = value["usedPercent"].as_f64()?;
+        let reset = match &value["resetsAt"] {
             Value::Null => Err(NoReset::Missing),
             Value::String(text) => ResetTime::parse(text).map_err(NoReset::Invalid),
             _ => Err(NoReset::NotString),
         };
+        Some(Self { used, reset })
+    }
+
+    fn detail(&self, window: Window) -> String {
+        match &self.reset {
+            Ok(reset) => format!("{}% {window}, reset {reset}", self.used),
+            Err(why) => format!("{}% {window}, {why}", self.used),
+        }
+    }
+}
+
+struct Reading {
+    five_hour: Option<Usage>,
+    weekly: Option<Usage>,
+}
+
+impl Reading {
+    fn from_json(stdout: &[u8], windows: &mut Windows) -> Result<Self, ReadError> {
+        let value: Value = serde_json::from_slice(stdout).map_err(ReadError::Json)?;
+        let usage = &value[0]["usage"];
         let primary = &usage["primary"];
-        let primary = Window::read(primary["usedPercent"].as_f64(), &reset(primary));
-        // The primary still matters if a weekly override permits the start.
-        let used = used.ok_or(ReadError::MissingPercentage(primary))?;
-        let reset = reset(weekly);
-        let windows = Windows {
-            primary,
-            weekly: Window::read(Some(used), &reset),
-        };
-        Ok(Self {
-            used,
-            reset,
-            windows,
-        })
+        let secondary = &usage["secondary"];
+        let short = Usage::parse(primary);
+        let week = Usage::parse(secondary);
+        // A vendor refusal tracks raw windows even on a partial read or when
+        // the primary has no duration. Validate the whole gauge separately.
+        windows.primary = VendorWindow::read(short.as_ref());
+        windows.weekly = VendorWindow::read(week.as_ref());
+
+        let five_hour = (primary["windowMinutes"].as_f64() == Some(300.0))
+            .then_some(short.ok_or(ReadError::MissingPercentage(Window::FiveHour)))
+            .transpose()?;
+        let weekly = (!secondary.is_null())
+            .then_some(week.ok_or(ReadError::MissingPercentage(Window::Weekly)))
+            .transpose()?;
+        if five_hour.is_none() && weekly.is_none() {
+            return Err(ReadError::NoWindows);
+        }
+        Ok(Self { five_hour, weekly })
     }
 }
 
 enum ReadError {
     Exit(ExitStatus),
     Json(serde_json::Error),
+    NoWindows,
     MissingPercentage(Window),
 }
 
@@ -374,7 +434,16 @@ impl fmt::Display for ReadError {
         match self {
             Self::Exit(status) => write!(f, "codexbar exited with {status}"),
             Self::Json(error) => write!(f, "invalid codexbar JSON: {error}"),
-            Self::MissingPercentage(_) => f.write_str("no number at usage.secondary.usedPercent"),
+            Self::NoWindows => {
+                f.write_str("no number at usage.secondary.usedPercent and no 5-hour window")
+            }
+            Self::MissingPercentage(window) => {
+                let key = match window {
+                    Window::FiveHour => "primary",
+                    Window::Weekly => "secondary",
+                };
+                write!(f, "no number at usage.{key}.usedPercent")
+            }
         }
     }
 }
@@ -382,18 +451,6 @@ impl fmt::Display for ReadError {
 enum Failure {
     Run(spawn::Failure),
     Answer { why: ReadError, stderr: Vec<u8> },
-}
-
-impl Failure {
-    fn primary(&self) -> Window {
-        match self {
-            Self::Answer {
-                why: ReadError::MissingPercentage(primary),
-                ..
-            } => *primary,
-            _ => Window::Unknown,
-        }
-    }
 }
 
 impl fmt::Display for Failure {
@@ -433,7 +490,7 @@ impl fmt::Display for Failure {
     }
 }
 
-fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
+fn read(profile_dir: Option<&Path>, windows: &mut Windows) -> Result<Reading, Failure> {
     let mut command = Spec::new("codexbar");
     let args: &[_] = match profile_dir {
         None => {
@@ -453,7 +510,7 @@ fn read(profile_dir: Option<&Path>) -> Result<Reading, Failure> {
         )
         .map_err(Failure::Run)?;
     let reading = match out.status.success() {
-        true => Reading::from_json(&out.stdout),
+        true => Reading::from_json(&out.stdout, windows),
         false => Err(ReadError::Exit(out.status)),
     };
     reading.map_err(|why| Failure::Answer {
@@ -467,6 +524,19 @@ struct Unread {
     retry: Failure,
 }
 
+impl Unread {
+    fn window(&self) -> Window {
+        match &self.retry {
+            Failure::Answer {
+                why: ReadError::MissingPercentage(window),
+                ..
+            } => *window,
+            // An unclassified outage uses the weekly override as before.
+            _ => Window::Weekly,
+        }
+    }
+}
+
 impl fmt::Display for Unread {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}. On retry: {}", self.first, self.retry)
@@ -474,8 +544,9 @@ impl fmt::Display for Unread {
 }
 
 pub(super) struct Gate<'o> {
-    pub(super) windows: Windows,
     state: State,
+    weekly_ceiling: Ceiling,
+    five_hour_ceiling: Ceiling,
     // Consulted only while the gauge is unread.
     gauge_override: Option<&'o Override>,
     command: &'static str,
@@ -491,64 +562,82 @@ pub(super) enum Permission<'a, 'o> {
 
 enum State {
     BelowCeiling,
-    AtCeiling {
-        reading: Result<Reading, Box<Unread>>,
+    Weekly {
+        reading: Result<Usage, Box<Unread>>,
         announced: bool,
     },
-    Held {
-        detail: String,
-        read: bool,
-    },
+    Held(Held),
+}
+
+pub(super) struct Held {
+    pub(super) window: Window,
+    pub(super) detail: String,
+    read: bool,
+}
+
+impl fmt::Display for Held {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} gauge: {}", self.window, self.detail)
+    }
 }
 
 impl<'o> Gate<'o> {
     pub(super) async fn read(
         account: Account<'_>,
         profile_dir: Option<&Path>,
+        reserve: Reserve,
         gauge_override: Option<&'o Override>,
         notices: &mut Notices,
         interrupted: impl Future<Output = bool>,
-    ) -> Option<Self> {
-        let first = read(profile_dir);
+    ) -> Option<(Self, Windows)> {
+        let mut windows = Windows::default();
+        let first = read(profile_dir, &mut windows);
         if let Err(error) = &first
             && interrupted.await
         {
-            tracing::debug!(%account, %error, "weekly gauge retry interrupted");
+            tracing::debug!(%account, %error, "gauge retry interrupted");
             return None;
         }
-        let reading = Self::retry(account, profile_dir, first);
-        let gate = Self::new("cm run", account, reading, gauge_override);
+        let reading = Self::retry(account, profile_dir, first, &mut windows);
+        let gate = Self::new("cm run", account, reading, reserve, gauge_override);
         notices.gauge(
             account,
-            gate.unread()
-                .map(|error| (error, gate.standing(account, OffsetDateTime::now_utc()))),
+            gate.unread().map(|error| {
+                (
+                    error.window(),
+                    error,
+                    gate.standing(OffsetDateTime::now_utc()),
+                )
+            }),
         );
-        Some(gate)
+        Some((gate, windows))
     }
 
     pub(super) fn manual(
         account: Account<'_>,
         profile_dir: Option<&Path>,
+        reserve: Reserve,
         gauge_override: Option<&'o Override>,
     ) -> Self {
-        let reading = Self::retry(account, profile_dir, read(profile_dir));
-        Self::new("cm work", account, reading, gauge_override)
+        let mut windows = Windows::default();
+        let first = read(profile_dir, &mut windows);
+        let reading = Self::retry(account, profile_dir, first, &mut windows);
+        Self::new("cm work", account, reading, reserve, gauge_override)
     }
 
     fn retry(
         account: Account<'_>,
         profile_dir: Option<&Path>,
         first: Result<Reading, Failure>,
+        windows: &mut Windows,
     ) -> Result<Reading, Box<Unread>> {
         first.or_else(|first| {
-            tracing::debug!(%account, error = %first, "retrying weekly gauge");
-            match read(profile_dir) {
-                Ok(mut retry) => {
-                    retry.windows.primary = retry.windows.primary.after_retry(first.primary());
-                    Ok(retry)
-                }
-                Err(retry) => Err(Box::new(Unread { first, retry })),
-            }
+            tracing::debug!(%account, error = %first, "retrying gauge");
+            let previous = std::mem::take(windows);
+            let retry = read(profile_dir, windows);
+            windows.primary = windows.primary.after_retry(previous.primary);
+            windows.weekly = windows.weekly.after_retry(previous.weekly);
+            retry.map_err(|retry| Box::new(Unread { first, retry }))
         })
     }
 
@@ -556,43 +645,62 @@ impl<'o> Gate<'o> {
         command: &'static str,
         account: Account<'_>,
         reading: Result<Reading, Box<Unread>>,
+        reserve: Reserve,
         gauge_override: Option<&'o Override>,
     ) -> Self {
+        let weekly_ceiling = reserve.weekly_ceiling(account);
+        let five_hour_ceiling = Ceiling::from_reserve(reserve.five_hour);
+        let weekly = reading.as_ref().ok().and_then(|r| r.weekly.as_ref());
+        let five_hour = reading.as_ref().ok().and_then(|r| r.five_hour.as_ref());
         tracing::debug!(
             account = %account,
-            ceiling = account.ceiling(),
-            used_percent = reading.as_ref().ok().map(|value| value.used),
-            reset = reading.as_ref().ok().and_then(|value| value.reset.as_ref().ok()).map(tracing::field::display),
+            ceiling = %weekly_ceiling,
+            used_percent = weekly.map(|value| value.used),
+            reset = weekly.and_then(|value| value.reset.as_ref().ok()).map(tracing::field::display),
+            %five_hour_ceiling,
+            five_hour_used = five_hour.map(|value| value.used),
+            five_hour_reset = five_hour.and_then(|value| value.reset.as_ref().ok()).map(tracing::field::display),
             unread = reading.is_err(),
-            "weekly gauge read"
+            "weekly gauge read and 5-hour gauge checked"
         );
+        // A weekly exception can never authorize a spent 5-hour window.
+        let state = match reading {
+            Ok(Reading {
+                five_hour: Some(usage),
+                ..
+            }) if five_hour_ceiling.reached(usage.used) => State::Held(Held {
+                window: Window::FiveHour,
+                detail: format!(
+                    "{}, ceiling {five_hour_ceiling}%",
+                    usage.detail(Window::FiveHour)
+                ),
+                read: true,
+            }),
+            Ok(Reading {
+                weekly: Some(usage),
+                ..
+            }) if weekly_ceiling.reached(usage.used) => State::Weekly {
+                reading: Ok(usage),
+                announced: false,
+            },
+            Ok(_) => State::BelowCeiling,
+            Err(error) => State::Weekly {
+                reading: Err(error),
+                announced: false,
+            },
+        };
         Self {
             command,
             gauge_override,
-            windows: match &reading {
-                Ok(reading) => reading.windows,
-                Err(unread) => Windows {
-                    primary: unread.retry.primary().after_retry(unread.first.primary()),
-                    weekly: Window::Unknown,
-                },
-            },
-            state: if reading
-                .as_ref()
-                .is_ok_and(|reading| reading.used < account.ceiling())
-            {
-                State::BelowCeiling
-            } else {
-                State::AtCeiling {
-                    reading,
-                    announced: false,
-                }
-            },
+            weekly_ceiling,
+            five_hour_ceiling,
+            state,
         }
     }
 
     fn unread(&self) -> Option<&Unread> {
         match &self.state {
-            State::AtCeiling {
+            State::Weekly {
                 reading: Err(error),
                 ..
             } => Some(error),
@@ -600,21 +708,23 @@ impl<'o> Gate<'o> {
         }
     }
 
-    fn standing(&self, account: Account<'_>, now: OffsetDateTime) -> Standing<'o> {
-        self.gauge_override
-            .map_or(Standing::Absent, |owner| owner.standing(account, now))
+    fn standing(&self, now: OffsetDateTime) -> Standing<'o> {
+        self.gauge_override.map_or(Standing::Absent, |owner| {
+            owner.standing(&self.weekly_ceiling, now)
+        })
     }
 
-    pub(super) fn ceiling_hold(&self) -> Option<&str> {
-        match &self.state {
-            State::Held { detail, read: true } => Some(detail),
-            _ => None,
-        }
+    pub(super) fn unread_window(&self) -> Window {
+        self.unread().map_or(Window::Weekly, Unread::window)
     }
 
-    pub(super) fn hold(&self) -> Option<&str> {
+    pub(super) fn ceiling_hold(&self) -> Option<&Held> {
+        self.hold().filter(|held| held.read)
+    }
+
+    pub(super) fn hold(&self) -> Option<&Held> {
         match &self.state {
-            State::Held { detail, .. } => Some(detail),
+            State::Held(held) => Some(held),
             _ => None,
         }
     }
@@ -627,24 +737,28 @@ impl<'o> Gate<'o> {
     ) -> Permission<'a, 'o> {
         let reading = match &self.state {
             State::BelowCeiling => return Permission::Start,
-            State::AtCeiling { reading, .. } => reading,
-            State::Held { .. } => return Permission::Hold,
+            State::Weekly { reading, .. } => reading,
+            State::Held(_) => return Permission::Hold,
         };
+        let window = self.unread_window();
         let usage = match reading {
-            Ok(value) => match &value.reset {
-                Ok(reset) => format!("{}% weekly, reset {reset}", value.used),
-                Err(why) => format!("{}% weekly, {why}", value.used),
-            },
+            Ok(value) => value.detail(Window::Weekly),
             Err(error) => {
-                let refused = match self.standing(account, now) {
+                let refused = match self.standing(now) {
                     Standing::BelowCeiling(owner) => return Permission::Override(owner),
                     Standing::Absent => String::new(),
+                    Standing::AtCeiling(owner) if window == Window::FiveHour => {
+                        format!(
+                            ", gauge_override {owner} at or above weekly ceiling {}%",
+                            self.weekly_ceiling
+                        )
+                    }
                     Standing::AtCeiling(owner) => format!(", gauge_override {owner}"),
                     Standing::Ended(owner) => {
                         format!(", gauge_override ended at {}", owner.until)
                     }
                 };
-                format!("weekly gauge unread: {error}{refused}")
+                format!("{window} gauge unread: {error}{refused}")
             }
         };
         let refusal = match until {
@@ -654,16 +768,20 @@ impl<'o> Gate<'o> {
             },
             None => String::new(),
         };
-        let ceiling = account.ceiling();
-        self.state = State::Held {
+        let ceiling = match window {
+            Window::FiveHour => &self.five_hour_ceiling,
+            Window::Weekly => &self.weekly_ceiling,
+        };
+        self.state = State::Held(Held {
+            window,
             detail: format!("{usage}, ceiling {ceiling}%{refusal}"),
             read: reading.is_ok(),
-        };
+        });
         Permission::Hold
     }
 
     pub(super) fn announce(&mut self, account: Account<'_>, until: &ResetTime) {
-        if let State::AtCeiling { announced, .. } = &mut self.state
+        if let State::Weekly { announced, .. } = &mut self.state
             && !std::mem::replace(announced, true)
         {
             let command = self.command;
@@ -679,6 +797,130 @@ impl<'o> Gate<'o> {
 mod tests {
     use super::*;
 
+    use serde_json::json;
+
+    fn parse(usage: Value) -> Result<Reading, ReadError> {
+        Reading::from_json(
+            json!([{"usage": usage}]).to_string().as_bytes(),
+            &mut Windows::default(),
+        )
+    }
+
+    #[test]
+    fn reads_either_window_or_both_and_rejects_partial_readings() {
+        let short = json!({"windowMinutes": 300, "usedPercent": 24});
+        let week = json!({"usedPercent": 31});
+        for (usage, five, weekly) in [
+            (
+                json!({"primary": short, "secondary": week}),
+                Some(24.),
+                Some(31.),
+            ),
+            (json!({"primary": null, "secondary": week}), None, Some(31.)),
+            (json!({"secondary": week}), None, Some(31.)),
+            (
+                json!({"primary": {"usedPercent": 100}, "secondary": week}),
+                None,
+                Some(31.),
+            ),
+            (
+                json!({"primary": {"windowMinutes": 60}, "secondary": week}),
+                None,
+                Some(31.),
+            ),
+            (
+                json!({"primary": short, "secondary": null}),
+                Some(24.),
+                None,
+            ),
+            (json!({"primary": short}), Some(24.), None),
+        ] {
+            let reading = parse(usage).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(reading.five_hour.map(|w| w.used), five);
+            assert_eq!(reading.weekly.map(|w| w.used), weekly);
+        }
+        assert!(matches!(parse(json!({})), Err(ReadError::NoWindows)));
+        assert!(matches!(
+            parse(
+                json!({"primary": {"windowMinutes": 300, "usedPercent": null}, "secondary": week})
+            ),
+            Err(ReadError::MissingPercentage(Window::FiveHour))
+        ));
+        assert!(matches!(
+            parse(json!({"primary": short, "secondary": {"usedPercent": "31"}})),
+            Err(ReadError::MissingPercentage(Window::Weekly))
+        ));
+    }
+
+    #[test]
+    fn decimal_ceilings_hold_at_equality_without_rounding_nearby_readings() {
+        for (reserve, boundary, display) in [
+            (66.6, 33.4_f64, "33.4"),
+            (99.99, 0.01, "0.01"),
+            (99.99999999999999, 0.00000000000001, "0"),
+            (0.0001, 99.9999, "99.9999"),
+            (12.907, 87.093, "87.093"),
+            (0.0, 100.0, "100"),
+        ] {
+            let ceiling = Ceiling::from_reserve(reserve);
+            assert_eq!(ceiling.to_string(), display);
+            for (used, held) in [
+                (boundary - 1e-6, false),
+                (boundary - 5e-10, true),
+                (boundary, true),
+                (boundary.next_up(), true),
+            ] {
+                let reading = parse(json!({"secondary":{"usedPercent":used}}))
+                    .unwrap_or_else(|error| panic!("{error}"));
+                let reported = reading.weekly.unwrap().used;
+                assert_eq!(reported, used);
+                assert_eq!(ceiling.reached(reported), held, "{reserve} at {used}");
+            }
+        }
+    }
+
+    #[test]
+    fn five_hour_ceiling_applies_before_weekly_push_through() {
+        let account = Account::Claude("example");
+        let until = ResetTime::parse("2040-04-01T12:00:00Z").unwrap();
+        let now = until.instant - time::Duration::hours(1);
+        for (used, five_hour, held) in [
+            (99.9, 0., false),
+            (100., 0., true),
+            (101., 0., true),
+            (89.9, 10., false),
+            (90., 10., true),
+            (0., 100., true),
+            (-0.1, 100., true),
+        ] {
+            for weekly in [31, 95] {
+                let reading = parse(json!({
+                    "primary": {"windowMinutes": 300, "usedPercent": used},
+                    "secondary": {"usedPercent": weekly}
+                }))
+                .unwrap_or_else(|e| panic!("{e}"));
+                let reserve = Reserve {
+                    five_hour,
+                    weekly: None,
+                };
+                let mut gate = Gate::new("cm run", account, Ok(reading), reserve, None);
+                let permission = gate.permission(account, Some(&until), now);
+                if held {
+                    assert!(matches!(permission, Permission::Hold));
+                    let detail = &gate.ceiling_hold().unwrap().detail;
+                    assert!(
+                        detail.contains("5-hour, codexbar gave no resetsAt"),
+                        "{detail}"
+                    );
+                } else if weekly == 95 {
+                    assert!(matches!(permission, Permission::PushThrough(_)));
+                } else {
+                    assert!(matches!(permission, Permission::Start));
+                }
+            }
+        }
+    }
+
     #[test]
     fn claude_push_through_ends_exactly_at_until_without_a_reset() {
         let account = Account::Claude("example");
@@ -693,17 +935,19 @@ mod tests {
             let until = ResetTime::parse(text).unwrap();
             for now in [boundary - tick, boundary, boundary + tick] {
                 let reading = Reading {
-                    windows: Windows::default(),
-                    used: 99.0,
-                    reset: Err(NoReset::Missing),
+                    five_hour: None,
+                    weekly: Some(Usage {
+                        used: 99.0,
+                        reset: Err(NoReset::Missing),
+                    }),
                 };
-                let mut gate = Gate::new("cm run", account, Ok(reading), None);
+                let mut gate = Gate::new("cm run", account, Ok(reading), Reserve::default(), None);
                 let permission = gate.permission(account, Some(&until), now);
                 if now < boundary {
                     assert!(matches!(permission, Permission::PushThrough(_)), "{text}");
                 } else {
                     assert!(matches!(permission, Permission::Hold), "{text}");
-                    assert!(gate.hold().unwrap().contains("entry lapsed"));
+                    assert!(gate.hold().unwrap().detail.contains("entry lapsed"));
                 }
             }
         }
@@ -712,14 +956,11 @@ mod tests {
     #[test]
     fn an_override_stands_in_below_the_ceiling_and_before_until_only() {
         let unread = || Failure::Answer {
-            why: ReadError::MissingPercentage(Window::Unknown),
+            why: ReadError::MissingPercentage(Window::Weekly),
             stderr: Vec::new(),
         };
         let tick = time::Duration::nanoseconds(1);
-        for (account, ceiling) in [
-            (Account::Codex, CODEX_CEILING),
-            (Account::Claude("example"), CLAUDE_CEILING),
-        ] {
+        for (account, ceiling) in [(Account::Codex, 95.0), (Account::Claude("example"), 90.0)] {
             for (used, ticks, starts) in [
                 (0.0, -1, true),
                 (ceiling - 0.01, -1, true),
@@ -738,13 +979,14 @@ mod tests {
                     first: unread(),
                     retry: unread(),
                 }));
-                let mut gate = Gate::new("cm run", account, reading, Some(&owner));
+                let mut gate =
+                    Gate::new("cm run", account, reading, Reserve::default(), Some(&owner));
                 let permission = gate.permission(account, Some(&pushed), now);
                 if starts {
                     assert!(matches!(permission, Permission::Override(_)), "{used}");
                 } else {
                     assert!(matches!(permission, Permission::Hold), "{used} {ticks}");
-                    let hold = gate.hold().unwrap();
+                    let hold = &gate.hold().unwrap().detail;
                     assert!(hold.contains("gauge_override"), "{hold}");
                     assert!(hold.contains("push_through"), "{hold}");
                 }

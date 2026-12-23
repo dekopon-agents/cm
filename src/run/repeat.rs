@@ -23,7 +23,7 @@ use time::OffsetDateTime;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::Instrument;
 
-use super::gauge::{Account, Gate, Override, Permission, ResetTime};
+use super::gauge::{Account, Gate, Override, Permission, Reserve, ResetTime};
 use super::history::{self, Budget, Targets};
 use super::release::{self, PrepareError};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
@@ -217,7 +217,10 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             cm: &cm,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
-        notices.publish(&status, config.as_ref().ok().map(|c| &c.gauge_override))?;
+        notices.publish(&status, |name| {
+            let accounts = &config.as_ref().ok()?.accounts;
+            Some((accounts.gauge_override.get(name)?, accounts.reserve(name)))
+        })?;
         if matches!(scope, Scope::Finished) {
             break;
         }
@@ -314,8 +317,7 @@ struct Config {
     runner: Settings,
     directs: Directs,
     repositories: Option<BTreeMap<String, String>>,
-    push_through: BTreeMap<String, ResetTime>,
-    gauge_override: BTreeMap<String, Override>,
+    accounts: AccountEntries,
 }
 
 impl Config {
@@ -358,8 +360,7 @@ impl Config {
             directs,
             runner,
             repositories,
-            push_through: accounts.push_through,
-            gauge_override: accounts.gauge_override,
+            accounts,
         })
     }
 }
@@ -771,10 +772,12 @@ impl Pass<'_> {
                     return in_flight;
                 }
                 let profile_dir = model.profile.as_ref().map(|profile| profile.path.as_path());
-                let Some(gate) = Gate::read(
+                let key = account.to_string();
+                let Some((gate, windows)) = Gate::read(
                     account,
                     profile_dir,
-                    config.gauge_override.get(&account.to_string()),
+                    config.accounts.reserve(&key),
+                    config.accounts.gauge_override.get(&key),
                     self.notices,
                     self.interrupt.wait(Duration::ZERO),
                 )
@@ -782,7 +785,7 @@ impl Pass<'_> {
                 else {
                     return in_flight;
                 };
-                self.refusals.observe(account, gate.windows);
+                self.refusals.observe(account, windows);
                 entry.insert(gate);
             }
         }
@@ -802,7 +805,7 @@ impl Pass<'_> {
                     Some((
                         account,
                         gauge,
-                        config.push_through.get(&account.to_string()),
+                        config.accounts.push_through.get(&account.to_string()),
                     ))
                 }
             };
@@ -936,21 +939,18 @@ impl Pass<'_> {
                     && !plan.cards.is_empty()
                     && let Some(detail) = gauge.ceiling_hold()
                 {
-                    self.block_named(
-                        plan.row,
-                        format!("held by {account} weekly gauge: {detail}"),
-                    );
+                    self.block_named(plan.row, format!("held by {account} {detail}"));
                 }
                 waiting.push((lane, account));
             }
         }
-        // A later lane may be the first to encounter an account's weekly hold.
+        // A later lane may be the first to encounter an account's gauge hold.
         for (lane, account) in waiting {
             if self.refusals.held(&account.to_string()) {
                 self.account_holds.insert(lane.to_owned());
             } else if let Some(detail) = gauges.get(&account).and_then(Gate::hold) {
                 self.account_holds.insert(lane.to_owned());
-                self.notices.weekly(lane, account, detail);
+                self.notices.gauge_hold(lane, account, detail);
             }
         }
         in_flight
@@ -972,6 +972,8 @@ struct Settings {
     push_through: Vec<toml::Value>,
     #[serde(default)]
     gauge_override: Vec<toml::Value>,
+    #[serde(default)]
+    reserve: BTreeMap<String, toml::Value>,
     adjudicate: Option<adjudicate::Table>,
     repositories: Option<BTreeMap<String, toml::Value>>,
     release: Option<release::Settings>,
@@ -1183,7 +1185,8 @@ impl Settings {
     }
 
     fn account_entries(&self, table: &crate::lanes::Lanes) -> Result<AccountEntries, Error> {
-        if self.push_through.is_empty() && self.gauge_override.is_empty() {
+        if self.push_through.is_empty() && self.gauge_override.is_empty() && self.reserve.is_empty()
+        {
             return Ok(AccountEntries::default());
         }
         let mut accounts = BTreeSet::new();
@@ -1270,25 +1273,60 @@ impl Settings {
                 })
             },
         );
+        let mut problems = Vec::new();
+        let mut reserves = BTreeMap::new();
+        for (name, value) in &self.reserve {
+            let label = format!("reserve {name:?}");
+            if let Err(reason) = check_account(name) {
+                problems.push(format!("{label}: {reason}"));
+            }
+            let Some(fields) = value.as_table() else {
+                problems.push(format!(
+                    "{label}: expected a table with five_hour or weekly"
+                ));
+                continue;
+            };
+            let mut reserve = Reserve::default();
+            for (key, value) in fields {
+                match (key.as_str(), percentage(value)) {
+                    ("five_hour", Some(percent)) => reserve.five_hour = percent,
+                    ("weekly", Some(percent)) => reserve.weekly = Some(percent),
+                    ("five_hour" | "weekly", None) => problems.push(format!(
+                        "{label}: {key} {value} must be a number from 0 to 100"
+                    )),
+                    _ => problems.push(format!("{label}: unknown key {key:?}")),
+                }
+            }
+            reserves.insert(name.clone(), reserve);
+        }
         match (push_through, gauge_override) {
-            (Ok(push_through), Ok(gauge_override)) => Ok(AccountEntries {
+            (Ok(push_through), Ok(gauge_override)) if problems.is_empty() => Ok(AccountEntries {
                 push_through,
                 gauge_override,
+                reserves,
             }),
             (push_through, gauge_override) => Err([push_through.err(), gauge_override.err()]
                 .into_iter()
                 .flatten()
                 .flatten()
+                .chain(problems)
                 .collect()),
         }
     }
 }
 
-/// What the settings file says of each account's weekly gauge.
+/// What the settings file says of each account's gauge.
 #[derive(Default)]
 struct AccountEntries {
     push_through: BTreeMap<String, ResetTime>,
     gauge_override: BTreeMap<String, Override>,
+    reserves: BTreeMap<String, Reserve>,
+}
+
+impl AccountEntries {
+    fn reserve(&self, name: &str) -> Reserve {
+        self.reserves.get(name).copied().unwrap_or_default()
+    }
 }
 
 fn percentage(value: &toml::Value) -> Option<f64> {
@@ -1513,6 +1551,10 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
         problems.push("run.adjudicate_tries must be positive".to_owned());
     }
     if !problems.is_empty() {
+        // Callers cannot validate their account entries after this refusal.
+        if let Err(entries) = settings.named_account_entries() {
+            problems.extend(entries);
+        }
         return Err(Error::Input(format!(
             "{}: {}",
             path.display(),
@@ -1657,41 +1699,144 @@ fn account_overrides(settings: Option<&Path>) -> Result<AccountEntries, Error> {
 
 impl Settings {
     // Without the loop's full lane table, validate the names directly.
-    fn overrides(&self, path: &Path) -> Result<AccountEntries, Error> {
+    fn named_account_entries(&self) -> Result<AccountEntries, Vec<String>> {
         self.read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
-            .map_err(|problems| {
-                Error::Input(format!("{}: {}", path.display(), problems.join(". ")))
-            })
+    }
+
+    fn overrides(&self, path: &Path) -> Result<AccountEntries, Error> {
+        self.named_account_entries().map_err(|problems| {
+            Error::Input(format!("{}: {}", path.display(), problems.join(". ")))
+        })
     }
 }
 
 /// A standalone check has no lane table. Only the requested profile needs to exist locally.
 pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<(), Error> {
     let account = Account::parse(name).map_err(|error| Error::Input(error.to_string()))?;
-    let mut entries = account_overrides(settings)?;
-    let until = entries.push_through.remove(name);
-    let gauge_override = entries.gauge_override.remove(name);
+    let entries = account_overrides(settings)?;
     let profile = profile::<&str>(account)?;
-    let mut gate = Gate::manual(
+    let reason = permission(
+        name,
         account,
         profile.as_ref().map(|p| p.path.as_path()),
-        gauge_override.as_ref(),
-    );
+        entries.reserve(name),
+        entries,
+    )?;
+    ctx.show(
+        &serde_json::json!({"account": name, "may_start": true, "reason": reason}),
+        || format!("{account} may start ({reason})"),
+    )
+}
+
+fn permission(
+    name: &str,
+    account: Account<'_>,
+    dir: Option<&Path>,
+    reserve: Reserve,
+    mut entries: AccountEntries,
+) -> Result<String, Error> {
+    let until = entries.push_through.remove(name);
+    let gauge_override = entries.gauge_override.remove(name);
+    let mut gate = Gate::manual(account, dir, reserve, gauge_override.as_ref());
     let reason = match gate.permission(account, until.as_ref(), OffsetDateTime::now_utc()) {
-        Permission::Start => "below weekly ceiling".to_owned(),
+        Permission::Start => "below all applicable ceilings".to_owned(),
         Permission::Override(owner) => format!("gauge override {owner}"),
         Permission::PushThrough(until) => format!("push_through until {until}"),
         Permission::Hold => {
             return Err(Error::UsageHeld {
                 account: name.to_owned(),
-                detail: gate.hold().unwrap_or("weekly gauge held").to_owned(),
+                detail: gate
+                    .hold()
+                    .map_or_else(|| "gauge held".to_owned(), |held| held.detail.clone()),
             });
         }
     };
-    ctx.show(
-        &serde_json::json!({"account": name, "may_start": true, "reason": reason}),
-        || format!("{account} may start ({reason})"),
-    )
+    Ok(reason)
+}
+
+pub(crate) struct ReviewPlan {
+    pub(crate) kit: Kit,
+    pub(crate) command: Vec<String>,
+    pub(crate) account: String,
+    pub(crate) profile: Option<PathBuf>,
+    pub(crate) origin: String,
+}
+
+fn model_row<'a>(
+    table: &'a crate::lanes::Lanes,
+    lane: &str,
+) -> Option<&'a types::LaneRowModelLane> {
+    match table.row(lane)? {
+        types::LaneRow::ModelLane(row) => Some(row),
+        _ => None,
+    }
+}
+
+/// Resolve the same model and usage authorization as the runner, without needing
+/// worker directories or treating an unrelated fallback origin as the requested repo.
+pub(crate) fn review_plan(
+    lane: &Id,
+    repo: &str,
+    lanes: &Path,
+    settings: &Path,
+    use_reserves: bool,
+) -> Result<ReviewPlan, Error> {
+    let table = read_lanes(lanes)?;
+    let row =
+        model_row(&table, lane.as_str()).ok_or_else(|| Error::UnknownWorkerLane(lane.clone()))?;
+    let runner = read_settings(settings)?;
+    let kit = &row.kit;
+    let command = runner.command(&kit.harness, &kit.model, &kit.effort);
+    let profile_name = runner
+        .lane(lane.as_str())
+        .and_then(|s| s.profile.as_deref());
+    let account = Account::for_harness(&kit.harness, profile_name)
+        .map_err(|e| e.to_string())
+        .and_then(|account| {
+            profile::<&str>(account)
+                .map(|p| (account, p.map(|p| p.path)))
+                .map_err(|e| e.to_string())
+        });
+    let entries = runner.overrides(settings);
+    let origins = runner.repository_origins();
+    match (command, account, entries, origins) {
+        (Some(command), Ok((account, profile)), Ok(entries), Ok(origins)) => {
+            let origin = origins
+                .and_then(|mut map| map.remove(&repo.to_ascii_lowercase()))
+                .unwrap_or_else(|| format!("https://github.com/{repo}.git"));
+            let name = account.to_string();
+            let reserve = if use_reserves {
+                entries.reserve(&name)
+            } else {
+                Reserve::default()
+            };
+            let reason = permission(&name, account, profile.as_deref(), reserve, entries)?;
+            eprintln!("cm review: {account} may start ({reason})");
+            Ok(ReviewPlan {
+                kit: runner.kit(&kit.harness, &kit.model, &kit.effort),
+                command,
+                account: name,
+                profile,
+                origin,
+            })
+        }
+        (command, account, entries, origins) => {
+            let mut problems = Vec::new();
+            if command.is_none() {
+                problems.push(format!(
+                    "harness {} has no command in settings",
+                    kit.harness
+                ));
+            }
+            problems.extend(account.err());
+            problems.extend(entries.err().map(|e| e.to_string()));
+            problems.extend(origins.err().map(|e| e.to_string()));
+            Err(Error::WorkerSettings {
+                lane: lane.clone(),
+                problems,
+            })
+        }
+    }
 }
 
 pub(crate) struct WorkerPlan {
@@ -1708,6 +1853,7 @@ enum ManualStart {
     Metered {
         profile: Option<Profile<String>>,
         until: Option<ResetTime>,
+        reserve: Reserve,
         gauge_override: Option<Override>,
     },
 }
@@ -1765,6 +1911,7 @@ impl WorkerPlan {
         };
         let account = account_for(profile.as_ref()).to_string();
         self.start = ManualStart::Metered {
+            reserve: overrides.reserve(&account),
             until: overrides.push_through.remove(&account),
             gauge_override: overrides.gauge_override.remove(&account),
             profile,
@@ -1793,13 +1940,19 @@ impl WorkerPlan {
         let ManualStart::Metered {
             profile,
             until,
+            reserve,
             gauge_override,
         } = &self.start
         else {
             return None;
         };
         let account = account_for(profile.as_ref());
-        let gate = Gate::manual(account, self.profile_dir(), gauge_override.as_ref());
+        let gate = Gate::manual(
+            account,
+            self.profile_dir(),
+            *reserve,
+            gauge_override.as_ref(),
+        );
         Some(WorkerGate {
             account,
             until: until.as_ref(),
@@ -1825,12 +1978,16 @@ impl<'a> WorkerGate<'a> {
 
     fn held(&self, lane: &Id) -> Error {
         let account = self.account;
-        if let Some(detail) = self.gate.hold() {
-            eprintln!("cm work: {account} held ({detail}), lane {lane}");
-        }
+        let reason = match self.gate.hold() {
+            Some(held) => {
+                eprintln!("cm work: {account} held ({}), lane {lane}", held.detail);
+                format!("{account} is held by the {} gauge", held.window)
+            }
+            None => format!("{account} is held"),
+        };
         Error::WorkerStartHeld {
             lane: lane.clone(),
-            account: account.to_string(),
+            reason,
         }
     }
 
@@ -1842,7 +1999,8 @@ impl<'a> WorkerGate<'a> {
             Permission::Start => Ok(None),
             Permission::Override(owner) => Ok(Some(Box::new(move || {
                 eprintln!(
-                    "cm work: {account} weekly gauge unread, gauge_override {owner} stands in, lane {lane}"
+                    "cm work: {account} {} gauge unread, gauge_override {owner} stands in, lane {lane}",
+                    self.gate.unread_window()
                 );
             }))),
             Permission::PushThrough(until) => Ok(Some(Box::new(move || {
@@ -1859,6 +2017,7 @@ pub(crate) fn manual(
     launch: &Id,
     table: &crate::lanes::Lanes,
     settings: Option<&Path>,
+    use_reserves: bool,
     checkout: Checkout,
     command: Vec<String>,
 ) -> Result<WorkerPlan, Error> {
@@ -1970,6 +2129,11 @@ pub(crate) fn manual(
                 adopts: head.adopts,
                 start: if configured.is_some() {
                     ManualStart::Metered {
+                        reserve: if use_reserves {
+                            accounts.reserve(&account)
+                        } else {
+                            Reserve::default()
+                        },
                         until: accounts.push_through.remove(&account),
                         gauge_override: accounts.gauge_override.remove(&account),
                         profile,
@@ -2029,10 +2193,7 @@ struct Model<'a> {
 
 impl<'a> Model<'a> {
     fn lane(config: &'a Config, lane: &str) -> Result<Self, Error> {
-        let row = config.table.body.lanes.iter().find_map(|row| match row {
-            types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
-            _ => None,
-        });
+        let row = model_row(&config.table, lane);
         let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
         let kit = &row.kit;
         let repositories = config.repositories.as_ref();

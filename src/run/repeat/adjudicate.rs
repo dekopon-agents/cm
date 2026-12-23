@@ -249,12 +249,6 @@ fn locked(log: &Path) -> Result<bool, Error> {
     }
 }
 
-/// What holds the duty's starts this pass, said once until it changes.
-enum Hold {
-    Ceiling { limit: usize, frees: Option<u64> },
-    Weekly(String),
-}
-
 impl Pass<'_> {
     /// The duty, once a pass. It reads its own settings: none for this epoch, and it does
     /// nothing.
@@ -303,6 +297,7 @@ impl Pass<'_> {
             .collect();
         let listed = call!(with(epoch, "read")?, list_yields, epoch.as_str())?;
         let account = duty.account();
+        let key = account.to_string();
         let mut gate = None;
         let mut hold = None;
         for line in &listed.yields {
@@ -354,21 +349,34 @@ impl Pass<'_> {
                 .filter(|at| now.saturating_sub(*at) < HOUR)
                 .collect();
             if recent.len() >= duty.ceiling {
-                hold = Some(Hold::Ceiling {
-                    limit: duty.ceiling,
-                    frees: recent.iter().min().map(|at| at + HOUR),
+                hold = Some(match duty.ceiling {
+                    0 => "run.ceiling = 0 pauses starts".to_owned(),
+                    limit => {
+                        let frees = recent.iter().min().map(|at| at + HOUR);
+                        format!(
+                            "hourly ceiling {limit} for adjudicator starts, frees by {}",
+                            frees.map_or_else(|| "-".to_owned(), stamp)
+                        )
+                    }
                 });
                 break;
             }
             if gate.is_none() {
                 let profile_dir = duty.profile.as_ref().map(|p| p.path.as_path());
                 let wait = self.interrupt.wait(Duration::ZERO);
-                let gauge_override = config.gauge_override.get(&account.to_string());
-                let read = Gate::read(account, profile_dir, gauge_override, self.notices, wait);
-                let Some(read) = read.await else {
+                let gauge_override = config.accounts.gauge_override.get(&key);
+                let read = Gate::read(
+                    account,
+                    profile_dir,
+                    config.accounts.reserve(&key),
+                    gauge_override,
+                    self.notices,
+                    wait,
+                );
+                let Some((read, windows)) = read.await else {
                     return Ok(());
                 };
-                self.refusals.observe(account, read.windows);
+                self.refusals.observe(account, windows);
                 gate = Some(read);
             }
             // The gauge can take a while: what it held up is read again after it, and the
@@ -384,16 +392,18 @@ impl Pass<'_> {
             let Some(gauge) = gate.as_mut() else {
                 break;
             };
-            if self.refused(Some(&account.to_string())) {
+            if self.refused(Some(&key)) {
                 break;
             }
-            let until = config.push_through.get(&account.to_string());
+            let until = config.accounts.push_through.get(&key);
             match gauge.permission(account, until, OffsetDateTime::now_utc()) {
                 Permission::Start | Permission::Override(_) => {}
                 Permission::PushThrough(until) => gauge.announce(account, until),
                 Permission::Hold => {
-                    hold = gauge.hold().map(|detail| Hold::Weekly(detail.to_owned()));
-                    break;
+                    if let Some(held) = gauge.hold() {
+                        self.notices.adjudication_gauge(account, held);
+                    }
+                    return Ok(());
                 }
             }
             match start((epoch, self.cm), self.key, duty, line, now, self.refusals) {
@@ -421,14 +431,7 @@ impl Pass<'_> {
                 ),
             }
         }
-        self.notices.adjudication(hold.map(|hold| match hold {
-            Hold::Ceiling { limit: 0, .. } => "run.ceiling = 0 pauses starts".to_owned(),
-            Hold::Ceiling { limit, frees } => format!(
-                "hourly ceiling {limit} for adjudicator starts, frees by {}",
-                frees.map_or_else(|| "-".to_owned(), stamp)
-            ),
-            Hold::Weekly(detail) => format!("{account} weekly gauge: {detail}"),
-        }));
+        self.notices.adjudication(hold);
         Ok(())
     }
 }

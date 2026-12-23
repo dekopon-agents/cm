@@ -184,6 +184,19 @@ pub(crate) fn publish(path: Option<&Path>, outcome: &Outcome) {
     }
 }
 
+// A killed writer can leave a private temporary file, never a partial observation.
+pub(crate) fn prepared(
+    root: &Path,
+    record: &impl Serialize,
+) -> Result<tempfile::NamedTempFile, Error> {
+    let mut temp = tempfile::NamedTempFile::new_in(root).map_err(|e| Error::io(root, e))?;
+    let bytes = serde_json::to_vec(record).map_err(|e| Error::Input(e.to_string()))?;
+    temp.write_all(&bytes)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|e| Error::io(root, e))?;
+    Ok(temp)
+}
+
 pub(crate) fn write(path: &Path, record: &impl Serialize) -> Result<(), Error> {
     let bytes =
         serde_json::to_vec(record).map_err(|e| Error::Input(format!("{}: {e}", path.display())))?;
