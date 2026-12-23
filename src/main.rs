@@ -205,9 +205,16 @@ Example settings.toml prices in USD per million tokens
     /// On a work lane, add --follows <card> if this is another try at that card's work, so its
     /// refusals count; or --new-line if it isn't. A child on owner or mac takes neither. A line
     /// refused twice registers nothing, as `card create`.
+    ///
+    /// Without `--at`, cm puts the file on origin's main itself, so commit and push nothing: one
+    /// commit on main's tip holding that file alone, whatever else the checkout changed. The
+    /// checkout may be detached or a second clone, and does not move. The file must be
+    /// `<cards folder>/<epoch>/<id>.md`, in a folder main already holds, and its header must
+    /// give this card's `name`, and `title`, `classes`, `repo` and `relies_on`. Any other file
+    /// is refused before anything is pushed.
     #[command(
         after_help = "For example, the replacement of the failed card topic:\n  cm child --worktree . --launch \"$launch\" --on build --front \
---follows topic --file cards/topic-2.md --at HEAD"
+--follows topic --file cards/rain/topic-2.md"
     )]
     Child(work::ChildArgs),
     /// Per lane: claimable cards, capacity left, starts not yet claimed (run token).

@@ -8,6 +8,22 @@ use common::*;
 use serde_json::json;
 
 #[test]
+fn work_and_claim_no_longer_accept_reap() {
+    for action in ["work", "claim"] {
+        let out = cm_command()
+            .args([action, "--reap", "target"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            text(&out).1.contains("unexpected argument '--reap'"),
+            "{:?}",
+            text(&out)
+        );
+    }
+}
+
+#[test]
 fn version_names_the_build_commit() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let revision = if source.join(".git").exists() {
@@ -731,10 +747,16 @@ impl Publish {
     /// origin's main from a second clone, so each of those pushes finds main moved. The
     /// commit adds `adds` with `upstream` in it, if given.
     fn moving_git(&self, moves: u32, adds: Option<&str>) -> std::path::PathBuf {
-        let side = self.side();
         let add = adds.map_or(String::new(), |name| {
             format!("printf 'upstream\\n' > '{name}' && '{{real}}' add '{name}' &&")
         });
+        self.moving_git_with(moves, &add)
+    }
+
+    /// As `moving_git`, each commit made of what `add` stages: shell that ends in `&&`, with
+    /// `{real}` for Git.
+    fn moving_git_with(&self, moves: u32, add: &str) -> std::path::PathBuf {
+        let side = self.side();
         let real = std::process::Command::new("which")
             .arg("git")
             .output()
@@ -1176,6 +1198,405 @@ fn a_main_that_moves_on_both_pushes_registers_nothing() {
     assert!(rig.created().is_empty());
 }
 
+/// The file of the work card `id` of `demo`.
+fn child_file(id: &str) -> String {
+    format!(
+        "+++\nname = \"cmrn:demo:card/{id}\"\ntitle = \"T\"\nclasses = [\"change\"]\nrepo = \"o/r\"\nrelies_on = []\n+++\n\nWork.\n"
+    )
+}
+
+/// `cm child` under triage's claim, without `--at`.
+impl Publish {
+    /// As `new`, with triage's work token, and `cards/demo/` and `AGENTS.md` on origin's main.
+    fn for_child(api: StandIn) -> Self {
+        let rig = Self::with(api);
+        token(&rig.tokens, "demo", "work", Some("triage"));
+        let first = child_file("card-1");
+        commit(
+            &rig.work,
+            &[("cards/demo/card-1.md", &first), ("AGENTS.md", "rules\n")],
+            "cards",
+        );
+        rig
+    }
+
+    fn new_child() -> Self {
+        Self::for_child(StandIn::start(|req, _| match no_history(req) {
+            Some(answer) => answer,
+            None => (200, created_reply(false)),
+        }))
+    }
+
+    /// `cm child` of `file` onto `lane-a`, with `bin` first on PATH and `more` arguments.
+    fn child(
+        &self,
+        file: &std::path::Path,
+        bin: Option<&std::path::Path>,
+        more: &[&str],
+    ) -> std::process::Output {
+        let mut args = vec!["--epoch", "demo", "child", "--lane", "triage"];
+        args.extend(["--claim", "claim-1", "--on", "lane-a", "--new-line"]);
+        args.extend(["--file", file.to_str().unwrap()]);
+        args.extend(more);
+        match bin {
+            Some(bin) => cm_with_path(&self.api.url, &self.tokens, bin, &args),
+            None => cm(&self.api.url, &self.tokens, &args),
+        }
+    }
+
+    /// `path` in the checkout, holding `text`.
+    fn write(&self, path: &str, text: &str) -> std::path::PathBuf {
+        let file = self.work.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        file
+    }
+
+    /// Nothing was pushed since origin's main was `before`, and nothing registered.
+    fn untouched(&self, before: &str) {
+        assert_eq!(self.origin_main(), before);
+        assert!(self.api.writes().is_empty());
+    }
+}
+
+/// From the clone on main, a detached worktree and a second clone on main, each with other
+/// changes staged, loose and committed.
+#[test]
+fn a_child_file_is_put_alone_on_main_and_registered_there_from_any_checkout() {
+    let rig = Publish::new_child();
+    let detached = rig.dir.path().join("detached");
+    sh(
+        &rig.work,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            detached.to_str().unwrap(),
+        ],
+    );
+    let second = rig.side();
+    for (n, checkout) in [&rig.work, &detached, &second].into_iter().enumerate() {
+        let before = rig.origin_main();
+        let id = format!("new-{n}");
+        let path = format!("cards/demo/{id}.md");
+        let put = |path: &str, text: &str| {
+            std::fs::create_dir_all(checkout.join(path).parent().unwrap()).unwrap();
+            std::fs::write(checkout.join(path), text).unwrap();
+        };
+        put("committed.txt", "committed\n");
+        sh(checkout, &["add", "committed.txt"]);
+        sh(checkout, &["commit", "-q", "-m", "local"]);
+        put("AGENTS.md", "changed\n");
+        put(".claude/settings.json", "{}\n");
+        sh(checkout, &["add", ".claude/settings.json"]);
+        put(&path, &child_file(&id));
+        let state = || {
+            (
+                sh(checkout, &["rev-parse", "HEAD"]),
+                sh(checkout, &["status", "--porcelain"]),
+            )
+        };
+        let stood = state();
+
+        let out = rig.child(&checkout.join(&path), None, &["--front"]);
+
+        assert!(out.status.success(), "{:?}", text(&out));
+        let origin = rig.dir.path().join("origin.git");
+        let pushed = rig.origin_main();
+        let parent = sh(&origin, &["rev-parse", &format!("{pushed}^")]);
+        assert_eq!(parent, before);
+        assert_eq!(
+            sh(
+                &origin,
+                &["diff-tree", "--name-status", "-r", &parent, &pushed]
+            ),
+            format!("A\t{path}")
+        );
+        assert_eq!(state(), stood);
+        let sent = rig.api.writes().pop().unwrap();
+        assert_eq!(
+            sent.path,
+            format!("/v1/epochs/demo/claims/claim-1/children/{id}")
+        );
+        let sent = sent.json();
+        assert_eq!(sent["file"]["commit"], pushed.as_str());
+        assert_eq!(sent["file"]["path"], path.as_str());
+        assert_eq!(sent["file"]["text"], child_file(&id).as_str());
+        assert_eq!(sent["front"], true);
+    }
+    assert_eq!(rig.api.writes().len(), 3);
+}
+
+/// As a triage worker runs it: the claim and its epoch are the worktree's, whose `HEAD` is
+/// detached, and `--file` is in it.
+#[test]
+fn a_child_file_is_published_under_the_claim_its_detached_worktree_holds() {
+    let rig = Publish::new_child();
+    sh(&rig.work, &["checkout", "-q", "--detach"]);
+    let tip = rig.origin_main();
+    let claim = json!({"epoch": "demo", "lane": "triage", "launch": "launch-1", "reap": [],
+        "tip": tip, "direct": false, "card": "card-1~bug~1", "claim": "claim-1",
+        "card_kind": "bug", "generation": 1, "lease_until": null, "target": null,
+        "judges": null, "pins": []});
+    rig.write(".cm/claim.json", &claim.to_string());
+    let child = |path: &str, id: &str| {
+        let file = rig.write(path, &child_file(id));
+        let mut args = vec!["child", "--worktree", rig.work.to_str().unwrap()];
+        args.extend(["--launch", "launch-1", "--on", "lane-a", "--front"]);
+        args.push("--new-line");
+        args.extend(["--file", file.to_str().unwrap()]);
+        cm(&rig.api.url, &rig.tokens, &args)
+    };
+    let out = child("cards/rain/new.md", "new");
+    assert!(
+        text(&out).1.contains("<cards folder>/demo/new.md"),
+        "{:?}",
+        text(&out)
+    );
+    rig.untouched(&tip);
+    let out = child("cards/demo/new.md", "new");
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(sh(&rig.work, &["rev-parse", "HEAD"]), tip);
+    let sent = rig.api.writes();
+    assert_eq!(sent[0].path, "/v1/epochs/demo/claims/claim-1/children/new");
+    assert_eq!(sent[0].json()["file"]["commit"], rig.origin_main().as_str());
+}
+
+#[test]
+fn a_child_file_that_is_not_the_cards_own_pushes_nothing() {
+    let rig = Publish::new_child();
+    let before = rig.origin_main();
+    let whole = child_file("new");
+    let without = |field: &str| {
+        let kept = whole.lines().filter(|l| !l.starts_with(field));
+        kept.map(|l| format!("{l}\n")).collect::<String>()
+    };
+    let elsewhere = "this card's file is <cards folder>/demo/";
+    let no_folder = "origin's main holds no such folder";
+    let rows: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            ".claude/settings.json",
+            "{}\n",
+            &[],
+            &[elsewhere, "it opens with no +++ header"],
+        ),
+        ("cards/new.md", &whole, &[], &[elsewhere]),
+        ("new.md", &whole, &[], &[elsewhere]),
+        ("cards/rain/new.md", &whole, &[], &[elsewhere]),
+        ("cards/xdemo/new.md", &whole, &[], &[elsewhere]),
+        ("cards/demo/new.txt", &whole, &[], &[elsewhere]),
+        (
+            "cards/demo/new.md",
+            &whole,
+            &["--card", "other"],
+            &[elsewhere, "names cmrn:demo:card/new"],
+        ),
+        ("drafts/demo/new.md", &whole, &[], &[no_folder]),
+        (
+            "demo/new.md",
+            &without("title"),
+            &[],
+            &[no_folder, "lacks title"],
+        ),
+        (
+            "cards/demo/new.md",
+            &child_file("other"),
+            &[],
+            &["names cmrn:demo:card/other"],
+        ),
+        (
+            "cards/demo/new.md",
+            &without("name"),
+            &[],
+            &["its header lacks name:"],
+        ),
+        (
+            "cards/demo/new.md",
+            &without("title"),
+            &[],
+            &["its header lacks title:"],
+        ),
+        (
+            "cards/demo/new.md",
+            &without("classes"),
+            &[],
+            &["its header lacks classes:"],
+        ),
+        (
+            "cards/demo/new.md",
+            &without("repo"),
+            &[],
+            &["its header lacks repo:"],
+        ),
+        (
+            "cards/demo/new.md",
+            &without("relies_on"),
+            &[],
+            &["its header lacks relies_on:"],
+        ),
+        (
+            "cards/demo/new.md",
+            "+++\nname = \"new\"\n+++\n",
+            &[],
+            &["lacks title, classes, repo, relies_on; its header names new"],
+        ),
+        (
+            "cards/demo/new.md",
+            "+++\ntitle = 5\n+++\n",
+            &[],
+            &["invalid type"],
+        ),
+        ("cards/demo/new.md", "+++\n", &[], &["never closes"]),
+    ];
+    for (path, body, more, whys) in rows {
+        let file = rig.write(path, body);
+        let out = rig.child(&file, None, more);
+        let (_, stderr) = text(&out);
+        assert!(!out.status.success(), "{path}");
+        for why in whys.iter().chain(&["nothing was pushed or registered"]) {
+            assert!(stderr.contains(why), "{path}, {why}: {stderr}");
+        }
+        rig.untouched(&before);
+    }
+    // A link is no card file, though what it names is one.
+    let link = rig.work.join("cards/demo/link.md");
+    std::os::unix::fs::symlink(rig.write("link-to.md", &child_file("link")), &link).unwrap();
+    let out = rig.child(&link, None, &[]);
+    assert!(
+        text(&out).1.contains("is not a regular file"),
+        "{:?}",
+        text(&out)
+    );
+    rig.untouched(&before);
+}
+
+#[test]
+fn a_child_push_is_made_again_when_main_moved_and_only_once() {
+    for (moves, lands) in [(1, true), (2, false)] {
+        let rig = Publish::new_child();
+        let bin = rig.moving_git(moves, None);
+        let file = rig.write("cards/demo/new.md", &child_file("new"));
+        let out = rig.child(&file, Some(&bin), &[]);
+        assert_eq!(out.status.success(), lands, "{:?}", text(&out));
+        assert_eq!(rig.pushes(), 2);
+        let subjects = sh(
+            &rig.dir.path().join("origin.git"),
+            &["log", "--format=%s", "-2", "main"],
+        );
+        if lands {
+            assert_eq!(subjects, "Add cards/demo/new.md\nmoved");
+            let sent = rig.api.writes()[0].json();
+            assert_eq!(sent["file"]["commit"], rig.origin_main().as_str());
+        } else {
+            assert_eq!(subjects, "moved\nmoved");
+            let (_, stderr) = text(&out);
+            assert!(stderr.contains("moved during both pushes"), "{stderr}");
+            assert!(stderr.contains("run it again"), "{stderr}");
+            assert!(rig.api.writes().is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_child_push_made_again_does_not_bring_back_a_folder_main_dropped() {
+    let rig = Publish::new_child();
+    let bin = rig.moving_git_with(1, "'{real}' rm -q -r cards/demo &&");
+    let file = rig.write("cards/demo/new.md", &child_file("new"));
+    let out = rig.child(&file, Some(&bin), &[]);
+    let (_, stderr) = text(&out);
+    assert!(!out.status.success());
+    assert!(stderr.contains("no longer holds the folder"), "{stderr}");
+    assert_eq!(rig.pushes(), 1);
+    let origin = rig.dir.path().join("origin.git");
+    assert_eq!(sh(&origin, &["log", "--format=%s", "-1", "main"]), "moved");
+    assert!(rig.api.writes().is_empty());
+}
+
+#[test]
+fn a_child_whose_push_fails_or_whose_lane_has_no_token_is_not_registered() {
+    let rig = Publish::new_child();
+    let before = rig.origin_main();
+    let file = rig.write("cards/demo/new.md", &child_file("new"));
+    let hook = rig.dir.path().join("origin.git/hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    executable(&hook, "#!/bin/sh\nexit 1\n");
+    let out = rig.child(&file, None, &[]);
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("may have landed"), "{:?}", text(&out));
+    rig.untouched(&before);
+
+    std::fs::remove_file(&hook).unwrap();
+    std::fs::remove_dir_all(&rig.tokens).unwrap();
+    token(&rig.tokens, "demo", "read", None);
+    let out = rig.child(&file, None, &[]);
+    assert!(!out.status.success());
+    rig.untouched(&before);
+}
+
+/// The way on it names registers the file as pushed; a corrected one needs a new id.
+#[test]
+fn a_child_pushed_but_not_registered_is_told_its_commit_and_what_to_do() {
+    let refusals = std::sync::Mutex::new(1);
+    let rig = Publish::for_child(StandIn::start(move |req, _| {
+        if let Some(answer) = no_history(req) {
+            return answer;
+        }
+        let mut left = refusals.lock().unwrap();
+        match *left {
+            0 => (200, created_reply(false)),
+            _ => {
+                *left -= 1;
+                (409, problem("epoch_closed", "the epoch is closed"))
+            }
+        }
+    }));
+    let file = rig.write("cards/demo/new.md", &child_file("new"));
+    let out = rig.child(&file, None, &[]);
+    let (_, stderr) = text(&out);
+    assert!(!out.status.success());
+    let pushed = rig.origin_main();
+    assert!(stderr.contains("the epoch is closed"), "{stderr}");
+    let last = stderr.trim().lines().last().unwrap();
+    for said in [
+        format!("origin's main holds cards/demo/new.md at {pushed}"),
+        format!("run this again with --at {pushed}"),
+        "write the corrected card under a new id".to_owned(),
+    ] {
+        assert!(last.contains(&said), "{said}: {stderr}");
+    }
+    let out = rig.child(&file, None, &["--at", &pushed]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let sent = rig.api.writes();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].json(), sent[1].json());
+
+    std::fs::write(&file, format!("{}Corrected.\n", child_file("new"))).unwrap();
+    let out = rig.child(&file, None, &[]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).1.contains("Write this card under a new id"),
+        "{:?}",
+        text(&out)
+    );
+    assert_eq!(rig.origin_main(), pushed);
+    assert_eq!(rig.api.writes().len(), 2);
+}
+
+/// `--at` reads the file at the commit as it always did: no folder or header is asked for.
+#[test]
+fn a_child_registered_at_a_commit_pushes_nothing_and_needs_no_epoch_folder() {
+    let rig = Publish::new_child();
+    let before = rig.origin_main();
+    std::fs::write(rig.work.join("cards/card-1.md"), "on disk\n").unwrap();
+    let out = rig.child(&rig.work.join("cards/card-1.md"), None, &["--at", "HEAD"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(rig.origin_main(), before);
+    let sent = rig.api.writes()[0].json();
+    assert_eq!(sent["file"]["commit"], before.as_str());
+    assert_eq!(sent["file"]["text"], "one\n");
+}
+
 #[test]
 fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale() {
     let dir = tempfile::tempdir().unwrap();
@@ -1214,8 +1635,6 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
             "card-1",
             "--worktree",
             w,
-            "--reap",
-            "target",
         ],
     );
     assert!(out.status.success(), "{:?}", text(&out));
@@ -1231,6 +1650,10 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
         (claim["claim"].as_str(), claim["card_kind"].as_str()),
         (Some("claim-1"), Some("review"))
     );
+    assert!(claim.get("reap").is_none());
+    let mut legacy = claim;
+    legacy["reap"] = json!(["target"]);
+    std::fs::write(work.join(".cm/claim.json"), legacy.to_string()).unwrap();
     assert!(work.join(".cm/result.schema.json").exists());
     assert_eq!(sh(&work, &["status", "--porcelain"]), "");
     let sent = api.requests()[0].json();
@@ -1274,10 +1697,7 @@ fn a_gate_claim_lays_out_its_worktree_and_a_report_for_another_launch_is_stale()
     assert_eq!(posted.path, "/v1/epochs/demo/claims/claim-1/result");
     assert_eq!(posted.json()["kind"], "verdict");
     assert_eq!(posted.json()["findings"][0]["row"], "row-1");
-    assert!(
-        !work.join("target").exists(),
-        "the reap path went with the claim"
-    );
+    assert!(work.join("target/debug").exists());
 }
 
 #[test]
@@ -1504,7 +1924,7 @@ fn a_gateway_page_or_an_empty_5xx_is_sent_again_like_any_5xx() {
     assert!(text(&out).1.contains("502"), "{:?}", text(&out));
 }
 
-/// A gate card claimed into a fresh worktree with `--reap target`, and a `target/` there.
+/// A gate card claimed into a fresh worktree with a `target/` there.
 fn gate_claimed(dir: &std::path::Path) -> (StandIn, std::path::PathBuf, std::path::PathBuf) {
     let work = repository(dir, &[(".gitignore", "/target/\n"), ("src.txt", "a\n")]);
     let judged = sh(&work, &["rev-parse", "HEAD"]);
@@ -1535,52 +1955,11 @@ fn gate_claimed(dir: &std::path::Path) -> (StandIn, std::path::PathBuf, std::pat
             "card-1",
             "--worktree",
             work.to_str().unwrap(),
-            "--reap",
-            "target",
         ],
     );
     assert!(out.status.success(), "{:?}", text(&out));
     std::fs::create_dir_all(work.join("target/debug")).unwrap();
     (api, work, tokens)
-}
-
-#[test]
-fn cleanup_deletes_nothing_when_it_cannot_tell_whether_a_build_runs() {
-    for (pgrep, lsof) in [("exit 3", "exit 0"), ("echo 1", "exit 1")] {
-        let dir = tempfile::tempdir().unwrap();
-        let (api, work, tokens) = gate_claimed(dir.path());
-        let bin = dir.path().join("bin");
-        tool(&bin, "pgrep", pgrep);
-        tool(&bin, "lsof", lsof);
-        let out = cm_with_path(
-            &api.url,
-            &tokens,
-            &bin,
-            &[
-                "verdict",
-                "--worktree",
-                work.to_str().unwrap(),
-                "--launch",
-                "launch-1",
-                "--verdict",
-                "accept",
-            ],
-        );
-        assert!(out.status.success(), "{:?}", text(&out));
-        assert!(
-            text(&out)
-                .1
-                .lines()
-                .any(|l| l.starts_with("reap-skipped: could not tell")),
-            "{pgrep}: {:?}",
-            text(&out)
-        );
-        assert!(
-            work.join("target/debug").exists(),
-            "{pgrep}: target was deleted"
-        );
-        assert_eq!(api.requests().len(), 2, "the verdict is still sent");
-    }
 }
 
 #[test]
@@ -1816,14 +2195,12 @@ fn a_worktree_submits_a_named_commit_only_once_origin_main_holds_it() {
     assert_eq!(sent["revision"]["commit"], local.as_str());
 }
 
-/// A gate claim of `card-1` that judges `judged`, into `worktree`, with `env` added and
-/// `target` to reap when `reap`.
+/// A gate claim of `card-1` that judges `judged`, into `worktree`, with `env` added.
 fn gate_claim(
     dir: &std::path::Path,
     judged: &str,
     worktree: &std::path::Path,
     env: &[(&str, &str)],
-    reap: bool,
 ) -> (StandIn, std::process::Output) {
     let tokens = dir.join("tokens");
     token(&tokens, "demo", "work", Some("review"));
@@ -1841,10 +2218,6 @@ fn gate_claim(
         ),
     }
     });
-    let reaps: &[&str] = match reap {
-        true => &["--reap", "target"],
-        false => &[],
-    };
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_cm"))
         .env("CM_API", &api.url)
         .env("CM_TOKEN_DIR", &tokens)
@@ -1862,7 +2235,6 @@ fn gate_claim(
             "--worktree",
             worktree.to_str().unwrap(),
         ])
-        .args(reaps)
         .output()
         .unwrap();
     (api, out)
@@ -1881,7 +2253,7 @@ fn a_judged_commit_that_is_not_an_object_id_runs_nothing() {
     std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
     let made = dir.path().join("made");
     let judged = format!("--upload-pack=touch {};", made.display());
-    let (_api, out) = gate_claim(dir.path(), &judged, &work, &[], true);
+    let (_api, out) = gate_claim(dir.path(), &judged, &work, &[]);
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(!made.exists(), "the reply's text ran as a command");
     assert_eq!(sh(&work, &["rev-parse", "HEAD"]), head);
@@ -1904,7 +2276,7 @@ fn a_worktree_inside_another_checkout_is_refused_before_the_claim() {
     std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
     let inside = work.join("scratch/wt");
     std::fs::create_dir_all(&inside).unwrap();
-    let (api, out) = gate_claim(dir.path(), &judged, &inside, &[], false);
+    let (api, out) = gate_claim(dir.path(), &judged, &inside, &[]);
     assert_eq!(
         std::fs::read_to_string(work.join("src.txt")).unwrap(),
         "uncommitted\n"
@@ -1915,7 +2287,7 @@ fn a_worktree_inside_another_checkout_is_refused_before_the_claim() {
 }
 
 /// En2: a caller's `GIT_LITERAL_PATHSPECS` changes no Git cm starts, so a worktree claim
-/// with a reap path still lays out.
+/// still lays out.
 #[test]
 fn a_callers_literal_pathspecs_does_not_refuse_a_claim() {
     let dir = tempfile::tempdir().unwrap();
@@ -1929,7 +2301,6 @@ fn a_callers_literal_pathspecs_does_not_refuse_a_claim() {
         &judged,
         &work,
         &[("GIT_LITERAL_PATHSPECS", "1")],
-        true,
     );
     assert!(out.status.success(), "{:?}", text(&out));
     assert!(work.join(".cm/claim.json").exists());
@@ -2264,7 +2635,7 @@ fn a_git_folder_given_as_the_worktree_is_refused_before_the_claim() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(dir.path(), &[("src.txt", "a\n")]);
     let judged = sh(&work, &["rev-parse", "HEAD"]);
-    let (api, out) = gate_claim(dir.path(), &judged, &work.join(".git"), &[], false);
+    let (api, out) = gate_claim(dir.path(), &judged, &work.join(".git"), &[]);
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(text(&out).1.contains("no work tree"), "{:?}", text(&out));
     assert!(api.requests().is_empty());
@@ -2290,7 +2661,7 @@ fn a_git_folder_given_as_the_worktree_is_refused_before_the_claim() {
     std::fs::write(work.join("sub/untracked.txt"), "mine\n").unwrap();
     let judged = sh(&work.join("sub"), &["rev-parse", "HEAD"]);
     let modules = work.join(".git/modules/sub");
-    let (api, out) = gate_claim(dir.path(), &judged, &modules, &[], false);
+    let (api, out) = gate_claim(dir.path(), &judged, &modules, &[]);
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(api.requests().is_empty());
     assert_eq!(
@@ -2312,7 +2683,7 @@ fn a_judged_tag_is_refused_before_the_worktree_is_reset() {
     assert_ne!(tag, sh(&work, &["rev-parse", "HEAD"]));
     std::fs::write(work.join("src.txt"), "uncommitted\n").unwrap();
     std::fs::write(work.join("untracked.txt"), "mine\n").unwrap();
-    let (_api, out) = gate_claim(dir.path(), &tag, &work, &[], false);
+    let (_api, out) = gate_claim(dir.path(), &tag, &work, &[]);
     assert!(!out.status.success(), "{:?}", text(&out));
     assert!(text(&out).1.contains("not a commit"), "{:?}", text(&out));
     assert_eq!(
@@ -2528,7 +2899,7 @@ fn a_gate_claim_submits_nothing_even_with_a_named_commit() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(dir.path(), &[("src.txt", "a\n")]);
     let judged = sh(&work, &["rev-parse", "HEAD"]);
-    let (api, out) = gate_claim(dir.path(), &judged, &work, &[], false);
+    let (api, out) = gate_claim(dir.path(), &judged, &work, &[]);
     assert!(out.status.success(), "{:?}", text(&out));
     let out = cm(
         &api.url,
@@ -4002,8 +4373,9 @@ fn a_claim_file_written_as_an_array_is_refused() {
     let out = claim_work(&api, &tokens, &work, &["--direct"]);
     assert!(out.status.success(), "{:?}", text(&out));
     let path = work.join(".cm/claim.json");
-    let file: serde_json::Value =
+    let mut file: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    file["reap"] = json!([]);
     let fields = [
         "epoch",
         "lane",
@@ -5018,11 +5390,8 @@ fn an_ended_claims_merge_or_changes_do_not_give_a_pull_request_card_back() {
     }
 }
 
-/// Case table 23, S16 (Fable 22c note 2, design R): a claim given back because setup failed
-/// sends its release without the cleanup, since the claim file never named the claim. Nothing
-/// is deleted and no untrue `reap-skipped:` line is printed.
 #[test]
-fn a_setup_failures_release_reaps_nothing_and_says_nothing_untrue() {
+fn a_setup_failure_releases_the_claim_and_leaves_the_build() {
     let dir = tempfile::tempdir().unwrap();
     let work = repository(
         dir.path(),
@@ -5038,10 +5407,8 @@ fn a_setup_failures_release_reaps_nothing_and_says_nothing_untrue() {
     let tokens = dir.path().join("tokens");
     token(&tokens, "demo", "work", Some("lane-a"));
     let api = work_api(&base);
-    let out = claim_work(&api, &tokens, &work, &["--direct", "--reap", "target"]);
+    let out = claim_work(&api, &tokens, &work, &["--direct"]);
     assert!(!out.status.success());
-    let said = text(&out).1;
-    assert!(!said.contains("reap-skipped:"), "{said}");
     assert!(work.join("target/debug").is_dir());
     assert!(
         api.requests()
@@ -5291,7 +5658,7 @@ fn a_gate_folder_is_reset_whatever_an_ended_claim_left() {
             "a card commit",
         );
         unsettled(&work, state);
-        let (api, out) = gate_claim(dir.path(), &judged, &work, &[], false);
+        let (api, out) = gate_claim(dir.path(), &judged, &work, &[]);
         assert!(out.status.success(), "{state}: {:?}", text(&out));
         assert_eq!(sh(&work, &["rev-parse", "HEAD"]), judged, "{state}");
         assert_eq!(sh(&work, &["status", "--porcelain"]), "", "{state}");

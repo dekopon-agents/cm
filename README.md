@@ -475,7 +475,9 @@ for authentication. Mapped origins and lane fallbacks must omit inline credentia
 `worktrees` and `logs` directories can be relative to the runner's working directory.
 A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
-that lane receive the profile through `CLAUDE_CONFIG_DIR`.
+that lane receive the profile through `CLAUDE_CONFIG_DIR`. Every Claude that cm
+starts also gets `CLAUDE_CODE_BASH_EDIT_DIFF=0`, which turns off Claude Code's file-diff
+watcher, a `git fsmonitor--daemon` that can outlive its session.
 
 To give a Claude lane more than one account, list them in `profiles`, first choice first, in
 place of `profile`:
@@ -676,6 +678,20 @@ When a loop pass sees a card cancellation, it asks that card's worker to stop, e
 after a loop restart. The harness gets the same five-second grace period as at lease
 cutoff. The worker leaves the clone intact and skips reporting. A cancelled ship
 worker stops polling without sending a verdict or removing an existing queue entry.
+
+After a worker exits, the standing loop removes Git-ignored scratch files from its
+clone, including logs under an ignored `target/`. Ignored `.gitignore` files stay, also
+inside ignored folders, because they can be all that makes untracked work visible. Keep
+work you want to recover in tracked or unignored files. Once the card finishes, the loop
+removes the clone except for its `.cm` records. It keeps the clone and logs why if it
+finds pending changes, untracked files, nested checkouts, saved submodule repositories
+or commits it cannot verify on origin. The loop checks origin's current branches,
+tags and pull request heads, so a squash merge can leave proof of publication
+even after the branch is deleted. Remote-tracking refs alone prove nothing.
+The same cleanup applies to individual clones in an adjudicator session. Session
+notes and records stay. Ship clones and hand-launched workers are exempt.
+Cleanup stops between clones once it has taken 30 seconds of a pass, and the next pass goes on
+with the clones it did not reach, so old clones or a slow origin don't hold up starts.
 
 After three consecutive model setup failures, the loop prints a hold with the latest error on each
 pass. It retries one setup at a time. The wait starts when setup fails and doubles from one
@@ -1084,6 +1100,28 @@ the pull request's merge, including waiting. Lines changed are additions plus
 deletions. Review returns count review verdicts requesting a fix. If another
 card submitted the same pull request first, its name appears beside the total
 so you can look up its work separately.
+
+### A child card's file
+
+`cm child` registers a card under a bug or carding card's claim. Without `--at` it publishes the
+card's file itself, so the worker commits and pushes nothing:
+
+```sh
+cm child --worktree . --launch "$launch" --on build --front --follows topic --file cards/rain/topic-2.md
+```
+
+cm reads the file once, commits those bytes alone on the fetched tip of origin's main, pushes
+without force, and registers the child at that commit. The checkout the file is in may be
+detached or a second clone. It does not move, and nothing else changed in it is published. If main
+moved, cm pushes once more. If it moved again, nothing is registered: run the command again.
+
+Before anything is pushed, a stopped line's stop card included, cm refuses a file that is not
+`<cards folder>/<epoch>/<id>.md` in a folder origin's main already holds, and one whose header
+lacks `name`, `title`, `classes`, `repo` or `relies_on` or gives another card's `name`.
+
+If the push lands and the registration doesn't, cm prints the commit. Run the command again with
+`--at <commit>` if the file is right. If it isn't, write the corrected card under a new id, since
+a file on main is never edited. `--at` registers any file a commit on origin's main holds.
 
 ### A card line refused twice
 

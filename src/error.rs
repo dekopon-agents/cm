@@ -89,6 +89,12 @@ pub enum Error {
         registered: Vec<String>,
         why: Box<Error>,
     },
+    /// A child's file is on origin's main at `commit`, and its registration there failed.
+    ChildUnregistered {
+        path: String,
+        commit: String,
+        why: Box<Error>,
+    },
     /// `card first` was given a card that is not a waiting work card.
     Unmovable {
         card: String,
@@ -221,6 +227,7 @@ impl Error {
             | Self::SecretNotKept { .. }
             | Self::SecretNotDeleted { .. }
             | Self::IdeaRegistration { .. }
+            | Self::ChildUnregistered { .. }
             | Self::Unmovable { .. }
             | Self::MissingEpoch
             | Self::EpochEnvironment(_)
@@ -494,6 +501,12 @@ impl fmt::Display for Error {
                     f.write_str(&registered.join(", "))
                 }
             }
+            Self::ChildUnregistered { path, commit, why } => write!(
+                f,
+                "{why}\norigin's main holds {path} at {commit}, but the child's registration did not finish. \
+                 If the file is right, run this again with --at {commit}. If it isn't, write the \
+                 corrected card under a new id: a file on main is never edited"
+            ),
             Self::Promises(problems) => {
                 f.write_str("invalid promise declaration")?;
                 for problem in problems {
