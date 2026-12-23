@@ -120,7 +120,7 @@ pub enum Error {
     },
     WorkerStartHeld {
         lane: Id,
-        account: String,
+        reason: String,
     },
     UsageHeld {
         account: String,
@@ -369,11 +369,8 @@ impl fmt::Display for Error {
             Self::WorkerSettings { lane, problems } => {
                 write!(f, "settings for lane {lane}: {}", problems.join(", "))
             }
-            Self::WorkerStartHeld { lane, account } => {
-                write!(
-                    f,
-                    "cannot start lane {lane}: {account} is held by the weekly gauge"
-                )
+            Self::WorkerStartHeld { lane, reason } => {
+                write!(f, "cannot start lane {lane}: {reason}")
             }
             Self::UsageHeld { account, detail } => write!(f, "{account} held ({detail})"),
             Self::DirectPull { repository, pull } => {

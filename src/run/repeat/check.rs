@@ -38,6 +38,9 @@ pub(crate) struct CheckDraft {
     base: Option<Oid>,
     /// Runner settings. [repositories] maps the card's repo to its origin. cm fills
     /// {model} and {effort} in the [harnesses] command selected by the API.
+    /// [reserve] sets the percentages to keep for the judge's 5-hour (five_hour)
+    /// and weekly windows.
+    /// push_through affects only the weekly limit.
     #[arg(long)]
     settings: PathBuf,
 }
@@ -298,7 +301,12 @@ impl Judge {
         let mut gate = WorkerGate {
             account,
             until: overrides.push_through.get(&key),
-            gate: Gate::manual(account, path, overrides.gauge_override.get(&key)),
+            gate: Gate::manual(
+                account,
+                path,
+                overrides.reserve(&key),
+                overrides.gauge_override.get(&key),
+            ),
         };
         if cancel.try_exists().map_err(|e| Error::io(cancel, e))? {
             return Err(Error::Input("draft check interrupted".into()));

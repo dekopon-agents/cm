@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::gauge::{Account, Window, Windows};
+use super::gauge::{Account, VendorWindow as Window, Windows};
 use crate::error::Error;
 use crate::id::Id;
 use crate::setup;
