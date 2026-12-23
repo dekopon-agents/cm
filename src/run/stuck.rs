@@ -165,7 +165,8 @@ pub(crate) struct Releases {
     clocks: BTreeMap<String, [Clock; 2]>,
 }
 
-fn one_line(text: &str) -> String {
+/// `text` on one line, its runs of white space made one space.
+pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
