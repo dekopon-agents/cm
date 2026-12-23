@@ -29,7 +29,8 @@ pub(crate) struct Args {
     range: Option<String>,
     #[arg(long, value_name = "FILE")]
     brief: PathBuf,
-    /// New or empty directory for result.json and receipt.json.
+    /// New or empty directory for result.json and receipt.json. A run that fails after the
+    /// reviewer answered leaves recovered-<launch>.json there, or .txt if cm cannot read it.
     #[arg(long, value_name = "DIR")]
     out: PathBuf,
     #[arg(long, default_value = "review-gpt")]
@@ -62,6 +63,13 @@ pub enum Failure {
     Interrupted,
     Modified,
     Invalid(serde_json::Error),
+    /// An answer cm could not read, saved as the reviewer wrote it.
+    Unread {
+        /// How the run ended, when that was not a success.
+        ended: Option<Box<Failure>>,
+        why: serde_json::Error,
+        saved: PathBuf,
+    },
     Blocked(String),
     Conflict,
     NoFindings,
@@ -84,6 +92,16 @@ impl fmt::Display for Failure {
             Self::Interrupted => f.write_str("harness interrupted"),
             Self::Modified => f.write_str("the reviewer changed HEAD or the checkout"),
             Self::Invalid(e) => write!(f, "invalid review result: {e}"),
+            Self::Unread { ended, why, saved } => {
+                if let Some(ended) = ended {
+                    write!(f, "{ended}. ")?;
+                }
+                write!(
+                    f,
+                    "invalid review result: {why}. The reviewer's text is in {}",
+                    saved.display()
+                )
+            }
             Self::Blocked(why) => write!(f, "review blocked: {why}"),
             Self::NoFindings => f.write_str("a fix verdict needs at least one finding"),
             Self::Conflict => f.write_str("only a ship gate can report conflict"),
@@ -221,6 +239,7 @@ fn packet(repo: &str, pull: Option<NonZeroU64>, brief: &str, round: &Round, trun
 // Keep the operator's kit, replacing build permissions and result destinations for a review.
 // Wrappers are trusted like cm work's and get the same read-only options.
 fn read_only(command: &mut Vec<String>, claude: bool) {
+    let mut stream = false;
     let mut args = std::mem::take(command).into_iter();
     while let Some(arg) = args.next() {
         let (key, inline) = arg
@@ -248,6 +267,17 @@ fn read_only(command: &mut Vec<String>, claude: bool) {
                     args.next();
                 }
             }
+            // cm reads Claude's answer from JSON. Keep a stream and replace any other format.
+            "--output-format" if claude => {
+                let format = match arg.split_once('=') {
+                    Some((_, format)) => Some(format.to_owned()),
+                    None => args.next(),
+                };
+                if format.as_deref() == Some("stream-json") {
+                    stream = true;
+                    command.extend(["--output-format".to_owned(), "stream-json".to_owned()]);
+                }
+            }
             _ if arg.starts_with("-o") => continue,
             _ if key.trim() == "sandbox_mode"
                 && command.last().is_some_and(|v| v == "-c" || v == "--config") =>
@@ -256,6 +286,10 @@ fn read_only(command: &mut Vec<String>, claude: bool) {
             }
             _ => command.push(arg),
         }
+    }
+    if claude && !stream {
+        // With json, --verbose prints an array of every event instead of the one reply.
+        command.retain(|arg| arg != "--verbose");
     }
     let at = command
         .iter()
@@ -269,10 +303,7 @@ fn read_only(command: &mut Vec<String>, claude: bool) {
             "Read,Grep,Glob",
             "--strict-mcp-config",
         ];
-        if !command
-            .iter()
-            .any(|a| a == "--output-format" || a.starts_with("--output-format="))
-        {
+        if !stream {
             flags.extend(["--output-format", "json"]);
         }
         flags
@@ -314,11 +345,22 @@ struct Receipt<'a> {
     spend: spend::Record,
 }
 
-fn result(dir: &Path, claude: bool, last: &[u8]) -> Result<(Judged, Verdict), Error> {
+/// What the reviewer left, however its run ended.
+enum Answer {
+    Judged(Judged),
+    /// Not the JSON the review asked for.
+    Unread {
+        text: Vec<u8>,
+        why: serde_json::Error,
+    },
+}
+
+/// The reviewer's answer, or why there is none.
+fn answer(dir: &Path, claude: bool, last: &[u8]) -> Result<Answer, Error> {
     let path = dir.join(worktree::RESULT);
     let invalid = |e| Error::Review(Failure::Invalid(e));
-    let judged: Judged = match fs::read(&path) {
-        Ok(bytes) => strict::from_slice(&bytes).map_err(invalid)?,
+    let text = match fs::read(&path) {
+        Ok(bytes) => bytes,
         Err(e) if claude && e.kind() == std::io::ErrorKind::NotFound => {
             // Claude cannot write a result file with only read tools.
             #[derive(Serialize, Deserialize)]
@@ -326,35 +368,56 @@ fn result(dir: &Path, claude: bool, last: &[u8]) -> Result<(Judged, Verdict), Er
                 result: String,
                 is_error: Option<bool>,
             }
-            let reply: Reply = strict::subset(last).map_err(invalid)?;
-            if reply.is_error == Some(true) {
-                return Err(Error::Review(Failure::Blocked(reply.result)));
+            match strict::subset::<Reply>(last) {
+                Ok(reply) if reply.is_error == Some(true) => {
+                    return Err(Error::Review(Failure::Blocked(reply.result)));
+                }
+                Ok(reply) => reply.result.into_bytes(),
+                Err(why) if event(last) => return Err(invalid(why)),
+                // A wrapper can print the reply as plain text.
+                Err(_) => last.to_vec(),
             }
-            strict::from_slice(reply.result.as_bytes()).map_err(invalid)?
         }
         Err(e) => return Err(Error::io(&path, e)),
     };
-    if let Some(why) = judged.blocked {
-        return Err(Error::Review(Failure::Blocked(why)));
+    match strict::from_slice(&text) {
+        Ok(judged) => Ok(Answer::Judged(judged)),
+        Err(why) if text.trim_ascii().is_empty() => Err(invalid(why)),
+        Err(why) => Ok(Answer::Unread { text, why }),
     }
-    let verdict = match judged.verdict {
-        VerdictWord::Accept => Verdict::Accept,
-        VerdictWord::Fix if judged.findings.is_empty() => {
-            return Err(Error::Review(Failure::NoFindings));
-        }
-        VerdictWord::Fix => Verdict::Fix,
-        VerdictWord::Conflict => return Err(Error::Review(Failure::Conflict)),
-    };
-    Ok((judged, verdict))
+}
+
+/// Whether Claude's last line is an event of its stream, whole or cut short by a stop.
+fn event(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    match serde_json::from_slice::<serde_json::Value>(line) {
+        Ok(value) => value.get("type").is_some(),
+        Err(why) => why.is_eof() && line.starts_with(b"{"),
+    }
+}
+
+fn verdict(judged: &Judged) -> Result<Verdict, Failure> {
+    if let Some(why) = &judged.blocked {
+        return Err(Failure::Blocked(why.clone()));
+    }
+    match judged.verdict {
+        VerdictWord::Accept => Ok(Verdict::Accept),
+        VerdictWord::Fix if judged.findings.is_empty() => Err(Failure::NoFindings),
+        VerdictWord::Fix => Ok(Verdict::Fix),
+        VerdictWord::Conflict => Err(Failure::Conflict),
+    }
 }
 
 // The directory may have been empty for two reviewers. Install only complete
 // files, and let only the owner of result.json proceed to the receipt.
 fn publish(out: &Path, name: &str, value: &impl Serialize) -> Result<(), Error> {
     let path = out.join(name);
-    setup::prepared(out, value)?
-        .persist_noclobber(&path)
-        .map_err(|e| Error::io(&path, e.error))?;
+    install(setup::prepared(out, value)?, &path)
+}
+
+fn install(file: tempfile::NamedTempFile, path: &Path) -> Result<(), Error> {
+    file.persist_noclobber(path)
+        .map_err(|e| Error::io(path, e.error))?;
     Ok(())
 }
 
@@ -371,6 +434,29 @@ fn recover(out: &Path, id: &Id, judged: &Judged) {
                 tracing::warn!(%error, "printing unsaved review");
             }
             eprintln!();
+        }
+    }
+}
+
+/// Save an answer cm cannot read, and name its file in the failure.
+fn keep(
+    out: &Path,
+    id: &Id,
+    text: &[u8],
+    why: serde_json::Error,
+    ended: Option<Failure>,
+) -> Failure {
+    let saved = out.join(format!("recovered-{id}.txt"));
+    match setup::prepared_bytes(out, text).and_then(|file| install(file, &saved)) {
+        Ok(()) => Failure::Unread {
+            ended: ended.map(Box::new),
+            why,
+            saved,
+        },
+        Err(error) => {
+            eprintln!("cm review: could not save the reviewer's text: {error}");
+            eprintln!("{}", String::from_utf8_lossy(text));
+            ended.unwrap_or(Failure::Invalid(why))
         }
     }
 }
@@ -503,12 +589,29 @@ fn review(ctx: &Ctx, args: Args, dir: &Path, cancel: &Path) -> Result<(), Error>
         run.session_id,
         &trace,
     );
-    // A spend error must not discard a completed review. Read either harness's
-    // answer before propagating any error that would remove the checkout.
-    let completed = match run.status {
-        Ran::Exited(status) if status.success() => result(dir, claude, &run.last_line),
-        Ran::Exited(status) => Err(Error::Review(Failure::Failed(status))),
-        Ran::Cancelled | Ran::Cut { .. } => Err(Error::Review(Failure::Interrupted)),
+    // Neither the run's ending nor a spend error may discard an answer. Read it before
+    // propagating any error that would remove the checkout.
+    let ended = match run.status {
+        Ran::Exited(status) if status.success() => None,
+        Ran::Exited(status) => Some(Failure::Failed(status)),
+        Ran::Cancelled | Ran::Cut { .. } => Some(Failure::Interrupted),
+    };
+    let completed = match (answer(dir, claude, &run.last_line), ended) {
+        (Ok(Answer::Judged(judged)), ended) => match ended.map_or_else(|| verdict(&judged), Err) {
+            Ok(verdict) => Ok((judged, verdict)),
+            Err(why) => {
+                recover(out, &id, &judged);
+                Err(Error::Review(why))
+            }
+        },
+        (Ok(Answer::Unread { text, why }), ended) => {
+            Err(Error::Review(keep(out, &id, &text, why, ended)))
+        }
+        (Err(none), Some(why)) => {
+            tracing::debug!(error = %none, "the failed review left no answer");
+            Err(Error::Review(why))
+        }
+        (Err(none), None) => Err(none),
     };
     let (judged, verdict) = completed.inspect_err(|_| {
         if let Err(error) = &spend {

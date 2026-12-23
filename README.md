@@ -139,6 +139,28 @@ cards, give the old names from that list.
 cm card move --from limbo --to sun --reason "ready" cmrn:rain:card/one cmrn:rain:card/two
 ```
 
+## Changing an epoch's lanes
+
+Edit the epoch's lane table, merge it to `origin/main`, pull, then apply it:
+
+```sh
+cm --epoch demo epoch apply epochs/demo.toml
+```
+
+cm reads the table at `HEAD` and sends nothing unless `origin/main` holds the same table now, so
+an old checkout can't drop a lane added since. Before it sends the table to a running epoch, it
+prints each lane the table adds or drops on standard error:
+
+```text
+cm: the table adds lane lane-c
+cm: the table drops lane lane-b
+```
+
+The comparison uses the read token. Without one, or when the read fails, cm says it can't compare
+and sends the table all the same. The API refuses to drop a lane that still holds live cards
+(`lane_holds_cards`): move its planned cards with `cm card edit --lane` and let the others finish.
+A dropped lane's name can't be used again in that epoch (`lane_was_dropped`).
+
 ## What a card still needs
 
 `cm why <card> [--epoch <epoch>] [--lanes <file>] [--json]` follows the card's waits, including
@@ -235,7 +257,8 @@ origin. Otherwise cm clones the named GitHub repository. Pull requests need
 `gh` to read the base and head commits.
 
 The reviewer runs in a temporary detached checkout. Codex gets a read-only
-sandbox and Claude gets only Read, Grep and Glob. Configured wrappers must
+sandbox and Claude gets only Read, Grep and Glob. Claude's output format is `json`
+unless the kit's command asks for `stream-json`. Configured wrappers must
 honor those options. The packet includes the brief, the diff and whole numbered
 files at the head under a 120,000-byte limit for the diff and files together.
 Files that do not fit are listed. An empty, oversized or non-text diff stops
@@ -250,9 +273,11 @@ can report either `ACCEPT` or `FIX REQUIRED`. For a merge, require `ACCEPT`,
 or failed run produces no receipt. `--json` prints the receipt.
 
 cm publishes each complete file only if its name is still available, with
-`receipt.json` last. If recording spend, checking Git or publishing the result
-fails after a verdict, look for `recovered-<launch>.json` in the output directory.
-If cm cannot save that file, it prints the result on stderr. If only the receipt
+`receipt.json` last. If the reviewer answered but its program then failed or was
+interrupted, or recording spend, checking Git or publishing the result failed, look
+for `recovered-<launch>.json` in the output directory. An answer that is not the
+expected JSON is saved as `recovered-<launch>.txt`, and the error names the file.
+If cm cannot save either file, it prints the answer on stderr. If only the receipt
 fails, `result.json` is already available. Keep those findings for reference and
 use a fresh directory for another run. Only a successful run can approve a merge.
 

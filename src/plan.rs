@@ -50,16 +50,17 @@ impl From<Dependents> for types::DependentsWord {
     }
 }
 
-/// `epoch apply`: reads the table as `HEAD` holds it, once `origin/main` holds `HEAD`,
-/// never from the disk; registers every recipe file the table names, at the commit that
-/// last changed it, so a re-run sends a revision the store already holds and adds no row;
-/// accepts the first revision of a name with none accepted, and never moves a mark;
-/// then applies the table.
+/// `epoch apply`: reads the table as `HEAD` holds it, once `origin/main` holds `HEAD` and
+/// still has that table, never from the disk; registers every recipe file the table names,
+/// at the commit that last changed it, so a re-run sends a revision the store already holds
+/// and adds no row; accepts the first revision of a name with none accepted, and never moves
+/// a mark; then says which lanes the table adds and drops, and applies it.
 pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let (root, path) = git::locate(file)?;
-    let head = git::published(&root, "HEAD")?;
+    let git::Published { commit: head, tip } = git::published_at_tip(&root, "HEAD")?;
     let table = git::revision(&root, &path, &head)?;
+    as_main_has_it(&root, &path, &table, &tip)?;
     let lanes = crate::lanes::parse(&table.text, &format!("{path} at {head}"))?;
     let mut recipes = Vec::new();
     for recipe in &lanes.recipes {
@@ -93,6 +94,7 @@ pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
         }));
     }
     let admin = with(epoch, "admin")?;
+    say_lane_changes(epoch, &lanes.body).await;
     let started = call!(admin, apply_epoch, epoch.as_str(), &lanes.body)?;
     let out =
         serde_json::json!({"epoch": started.epoch, "lanes": started.lanes, "recipes": recipes});
@@ -105,6 +107,58 @@ pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
             recipes.len()
         )
     })
+}
+
+/// Refuses a table that is not the one main holds at `tip`: an older one would drop a lane
+/// added since, and a dropped lane's name can't come back in the epoch.
+fn as_main_has_it(
+    root: &Path,
+    path: &str,
+    table: &types::FileBody,
+    tip: &git::Oid,
+) -> Result<(), Error> {
+    let head = &table.commit;
+    let why = match git::revision(root, path, tip) {
+        Ok(main) if main.hash == table.hash => return Ok(()),
+        Ok(_) => {
+            format!("{path} at HEAD, {head}, is not the table origin/main holds now, at {tip}")
+        }
+        Err(why) => format!("origin/main has no table to match {path} at HEAD, {head}: {why}"),
+    };
+    Err(Error::Input(format!(
+        "{why}. Nothing was sent: pull origin/main, then apply again"
+    )))
+}
+
+/// Prints the lanes `table` adds to the epoch and the lanes it drops, one a line. The API
+/// judges the table, so a failed read is said and stops nothing; an epoch the API doesn't
+/// know has no lanes to compare.
+async fn say_lane_changes(epoch: &Id, table: &types::LanesBody) {
+    let read = async { call!(with(epoch, "read")?, get_board, epoch.as_str(), None) };
+    let board = match read.await {
+        Ok(board) => board,
+        Err(error) if crate::line::no_such_epoch(&error) => return,
+        Err(error) => {
+            eprintln!(
+                "cm: can't compare the table with epoch {epoch}'s lanes, and sends it all the same: {error}"
+            );
+            return;
+        }
+    };
+    let new: Vec<&str> = table.lanes.iter().map(|r| r.head().name.as_str()).collect();
+    let now: Vec<&str> = board.lanes.iter().map(|l| l.lane.as_str()).collect();
+    for lane in missing(&new, &now) {
+        eprintln!("cm: the table adds lane {lane}");
+    }
+    for lane in missing(&now, &new) {
+        eprintln!("cm: the table drops lane {lane}");
+    }
+}
+
+/// The names in `from` that `other` lacks.
+fn missing<'a>(from: &[&'a str], other: &[&str]) -> Vec<&'a str> {
+    let lacks = |name: &&str| !other.iter().any(|o| same(o, name));
+    from.iter().copied().filter(lacks).collect()
 }
 
 /// An accept sent again, with the same body, while the API gives no answer: a store
