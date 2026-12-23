@@ -460,24 +460,29 @@ pub fn literal(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
 /// A single -f protects a whole untracked checkout, but Git still visits
 /// its contents if the outer index tracks a file there. Negate the checkout
 /// and everything below it, including checkouts with a broken .git pointer.
-pub(crate) fn clean_ignored(dir: &Path, nested: &[PathBuf]) -> Result<(), Error> {
+/// `rules` are the folders that hold a .gitignore, which stays too.
+pub(crate) fn clean_ignored(
+    dir: &Path,
+    nested: &[PathBuf],
+    rules: &[PathBuf],
+) -> Result<(), Error> {
     let mut paths = std::collections::BTreeSet::new();
-    for checkout in nested {
-        let relative = checkout
+    let checkouts = nested.iter().map(|dir| (dir, true));
+    let rules = rules.iter().map(|dir| (dir, false));
+    for (kept, checkout) in checkouts.chain(rules) {
+        let relative = kept
             .strip_prefix(dir)
             .map_err(|e| Error::Input(e.to_string()))?;
         for path in relative.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            paths.insert((path, path == relative));
+            paths.insert((path, checkout && path == relative));
         }
     }
     let mut patterns = Vec::new();
+    let mut opened = std::collections::BTreeSet::new();
     for (path, checkout) in paths {
-        let name = path.to_str().ok_or_else(|| {
-            Error::Input(format!(
-                "nested checkout path {} is not UTF-8",
-                path.display()
-            ))
-        })?;
+        let name = path
+            .to_str()
+            .ok_or_else(|| Error::Input(format!("kept path {} is not UTF-8", path.display())))?;
         let literal = name
             .replace('\\', "\\\\")
             .replace('*', "\\*")
@@ -490,17 +495,20 @@ pub(crate) fn clean_ignored(dir: &Path, nested: &[PathBuf]) -> Result<(), Error>
             .iter()
             .next()
             .is_some_and(|root| root.eq_ignore_ascii_case(".cm"))
-            && holds(
-                dir,
-                &[
-                    "check-ignore",
-                    "-q",
-                    "--no-index",
-                    "--",
-                    &format!("./{name}"),
-                ],
-            )?
+            // Parents come first, and an opened one ignores all its children.
+            && (path.parent().is_some_and(|parent| opened.contains(parent))
+                || holds(
+                    dir,
+                    &[
+                        "check-ignore",
+                        "-q",
+                        "--no-index",
+                        "--",
+                        &format!("./{name}"),
+                    ],
+                )?)
         {
+            opened.insert(path);
             // Git cannot re-include a child of an ignored directory. Open
             // that directory but keep its other children ignored. No trailing
             // slash on the probe: "dir/*" need not ignore dir itself.
@@ -513,6 +521,7 @@ pub(crate) fn clean_ignored(dir: &Path, nested: &[PathBuf]) -> Result<(), Error>
     }
     // An ignored .gitignore can be all that makes untracked work visible to
     // the next sweep and to a retry. Last, so no pattern above overrides it.
+    // Below an ignored folder it needs the folder opened, as `rules` are above.
     args.extend(["-e", "!.gitignore"]);
     bytes(dir, &args).map(drop)
 }

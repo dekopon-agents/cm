@@ -728,3 +728,94 @@ fn an_ignored_gitignore_keeps_the_untracked_file_it_reveals() {
     );
     assert!(!retry.join("fixtures/other.json").exists());
 }
+
+#[test]
+fn gitignore_files_inside_ignored_folders_outlive_the_scratch_beside_them() {
+    let rig = scene();
+    let mut service = rig.basic(vec![]);
+    let [worker, session] = finished_pair(&rig, &mut service);
+    let unfinished = claim_clone(&rig, &mut service, "build", "submitted");
+    let rules = [
+        "cache/.gitignore",
+        "cache/deep/er/.gitignore",
+        "nested/target/.gitignore",
+        "cache/od[d] *?/.gitignore",
+    ];
+    let scratch = [
+        "cache/output",
+        "cache/deep/output",
+        "cache/deep/er/keep.json",
+        "cache/plain/output",
+        "nested/target/output",
+        "cache/od[d] *?/output",
+        "target/output",
+    ];
+    let trees = [&worker, &session, &unfinished];
+    for tree in trees {
+        // An edit keeps the finished clones.
+        fs::write(tree.join("source"), "edited").unwrap();
+        for file in rules.iter().chain(&scratch) {
+            create(tree.join(file).parent().unwrap());
+            fs::write(tree.join(file), "!keep.json\n").unwrap();
+        }
+    }
+    let clean = claim_clone(&rig, &mut service, "build", "judged");
+    fs::write(clean.join("cache/.gitignore"), "*\n").unwrap();
+    let api = serve(service);
+    for n in 1..=2 {
+        let stderr = pass(&rig, &api, n);
+        for tree in trees {
+            for file in rules {
+                assert!(tree.join(file).is_file(), "sweep {n}, {file}: {stderr}");
+            }
+            for file in scratch {
+                assert!(!tree.join(file).exists(), "sweep {n}, {file}: {stderr}");
+            }
+            assert!(!tree.join("cache/plain").exists(), "{stderr}");
+            assert_eq!(fs::read_to_string(tree.join("source")).unwrap(), "edited");
+        }
+        // The files that stay are still scratch to a finished card's clone.
+        assert!(!clean.join(".git").exists(), "{stderr}");
+        assert!(!clean.join("cache").exists(), "{stderr}");
+    }
+}
+
+#[test]
+fn a_slow_origin_leaves_the_rest_of_the_clones_to_later_passes() {
+    let rig = scene();
+    let mut service = rig.basic(vec![lane("build", &["ready"], 1, 0)]);
+    let [worker, session] = finished_pair(&rig, &mut service);
+    let mut trees = vec![worker, session];
+    for name in ["judged", "forced", "cancelled"] {
+        trees.push(claim_clone(&rig, &mut service, "build", name));
+    }
+    let api = serve(service);
+    // Each check outlasts the 30 seconds until the test says otherwise.
+    let command = rig.git_wrapper(
+        &api,
+        r#"
+case " $* " in
+    *" ls-remote --refs "*)
+        n=0
+        while [ ! -f "$HOME/fast" ] && [ -d "$HOME" ] && [ $n -lt 31 ]; do
+            sleep 1
+            n=$((n + 1))
+        done ;;
+esac
+"#,
+    );
+    let left = || trees.iter().filter(|t| t.join(".git").exists()).count();
+    let began = Instant::now();
+    let runner = rig.run_with(command, "1");
+    while requests(&api, "/claims").is_empty() {
+        // Checking every clone first would take over two minutes.
+        assert!(began.elapsed() < Duration::from_secs(90), "no start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(began.elapsed() >= Duration::from_secs(30));
+    assert!(left() >= trees.len() - 1, "the pass did not stop clearing");
+    fs::write(rig.path("home/fast"), "").unwrap();
+    until(|| (left() == 0).then_some(()));
+    let stderr = text(&runner.stop()).1;
+    assert!(!stderr.contains("keeping"), "{stderr}");
+}

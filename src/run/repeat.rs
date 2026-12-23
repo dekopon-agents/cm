@@ -107,7 +107,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let mut idle = Idle::default();
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
-    let mut clean = BTreeMap::new();
+    let mut cleanup = cleanup::Progress::default();
     let mut releasers = BTreeMap::<String, release::Releaser>::new();
     while !interrupt.wait(Duration::ZERO).await {
         let pass_lock = if matches!(scope, Scope::Standing) {
@@ -214,7 +214,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             history: &mut history,
             refusals: &mut refusals,
             setup_holds: &mut setup_holds,
-            clean: &mut clean,
+            cleanup: &mut cleanup,
             began: pass_time,
             every,
             key,
@@ -305,7 +305,7 @@ pub(super) struct Pass<'a> {
     history: &'a mut History,
     refusals: &'a mut Refusals,
     setup_holds: &'a mut BTreeSet<String>,
-    clean: &'a mut BTreeMap<PathBuf, cleanup::Stage>,
+    cleanup: &'a mut cleanup::Progress,
     began: SystemTime,
     every: Duration,
     /// The signing key, for the tokens each adjudicator session is handed.

@@ -1,11 +1,11 @@
 //! A launch log guards both cleanup steps. Exit frees scratch space, but
 //! only a terminal card can give up a retry source.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Interrupt, Lane, Pass, SHIP, history};
 use crate::api::types::StateView;
@@ -14,9 +14,20 @@ use crate::git;
 use crate::id::{Id, same};
 use crate::worktree::{self, ClaimFile};
 
-pub(super) enum Stage {
+/// Checking many old clones against a slow origin must not hold up a pass's starts.
+const BOUND: Duration = Duration::from_secs(30);
+
+enum Stage {
     WaitingForCard,
     Finished,
+}
+
+/// What the loop remembers between passes.
+#[derive(Default)]
+pub(super) struct Progress {
+    stages: BTreeMap<PathBuf, Stage>,
+    /// Clones already visited in a round that ran out of time. The next pass starts with the others.
+    visited: BTreeSet<PathBuf>,
 }
 
 enum Owner<'a> {
@@ -29,7 +40,8 @@ struct Sweep<'a> {
     lineage: &'a str,
     finished: BTreeMap<String, bool>,
     interrupt: &'a mut Interrupt,
-    clean: &'a mut BTreeMap<PathBuf, Stage>,
+    progress: &'a mut Progress,
+    began: Instant,
 }
 
 impl Pass<'_> {
@@ -45,14 +57,18 @@ impl Pass<'_> {
             lineage,
             finished: BTreeMap::new(),
             interrupt: self.interrupt,
-            clean: self.clean,
+            progress: self.cleanup,
+            began: Instant::now(),
         };
         for (lane, launch, card) in self.history.claimed_starts(claims) {
+            if sweep.over() {
+                return;
+            }
             let Some(root) = config.runner.lane(lane).and_then(Lane::worktrees) else {
                 continue;
             };
             let dir = root.join(launch.as_str());
-            if same(lane, SHIP) || matches!(sweep.clean.get(&dir), Some(Stage::Finished)) {
+            if same(lane, SHIP) || sweep.skips(&dir) {
                 continue;
             }
             let locks = match self.history.lock_logs(lane, launch) {
@@ -67,32 +83,36 @@ impl Pass<'_> {
                     .visit(&dir, card, Owner::Worker { lane, launch })
                     .await;
             }
-            if matches!(sweep.interrupt, Interrupt::Stopped) {
-                return;
-            }
         }
-        let Some(table) = &config.runner.adjudicate else {
-            return;
-        };
-        let sessions = match table.sessions(epoch) {
+        let table = config.runner.adjudicate.as_ref();
+        let sessions = match table.map_or(Ok(Vec::new()), |table| table.sessions(epoch)) {
             Ok(sessions) => sessions,
             Err(error) => {
                 tracing::info!("cm run: cannot find adjudicator sessions: {error}");
-                return;
+                Vec::new()
             }
         };
         for (dir, log, card) in sessions {
             if let Err(error) = sweep.session(&dir, &log, &card).await {
                 tracing::info!("cm run: keeping session {}: {error}", dir.display());
             }
-            if matches!(sweep.interrupt, Interrupt::Stopped) {
-                break;
-            }
+        }
+        if !sweep.over() {
+            sweep.progress.visited.clear();
         }
     }
 }
 
 impl Sweep<'_> {
+    fn over(&self) -> bool {
+        matches!(self.interrupt, Interrupt::Stopped) || self.began.elapsed() >= BOUND
+    }
+
+    fn skips(&self, dir: &Path) -> bool {
+        matches!(self.progress.stages.get(dir), Some(Stage::Finished))
+            || self.progress.visited.contains(dir)
+    }
+
     async fn session(&mut self, dir: &Path, log: &Path, card: &str) -> Result<(), Error> {
         if !is_dir(dir)? || !regular(log)? || metadata(&dir.join(".git"))?.is_some() {
             return Ok(());
@@ -103,15 +123,15 @@ impl Sweep<'_> {
         let mut todo = vec![dir.to_owned()];
         while let Some(parent) = todo.pop() {
             for child in directories(&parent)? {
+                if self.over() {
+                    return Ok(());
+                }
                 if child.ends_with(".cm") {
                     continue;
                 }
                 // Stop at the first checkout, including a linked worktree.
                 if metadata(&child.join(".git"))?.is_some() {
                     self.visit(&child, card, Owner::Session).await;
-                    if matches!(self.interrupt, Interrupt::Stopped) {
-                        return Ok(());
-                    }
                 } else {
                     todo.push(child);
                 }
@@ -121,9 +141,10 @@ impl Sweep<'_> {
     }
 
     async fn visit(&mut self, dir: &Path, card: &str, owner: Owner<'_>) {
-        if matches!(self.clean.get(dir), Some(Stage::Finished)) {
+        if self.skips(dir) {
             return;
         }
+        self.progress.visited.insert(dir.to_owned());
         if let Err(error) = self.clear(dir, card, owner).await {
             tracing::info!(card, "cm run: keeping {}: {error}", dir.display());
         }
@@ -156,14 +177,15 @@ impl Sweep<'_> {
         if !owned()? || self.interrupt.wait(Duration::ZERO).await {
             return Ok(());
         }
-        if !self.clean.contains_key(dir) {
+        if !self.progress.stages.contains_key(dir) {
             git::top(dir)?;
-            let protected = nested(dir)?;
+            let kept = kept(dir)?;
             if self.interrupt.wait(Duration::ZERO).await || !owned()? {
                 return Ok(());
             }
-            git::clean_ignored(dir, &protected)?;
-            self.clean.insert(dir.to_owned(), Stage::WaitingForCard);
+            git::clean_ignored(dir, &kept.checkouts, &kept.rules)?;
+            let stages = &mut self.progress.stages;
+            stages.insert(dir.to_owned(), Stage::WaitingForCard);
         }
         let finished = match self.finished.entry(card.to_ascii_lowercase()) {
             Entry::Occupied(entry) => *entry.get(),
@@ -186,14 +208,15 @@ impl Sweep<'_> {
             return Ok(());
         }
         // Report each retained clone once, even if origin cannot be reached.
-        self.clean.insert(dir.to_owned(), Stage::Finished);
+        let stages = &mut self.progress.stages;
+        stages.insert(dir.to_owned(), Stage::Finished);
         git::top(dir)?;
         worktree::disposable(dir)?;
         // Recheck after the network round trip, still holding the launch log.
         if self.interrupt.wait(Duration::ZERO).await || !owned()? {
             return Ok(());
         }
-        if !nested(dir)?.is_empty() || metadata(&dir.join(".git/worktrees"))?.is_some() {
+        if !kept(dir)?.checkouts.is_empty() || metadata(&dir.join(".git/worktrees"))?.is_some() {
             return Err(Error::Input("nested checkout or linked worktree".into()));
         }
         worktree::check_changes(dir)?;
@@ -204,16 +227,27 @@ impl Sweep<'_> {
     }
 }
 
+/// What clearing must leave, below a clone's top.
+#[derive(Default)]
+struct Kept {
+    checkouts: Vec<PathBuf>,
+    /// Folders that hold a `.gitignore`.
+    rules: Vec<PathBuf>,
+}
+
 // Never descend into a nested checkout, including a worktree with a .git file.
-// Look up .git by name so that the filesystem determines case sensitivity.
-fn nested(dir: &Path) -> Result<Vec<PathBuf>, Error> {
-    let mut found = Vec::new();
+// Look up both names so that the filesystem determines case sensitivity.
+fn kept(dir: &Path) -> Result<Kept, Error> {
+    let mut found = Kept::default();
     let mut todo = vec![dir.to_owned()];
     while let Some(parent) = todo.pop() {
         for child in directories(&parent)? {
             if metadata(&child.join(".git"))?.is_some() {
-                found.push(child);
+                found.checkouts.push(child);
             } else {
+                if metadata(&child.join(".gitignore"))?.is_some() {
+                    found.rules.push(child.clone());
+                }
                 todo.push(child);
             }
         }

@@ -68,7 +68,7 @@ class TestCIPolicy < Minitest::Test
     assert_equal linux[2]["uses"], cache["uses"]
     assert_equal({ "shared-key" => "cm-mac", "save-if" => linux[2].dig("with", "save-if") }, cache["with"])
 
-    targets = "--bin cm --test work --test reap"
+    targets = "--bin cm --test work"
     [[build, "Build", "test --locked #{targets} --no-run"], [run, "Tests", "test --locked #{targets}"]].each do |step, label, args|
       assert_equal %w[name run], step.keys.sort
       [0, 101].each { |status| assert_timed_step(step["run"], label, args, status) }
