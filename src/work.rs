@@ -2418,10 +2418,12 @@ pub struct ChildArgs {
     /// The child's lane.
     #[arg(long)]
     on: Id,
+    /// The child's card file. Without `--at`, `<cards folder>/<epoch>/<id>.md` in any checkout.
     #[arg(long)]
     file: PathBuf,
+    /// A commit origin's main holds the file at. Without it, cm puts the file on main itself.
     #[arg(long)]
-    at: String,
+    at: Option<String>,
     /// Put the child in front of the bug card's subject: the subject waits for it.
     #[arg(long)]
     front: bool,
@@ -2430,6 +2432,11 @@ pub struct ChildArgs {
 pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     let held = Held::new(ctx, &args.holder)?;
     let card = crate::stem(&args.file, args.card)?;
+    // First, since the line check can push a stop card.
+    let source = match args.at {
+        Some(at) => ChildFile::Registered(at),
+        None => ChildFile::Draft(child_draft(&args.file, &card, held.epoch())?),
+    };
     // A child on a person's lane is no version of any line: nothing more is read for it.
     if !crate::board::PEOPLE
         .iter()
@@ -2446,21 +2453,72 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
         })
         .await?;
     }
+    // The client next: without the lane's token, nothing is pushed.
+    let client = held.client(Signer::Lane)?;
+    let (file, published) = match source {
+        ChildFile::Registered(at) => (crate::git::registered(&args.file, &at)?, None),
+        ChildFile::Draft(draft) => {
+            let file = crate::git::publish_child(&draft)?;
+            let published = (file.path.clone(), file.commit.clone());
+            (file, Some(published))
+        }
+    };
     let body = types::ChildBody {
-        file: crate::git::registered(&args.file, &args.at)?,
+        file,
         follows: None,
         front: args.front,
         lane: args.on.to_string(),
     };
-    let client = held.client(Signer::Lane)?;
-    ctx.answer(&call!(
+    let created = call!(
         client,
         create_child,
         held.epoch().as_str(),
         held.claim(),
         card.as_str(),
         &body
-    )?)
+    );
+    match (created, published) {
+        (Ok(created), _) => ctx.answer(&created),
+        (Err(why), Some((path, commit))) => Err(Error::ChildUnregistered {
+            path,
+            commit,
+            why: Box::new(why),
+        }),
+        (Err(why), None) => Err(why),
+    }
+}
+
+/// Where a child's file comes from: a commit main holds (`--at`), or the checkout.
+enum ChildFile {
+    Registered(String),
+    Draft(crate::git::Draft),
+}
+
+/// The child's file, read once, and refused with every reason it is not `card`'s: its path,
+/// its folder on origin's main, and its header. Once pushed it could not be corrected.
+fn child_draft(file: &Path, card: &Id, epoch: &Id) -> Result<crate::git::Draft, Error> {
+    let draft = crate::git::Draft::anywhere(file)?;
+    let path = draft.path();
+    let own = format!("{epoch}/{card}.md");
+    let mut whys = Vec::new();
+    if path != own && !path.ends_with(&format!("/{own}")) {
+        whys.push(format!("this card's file is <cards folder>/{own}"));
+    } else if !draft.folder_on_main()? {
+        whys.push(format!(
+            "origin's main holds no such folder: a card goes in the {epoch}/ folder main already has"
+        ));
+    }
+    whys.extend(crate::plan::unfit(
+        draft.text(),
+        &format!("cmrn:{epoch}:card/{card}"),
+    ));
+    match whys.is_empty() {
+        true => Ok(draft),
+        false => Err(Error::Input(format!(
+            "{path}: {}: nothing was pushed or registered. Correct the file and run this again",
+            whys.join("; ")
+        ))),
+    }
 }
 
 #[derive(clap::Args)]
