@@ -178,6 +178,11 @@ pub fn ran(
     let executable = Path::new(program)
         .file_name()
         .and_then(|name| name.to_str());
+    if launch.claude(executable) {
+        // Claude's `git fsmonitor--daemon`, started to show what each command changed, can
+        // outlive it and hold hundreds of megabytes.
+        command.env("CLAUDE_CODE_BASH_EDIT_DIFF", "0");
+    }
     let options = match args {
         [exec, options @ ..] if exec == "exec" && executable == Some("codex") => {
             let options_only = || options.iter().take_while(|arg| *arg != "--");

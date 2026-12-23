@@ -474,7 +474,9 @@ for authentication. Mapped origins and lane fallbacks must omit inline credentia
 `worktrees` and `logs` directories can be relative to the runner's working directory.
 A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
-that lane receive the profile through `CLAUDE_CONFIG_DIR`.
+that lane receive the profile through `CLAUDE_CONFIG_DIR`. Every Claude that cm
+starts also gets `CLAUDE_CODE_BASH_EDIT_DIFF=0`, which turns off Claude Code's file-diff
+watcher, a `git fsmonitor--daemon` that can outlive its session.
 
 To give a Claude lane more than one account, list them in `profiles`, first choice first, in
 place of `profile`:
