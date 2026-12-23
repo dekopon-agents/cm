@@ -78,6 +78,19 @@ impl Drop for PassTimer {
     }
 }
 
+/// The time from one pass's start to the next, `--every` in seconds. Only a debug build, which
+/// the tests run, reads `CM_TEST_EVERY_MS`, so a test need not sleep whole seconds.
+fn interval(every: u64) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("CM_TEST_EVERY_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(every)
+}
+
 pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(), Error> {
     let (Some(every), Some(key), Some(lanes), Some(settings)) = (
         args.every,
@@ -98,7 +111,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let mut interrupt = Interrupt::Listening(signal);
     let mut reload_from = args.reload_from;
     let mut reload = None;
-    let every = Duration::from_secs(every);
+    let every = interval(every);
     let mut setups = SetupLanes::default();
     let mut refusals = Refusals::open(&dir, settings)?;
     let mut history = History::open(epoch)?;

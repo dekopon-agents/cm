@@ -341,12 +341,42 @@ fn serve_hook(rig: &Rig, lanes: Vec<Value>, refusals: usize) -> StandIn {
     api
 }
 
-/// At least `n` whole passes of a loop, then its log.
+/// A loop whose passes start 50 ms apart, or one after another when each takes longer.
+fn start(rig: &Rig, api: &StandIn) -> Runner {
+    let mut command = rig.cmd(api);
+    command.env("CM_TEST_EVERY_MS", "50");
+    rig.run_with(command, "1")
+}
+
+/// At least `n` whole passes of a loop, then its log. A pass that finds a deploy's turn still
+/// open is not one of the `n`: the answer comes when it comes, not at the next pass.
 fn passes(rig: &Rig, api: &StandIn, n: usize) -> String {
-    let before = requests(api, DEMAND).len();
-    let runner = rig.run(api, "1");
-    calls(api, DEMAND, before + n + 1);
+    let mut seen = requests(api, DEMAND).len();
+    let mut enough = seen + n + 1;
+    let runner = start(rig, api);
+    until(|| {
+        let now = requests(api, DEMAND).len();
+        if turn_open(rig) {
+            enough += now - seen;
+        }
+        seen = now;
+        (seen >= enough).then_some(())
+    });
     text(&runner.stop()).1
+}
+
+/// Whether `deploy.json` keeps a turn that was sent and whose answer no pass has read.
+fn turn_open(rig: &Rig) -> bool {
+    let Ok(kept) = fs::read(rig.path("state/cm/demo/deploy.json")) else {
+        return false;
+    };
+    // A test may have damaged the file.
+    let kept: Value = serde_json::from_slice(&kept).unwrap_or_default();
+    kept["releases"].as_object().is_some_and(|releases| {
+        releases
+            .values()
+            .any(|release| release["flight"]["stage"]["live"]["sent"].is_u64())
+    })
 }
 
 fn release_lines(log: &str) -> Vec<&str> {
@@ -1074,7 +1104,7 @@ fn no_webhook_file_logs_the_release_and_posts_nothing() {
 fn every_is_read_again_on_each_pass() {
     let (rig, _forge, head) = counted(7, &SIX);
     let api = serve(&rig, vec![]);
-    let runner = rig.run(&api, "1");
+    let runner = start(&rig, &api);
     let before = requests(&api, DEMAND).len();
     calls(&api, DEMAND, before + 2);
     assert_eq!(writes(&rig), Vec::<String>::new());
@@ -1126,7 +1156,7 @@ fn reload_after_damage(file: &str, broken: &str, diagnostic: &str) {
         }
         state.answer(req)
     });
-    let runner = rig.run(&api, "1");
+    let runner = start(&rig, &api);
     calls(&api, DEMAND, 4);
     let log = text(&runner.stop()).1;
     has_line(&log, "6 of 7 card merges");
@@ -2048,7 +2078,7 @@ fn chartless_cut_sends_and_checks_only_the_core_tag_and_never_deploys() {
 
 fn boot_error(rig: &Rig, api: &StandIn) -> String {
     let before = api.requests().len();
-    let out = rig.run(api, "1").output();
+    let out = start(rig, api).output();
     assert!(!out.status.success());
     assert_eq!(before, api.requests().len());
     text(&out).1

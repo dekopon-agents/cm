@@ -11,6 +11,11 @@ fork_workers() {
 }
 "#;
 
+/// The grace, in milliseconds, of a test whose worker has to finish its TERM handler within it,
+/// on a machine with every core busy.
+#[cfg(debug_assertions)]
+const HANDLED: &str = "2500";
+
 fn live_group(group: &str) -> Vec<String> {
     let out = Command::new("ps")
         .args(["-axo", "pgid=,stat=,pid="])
@@ -202,8 +207,9 @@ fn killing_cm_by_command_line_still_removes_the_harness_group() {
     }
 }
 
-// The debug trigger advances supervision to the cutoff. The grace still
-// runs in real time, and the release still names the claim's actual cutoff.
+// The debug trigger advances supervision to the cutoff. The release still names the claim's
+// actual cutoff. `cutoff_lets_the_harness_handle_term_then_kills_its_group` keeps the real
+// five-second grace, and the rest set `CM_TEST_GRACE_MS`.
 fn trigger_cutoff(path: &Path) -> u64 {
     let cutoff = now();
     std::fs::write(path, []).unwrap();
@@ -246,6 +252,7 @@ while [ ! -e .cm/exit ] && kill -0 "$!" 2>/dev/null; do sleep 0.03; done
                 let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
                 let mut cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
                     .env("CM_TEST_LEASE_CUTOFF", &trigger)
+                    .env("CM_TEST_GRACE_MS", "1000")
                     .args(["sh", "-c", script])
                     .stdout(Stdio::null())
                     .stderr(std::fs::File::create(&stderr.0).unwrap())
@@ -265,7 +272,7 @@ while [ ! -e .cm/exit ] && kill -0 "$!" 2>/dev/null; do sleep 0.03; done
                     None
                 };
                 let start = std::time::Instant::now();
-                let bound = std::time::Duration::from_secs(if cut { 14 } else { 3 });
+                let bound = std::time::Duration::from_secs(if cut { 10 } else { 3 });
                 let mut finished = cm.try_wait().unwrap().is_some();
                 while !finished && start.elapsed() < bound {
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -288,7 +295,7 @@ while [ ! -e .cm/exit ] && kill -0 "$!" 2>/dev/null; do sleep 0.03; done
                     "{reason}"
                 );
                 if let Some(cutoff) = cutoff {
-                    assert!(now() <= cutoff + 8);
+                    assert!(now() <= cutoff + 4);
                 }
             });
         }
@@ -432,7 +439,10 @@ wait
         "lane-a",
         &[],
         script,
-        &[("CM_TEST_LEASE_CUTOFF", trigger.to_str().unwrap())],
+        &[
+            ("CM_TEST_LEASE_CUTOFF", trigger.to_str().unwrap()),
+            ("CM_TEST_GRACE_MS", HANDLED),
+        ],
         Some(&bin),
     );
     assert!(out.status.success(), "{:?}", text(&out));
@@ -483,6 +493,7 @@ wait
     .env("CM_RUN_WORKER_LAUNCH", "launch-1")
     .env("CANCEL", status.with_extension("cancelled"))
     .env("CM_TEST_LEASE_CUTOFF", dir.path().join("cutoff"))
+    .env("CM_TEST_GRACE_MS", HANDLED)
     .args(["sh", "-c", script])
     .output()
     .unwrap();
@@ -512,6 +523,8 @@ sleep 30
                 let api = api(reply("work", "claim-1", &base, FAR), |_, _| None);
                 let mut cm = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
                     .env("CM_TEST_LEASE_CUTOFF", &trigger)
+                    // Each forked sleep lives a second, so the group is at its full size.
+                    .env("CM_TEST_GRACE_MS", "1000")
                     .args(["sh", "-c", &script])
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
@@ -522,7 +535,7 @@ sleep 30
                 let out = cm.wait_with_output().unwrap();
                 assert!(out.status.success(), "{:?}", text(&out));
                 assert_group_ended(&group);
-                assert!(now() <= cutoff + 8);
+                assert!(now() <= cutoff + 4);
                 assert!(results(&api)[0].path.ends_with("/release"));
             });
         }
@@ -540,6 +553,7 @@ fn cutoff_release_keeps_worker_arguments_private_even_when_unsent() {
     });
     let out = cm_work(&[], (&api.url, &tokens), &work, "lane-a", &[])
         .env("CM_TEST_LEASE_CUTOFF", dir.path().join("cutoff"))
+        .env("CM_TEST_GRACE_MS", "200")
         .env("CM_PATIENCE_SECONDS", "0")
         .arg("/usr/bin/env")
         .arg(format!("CM_TEST_VALUE={VALUE}"))

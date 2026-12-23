@@ -1233,13 +1233,22 @@ fn the_turn_is_held_no_longer_than_the_minutes_left() {
             streams.lock().unwrap().push(stream);
         }
     });
-    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
-    rig.settings(&text.replace(&format!("{}/webhooks/check", api.url), &url));
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&settings.replace(&format!("{}/webhooks/check", api.url), &url));
     passes(&rig, &api, 4);
     // Ten seconds are left when the pods come right.
     backdate(&rig, "since", 30 * 60 - 10);
     scene.argo.lock().unwrap().tree = tree(&new(), &new());
-    let log = passes(&rig, &api, 14);
+    // This loop runs as shipped: `--every 1` is a whole second from one pass to the next.
+    let before = requests(&api, DEMAND).len();
+    let runner = rig.run(&api, "1");
+    calls(&api, DEMAND, before + 15);
+    let log = text(&runner.stop()).1;
+    let began: Vec<u64> = run_lines(&log)
+        .filter(|line| line.starts_with(PASS_LINE))
+        .map(pass_time)
+        .collect();
+    assert!(began[14] - began[0] >= 13, "{log}");
     has(&log, "sent the check's turn; waiting for its answer");
     let line = has(
         &log,
