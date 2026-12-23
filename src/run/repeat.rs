@@ -571,7 +571,8 @@ impl Pass<'_> {
             return Ok(());
         }
         // A worker may have finished during the pass, even if the board failed.
-        if self.spend_held().await {
+        // Reading its spend can wait on the network, so look for a stop again.
+        if self.spend_held().await || self.interrupted().await {
             return Ok(());
         }
         // A retry can succeed after this pass has already held the lane.
@@ -877,11 +878,13 @@ impl Pass<'_> {
                 let started = async {
                     History::save_target(ready.logs(), &launch, card)?;
                     let authorize = async || {
-                        setup = self.refresh_starts(lane);
-                        if matches!(setup, Starts::Hold) || self.refused(account_name.as_deref()) {
+                        // The spend read can wait on the network. A stop or another worker's
+                        // refusal can arrive meanwhile, so nothing after it may wait.
+                        if self.spend_held().await || self.interrupted().await {
                             return None;
                         }
-                        if self.spend_held().await {
+                        setup = self.refresh_starts(lane);
+                        if matches!(setup, Starts::Hold) || self.refused(account_name.as_deref()) {
                             return None;
                         }
                         let now = OffsetDateTime::now_utc();
