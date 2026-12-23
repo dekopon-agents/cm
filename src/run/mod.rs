@@ -100,6 +100,10 @@ pub struct RunArgs {
     lanes: Option<PathBuf>,
     /// TOML runner settings file with harness commands and lane directories.
     ///
+    /// A Claude lane or adjudicator's kit names its account with profile = "a", or several with
+    /// profiles = ["a", "b"], first choice first: a later one starts work only while every
+    /// earlier one is held or needs push_through.
+    ///
     /// Set `ceiling` under `[lanes.<name>]` to limit wasted starts per hour (default: 6).
     ///
     /// Set `spend_limit_usd` under `[run]` to hold all starts at that amount until `cm spend reset`.
@@ -298,6 +302,12 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
     };
     // Confirmed launches can finish setup even when either API read fails.
     mode.refresh_setups(events.as_ref().map_or(&[], |e| e.entries.as_slice()));
+    // One reading of each account serves the whole pass, taken before its first start.
+    let mut gates = repeat::Gates::new();
+    let sessions = match &mut mode {
+        Mode::Loop(pass) if pass.standing() => pass.sessions(epoch, &mut gates).await,
+        _ => None,
+    };
     let unread = |why: &String| Error::Input(format!("the events could not be read: {why}"));
     let lanes = demand.as_ref().map_or(&[][..], |d| d.lanes.as_slice());
     let mut faulted = Vec::new();
@@ -335,7 +345,10 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
             }
         }
         (Mode::Loop(pass), _, Ok(events)) => {
-            if let Err((span, error)) = pass.work(ctx, epoch, lanes, events, demand_time).await {
+            if let Err((span, error)) = pass
+                .work(ctx, epoch, lanes, events, demand_time, &mut gates)
+                .await
+            {
                 span.in_scope(|| fail("stalls", error));
             }
         }
@@ -348,7 +361,9 @@ async fn pass(ctx: &Ctx, epoch: &Id, mut mode: Mode<'_>) -> Result<(), Error> {
         if !pass.standing() {
             return Ok(());
         }
-        pass.adjudicate(ctx, epoch).await;
+        if let Some(sessions) = sessions {
+            pass.adjudicate(ctx, epoch, sessions, &mut gates).await;
+        }
         if pass.interrupted().await {
             return Ok(());
         }

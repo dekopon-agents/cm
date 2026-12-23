@@ -26,7 +26,10 @@ enum Reason {
 #[derive(PartialEq, Eq)]
 enum Cause {
     Refused,
+    /// The only account's, read or not: its own notes say which.
     Gauge(Window),
+    Ceiling(Window),
+    Unread(Window),
 }
 
 /// One held line for every account, and its reason without the readings, which change.
@@ -34,7 +37,9 @@ fn accounts_held(held: &[(Account<'_>, Why<'_>)]) -> (Vec<(String, Cause)>, Stri
     let reason = held.iter().map(|(account, why)| {
         let cause = match why {
             Why::Refused => Cause::Refused,
-            Why::Gauge(held) => Cause::Gauge(held.window),
+            Why::Gauge(only) if held.len() == 1 => Cause::Gauge(only.window),
+            Why::Gauge(held) if held.read => Cause::Ceiling(held.window),
+            Why::Gauge(held) => Cause::Unread(held.window),
         };
         (account.to_string(), cause)
     });

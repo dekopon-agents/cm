@@ -678,7 +678,8 @@ enum State {
 pub(super) struct Held {
     pub(super) window: Window,
     pub(super) detail: String,
-    read: bool,
+    /// At a ceiling by a real reading, not held for want of one.
+    pub(super) read: bool,
 }
 
 impl fmt::Display for Held {

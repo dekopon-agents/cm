@@ -2074,7 +2074,7 @@ fn a_lane_moves_to_its_second_account_only_while_the_first_is_held() {
 }
 
 /// The first worker on `profile` is refused by the vendor. Every other one finishes.
-fn refused_once_on(rig: &Rig, profile: &str) {
+pub(super) fn refused_once_on(rig: &Rig, profile: &str) {
     fs::write(rig.path("home/event"), refusals::CLAUDE).unwrap();
     tool(
         &rig.path("bin"),
@@ -2237,6 +2237,39 @@ fn a_lane_is_held_once_for_all_its_accounts_and_again_when_a_reason_changes() {
         stalls
             .iter()
             .all(|stall| stall.json()["card"] == "also-full"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_ceiling_after_an_unread_gauge_is_a_new_reason_among_several_accounts() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    rig.reads("one", &windows(None, Some(90)));
+    rig.reads("two", "bad JSON");
+    let gauge = rig.path("home/gauge-claude:two.json");
+    let state = rig.basic(vec![lane("review", &["a"], 1, 0)]);
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            pass.set(pass.get() + 1);
+            if pass.get() == 3 {
+                fs::write(&gauge, windows(None, Some(95))).unwrap();
+            }
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 5);
+    let log = text(&runner.stop()).1;
+    let holds = lane_holds(&log, "review");
+    assert_eq!(holds.len(), 2, "{log}");
+    assert!(
+        holds[0].contains("claude:two weekly gauge: weekly gauge unread"),
+        "{log}"
+    );
+    assert!(
+        holds[1].contains("claude:two weekly gauge: 95% weekly"),
         "{log}"
     );
 }

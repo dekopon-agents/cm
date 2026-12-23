@@ -1052,3 +1052,42 @@ fn a_named_wait_ends_only_when_every_listed_account_is_at_a_ceiling() {
         ],
     );
 }
+
+#[test]
+fn a_named_wait_ends_at_the_ceilings_even_for_an_account_its_vendor_refused() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    rig.reads("one", r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#);
+    gauges::refused_once_on(&rig, "two");
+    let state = rig.basic(vec![]);
+    let gauge = rig.path("home/gauge-claude:two.json");
+    let busy = Cell::new(false);
+    let api = serve(move |req| match req.path.as_str() {
+        "/health" => health("0.2.11"),
+        DEMAND => {
+            let row = lane("review", &["A", "B"], u32::from(!busy.get()), 0);
+            (200, json!({"lanes": [row]}).to_string())
+        }
+        BOARD => live(json!([card("A", "review"), card("B", "review")])),
+        path => {
+            if path.ends_with("/starts") {
+                busy.set(true);
+            } else if path.ends_with("/release") {
+                let full = r#"[{"usage":{"secondary":{"usedPercent":100}}}]"#;
+                fs::write(&gauge, full).unwrap();
+                busy.set(false);
+            }
+            state.answer(req)
+        }
+    });
+    let log = text(&named(&rig, &api).finish()).1;
+    assert_eq!(requests(&api, "/starts").len(), 1, "{log}");
+    logging::has(&log, &["claude:two held until", "the vendor refused"]);
+    logging::has(
+        &log,
+        &[
+            "cm run: A held by claude:one weekly gauge: 95% weekly",
+            "; claude:two weekly gauge: 100% weekly",
+        ],
+    );
+}

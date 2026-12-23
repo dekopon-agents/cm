@@ -3090,7 +3090,10 @@ cat "$HOME/used${CLAUDE_CONFIG_DIR##*/}"
         for recorded in [false, true] {
             let _ = std::fs::remove_file(op.path("gauge-calls"));
             let api = work_api(op.claim());
+            let otlp = common::telemetry::collector();
             let mut cm = op.work(&api);
+            cm.env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+                .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json");
             cm.arg("--settings").arg(&path);
             if recorded {
                 cm.args(["--launch", &format!("recorded-{weekly}")]);
@@ -3101,6 +3104,21 @@ cat "$HOME/used${CLAUDE_CONFIG_DIR##*/}"
             assert_eq!(ran, expected.to_str().unwrap());
             let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
             assert_eq!(calls, reads);
+            use common::telemetry::{attribute, named, spans};
+            let all = spans(&otlp, "/v1/traces", "Human decision needed");
+            let account = expected.file_name().unwrap().to_str().unwrap();
+            let account = account.replace(".claude-", "claude:");
+            for name in ["cm.start", "cm.claim", "cm.worker"] {
+                if recorded && name == "cm.start" {
+                    continue;
+                }
+                let span = named(&all, name);
+                assert_eq!(
+                    attribute(span, "cm.account")["stringValue"],
+                    account,
+                    "{name}"
+                );
+            }
         }
     }
     used("testing", 0, 95);

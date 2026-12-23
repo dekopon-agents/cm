@@ -403,8 +403,8 @@ a pass, the lane's starts end there and the next pass picks again. A running wor
 moved. Every name in the list must be one `profile` accepts. An empty list, a name given twice,
 a missing directory, or both keys together stop that lane alone.
 
-Before the pass sends any starts, it reads each account needed for those starts with
-`codexbar`. It checks the 5-hour window (`usage.primary` with `windowMinutes = 300`) and
+Before the pass sends any starts, it reads each account needed for those starts, a lane's or an
+adjudication session's, once with `codexbar`. It checks the 5-hour window (`usage.primary` with `windowMinutes = 300`) and
 the weekly window (`usage.secondary`). An account can have either or both. At or above
 either ceiling, cm pauses new starts on that account. Each pass reads again. Starts
 resume as soon as the reading shows room, even if the settings haven't changed.
@@ -1155,7 +1155,8 @@ under the lane `adjudicate`, priced from `[prices]`, whether or not it wrote.
 The runner takes no move of its own on the menu: what to escalate is the session's, by the
 skill. Each start writes `<logs>/<launch>.log` and `<launch>.yield.json`, naming the yield and
 its epoch. The loop remembers these and usage refusals across restarts. A pass holds
-`<logs>/adjudicate.lock` while it reads and writes them, so loops sharing `logs` take turns. A session that ends
+`<logs>/adjudicate.lock` from reading them, before its lanes' starts, to writing them, so loops
+sharing `logs` take turns. A session that ends
 with its yield still listed has stalled unless the vendor refused it before any token use.
 The loop retries when the account can start again. After `[run] adjudicate_tries`
 stalls (default 2), the loop escalates the yield itself, with a why naming the stalled starts,

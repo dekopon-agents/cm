@@ -379,8 +379,8 @@ struct PlannedLane<'a, 'c> {
     budget: Budget,
 }
 
-/// The gauges one duty has read this pass, each at most once.
-type Gates<'c, 'o> = BTreeMap<Account<'c>, Gate<'o>>;
+/// The gauges read this pass, each at most once, for the lanes and adjudication alike.
+pub(super) type Gates<'c, 'o> = BTreeMap<Account<'c>, Gate<'o>>;
 
 enum Pick<'c> {
     Start(Login<&'c str>),
@@ -425,7 +425,7 @@ fn at_ceilings<'c>(gates: &Gates<'c, '_>, listed: &[Account<'c>]) -> Option<Stri
     held.map(|held| held.join("; "))
 }
 
-impl Pass<'_> {
+impl<'p> Pass<'p> {
     pub(super) fn standing(&self) -> bool {
         matches!(self.scope, Scope::Standing)
     }
@@ -510,12 +510,16 @@ impl Pass<'_> {
                     entry.insert(gate)
                 }
             };
+            // Asked even of a refused account: a gauge at its ceiling is what ends a named
+            // run's wait.
+            let until = entries.push_through.get(&key);
+            let allows = gate
+                .permission(account, until, OffsetDateTime::now_utc())
+                .into();
             seen.push(if self.refused(Some(&key)) {
                 Allows::Nothing
             } else {
-                let until = entries.push_through.get(&key);
-                gate.permission(account, until, OffsetDateTime::now_utc())
-                    .into()
+                allows
             });
         }
     }
@@ -532,6 +536,7 @@ impl Pass<'_> {
         lanes: &[types::LaneDemand],
         events: &types::Events,
         demand: DemandTime,
+        gates: &mut Gates<'p, 'p>,
     ) -> super::FilingResult {
         if self.interrupted().await {
             return Ok(());
@@ -620,7 +625,14 @@ impl Pass<'_> {
             }
             let before = self.named_blocks.len();
             let in_flight = self
-                .starts(ctx, epoch, lanes, (events, history), demand, &faulted)
+                .starts(
+                    ctx,
+                    epoch,
+                    lanes,
+                    (events, history, gates),
+                    demand,
+                    &faulted,
+                )
                 .await;
             self.refresh_outcomes();
             if let Scope::Named(family) = self.scope {
@@ -733,7 +745,7 @@ impl Pass<'_> {
         ctx: &Ctx,
         epoch: &Id,
         lanes: &'a [types::LaneDemand],
-        (events, mut history): (&types::Events, history::History),
+        (events, mut history, gates): (&types::Events, history::History, &mut Gates<'p, 'p>),
         demand: DemandTime,
         faulted: &[LaneFault],
     ) -> BTreeSet<&'a str> {
@@ -870,12 +882,11 @@ impl Pass<'_> {
         let Ok(config) = self.config else {
             return in_flight;
         };
-        let mut gates = Gates::new();
         for plan in planned.iter_mut().filter(|plan| !plan.cards.is_empty()) {
             let Ready::Model(model) = &plan.ready else {
                 continue;
             };
-            match self.pick(&model.logins, &config.accounts, &mut gates).await {
+            match self.pick(&model.logins, &config.accounts, gates).await {
                 Pick::Start(login) => plan.picked = Some(login),
                 Pick::Held => {}
                 Pick::Interrupted => return in_flight,
@@ -1029,7 +1040,7 @@ impl Pass<'_> {
                 if !self.standing()
                     && !plan.unknown_target
                     && !plan.cards.is_empty()
-                    && let Some(detail) = at_ceilings(&gates, &listed)
+                    && let Some(detail) = at_ceilings(gates, &listed)
                 {
                     self.block_named(plan.row, format!("held by {detail}"));
                 }
@@ -1038,10 +1049,10 @@ impl Pass<'_> {
         }
         // A later lane may be the first to encounter an account's gauge hold.
         for (lane, listed, picked) in waiting {
-            if let Some(held) = all_held(self.refusals, &gates, &listed) {
+            if let Some(held) = all_held(self.refusals, gates, &listed) {
                 self.account_holds.insert(lane.to_owned());
                 self.notices.accounts_hold(lane, &held);
-            } else if picked.is_some_and(|account| why(self.refusals, &gates, account).is_some()) {
+            } else if picked.is_some_and(|account| why(self.refusals, gates, account).is_some()) {
                 // Its account ran out part-way through the pass. The next one picks again.
                 self.account_holds.insert(lane.to_owned());
             }

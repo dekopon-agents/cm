@@ -836,7 +836,8 @@ struct ClaimRequest<'a> {
     lane: &'a Id,
     launch: &'a Id,
     card: Option<&'a Id>,
-    account: Option<&'a str>,
+    /// A manual worker's, whose account is picked only as its first request is sent.
+    plan: Option<&'a WorkerPlan>,
     trace: telemetry::Claim,
     resume: Option<&'a WorkerPlan>,
     status: Option<&'a Path>,
@@ -892,6 +893,10 @@ impl ClaimRequest<'_> {
                 })
             }))
             .await;
+        let account = self
+            .plan
+            .and_then(WorkerPlan::configured_account)
+            .or_else(telemetry::account);
         self.trace.answered(
             telemetry::Launch {
                 epoch: epoch.as_str(),
@@ -899,7 +904,7 @@ impl ClaimRequest<'_> {
                 card: None,
                 card_kind: None,
                 lane: lane.as_str(),
-                account: self.account,
+                account: account.as_deref(),
             },
             body.card.as_deref(),
             &reply,
@@ -1341,7 +1346,6 @@ async fn take(
             .inspect_err(before_claim)
     };
     let mut tip = if manual { None } else { main_tip()? };
-    let account = telemetry::account();
     let start = if let Launch::New(_) = launch {
         let trace = Reserved::new();
         if let Err(error) = trace.scope(launch.record(epoch, &args.lane, mode)).await {
@@ -1361,12 +1365,11 @@ async fn take(
     if manual {
         tip = main_tip()?;
     }
-    let resume = match (launch, mode) {
-        (Launch::Recorded(_), Take::ConfiguredWorker { plan, .. } | Take::ExplicitWorker(plan)) => {
-            Some(plan)
-        }
-        _ => None,
+    let plan = match mode {
+        Take::ConfiguredWorker { plan, .. } | Take::ExplicitWorker(plan) => Some(plan),
+        Take::Claim | Take::LoopWorker => None,
     };
+    let resume = plan.filter(|_| matches!(launch, Launch::Recorded(_)));
     let launch = launch.id();
     let mut request = ClaimRequest {
         trace: telemetry::Claim::new(start),
@@ -1377,7 +1380,7 @@ async fn take(
         lane: &args.lane,
         launch,
         card: args.card.as_ref(),
-        account: account.as_deref(),
+        plan,
     };
     let acquired = match clone {
         Some((dir, origins)) => {

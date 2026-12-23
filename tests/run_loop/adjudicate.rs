@@ -802,7 +802,62 @@ fn a_session_starts_on_the_second_account_while_the_first_is_held() {
     let log = text(&runner.stop()).1;
     let session = fs::read_to_string(rig.path(&format!("logs/adjudicate/{launch}.log"))).unwrap();
     assert!(session.contains("profile=.claude-two"), "{session}\n{log}");
+    logging::has(
+        &log,
+        &[
+            &format!("cm run: adjudicate: started {launch} for {YIELD} on claude:two"),
+            r#"account="claude:two""#,
+        ],
+    );
     assert!(!log.contains("adjudicate held"), "{log}");
+}
+
+/// One pass starts a worker and a session. Each account is read once for both, and before
+/// either starts.
+#[test]
+fn a_pass_with_a_card_and_a_yield_reads_each_account_once_before_any_start() {
+    for (lane_lists, kit_lists, reads) in [
+        ("['one', 'two']", "['one', 'two']", ["one", "two"]),
+        // The session's account is one no lane lists.
+        ("['two']", "['one', 'three']", ["one", "two"]),
+    ] {
+        let rig = Rig::new();
+        rig.configure(&[("build", "claude-print", "model-b", "low")]);
+        let build = rig.lane_settings("build", &format!("profiles = {lane_lists}"));
+        listing(&rig, &build);
+        create(&rig.path("home/.claude-three"));
+        let settings = read(rig.dir.path(), "settings.toml");
+        let kit = settings.strip_suffix("['one', 'two']\n").unwrap();
+        rig.settings(&format!("{kit}{kit_lists}\n"));
+        let first = if kit_lists.contains("three") { 0 } else { 95 };
+        tool(
+            &rig.path("bin"),
+            "codexbar",
+            &format!(
+                r#"profile=${{CLAUDE_CONFIG_DIR##*/.claude-}}
+if [ -n "$(ls {logs:?} 2>/dev/null)" ]; then profile="$profile after a start"; fi
+echo "$profile" >> "$HOME/reads"
+used=0
+if [ "$profile" = one ]; then used={first}; fi
+printf '[{{"usage":{{"secondary":{{"usedPercent":%s}}}}}}]\n' "$used"
+"#,
+                logs = rig.path("logs/build"),
+            ),
+        );
+        let state = rig.basic(vec![lane("build", &["card-1"], 1, 0)]);
+        let (api, _) = serve_with_workers(state, vec![yield_line(YIELD, 41)]);
+        let runner = rig.run(&api, "60");
+        calls(&api, "/build/starts", 1);
+        let launch = until(|| rig.sessions().first().map(|(launch, _)| launch.clone()));
+        until(|| (!rig.path(&format!("sessions/{launch}.tokens")).exists()).then_some(()));
+        let log = text(&runner.stop()).1;
+        let mut seen: Vec<_> = read(&rig.path("home"), "reads")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        seen.sort();
+        assert_eq!(seen, reads, "{log}");
+    }
 }
 
 #[test]
