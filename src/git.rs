@@ -111,9 +111,13 @@ pub(crate) fn base_command(dir: &Path) -> Spec {
 
 /// Keep an explicit SSH choice from the environment or Git's effective configuration.
 /// On the default OpenSSH path, stop password, key passphrase and host-key questions.
-pub fn command(dir: &Path) -> Result<Spec, Error> {
+/// Only a `Class::Network` command opens a connection, so only it asks Git for the choice.
+pub(crate) fn command(dir: &Path, class: Class) -> Result<Spec, Error> {
     let mut command = base_command(dir);
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+    if class == Class::Network
+        && std::env::var_os("GIT_SSH_COMMAND").is_none()
+        && std::env::var_os("GIT_SSH").is_none()
+    {
         let args = ["config", "--get", "core.sshCommand"];
         let configured = command
             .clone()
@@ -153,7 +157,7 @@ fn failed(dir: &Path, args: &[&str], why: String) -> Error {
 }
 
 fn run_class(dir: &Path, args: &[&str], class: Class) -> Result<Output, Error> {
-    Ok(command(dir)?
+    Ok(command(dir, class)?
         .args(args)
         .start(&shown(dir, args), Mode::run(class))?)
 }
@@ -264,7 +268,7 @@ pub(crate) fn push_to(
         "--quiet"
     };
     let said = ["push", reporting, "--no-follow-tags", shown, &refspec];
-    let mut push = command(dir)?;
+    let mut push = command(dir, Class::Network)?;
     let hooks = start
         .map(|start| guard_push(dir, &mut push, start))
         .transpose()?;
@@ -621,7 +625,7 @@ pub(crate) fn fetch_reload(dir: &Path, cancelled: &AtomicBool) -> Result<Oid, Er
     fetch_tip(dir, "main", History::Reload, |args, class| {
         // Keep local cleanup available after an interrupted fetch.
         if class == Class::Network {
-            Ok(command(dir)?.args(args).start_until(
+            Ok(command(dir, class)?.args(args).start_until(
                 &shown(dir, args),
                 Mode::run(class),
                 cancelled,
@@ -775,21 +779,6 @@ pub(crate) fn pinned(
     )))
 }
 
-/// When `commit` was committed, in seconds since 1970, as its committer line says: read by
-/// plumbing, so no `log.*` setting changes it.
-pub fn committed_at(root: &Path, commit: &Oid) -> Result<i64, Error> {
-    let args = ["cat-file", "commit", commit.as_str()];
-    let object = git(root, &args)?;
-    object
-        .lines()
-        .take_while(|line| !line.is_empty())
-        .find_map(|line| line.strip_prefix("committer "))
-        .and_then(|committer| committer.rsplit(' ').nth(1))
-        .ok_or_else(|| failed(root, &args, "it has no committer time".to_owned()))?
-        .parse()
-        .map_err(|e| failed(root, &args, format!("its committer time: {e}")))
-}
-
 /// The commit of `head`'s history that last changed `path`, by plumbing that reads no
 /// `log.*` setting. The only way cm names it.
 pub fn last_change(root: &Path, head: &Oid, path: &str) -> Result<Oid, Error> {
@@ -854,10 +843,6 @@ impl Draft {
         })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -870,19 +855,19 @@ impl Draft {
 /// A draft not yet on `origin/main`, put there and read at the commit that did it: the bytes
 /// read once, committed alone on main's fetched tip, pushed without force, and pushed once
 /// more on main's new tip if Git refuses the push because main moved. A file main already
-/// holds as written is read at that tip; one main holds with other bytes is refused, since a
-/// registered file is never edited. The checkout must hold nothing origin's main lacks. Its
-/// `main` moves only by fast-forward: to the new tip before the retry, and to the pushed
-/// commit once that lands. The commit's message is `Add <path>`, with `body` under it when
-/// given.
-pub fn publish(draft: &Draft, body: Option<&str>) -> Result<FileBody, Error> {
+/// holds as written is read at the commit that last changed it, so a registration run again
+/// sends the commit it sent before; one main holds with other bytes is refused. The checkout
+/// must hold nothing origin's main lacks. Its `main` moves only by fast-forward: to the new
+/// tip before the retry, and to the pushed commit once that lands. The commit's message is
+/// `Add <path>`.
+pub fn publish(draft: &Draft) -> Result<FileBody, Error> {
     let Draft {
         root,
         path,
         mode,
         text,
     } = draft;
-    land(root, path, text.as_bytes(), mode, body, Checkout::Follows)
+    land(root, path, text.as_bytes(), mode, Checkout::Follows)
 }
 
 /// What a commit put on origin's main does to the checkout it was made from.
@@ -896,10 +881,9 @@ enum Checkout {
 }
 
 /// `text` as `path` alone on origin's main, as [`publish`] puts a card file there, without
-/// moving the checkout at `root`, which may be detached or on any branch. One main already
-/// holds as written is read at its tip; one it holds with other bytes is refused.
+/// moving the checkout at `root`, which may be detached or on any branch.
 pub fn put_on_main(root: &Path, path: &str, text: &str) -> Result<FileBody, Error> {
-    land(root, path, text.as_bytes(), "100644", None, Checkout::Stays)
+    land(root, path, text.as_bytes(), "100644", Checkout::Stays)
 }
 
 /// The one-file commit on main's fetched tip, pushed, and pushed once more on the new tip
@@ -909,7 +893,6 @@ fn land(
     path: &str,
     bytes: &[u8],
     mode: &str,
-    body: Option<&str>,
     checkout: Checkout,
 ) -> Result<FileBody, Error> {
     for retry in [false, true] {
@@ -917,10 +900,10 @@ fn land(
         if !literal(root, &["ls-tree", "--full-tree", tip.as_str(), "--", path])?.is_empty() {
             let held = revision(root, path, &tip)?;
             return match held.hash == sha256(bytes) {
-                true => Ok(held),
-                false => Err(Error::Input(format!(
-                    "origin's main {tip} already holds {path} with other content, and a registered file is never edited: register it as main has it (--at {tip}), or write the change as a new file"
-                ))),
+                true => revision(root, path, &last_change(root, &tip, path)?),
+                false => Err(Error::Input(
+                    "main already holds this path with other content. If no card was registered from it, commit your version and register it with `--at`".to_owned(),
+                )),
             };
         }
         if checkout == Checkout::Follows {
@@ -931,7 +914,7 @@ fn land(
         }
         let blob = blob(root, bytes)?;
         let entry = format!("{mode},{blob},{path}");
-        let commit = commit_files(root, &tip, &format!("Add {path}"), &[&entry], body)?;
+        let commit = commit_files(root, &tip, &format!("Add {path}"), &[&entry], None)?;
         match push_main(root, &commit) {
             Ok(Pushed::Landed) => {
                 if checkout == Checkout::Follows {
@@ -1051,7 +1034,7 @@ fn fast_forward(root: &Path, to: &Oid) -> Result<String, Error> {
 /// file again, and with no `.gitattributes` filter.
 fn blob(root: &Path, bytes: &[u8]) -> Result<String, Error> {
     let args = ["hash-object", "-w", "--no-filters", "--stdin"];
-    let out = command(root)?.args(args).start(
+    let out = command(root, Class::Local)?.args(args).start(
         &shown(root, &args),
         Mode::Run {
             class: Class::Local,
