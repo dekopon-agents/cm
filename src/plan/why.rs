@@ -210,7 +210,8 @@ impl Reads<'_> {
                     }
                     for write in &child.history {
                         if !write.opened.is_empty()
-                            && crate::line::judged(write).is_some_and(|(gate, _)| same(gate, &name))
+                            && crate::line::judged(write)
+                                .is_some_and(|(gate, _, _)| same(gate, &name))
                         {
                             names.extend(write.opened.iter().cloned());
                         }
@@ -240,7 +241,7 @@ fn verdict(card: &CardView) -> Option<VerdictWord> {
     match &card.detail.standing {
         StateView::JudgedView(j) => Some(j.verdict),
         StateView::ForcedView(_) => card.history.iter().rev().find_map(|write| {
-            let (gate, verdict) = crate::line::judged(write)?;
+            let (gate, verdict, _) = crate::line::judged(write)?;
             verdict.filter(|_| same(gate, &card.line.card))
         }),
         _ => None,

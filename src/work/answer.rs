@@ -6,7 +6,6 @@ use super::{
 use crate::api::{self, types};
 use crate::error::Error;
 use crate::id::{Id, same};
-use crate::reason::{Decision, Flag, Reason};
 use crate::telemetry::{Launch, Reserved};
 use crate::{Ctx, plan};
 use types::{ClaimReply, RoleView, StateView, StateWord};
@@ -22,8 +21,7 @@ pub(crate) struct Args {
     /// front child's registered commit.
     #[arg(long)]
     commit: String,
-    /// The answer, kept as a claim note. Required. With resume or replace it is one line,
-    /// and the result's reason in the card's history too.
+    /// Keep the answer as a claim note. Required with ship.
     #[arg(long)]
     summary: Option<String>,
     /// Resume the answer under an existing launch.
@@ -131,15 +129,10 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), Error> {
     let seen = plan::view(epoch, &args.card).await?;
     let lane: Id = "owner".parse().map_err(Error::Input)?;
     let card = selector(epoch, &lane, &args, &seen)?;
-    let reason = || Reason::given(Flag::Summary, args.summary.clone());
     let body = match args.word {
-        Word::Resume => {
-            let (word, reason) = (types::RemedyWord::Resume, reason()?);
-            bug_report(Some(Decision { word, reason }), args.commit, None)
-        }
+        Word::Resume => bug_report(Some(types::RemedyWord::Resume), args.commit, None),
         Word::Replace => {
-            let bug = args.card.as_str();
-            super::replacement(epoch, bug, Some(&args.commit), reason()?, None).await?
+            super::replacement(epoch, args.card.as_str(), Some(&args.commit), None).await?
         }
         Word::Ship => submission(commit_revision(args.commit), Vec::new(), None),
     };

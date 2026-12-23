@@ -114,39 +114,12 @@
         "title": "CancelBody",
         "type": "object"
       },
-      "CapCause": {
-        "additionalProperties": false,
-        "description": "A counter that reached its cap, and the bug card filed for it.",
-        "properties": {
-          "bug": {
-            "type": "string"
-          },
-          "cap": {
-            "format": "uint32",
-            "type": "integer"
-          },
-          "counter": {
-            "$ref": "#/components/schemas/CounterWord"
-          }
-        },
-        "required": [
-          "counter",
-          "cap",
-          "bug"
-        ],
-        "title": "CapCause",
-        "type": "object"
-      },
       "CardBody": {
         "additionalProperties": false,
         "description": "A card's file and the lane it is written for.",
         "properties": {
           "file": {
             "$ref": "#/components/schemas/FileBody"
-          },
-          "follows": {
-            "description": "An earlier work card's local id. Omit to start a new line.",
-            "type": "string"
           },
           "lane": {
             "type": "string"
@@ -216,32 +189,11 @@
         "title": "CardLine",
         "type": "object"
       },
-      "CardNoteBody": {
-        "additionalProperties": false,
-        "description": "An admin may record the owner's answer by naming the commit holding it.",
-        "properties": {
-          "answer": {
-            "description": "40 hex characters. The API does not fetch the commit.",
-            "type": "string"
-          },
-          "note": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "note"
-        ],
-        "title": "CardNoteBody",
-        "type": "object"
-      },
       "CardNoteView": {
         "additionalProperties": false,
         "description": "A note written without a claim, in event order.",
         "properties": {
           "actor": {
-            "type": "string"
-          },
-          "answer": {
             "type": "string"
           },
           "at": {
@@ -267,7 +219,7 @@
       },
       "CardView": {
         "additionalProperties": false,
-        "description": "`merge_commit` is the merge commit of the ship gate that shipped the card. `lineage`\nis the epoch's lineage the view was read in. An edit sends it with the card's count of\nedits, a forced release or ship with its generation and count of submissions, a forced\ncancel or reset alone, and a packet fault's claim selector with its card and generation.\n`history` is every write that changed the card or whose receipt names it.\n`transitions` is what each changed, from what to what and why, and `lanes` the lanes the\ncard went down, both oldest first. They begin at `transitions_from`, the first write of\nthe epoch recorded so, left out while there is none; earlier writes are in `history`\nalone.",
+        "description": "`merge_commit` is the merge commit of the ship gate that shipped the card. `lineage`\nis the epoch's lineage the view was read in. An edit sends it with the card's count of\nedits, a forced release or ship with its generation and count of submissions, a forced\ncancel or reset alone, and a packet fault's claim selector with its card and generation.",
         "properties": {
           "detail": {
             "$ref": "#/components/schemas/Detail"
@@ -275,12 +227,6 @@
           "history": {
             "items": {
               "$ref": "#/components/schemas/Logged"
-            },
-            "type": "array"
-          },
-          "lanes": {
-            "items": {
-              "$ref": "#/components/schemas/LaneStep"
             },
             "type": "array"
           },
@@ -292,17 +238,6 @@
           },
           "merge_commit": {
             "type": "string"
-          },
-          "transitions": {
-            "description": "Always sent, as `lanes` is, and optional in the document for older servers.",
-            "items": {
-              "$ref": "#/components/schemas/TransitionView"
-            },
-            "type": "array"
-          },
-          "transitions_from": {
-            "format": "uint64",
-            "type": "integer"
           }
         },
         "required": [
@@ -312,36 +247,6 @@
           "history"
         ],
         "title": "CardView",
-        "type": "object"
-      },
-      "CauseView": {
-        "additionalProperties": false,
-        "description": "Why a write changed the card. `reason` is the write's own words, or else those of\nthe bug card in `results`. `gates` holds the verdict the write acted on, or when it\nsent a card back every refusal of the stage. One force can settle several bug cards.",
-        "properties": {
-          "cap": {
-            "$ref": "#/components/schemas/CapCause"
-          },
-          "gates": {
-            "items": {
-              "$ref": "#/components/schemas/GateCause"
-            },
-            "type": "array"
-          },
-          "reason": {
-            "type": "string"
-          },
-          "results": {
-            "items": {
-              "$ref": "#/components/schemas/ResultCause"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "gates",
-          "results"
-        ],
-        "title": "CauseView",
         "type": "object"
       },
       "ChangeView": {
@@ -717,10 +622,6 @@
         "properties": {
           "file": {
             "$ref": "#/components/schemas/FileBody"
-          },
-          "follows": {
-            "description": "An earlier work card's local id. Omit to start a new line.",
-            "type": "string"
           },
           "front": {
             "type": "boolean"
@@ -1386,30 +1287,6 @@
         "title": "Costs",
         "type": "object"
       },
-      "CounterMove": {
-        "additionalProperties": false,
-        "description": "A counter the write moved.",
-        "properties": {
-          "counter": {
-            "$ref": "#/components/schemas/TallyWord"
-          },
-          "from": {
-            "format": "uint32",
-            "type": "integer"
-          },
-          "to": {
-            "format": "uint32",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "counter",
-          "from",
-          "to"
-        ],
-        "title": "CounterMove",
-        "type": "object"
-      },
       "CounterWord": {
         "enum": [
           "attempts",
@@ -1542,9 +1419,6 @@
             "format": "uint32",
             "type": "integer"
           },
-          "follows": {
-            "type": "string"
-          },
           "front": {
             "type": "string"
           },
@@ -1552,18 +1426,11 @@
             "format": "uint64",
             "type": "integer"
           },
-          "line": {
-            "description": "Line and version are optional in the document for older servers.",
-            "type": "string"
-          },
           "notes": {
             "items": {
               "$ref": "#/components/schemas/NoteView"
             },
             "type": "array"
-          },
-          "parent": {
-            "type": "string"
           },
           "role": {
             "$ref": "#/components/schemas/RoleView"
@@ -1576,10 +1443,6 @@
           },
           "submissions": {
             "format": "uint32",
-            "type": "integer"
-          },
-          "version": {
-            "format": "uint64",
             "type": "integer"
           }
         },
@@ -1669,7 +1532,7 @@
       },
       "EditBody_ToLane": {
         "additionalProperties": false,
-        "description": "`edits` is the card's count of edits the caller read, and `lineage` the epoch's\nlineage it was read in, both as the card's view shows them: a retry sent after a\nlater edit is told from a new edit by them, and a count read before a restore is\nstale. `reason` says why the card moves, in one line.",
+        "description": "`edits` is the card's count of edits the caller read, and `lineage` the epoch's\nlineage it was read in, both as the card's view shows them: a retry sent after a\nlater edit is told from a new edit by them, and a count read before a restore is\nstale.",
         "properties": {
           "change": {
             "enum": [
@@ -1687,17 +1550,13 @@
           },
           "lineage": {
             "type": "string"
-          },
-          "reason": {
-            "type": "string"
           }
         },
         "required": [
           "change",
           "lane",
           "edits",
-          "lineage",
-          "reason"
+          "lineage"
         ],
         "title": "EditBody_ToLane",
         "type": "object"
@@ -1789,7 +1648,7 @@
             "$ref": "#/components/schemas/EventView_ForceView"
           },
           {
-            "$ref": "#/components/schemas/EventView_RestoreView"
+            "$ref": "#/components/schemas/EventView_Nothing"
           },
           {
             "$ref": "#/components/schemas/EventView_CheckView"
@@ -1815,7 +1674,7 @@
             "note": "#/components/schemas/EventView_NoteEvent",
             "release": "#/components/schemas/EventView_ReleaseView",
             "repin": "#/components/schemas/EventView_RepinView",
-            "restore": "#/components/schemas/EventView_RestoreView",
+            "restore": "#/components/schemas/EventView_Nothing",
             "submit": "#/components/schemas/EventView_SubmitView",
             "verdict": "#/components/schemas/EventView_VerdictView"
           },
@@ -1894,9 +1753,6 @@
         "additionalProperties": false,
         "description": "A note independent of any claim.",
         "properties": {
-          "answer": {
-            "type": "string"
-          },
           "card": {
             "type": "string"
           },
@@ -2064,9 +1920,6 @@
           "file": {
             "$ref": "#/components/schemas/Pin"
           },
-          "follows": {
-            "type": "string"
-          },
           "lane": {
             "type": "string"
           },
@@ -2094,7 +1947,7 @@
       },
       "EventView_EditView": {
         "additionalProperties": false,
-        "description": "An edit, by the card's count of edits its caller read, and why for a lane move.",
+        "description": "An edit, by the card's count of edits its caller read.",
         "properties": {
           "card": {
             "type": "string"
@@ -2105,9 +1958,6 @@
           "edits": {
             "format": "uint32",
             "type": "integer"
-          },
-          "reason": {
-            "type": "string"
           },
           "verb": {
             "enum": [
@@ -2240,6 +2090,24 @@
         "title": "EventView_NoteEvent",
         "type": "object"
       },
+      "EventView_Nothing": {
+        "additionalProperties": false,
+        "description": "Nothing more.",
+        "properties": {
+          "verb": {
+            "enum": [
+              "restore"
+            ],
+            "example": "restore",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verb"
+        ],
+        "title": "EventView_Nothing",
+        "type": "object"
+      },
       "EventView_ReleaseView": {
         "additionalProperties": false,
         "description": "The claim of that generation gave the card back.",
@@ -2276,15 +2144,12 @@
       },
       "EventView_RepinView": {
         "additionalProperties": false,
-        "description": "A card moved to a newer revision of its file, from the commit it was at, and why.",
+        "description": "A card moved to a newer revision of its file, from the commit it was at.",
         "properties": {
           "file": {
             "$ref": "#/components/schemas/Pin"
           },
           "from": {
-            "type": "string"
-          },
-          "reason": {
             "type": "string"
           },
           "verb": {
@@ -2303,27 +2168,6 @@
         "title": "EventView_RepinView",
         "type": "object"
       },
-      "EventView_RestoreView": {
-        "additionalProperties": false,
-        "description": "A copy put back, and why.",
-        "properties": {
-          "reason": {
-            "type": "string"
-          },
-          "verb": {
-            "enum": [
-              "restore"
-            ],
-            "example": "restore",
-            "type": "string"
-          }
-        },
-        "required": [
-          "verb"
-        ],
-        "title": "EventView_RestoreView",
-        "type": "object"
-      },
       "EventView_SubmitView": {
         "additionalProperties": false,
         "description": "A submission from the claim of that generation.",
@@ -2340,9 +2184,6 @@
           "generation": {
             "format": "uint64",
             "type": "integer"
-          },
-          "reason": {
-            "type": "string"
           },
           "result": {
             "$ref": "#/components/schemas/RemedyWord"
@@ -3167,38 +3008,6 @@
         "title": "FormView_ShipForm",
         "type": "object"
       },
-      "GateCause": {
-        "additionalProperties": false,
-        "description": "A gate card's verdict: the gate it judged for, `preflight` for a preflight card,\nand its findings, or the reason of the force that gave the verdict.",
-        "properties": {
-          "card": {
-            "type": "string"
-          },
-          "findings": {
-            "items": {
-              "$ref": "#/components/schemas/FindingView"
-            },
-            "type": "array"
-          },
-          "gate": {
-            "type": "string"
-          },
-          "reason": {
-            "type": "string"
-          },
-          "verdict": {
-            "$ref": "#/components/schemas/VerdictWord"
-          }
-        },
-        "required": [
-          "card",
-          "gate",
-          "verdict",
-          "findings"
-        ],
-        "title": "GateCause",
-        "type": "object"
-      },
       "GateRow": {
         "additionalProperties": false,
         "description": "A gate and the lane that judges it.",
@@ -3672,7 +3481,7 @@
       },
       "LaneHead": {
         "additionalProperties": false,
-        "description": "What every lane gives: its name, its cap on asks, where new preflight cards\nopen (`null` for none), the stages of gates after a submit (`[]` for none), and\nwhether its results adopt revisions. Each changes what reviews a card gets, so none\nmay be left out: a lane that left out `after` would ship its cards unreviewed.\nA script judges a gate of a lane's last stage, its ship gate, or the one gate of its\nfirst stage with a stage after it, its check, which every submission passes before a\nreview reads it. A table with a ship gate must include a lane named `merge`.\nFor a merge, the original lane supplies the stages. Its script gates always run.\nOnly reviews named in `merge.after` run, in the original lane's order.\n`direct`, left out for no, says the lane's workers commit straight to the target's\nmain branch. `repos`, left out for any, lists the repositories, each `owner/name`\nonce without ASCII case, whose work cards the lane takes: a create, a move onto it\nor a re-pin of a card whose header names another is refused `repo_unlisted`.",
+        "description": "What every lane gives: its name, its cap on asks, where new preflight cards\nopen (`null` for none), the stages of gates after a submit (`[]` for none), and\nwhether its results adopt revisions. Each changes what reviews a card gets, so none\nmay be left out: a lane that left out `after` would ship its cards unreviewed.\nA script judges a gate of a lane's last stage, its ship gate, or the one gate of its\nfirst stage with a stage after it, its check, which every submission passes before a\nreview reads it. A table with a ship gate must include a lane named `merge`.\n`direct`, left out for no, says the lane's workers commit straight to the target's\nmain branch. `repos`, left out for any, lists the repositories, each `owner/name`\nonce without ASCII case, whose work cards the lane takes: a create, a move onto it\nor a re-pin of a card whose header names another is refused `repo_unlisted`.",
         "properties": {
           "adopts": {
             "type": "boolean"
@@ -3926,47 +3735,6 @@
         "title": "LaneRow_ScriptLane",
         "type": "object"
       },
-      "LaneStep": {
-        "additionalProperties": false,
-        "description": "A write that put the card on `lane`, `from` the lane before, left out for the write\nthat made the card. `card` and `why` are as a transition's.",
-        "properties": {
-          "actor": {
-            "type": "string"
-          },
-          "at": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "card": {
-            "type": "string"
-          },
-          "from": {
-            "type": "string"
-          },
-          "lane": {
-            "type": "string"
-          },
-          "seq": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "verb": {
-            "$ref": "#/components/schemas/VerbWord"
-          },
-          "why": {
-            "$ref": "#/components/schemas/CauseView"
-          }
-        },
-        "required": [
-          "seq",
-          "at",
-          "actor",
-          "verb",
-          "lane"
-        ],
-        "title": "LaneStep",
-        "type": "object"
-      },
       "LanesBody": {
         "additionalProperties": false,
         "properties": {
@@ -4077,125 +3845,6 @@
         "title": "LimitsRow",
         "type": "object"
       },
-      "LineAnswer": {
-        "additionalProperties": false,
-        "description": "An admin's note that names the commit holding the owner's answer.",
-        "properties": {
-          "actor": {
-            "type": "string"
-          },
-          "at": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "card": {
-            "type": "string"
-          },
-          "commit": {
-            "type": "string"
-          },
-          "seq": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "words": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "card",
-          "seq",
-          "at",
-          "actor",
-          "commit",
-          "words"
-        ],
-        "title": "LineAnswer",
-        "type": "object"
-      },
-      "LineCard": {
-        "additionalProperties": false,
-        "description": "One version, with the `seq` of its create and every write that changed it, as its\ncard read lists them.",
-        "properties": {
-          "card": {
-            "type": "string"
-          },
-          "follows": {
-            "type": "string"
-          },
-          "lane": {
-            "type": "string"
-          },
-          "refusals": {
-            "items": {
-              "$ref": "#/components/schemas/LineRefusal"
-            },
-            "type": "array"
-          },
-          "seq": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "state": {
-            "$ref": "#/components/schemas/StateWord"
-          },
-          "transitions": {
-            "items": {
-              "$ref": "#/components/schemas/TransitionView"
-            },
-            "type": "array"
-          },
-          "version": {
-            "format": "uint64",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "card",
-          "seq",
-          "version",
-          "lane",
-          "state",
-          "refusals"
-        ],
-        "title": "LineCard",
-        "type": "object"
-      },
-      "LineRefusal": {
-        "additionalProperties": false,
-        "description": "The bug card filed when a version's preflight refused it or it reached the cap of\n`rounds`: the write that filed it, and the first line of its reason if it has one.",
-        "properties": {
-          "at": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "bug": {
-            "type": "string"
-          },
-          "card": {
-            "type": "string"
-          },
-          "reason": {
-            "type": "string"
-          },
-          "seq": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "why": {
-            "$ref": "#/components/schemas/WhyWord"
-          }
-        },
-        "required": [
-          "card",
-          "bug",
-          "why",
-          "seq",
-          "at"
-        ],
-        "title": "LineRefusal",
-        "type": "object"
-      },
       "LineReset": {
         "additionalProperties": false,
         "description": "The reset that took a check out of its line's count: who, when and why.",
@@ -4231,67 +3880,6 @@
           "reason"
         ],
         "title": "LineResetBody",
-        "type": "object"
-      },
-      "LineRestart": {
-        "additionalProperties": false,
-        "description": "The write a line's refusals count from: the one that shipped `card`, or an answer on it.",
-        "properties": {
-          "card": {
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/RestartWord"
-          },
-          "seq": {
-            "format": "uint64",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "kind",
-          "card",
-          "seq"
-        ],
-        "title": "LineRestart",
-        "type": "object"
-      },
-      "LineView": {
-        "additionalProperties": false,
-        "description": "Every version of a line and every answer on it, oldest first. `restart` is the\nnewest ship or answer, and is left out when there is none. `refusals_since` holds\nthe refusals after it, or every one without it.",
-        "properties": {
-          "answers": {
-            "items": {
-              "$ref": "#/components/schemas/LineAnswer"
-            },
-            "type": "array"
-          },
-          "cards": {
-            "items": {
-              "$ref": "#/components/schemas/LineCard"
-            },
-            "type": "array"
-          },
-          "line": {
-            "type": "string"
-          },
-          "refusals_since": {
-            "items": {
-              "$ref": "#/components/schemas/LineRefusal"
-            },
-            "type": "array"
-          },
-          "restart": {
-            "$ref": "#/components/schemas/LineRestart"
-          }
-        },
-        "required": [
-          "line",
-          "cards",
-          "answers",
-          "refusals_since"
-        ],
-        "title": "LineView",
         "type": "object"
       },
       "Logged": {
@@ -4687,7 +4275,7 @@
       },
       "NoteBody": {
         "additionalProperties": false,
-        "description": "The words of a claim note.",
+        "description": "The words of a claim note or a card note.",
         "properties": {
           "note": {
             "type": "string"
@@ -4973,11 +4561,9 @@
             "hash_mismatch": "#/components/schemas/Problem_Plain",
             "header_fields": "#/components/schemas/Problem_Plain",
             "header_pinned": "#/components/schemas/Problem_Plain",
-            "history_unavailable": "#/components/schemas/Problem_Plain",
             "idea_changed": "#/components/schemas/Problem_Plain",
             "idea_closed": "#/components/schemas/Problem_Plain",
             "idea_in_use": "#/components/schemas/Problem_Plain",
-            "invalid_predecessor": "#/components/schemas/Problem_Plain",
             "key_reused": "#/components/schemas/Problem_Plain",
             "lane_full": "#/components/schemas/Problem_Plain",
             "lane_holds_cards": "#/components/schemas/Problem_Plain",
@@ -5127,7 +4713,6 @@
               "hash_mismatch",
               "slot_kind",
               "parent_is_gate",
-              "invalid_predecessor",
               "front_needs_subject",
               "rely_on_work",
               "rely_on_missing",
@@ -5222,7 +4807,6 @@
               "unknown_class",
               "other_lane",
               "unknown_row",
-              "history_unavailable",
               "not_closed",
               "stale_accept",
               "not_yield",
@@ -6201,22 +5785,18 @@
       },
       "RepinBody": {
         "additionalProperties": false,
-        "description": "A newer revision of a card's file, the commit the card is moved from, and why in one\nline.",
+        "description": "A newer revision of a card's file, and the commit the card is moved from.",
         "properties": {
           "file": {
             "$ref": "#/components/schemas/FileBody"
           },
           "from": {
             "type": "string"
-          },
-          "reason": {
-            "type": "string"
           }
         },
         "required": [
           "file",
-          "from",
-          "reason"
+          "from"
         ],
         "title": "RepinBody",
         "type": "object"
@@ -6247,27 +5827,16 @@
         "title": "ReserveBody",
         "type": "object"
       },
-      "RestartWord": {
-        "enum": [
-          "shipped",
-          "answer"
-        ],
-        "type": "string"
-      },
       "RestoreBody": {
         "additionalProperties": false,
-        "description": "`copy` is a file name `POST /v1/copies` returned, and `reason` says why it is put back,\nin one line.",
+        "description": "`copy` is a file name `POST /v1/copies` returned.",
         "properties": {
           "copy": {
-            "type": "string"
-          },
-          "reason": {
             "type": "string"
           }
         },
         "required": [
-          "copy",
-          "reason"
+          "copy"
         ],
         "title": "RestoreBody",
         "type": "object"
@@ -6296,7 +5865,7 @@
       },
       "ResultBody_BugResult": {
         "additionalProperties": false,
-        "description": "A bug card's result: `resume` or `replace` for a card's bug card, left out for a\nlane's, and refused where it is wrong; `adopts` and `usage` as a submission's.\n`reason` says why in one line: given with `result`, and left out without it.",
+        "description": "A bug card's result: `resume` or `replace` for a card's bug card, left out for a\nlane's, and refused where it is wrong; `adopts` and `usage` as a submission's.",
         "properties": {
           "adopts": {
             "items": {
@@ -6309,9 +5878,6 @@
               "result"
             ],
             "example": "result",
-            "type": "string"
-          },
-          "reason": {
             "type": "string"
           },
           "result": {
@@ -6400,24 +5966,6 @@
           "findings"
         ],
         "title": "ResultBody_VerdictBody",
-        "type": "object"
-      },
-      "ResultCause": {
-        "additionalProperties": false,
-        "description": "The bug card whose result the write applied.",
-        "properties": {
-          "bug": {
-            "type": "string"
-          },
-          "result": {
-            "$ref": "#/components/schemas/RemedyWord"
-          }
-        },
-        "required": [
-          "bug",
-          "result"
-        ],
-        "title": "ResultCause",
         "type": "object"
       },
       "RevisionBody": {
@@ -7472,29 +7020,6 @@
         ],
         "type": "string"
       },
-      "StoodView": {
-        "additionalProperties": false,
-        "description": "How a card stood on one side of a write: its state, the lane it was on and its\nclaim generation.",
-        "properties": {
-          "generation": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "lane": {
-            "type": "string"
-          },
-          "state": {
-            "$ref": "#/components/schemas/StateWord"
-          }
-        },
-        "required": [
-          "state",
-          "lane",
-          "generation"
-        ],
-        "title": "StoodView",
-        "type": "object"
-      },
       "Stored": {
         "additionalProperties": false,
         "properties": {
@@ -7710,18 +7235,6 @@
         "title": "TaintedClaim_ReportedClaim",
         "type": "object"
       },
-      "TallyWord": {
-        "description": "A card's counters: those with a cap, and how many times a replace handed it on.",
-        "enum": [
-          "attempts",
-          "asks",
-          "rounds",
-          "conflicts",
-          "merge_fixes",
-          "replaced"
-        ],
-        "type": "string"
-      },
       "Target": {
         "additionalProperties": false,
         "description": "Where a claim's work goes, from its work card at the pin it was handed: the target\nrepository, `<owner>/<name>`; `base`, the commit the work starts from, omitted when\nthe claim gave none and the card supplied none; `branch`, the branch of the pull request\nthe card adopts, or else `card/<epoch>/<id>`, the work card's epoch's name and its id,\neach in lower case with `%`, `.` and `~` written `%25`, `%2E` and `%7E`: the epoch's\nname whole, and the id whole while the ref `refs/heads/card/<epoch>/<id>` is at most\n255 bytes, else the same escape of as many of its first characters as leave room for\n`%-` and the first sixteen hex digits of the SHA-256 of the whole id in lower case; and\n`pull`, the number of the pull request the card adopts, when it adopts one.",
@@ -7879,68 +7392,6 @@
           "cards"
         ],
         "title": "Transferred",
-        "type": "object"
-      },
-      "TransitionView": {
-        "additionalProperties": false,
-        "description": "One write that changed the card's row or its waits. `from` is left out for the write\nthat made the card, `card` is the card the write named when it is another one, and\n`why` is left out when the write says none, as a create, a claim or a plain submit.",
-        "properties": {
-          "actor": {
-            "type": "string"
-          },
-          "at": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "card": {
-            "type": "string"
-          },
-          "counters": {
-            "items": {
-              "$ref": "#/components/schemas/CounterMove"
-            },
-            "type": "array"
-          },
-          "from": {
-            "$ref": "#/components/schemas/StoodView"
-          },
-          "seq": {
-            "format": "uint64",
-            "type": "integer"
-          },
-          "to": {
-            "$ref": "#/components/schemas/StoodView"
-          },
-          "verb": {
-            "$ref": "#/components/schemas/VerbWord"
-          },
-          "waits_added": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "waits_removed": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "why": {
-            "$ref": "#/components/schemas/CauseView"
-          }
-        },
-        "required": [
-          "seq",
-          "at",
-          "actor",
-          "verb",
-          "to",
-          "counters",
-          "waits_added",
-          "waits_removed"
-        ],
-        "title": "TransitionView",
         "type": "object"
       },
       "TriageCard": {
@@ -8153,7 +7604,7 @@
   },
   "info": {
     "title": "cm-api",
-    "version": "0.2.15"
+    "version": "0.2.12"
   },
   "openapi": "3.0.0",
   "paths": {
@@ -8904,59 +8355,6 @@
         ]
       }
     },
-    "/v1/epochs/{epoch}/cards/{card}/line": {
-      "get": {
-        "operationId": "get_card_line",
-        "parameters": [
-          {
-            "deprecated": false,
-            "explode": true,
-            "in": "path",
-            "name": "epoch",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "deprecated": false,
-            "explode": true,
-            "in": "path",
-            "name": "card",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json; charset=utf-8": {
-                "schema": {
-                  "$ref": "#/components/schemas/LineView"
-                }
-              }
-            },
-            "description": ""
-          },
-          "default": {
-            "content": {
-              "application/json; charset=utf-8": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Refused: nothing was written. The status follows the code."
-          }
-        },
-        "summary": "The line of a work card: every version of it, the refusals of each, the owner's\nanswers, and the refusals since the newest ship or answer. Any card of the line\nreads the same. An epoch whose events were pruned has none.",
-        "tags": [
-          "Read"
-        ]
-      }
-    },
     "/v1/epochs/{epoch}/cards/{card}/model": {
       "post": {
         "operationId": "name_model",
@@ -9049,7 +8447,7 @@
           "content": {
             "application/json; charset=utf-8": {
               "schema": {
-                "$ref": "#/components/schemas/CardNoteBody"
+                "$ref": "#/components/schemas/NoteBody"
               }
             }
           },
@@ -9077,7 +8475,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "Leave a note on any card of an open epoch without a claim. Plan, admin,\nadjudicate, run and work (any lane) may write. The same actor, words and answer\non this card return the first receipt, including its time. With `answer` the note\nis the owner's answer on a work card's line: admin alone.",
+        "summary": "Leave a note on any card of an open epoch without a claim. Plan, admin,\nadjudicate, run and work (any lane) may write. The same actor and words on\nthis card return the first receipt, including its time.",
         "tags": [
           "Plan"
         ]
@@ -9140,7 +8538,7 @@
             "description": "Refused: nothing was written. The status follows the code."
           }
         },
-        "summary": "The packets a lane table would hand out as a card goes down one of its lanes, and\nnothing written: the card's preflight's, its own, its bug card's after it asks,\neach gate's of each stage, and the merge worker's after its ship gate's conflict,\nfollowed by the merge's script gates and only the reviews named in `merge.after`.\nThe supplied table need not be applied. The card and epoch need not exist.\nEach draft is read in place of the\naccepted revision of its name. The card is claimed in a store made for the call\nand dropped, which holds the accepted recipes and nothing else of this one. A\nrefusal is the one the table, a draft, the card or a claim would have met.",
+        "summary": "The packets a lane table would hand out as a card goes down one of its lanes, and\nnothing written: the card's preflight's, its own, its bug card's after it asks,\neach gate's of each stage, and the merge worker's after its ship gate's conflict,\nwith the reviews of that merge. The table is the body's and need not be applied,\nthe card and the epoch need not exist, and each draft is read in place of the\naccepted revision of its name. The card is claimed in a store made for the call\nand dropped, which holds the accepted recipes and nothing else of this one. A\nrefusal is the one the table, a draft, the card or a claim would have met.",
         "tags": [
           "Read"
         ]

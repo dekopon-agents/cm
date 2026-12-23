@@ -1015,17 +1015,8 @@ fn observe(place: Place, shape: Shape, g: Given) -> Want {
                     };
                     let file = format!("{w}/cards/card-1.md");
                     let args = [
-                        "--epoch",
-                        "demo",
-                        "card",
-                        "create",
-                        "--lane",
-                        "lane-a",
-                        "--file",
-                        &file,
-                        "--at",
-                        &at,
-                        "--new-line",
+                        "--epoch", "demo", "card", "create", "--lane", "lane-a", "--file", &file,
+                        "--at", &at,
                     ];
                     let out = match shape {
                         S::CallerGitDir => {

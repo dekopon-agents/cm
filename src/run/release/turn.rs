@@ -166,20 +166,17 @@ pub(super) async fn ask(
     match sent.await {
         Ok((status, bytes)) => Heard::read(status, &bytes),
         Err(e) if e.is_timeout() => Heard::NoAnswer(format!("none within {limit:?}")),
-        Err(e) => Heard::NoAnswer(causes(e)),
+        Err(e) => {
+            let e = e.without_url();
+            let mut why = e.to_string();
+            let mut cause = e.source();
+            while let Some(next) = cause {
+                why.push_str(&format!(": {next}"));
+                cause = next.source();
+            }
+            Heard::NoAnswer(why)
+        }
     }
-}
-
-/// What went wrong with a request, down to its cause, without the URL.
-pub(super) fn causes(e: reqwest::Error) -> String {
-    let e = e.without_url();
-    let mut why = e.to_string();
-    let mut cause = e.source();
-    while let Some(next) = cause {
-        why.push_str(&format!(": {next}"));
-        cause = next.source();
-    }
-    why
 }
 
 #[cfg(test)]

@@ -464,14 +464,6 @@ fn a_card_on_the_same_line_is_not_a_pair() {
             assert_eq!(pairs[0]["candidate"]["extent"], "most");
         }
     }
-    // A version says the card it follows, whatever its name.
-    let mut demo = Epoch::new("demo");
-    demo.ship("first", &first);
-    demo.create("repair", None);
-    demo.events.last_mut().unwrap()["event"]["follows"] = json!("first");
-    demo.accept("repair", &second);
-    let pairs = world.pairs(vec![demo]);
-    assert!(pairs.is_empty(), "{pairs:?}");
 }
 
 #[test]

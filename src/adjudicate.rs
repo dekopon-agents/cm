@@ -400,19 +400,18 @@ pub async fn take(
     use types::MoveWord::{Drop, Escalate, Replace, Resume};
     let child = match (word, replacement.file, replacement.at, replacement.on) {
         (Replace, Some(path), Some(at), Some(lane)) => {
+            let id = crate::stem(&path, None)?;
             let file = crate::git::registered(&path, &at)?;
-            // The new card is the next version of the card the yield is filed on. A yield on a
-            // lane has none, and the API says why it takes no replace.
-            let follows = match crate::line::person(lane.as_str()) {
-                true => None,
-                false => crate::plan::view(ctx.epoch()?, card).await?.line.subject,
-            };
-            if let Some(follows) = &follows {
-                crate::line::check_replace(ctx.epoch()?, follows, &path).await?;
-            }
+            crate::line::check_replace(crate::line::New {
+                card: &id,
+                lane: &lane,
+                file: &path,
+                epoch: ctx.epoch()?,
+                under: Some(card.as_str()),
+            })
+            .await?;
             Some(types::ChildBody {
                 file,
-                follows,
                 front: true,
                 lane: lane.into(),
             })

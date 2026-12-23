@@ -21,7 +21,7 @@ pub(super) fn told_stuck(rig: &Rig) -> Vec<Value> {
 }
 
 /// Moves the clock of the row's release (0) or deploy (1) back two hours.
-pub(super) fn two_hours_on(rig: &Rig, part: usize, clock: &str) {
+fn two_hours_on(rig: &Rig, part: usize, clock: &str) {
     let mut kept = status(rig);
     let since = &mut kept["release_clocks"]["dekopon"][part][clock]["since"];
     *since = json!(since.as_u64().unwrap() - HOURS);

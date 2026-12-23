@@ -8,14 +8,13 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::epochs::{self, Epoch, Line};
 use super::{Loaded, Settings, diff};
 use crate::Ctx;
 use crate::api::{self, types};
 use crate::error::Error;
 use crate::git::{self, Oid};
 use crate::id::{Id, same};
-use crate::line;
+use crate::line::{self, Epoch, Line};
 use crate::plan::{call, with};
 use crate::run::forge::{self, Forge, State};
 use crate::tokens;
@@ -118,7 +117,7 @@ pub(super) async fn run(args: Args, ctx: &Ctx) -> Result<(), Error> {
         .get(&args.repo.to_ascii_lowercase())
         .cloned()
         .unwrap_or_else(|| format!("https://github.com/{}.git", args.repo));
-    let epochs = epochs::read(own).await?;
+    let epochs = line::epochs(own).await?;
     let root = crate::setup::state_root()?.join("clobber").join(format!(
         "{}.git",
         args.repo.to_ascii_lowercase().replace('/', "~")
@@ -425,7 +424,7 @@ impl Scan<'_> {
                     if !reverted && tally.rewritten * 100 < lines * share {
                         continue;
                     }
-                    let line = Line::find(self.epochs, &card.card);
+                    let line = Line::find(self.epochs, &card.card, None);
                     if here.iter().any(|by| line.holds(&by.card)) {
                         continue;
                     }
