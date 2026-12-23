@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use super::{call, neighbours, newest, read_health, with};
+use super::{call, header::header_range, newest, read_health, with};
 use crate::api::{self, Client, types};
 use crate::git;
 use crate::id::{Id, same};
@@ -198,7 +198,7 @@ impl Selection {
                 continue;
             };
             let entry = live.swap_remove(index);
-            let (_, id) = neighbours::card_pin(name(&entry.file))
+            let (_, id) = card_pin(name(&entry.file))
                 .ok_or_else(|| Error::Input(format!("invalid card name {old}")))?;
             selected.cards.push(Card {
                 id: id.parse().map_err(Error::Input)?,
@@ -264,7 +264,7 @@ impl Selection {
         for (card, request) in self.cards.iter().zip(requests.iter_mut()) {
             let path = match &card.origin {
                 Origin::Epoch { .. } => {
-                    let (epoch, id) = neighbours::card_pin(card.old())
+                    let (epoch, id) = card_pin(card.old())
                         .ok_or_else(|| Error::Input(format!("invalid card name {}", card.old())))?;
                     format!("{prefix}{epoch}/{id}.md")
                 }
@@ -440,6 +440,16 @@ impl Move {
     }
 }
 
+/// The epoch and card a reference names, `cmrn:<epoch>:card/<card>`, with or without its
+/// `@<commit>`; none when it names no card.
+fn card_pin(reference: &str) -> Option<(&str, &str)> {
+    let (in_epoch, card) = reference.strip_prefix("cmrn:")?.split_once(":card/")?;
+    Some((
+        in_epoch,
+        card.split_once('@').map_or(card, |(card, _)| card),
+    ))
+}
+
 /// Replace just the two TOML values, leaving comments, other fields, and the
 /// Markdown (including any further +++ lines) byte for byte as pinned.
 fn rewrite(mut text: String, name: &str, waits: &[String]) -> Result<String, String> {
@@ -448,7 +458,7 @@ fn rewrite(mut text: String, name: &str, waits: &[String]) -> Result<String, Str
         name: toml::Spanned<String>,
         relies_on: Option<toml::Spanned<Vec<String>>>,
     }
-    let header = neighbours::header_range(&text).map_err(|e| e.to_string())?;
+    let header = header_range(&text).map_err(|e| e.to_string())?;
     let fields: Fields = toml::from_str(&text[header.clone()]).map_err(|e| e.to_string())?;
     // Both names and waits contain only validated ids and fixed punctuation.
     let names = waits

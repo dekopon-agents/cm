@@ -944,7 +944,7 @@ pub fn patch_id(dir: &Path, base: &Oid, head: &Oid, merge: bool) -> Result<Oid, 
         }
         return Err(Error::Input(format!("no change between {base} and {head}")));
     }
-    let out = crate::git::command(dir)?
+    let out = crate::git::command(dir, Class::Local)?
         .args(["patch-id", "--verbatim"])
         .start(
             "git patch-id --verbatim",

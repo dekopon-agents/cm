@@ -18,6 +18,7 @@ use crate::git::{Oid, git};
 use crate::harness::{self, Outcome, Ran};
 use crate::id::{Id, same};
 use crate::plan::{Remedy, call, with};
+use crate::reason::{Decision, Flag, Reason};
 use crate::run::{self, WorkerPlan};
 use crate::setup::{self, Outcome as Setup, Stage};
 use crate::telemetry::{self, Failure, Reserved, Span};
@@ -836,7 +837,8 @@ struct ClaimRequest<'a> {
     lane: &'a Id,
     launch: &'a Id,
     card: Option<&'a Id>,
-    account: Option<&'a str>,
+    /// A manual worker's, whose account is picked only as its first request is sent.
+    plan: Option<&'a WorkerPlan>,
     trace: telemetry::Claim,
     resume: Option<&'a WorkerPlan>,
     status: Option<&'a Path>,
@@ -892,6 +894,10 @@ impl ClaimRequest<'_> {
                 })
             }))
             .await;
+        let account = self
+            .plan
+            .and_then(WorkerPlan::configured_account)
+            .or_else(telemetry::account);
         self.trace.answered(
             telemetry::Launch {
                 epoch: epoch.as_str(),
@@ -899,7 +905,7 @@ impl ClaimRequest<'_> {
                 card: None,
                 card_kind: None,
                 lane: lane.as_str(),
-                account: self.account,
+                account: account.as_deref(),
             },
             body.card.as_deref(),
             &reply,
@@ -1341,7 +1347,6 @@ async fn take(
             .inspect_err(before_claim)
     };
     let mut tip = if manual { None } else { main_tip()? };
-    let account = telemetry::account();
     let start = if let Launch::New(_) = launch {
         let trace = Reserved::new();
         if let Err(error) = trace.scope(launch.record(epoch, &args.lane, mode)).await {
@@ -1361,12 +1366,11 @@ async fn take(
     if manual {
         tip = main_tip()?;
     }
-    let resume = match (launch, mode) {
-        (Launch::Recorded(_), Take::ConfiguredWorker { plan, .. } | Take::ExplicitWorker(plan)) => {
-            Some(plan)
-        }
-        _ => None,
+    let plan = match mode {
+        Take::ConfiguredWorker { plan, .. } | Take::ExplicitWorker(plan) => Some(plan),
+        Take::Claim | Take::LoopWorker => None,
     };
+    let resume = plan.filter(|_| matches!(launch, Launch::Recorded(_)));
     let launch = launch.id();
     let mut request = ClaimRequest {
         trace: telemetry::Claim::new(start),
@@ -1377,7 +1381,7 @@ async fn take(
         lane: &args.lane,
         launch,
         card: args.card.as_ref(),
-        account: account.as_deref(),
+        plan,
     };
     let acquired = match clone {
         Some((dir, origins)) => {
@@ -2147,6 +2151,9 @@ pub struct BugResultArgs {
     /// `resume` or `replace`; neither for a lane's bug card.
     #[arg(value_enum)]
     result: Option<Remedy>,
+    /// Why, in one line. Required with resume or replace, and kept in the card's history.
+    #[arg(long, requires = "result")]
+    reason: Option<String>,
     /// For replace, optional and must match the newest front child's registered commit.
     /// Otherwise defaults to HEAD in a worktree, where origin/main must hold it.
     #[arg(long)]
@@ -2160,6 +2167,7 @@ async fn replacement(
     epoch: &Id,
     bug: &str,
     supplied: Option<&str>,
+    reason: Reason,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
     let commit = crate::line::front_commit(epoch, bug).await?;
@@ -2170,8 +2178,9 @@ async fn replacement(
             "--commit {given} differs from the newest front child's registered commit {commit}"
         )));
     }
+    let word = types::RemedyWord::Replace;
     Ok(bug_report(
-        Some(types::RemedyWord::Replace),
+        Some(Decision { word, reason }),
         commit.into(),
         usage,
     ))
@@ -2179,11 +2188,15 @@ async fn replacement(
 
 async fn remedied(
     held: &Held,
-    result: Option<types::RemedyWord>,
+    decision: Option<Decision>,
     commit: Option<String>,
     usage: Option<types::Usage>,
 ) -> Result<types::ResultBody, Error> {
-    if result == Some(types::RemedyWord::Replace) {
+    if let Some(Decision {
+        word: types::RemedyWord::Replace,
+        reason,
+    }) = decision
+    {
         let bug = held.claimed_bug().await?.ok_or_else(|| {
             Error::Input(format!(
                 "no working bug card on {} holds claim {}",
@@ -2191,7 +2204,7 @@ async fn remedied(
                 held.claim()
             ))
         })?;
-        return replacement(held.epoch(), &bug, commit.as_deref(), usage).await;
+        return replacement(held.epoch(), &bug, commit.as_deref(), reason, usage).await;
     }
     let commit = match (held, commit) {
         (Held::Worktree { dir, .. }, commit) => {
@@ -2204,17 +2217,21 @@ async fn remedied(
             ));
         }
     };
-    Ok(bug_report(result, commit, usage))
+    Ok(bug_report(decision, commit, usage))
 }
 
 fn bug_report(
-    result: Option<types::RemedyWord>,
+    decision: Option<Decision>,
     commit: String,
     usage: Option<types::Usage>,
 ) -> types::ResultBody {
+    let (result, reason) = decision
+        .map(|decision| (decision.word, decision.reason.into_text()))
+        .unzip();
     types::ResultBody::BugResult(types::ResultBodyBugResult {
         adopts: Vec::new(),
         kind: types::ResultBodyBugResultKind::Result,
+        reason,
         result,
         revision: commit_revision(commit),
         usage,
@@ -2222,9 +2239,16 @@ fn bug_report(
 }
 
 pub async fn bug_result(ctx: &Ctx, args: BugResultArgs) -> Result<(), Error> {
+    let decision = match args.result {
+        Some(word) => Some(Decision {
+            word: word.into(),
+            reason: Reason::given(Flag::Reason, args.reason)?,
+        }),
+        None => None,
+    };
     let usage = usage(&args.usage)?;
     let held = Held::new(ctx, &args.holder)?;
-    let body = remedied(&held, args.result.map(Into::into), args.commit, usage).await?;
+    let body = remedied(&held, decision, args.commit, usage).await?;
     ctx.answer(&deliver(&held, Signer::Lane, Report::result(body)).await?)
 }
 
@@ -2336,6 +2360,7 @@ pub async fn child(ctx: &Ctx, args: ChildArgs) -> Result<(), Error> {
     }
     let body = types::ChildBody {
         file: crate::git::registered(&args.file, &args.at)?,
+        follows: None,
         front: args.front,
         lane: args.on.to_string(),
     };
@@ -2383,6 +2408,8 @@ pub struct Worker {
     /// Runner settings for manual work. Defaults to the user's cm config or settings.toml beside it.
     /// Pass --settings explicitly to use [reserve] percentages for the 5-hour (five_hour)
     /// and weekly windows. Otherwise the default reserves apply. push_through is weekly only.
+    /// A Claude lane names its account with profile = "a", or several with
+    /// profiles = ["a", "b"]: cm starts on the first with room and names each if all are held.
     #[arg(long)]
     settings: Option<PathBuf>,
     #[arg(long, hide = true, value_parser = |s: &str| serde_json::from_str::<Box<crate::spend::Kit>>(s))]
@@ -2843,7 +2870,7 @@ async fn report_worker(
         Outcome::Verdict { verdict, findings } => {
             judged(held, verdict, findings, None, None, usage.clone()).map(Report::result)
         }
-        Outcome::Result(result) => remedied(held, result, None, usage.clone())
+        Outcome::Result(decision) => remedied(held, decision, None, usage.clone())
             .await
             .map(Report::result),
     };
