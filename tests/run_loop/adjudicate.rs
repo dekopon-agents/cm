@@ -251,10 +251,25 @@ fn a_yield_starts_one_session_with_its_own_adjudicate_token_and_the_skill_as_rea
 
     let prompt = read(&folder, "prompt-seen");
     assert!(prompt.contains(SKILL), "{prompt}");
-    assert!(
-        prompt.contains(&format!("cm escalate --card {YIELD}")),
-        "{prompt}"
-    );
+    let why = "--why-file <file> --packet-sha256 <sha256>";
+    for command in [
+        format!("cm decide --card {YIELD} <drop|resume> {why}"),
+        format!("cm decide --card {YIELD} replace --file <path> --at <commit> --on <lane> {why}"),
+        format!("cm escalate --card {YIELD} {why}"),
+    ] {
+        assert!(prompt.contains(&command), "{prompt}");
+    }
+    for instruction in [
+        "when `cm moves` lists replace",
+        "may first commit and push the new card's file and its why to main in the repository that holds the cards",
+        "does not count as your one write on the yield",
+        "A refused replace wrote nothing on the yield",
+        "If the new file was refused, correct it, push it and run replace again with the new commit",
+        "If the line is stopped or replace is not listed, escalate the yield",
+    ] {
+        assert!(prompt.contains(instruction), "{prompt}");
+    }
+    assert!(!prompt.contains("Make no other write"), "{prompt}");
     assert!(
         prompt.contains("Round two said fix: no test covers the empty lane."),
         "{prompt}"
@@ -719,4 +734,37 @@ fn assistant_tokens_before_a_claude_refusal_still_count_as_a_stall() {
     let log = text(&runner.stop()).1;
     assert!(listed.lock().unwrap().is_empty(), "{log}");
     assert_eq!(rig.sessions().len(), 1);
+}
+
+#[test]
+fn five_hour_ceiling_holds_adjudication() {
+    for (settings, script, _) in common::five_hour_cases() {
+        let rig = Rig::new();
+        rig.adjudicating("");
+        if let Some(settings) = settings {
+            let base = fs::read_to_string(rig.path("settings.toml")).unwrap();
+            rig.settings(&format!("{settings}\n{base}"));
+        }
+        tool(&rig.path("bin"), "codexbar", &script);
+        let (api, _) = serve(&rig, vec![yield_line(YIELD, 41)]);
+        let runner = rig.run(&api, "1");
+        calls(&api, "/health", 1);
+        tool(
+            &rig.path("bin"),
+            "codexbar",
+            r#"printf '[{"usage":{"primary":{"windowMinutes":300,"usedPercent":101}}}]'"#,
+        );
+        calls(&api, "/health", 2);
+        let log = text(&runner.stop()).1;
+        assert!(rig.sessions().is_empty(), "{log}");
+        assert_eq!(log.matches("cm run: adjudicate held").count(), 1, "{log}");
+        logging::has(
+            &log,
+            &[
+                "cm run: adjudicate held",
+                "codex 5-hour gauge",
+                "2099-05-29T03:00:00Z",
+            ],
+        );
+    }
 }

@@ -16,6 +16,7 @@ mod wait;
 pub(crate) use refusal::Watch;
 pub(crate) use repeat::{AdjudicateWorker, CheckDraft, WorkerPlan, manual, read_lanes, usage};
 pub(crate) use setup::wait_for_claims;
+pub(crate) use ship::machine_wait;
 pub(crate) use wait::Status;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,7 +66,7 @@ pub struct RunArgs {
     #[arg(long)]
     once: bool,
     /// Repeat passes until interrupted or the named work ends.
-    /// Read each account's weekly usage gauge before starts.
+    /// Read each account's 5-hour and weekly usage gauge before starts.
     ///
     /// Logs to stderr at info by default. Use RUST_LOG=cm=debug cm run --loop … for
     /// API timings, demand, gauges and why pending starts or capacity prevented a launch.
@@ -73,7 +74,7 @@ pub struct RunArgs {
     pub(crate) loop_mode: bool,
     /// Drive this card and its descendants. Repeat for more cards. Hold the local standing
     /// loop and skip epoch duties. Exit when nothing remains or all remaining work is blocked,
-    /// including by the spend limit or an account's weekly ceiling. Wait for capacity and
+    /// including by the spend limit or either account ceiling. Wait for capacity and
     /// hourly ceilings. Incompatible with --reload-from.
     #[arg(
         long,
@@ -120,7 +121,12 @@ pub struct RunArgs {
     /// card_prefix and jobs. Set floor to change its CI artifact name. Add chart_tag_prefix
     /// for a chart and [release.<name>.deploy] to configure deployment.
     ///
-    /// To allow starts past the Codex weekly ceiling until reset, set
+    /// Under [reserve], set percentages per account, for example
+    /// "claude:example" = { five_hour = 10, weekly = 40 }. Each window holds starts at
+    /// 100 minus its reserve (0 to 100). The 5-hour default is 0. Weekly defaults are
+    /// 10 for Claude and 5 for Codex. A missing window holds nothing.
+    ///
+    /// push_through affects only the weekly window. To allow Codex starts until reset, set
     /// push_through = [{ account = "codex", until = "<RFC 3339 reset time>" }].
     /// For claude:<profile>, set until to your RFC 3339 cutoff. Starts are allowed
     /// only before that time, even if the week resets earlier.
@@ -950,6 +956,7 @@ async fn claim_ship(
         End::Fix(why) => (finding(types::VerdictWord::Fix, why)?, None),
         End::Conflict(why) => (finding(types::VerdictWord::Conflict, why)?, None),
         End::Ask(why) => (Report::Ask { body: closing(why) }, None),
+        End::Waiting(why) => (Report::setup_release(why, None), None),
         End::SetupFailed(why) => (Report::setup_release(why.clone(), None), Some((why, false))),
         End::Release(why) => (Report::release(closing(why.clone())), Some((why, false))),
         End::NoQueue(why) => {

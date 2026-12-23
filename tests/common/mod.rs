@@ -470,3 +470,45 @@ pub fn full_stderr() -> (std::process::Stdio, std::os::unix::net::UnixStream, us
     writer.set_nonblocking(false).unwrap();
     (OwnedFd::from(writer).into(), reader, written)
 }
+
+/// Codex with room for the week, including a weekly reset matching the live exception.
+pub fn five_hour_cases() -> impl Iterator<Item = (Option<&'static str>, String, String)> {
+    const PUSH: &str = "push_through = [{ account = 'codex', until = '2099-06-01T00:00:00Z' }]";
+    const RESERVED: &str = "[reserve]\ncodex = { five_hour = 12.5 }";
+    const FRACTIONAL: &str = "[reserve]\ncodex = { five_hour = 66.6 }";
+    [
+        (None, 100.0),
+        (Some(PUSH), 100.0),
+        (Some(RESERVED), 87.5),
+        (Some(FRACTIONAL), 33.4),
+    ]
+    .into_iter()
+    .map(|(settings, used)| {
+        let reset = "2099-05-29T03:00:00Z";
+        let reading = serde_json::json!([{"usage":{
+            "primary":{"windowMinutes":300,"usedPercent":used,"resetsAt":reset},
+            "secondary":{"usedPercent":31,"resetsAt":"2099-06-01T00:00:00Z"}
+        }}]);
+        let script = format!("printf '%s\\n' '{reading}'");
+        let detail = format!("codex held ({used}% 5-hour, reset {reset}, ceiling {used}%)");
+        (settings, script, detail)
+    })
+}
+
+/// The ship note read by a takeover, why and the web board.
+pub fn machine_request(head: &str, tries: u32, job: u32) -> String {
+    format!(
+        r#"waiting for a machine: {{"head":"{head}","tries":{tries},"runs":{{"123":{tries}}},"checks":[{{"name":"CI result","run":"123","job":"{job}","behind":["macOS"]}}]}}"#
+    )
+}
+
+pub fn machine_notes() -> serde_json::Value {
+    serde_json::json!([
+        {"generation":1, "at":1, "note":machine_request("old", 1, 8)},
+        {"generation":1, "at":60, "note":machine_request("head", 1, 9)},
+        {"generation":2, "at":960, "note":machine_request("head", 2, 10)}
+    ])
+}
+
+pub const MACHINE_WAIT: &str =
+    "waiting for a machine since 1970-01-01T00:01:00Z: CI result, asked for 2 times";

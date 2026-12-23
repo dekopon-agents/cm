@@ -112,7 +112,7 @@ after an owner continues a submission or gives a verdict. Later stages come from
 the local lane table. `--lanes` overrides the path in `config.toml`, which defaults
 to `lanes.toml` beside it. In the local plan, `+` groups parallel gates and `->`
 marks the next stage. Missing or conflicting plans leave later stages unknown.
-On merge, the original build lane determines reviews and ship.
+A merge's later gates aren't worked out here.
 
 A decision's `cm moves` or a `cm card first --dry-run` preview takes priority
 over waiting. The preview requires planned work the card can pass. When waiting
@@ -144,15 +144,17 @@ recording the start.
 
 A new launch runs the lane's configured harness and requires a kit. Whenever cm chooses
 the command, including on `--launch <id>` without a command, it resolves the harness and
-account from the current files. It checks that account's weekly gauge, `push_through` and
-`gauge_override` once, just before the first start or claim request. API retries reuse that decision.
+account from the current files. It checks that account's 5-hour and weekly windows,
+`push_through` and `gauge_override` once, just before the first start or claim request.
+Pass `--settings <file>` explicitly to apply its `[reserve]` percentages. Otherwise the
+default reserves apply. API retries reuse that decision.
 
 To supply your own command, use `--launch <id> -- <command>` with a recorded launch.
-This also works on a lane without a kit. Before claiming, cm checks the weekly gauge for
+This also works on a lane without a kit. Before claiming, cm checks both usage windows for
 `codex` or `claude` when you run either program directly. It matches the executable's
 file name ignoring ASCII case, including when you give a path. For `claude`,
 set `CLAUDE_CONFIG_DIR` to an existing `~/.claude-<profile>` directory. Without that
-profile, cm refuses the launch. Pass `--settings <file>` to honor `push_through` and
+profile, cm refuses the launch. Pass `--settings <file>` to honor `[reserve]`, `push_through` and
 `gauge_override` for the command's account. Other programs run without a gauge check.
 
 If a claim supplies no base and cm needs to create a branch, it starts that branch at
@@ -189,7 +191,7 @@ cm run --loop --card A --card B --every 30 --key signing.pem --lanes lanes.toml 
 The loop follows gates, bugs and children of A and B through shipment. It exits when none
 remain live or all remaining cards are blocked. It names cards that need a person, wait on
 outside work, or cannot start because of a paused lane, a detected fault, missing settings,
-the spend limit or an account's weekly ceiling. It waits for running workers, pending starts,
+the spend limit or either account ceiling. It waits for running workers, pending starts,
 lane capacity, hourly ceilings and unreadable gauges. The named run honors cancellations
 and renews tokens. It stops on renewal failure. It skips filing faults
 and stalls, adjudication, releases and daily copies. If a ship gate needs a missing merge
@@ -275,8 +277,14 @@ counts workers still holding their log locks against that capacity.
 Enable the merge queue on every target branch. A missing queue pauses all shipping.
 
 For a queued repository, set `summary` to the required check that reports the results of
-other jobs. When it fails, ship inspects the jobs behind it for failures, cancellations
-and timeouts. Without this setting, ship treats each failed check as its own job.
+other jobs. When it fails, or finds no runner itself, ship inspects the jobs behind it for
+failures, cancellations and timeouts. Without this setting, ship treats each failed check
+as its own job.
+If every unsuccessful job was cancelled with no steps and no runner, ship asks GitHub
+to run the jobs again when the run finishes. This leaves the head's one retry for a
+real failure. The wait continues across two-hour passes without spending an attempt.
+`cm why` and `cm board --web` show the check, when the wait began and how many times
+ship has asked. If GitHub keeps refusing the re-run, ship asks for help.
 
 ```toml
 [lanes.ship.repositories."dekopon-agents/dekopon"]
@@ -304,7 +312,7 @@ run lands a revert as a new commit and sends the card back with the run's id; a
 cancelled run asks instead. Each commit is noted on the ship card before its push, so a
 rerun after a crash never lands twice.
 `cm run --once --settings <file>` reads these too.
-Ships use no model or weekly gauge. The `logs` and `checkout` paths can be relative to
+Ships use no model or usage gauge. The `logs` and `checkout` paths can be relative to
 the runner's working directory. With incomplete settings the loop announces waiting
 ship work once until the reason changes.
 
@@ -334,8 +342,30 @@ A `claude-print` lane requires a `profile` that names an existing
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.
 
 Before the pass sends any starts, it reads each account needed for those starts with
-`codexbar`. The weekly ceiling is 95% for `codex` and 90% for each `claude:<profile>`.
-Both the loop and manual `cm work` retry a failed read once immediately. If both
+`codexbar`. It checks the 5-hour window (`usage.primary` with `windowMinutes = 300`) and
+the weekly window (`usage.secondary`). An account can have either or both. At or above
+either ceiling, cm pauses new starts on that account. Each pass reads again. Starts
+resume as soon as the reading shows room, even if the settings haven't changed.
+A reset time alone never clears a hold.
+
+Use `[reserve]` in the runner settings to keep a percentage of each window for yourself.
+Each value is a number from 0 to 100. The ceiling is 100 minus the reserve, so a
+reserve of 100 holds even at 0% used. For example, this profile stops at 90% of
+its 5-hour allowance or 60% of its weekly allowance.
+
+```toml
+[reserve]
+"claude:example" = { five_hour = 10, weekly = 40 }
+codex = { weekly = 5 }
+```
+
+The default 5-hour reserve is 0%. The weekly reserve defaults to 5% for Codex
+and 10% for Claude. A reserve for an absent window has no effect. Use accounts
+from the lane table. The same limits apply to adjudication, `cm work`, `cm card check`
+and `cm usage`.
+
+If neither window is present or any present window lacks a numeric `usedPercent`,
+the whole reading fails. cm retries a failed read once immediately. If both
 attempts fail, the account starts no new work even with `push_through`, unless a
 `gauge_override` described below stands in for the reading. Running
 workers and other accounts continue. The loop logs one owner note per affected
@@ -343,10 +373,9 @@ account and logs the first successful read, even if usage is still at the ceilin
 
 For a standalone start, use `cm usage codex && codex exec …` or check a Claude profile
 with `cm usage claude:example`. The command prints one line and exits zero only when
-the account may start. It uses the same weekly limits and retries a failed read once.
+the account may start. It checks both windows and retries a failed read once.
 It needs no cm token, epoch, API or lane table. By default only the limits apply.
-Pass `--settings <file>` to honor the file's `push_through` and `gauge_override` entries
-described below.
+Pass `--settings <file>` to honor the file's `[reserve]`, `push_through` and `gauge_override` entries.
 
 The loop logs one event per line to stderr at `info` by default. Its first line,
 `cm run: start, cm <version> (commit <sha>)`, names the build, and a reload starts with its own.
@@ -356,10 +385,10 @@ event counts, gauge readings and starts blocked by capacity or pending launches.
 Only the loop uses this filter. Harness output still goes to the worker's launch log.
 
 For each lane with work left, the loop logs
-a hold once for a fault, a weekly account gauge or an hourly ceiling. A different
-account or a new time when a slot frees changes the reason. Changes in gauge readings,
+a hold once for a fault, an account gauge or an hourly ceiling. A different
+account, window or time when a slot frees changes the reason. Changes in gauge readings,
 resets and error wording do not. A worker launch, a pass with no claimable cards on
-the lane or a restart lets the loop announce that hold again. An observed weekly
+the lane or a restart lets the loop announce that hold again. An observed gauge
 hold also covers full lanes on that account. Capacity alone produces no hold line.
 
 If demand, events or the board cannot be read, the loop skips starts and logs the
@@ -370,12 +399,13 @@ After a day without an epoch write other than starts, both modes file at most on
 stall per lane per pass. They try cards in claimable order until a filing succeeds.
 They skip cards covered by pending or newly confirmed starts and lanes where the
 pass filed a fault. A newer card write or lease end delays that card's stall.
-The loop also skips lanes it holds this pass for a weekly account gauge or failed
+The loop also skips lanes it holds this pass for an account gauge or failed
 setups. An existing pause, an hourly ceiling or a failed board read still allows stalls
 unless the loop is holding all starts for spend.
 
 To authorize starts past a weekly gauge ceiling, add a top-level `push_through` entry to the
-settings file. Delete the entry to withdraw authorization for the next pass.
+settings file, before any tables. It never lifts a 5-hour hold. Delete the entry to withdraw
+authorization for the next pass.
 
 A vendor usage refusal stops all new workers and adjudicators on that account even with
 `push_through` or `gauge_override`, until the last full window resets or a reading shows
@@ -409,7 +439,7 @@ gauge_override = [
 It stands in only after both attempts to read the gauge fail, and only before `until`. Set
 `until` no later than the account's next weekly reset: cm cannot see that reset while the
 gauge is unread, and refuses an `until` more than seven days away. A real reading always
-wins. An override at or over the account's ceiling allows no start, even with `push_through`.
+wins. An override at or over the account's weekly ceiling allows no start, even with `push_through`.
 The loop logs one owner note when an override starts standing in and one when it has ended.
 
 With `[repositories]`, a model worker claims without a base commit, then clones the origin
@@ -481,7 +511,7 @@ and during API read outages. On restart it uses API start history and local setu
 to recover the streak. It keeps the saved retry deadline or calculates it from the last
 failure if no deadline was saved.
 
-After client setup, the loop checks the setup hold and weekly gauge authorization again
+After client setup, the loop checks the setup hold and gauge authorization again
 immediately before sending a start for the first time. The start is then in flight.
 A third failure recorded later holds the next start on that lane. The loop still retries
 the same launch if it gets no answer.
@@ -991,10 +1021,33 @@ filed on and those of the cards their histories name, its gates among them (its 
 and history, every verdict's findings, every submission's revision), and its last plain line is
 the SHA-256 of the text above it.
 
-`cm decide --card <yield> <move> --why-file why.toml --packet-sha256 <hash>` takes a move
-(`escalate`, `drop` or `resume`), and `cm escalate --card <yield> --why-file why.toml
---packet-sha256 <hash>` escalates. The why is the TOML document `take_move` describes. Before
-anything is sent, every commit and `[<owner>/<name>:]<path>:<line>[-<line>]@<commit>` its
+`cm decide --card <yield> <move> --why-file why.toml --packet-sha256 <hash>` takes
+`escalate`, `drop` or `resume`. `cm escalate --card <yield> --why-file why.toml
+--packet-sha256 <hash>` also escalates.
+
+When `cm moves` lists `replace`, the session may first commit and push the new card file
+and its why to main in the repository that holds the cards. This leaves its one write on
+the yield available. Only `replace` takes `--file`, `--at` and `--on`, all required.
+For example, with `$hash` from `cm packet --card 'a~bug~1'`:
+
+```sh
+cm decide --card 'a~bug~1' replace --file a-2.md --at HEAD --on build \
+  --why-file why.toml --packet-sha256 "$hash"
+```
+
+cm reads the file at the commit, which origin/main must hold. Its filename without the
+extension names the new card. Before checking the why, cm uses the read token to
+[count refusals](#a-card-line-refused-twice) as for a child under this yield, even if the
+name changes. It prints the owner's answer if that restarted the count. At two refusals
+cm prints the history, sends no move and files no stop card. Otherwise the move includes
+the file and lane as for `cm child --front` and replaces the subject in one write.
+
+A refused replace wrote nothing on the yield. If the new file was refused, correct it,
+push it and run replace again with the new commit. If the line is stopped or replace is
+not listed, use `cm escalate`.
+
+For every move, the why is the TOML document `take_move` describes. Before the move is
+sent, every commit and `[<owner>/<name>:]<path>:<line>[-<line>]@<commit>` its
 evidence cites must resolve: a bare citation in the current folder's checkout, one naming a
 repository in the top folder of the checkout given by `--checkout <owner>/<name>=<folder>` or
 in the current checkout when its `origin` is that repository. A piece of another kind is
@@ -1025,7 +1078,7 @@ Each pass, for each yield `cm yields` lists that has no session running, the loo
 fresh session with the epoch's harness from `[harnesses]`, in its own folder under `sessions`.
 The session gets its own `read` token and an `adjudicate` token for the epoch, both ending an
 hour and ten minutes after the start, and `cm` and `CM_EPOCH` set for that epoch. Its prompt says
-to make one `cm decide` or `cm escalate` and end, and carries the skill file as read and the
+to make one successful `cm decide` or `cm escalate` and end, and carries the skill file as read and the
 yield's packet. With `codex exec`, cm adds `--skip-git-repo-check`, since the folder is no Git
 checkout, and no result file or schema: the session ends with its write. The harness is stopped
 after an hour, and its tokens are removed when it ends. Each run's usage goes into `cm spend`
@@ -1039,7 +1092,7 @@ The loop retries when the account can start again. After `[run] adjudicate_tries
 stalls (default 2), the loop escalates the yield itself, with a why naming the stalled starts,
 sent with an `adjudicate` token it mints in its own token folder. Starts count against
 `[run] ceiling` per hour, counting every start under `logs`, and a session's account is held
-by the weekly gauge and the spend limit like a lane's.
+by both usage windows and the spend limit like a lane's.
 
 ## Reviewing rewrites
 
