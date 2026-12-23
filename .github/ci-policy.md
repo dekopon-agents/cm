@@ -36,6 +36,12 @@ only earlier queued or running CI runs of that PR with a different head. For tha
 supply `number`, `run_number`, `head_sha` and `active_runs` from the same repository.
 A direct-main repository must continue validating pushes.
 
+The [Mac tests](workflows/mac.yml) are outside this comparison. They run on pull requests and
+main, and are skipped in the queue, so a queue run proves nothing about them. Keep them out of
+`ci.yml`: a release calls it, and GitHub can skip every job that needs a called workflow when
+[one job inside it was skipped](https://github.com/orgs/community/discussions/189172). Omitting
+the main CI run leaves the Mac run on main, the only one that saves the Mac cache.
+
 ## Evidence to collect before deciding
 
 Use a trusted operator export for one event at a time. The fixture shows the normalized fields.

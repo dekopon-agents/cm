@@ -1,6 +1,7 @@
 # Run from the repository root with Ruby 3 and Minitest.
 require "minitest/autorun"
 require "open3"
+require "tmpdir"
 require_relative "ci-policy"
 
 class TestCIPolicy < Minitest::Test
@@ -43,6 +44,47 @@ class TestCIPolicy < Minitest::Test
       assert_empty result[:cancel_run_ids]
     end
     assert_equal "ignore", report(@sample.merge("ref" => "refs/heads/topic"))[:decision]
+  end
+
+  # The Mac job may be skipped, so it stays out of the workflow the releases call and wait for.
+  def test_mac_job_is_separate_and_only_main_saves_its_cache
+    mac = YAML.safe_load_file(".github/workflows/mac.yml")
+    assert_equal({ "pull_request" => nil, "merge_group" => nil, "push" => { "branches" => ["main"] } },
+                 mac["on"] || mac[true])
+    assert_equal @ci["permissions"], mac["permissions"]
+    assert_equal ["test"], mac["jobs"].keys
+    job = mac.dig("jobs", "test")
+    assert_equal %w[concurrency if name runs-on steps], job.keys.sort # no needs: it waits for nothing
+    assert_equal "macos-15", job["runs-on"]
+    refute_equal CHECK, job["name"]
+    assert_equal "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'", job["if"]
+    assert_equal({ "group" => "mac-tests-${{ github.event.pull_request.number || github.run_id }}",
+                   "cancel-in-progress" => true }, job["concurrency"])
+
+    linux = @ci.dig("jobs", "check", "steps")
+    checkout, toolchain, cache, build, run = job["steps"]
+    assert_equal 5, job["steps"].size
+    assert_equal linux.take(2), [checkout, toolchain]
+    assert_equal linux[2]["uses"], cache["uses"]
+    assert_equal({ "shared-key" => "cm-mac", "save-if" => linux[2].dig("with", "save-if") }, cache["with"])
+
+    targets = "--bin cm --test work --test reap"
+    [[build, "Build", "test --locked #{targets} --no-run"], [run, "Tests", "test --locked #{targets}"]].each do |step, label, args|
+      assert_equal %w[name run], step.keys.sort
+      [0, 101].each { |status| assert_timed_step(step["run"], label, args, status) }
+    end
+  end
+
+  # Run the step's own script with a stand-in cargo: the time is reported and the status kept.
+  def assert_timed_step(script, label, args, status)
+    Dir.mktmpdir do |dir|
+      File.write("#{dir}/cargo", "#!/bin/sh\necho \"$*\" >> '#{dir}/args'\nexit #{status}\n", perm: 0o755)
+      env = { "PATH" => "#{dir}:#{ENV.fetch('PATH')}", "GITHUB_STEP_SUMMARY" => "#{dir}/summary" }
+      out, result = Open3.capture2e(env, "bash", "-e", "-c", script)
+      assert_equal status, result.exitstatus, out
+      assert_equal "#{args}\n", File.read("#{dir}/args")
+      assert_match(/\A- #{label}: \d+s\n\z/, File.read("#{dir}/summary"))
+    end
   end
 
   def test_only_obsolete_pr_runs_are_cancelled
