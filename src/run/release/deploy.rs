@@ -3,13 +3,17 @@
 //! request pinning the release, `update` it when `main` moved, and `merge` it at its head once
 //! its render check passed. cm only dispatches it and reads the forge back.
 //!
-//! The live check runs within [`DEADLINE`] of the pull request's merge. Each Argo app must be
-//! Synced at the merge or a later first-parent commit of `main` that still holds the pin lines.
+//! The live check has [`DEADLINE`] from the pull request's merge, counting only the time the
+//! loop spent looking: not while it was stopped, nor while Argo CD or the forge gave no answer
+//! at all. Each Argo app must be Synced at the merge or a later first-parent commit of `main`
+//! that still holds the pin lines; a deployed app whose every source is a chart must instead be
+//! Synced on the pinned chart version, last compared with the sources its spec names now.
 //! The parent is refreshed once after a minute if needed. The deployed app must be Healthy
 //! and its last operation must have succeeded, on the new chart if any. An operation stuck on the old
-//! chart for two minutes is terminated once. Every pod must run the pinned digest and the
-//! probe workflow's push run for the merge commit must have succeeded. Finally, the gateway's
-//! check transport must answer one signed turn within the time left.
+//! chart for two minutes is terminated once. Every pod image from the release's own repository
+//! must be the pinned digest, with at least one, and the probe workflow's push run for the merge
+//! commit must have succeeded. Finally, the gateway's check transport must answer one signed turn
+//! within the time left. A turn cut off because the loop stopped is asked once more.
 //!
 //! A live check that fails puts the previous release back by itself, and tells the owner after
 //! in one line. The previous release is the one whose pin lines the failed deploy's merge
@@ -28,7 +32,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -40,12 +44,16 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::JoinHandle;
 
 use super::turn::{self, Heard};
-use super::{Answer, Failed, Gh, GitRef, PART, Run, Runs, UNSEEN, now, post};
+use super::{Answer, Failed, Gh, GitRef, PART, Run, Runs, UNSEEN, Unread, now, post};
 use crate::error::Error;
 use crate::id::Id;
 
-/// The live check, from the pull request's merge, and any wait for its render check.
+/// The live check, in time spent looking from the pull request's merge, and any wait for its
+/// render check.
 const DEADLINE: Duration = Duration::from_secs(30 * 60);
+/// The most that the time between two looks counts: a loop that ran without reaching the
+/// deploy for longer, held by a named run or by settings that do not read, was not looking.
+const GAP: Duration = Duration::from_secs(5 * 60);
 /// The parent app is refreshed once if its sync check has not passed by then.
 const REFRESH: Duration = Duration::from_secs(60);
 /// An operation on the old chart while the spec names the new one is terminated once after this.
@@ -109,6 +117,16 @@ impl Pins<'_> {
             .replace("{core}", self.core)
             .replace("{chart}", self.chart.unwrap_or_default())
             .replace("{digest}", self.digest)
+    }
+}
+
+/// The repository an image reference names, without its tag and digest. A colon before the last
+/// slash is a registry's port.
+fn repository(image: &str) -> &str {
+    let name = image.split_once('@').map_or(image, |(name, _)| name);
+    match name.rsplit_once(':') {
+        Some((repository, tag)) if !tag.contains('/') => repository,
+        _ => name,
     }
 }
 
@@ -409,8 +427,11 @@ enum Stage {
 #[derive(Clone, Deserialize, Serialize)]
 struct Live {
     merge: String,
-    /// When the pull request merged: the live check's [`DEADLINE`] runs from here.
+    /// When the pull request merged.
     since: u64,
+    /// The time from the merge the loop spent looking: it ends at [`DEADLINE`].
+    #[serde(default)]
+    spent: Duration,
     /// The parent app's one refresh was made.
     refreshed: bool,
     /// Since when the deployed app's operation was seen stuck on the old chart.
@@ -419,18 +440,28 @@ struct Live {
     terminated: bool,
     /// When the turn was sent.
     sent: Option<u64>,
+    /// The loop stopped while a turn was open: the next one is the last.
+    #[serde(default)]
+    cut: bool,
 }
 
 impl Live {
-    fn new(merge: String, since: u64) -> Self {
+    fn new(merge: String, since: u64, spent: Duration) -> Self {
         Self {
             merge,
             since,
+            spent,
             refreshed: false,
             stuck: None,
             terminated: false,
             sent: None,
+            cut: false,
         }
+    }
+
+    /// What is left of the [`DEADLINE`] in a pass that began at `began`.
+    fn left(&self, began: Instant) -> Duration {
+        DEADLINE.saturating_sub(self.spent + began.elapsed())
     }
 }
 
@@ -569,6 +600,11 @@ enum Step {
         check: Check,
         saw: String,
     },
+    /// Argo CD or the forge gave no answer: the pass saw nothing, and its time does not count.
+    Unanswered {
+        check: Check,
+        saw: String,
+    },
     Refreshed(String),
     Terminated {
         app: String,
@@ -614,6 +650,10 @@ impl fmt::Display for Step {
             Self::Running { action, run } => write!(f, "waiting for the {action} run {run}"),
             Self::Render { head } => write!(f, "waiting for the render check on {head}"),
             Self::Waiting { check, saw } => write!(f, "waiting at {check}: {saw}"),
+            Self::Unanswered { check, saw } => write!(
+                f,
+                "no answer at {check}, and the time until there is one does not count: {saw}"
+            ),
             Self::Refreshed(app) => write!(f, "refreshed the parent app {app}"),
             Self::Terminated { app, chart } => {
                 write!(
@@ -642,6 +682,8 @@ impl fmt::Display for Step {
 /// Why a pass could not tell where the deploy stands, or could not move it.
 enum Problem {
     Forge(Failed),
+    /// Argo CD or the forge gave no answer at all.
+    Silent(String),
     /// A dispatch that may have been made: its run is waited for.
     Unanswered {
         action: Action,
@@ -659,9 +701,19 @@ impl From<Failed> for Problem {
     }
 }
 
+impl From<Unread> for Problem {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::Silent(why) => Self::Silent(why),
+            Unread::Failed(failed) => Self::Forge(failed),
+        }
+    }
+}
+
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Silent(why) => f.write_str(why),
             Self::Forge(failed) => write!(f, "{failed}"),
             Self::Unanswered { action, failed } => write!(
                 f,
@@ -870,28 +922,28 @@ struct CheckRun {
 
 impl Gh<'_> {
     /// The body of the GitHub release of `tag`.
-    fn published(&self, tag: &str) -> Result<String, Failed> {
+    fn published(&self, tag: &str) -> Result<String, Unread> {
         let tag = utf8_percent_encode(tag, PART);
         let path = format!("repos/{}/releases/tags/{tag}", self.repo);
         Ok(self.api::<Published>(&path)?.body.unwrap_or_default())
     }
 
-    fn main(&self) -> Result<String, Failed> {
+    fn main(&self) -> Result<String, Unread> {
         let path = format!("repos/{}/git/ref/heads/{}", self.repo, super::MAIN);
         Ok(self.api::<GitRef>(&path)?.object.sha)
     }
 
     /// The text of the file at `path` at the commit, branch or tag `at`; none when the forge has
     /// no such file there.
-    fn file(&self, path: &str, at: &str) -> Result<Option<String>, Failed> {
+    fn file(&self, path: &str, at: &str) -> Result<Option<String>, Unread> {
         let at = utf8_percent_encode(at, PART);
         let path = format!("repos/{}/contents/{path}?ref={at}", self.repo);
         let contents: Contents = match self.api(&path) {
             Ok(contents) => contents,
-            Err(Failed::Other(why)) if why.contains("HTTP 404") => return Ok(None),
+            Err(Unread::Failed(Failed::Other(why))) if why.contains("HTTP 404") => return Ok(None),
             Err(failed) => return Err(failed),
         };
-        let unread = |why: &dyn fmt::Display| Failed::Other(format!("{path}: {why}"));
+        let unread = |why: &dyn fmt::Display| Unread::from(Failed::Other(format!("{path}: {why}")));
         if contents.encoding != "base64" {
             return Err(unread(&format!("encoded {}", contents.encoding)));
         }
@@ -901,7 +953,7 @@ impl Gh<'_> {
     }
 
     /// The first parent of `sha`: `main` before a pull request's merge.
-    fn parent(&self, sha: &str) -> Result<String, Failed> {
+    fn parent(&self, sha: &str) -> Result<String, Unread> {
         let path = format!("repos/{}/commits/{sha}", self.repo);
         let commit: Commit = self.api(&path)?;
         commit
@@ -909,11 +961,11 @@ impl Gh<'_> {
             .into_iter()
             .next()
             .map(|parent| parent.sha)
-            .ok_or_else(|| Failed::Other(format!("{path}: the commit has no parent")))
+            .ok_or_else(|| Failed::Other(format!("{path}: the commit has no parent")).into())
     }
 
     /// The newest pull requests from `branch`, open or not.
-    fn pulls(&self, branch: &str) -> Result<Vec<Pull>, Failed> {
+    fn pulls(&self, branch: &str) -> Result<Vec<Pull>, Unread> {
         let owner = self
             .repo
             .split_once('/')
@@ -927,7 +979,7 @@ impl Gh<'_> {
     }
 
     /// The newest check run named `name` on `sha`.
-    fn check_run(&self, sha: &str, name: &str) -> Result<Option<CheckRun>, Failed> {
+    fn check_run(&self, sha: &str, name: &str) -> Result<Option<CheckRun>, Unread> {
         let encoded = utf8_percent_encode(name, PART);
         let path = format!(
             "repos/{}/commits/{sha}/check-runs?check_name={encoded}&per_page=100",
@@ -942,7 +994,7 @@ impl Gh<'_> {
     }
 
     /// The newest push run of `workflow` for `sha`.
-    fn push_run(&self, workflow: &str, sha: &str) -> Result<Option<Run>, Failed> {
+    fn push_run(&self, workflow: &str, sha: &str) -> Result<Option<Run>, Unread> {
         let workflow = utf8_percent_encode(workflow, PART);
         let path = format!(
             "repos/{}/actions/workflows/{workflow}/runs?event=push&head_sha={sha}&per_page=10",
@@ -955,28 +1007,24 @@ impl Gh<'_> {
 
 #[derive(Deserialize, Serialize)]
 struct App {
-    spec: Spec,
+    spec: Sources,
     status: Option<Status>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Spec {
-    source: Option<Source>,
-    #[serde(default)]
-    sources: Vec<Source>,
-}
-
-impl Spec {
-    fn chart(&self) -> Option<&str> {
-        chart(self.source.as_ref(), &self.sources)
-    }
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Source {
     chart: Option<String>,
     target_revision: Option<String>,
+    /// Every other key, its values included, to tell one source from another.
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Source {
+    fn is_chart(&self) -> bool {
+        self.chart.as_deref().is_some_and(|c| !c.is_empty())
+    }
 }
 
 /// The version of the chart a source names: the first with a `chart`.
@@ -984,7 +1032,7 @@ fn chart<'a>(source: Option<&'a Source>, sources: &'a [Source]) -> Option<&'a st
     source
         .into_iter()
         .chain(sources)
-        .find(|s| s.chart.as_deref().is_some_and(|c| !c.is_empty()))?
+        .find(|s| s.is_chart())?
         .target_revision
         .as_deref()
 }
@@ -998,8 +1046,11 @@ struct Status {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Sync {
     status: String,
+    /// The sources Argo CD last compared the app with.
+    compared_to: Option<Sources>,
     revision: Option<String>,
     #[serde(default)]
     revisions: Vec<String>,
@@ -1032,6 +1083,7 @@ struct Operation {
     sync: Option<Sources>,
 }
 
+/// One source or several, as the spec, a comparison and an operation each give them.
 #[derive(Deserialize, Serialize)]
 struct Sources {
     source: Option<Source>,
@@ -1040,6 +1092,14 @@ struct Sources {
 }
 
 impl Sources {
+    /// The sources in effect: Argo CD reads the one only when the list is empty.
+    fn all(&self) -> &[Source] {
+        match self.sources.as_slice() {
+            [] => self.source.as_slice(),
+            sources => sources,
+        }
+    }
+
     fn chart(&self) -> Option<&str> {
         chart(self.source.as_ref(), &self.sources)
     }
@@ -1062,7 +1122,7 @@ impl App {
         gh: &Gh,
         file: &str,
         lines: &[String],
-    ) -> Result<bool, Failed> {
+    ) -> Result<bool, Unread> {
         let Some(sync) = self.sync().filter(|sync| sync.status == "Synced") else {
             return Ok(false);
         };
@@ -1083,6 +1143,35 @@ impl App {
             commit = gh.parent(&commit)?;
         }
         Ok(pinned)
+    }
+
+    /// It has sources and each is a chart, so Argo CD shows it synced at no commit.
+    fn chart_only(&self) -> bool {
+        let sources = self.spec.all();
+        !sources.is_empty() && sources.iter().all(Source::is_chart)
+    }
+
+    /// Argo CD last compared it with the sources its spec names now.
+    fn compared(&self) -> bool {
+        let compared = self.sync().and_then(|sync| sync.compared_to.as_ref());
+        compared.is_some_and(|to| to.all() == self.spec.all())
+    }
+
+    /// Synced on chart `version`: a source of the spec names it, that source's synced revision
+    /// is it, and the comparison is of the sources as they are now.
+    fn synced_on(&self, version: &str) -> bool {
+        let Some(sync) = self.sync().filter(|sync| sync.status == "Synced") else {
+            return false;
+        };
+        let revisions = if self.spec.sources.is_empty() {
+            sync.revision.as_slice()
+        } else {
+            sync.revisions.as_slice()
+        };
+        let on = |(source, revision): (&Source, &String)| {
+            source.target_revision.as_deref() == Some(version) && revision == version
+        };
+        self.compared() && self.spec.all().iter().zip(revisions).any(on)
     }
 
     fn healthy(&self) -> bool {
@@ -1113,7 +1202,7 @@ impl App {
         let health = self.status.as_ref().and_then(|s| s.health.as_ref());
         let op = self.operation();
         format!(
-            "{name} is {} at {}, {}; its last operation {} on chart {}; the spec names chart {}",
+            "{name} is {} at {}, {}; its last operation {} on chart {}; the spec names chart {}{}",
             sync.map_or("unsynced", |s| s.status.as_str()),
             if revisions.is_empty() {
                 "no revision".to_owned()
@@ -1124,6 +1213,11 @@ impl App {
             op.map_or("none", |o| o.phase.as_str()),
             op.and_then(OperationState::chart).unwrap_or("none"),
             self.spec.chart().unwrap_or("none"),
+            if self.chart_only() && !self.compared() {
+                "; Argo CD has not compared it with the sources the spec names now"
+            } else {
+                ""
+            },
         )
     }
 }
@@ -1143,21 +1237,25 @@ struct Node {
 }
 
 impl Tree {
-    /// What runs other than `digest`, in the first pod that does; none when every pod, and
-    /// at least one, runs only it.
-    fn unpinned(&self, app: &str, digest: &str) -> Option<String> {
+    /// Why the pods do not run the release: the first image from `repository` that is not at
+    /// `digest`, or that no pod runs one. None when they do. Images from elsewhere, a helper's
+    /// or a job's, say nothing of the release.
+    fn unpinned(&self, app: &str, repository: &str, digest: &str) -> Option<String> {
         let pinned = format!("@{digest}");
-        let mut pods = self.nodes.iter().filter(|n| n.kind == "Pod").peekable();
-        if pods.peek().is_none() {
-            return Some(format!("{app}'s resource tree has no pods"));
+        let mut own = self
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "Pod")
+            .flat_map(|pod| pod.images.iter().map(move |image| (pod, image)))
+            .filter(|(_, image)| self::repository(image) == repository)
+            .peekable();
+        if own.peek().is_none() {
+            return Some(format!(
+                "no pod in {app}'s resource tree runs an image from {repository}"
+            ));
         }
-        pods.find_map(
-            |pod| match pod.images.iter().find(|i| !i.ends_with(&pinned)) {
-                Some(image) => Some(format!("pod {} runs {image}, not {digest}", pod.name)),
-                None if pod.images.is_empty() => Some(format!("pod {} lists no images", pod.name)),
-                None => None,
-            },
-        )
+        own.find(|(_, image)| !image.ends_with(&pinned))
+            .map(|(pod, image)| format!("pod {} runs {image}, not {digest}", pod.name))
     }
 }
 
@@ -1213,7 +1311,10 @@ impl Argo {
 
     async fn send(&self, request: reqwest::RequestBuilder, path: &str) -> Result<Vec<u8>, Problem> {
         let failed = |e: reqwest::Error| Problem::Argo(format!("{path}: {}", e.without_url()));
-        let response = request.send().await.map_err(failed)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| Problem::Silent(format!("Argo CD: {path}: {}", e.without_url())))?;
         let status = response.status();
         let body = response.bytes().await.map_err(failed)?;
         if !status.is_success() {
@@ -1254,11 +1355,32 @@ impl Argo {
     }
 }
 
+/// The time this loop spent looking. It runs on [`Instant`], which stands still while the
+/// machine sleeps.
+#[derive(Default)]
+struct Watch {
+    /// When the loop last looked; none before its first look, and after one with no answer.
+    last: Option<Instant>,
+    /// What it has looked for since, on end.
+    looked: Duration,
+}
+
+impl Watch {
+    /// The time since the last look that counts, and a look made now.
+    fn look(&mut self) -> Duration {
+        let last = self.last.replace(Instant::now());
+        let since = last.map_or(Duration::ZERO, |last| last.elapsed().min(GAP));
+        self.looked += since;
+        since
+    }
+}
+
 /// What the loop keeps between passes besides `deploy.json`: the turn in flight, for the
-/// release's core tag.
+/// release's core tag, and the time it spent looking.
 #[derive(Default)]
 pub(super) struct Deployer {
     turn: Option<(String, JoinHandle<Heard>)>,
+    watch: Watch,
 }
 
 impl Deployer {
@@ -1278,7 +1400,13 @@ impl Deployer {
         let name = &release.name;
         let kept = file.get(name).cloned().unwrap_or_default();
         let mut store = Store { file, name, kept };
-        match self.step(release, s, dir, &mut store, released).await {
+        let stopped = self.step(release, s, dir, &mut store, released).await;
+        if let Ok(Some(Step::Unanswered { .. })) | Err(Problem::Silent(_)) = &stopped {
+            self.watch = Watch::default();
+        } else {
+            self.watch.look();
+        }
+        match stopped {
             Ok(Some(Step::Ended) | None) => {}
             Ok(Some(step)) => tracing::info!("cm run: deploy: {repo}: {step}"),
             Err(problem) => tracing::info!("cm run: deploy: {repo}: {problem}"),
@@ -1369,7 +1497,11 @@ impl Deployer {
                                 };
                                 return store.fail(release, &tag, failure).map(Some);
                             };
-                            Stage::Live(Live::new(merge, merged_since(&s.repository, merged_at)))
+                            let since = merged_since(&s.repository, merged_at);
+                            // What this loop looked for before it saw the merge, from the merge.
+                            self.watch.look();
+                            let merged = Duration::from_secs(now().saturating_sub(since));
+                            Stage::Live(Live::new(merge, since, merged.min(self.watch.looked)))
                         }
                     };
                     store.keep(flight.clone())?;
@@ -1481,6 +1613,8 @@ impl Deployer {
         mut live: Live,
     ) -> Result<Step, Problem> {
         let tag = flight.core.clone();
+        // A turn's own limit bounds it: the time it is open is not taken from the minutes, so a
+        // turn asked again has as long as the one cut off.
         if let Some(sent) = live.sent {
             let heard = match self.turn.take() {
                 Some((turn, handle)) if turn == tag => {
@@ -1490,47 +1624,61 @@ impl Deployer {
                             seconds: now().saturating_sub(sent),
                         });
                     }
-                    handle
+                    let heard = handle
                         .await
-                        .unwrap_or_else(|e| Heard::NoAnswer(format!("the turn's task ended: {e}")))
+                        .unwrap_or_else(|e| Heard::NoAnswer(format!("the turn's task ended: {e}")));
+                    if live.cut && heard == Heard::Busy {
+                        // The gateway still runs the turn cut off, and did not take this one.
+                        live.sent = None;
+                        live.spent += self.watch.look();
+                        flight.stage = Stage::Live(live);
+                        store.keep(flight)?;
+                        return Ok(Step::Waiting {
+                            check: Check::Turn,
+                            saw: format!("{heard} after the loop stopped while a turn was open"),
+                        });
+                    }
+                    Some(heard)
                 }
-                _ => Heard::NoAnswer("the loop stopped while the turn was open".to_owned()),
+                _ if live.cut => Some(Heard::NoAnswer(
+                    "the loop stopped again while the turn was open".to_owned(),
+                )),
+                _ => None,
             };
-            if heard != Heard::Answered {
-                let failure = Failure::Live {
-                    check: Check::Turn,
-                    saw: heard.to_string(),
-                };
-                return store.fail(release, &tag, failure);
+            if let Some(heard) = heard {
+                return ended(release, store, flight, &live.merge, heard);
             }
-            if let Some(back) = &flight.back {
-                let outcome = format!("{}: its live check passed.", back.put(&tag, &live.merge));
-                let line = back.told(&release.repository, &outcome);
-                return store.end(release, &back.core, line);
-            }
-            let chart = flight
-                .chart_version
-                .map(|v| format!("chart {v}, "))
-                .unwrap_or_default();
-            let line = format!(
-                "{}: deployed {tag} ({chart}{}) at {}",
-                release.repository, flight.digest, live.merge
+            tracing::info!(
+                "cm run: deploy: {}: the loop stopped while the turn was open; asking it once more",
+                release.repository
             );
-            return store.end(release, &tag, line);
+            live.sent = None;
+            live.cut = true;
+            store.keep(Flight {
+                stage: Stage::Live(live.clone()),
+                ..flight.clone()
+            })?;
         }
-        // The minutes left are read again at each write and at each step that does not hold:
-        // a slow read must not carry a write past them.
-        let since = live.since;
+        live.spent += self.watch.look();
+        let steps = Self::steps(release, s, gh, store, &mut flight, &mut live).await;
+        if !matches!(steps, Err(Unheld::Unanswered { .. })) {
+            live.spent += self.watch.look();
+        }
+        flight.stage = Stage::Live(live.clone());
+        store.keep(flight.clone())?;
+        // Read after the steps: a slow read must not carry a write past the minutes.
+        let left = DEADLINE.saturating_sub(live.spent);
         let unmet = |store: &mut Store<'_>, check, saw| {
-            if left(since).is_zero() {
+            if left.is_zero() {
                 store.fail(release, &tag, Failure::Live { check, saw })
             } else {
                 Ok(Step::Waiting { check, saw })
             }
         };
-        match Self::steps(s, gh, store, &mut flight, &mut live).await {
+        match steps {
             Ok(()) => {}
             Err(Unheld::Unmet { check, saw }) => return unmet(store, check, saw),
+            Err(Unheld::Unanswered { check, saw }) => return Ok(Step::Unanswered { check, saw }),
             Err(Unheld::Failed { check, saw }) => {
                 return store.fail(release, &tag, Failure::Live { check, saw });
             }
@@ -1538,16 +1686,15 @@ impl Deployer {
             Err(Unheld::State(problem)) => return Err(problem),
         }
 
-        // Steps 1 to 4 hold: the one turn, held no longer than the minutes left as it is sent.
-        let key = key(&s.check_secret_file).map_err(|problem| problem.to_string());
-        let left = left(since);
+        // Steps 1 to 4 hold: the one turn, held no longer than the minutes left.
         let key = if left.is_zero() {
             Err(format!(
-                "not sent: the {} minutes from the merge ran out before steps 1 to 4 held",
+                "not sent: the {} minutes of looking from the merge ran out before steps 1 to 4 \
+                 held",
                 DEADLINE.as_secs() / 60
             ))
         } else {
-            key
+            key(&s.check_secret_file).map_err(|problem| problem.to_string())
         };
         let key = match key {
             Ok(key) => key,
@@ -1573,35 +1720,40 @@ impl Deployer {
     /// the stuck operation's terminate, neither made once the minutes ran out by the time it
     /// would be.
     async fn steps(
+        release: &super::Release,
         s: &Settings,
         gh: &Gh<'_>,
         store: &mut Store<'_>,
         flight: &mut Flight,
         live: &mut Live,
     ) -> Result<(), Unheld> {
+        let began = Instant::now();
         let [parent_app, app_name] = &s.argo_apps;
-        let argo = Argo::new(s).map_err(at(Check::Parent))?;
+        let argo = Argo::new(s).map_err(unread(Check::Parent, ""))?;
 
-        let parent = argo.app(parent_app).await.map_err(at(Check::Parent))?;
+        let parent = argo
+            .app(parent_app)
+            .await
+            .map_err(unread(Check::Parent, ""))?;
         if !parent
             .synced_at(&live.merge, gh, &s.file, &flight.lines)
-            .map_err(at(Check::Parent))?
+            .map_err(unread(Check::Parent, ""))?
         {
             if !live.refreshed
                 && now().saturating_sub(live.since) >= REFRESH.as_secs()
-                && !left(live.since).is_zero()
+                && !live.left(began).is_zero()
             {
                 live.refreshed = true;
                 keep(store, flight, live)?;
                 argo.refresh(parent_app)
                     .await
-                    .map_err(|e| at(Check::Parent)(format!("the refresh failed: {e}")))?;
+                    .map_err(unread(Check::Parent, "the refresh failed: "))?;
                 return Err(Unheld::Wrote(Step::Refreshed(parent_app.clone())));
             }
             return Err(at(Check::Parent)(parent.saw(parent_app)));
         }
 
-        let app = argo.app(app_name).await.map_err(at(Check::App))?;
+        let app = argo.app(app_name).await.map_err(unread(Check::App, ""))?;
         let stuck = flight
             .chart_version
             .as_deref()
@@ -1615,36 +1767,44 @@ impl Deployer {
         if let (Some(chart), Some(since)) = (stuck, since)
             && !live.terminated
             && now().saturating_sub(since) >= STUCK.as_secs()
-            && !left(live.since).is_zero()
+            && !live.left(began).is_zero()
         {
             live.terminated = true;
             keep(store, flight, live)?;
             argo.terminate(app_name)
                 .await
-                .map_err(|e| at(Check::App)(format!("the terminate failed: {e}")))?;
+                .map_err(unread(Check::App, "the terminate failed: "))?;
             return Err(Unheld::Wrote(Step::Terminated {
                 app: app_name.clone(),
                 chart,
             }));
         }
-        if !(app
-            .synced_at(&live.merge, gh, &s.file, &flight.lines)
-            .map_err(at(Check::App))?
-            && app.healthy()
-            && app.ran(flight.chart_version.as_deref()))
-        {
+        let core = flight.core.strip_prefix(&release.tag_prefix);
+        let pins = Pins {
+            core: core.unwrap_or(&flight.core),
+            chart: flight.chart_version.as_deref(),
+            digest: &flight.digest,
+        };
+        let synced = if app.chart_only() {
+            app.synced_on(pins.chart.unwrap_or(pins.core))
+        } else {
+            app.synced_at(&live.merge, gh, &s.file, &flight.lines)
+                .map_err(unread(Check::App, ""))?
+        };
+        if !(synced && app.healthy() && app.ran(flight.chart_version.as_deref())) {
             return Err(at(Check::App)(app.saw(app_name)));
         }
 
-        let tree = argo.tree(app_name).await.map_err(at(Check::Pods))?;
-        if let Some(saw) = tree.unpinned(app_name, &flight.digest) {
+        let tree = argo.tree(app_name).await.map_err(unread(Check::Pods, ""))?;
+        let image = pins.fill(&s.image);
+        if let Some(saw) = tree.unpinned(app_name, repository(&image), &flight.digest) {
             return Err(at(Check::Pods)(saw));
         }
 
         let probe = &s.probe_workflow;
         let run = gh
             .push_run(probe, &live.merge)
-            .map_err(|e| at(Check::Probe)(format!("reading {probe}: {e}")))?;
+            .map_err(unread(Check::Probe, &format!("reading {probe}: ")))?;
         let Some(run) = run else {
             return Err(at(Check::Probe)(format!(
                 "no push run of {probe} for {}",
@@ -1665,15 +1825,47 @@ impl Deployer {
     }
 }
 
-/// What is left now of the [`DEADLINE`] from `since`, the merge.
-fn left(since: u64) -> Duration {
-    DEADLINE.saturating_sub(Duration::from_secs(now().saturating_sub(since)))
+/// Ends a live check whose turn ended as `heard`.
+fn ended(
+    release: &super::Release,
+    store: &mut Store<'_>,
+    flight: Flight,
+    merge: &str,
+    heard: Heard,
+) -> Result<Step, Problem> {
+    let tag = &flight.core;
+    if heard != Heard::Answered {
+        let failure = Failure::Live {
+            check: Check::Turn,
+            saw: heard.to_string(),
+        };
+        return store.fail(release, tag, failure);
+    }
+    if let Some(back) = &flight.back {
+        let outcome = format!("{}: its live check passed.", back.put(tag, merge));
+        let line = back.told(&release.repository, &outcome);
+        return store.end(release, &back.core, line);
+    }
+    let chart = flight
+        .chart_version
+        .map(|v| format!("chart {v}, "))
+        .unwrap_or_default();
+    let line = format!(
+        "{}: deployed {tag} ({chart}{}) at {merge}",
+        release.repository, flight.digest
+    );
+    store.end(release, tag, line)
 }
 
 /// Why steps 1 to 4 do not all hold this pass, or the write the pass made instead.
 enum Unheld {
     /// A step does not hold yet, or could not be read: waited for until the minutes run out.
     Unmet {
+        check: Check,
+        saw: String,
+    },
+    /// A step that could not be read because Argo CD or the forge gave no answer at all.
+    Unanswered {
         check: Check,
         saw: String,
     },
@@ -1686,11 +1878,20 @@ enum Unheld {
     State(Problem),
 }
 
-/// A step not holding, with what it showed or why it could not be read.
-fn at<E: fmt::Display>(check: Check) -> impl FnOnce(E) -> Unheld {
-    move |saw| Unheld::Unmet {
-        check,
-        saw: saw.to_string(),
+/// A step not holding, with what it showed.
+fn at(check: Check) -> impl FnOnce(String) -> Unheld {
+    move |saw| Unheld::Unmet { check, saw }
+}
+
+/// A step that could not be read, or whose write failed, with why after `doing`.
+fn unread<E: Into<Problem>>(check: Check, doing: &str) -> impl FnOnce(E) -> Unheld {
+    move |why| {
+        let why = why.into();
+        let saw = format!("{doing}{why}");
+        match why {
+            Problem::Silent(_) => Unheld::Unanswered { check, saw },
+            _ => Unheld::Unmet { check, saw },
+        }
     }
 }
 
@@ -1870,7 +2071,7 @@ fn found(
         return store.end(release, &back.core, line);
     };
     let tag = found.tag.clone();
-    let live = Stage::Live(Live::new(main.clone(), now()));
+    let live = Stage::Live(Live::new(main.clone(), now(), Duration::ZERO));
     store.keep(found.flight(s, live, back))?;
     Ok(Step::Found { main, tag })
 }
@@ -2105,6 +2306,37 @@ mod tests {
             None
         );
         assert_eq!(digest("## Container images\n", image), None);
+    }
+
+    #[test]
+    fn an_image_names_its_repository_without_tag_digest_or_mistaking_a_port() {
+        for (image, named) in [
+            (
+                "ghcr.io/example-org/example-app:v0.1.0",
+                "ghcr.io/example-org/example-app",
+            ),
+            (
+                "registry.example.net:5000/app@sha256:ab",
+                "registry.example.net:5000/app",
+            ),
+            (
+                "registry.example.net:5000/app:v1@sha256:ab",
+                "registry.example.net:5000/app",
+            ),
+            ("app", "app"),
+        ] {
+            assert_eq!(repository(image), named);
+        }
+    }
+
+    #[test]
+    fn a_gap_between_looks_counts_at_most_five_minutes_and_a_first_look_nothing() {
+        let mut watch = Watch::default();
+        assert_eq!(watch.look(), Duration::ZERO);
+        watch.last = Instant::now().checked_sub(Duration::from_secs(60 * 60));
+        assert!(watch.last.is_some());
+        assert_eq!(watch.look(), GAP);
+        assert_eq!(watch.looked, GAP);
     }
 
     #[test]

@@ -626,9 +626,16 @@ if `main` moved, then `merge` at the head. A run of the same dispatch already ma
 queued or running for the branch, is followed instead of dispatching. A failed render check (a
 release that needs a config change in the deploy repository) stops the deploy there.
 
-After the merge, the live check, within 30 minutes of the pull request's `merged_at`. A step
-that does not hold yet, or cannot be read, is read again each pass; once the 30 minutes pass, the
-deploy fails at the first step that does not hold, with what it saw or why it could not read it.
+After the merge, the live check, within 30 minutes of looking from the pull request's
+`merged_at`. A step that does not hold yet, or cannot be read, is read again each pass; once the
+30 minutes are spent, the deploy fails at the first step that does not hold, with what it saw or
+why it could not read it.
+
+Only the time the loop spent looking counts. Time when it was not running, when the machine slept,
+or when Argo CD or the forge gave no answer at all (no connection, or none in time) is left out,
+and a pass with no answer never fails the deploy. An answer that refuses, such as a 403 or a 502,
+or that cannot be read still counts. Between two looks at most 5 minutes count, so a loop held
+from its deploys for longer, by a named run for one, does not use up the time.
 
 1. The parent app is Synced at the merge commit or a later commit on `main`'s first-parent
    line whose pin file still holds every pin line of the release. If this step still waits
@@ -636,15 +643,23 @@ deploy fails at the first step that does not hold, with what it saw or why it co
 2. The deployed app meets the same sync check and is Healthy, and its last operation succeeded.
    For a chart, that operation must have used the new version. An operation still running on
    the old chart while the spec names the new one for 2 minutes is terminated once.
-3. Every image of every pod in the deployed app's resource tree is the pinned digest.
+   An app that has sources, every one a chart, shows no commit. It must instead be Synced with
+   its spec and its synced revision both at the release's chart version (its core version for a
+   release without a chart), and `status.sync.comparedTo` must hold the sources the spec names
+   now, values included.
+3. In the deployed app's resource tree, every pod image from the repository that `image` names is
+   the pinned digest, and at least one pod runs it. Images from other repositories, such as an
+   init container's or a scheduled job's, are ignored. Repositories are compared as written.
 4. The probe workflow's push run for the merge commit succeeded.
 5. One request to the gateway's check transport, signed with `x-hub-signature-256` over the
    body `{"text": check_text, "timestamp": <Unix seconds>}`, answers
    exactly `200 {"outcome":"answered"}` within 10 minutes, or what is left of the 30. Any other
    answer, a redirect included (neither Argo CD's nor the check's is followed), fails the step,
    and the notice names the status and the body's `outcome` and `errorType`; the reply's text never
-   comes back. The request runs beside the loop's passes, and a loop stopped while it is open
-   fails the step as `no answer`.
+   comes back. The request runs beside the loop's passes, and the time it is open is not taken
+   from the 30 minutes. A request cut off because the loop stopped or handed over to a newer `cm`
+   is made once more, after steps 1 to 4 hold again; while the gateway answers that one `busy`, it
+   is tried again within the time left. A second cut fails the step as `no answer`.
 
 Each deploy makes at most one write per pass (a dispatch, refresh, terminate or check) and
 logs a `cm run: deploy:` line. `deploy.json` in the state directory keeps the deploy in flight,
