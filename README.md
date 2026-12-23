@@ -397,7 +397,8 @@ checks that the copy reports the formula's version and a commit. It then runs th
 api check`, which compares the API document the release was built from with the live API's
 `/openapi.json` and refuses a release that cannot read every answer the API can send, and the
 copy's `cm run --loop --check` with the loop's own arguments. Last, the loop replaces itself with
-the copy, using the same arguments. Running workers finish on the version they started with.
+the copy, using the same arguments and the epoch it started with, even if the default epoch in
+your config has changed since. Running workers finish on the version they started with.
 
 `cm run --loop … --check` reads the arguments, the key, the settings and the lanes as a start
 does, and exits 1 with everything this cm refuses. That includes a lane, or this epoch's
@@ -417,8 +418,10 @@ cm: another loop with --refresh-from-brew already runs for demo on this machine:
 Workers of a stopped loop do not count, so a restart need not wait for them.
 
 A restarted loop runs the version its launcher names. If that is not the last one that finished a
-pass here, the loop first runs the copy's `cm api check` and `--check`, and goes back to the last
-that worked if either refuses it. A release that refuses an argument goes back the same way.
+pass here, the loop first checks it as a refresh does, against the version Homebrew installed it
+as, and goes back to the last that worked if it is refused. A release that refuses an argument goes
+back the same way. If the record of that version, or its file, cannot be read, a refused release
+stops the start instead.
 
 The loop needs `brew` on its `PATH`, and no checkout or compiler. The running version stays when:
 

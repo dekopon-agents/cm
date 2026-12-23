@@ -305,7 +305,7 @@ pub(super) fn handed_over() -> bool {
 
 /// Continues as the version that last worked for `epoch`'s loop, if it is another one.
 pub(super) fn go_back(epoch: &Id, refused: &clap::Error) -> Result<(), Error> {
-    image::refused_arguments(&setup::state_dir(epoch)?, &refused.to_string())
+    image::refused_arguments(&setup::state_dir(epoch)?, epoch, &refused.to_string())
 }
 
 /// `cm run --loop --check`: everything a start would refuse, and every lane it would hold.
