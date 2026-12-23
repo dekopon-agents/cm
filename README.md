@@ -1072,6 +1072,48 @@ by the weekly gauge and the spend limit like a lane's.
 
 ## Reviewing rewrites
 
+`cm clobber scan --repo owner/project` finds landed work that a later commit rewrote. It
+reads every shipped card of every epoch with a read token (using the command's epoch's
+token), and walks the first-parent commits of the repository's default branch after each
+card's merge. Blame gives each deleted or changed line back to the commit it came from.
+
+A pair of a card and a later commit is recorded when the commit rewrote enough of the
+card's lines, or says it reverts the card's commit. These don't count: blank and
+bracket-only lines, lines the commit adds back anywhere with other whitespace, lockfiles,
+snapshots and the paths you ignore. A commit of the card's own line, such as a later
+version or a fix written under its bug card, is never a pair.
+
+```sh
+cm clobber scan --repo owner/project --dry-run
+```
+
+`--dry-run` prints the pairs and records nothing. Without it, each epoch's pairs are sent in
+one request with that epoch's run token, and pairs already held are not sent again. An
+epoch that can't be written is named, and the others are still recorded. The last lines
+count the cards read, the commits walked, and the cards skipped with why.
+
+A card shipped by force has no merge commit in cm. Its last submission gives the pull
+request, which `gh` resolves, or the commit. `gh` also finds the pull request of a
+rewriting commit that no card made. The scan keeps a bare clone in
+`$XDG_STATE_HOME/cm/clobber/` (default `~/.local/state/cm/clobber/`), made from the
+repository's `[repositories]` origin in the runner settings, or else from GitHub.
+
+These settings, in the runner's `settings.toml` or the file `--settings` names, are optional.
+The values shown are the defaults, except for `ignore`, which has none.
+
+```toml
+[clobber]
+window_days = 30 # how long after a card's merge a commit counts
+min_share = 10   # percent of the card's lines
+min_lines = 10
+
+[clobber.ignore] # beside lockfiles and snapshots
+"owner/project" = ["openapi/api.json", "vendor/", "*.gen.rs"]
+```
+
+An ignored path is a whole path, a folder ending in `/`, or `*` and an ending. `packet` and
+`judge` read the same list, so give them the scan's `--settings`.
+
 `cm clobber list --epoch demo` shows each candidate and its current verdict. Add
 `--unjudged` for just the candidates awaiting a verdict, or `--json` to see the full
 records. Both list and packet use the read token.
@@ -1084,7 +1126,8 @@ or give its checkout explicitly. Both checkouts must have the relevant Git histo
 cm clobber packet --epoch demo --id 7 --checkout owner/project=/path/to/project
 ```
 
-The packet includes the card files at their registered commits, checked against their
+When the later card shipped in another epoch, the packet finds it there with the same read
+token. The packet includes the card files at their registered commits, checked against their
 hashes. It shows where the rewritten lines came from and where they were just before
 the later change, the corresponding diff hunks, the later commit message and the PR
 body (read with `gh` when a PR is recorded). Its last line gives the SHA-256 of all

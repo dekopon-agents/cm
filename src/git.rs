@@ -219,6 +219,18 @@ pub(crate) fn clone_into(dir: &Path, origin: &str) -> Result<(), Error> {
     }
 }
 
+/// The tip of `origin`'s default branch in a bare clone at `dir`, made on the first call and
+/// fetched on every one. Each step can be run again, so a clone a stopped run left half made
+/// is finished by the next.
+pub(crate) fn bare_tip(dir: &Path, origin: &str) -> Result<Oid, Error> {
+    const TIP: &str = "refs/cm/default";
+    std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+    git(dir, &["init", "--quiet", "--bare"])?;
+    git(dir, &["config", "remote.origin.url", origin])?;
+    fetch(dir, &format!("+HEAD:{TIP}"))?;
+    commit(dir, TIP)
+}
+
 /// `git push origin` of `refspec` to `url`, a push URL cm read earlier, and to nowhere
 /// else. For this push only, origin's push URLs are cleared and replaced by one random
 /// placeholder, and one exact `insteadOf` maps the placeholder to `url`. Git rewrites by

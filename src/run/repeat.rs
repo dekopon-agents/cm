@@ -974,6 +974,9 @@ struct Settings {
     #[serde(default)]
     gauge_override: Vec<toml::Value>,
     adjudicate: Option<adjudicate::Table>,
+    /// Read by `cm clobber`, not by the loop: [`clobbers`].
+    #[serde(default)]
+    clobber: crate::clobber::Settings,
     repositories: Option<BTreeMap<String, toml::Value>>,
     release: Option<release::Settings>,
     /// Read once, as the loop starts: [`telemetry`].
@@ -1426,6 +1429,15 @@ fn origin(config: Option<&Lane>) -> Result<&str, &'static str> {
     }
 }
 
+/// `[clobber]` in the settings file `path`, and the origins `[repositories]` maps.
+pub(crate) fn clobbers(
+    path: &Path,
+) -> Result<(crate::clobber::Settings, BTreeMap<String, String>), Error> {
+    let settings = read_settings(path)?;
+    let origins = settings.repository_origins()?.unwrap_or_default();
+    Ok((settings.clobber, origins))
+}
+
 pub(crate) fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
     crate::lanes::parse(&text, &path.display().to_string())
@@ -1513,6 +1525,7 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
     if settings.run.adjudicate_tries == 0 {
         problems.push("run.adjudicate_tries must be positive".to_owned());
     }
+    problems.extend(settings.clobber.problems());
     if !problems.is_empty() {
         return Err(Error::Input(format!(
             "{}: {}",

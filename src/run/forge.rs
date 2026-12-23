@@ -495,6 +495,33 @@ pub(super) fn call(dir: &Path, class: Class, args: &[&str]) -> Result<String, Fa
     }
 }
 
+/// A pull request as the commit it merged as lists it.
+#[derive(Deserialize, Serialize)]
+struct Landing {
+    html_url: String,
+    merge_commit_sha: Option<String>,
+}
+
+/// The number of a pull request of `repo`, from its address.
+pub(crate) fn number(pull: &str, repo: &str) -> Option<u64> {
+    let (at, number) = pull.rsplit_once("/pull/")?;
+    let (at, repo) = (at.to_ascii_lowercase(), repo.to_ascii_lowercase());
+    at.ends_with(&format!("/{repo}"))
+        .then(|| number.parse().ok())
+        .flatten()
+}
+
+/// The address of the pull request of `repo` that merged as `commit`, if one did.
+pub(crate) fn landed_by(dir: &Path, repo: &str, commit: &Oid) -> Result<Option<String>, Failed> {
+    let path = format!("repos/{repo}/commits/{commit}/pulls");
+    let text = call(dir, Class::Local, &["api", &path])?;
+    let pulls: Vec<Landing> = read(&text, &path)?;
+    Ok(pulls
+        .into_iter()
+        .find(|p| p.merge_commit_sha.as_deref() == Some(commit.as_str()))
+        .map(|p| p.html_url))
+}
+
 impl Forge<'_> {
     fn owner_name(&self) -> (&str, &str) {
         self.repo.split_once('/').unwrap_or((&self.repo, ""))

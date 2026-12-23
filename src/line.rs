@@ -187,10 +187,10 @@ impl fmt::Display for Stopped {
 }
 
 /// One epoch as read: its events and its board.
-struct Epoch {
-    name: Id,
-    events: Vec<Logged>,
-    board: Board,
+pub(crate) struct Epoch {
+    pub(crate) name: Id,
+    pub(crate) events: Vec<Logged>,
+    pub(crate) board: Board,
 }
 
 /// Where an event stands in time: its epoch's sequence orders it within the epoch, and only
@@ -231,12 +231,25 @@ impl Mark {
     }
 }
 
-/// What the epochs are read for: a line's refusals need each epoch's events and board; the
-/// neighbour check, its board alone.
+/// What the epochs are read for: a line's refusals and a scan's landed cards need each
+/// epoch's events and board; the neighbour check, its board alone.
 #[derive(Clone, Copy)]
 enum Purpose {
     Line,
     Neighbours,
+    Scan,
+}
+
+/// Every epoch with a read token in the token folder, for `cm clobber scan`, all read with
+/// `epoch`'s. One whose events were pruned has no landed cards left to find: it is named and
+/// passed over, since it will never have them again.
+pub(crate) async fn epochs(epoch: &Id) -> Result<Vec<Epoch>, Error> {
+    let client = with(epoch, "read")?;
+    let mut epochs = Vec::new();
+    for name in tokens::readable()? {
+        take(one(&client, &name, Purpose::Scan).await?, &mut epochs);
+    }
+    Ok(epochs)
 }
 
 /// Every epoch the line check reads, each epoch's name and board, for the neighbour check of
@@ -293,13 +306,19 @@ fn take(read: Option<Epoch>, epochs: &mut Vec<Epoch>) {
 async fn one(client: &api::Client, name: &Id, purpose: Purpose) -> Result<Option<Epoch>, Error> {
     let events = match purpose {
         Purpose::Neighbours => Vec::new(),
-        Purpose::Line => match call!(client, list_events, name.as_str(), None, None) {
-            Ok(events) => events.entries,
-            Err(error) if no_such_epoch(&error) => return Ok(None),
-            Err(error) => return Err(unread(name, purpose, error)),
-        },
+        Purpose::Line | Purpose::Scan => {
+            match call!(client, list_events, name.as_str(), None, None) {
+                Ok(events) => events.entries,
+                Err(error) if no_such_epoch(&error) => return Ok(None),
+                Err(error) => return Err(unread(name, purpose, error)),
+            }
+        }
     };
     if events.iter().any(|e| e.verb == VerbWord::Prune) {
+        if matches!(purpose, Purpose::Scan) {
+            eprintln!("cm: epoch {name}'s events were pruned, so none of its cards are scanned");
+            return Ok(None);
+        }
         return Err(unread(
             name,
             purpose,
@@ -324,6 +343,7 @@ fn unread(name: &Id, purpose: Purpose, why: Error) -> Error {
     let lost = match purpose {
         Purpose::Line => "this card line's refusals can't be counted",
         Purpose::Neighbours => "the live cards beside the new one can't be listed",
+        Purpose::Scan => "its landed cards can't be found",
     };
     Error::Input(format!("epoch {name} can't be read, so {lost}: {why}"))
 }
@@ -373,8 +393,13 @@ fn digits(text: &str) -> bool {
 
 /// The subject of a bug card `<card>~bug~N`.
 pub(crate) fn bug_subject(card: &str) -> Option<String> {
+    subject(card, "bug")
+}
+
+/// The subject of `<card>~<name>~N`, a card cm made on `<card>`.
+pub(crate) fn subject(card: &str, name: &str) -> Option<String> {
     let lower = card.to_ascii_lowercase();
-    let (subject, n) = lower.rsplit_once("~bug~")?;
+    let (subject, n) = lower.rsplit_once(&format!("~{name}~"))?;
     (!subject.is_empty() && digits(n)).then(|| subject.to_owned())
 }
 
@@ -434,7 +459,7 @@ fn created(epochs: &[Epoch]) -> Vec<Created> {
 }
 
 /// The line: the stems of its versions' ids, and every card created in the epochs.
-struct Line {
+pub(crate) struct Line {
     stems: BTreeSet<String>,
     created: Vec<Created>,
 }
@@ -444,7 +469,7 @@ impl Line {
     /// A child under a bug card on a version joins the line, and the line of a version
     /// written as such a child joins too, until nothing more does. A bug card's subject joins
     /// only when it is a card the epochs created: a fault's bug card is on a lane.
-    fn find(epochs: &[Epoch], card: &str, under: Option<&str>) -> Self {
+    pub(crate) fn find(epochs: &[Epoch], card: &str, under: Option<&str>) -> Self {
         let created = created(epochs);
         let cards: BTreeSet<String> = created
             .iter()
@@ -471,6 +496,11 @@ impl Line {
                 return Self { stems, created };
             }
         }
+    }
+
+    /// Whether `card` is one of the line's versions, by its id.
+    pub(crate) fn holds(&self, card: &str) -> bool {
+        self.stems.contains(&stem(card))
     }
 
     /// Every version: each work card off the people's lanes whose stem is the line's, read.
