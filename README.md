@@ -207,6 +207,8 @@ A new launch runs the lane's configured harness and requires a kit. Whenever cm 
 the command, including on `--launch <id>` without a command, it resolves the harness and
 account from the current files. It checks that account's 5-hour and weekly windows,
 `push_through` and `gauge_override` once, just before the first start or claim request.
+On a lane with several [`profiles`](#runner) it picks the first with room, as
+the loop does, but it does not know of a vendor's refusal. If all are held it names each.
 Pass `--settings <file>` explicitly to apply its `[reserve]` percentages. Otherwise the
 default reserves apply. API retries reuse that decision.
 
@@ -248,7 +250,8 @@ The command reads the same epoch, lane table and runner settings as manual work.
 Use `--lane` to select a model kit (default `review-gpt`), or `--lanes` and
 `--settings` to select the files. It checks the kit's account as `cm usage` does
 with those settings before cloning, but `[reserve]` applies only when you give
-`--settings`. A mapped repository uses its configured
+`--settings`. If the lane lists several `profiles`, the first with room runs the review.
+A mapped repository uses its configured
 origin. Otherwise cm clones the named GitHub repository. Pull requests need
 `gh` to read the base and head commits.
 
@@ -294,11 +297,12 @@ cm run --loop --card A --card B --every 30 --key signing.pem --lanes lanes.toml 
 The loop follows gates, bugs and children of A and B through shipment. It exits when none
 remain live or all remaining cards are blocked. It names cards that need a person, wait on
 outside work, or cannot start because of a paused lane, a detected fault, missing settings,
-the spend limit or either account ceiling. It waits for running workers, pending starts,
-lane capacity, hourly ceilings and unreadable gauges. The named run honors cancellations
-and renews tokens. It stops on renewal failure. It skips filing faults
-and stalls, adjudication, releases and daily copies. If a ship gate needs a missing merge
-queue, the named run returns the claim and skips that gate for the rest of the run.
+the spend limit or either account ceiling, once every account the lane lists is at one. It
+waits for running workers, pending starts, lane capacity, hourly ceilings and unreadable
+gauges. The named run honors cancellations and renews tokens. It stops on renewal failure.
+It skips filing faults and stalls, adjudication, releases and daily copies. If a ship gate
+needs a missing merge queue, the named run returns the claim and skips that gate for the
+rest of the run.
 
 For the hold to work, the standing loop must already be running this version of cm or newer.
 Both loops must run on the same machine for the same epoch and share the same
@@ -444,8 +448,24 @@ A `claude-print` lane requires a `profile` that names an existing
 `~/.claude-<profile>` directory. The runner rejects `memory` and names with a slash. Workers on
 that lane receive the profile through `CLAUDE_CONFIG_DIR`.
 
-Before the pass sends any starts, it reads each account needed for those starts with
-`codexbar`. It checks the 5-hour window (`usage.primary` with `windowMinutes = 300`) and
+To give a Claude lane more than one account, list them in `profiles`, first choice first, in
+place of `profile`:
+
+```toml
+[lanes.review]
+profiles = ["first", "second"]
+```
+
+Each pass starts the lane's workers on the first account with room: one below both ceilings, or
+unread with a `gauge_override` standing in, that its vendor has not refused. Only when none has
+room does it use the first account a live `push_through` lets start. A later account's gauge is
+read only when every earlier one is held or needs a push-through. If the account runs out during
+a pass, the lane's starts end there and the next pass picks again. A running worker is never
+moved. Every name in the list must be one `profile` accepts. An empty list, a name given twice,
+a missing directory, or both keys together stop that lane alone.
+
+Before the pass sends any starts, it reads each account needed for those starts, a lane's or an
+adjudication session's, once with `codexbar`. It checks the 5-hour window (`usage.primary` with `windowMinutes = 300`) and
 the weekly window (`usage.secondary`). An account can have either or both. At or above
 either ceiling, cm pauses new starts on that account. Each pass reads again. Starts
 resume as soon as the reading shows room, even if the settings haven't changed.
@@ -463,8 +483,9 @@ codex = { weekly = 5 }
 ```
 
 The default 5-hour reserve is 0%. The weekly reserve defaults to 5% for Codex
-and 10% for Claude. A reserve for an absent window has no effect. Use accounts
-from the lane table. The same limits apply to adjudication, `cm work`, `cm review`,
+and 10% for Claude. A reserve for an absent window has no effect. `[reserve]`, `push_through`
+and `gauge_override` accept any account that a lane in the lane table or an adjudicator's kit
+lists. The same limits apply to adjudication, `cm work`, `cm review`,
 `cm card check` and `cm usage`.
 
 If neither window is present or any present window lacks a numeric `usedPercent`,
@@ -493,6 +514,8 @@ account, window or time when a slot frees changes the reason. Changes in gauge r
 resets and error wording do not. A worker launch, a pass with no claimable cards on
 the lane or a restart lets the loop announce that hold again. An observed gauge
 hold also covers full lanes on that account. Capacity alone produces no hold line.
+A lane with several `profiles` is held only when every one of them is, and its one line gives
+each account's own reason. A change of window, account or cause for any of them says it again.
 
 If demand, events or the board cannot be read, the loop skips starts and logs the
 failed read once until it succeeds. It remembers the previous lane holds across
@@ -1227,6 +1250,9 @@ effort = "high"
 profile = "example"
 ```
 
+A `claude-print` kit takes `profiles`, in order of preference, in place of `profile`, as a lane
+does.
+
 Each pass, for each yield `cm yields` lists that has no session running, the loop starts one
 fresh session with the epoch's harness from `[harnesses]`, in its own folder under `sessions`.
 The session gets its own `read` token and an `adjudicate` token for the epoch, both ending an
@@ -1239,7 +1265,8 @@ under the lane `adjudicate`, priced from `[prices]`, whether or not it wrote.
 The runner takes no move of its own on the menu: what to escalate is the session's, by the
 skill. Each start writes `<logs>/<launch>.log` and `<launch>.yield.json`, naming the yield and
 its epoch. The loop remembers these and usage refusals across restarts. A pass holds
-`<logs>/adjudicate.lock` while it reads and writes them, so loops sharing `logs` take turns. A session that ends
+`<logs>/adjudicate.lock` from reading them, before its lanes' starts, to writing them, so loops
+sharing `logs` take turns. A session that ends
 with its yield still listed has stalled unless the vendor refused it before any token use.
 The loop retries when the account can start again. After `[run] adjudicate_tries`
 stalls (default 2), the loop escalates the yield itself, with a why naming the stalled starts,

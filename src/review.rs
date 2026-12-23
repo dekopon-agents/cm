@@ -45,7 +45,8 @@ pub(crate) struct Args {
     /// Lane table, as for cm work.
     #[arg(long)]
     lanes: Option<PathBuf>,
-    /// Runner settings, as for cm work.
+    /// Runner settings, as for cm work. The review runs on the lane's profile, or the first
+    /// of its profiles with room.
     #[arg(long)]
     settings: Option<PathBuf>,
 }
