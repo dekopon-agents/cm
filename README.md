@@ -689,6 +689,7 @@ floor = "semver-floor"           # default CI artifact name
 paths = ["!cm-ci/"]              # optional, the paths this asset is built from
 jobs = ["attest", "publish-image"]
 card_prefix = "card/"
+also_counts = ["dependabot/cargo/"]   # optional, more branches whose merges count
 webhook_file = "release-webhook"   # optional file holding a Slack incoming webhook address
 owner_cards = "/path/to/cards-checkout/folder"   # optional folder for owner cards
 ```
@@ -712,17 +713,23 @@ pass. A damaged `deploy.json` leaves cuts running when no deploy is configured.
 The newest release is the newest `<tag_prefix>X.Y.Z` tag. Its source is the tag's commit when that
 is on `main`'s first-parent line, otherwise the commit's parent. The loop looks for it up to 10,000
 commits down. A card counts once for its commit on that line after the source: a pull request's
-merge commit when the head branch starts with `card_prefix`, or a direct landing, whose message has
-a `Card:` and a `Reviewed head:` line. Neither counts once a later commit reverted it, with the
-line `This reverts commit <SHA>` that Git and ship write. Other commits ride along in the release.
+merge commit when the head branch starts with `card_prefix` or a prefix in `also_counts`, or a
+direct landing, whose message has a `Card:` and a `Reviewed head:` line. Neither counts once a later
+commit reverted it, with the line `This reverts commit <SHA>` that Git and ship write. Other commits
+ride along in the release.
 When configured, the chart takes the next patch of the newest chart tag.
+
+`also_counts` names more branches whose merged pull requests count as a card's do. With
+`every = 1` and `also_counts = ["dependabot/cargo/"]`, one merged Cargo update from Dependabot is
+released at once. Left out, only cards count.
 
 `paths` limits a row to the commits that change its files. Each entry is a path prefix, and a
 leading `!` excludes it. With only exclusions every other path is selected. A renamed file counts
 under both names. The loop reads each commit's files once and keeps the answer in `release.json`.
 With `paths`:
 
-- Only cards whose commit changes a selected path count.
+- Only cards whose commit changes a selected path count. A pull request from an `also_counts` branch
+  has to change one too.
 - The release is cut from the newest commit that changes a selected path, not from `main`'s head.
   After a failed release, nothing more is tried until a newer commit does.
 - The floor is the first that a successful run uploaded on that commit or on one above it, since a
@@ -731,7 +738,8 @@ With `paths`:
   instead. A cancelled run is not red, and gives no floor. Run again, it gives one, however late.
   Runs started by `workflow_dispatch` are not looked at.
 
-A cm older than `paths` refuses settings that have it, at startup.
+A cm older than `paths` or `also_counts` refuses settings that have it, at startup. Upgrade the
+loop's cm before adding either.
 
 Without `paths`, the loop reads the runs on `main`'s head and takes the newest successful one that uploaded
 this release's `floor` artifact. `patch` and `minor` bump the newest core tag accordingly.
@@ -1352,7 +1360,10 @@ For either command, `clobber` takes a code (`wrong-problem`, `wrong-shape`,
 
 `cm-ci`, in [`cm-ci/`](cm-ci), holds checks a release workflow runs, such as `cm-ci
 private-package`. cm's own release workflows run two more from the checkout: `cm-ci version-commit`
-makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other.
+makes the commit a `cm-X.Y.Z` tag goes on, and `cm-ci check-tag` refuses a tag on any other. The
+workflow that puts Dependabot's Cargo patches in the merge queue asks `cm-ci dependabot-patch`, which
+reads a commit message on standard input and answers `yes` or `no`, with the reasons for a `no` on
+standard error.
 Pushing a `cm-ci-X.Y.Z` tag on a commit on `main`, matching
 `cm-ci/Cargo.toml`'s version, publishes static Linux builds for x86-64 and ARM64. Each comes with a
 `.sha256` file and a provenance attestation. These releases are never marked latest, so
