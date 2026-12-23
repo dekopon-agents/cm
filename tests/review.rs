@@ -544,3 +544,48 @@ fn reserves_require_an_explicit_settings_file() {
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
 }
+
+#[test]
+fn a_review_runs_on_the_second_listed_account_while_the_first_is_held() {
+    let r = Review::new();
+    let root = r.home.path();
+    fs::create_dir(root.join(".claude-spent")).unwrap();
+    let settings = r
+        .read("cm/settings.toml")
+        .replace("profile = \"test\"", "profiles = [\"spent\", \"test\"]");
+    fs::write(root.join("cm/settings.toml"), settings).unwrap();
+    tool(
+        &root.join("bin"),
+        "codexbar",
+        r#"
+case "$CLAUDE_CONFIG_DIR" in
+    */.claude-spent) used=90 ;;
+    *) used=$USED ;;
+esac
+printf '[{"usage":{"secondary":{"usedPercent":%s}}}]\n' "$used"
+"#,
+    );
+    let review = |out, used| {
+        r.command(out)
+            .args(["--pull", "7", "--lane", "other"])
+            .env("USED", used)
+            .output()
+            .unwrap()
+    };
+    let out = review("held", "95");
+    let err = text(&out).1;
+    assert!(!out.status.success(), "{err}");
+    for said in [
+        "claude:spent held (90% weekly",
+        "claude:test held (95% weekly",
+    ] {
+        assert!(err.contains(said), "{said}: {err}");
+    }
+    assert!(!root.join("dirs").exists());
+
+    // The stand-in reviewer refuses any profile but the second.
+    let out = review("second", "89");
+    let err = text(&out).1;
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("cm review: claude:test may start"), "{err}");
+}

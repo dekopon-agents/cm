@@ -121,10 +121,8 @@ pub enum Error {
         lane: Id,
         reason: String,
     },
-    UsageHeld {
-        account: String,
-        detail: String,
-    },
+    /// Every account the start could use, and why each is held.
+    UsageHeld(Vec<(String, String)>),
     DirectPull {
         repository: String,
         pull: u64,
@@ -232,7 +230,7 @@ impl Error {
             | Self::SpendResetPastEnd { .. }
             | Self::WorkerSettings { .. }
             | Self::WorkerStartHeld { .. }
-            | Self::UsageHeld { .. }
+            | Self::UsageHeld(_)
             | Self::DirectPull { .. }
             | Self::DirectSetup(_)
             | Self::WorktreeNeedsDirect
@@ -376,7 +374,10 @@ impl fmt::Display for Error {
             Self::WorkerStartHeld { lane, reason } => {
                 write!(f, "cannot start lane {lane}: {reason}")
             }
-            Self::UsageHeld { account, detail } => write!(f, "{account} held ({detail})"),
+            Self::UsageHeld(accounts) => {
+                let held = |(account, detail): &(String, String)| format!("{account} held ({detail})");
+                f.write_str(&accounts.iter().map(held).collect::<Vec<_>>().join(", "))
+            }
             Self::DirectPull { repository, pull } => {
                 write!(
                     f,

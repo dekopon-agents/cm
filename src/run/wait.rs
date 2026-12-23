@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::gauge::{Account, Held, Override, Reserve, Standing, Window};
+use super::gauge::{Account, Override, Reserve, Standing, Why, Window};
 use super::stamp;
 use crate::api::types;
 use crate::error::Error;
@@ -17,9 +17,37 @@ use crate::{setup, tokens};
 #[derive(PartialEq, Eq)]
 enum Reason {
     Ceiling(NonZeroUsize, u64),
-    Gauge(String, Window),
+    /// Every account the lane lists, and what holds each.
+    Accounts(Vec<(String, Cause)>),
     Fault,
     MissingShip,
+}
+
+#[derive(PartialEq, Eq)]
+enum Cause {
+    Refused,
+    /// The only account's, read or not: its own notes say which.
+    Gauge(Window),
+    Ceiling(Window),
+    Unread(Window),
+}
+
+/// One held line for every account, and its reason without the readings, which change.
+fn accounts_held(held: &[(Account<'_>, Why<'_>)]) -> (Vec<(String, Cause)>, String) {
+    let reason = held.iter().map(|(account, why)| {
+        let cause = match why {
+            Why::Refused => Cause::Refused,
+            Why::Gauge(only) if held.len() == 1 => Cause::Gauge(only.window),
+            Why::Gauge(held) if held.read => Cause::Ceiling(held.window),
+            Why::Gauge(held) => Cause::Unread(held.window),
+        };
+        (account.to_string(), cause)
+    });
+    let detail: Vec<_> = held
+        .iter()
+        .map(|(account, why)| format!("{account} {why}"))
+        .collect();
+    (reason.collect(), detail.join("; "))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,6 +84,12 @@ impl Status {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum DutyHold {
+    Other(String),
+    Accounts(Vec<(String, Cause)>),
+}
+
 pub(super) struct Notices {
     pub status: Status,
     lanes: BTreeMap<String, Reason>,
@@ -65,7 +99,7 @@ pub(super) struct Notices {
     // Only a successful read at or above the limit can end a named run.
     pub(super) spend_limit: Option<(f64, f64)>,
     // What last held the adjudication duty, as said.
-    adjudication: Option<String>,
+    adjudication: Option<DutyHold>,
 }
 
 fn one_line(detail: impl Display) -> String {
@@ -238,7 +272,12 @@ impl Notices {
         let key = lane.to_ascii_lowercase();
         if self.lanes.get(&key) != Some(&reason) {
             let account = match &reason {
-                Reason::Gauge(account, _) => Some(account.as_str()),
+                Reason::Accounts(held) => Some(
+                    held.iter()
+                        .map(|(account, _)| account.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
                 _ => None,
             };
             tracing::info!(lane, account, "cm run: {lane} held ({})", one_line(detail));
@@ -250,23 +289,23 @@ impl Notices {
     pub(super) fn adjudication(&mut self, hold: Option<String>) {
         match hold {
             None => self.adjudication = None,
-            Some(detail) => self.say_adjudication(detail, ""),
+            Some(detail) => self.say_adjudication(DutyHold::Other(detail.clone()), detail),
         }
     }
 
-    pub(super) fn adjudication_gauge(&mut self, account: Account<'_>, held: &Held) {
-        self.say_adjudication(
-            format!("{account} {} gauge", held.window),
-            format_args!(": {}", held.detail),
-        );
+    pub(super) fn adjudication_accounts(&mut self, held: &[(Account<'_>, Why<'_>)]) {
+        // The refusal's own line already says it for a list of one.
+        if let [(_, Why::Refused)] = held {
+            self.adjudication = None;
+            return;
+        }
+        let (reason, detail) = accounts_held(held);
+        self.say_adjudication(DutyHold::Accounts(reason), detail);
     }
 
-    fn say_adjudication(&mut self, reason: String, detail: impl Display) {
+    fn say_adjudication(&mut self, reason: DutyHold, detail: String) {
         if self.adjudication.as_ref() != Some(&reason) {
-            tracing::info!(
-                "cm run: adjudicate held ({})",
-                one_line(format_args!("{reason}{detail}"))
-            );
+            tracing::info!("cm run: adjudicate held ({})", one_line(detail));
             self.adjudication = Some(reason);
         }
     }
@@ -283,12 +322,13 @@ impl Notices {
         self.say(lane, Reason::Fault, format_args!("fault: {error}"));
     }
 
-    pub(super) fn gauge_hold(&mut self, lane: &str, account: Account<'_>, held: &Held) {
-        self.say(
-            lane,
-            Reason::Gauge(account.to_string(), held.window),
-            format_args!("{account} {held}"),
-        );
+    pub(super) fn accounts_hold(&mut self, lane: &str, held: &[(Account<'_>, Why<'_>)]) {
+        // The refusal's own line already says it for a list of one.
+        if let [(_, Why::Refused)] = held {
+            return;
+        }
+        let (reason, detail) = accounts_held(held);
+        self.say(lane, Reason::Accounts(reason), detail);
     }
 
     pub(super) fn ceiling(&mut self, lane: &str, limit: NonZeroUsize, until: u64) {

@@ -451,7 +451,8 @@ enum CardCommand {
     ///
     /// The runner's 5-hour and weekly gauges, [reserve], push_through and gauge_override apply. For Claude, cm
     /// looks up the destination's preflight in the configured lane table and uses that
-    /// judge's profile in settings. Without a lane table it uses [lanes.preflight].profile.
+    /// judge's profile in settings, or the first of its profiles with room. Without a lane
+    /// table it uses [lanes.preflight].
     ///
     /// If delivery fails, cm prints where to find the result and how to retry the verdict
     /// without running the judge again. An incomplete run can leave findings there too.
