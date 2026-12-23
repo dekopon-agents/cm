@@ -227,6 +227,10 @@ fn an_override_ending_during_a_stretch_is_said_once_and_holds_the_next_pass() {
         api.answer(req)
     });
     let runner = rig.run(&api, "1");
+    calls(&api, DEMAND, 2);
+    assert_eq!(rig.status()["unread"], json!([]));
+    calls(&api, DEMAND, 4);
+    assert_eq!(rig.status()["unread"], json!(["claude:example"]));
     calls(&api, "/health", 5);
     calls(&api, "/asks", 2);
     let log = text(&runner.stop()).1;
@@ -268,6 +272,7 @@ fn an_override_ending_during_client_setup_holds_the_first_start() {
 
     calls(&api, "/health", 1);
     let log = text(&runner.stop()).1;
+    assert_eq!(rig.status()["unread"], json!(["claude:example"]));
     assert!(start_lanes(&api).is_empty(), "{log}");
     let notes = owner_notes(&log);
     assert_eq!(notes.len(), 1, "{log}");
@@ -1079,10 +1084,10 @@ fn an_edit_to_push_through_is_seen_only_on_the_next_pass() {
 fn a_held_account_leaves_its_running_worker_to_finish() {
     check_running_worker(
         r#"[{"usage":{"secondary":{"usedPercent":95}}}]"#,
-        "95% weekly",
+        "weekly gauge: 95% weekly",
         2,
     );
-    check_running_worker("[]", "weekly gauge unread", 3);
+    check_running_worker("[]", "weekly gauge: weekly gauge unread", 3);
 }
 
 fn check_running_worker(reading: &str, reason: &str, calls_expected: usize) {
@@ -1127,7 +1132,9 @@ fi
     assert!(finished_on_its_own.is_empty());
     assert_eq!(start_lanes(&api), ["build"]);
     assert_eq!(requests(&api, "/claims").len(), 1);
-    let held = hold_lines(&stderr, "codex");
+    let held: Vec<_> = run_lines(&stderr)
+        .filter(|line| line.contains("build held (codex "))
+        .collect();
     assert_eq!(held.len(), 1, "{stderr}");
     assert!(held[0].contains(reason), "{stderr}");
     assert_eq!(rig.gauge_calls(), vec![CODEX_ARGS; calls_expected]);
@@ -1289,6 +1296,10 @@ fn unread_survives_idle_passes_and_recovers_even_at_the_ceiling() {
         api.answer(req)
     });
     let runner = rig.run(&api, "1");
+    calls(&api, DEMAND, 3);
+    assert_eq!(rig.status()["unread"], json!(["codex"]));
+    calls(&api, DEMAND, 5);
+    assert_eq!(rig.status()["unread"], json!([]));
     calls(&api, "/health", 6);
     let log = text(&runner.stop()).1;
     assert!(start_lanes(&api).is_empty());
@@ -1699,4 +1710,717 @@ esac
     }
     assert_eq!(stderr.matches("outage").count(), 3, "{stderr}");
     assert_eq!(stderr.matches(" held (").count(), 3, "{stderr}");
+}
+
+// Already past. Only another reading can release a hold.
+const SHORT_RESET: &str = "2020-03-01T16:00:00Z";
+
+fn windows(five_hour: Option<u32>, weekly: Option<u32>) -> String {
+    let primary = five_hour.map(|used| {
+        json!({
+            "windowMinutes": 300, "usedPercent": used, "resetsAt": SHORT_RESET
+        })
+    });
+    let secondary = weekly.map(|used| json!({"usedPercent": used}));
+    json!([{"usage": {"primary": primary, "secondary": secondary}}]).to_string()
+}
+
+#[test]
+fn five_hour_hold_resumes_on_a_fresh_read_and_ignores_weekly_push_through() {
+    for (weekly, next, push) in [(31, 0, false), (95, 100, true), (95, 0, false)] {
+        let rig = Rig::new();
+        rig.profiles(&[("review", "example")]);
+        if push {
+            rig.settings(
+                &(entry("claude:example", &stamp(wall_seconds() + 7200)) + &settings(&rig)),
+            );
+        }
+        let config = settings(&rig);
+        let path = rig.path("home/gauge-claude:example.json");
+        fs::write(&path, windows(Some(100), Some(weekly))).unwrap();
+        let mut state = rig.basic(vec![lane_demand("review", 1)]);
+        state.events[0]["at"] = json!(rig.now - 2 * 86400);
+        let first = Cell::new(true);
+        let api = two_passes_with_demand(state, move |req| {
+            if req.path == "/health" && first.replace(false) {
+                fs::write(&path, windows(Some(next), Some(weekly))).unwrap();
+            }
+        });
+        let runner = rig.run(&api, "1");
+        calls(&api, "/health", 2);
+        if weekly == 31 {
+            calls(&api, "/asks", 1);
+        }
+        let log = text(&runner.stop()).1;
+        let holds: Vec<_> = run_lines(&log)
+            .filter(|line| line.contains("review held"))
+            .collect();
+        assert_eq!(
+            holds.len(),
+            if weekly == 95 && !push { 2 } else { 1 },
+            "{log}"
+        );
+        logging::has(
+            holds[0],
+            &[
+                "claude:example 5-hour gauge",
+                "100% 5-hour",
+                SHORT_RESET,
+                "ceiling 100%",
+            ],
+        );
+        assert!(!log.contains("pushed through"), "{log}");
+        assert!(requests(&api, "/stalls").is_empty(), "{log}");
+        assert_eq!(settings(&rig), config);
+        assert_eq!(rig.gauge_calls(), vec![rig.claude_args("example"); 2]);
+        if weekly == 31 {
+            assert_eq!(start_lanes(&api), ["review"], "{log}");
+            assert_eq!(
+                api.requests()
+                    .iter()
+                    .take_while(|req| !req.path.ends_with("/starts"))
+                    .filter(|req| req.path == DEMAND)
+                    .count(),
+                2
+            );
+        } else {
+            assert!(start_lanes(&api).is_empty(), "{log}");
+            if !push {
+                logging::has(holds[1], &["claude:example weekly gauge", "95% weekly"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn reserves_apply_only_to_the_named_account_and_present_windows() {
+    let rig = Rig::new();
+    rig.profiles(&[
+        ("review", "week"),
+        ("test", "short"),
+        ("other", "both"),
+        ("more", "limited"),
+    ]);
+    for (profile, five_hour, weekly) in [
+        ("week", None, Some(31)),
+        ("short", Some(40), None),
+        ("both", Some(40), Some(31)),
+        ("limited", Some(40), Some(31)),
+    ] {
+        fs::write(
+            rig.path(&format!("home/gauge-claude:{profile}.json")),
+            windows(five_hour, weekly),
+        )
+        .unwrap();
+    }
+    fs::write(rig.path("home/gauge-codex.json"), windows(Some(100), None)).unwrap();
+    let base = settings(&rig);
+    for limited in [false, true] {
+        if limited {
+            rig.settings(&format!(
+                r#"{base}
+[reserve]
+"claude:week" = {{ weekly = 70 }}
+"claude:short" = {{ weekly = 100 }}
+"claude:both" = {{ five_hour = 59, weekly = 68 }}
+"claude:limited" = {{ five_hour = 60, weekly = 68 }}
+"#
+            ));
+        }
+        let lanes = ["review", "test", "other", "more", "build"];
+        let api = rig
+            .basic(
+                lanes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| lane(name, &[&format!("card-{i}")], 1, 0))
+                    .collect(),
+            )
+            .serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/health", 1);
+        let expected = if limited {
+            &["test", "other"][..]
+        } else {
+            &lanes[..4]
+        };
+        calls(&api, "/asks", expected.len());
+        let log = text(&runner.stop()).1;
+        assert_eq!(start_lanes(&api), expected, "{log}");
+        logging::has(&log, &["build held", "codex 5-hour gauge", "100%"]);
+        if limited {
+            logging::has(&log, &["claude:week weekly gauge", "31%", "ceiling 30%"]);
+            logging::has(&log, &["claude:limited 5-hour gauge", "40%", "ceiling 40%"]);
+        }
+    }
+}
+
+#[test]
+fn reserve_problems_are_reported_together_with_other_account_settings() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example")]);
+    refuses_all_starts(
+        &rig,
+        &format!(
+            r#"push_through = ['bad']
+gauge_override = ['bad']
+[reserve]
+"claude:example" = {{ five_hour = -1, weekly = 101, daily = 4 }}
+"claude:unused" = {{ weekly = 2 }}
+codex = {{ five_hour = "0", weekly = nan }}
+{}
+"#,
+            settings(&rig)
+        ),
+        &[
+            "push_through entry 1",
+            "gauge_override entry 1",
+            "claude:example",
+            "five_hour -1",
+            "weekly 101",
+            "unknown key \"daily\"",
+            "no lane in the lane table has account \"claude:unused\"",
+            "codex",
+            "weekly nan",
+            "five_hour \"0\"",
+        ],
+    );
+}
+
+#[test]
+fn a_reserve_needs_the_exact_account_name() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "example")]);
+    refuses_all_starts(
+        &rig,
+        &format!(
+            "{}\n[reserve]\n'claude:Example' = {{ weekly = 70 }}\n",
+            settings(&rig)
+        ),
+        &["reserve \"claude:Example\": no lane in the lane table has account"],
+    );
+}
+
+#[test]
+fn a_missing_profile_folder_with_a_reserve_stops_only_its_lane() {
+    let rig = Rig::new();
+    rig.profiles(&[("review", "gone"), ("test", "example")]);
+    fs::remove_dir(rig.path("home/.claude-gone")).unwrap();
+    rig.gauge("claude:example", 31., None);
+    rig.settings(&format!(
+        "{}\n[reserve]\n'claude:gone' = {{ weekly = 40 }}\n'claude:example' = {{ weekly = 40 }}\n",
+        settings(&rig)
+    ));
+    let api = rig
+        .basic(vec![
+            lane("review", &["one"], 1, 0),
+            lane("test", &["two"], 1, 0),
+        ])
+        .serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(start_lanes(&api), ["test"], "{log}");
+    logging::has(&log, &["review held", ".claude-gone"]);
+}
+
+#[test]
+fn a_five_hour_hold_leaves_its_running_worker_to_finish() {
+    check_running_worker(
+        &windows(Some(100), Some(31)),
+        "5-hour gauge: 100% 5-hour",
+        2,
+    );
+}
+
+#[test]
+fn loop_status_uses_the_same_fractional_ceiling_as_starts() {
+    let rig = Rig::new();
+    fs::write(rig.path("home/gauge-codex.json"), "[]").unwrap();
+    let entry = override_entry("codex", 33.4, &stamp(wall_seconds() + 3600));
+    rig.settings(&format!(
+        "{entry}[reserve]\ncodex = {{weekly = 66.6}}\n{}",
+        settings(&rig)
+    ));
+    let api = rig.basic(vec![lane_demand("build", 1)]).serve();
+    let runner = rig.run(&api, "60");
+    let status = rig.status();
+    let log = text(&runner.stop()).1;
+    assert_eq!(status["unread"], json!(["codex"]), "{log}");
+    assert!(start_lanes(&api).is_empty(), "{log}");
+    logging::has(&log, &["gauge_override 33.4%", "ceiling 33.4%"]);
+}
+
+#[test]
+fn unread_gauge_override_obeys_the_reserved_weekly_ceiling() {
+    let entry = override_entry("claude:example", 31., &stamp(wall_seconds() + 3600));
+    let (started, log) = two_claude_passes(
+        &format!("{entry}[reserve]\n'claude:example' = {{weekly = 69}}\n"),
+        None,
+    );
+    assert!(started.is_empty(), "{log}");
+    logging::has(
+        &log,
+        &["weekly gauge unread", "gauge_override 31%", "ceiling 31%"],
+    );
+}
+
+impl Rig {
+    /// The Codex `build` lane, and Claude lanes that list their profiles in order.
+    pub(super) fn listing(&self, lanes: &[(&str, &[&str])]) {
+        let singles: Vec<_> = lanes
+            .iter()
+            .map(|&(lane, names)| (lane, names[0]))
+            .collect();
+        self.profiles(&singles);
+        let mut settings = default_harnesses() + &self.lane_settings("build", "");
+        for (lane, names) in lanes {
+            for name in *names {
+                create(&self.path(&format!("home/.claude-{name}")));
+            }
+            settings.push_str(&self.lane_settings(lane, &format!("profiles = {names:?}")));
+        }
+        self.settings(&settings);
+    }
+
+    pub(super) fn reads(&self, profile: &str, answer: &str) {
+        let path = self.path(&format!("home/gauge-claude:{profile}.json"));
+        fs::write(path, answer).unwrap();
+    }
+
+    /// The profile each of the lane's workers ran on, in the order of their starts.
+    fn ran_on(&self, api: &StandIn, lane: &str) -> Vec<String> {
+        requests(api, &format!("/{lane}/starts"))
+            .iter()
+            .map(|start| {
+                let launch = start.json()["launch"].as_str().unwrap().to_owned();
+                let log = self.path(&format!("logs/{lane}/{launch}.log"));
+                let log = fs::read_to_string(log).unwrap();
+                let (_, dir) = log.split_once("profile=").expect(&log);
+                let dir = Path::new(dir.lines().next().unwrap());
+                assert_eq!(dir.parent().unwrap(), self.path("home"));
+                dir.file_name().unwrap().to_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+}
+
+fn launched_on<'a>(log: &'a str, account: &str) -> &'a str {
+    logging::has(log, &["worker launched", &format!("account=\"{account}\"")])
+}
+
+fn lane_holds<'a>(log: &'a str, lane: &str) -> Vec<&'a str> {
+    let said = format!("cm run: {lane} held (");
+    run_lines(log)
+        .filter(|line| line.starts_with(&said))
+        // The event's own fields follow the message.
+        .map(|line| line.split(" lane=").next().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_lane_stays_on_its_first_account_while_that_has_room() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    rig.gauge("claude:one", 89.0, None);
+    rig.gauge("claude:two", 0.0, None);
+    let api = rig.basic(vec![lane_demand("review", 2)]).serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 2);
+    let log = text(&runner.stop()).1;
+    assert_eq!(rig.ran_on(&api, "review"), [".claude-one"; 2], "{log}");
+    assert_eq!(rig.gauge_calls(), [rig.claude_args("one")], "{log}");
+}
+
+#[test]
+fn a_lane_moves_to_its_second_account_only_while_the_first_is_held() {
+    let reserve = "[reserve]\n'claude:one' = { weekly = 70 }\n";
+    for (held, entries, reads) in [
+        (windows(None, Some(90)), "", 1),
+        (windows(Some(100), Some(31)), "", 1),
+        (windows(Some(0), Some(31)), reserve, 1),
+        ("bad JSON".to_owned(), "", 2),
+    ] {
+        let rig = Rig::new();
+        rig.listing(&[("review", &["one", "two"])]);
+        rig.settings(&(settings(&rig) + entries));
+        rig.reads("one", &held);
+        let gauge = rig.path("home/gauge-claude:one.json");
+        let first = Cell::new(true);
+        let api = two_passes_with_demand(
+            rig.basic(vec![lane("review", &["a", "b"], 1, 0)]),
+            move |req| {
+                if req.path == "/health" && first.replace(false) {
+                    fs::write(&gauge, windows(Some(0), Some(0))).unwrap();
+                }
+            },
+        );
+        let runner = rig.run(&api, "1");
+        calls(&api, "/asks", 2);
+        let log = text(&runner.stop()).1;
+        assert_eq!(
+            rig.ran_on(&api, "review"),
+            [".claude-two", ".claude-one"],
+            "{held}: {log}"
+        );
+        let mut expected = vec![rig.claude_args("one"); reads];
+        expected.extend([rig.claude_args("two"), rig.claude_args("one")]);
+        assert_eq!(rig.gauge_calls(), expected, "{held}: {log}");
+        let passes: Vec<_> = log.split(PASS_LINE).collect();
+        launched_on(passes[1], "claude:two");
+        launched_on(passes[2], "claude:one");
+        assert!(lane_holds(&log, "review").is_empty(), "{held}: {log}");
+    }
+}
+
+/// The first worker on `profile` is refused by the vendor. Every other one finishes.
+pub(super) fn refused_once_on(rig: &Rig, profile: &str) {
+    fs::write(rig.path("home/event"), refusals::CLAUDE).unwrap();
+    tool(
+        &rig.path("bin"),
+        "harness",
+        &format!(
+            r#"
+cat >/dev/null
+printf 'profile=%s\n' "$CLAUDE_CONFIG_DIR"
+if [ "${{CLAUDE_CONFIG_DIR##*/}}" = '.claude-{profile}' ] && mkdir "$HOME/refused" 2>/dev/null; then
+    cat "$HOME/event"
+    exit 1
+fi
+echo '{{"ask":"finished"}}' > .cm/result.json
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_vendor_refusal_moves_the_lane_until_it_ends() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    refused_once_on(&rig, "one");
+    let api = refusals::one_at_a_time(
+        rig.basic(vec![lane("review", &["a", "b", "c"], 1, 0)]),
+        Api::answer,
+    );
+    let runner = rig.run(&api, "1");
+    calls(&api, "/release", 1);
+    calls(&api, "/claim-b/asks", 1);
+    let log = text(&runner.stop()).1;
+    // The refused account is still read, since a reading can end its refusal.
+    let gauges = rig.gauge_calls();
+    let second = [rig.claude_args("one"), rig.claude_args("two")];
+    assert_eq!(gauges.last(), Some(&second[1]), "{gauges:?}");
+    assert!(gauges.windows(2).any(|pair| pair == second), "{gauges:?}");
+    launched_on(&log, "claude:one");
+    launched_on(&log, "claude:two");
+    assert!(lane_holds(&log, "review").is_empty(), "{log}");
+    let refused = requests(&api, "/starts")[0].json();
+    refusals::age(&rig, refused["launch"].as_str().unwrap(), 1800);
+    let runner = rig.run(&api, "60");
+    calls(&api, "/claim-c/asks", 1);
+    let log = text(&runner.stop()).1;
+    assert_eq!(
+        rig.ran_on(&api, "review"),
+        [".claude-one", ".claude-two", ".claude-one"],
+        "{log}"
+    );
+}
+
+#[test]
+fn a_refused_second_account_is_held_beside_the_first_ones_own_reason() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    rig.gauge("claude:one", 95.0, None);
+    refused_once_on(&rig, "two");
+    let mut state = rig.basic(vec![lane("review", &["a", "b"], 1, 0)]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    let api = refusals::one_at_a_time(state, Api::answer);
+    let runner = rig.run(&api, "1");
+    calls(&api, "/release", 1);
+    refusals::next_pass(&api);
+    refusals::next_pass(&api);
+    let log = text(&runner.stop()).1;
+    assert_eq!(rig.ran_on(&api, "review"), [".claude-two"], "{log}");
+    let holds = lane_holds(&log, "review");
+    assert_eq!(
+        holds,
+        [
+            "cm run: review held (claude:one weekly gauge: 95% weekly, codexbar gave no resetsAt, ceiling 90%; \
+             claude:two the vendor refused: usage limit)"
+        ],
+        "{log}"
+    );
+    let (_, after) = log.split_once("review held").unwrap();
+    assert!(!after.contains("stall filed"), "{log}");
+}
+
+#[test]
+fn a_push_through_spends_only_when_no_listed_account_has_room() {
+    for (two, expected, pushed) in [(0.0, ".claude-two", 0), (95.0, ".claude-one", 1)] {
+        let rig = Rig::new();
+        rig.listing(&[("review", &["one", "two"])]);
+        let until = stamp(wall_seconds() + 7200);
+        rig.settings(&(entry("claude:one", &until) + &settings(&rig)));
+        rig.gauge("claude:one", 99.0, None);
+        rig.gauge("claude:two", two, None);
+        let api = rig.basic(vec![lane_demand("review", 2)]).serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/asks", 2);
+        let log = text(&runner.stop()).1;
+        assert_eq!(rig.ran_on(&api, "review"), [expected; 2], "{log}");
+        let said = "claude:one pushed through";
+        assert_eq!(log.matches(said).count(), pushed, "{log}");
+        assert_eq!(
+            rig.gauge_calls(),
+            [rig.claude_args("one"), rig.claude_args("two")]
+        );
+        assert!(lane_holds(&log, "review").is_empty(), "{log}");
+    }
+}
+
+#[test]
+fn a_lane_is_held_once_for_all_its_accounts_and_again_when_a_reason_changes() {
+    let rig = Rig::new();
+    rig.listing(&[
+        ("review", &["one", "two"]),
+        ("test", &["two", "one"]),
+        ("other", &["one", "unread"]),
+    ]);
+    rig.reads("one", &windows(None, Some(90)));
+    rig.reads("two", &windows(Some(100), Some(31)));
+    let mut state = rig.basic(vec![
+        lane("review", &["a"], 1, 0),
+        lane("test", &["full"], 0, 0),
+        lane("other", &["also-full"], 0, 0),
+    ]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    let gauge = rig.path("home/gauge-claude:two.json");
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            pass.set(pass.get() + 1);
+            // First only the number changes, then the window.
+            let reading = match pass.get() {
+                1 => (Some(100), Some(31)),
+                2 => (Some(101), Some(32)),
+                _ => (Some(0), Some(95)),
+            };
+            fs::write(&gauge, windows(reading.0, reading.1)).unwrap();
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 4);
+    let log = text(&runner.stop()).1;
+    assert!(start_lanes(&api).is_empty(), "{log}");
+    let one = "claude:one weekly gauge: 90% weekly, codexbar gave no resetsAt, ceiling 90%";
+    let two = [
+        format!("claude:two 5-hour gauge: 100% 5-hour, reset {SHORT_RESET}, ceiling 100%"),
+        "claude:two weekly gauge: 95% weekly, codexbar gave no resetsAt, ceiling 90%".to_owned(),
+    ];
+    assert_eq!(
+        lane_holds(&log, "review"),
+        two.each_ref()
+            .map(|two| format!("cm run: review held ({one}; {two})")),
+        "{log}"
+    );
+    // An observed hold covers a full lane only once it covers all of that lane's accounts.
+    assert_eq!(
+        lane_holds(&log, "test"),
+        two.each_ref()
+            .map(|two| format!("cm run: test held ({two}; {one})")),
+        "{log}"
+    );
+    assert!(lane_holds(&log, "other").is_empty(), "{log}");
+    let stalls = requests(&api, "/stalls");
+    assert!(
+        stalls
+            .iter()
+            .all(|stall| stall.json()["card"] == "also-full"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_ceiling_after_an_unread_gauge_is_a_new_reason_among_several_accounts() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    rig.reads("one", &windows(None, Some(90)));
+    rig.reads("two", "bad JSON");
+    let gauge = rig.path("home/gauge-claude:two.json");
+    let state = rig.basic(vec![lane("review", &["a"], 1, 0)]);
+    let pass = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            pass.set(pass.get() + 1);
+            if pass.get() == 3 {
+                fs::write(&gauge, windows(None, Some(95))).unwrap();
+            }
+        }
+        state.answer(req)
+    });
+    let runner = rig.run(&api, "1");
+    calls(&api, "/health", 5);
+    let log = text(&runner.stop()).1;
+    let holds = lane_holds(&log, "review");
+    assert_eq!(holds.len(), 2, "{log}");
+    assert!(
+        holds[0].contains("claude:two weekly gauge: weekly gauge unread"),
+        "{log}"
+    );
+    assert!(
+        holds[1].contains("claude:two weekly gauge: 95% weekly"),
+        "{log}"
+    );
+}
+
+#[test]
+fn lanes_with_opposite_orders_keep_their_first_choices_and_share_the_readings() {
+    for (one, reviews, tests) in [
+        (0.0, ".claude-one", ".claude-two"),
+        (95.0, ".claude-two", ".claude-two"),
+    ] {
+        let rig = Rig::new();
+        rig.listing(&[("review", &["one", "two"]), ("test", &["two", "one"])]);
+        rig.gauge("claude:one", one, None);
+        let api = rig
+            .basic(vec![lane_demand("review", 1), lane_demand("test", 1)])
+            .serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/asks", 2);
+        let log = text(&runner.stop()).1;
+        assert_eq!(rig.ran_on(&api, "review"), [reviews], "{log}");
+        assert_eq!(rig.ran_on(&api, "test"), [tests], "{log}");
+        assert_eq!(
+            rig.gauge_calls(),
+            [rig.claude_args("one"), rig.claude_args("two")],
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn an_account_held_part_way_ends_the_pass_and_the_next_one_picks_again() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"])]);
+    rig.reads("one", "bad JSON");
+    let mut state = rig.basic(vec![lane_demand("review", 1)]);
+    state.events[0]["at"] = json!(rig.now - 2 * 86400);
+    let (release, held) = mpsc::channel();
+    let first = Cell::new(true);
+    let api = StandIn::start(move |req, _| {
+        if req.path == EVENTS && first.replace(false) {
+            held.recv_timeout(WAIT).unwrap();
+        }
+        state.answer(req)
+    });
+    let boundary = wall_seconds() + 5;
+    rig.settings(&(override_entry("claude:one", 71.0, &stamp(boundary)) + &settings(&rig)));
+    let runner = rig.run(&api, "1");
+    calls(&api, EVENTS, 1);
+    during_client_setup(&rig, release, || {
+        assert!(wall_seconds() < boundary, "client setup came too late");
+        until_passes(boundary);
+    });
+    calls(&api, "/asks", 1);
+    let log = text(&runner.stop()).1;
+    let passes: Vec<_> = log.split(PASS_LINE).collect();
+    assert!(!passes[1].contains("worker launched"), "{log}");
+    launched_on(passes[2], "claude:two");
+    assert_eq!(rig.ran_on(&api, "review"), [".claude-two"], "{log}");
+    let (one, two) = (rig.claude_args("one"), rig.claude_args("two"));
+    // Two failed reads a pass, and the second account only in the second.
+    assert_eq!(
+        rig.gauge_calls()[..5],
+        [&one, &one, &one, &one, &two].map(String::clone)
+    );
+    assert!(lane_holds(&log, "review").is_empty(), "{log}");
+    assert!(requests(&api, "/stalls").is_empty(), "{log}");
+}
+
+#[test]
+fn a_bad_list_of_profiles_stops_only_its_own_lane() {
+    for (keys, details) in [
+        (
+            "profile = 'one'\nprofiles = ['two']",
+            &["both profile and profiles in settings, give one"][..],
+        ),
+        ("profiles = []", &["profiles names no Claude profile"]),
+        (
+            "profiles = ['one', 'two', 'one', 'one']",
+            &[r#"profiles names "one" twice"#],
+        ),
+        (
+            "profiles = ['one', 'memory', 'a/b', '', 'gone', 'lost', 'one']",
+            &[
+                r#"refused Claude profile "memory""#,
+                r#"refused Claude profile "a/b""#,
+                r#"refused Claude profile """#,
+                ".claude-gone: ",
+                ".claude-lost: ",
+                r#"profiles names "one" twice"#,
+            ],
+        ),
+        (
+            "profile = 'memory'\nprofiles = []",
+            &[
+                "both profile and profiles",
+                "names no Claude profile",
+                r#"refused Claude profile "memory""#,
+            ],
+        ),
+    ] {
+        let rig = Rig::new();
+        rig.listing(&[("review", &["one"]), ("test", &["two", "one"])]);
+        let settings = settings(&rig).replace(r#"profiles = ["one"]"#, keys);
+        assert!(settings.contains(keys));
+        rig.settings(&settings);
+        let api = rig
+            .basic(vec![lane_demand("review", 1), lane_demand("test", 1)])
+            .serve();
+        let runner = rig.run(&api, "60");
+        calls(&api, "/asks", 1);
+        let log = text(&runner.stop()).1;
+        assert_eq!(start_lanes(&api), ["test"], "{keys}: {log}");
+        let holds = lane_holds(&log, "review");
+        assert_eq!(holds.len(), 1, "{keys}: {log}");
+        for detail in details {
+            assert!(holds[0].contains(detail), "{detail}: {log}");
+        }
+        assert!(holds[0].matches("twice").count() <= 1, "{log}");
+    }
+}
+
+#[test]
+fn account_entries_name_any_listed_account_even_on_a_refused_lane() {
+    let rig = Rig::new();
+    rig.listing(&[("review", &["one", "two"]), ("test", &["three", "gone"])]);
+    fs::remove_dir(rig.path("home/.claude-gone")).unwrap();
+    rig.reads("one", "bad JSON");
+    rig.gauge("claude:two", 60.0, None);
+    let until = stamp(wall_seconds() + 3600);
+    let accepted = format!(
+        "push_through = [{{ account = 'claude:gone', until = '{until}' }}]\n{}{}\
+         [reserve]\n'claude:two' = {{ weekly = 40 }}\n'claude:three' = {{ weekly = 40 }}\n",
+        override_entry("claude:one", 20.0, &until),
+        settings(&rig),
+    );
+    rig.settings(&accepted);
+    let api = rig
+        .basic(vec![lane_demand("review", 1), lane_demand("test", 1)])
+        .serve();
+    let runner = rig.run(&api, "60");
+    calls(&api, "/asks", 1);
+    let log = text(&runner.stop()).1;
+    // The override stands in for the first account, so the second is not needed.
+    assert_eq!(rig.ran_on(&api, "review"), [".claude-one"], "{log}");
+    assert_eq!(start_lanes(&api), ["review"], "{log}");
+    assert_eq!(rig.gauge_calls(), vec![rig.claude_args("one"); 2], "{log}");
+    logging::has(&log, &["test held (fault:", ".claude-gone"]);
+    fs::remove_file(rig.path("home/gauge-calls")).unwrap();
+    refuses_all_starts(
+        &rig,
+        &accepted.replace("'claude:three'", "'claude:four'"),
+        &["no lane in the lane table has account \"claude:four\""],
+    );
 }

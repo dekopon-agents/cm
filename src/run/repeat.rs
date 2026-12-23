@@ -4,6 +4,7 @@
 mod adjudicate;
 mod check;
 mod cleanup;
+mod ended;
 mod named;
 mod reload;
 
@@ -12,6 +13,7 @@ use named::Scope;
 pub(crate) use adjudicate::AdjudicateWorker;
 pub(crate) use check::CheckDraft;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::num::NonZeroUsize;
@@ -23,15 +25,18 @@ use time::OffsetDateTime;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::Instrument;
 
-use super::gauge::{Account, Gate, Override, Permission, ResetTime};
+use super::gauge::{
+    self, Account, Allows, Gate, Held, Named, Next, Override, Permission, Reserve, ResetTime, Why,
+};
 use super::history::{self, Budget, Targets};
-use super::release;
+use super::release::{self, PrepareError};
 use super::setup::{History, Lanes as SetupLanes, Launch, Starts, log_path};
 use super::ship::{Directs, Source};
 use super::wait::{Idle, Notices, Read};
 use super::{
-    DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault, reviews,
-    stamp,
+    DEFAULT_CEILING, DemandTime, LaneFault, Mode, RUN_WORKER_LAUNCH, SHIP, last_fault,
+    refusal::{Refusals, Watch},
+    reviews, stamp,
 };
 use crate::Ctx;
 use crate::api::{self, types};
@@ -77,6 +82,19 @@ impl Drop for PassTimer {
     }
 }
 
+/// The time from one pass's start to the next, `--every` in seconds. Only a debug build, which
+/// the tests run, reads `CM_TEST_EVERY_MS`, so a test need not sleep whole seconds.
+fn interval(every: u64) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("CM_TEST_EVERY_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(every)
+}
+
 pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(), Error> {
     let (Some(every), Some(key), Some(lanes), Some(settings)) = (
         args.every,
@@ -95,17 +113,24 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
     let signal = signal(SignalKind::interrupt())
         .map_err(|e| Error::Input(format!("cannot listen for SIGINT: {e}")))?;
     let mut interrupt = Interrupt::Listening(signal);
-    let mut reload = args.reload_from.map(reload::Reload::start);
-    let every = Duration::from_secs(every);
+    let mut reload_from = args.reload_from;
+    let mut reload = None;
+    let every = interval(every);
     let mut setups = SetupLanes::default();
+    let mut refusals = Refusals::open(&dir, settings)?;
     let mut history = History::open(epoch)?;
-    let mut notices = Notices::default();
+    let status = super::Status::path(settings);
+    let mut notices = Notices::new(epoch, &status)?;
     let mut idle = Idle::default();
     let mut targets = Targets::default();
     let mut registered = BTreeSet::new();
-    let mut clean = BTreeSet::new();
-    let mut releaser = release::Releaser::default();
+    let mut cleanup = cleanup::Progress::default();
+    let mut releasers = BTreeMap::<String, release::Releaser>::new();
+    let mut pass = 0;
     while !interrupt.wait(Duration::ZERO).await {
+        // Counts a held pass too: a release watches only from one pass to the next.
+        pass += 1;
+        let tick = release::Tick { pass, every };
         let pass_lock = if matches!(scope, Scope::Standing) {
             let Some(lock) = named::standing_pass(&dir)? else {
                 if !held {
@@ -125,6 +150,37 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         let began = Instant::now();
         let timer = PassTimer(began);
         let pass_time = SystemTime::now();
+        // Refuse invalid release settings or old state before any work at boot. A bad
+        // edit after startup must not stop token renewal or unrelated workers.
+        let mut runner =
+            read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")));
+        let release_table = runner
+            .as_mut()
+            .ok()
+            .and_then(|runner| runner.release.take());
+        let no_release = runner.is_ok() && release_table.is_none();
+        let named: Vec<String> = (release_table.iter().flatten())
+            .filter(|(_, row)| row.is_table())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut unprepared = None;
+        let releases = if matches!(scope, Scope::Standing) && (starting || release_table.is_some())
+        {
+            match release::prepare(&dir, release_table) {
+                Ok(prepared) => Some(prepared),
+                Err(PrepareError::Invalid(error)) if starting => return Err(error),
+                Err(PrepareError::Invalid(error) | PrepareError::Journal(error)) => {
+                    tracing::info!("cm run: release: {error}, trying again next pass");
+                    unprepared = Some(error.to_string());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(checkout) = reload_from.take() {
+            reload = Some(reload::Reload::start(checkout));
+        }
         let table = read_lanes(lanes).map_err(|error| Error::Input(format!("lanes: {error}")));
         // Even an unreadable table must not prevent renewal of existing tokens.
         let rows = table.as_ref().map_or(&[][..], |t| t.body.lanes.as_slice());
@@ -142,7 +198,7 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
-        let config = table.and_then(|table| Config::read(table, settings));
+        let config = table.and_then(|table| Config::read(table, settings, runner?));
         if interrupt.wait(Duration::ZERO).await {
             break;
         }
@@ -178,30 +234,56 @@ pub(super) async fn run(ctx: &Ctx, epoch: &Id, args: super::RunArgs) -> Result<(
             config: config.as_ref(),
             notices: &mut notices,
             idle: &mut idle,
-            weekly_holds: BTreeSet::new(),
+            account_holds: BTreeSet::new(),
             named_blocks: BTreeMap::new(),
             targets: &mut targets,
             interrupt: &mut interrupt,
             setups: &mut setups,
             history: &mut history,
+            refusals: &mut refusals,
             setup_holds: &mut setup_holds,
-            clean: &mut clean,
+            cleanup: &mut cleanup,
             began: pass_time,
             every,
             key,
         };
         telemetry::unattributed(super::pass(ctx, epoch, Mode::Loop(pass))).await?;
+        let overrides = |name: &str| {
+            let accounts = &config.as_ref().ok()?.accounts;
+            Some((accounts.gauge_override.get(name)?, accounts.reserve(name)))
+        };
+        notices.publish(&status, overrides)?;
         if matches!(scope, Scope::Finished) {
             break;
         }
+        refusals.refresh()?;
         setups.print_holds(&mut setup_holds);
-        // After the pass's starts, so the release never delays a worker.
-        if matches!(scope, Scope::Standing)
-            && let Ok(config) = &config
-            && let Some(release) = &config.runner.release
-            && !interrupt.wait(Duration::ZERO).await
-        {
-            releaser.pass(epoch, release, Path::new(".")).await;
+        // After the pass's starts, so the release never delays a worker. The status is written
+        // again after it, so what the pass found is told now and not a pass later.
+        if matches!(scope, Scope::Standing) && config.is_ok() {
+            if let Some((settings, mut files)) = releases {
+                let names: Vec<&str> = settings.iter().map(|s| s.name.as_str()).collect();
+                notices.status.releases.keep(&names);
+                for release in &settings {
+                    if interrupt.wait(Duration::ZERO).await {
+                        break;
+                    }
+                    let row = releasers
+                        .entry(release.name.clone())
+                        .or_default()
+                        .pass(tick, epoch, release, Path::new("."), &mut files)
+                        .instrument(tracing::info_span!("release", name = %release.name))
+                        .await;
+                    let now = tokens::now();
+                    notices.status.releases.observe(&release.name, row, now);
+                }
+            } else if no_release {
+                notices.status.releases.keep(&[]);
+            } else if let Some(why) = unprepared {
+                let now = tokens::now();
+                notices.status.releases.unprepared(named, &why, now);
+            }
+            notices.publish(&status, overrides)?;
         }
         drop(timer);
         drop(pass_lock);
@@ -254,15 +336,15 @@ pub(super) struct Pass<'a> {
     config: Result<&'a Config, &'a Error>,
     notices: &'a mut Notices,
     idle: &'a mut Idle,
-    weekly_holds: BTreeSet<String>,
+    account_holds: BTreeSet<String>,
     named_blocks: BTreeMap<String, String>,
     targets: &'a mut Targets,
     interrupt: &'a mut Interrupt,
     setups: &'a mut SetupLanes,
     history: &'a mut History,
+    refusals: &'a mut Refusals,
     setup_holds: &'a mut BTreeSet<String>,
-    // Clones found with no build after their worker exited, not walked again.
-    clean: &'a mut BTreeSet<PathBuf>,
+    cleanup: &'a mut cleanup::Progress,
     began: SystemTime,
     every: Duration,
     /// The signing key, for the tokens each adjudicator session is handed.
@@ -274,8 +356,7 @@ struct Config {
     runner: Settings,
     directs: Directs,
     repositories: Option<BTreeMap<String, String>>,
-    push_through: BTreeMap<String, ResetTime>,
-    gauge_override: BTreeMap<String, Override>,
+    accounts: AccountEntries,
 }
 
 impl Config {
@@ -288,7 +369,7 @@ impl Config {
         })
     }
 
-    fn ship(&self) -> Option<Ready<'_>> {
+    fn ship(&self) -> Option<Ship<'_>> {
         let settings = self.runner.lane(SHIP)?;
         let logs = settings.logs()?;
         let checkout = settings
@@ -296,16 +377,14 @@ impl Config {
             .as_deref()
             .filter(|p| !p.as_os_str().is_empty());
         let source = Source::new(self.repositories.as_ref(), checkout)?;
-        Some(Ready::Ship {
+        Some(Ship {
             source,
             logs,
             directs: &self.directs,
         })
     }
 
-    fn read(table: crate::lanes::Lanes, settings: &Path) -> Result<Self, Error> {
-        let runner =
-            read_settings(settings).map_err(|error| Error::Input(format!("settings: {error}")))?;
+    fn read(table: crate::lanes::Lanes, settings: &Path, runner: Settings) -> Result<Self, Error> {
         let invalid = |error| Error::Input(format!("settings: {}: {error}", settings.display()));
         let repositories = runner.repository_origins().map_err(invalid)?;
         if repositories.is_none() && runner.lane(MERGE).is_some() {
@@ -320,8 +399,7 @@ impl Config {
             directs,
             runner,
             repositories,
-            push_through: accounts.push_through,
-            gauge_override: accounts.gauge_override,
+            accounts,
         })
     }
 }
@@ -331,10 +409,58 @@ struct PlannedLane<'a, 'c> {
     cards: Vec<&'a str>,
     unknown_target: bool,
     ready: Ready<'c>,
+    /// The account a model lane with cards starts on this pass, once picked.
+    picked: Option<Login<&'c str>>,
     budget: Budget,
 }
 
-impl Pass<'_> {
+/// The gauges read this pass, each at most once, for the lanes and adjudication alike.
+pub(super) type Gates<'c, 'o> = BTreeMap<Account<'c>, Gate<'o>>;
+
+enum Pick<'c> {
+    Start(Login<&'c str>),
+    Held,
+    Interrupted,
+}
+
+fn why<'c, 'g>(
+    refusals: &Refusals,
+    gates: &'g Gates<'c, '_>,
+    account: Account<'c>,
+) -> Option<Why<'g>> {
+    let gate = gates.get(&account)?;
+    if refusals.held(&account.to_string()) {
+        Some(Why::Refused)
+    } else {
+        gate.hold().map(Why::Gauge)
+    }
+}
+
+/// Why each listed account starts nothing, or none unless every one of them was read and is held.
+fn all_held<'c, 'g>(
+    refusals: &Refusals,
+    gates: &'g Gates<'c, '_>,
+    listed: &[Account<'c>],
+) -> Option<Vec<(Account<'c>, Why<'g>)>> {
+    listed
+        .iter()
+        .map(|&account| Some((account, why(refusals, gates, account)?)))
+        .collect()
+}
+
+/// Every listed account's ceiling, or none unless every one of them is at one.
+fn at_ceilings<'c>(gates: &Gates<'c, '_>, listed: &[Account<'c>]) -> Option<String> {
+    let held: Option<Vec<_>> = listed
+        .iter()
+        .map(|account| {
+            let held = gates.get(account)?.ceiling_hold()?;
+            Some(format!("{account} {held}"))
+        })
+        .collect();
+    held.map(|held| held.join("; "))
+}
+
+impl<'p> Pass<'p> {
     pub(super) fn standing(&self) -> bool {
         matches!(self.scope, Scope::Standing)
     }
@@ -369,6 +495,70 @@ impl Pass<'_> {
         }
     }
 
+    fn refused(&mut self, account: Option<&str>) -> bool {
+        let Some(account) = account else { return false };
+        match self.refusals.refresh() {
+            Ok(()) => self.refusals.held(account),
+            Err(error) => {
+                tracing::info!(account, "cm run: cannot check usage refusals: {error}");
+                true
+            }
+        }
+    }
+
+    /// The account new work starts on, by [`gauge::next`]. Reads a gauge only when no
+    /// earlier account has room, even one its vendor refused: a reading can end a refusal.
+    async fn pick<'c, 'o>(
+        &mut self,
+        listed: &[Login<&'c str>],
+        entries: &'o AccountEntries,
+        gates: &mut Gates<'c, 'o>,
+    ) -> Pick<'c> {
+        let mut seen = Vec::new();
+        loop {
+            let login = match gauge::next(listed, &seen) {
+                Next::Read(login) => login,
+                Next::Start(login) => return Pick::Start(login.clone()),
+                Next::Held => return Pick::Held,
+            };
+            let account = login.account();
+            let key = account.to_string();
+            let gate = match gates.entry(account) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    if self.interrupt.wait(Duration::ZERO).await {
+                        return Pick::Interrupted;
+                    }
+                    let Some((gate, windows)) = Gate::read(
+                        account,
+                        login.dir(),
+                        entries.reserve(&key),
+                        entries.gauge_override.get(&key),
+                        self.notices,
+                        self.interrupt.wait(Duration::ZERO),
+                    )
+                    .await
+                    else {
+                        return Pick::Interrupted;
+                    };
+                    self.refusals.observe(account, windows);
+                    entry.insert(gate)
+                }
+            };
+            // Asked even of a refused account: a gauge at its ceiling is what ends a named
+            // run's wait.
+            let until = entries.push_through.get(&key);
+            let allows = gate
+                .permission(account, until, OffsetDateTime::now_utc())
+                .into();
+            seen.push(if self.refused(Some(&key)) {
+                Allows::Nothing
+            } else {
+                allows
+            });
+        }
+    }
+
     fn refresh_starts(&mut self, lane: &str) -> Starts {
         self.refresh_outcomes();
         self.setups.starts(self.history, lane, self.began)
@@ -381,6 +571,7 @@ impl Pass<'_> {
         lanes: &[types::LaneDemand],
         events: &types::Events,
         demand: DemandTime,
+        gates: &mut Gates<'p, 'p>,
     ) -> super::FilingResult {
         if self.interrupted().await {
             return Ok(());
@@ -393,8 +584,11 @@ impl Pass<'_> {
             self.history.target(launch)
         });
         self.history.stop_cancelled(&history);
+        // Before a pass can return early. A named run does this too: it keeps the standing loop
+        // from its passes.
+        self.close_ended(epoch, &events.lineage, &history).await;
         if self.standing() {
-            self.clear_builds(epoch, &events.lineage, &history).await;
+            self.clear_clones(epoch, &events.lineage, &history).await;
             if !lanes.iter().any(|lane| lane.capacity_left.is_some()) {
                 self.notices.demand(lanes);
                 return Ok(());
@@ -428,7 +622,7 @@ impl Pass<'_> {
                 Some(self.history),
             );
             if let Ok(config) = self.config
-                && let Some(Ready::Ship { source, .. }) = config.ship()
+                && let Some(Ship { source, .. }) = config.ship()
             {
                 history.blocked_ships = self.history.blocked_ships(&history, source);
             }
@@ -469,7 +663,14 @@ impl Pass<'_> {
             }
             let before = self.named_blocks.len();
             let in_flight = self
-                .starts(ctx, epoch, lanes, (events, history), demand, &faulted)
+                .starts(
+                    ctx,
+                    epoch,
+                    lanes,
+                    (events, history, gates),
+                    demand,
+                    &faulted,
+                )
                 .await;
             self.refresh_outcomes();
             if let Scope::Named(family) = self.scope {
@@ -505,7 +706,7 @@ impl Pass<'_> {
         }
         // A retry can succeed after this pass has already held the lane.
         let lanes = lanes.iter().filter(|row| {
-            !self.weekly_holds.contains(&row.lane)
+            !self.account_holds.contains(&row.lane)
                 && !self.setup_holds.contains(&row.lane.to_ascii_lowercase())
         });
         super::stalls(
@@ -582,7 +783,7 @@ impl Pass<'_> {
         ctx: &Ctx,
         epoch: &Id,
         lanes: &'a [types::LaneDemand],
-        (events, mut history): (&types::Events, history::History),
+        (events, mut history, gates): (&types::Events, history::History, &mut Gates<'p, 'p>),
         demand: DemandTime,
         faulted: &[LaneFault],
     ) -> BTreeSet<&'a str> {
@@ -679,7 +880,7 @@ impl Pass<'_> {
                 continue;
             }
             let ready = if let Some(ship) = ship {
-                ship
+                Ready::Ship(ship)
             } else {
                 match Model::lane(config, lane) {
                     Ok(model) => Ready::Model(model),
@@ -691,8 +892,15 @@ impl Pass<'_> {
             };
             if cards.is_empty() {
                 let account = match &ready {
-                    Ready::Model(model) => Some(model.account().to_string()),
-                    Ready::Ship { .. } => None,
+                    Ready::Model(model) => Some(
+                        model
+                            .accounts()
+                            .iter()
+                            .map(Account::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
+                    Ready::Ship(_) => None,
                 };
                 if row.capacity_left == Some(0) {
                     tracing::debug!(lane, account, "no room");
@@ -705,35 +913,21 @@ impl Pass<'_> {
                 cards,
                 unknown_target,
                 ready,
+                picked: None,
                 budget,
             });
         }
         let Ok(config) = self.config else {
             return in_flight;
         };
-        let mut gauges = BTreeMap::new();
-        for plan in planned.iter().filter(|plan| !plan.cards.is_empty()) {
+        for plan in planned.iter_mut().filter(|plan| !plan.cards.is_empty()) {
             let Ready::Model(model) = &plan.ready else {
                 continue;
             };
-            let account = model.account();
-            if let Entry::Vacant(entry) = gauges.entry(account) {
-                if self.interrupt.wait(Duration::ZERO).await {
-                    return in_flight;
-                }
-                let profile_dir = model.profile.as_ref().map(|profile| profile.path.as_path());
-                let Some(gate) = Gate::read(
-                    account,
-                    profile_dir,
-                    config.gauge_override.get(&account.to_string()),
-                    self.notices,
-                    self.interrupt.wait(Duration::ZERO),
-                )
-                .await
-                else {
-                    return in_flight;
-                };
-                entry.insert(gate);
+            match self.pick(&model.logins, &config.accounts, gates).await {
+                Pick::Start(login) => plan.picked = Some(login),
+                Pick::Held => {}
+                Pick::Interrupted => return in_flight,
             }
         }
 
@@ -741,23 +935,22 @@ impl Pass<'_> {
         'lanes: for mut plan in planned {
             let lane = plan.row.lane.as_str();
             let ready = &plan.ready;
-            let mut meter = match ready {
-                Ready::Ship { .. } => None,
-                Ready::Model(model) => {
-                    let account = model.account();
-                    let Some(gauge) = gauges.get_mut(&account) else {
-                        // A full lane alone does not trigger a gauge read.
-                        continue;
-                    };
-                    Some((
-                        account,
-                        gauge,
-                        config.push_through.get(&account.to_string()),
-                    ))
-                }
+            let picked = plan.picked.as_ref();
+            let worker = match ready {
+                Ready::Ship(ship) => Some(Worker::Ship(ship)),
+                Ready::Model(model) => picked.map(|login| Worker::Model(model, login)),
             };
+            let mut meter = picked.and_then(|login| {
+                let account = login.account();
+                let until = config.accounts.push_through.get(&account.to_string());
+                Some((account, gates.get_mut(&account)?, until))
+            });
             let account_name = meter.as_ref().map(|(account, _, _)| account.to_string());
             for &card in &plan.cards {
+                // Every account the lane lists is held.
+                let Some(worker) = worker else {
+                    break;
+                };
                 if plan.budget.slots() == 0 {
                     if let Some((limit, release)) = plan.budget.hold() {
                         self.notices.ceiling(lane, limit, release);
@@ -774,7 +967,7 @@ impl Pass<'_> {
                     return in_flight;
                 }
                 let mut setup = self.refresh_starts(lane);
-                if matches!(setup, Starts::Hold) {
+                if matches!(setup, Starts::Hold) || self.refused(account_name.as_deref()) {
                     break;
                 }
                 let launch = match Id::random() {
@@ -803,7 +996,7 @@ impl Pass<'_> {
                     History::save_target(ready.logs(), &launch, card)?;
                     let authorize = || {
                         setup = self.refresh_starts(lane);
-                        if matches!(setup, Starts::Hold) {
+                        if matches!(setup, Starts::Hold) || self.refused(account_name.as_deref()) {
                             return None;
                         }
                         if self.spend_held() {
@@ -843,8 +1036,8 @@ impl Pass<'_> {
                         ctx,
                         epoch,
                         (lane, card),
-                        ready,
-                        &launch,
+                        worker,
+                        (&launch, self.refusals),
                         (&events.entries, self.history),
                         self.scope,
                     )
@@ -874,31 +1067,32 @@ impl Pass<'_> {
                     }
                 }
             }
-            if let Some((account, gauge, _)) = meter
+            if let Ready::Model(model) = ready
                 && plan
                     .row
                     .claimable
                     .iter()
                     .any(|card| !in_flight.contains(card.as_str()))
             {
+                let listed = model.accounts();
                 if !self.standing()
                     && !plan.unknown_target
                     && !plan.cards.is_empty()
-                    && let Some(detail) = gauge.ceiling_hold()
+                    && let Some(detail) = at_ceilings(gates, &listed)
                 {
-                    self.block_named(
-                        plan.row,
-                        format!("held by {account} weekly gauge: {detail}"),
-                    );
+                    self.block_named(plan.row, format!("held by {detail}"));
                 }
-                waiting.push((lane, account));
+                waiting.push((lane, listed, picked.map(|login| login.account())));
             }
         }
-        // A later lane may be the first to encounter an account's weekly hold.
-        for (lane, account) in waiting {
-            if let Some(detail) = gauges.get(&account).and_then(Gate::hold) {
-                self.weekly_holds.insert(lane.to_owned());
-                self.notices.weekly(lane, account, detail);
+        // A later lane may be the first to encounter an account's gauge hold.
+        for (lane, listed, picked) in waiting {
+            if let Some(held) = all_held(self.refusals, gates, &listed) {
+                self.account_holds.insert(lane.to_owned());
+                self.notices.accounts_hold(lane, &held);
+            } else if picked.is_some_and(|account| why(self.refusals, gates, account).is_some()) {
+                // Its account ran out part-way through the pass. The next one picks again.
+                self.account_holds.insert(lane.to_owned());
             }
         }
         in_flight
@@ -920,7 +1114,12 @@ struct Settings {
     push_through: Vec<toml::Value>,
     #[serde(default)]
     gauge_override: Vec<toml::Value>,
+    #[serde(default)]
+    reserve: BTreeMap<String, toml::Value>,
     adjudicate: Option<adjudicate::Table>,
+    /// Read by `cm clobber`, not by the loop: [`clobbers`].
+    #[serde(default)]
+    clobber: crate::clobber::Settings,
     repositories: Option<BTreeMap<String, toml::Value>>,
     release: Option<release::Settings>,
     /// Read once, as the loop starts: [`telemetry`].
@@ -1036,7 +1235,7 @@ impl Settings {
         }
     }
 
-    /// The repositories `[lanes.ship]` names direct, with the workflows each waits for. Two
+    /// Queue summaries and direct repositories from `[lanes.ship]`. Two
     /// entries naming one repository, and either key on another lane, are reported together.
     fn directs(&self) -> Result<Directs, Error> {
         let mut problems = Vec::new();
@@ -1051,7 +1250,7 @@ impl Settings {
         }
         let mut directs = Directs {
             wait_minutes: DIRECT_WAIT_MINUTES,
-            repositories: BTreeMap::new(),
+            ..Directs::default()
         };
         if let Some(ship) = self.lane(SHIP) {
             directs.wait_minutes = ship.direct_wait_minutes.unwrap_or(DIRECT_WAIT_MINUTES);
@@ -1062,6 +1261,9 @@ impl Settings {
                     problems.push(format!(
                         "[lanes.ship.repositories] entry {name:?} names the same repository as {first:?}"
                     ));
+                }
+                if let Some(summary) = &repository.summary {
+                    directs.summaries.insert(key.clone(), summary.clone());
                 }
                 if repository.direct {
                     directs
@@ -1081,6 +1283,13 @@ impl Settings {
         self.lanes
             .iter()
             .find_map(|(name, config)| same(name, lane).then_some(config))
+    }
+
+    fn named(&self, lane: &str) -> Named<'_> {
+        self.lane(lane).map_or_else(Named::default, |lane| Named {
+            profile: lane.profile.as_deref(),
+            profiles: lane.profiles.as_deref(),
+        })
     }
 
     fn harness(&self, name: &str) -> Option<&[String]> {
@@ -1128,7 +1337,8 @@ impl Settings {
     }
 
     fn account_entries(&self, table: &crate::lanes::Lanes) -> Result<AccountEntries, Error> {
-        if self.push_through.is_empty() && self.gauge_override.is_empty() {
+        if self.push_through.is_empty() && self.gauge_override.is_empty() && self.reserve.is_empty()
+        {
             return Ok(AccountEntries::default());
         }
         let mut accounts = BTreeSet::new();
@@ -1146,13 +1356,19 @@ impl Settings {
             let Some(harness) = harness else {
                 continue;
             };
-            let profile = self.lane(lane).and_then(|config| config.profile.as_deref());
-            match Account::for_harness(harness, profile) {
-                Ok(account) => {
-                    accounts.insert(account.to_string());
-                }
-                Err(error) => unassigned.push((lane, error)),
-            }
+            let (named, problems) = Account::listed(harness, self.named(lane));
+            accounts.extend(named.iter().map(Account::to_string));
+            unassigned.extend(problems.iter().map(|error| format!("{lane}: {error}")));
+        }
+        let kits = self.adjudicate.iter().flat_map(adjudicate::Table::kits);
+        for (epoch, harness, named) in kits {
+            let (named, problems) = Account::listed(harness, named);
+            accounts.extend(named.iter().map(Account::to_string));
+            unassigned.extend(
+                problems
+                    .iter()
+                    .map(|error| format!("adjudicate.epochs.{epoch}: {error}")),
+            );
         }
         self.read_account_entries(|name| {
             if accounts.contains(name) {
@@ -1163,11 +1379,7 @@ impl Settings {
         })
         .map_err(|mut problems| {
             // Refusing the settings skips Ready, which normally explains these lane errors.
-            problems.extend(
-                unassigned
-                    .into_iter()
-                    .map(|(lane, error)| format!("{lane}: {error}")),
-            );
+            problems.extend(unassigned);
             Error::Input(problems.join(". "))
         })
     }
@@ -1215,25 +1427,60 @@ impl Settings {
                 })
             },
         );
+        let mut problems = Vec::new();
+        let mut reserves = BTreeMap::new();
+        for (name, value) in &self.reserve {
+            let label = format!("reserve {name:?}");
+            if let Err(reason) = check_account(name) {
+                problems.push(format!("{label}: {reason}"));
+            }
+            let Some(fields) = value.as_table() else {
+                problems.push(format!(
+                    "{label}: expected a table with five_hour or weekly"
+                ));
+                continue;
+            };
+            let mut reserve = Reserve::default();
+            for (key, value) in fields {
+                match (key.as_str(), percentage(value)) {
+                    ("five_hour", Some(percent)) => reserve.five_hour = percent,
+                    ("weekly", Some(percent)) => reserve.weekly = Some(percent),
+                    ("five_hour" | "weekly", None) => problems.push(format!(
+                        "{label}: {key} {value} must be a number from 0 to 100"
+                    )),
+                    _ => problems.push(format!("{label}: unknown key {key:?}")),
+                }
+            }
+            reserves.insert(name.clone(), reserve);
+        }
         match (push_through, gauge_override) {
-            (Ok(push_through), Ok(gauge_override)) => Ok(AccountEntries {
+            (Ok(push_through), Ok(gauge_override)) if problems.is_empty() => Ok(AccountEntries {
                 push_through,
                 gauge_override,
+                reserves,
             }),
             (push_through, gauge_override) => Err([push_through.err(), gauge_override.err()]
                 .into_iter()
                 .flatten()
                 .flatten()
+                .chain(problems)
                 .collect()),
         }
     }
 }
 
-/// What the settings file says of each account's weekly gauge.
+/// What the settings file says of each account's gauge.
 #[derive(Default)]
 struct AccountEntries {
     push_through: BTreeMap<String, ResetTime>,
     gauge_override: BTreeMap<String, Override>,
+    reserves: BTreeMap<String, Reserve>,
+}
+
+impl AccountEntries {
+    fn reserve(&self, name: &str) -> Reserve {
+        self.reserves.get(name).copied().unwrap_or_default()
+    }
 }
 
 fn percentage(value: &toml::Value) -> Option<f64> {
@@ -1317,19 +1564,22 @@ struct Lane {
     worktrees: Option<PathBuf>,
     logs: Option<PathBuf>,
     profile: Option<String>,
+    /// The profiles a Claude lane may start on, first choice first, in place of `profile`.
+    profiles: Option<Vec<String>>,
     ceiling: Option<toml::Value>,
-    /// Ship's: each repository it lands by a direct commit rather than a merge queue.
+    /// Queue summaries and direct landings configured for ship.
     #[serde(default)]
     repositories: BTreeMap<String, ShipRepository>,
     /// Ship's: how long a direct landing waits for its runs.
     direct_wait_minutes: Option<u32>,
 }
 
-/// A repository under `[lanes.ship.repositories]`: landed by a direct commit, and the
-/// workflows whose runs on it ship waits for.
+/// A repository's queue summary or direct landing settings.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShipRepository {
+    summary: Option<String>,
+    #[serde(default)]
     direct: bool,
     #[serde(default)]
     workflows: Vec<String>,
@@ -1338,7 +1588,7 @@ struct ShipRepository {
 /// How many minutes a direct landing waits for its runs when the settings do not say.
 const DIRECT_WAIT_MINUTES: u32 = 45;
 
-/// `[lanes.ship]`'s direct repositories in the settings file `path`, for a one-off pass.
+/// Ship settings for a one-off pass.
 pub(crate) fn directs(path: &Path) -> Result<Directs, Error> {
     read_settings(path)
         .map_err(|error| Error::Input(format!("settings: {error}")))?
@@ -1369,6 +1619,15 @@ fn origin(config: Option<&Lane>) -> Result<&str, &'static str> {
     }
 }
 
+/// `[clobber]` in the settings file `path`, and the origins `[repositories]` maps.
+pub(crate) fn clobbers(
+    path: &Path,
+) -> Result<(crate::clobber::Settings, BTreeMap<String, String>), Error> {
+    let settings = read_settings(path)?;
+    let origins = settings.repository_origins()?.unwrap_or_default();
+    Ok((settings.clobber, origins))
+}
+
 pub(crate) fn read_lanes(path: &Path) -> Result<crate::lanes::Lanes, Error> {
     let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
     crate::lanes::parse(&text, &path.display().to_string())
@@ -1385,6 +1644,18 @@ fn ceiling_value(value: &toml::Value) -> Result<NonZeroUsize, Error> {
         _ => Err(Error::Input(
             "ceiling must be a positive integer".to_owned(),
         )),
+    }
+}
+
+pub(super) fn settings_detail(message: &str) -> String {
+    if let Some(detail) = message.strip_prefix("invalid type: ") {
+        // Serde's type errors can quote the unexpected value even without the source line.
+        match detail.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("invalid type, expected {expected}"),
+            None => "invalid type".to_owned(),
+        }
+    } else {
+        message.to_owned()
     }
 }
 
@@ -1415,14 +1686,8 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
             && let Some(key) = error.span().and_then(|span| text.get(span))
         {
             format!("{message} {key}")
-        } else if let Some(detail) = message.strip_prefix("invalid type: ") {
-            // Serde's type errors can quote the unexpected value even without the source line.
-            match detail.rsplit_once(", expected ") {
-                Some((_, expected)) => format!("invalid type, expected {expected}"),
-                None => "invalid type".to_owned(),
-            }
         } else {
-            message.to_owned()
+            settings_detail(message)
         };
 
         // Count characters up to the byte span, starting at 1:1 for a file-wide error.
@@ -1450,7 +1715,12 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
     if settings.run.adjudicate_tries == 0 {
         problems.push("run.adjudicate_tries must be positive".to_owned());
     }
+    problems.extend(settings.clobber.problems());
     if !problems.is_empty() {
+        // Callers cannot validate their account entries after this refusal.
+        if let Err(entries) = settings.named_account_entries() {
+            problems.extend(entries);
+        }
         return Err(Error::Input(format!(
             "{}: {}",
             path.display(),
@@ -1546,6 +1816,7 @@ fn ceiling_lane(text: &str, start: usize, end: usize) -> Option<String> {
 }
 
 // Loop plans borrow the name from the pass. A manual plan outlives its settings.
+#[derive(Clone)]
 struct Profile<T> {
     name: T,
     path: PathBuf,
@@ -1574,15 +1845,77 @@ impl<T> Profile<T> {
     }
 }
 
-fn profile<'a, T: From<&'a str>>(account: Account<'a>) -> Result<Option<Profile<T>>, Error> {
-    match account {
-        Account::Codex => Ok(None),
-        Account::Claude(name) => Profile::read(name).map(Some),
+/// An account with what its worker needs to run on it.
+#[derive(Clone)]
+enum Login<T> {
+    Codex,
+    Claude(Profile<T>),
+}
+
+impl<T> Login<T> {
+    fn read<'a>(account: Account<'a>) -> Result<Self, Error>
+    where
+        T: From<&'a str>,
+    {
+        match account {
+            Account::Codex => Ok(Self::Codex),
+            Account::Claude(name) => Profile::read(name).map(Self::Claude),
+        }
+    }
+
+    fn dir(&self) -> Option<&Path> {
+        match self {
+            Self::Codex => None,
+            Self::Claude(profile) => Some(&profile.path),
+        }
+    }
+
+    /// Runs the command on this account, whatever profile the runner's own environment names.
+    fn give(&self, command: &mut Spec) {
+        match self.dir() {
+            Some(dir) => command.env("CLAUDE_CONFIG_DIR", dir),
+            None => command.env_remove("CLAUDE_CONFIG_DIR"),
+        };
     }
 }
 
-fn account_for(profile: Option<&Profile<String>>) -> Account<'_> {
-    profile.map_or(Account::Codex, |profile| Account::Claude(&profile.name))
+impl<'a> Login<&'a str> {
+    fn account(&self) -> Account<'a> {
+        match self {
+            Self::Codex => Account::Codex,
+            Self::Claude(profile) => Account::Claude(profile.name),
+        }
+    }
+}
+
+impl Login<String> {
+    fn account(&self) -> Account<'_> {
+        match self {
+            Self::Codex => Account::Codex,
+            Self::Claude(profile) => Account::Claude(&profile.name),
+        }
+    }
+}
+
+/// The accounts a lane or kit lists, in order, or every problem with them.
+fn logins<'a, T: From<&'a str>>(
+    harness: &str,
+    named: Named<'a>,
+) -> Result<Vec<Login<T>>, Vec<String>> {
+    let (accounts, problems) = Account::listed(harness, named);
+    let mut problems: Vec<_> = problems.iter().map(ToString::to_string).collect();
+    let mut logins = Vec::new();
+    for account in accounts {
+        match Login::read(account) {
+            Ok(login) => logins.push(login),
+            Err(error) => problems.push(error.to_string()),
+        }
+    }
+    if problems.is_empty() {
+        Ok(logins)
+    } else {
+        Err(problems)
+    }
 }
 
 // A supplied command and cm usage can both name an account outside the lane table.
@@ -1595,41 +1928,101 @@ fn account_overrides(settings: Option<&Path>) -> Result<AccountEntries, Error> {
 
 impl Settings {
     // Without the loop's full lane table, validate the names directly.
-    fn overrides(&self, path: &Path) -> Result<AccountEntries, Error> {
+    fn named_account_entries(&self) -> Result<AccountEntries, Vec<String>> {
         self.read_account_entries(|key| Account::parse(key).map(|_| ()).map_err(|e| e.to_string()))
-            .map_err(|problems| {
-                Error::Input(format!("{}: {}", path.display(), problems.join(". ")))
-            })
+    }
+
+    fn overrides(&self, path: &Path) -> Result<AccountEntries, Error> {
+        self.named_account_entries().map_err(|problems| {
+            Error::Input(format!("{}: {}", path.display(), problems.join(". ")))
+        })
     }
 }
 
 /// A standalone check has no lane table. Only the requested profile needs to exist locally.
 pub(crate) fn usage(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<(), Error> {
     let account = Account::parse(name).map_err(|error| Error::Input(error.to_string()))?;
-    let mut entries = account_overrides(settings)?;
-    let until = entries.push_through.remove(name);
-    let gauge_override = entries.gauge_override.remove(name);
-    let profile = profile::<&str>(account)?;
-    let mut gate = Gate::manual(
-        account,
-        profile.as_ref().map(|p| p.path.as_path()),
-        gauge_override.as_ref(),
-    );
-    let reason = match gate.permission(account, until.as_ref(), OffsetDateTime::now_utc()) {
-        Permission::Start => "below weekly ceiling".to_owned(),
-        Permission::Override(owner) => format!("gauge override {owner}"),
-        Permission::PushThrough(until) => format!("push_through until {until}"),
-        Permission::Hold => {
-            return Err(Error::UsageHeld {
-                account: name.to_owned(),
-                detail: gate.hold().unwrap_or("weekly gauge held").to_owned(),
-            });
-        }
-    };
+    let entries = account_overrides(settings)?;
+    let logins = [Login::<String>::read(account)?];
+    let (_, reason) = WorkerGate::open(&logins, &entries).usage()?;
     ctx.show(
         &serde_json::json!({"account": name, "may_start": true, "reason": reason}),
         || format!("{account} may start ({reason})"),
     )
+}
+
+pub(crate) struct ReviewPlan {
+    pub(crate) kit: Kit,
+    pub(crate) command: Vec<String>,
+    pub(crate) account: String,
+    pub(crate) profile: Option<PathBuf>,
+    pub(crate) origin: String,
+}
+
+fn model_row<'a>(
+    table: &'a crate::lanes::Lanes,
+    lane: &str,
+) -> Option<&'a types::LaneRowModelLane> {
+    match table.row(lane)? {
+        types::LaneRow::ModelLane(row) => Some(row),
+        _ => None,
+    }
+}
+
+/// Resolve the same model and usage authorization as the runner, without needing
+/// worker directories or treating an unrelated fallback origin as the requested repo.
+pub(crate) fn review_plan(
+    lane: &Id,
+    repo: &str,
+    lanes: &Path,
+    settings: &Path,
+    use_reserves: bool,
+) -> Result<ReviewPlan, Error> {
+    let table = read_lanes(lanes)?;
+    let row =
+        model_row(&table, lane.as_str()).ok_or_else(|| Error::UnknownWorkerLane(lane.clone()))?;
+    let runner = read_settings(settings)?;
+    let kit = &row.kit;
+    let command = runner.command(&kit.harness, &kit.model, &kit.effort);
+    let logins = logins::<String>(&kit.harness, runner.named(lane.as_str()));
+    let entries = runner.overrides(settings);
+    let origins = runner.repository_origins();
+    match (command, logins, entries, origins) {
+        (Some(command), Ok(logins), Ok(mut entries), Ok(origins)) => {
+            let origin = origins
+                .and_then(|mut map| map.remove(&repo.to_ascii_lowercase()))
+                .unwrap_or_else(|| format!("https://github.com/{repo}.git"));
+            if !use_reserves {
+                entries.reserves.clear();
+            }
+            let (login, reason) = WorkerGate::open(&logins, &entries).usage()?;
+            let account = login.account();
+            eprintln!("cm review: {account} may start ({reason})");
+            Ok(ReviewPlan {
+                kit: runner.kit(&kit.harness, &kit.model, &kit.effort),
+                command,
+                account: account.to_string(),
+                profile: login.dir().map(Path::to_owned),
+                origin,
+            })
+        }
+        (command, logins, entries, origins) => {
+            let mut problems = Vec::new();
+            if command.is_none() {
+                problems.push(format!(
+                    "harness {} has no command in settings",
+                    kit.harness
+                ));
+            }
+            problems.extend(logins.err().into_iter().flatten());
+            problems.extend(entries.err().map(|e| e.to_string()));
+            problems.extend(origins.err().map(|e| e.to_string()));
+            Err(Error::WorkerSettings {
+                lane: lane.clone(),
+                problems,
+            })
+        }
+    }
 }
 
 pub(crate) struct WorkerPlan {
@@ -1644,9 +2037,10 @@ pub(crate) struct WorkerPlan {
 enum ManualStart {
     Unmetered,
     Metered {
-        profile: Option<Profile<String>>,
-        until: Option<ResetTime>,
-        gauge_override: Option<Override>,
+        logins: Vec<Login<String>>,
+        entries: AccountEntries,
+        /// Set as the gauges are read, just before the first request.
+        picked: OnceCell<Login<String>>,
     },
 }
 
@@ -1689,104 +2083,182 @@ impl WorkerPlan {
             .first()
             .and_then(|arg| Path::new(arg).file_name());
         // On case-insensitive volumes, these spellings run the same executable.
-        let profile = match program.and_then(|name| name.to_str()) {
-            Some(name) if name.eq_ignore_ascii_case("codex") => Ok(None),
-            Some(name) if name.eq_ignore_ascii_case("claude") => command_profile().map(Some),
+        let login = match program.and_then(|name| name.to_str()) {
+            Some(name) if name.eq_ignore_ascii_case("codex") => Ok(Login::Codex),
+            Some(name) if name.eq_ignore_ascii_case("claude") => {
+                command_profile().map(Login::Claude)
+            }
             _ => return Ok(()),
         };
-        let (profile, mut overrides) = match (profile, account_overrides(settings)) {
-            (Ok(profile), Ok(overrides)) => (profile, overrides),
+        let (login, entries) = match (login, account_overrides(settings)) {
+            (Ok(login), Ok(entries)) => (login, entries),
             (Err(profile), Err(settings)) => {
                 return Err(Error::Input(format!("{profile}. {settings}")));
             }
             (Err(error), _) | (_, Err(error)) => return Err(error),
         };
-        let account = account_for(profile.as_ref()).to_string();
         self.start = ManualStart::Metered {
-            until: overrides.push_through.remove(&account),
-            gauge_override: overrides.gauge_override.remove(&account),
-            profile,
+            logins: vec![login],
+            entries,
+            picked: OnceCell::new(),
         };
         Ok(())
     }
 
-    pub(crate) fn configured_account(&self) -> Option<String> {
+    /// The account picked, or the first choice until one is.
+    fn login(&self) -> Option<&Login<String>> {
         match &self.start {
-            ManualStart::Metered { profile, .. } => Some(account_for(profile.as_ref()).to_string()),
+            ManualStart::Metered { logins, picked, .. } => picked.get().or_else(|| logins.first()),
             ManualStart::Unmetered => None,
         }
     }
 
-    pub(crate) fn profile_dir(&self) -> Option<&Path> {
-        match &self.start {
-            ManualStart::Metered {
-                profile: Some(profile),
-                ..
-            } => Some(&profile.path),
-            _ => None,
-        }
+    pub(crate) fn configured_account(&self) -> Option<String> {
+        self.login().map(|login| login.account().to_string())
     }
 
+    pub(crate) fn profile_dir(&self) -> Option<&Path> {
+        self.login().and_then(Login::dir)
+    }
+
+    /// Reads the gauges and picks the account this plan's worker runs on.
     pub(crate) fn start_gate(&self) -> Option<WorkerGate<'_>> {
         let ManualStart::Metered {
-            profile,
-            until,
-            gauge_override,
+            logins,
+            entries,
+            picked,
         } = &self.start
         else {
             return None;
         };
-        let account = account_for(profile.as_ref());
-        let gate = Gate::manual(account, self.profile_dir(), gauge_override.as_ref());
-        Some(WorkerGate {
-            account,
-            until: until.as_ref(),
-            gate,
-        })
+        let gate = WorkerGate::open(logins, entries);
+        if let Some(login) = gate.login() {
+            picked.get_or_init(|| login.clone());
+        }
+        Some(gate)
     }
 }
 
+/// One manual start's accounts, read as far down the list as the choice needed.
 pub(crate) struct WorkerGate<'a> {
+    picked: Option<(&'a Login<String>, Metered<'a>)>,
+    /// The others read.
+    held: Vec<Metered<'a>>,
+}
+
+struct Metered<'a> {
     account: Account<'a>,
     until: Option<&'a ResetTime>,
     gate: Gate<'a>,
+}
+
+impl<'a> Metered<'a> {
+    fn permission(&mut self) -> Permission<'a, 'a> {
+        self.gate
+            .permission(self.account, self.until, OffsetDateTime::now_utc())
+    }
 }
 
 /// What to tell the operator about an authorized request.
 pub(crate) type Announce<'a> = Box<dyn FnOnce() + 'a>;
 
 impl<'a> WorkerGate<'a> {
-    fn permission(&mut self) -> Permission<'a, 'a> {
-        self.gate
-            .permission(self.account, self.until, OffsetDateTime::now_utc())
+    fn open(logins: &'a [Login<String>], entries: &'a AccountEntries) -> Self {
+        let mut held = Vec::<Metered<'a>>::new();
+        let mut seen = Vec::new();
+        let picked = loop {
+            let login = match gauge::next(logins, &seen) {
+                Next::Read(login) => login,
+                Next::Start(login) => break Some(login),
+                Next::Held => break None,
+            };
+            let account = login.account();
+            let key = account.to_string();
+            let mut metered = Metered {
+                account,
+                until: entries.push_through.get(&key),
+                gate: Gate::manual(
+                    account,
+                    login.dir(),
+                    entries.reserve(&key),
+                    entries.gauge_override.get(&key),
+                ),
+            };
+            seen.push(metered.permission().into());
+            held.push(metered);
+        };
+        let picked = picked.and_then(|login| {
+            let at = held.iter().position(|m| m.account == login.account())?;
+            Some((login, held.remove(at)))
+        });
+        Self { picked, held }
     }
 
-    fn held(&self, lane: &Id) -> Error {
-        let account = self.account;
-        if let Some(detail) = self.gate.hold() {
-            eprintln!("cm work: {account} held ({detail}), lane {lane}");
+    fn login(&self) -> Option<&'a Login<String>> {
+        self.picked.as_ref().map(|(login, _)| *login)
+    }
+
+    /// The account to start on and why it may start, for a check no request follows.
+    fn usage(mut self) -> Result<(&'a Login<String>, String), Error> {
+        if let Some((login, mut metered)) = self.picked.take() {
+            match metered.permission() {
+                Permission::Start => return Ok((login, "below all applicable ceilings".into())),
+                Permission::Override(owner) => {
+                    return Ok((login, format!("gauge override {owner}")));
+                }
+                Permission::PushThrough(until) => {
+                    return Ok((login, format!("push_through until {until}")));
+                }
+                Permission::Hold => self.held.push(metered),
+            }
+        }
+        let held = self.holds();
+        Err(Error::UsageHeld(
+            held.map(|(account, held)| (account.to_string(), held.detail.clone()))
+                .collect(),
+        ))
+    }
+
+    fn holds(&self) -> impl Iterator<Item = (Account<'a>, &Held)> {
+        self.held
+            .iter()
+            .filter_map(|metered| Some((metered.account, metered.gate.hold()?)))
+    }
+
+    fn refusal(&self, lane: &Id) -> Error {
+        let mut reasons = Vec::new();
+        for (account, held) in self.holds() {
+            eprintln!("cm work: {account} held ({}), lane {lane}", held.detail);
+            reasons.push(format!("{account} is held by the {} gauge", held.window));
         }
         Error::WorkerStartHeld {
             lane: lane.clone(),
-            account: account.to_string(),
+            reason: reasons.join(", "),
         }
     }
 
     /// Terminal output can block past the end of the authorization, so nothing is printed for an
     /// allowed request here. The caller sends it, then runs the announcement.
     pub(crate) fn authorize(mut self, lane: &'a Id) -> Result<Option<Announce<'a>>, Error> {
-        let account = self.account;
-        match self.permission() {
+        let Some((_, mut metered)) = self.picked.take() else {
+            return Err(self.refusal(lane));
+        };
+        let account = metered.account;
+        match metered.permission() {
             Permission::Start => Ok(None),
             Permission::Override(owner) => Ok(Some(Box::new(move || {
                 eprintln!(
-                    "cm work: {account} weekly gauge unread, gauge_override {owner} stands in, lane {lane}"
+                    "cm work: {account} {} gauge unread, gauge_override {owner} stands in, lane {lane}",
+                    metered.gate.unread_window()
                 );
             }))),
             Permission::PushThrough(until) => Ok(Some(Box::new(move || {
-                self.gate.announce(account, until);
+                metered.gate.announce(account, until);
             }))),
-            Permission::Hold => Err(self.held(lane)),
+            Permission::Hold => {
+                self.held.push(metered);
+                Err(self.refusal(lane))
+            }
         }
     }
 }
@@ -1797,6 +2269,7 @@ pub(crate) fn manual(
     launch: &Id,
     table: &crate::lanes::Lanes,
     settings: Option<&Path>,
+    use_reserves: bool,
     checkout: Checkout,
     command: Vec<String>,
 ) -> Result<WorkerPlan, Error> {
@@ -1855,29 +2328,31 @@ pub(crate) fn manual(
         Checkout::Missing(dir) => (Ok(dir), fallback()),
         Checkout::Default => (Err("no worktrees in settings. Give --worktree"), fallback()),
     };
-    let (command, profile, accounts) = match configured {
+    let (command, logins, accounts) = match configured {
         Some((harness, model, effort)) => {
             let command = runner
                 .as_ref()
                 .and_then(|s| s.command(harness, model, effort))
                 .ok_or_else(|| format!("harness {harness} has no command in settings"));
-            let name = config.and_then(|lane| lane.profile.as_deref());
-            let profile = Account::for_harness(harness, name)
-                .map_err(|error| error.to_string())
-                .and_then(|account| profile(account).map_err(|error| error.to_string()));
+            let named = runner
+                .as_ref()
+                .map_or_else(Named::default, |runner| runner.named(lane.as_str()));
+            let logins = logins(harness, named);
             let accounts = match runner.as_ref().zip(settings) {
                 Some((runner, path)) => runner
                     .account_entries(table)
                     .map_err(|error| format!("{}: {error}", path.display())),
                 None => Ok(AccountEntries::default()),
             };
-            (command, profile, accounts)
+            (command, logins, accounts)
         }
-        None => (Ok(command), Ok(None), Ok(AccountEntries::default())),
+        None => (Ok(command), Ok(Vec::new()), Ok(AccountEntries::default())),
     };
-    match (dir, origin, repositories, command, profile, accounts) {
-        (Ok(dir), Ok(origin), Ok(repositories), Ok(command), Ok(profile), Ok(mut accounts)) => {
-            let account = account_for(profile.as_ref()).to_string();
+    match (dir, origin, repositories, command, logins, accounts) {
+        (Ok(dir), Ok(origin), Ok(repositories), Ok(command), Ok(logins), Ok(mut entries)) => {
+            if !use_reserves {
+                entries.reserves.clear();
+            }
             Ok(WorkerPlan {
                 clone: match (origin, repositories) {
                     (Some(fallback), Some(repositories)) => {
@@ -1908,48 +2383,57 @@ pub(crate) fn manual(
                 adopts: head.adopts,
                 start: if configured.is_some() {
                     ManualStart::Metered {
-                        until: accounts.push_through.remove(&account),
-                        gauge_override: accounts.gauge_override.remove(&account),
-                        profile,
+                        logins,
+                        entries,
+                        picked: OnceCell::new(),
                     }
                 } else {
                     ManualStart::Unmetered
                 },
             })
         }
-        (dir, origin, repositories, command, profile, accounts) => Err(Error::WorkerSettings {
+        (dir, origin, repositories, command, logins, accounts) => Err(Error::WorkerSettings {
             lane: lane.clone(),
             problems: [
                 dir.err().map(str::to_owned),
                 origin.err().map(str::to_owned),
                 repositories.err().map(|error| error.to_string()),
                 command.err(),
-                profile.err(),
-                accounts.err(),
             ]
             .into_iter()
             .flatten()
+            .chain(logins.err().into_iter().flatten())
+            .chain(accounts.err())
             .collect(),
         }),
     }
 }
 
+struct Ship<'a> {
+    source: Source<'a>,
+    logs: &'a Path,
+    directs: &'a Directs,
+}
+
 enum Ready<'a> {
     Model(Model<'a>),
-    Ship {
-        source: Source<'a>,
-        logs: &'a Path,
-        directs: &'a Directs,
-    },
+    Ship(Ship<'a>),
 }
 
 impl Ready<'_> {
     fn logs(&self) -> &Path {
         match self {
             Self::Model(model) => model.logs,
-            Self::Ship { logs, .. } => logs,
+            Self::Ship(ship) => ship.logs,
         }
     }
+}
+
+/// What one start launches: a model's worker on the account picked for it, or ship's.
+#[derive(Clone, Copy)]
+enum Worker<'a> {
+    Model(&'a Model<'a>, &'a Login<&'a str>),
+    Ship(&'a Ship<'a>),
 }
 
 struct Model<'a> {
@@ -1959,7 +2443,7 @@ struct Model<'a> {
     worktrees: &'a Path,
     attempt_roots: BTreeSet<&'a Path>,
     logs: &'a Path,
-    profile: Option<Profile<&'a str>>,
+    logins: Vec<Login<&'a str>>,
     command: Vec<String>,
     runner_kit: String,
     direct: bool,
@@ -1967,10 +2451,7 @@ struct Model<'a> {
 
 impl<'a> Model<'a> {
     fn lane(config: &'a Config, lane: &str) -> Result<Self, Error> {
-        let row = config.table.body.lanes.iter().find_map(|row| match row {
-            types::LaneRow::ModelLane(row) if same(&row.lane.name, lane) => Some(row),
-            _ => None,
-        });
+        let row = model_row(&config.table, lane);
         let row = row.ok_or_else(|| Error::Input("no model row in the lane table".to_owned()))?;
         let kit = &row.kit;
         let repositories = config.repositories.as_ref();
@@ -1980,14 +2461,9 @@ impl<'a> Model<'a> {
         let origin = origin(config);
         let worktrees = config.and_then(Lane::worktrees);
         let logs = config.and_then(Lane::logs);
-        let profile = Account::for_harness(
-            &kit.harness,
-            config.and_then(|lane| lane.profile.as_deref()),
-        )
-        .map_err(|error| Error::Input(error.to_string()))
-        .and_then(profile);
-        match (command, origin, worktrees, logs, profile) {
-            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(profile)) => Ok(Self {
+        let logins = logins(&kit.harness, settings.named(lane));
+        match (command, origin, worktrees, logs, logins) {
+            (Some(args), Ok(origin), Some(worktrees), Some(logs), Ok(logins)) => Ok(Self {
                 origin,
                 repositories,
                 ledger: settings.ledger.as_deref(),
@@ -2000,7 +2476,7 @@ impl<'a> Model<'a> {
                     .filter(|root| !root.as_os_str().is_empty())
                     .collect(),
                 logs,
-                profile,
+                logins,
                 command: args,
                 runner_kit: serde_json::to_string(&settings.kit(
                     &kit.harness,
@@ -2010,7 +2486,7 @@ impl<'a> Model<'a> {
                 .map_err(|e| Error::Input(format!("passing the kit to cm work: {e}")))?,
                 direct: row.lane.adopts,
             }),
-            (command, origin, worktrees, logs, profile) => {
+            (command, origin, worktrees, logs, logins) => {
                 let problems = [
                     command
                         .is_none()
@@ -2020,12 +2496,12 @@ impl<'a> Model<'a> {
                         .is_none()
                         .then(|| "no worktrees in settings".to_owned()),
                     logs.is_none().then(|| "no logs in settings".to_owned()),
-                    profile.err().map(|error| error.to_string()),
                 ];
                 Err(Error::Input(
                     problems
                         .into_iter()
                         .flatten()
+                        .chain(logins.err().into_iter().flatten())
                         .collect::<Vec<_>>()
                         .join(", "),
                 ))
@@ -2033,18 +2509,15 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn account(&self) -> Account<'a> {
-        match &self.profile {
-            Some(profile) => Account::Claude(profile.name),
-            None => Account::Codex,
-        }
+    fn accounts(&self) -> Vec<Account<'a>> {
+        self.logins.iter().map(|login| login.account()).collect()
     }
 
     fn spawn(
         &self,
         epoch: &Id,
         (lane, card): (&str, &str),
-        launch: &Id,
+        (launch, login, watch): (&Id, &Login<&str>, Watch),
         clone: &Path,
         note: Option<&str>,
         history: &History,
@@ -2098,6 +2571,8 @@ impl<'a> Model<'a> {
         }
         command
             .args(["--runner-kit", &self.runner_kit])
+            .arg("--refusal")
+            .arg(watch.argument()?)
             .arg("--setup-status")
             .arg(&status)
             .arg("--worktree")
@@ -2112,17 +2587,13 @@ impl<'a> Model<'a> {
                 "--",
             ])
             .args(&self.command);
-        if let Some(profile) = &self.profile {
-            command.env("CLAUDE_CONFIG_DIR", &profile.path);
-        } else {
-            command.env_remove("CLAUDE_CONFIG_DIR");
-        }
+        login.give(&mut command);
         detach(
             command,
             "cm work",
             self.logs,
             launch,
-            Some(&self.account().to_string()),
+            Some(&login.account().to_string()),
         )
     }
 }
@@ -2285,17 +2756,17 @@ fn launch_worker(
     ctx: &Ctx,
     epoch: &Id,
     (lane, card): (&str, &str),
-    ready: &Ready<'_>,
-    launch: &Id,
+    worker: Worker<'_>,
+    (launch, refusals): (&Id, &Refusals),
     (events, history): (&[types::Logged], &History),
     scope: &Scope,
 ) -> Result<Launch, Error> {
-    let ready = match ready {
-        Ready::Ship {
+    let (model, login) = match worker {
+        Worker::Ship(Ship {
             source,
             logs,
             directs,
-        } => {
+        }) => {
             fs::create_dir_all(logs).map_err(|e| Error::io(logs, e))?;
             let mut command = worker_command(epoch)?;
             command
@@ -2306,9 +2777,8 @@ fn launch_worker(
                 command.arg("--named");
             }
             if !directs.is_empty() {
-                let arg = serde_json::to_string(directs).map_err(|e| {
-                    Error::Input(format!("could not pass direct repositories: {e}"))
-                })?;
+                let arg = serde_json::to_string(directs)
+                    .map_err(|e| Error::Input(format!("could not pass ship settings: {e}")))?;
                 command.arg("--direct").arg(arg);
             }
             let mut started = serde_json::json!({"lane": lane, "launch": launch, "card": card});
@@ -2336,16 +2806,23 @@ fn launch_worker(
             }
             return Ok(worker);
         }
-        Ready::Model(model) => model,
+        Worker::Model(model, login) => (model, login),
     };
-    let clone = ready.worktrees.join(launch.as_str());
+    let clone = model.worktrees.join(launch.as_str());
     let clone = std::path::absolute(&clone).map_err(|e| Error::io(&clone, e))?;
     let warning = reviews::warning(card, events);
     let note = warning
         .as_ref()
         .filter(|warning| !warning.noted)
         .map(|warning| warning.line.as_str());
-    let worker = ready.spawn(epoch, (lane, card), launch, &clone, note, history)?;
+    let worker = model.spawn(
+        epoch,
+        (lane, card),
+        (launch, login, refusals.watch(launch, login.account())),
+        &clone,
+        note,
+        history,
+    )?;
     if let Launch::SetupFailed {
         outcome: Outcome::Failed { reason, .. },
         ..
@@ -2357,7 +2834,10 @@ fn launch_worker(
     if let Some(warning) = warning {
         tracing::warn!("{}", warning.line);
     }
-    let profile = ready.profile.as_ref().map(|profile| profile.name);
+    let profile = match login {
+        Login::Codex => None,
+        Login::Claude(profile) => Some(profile.name),
+    };
     let clone = clone.display().to_string();
     if let Err(error) = ctx.show(
         &serde_json::json!({"lane": lane, "launch": launch, "card": card, "profile": profile, "clone": clone}),

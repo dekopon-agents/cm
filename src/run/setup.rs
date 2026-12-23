@@ -294,6 +294,9 @@ impl History {
 
     pub(super) fn refresh(&mut self) {
         self.pending.clear();
+        // A reader has claimed, but only its result can break a blocked streak.
+        self.outcomes
+            .retain(|_, (_, outcome)| !matches!(outcome, Outcome::Reading));
         // A ship can wait in the queue long after publishing Ready. Its log
         // stays locked until exit, including across a loop restart.
         self.running_ships.retain(|launch, log| {
@@ -329,7 +332,18 @@ impl History {
                 }
                 read_outcome(&setup::path(dir, launch), lane, launch).map(|record| (dir, record))
             });
-            if let Some((dir, record)) = record {
+            if let Some((dir, mut record)) = record {
+                if matches!(record.1, Outcome::Reading) {
+                    if running.is_empty() {
+                        // It exited without reporting a blocked read.
+                        record.1 = Outcome::Ready;
+                    } else {
+                        self.pending
+                            .entry(lane.to_ascii_lowercase())
+                            .or_default()
+                            .extend(running);
+                    }
+                }
                 if same(lane, super::SHIP)
                     && let (at, Outcome::Failed { reason, .. }) = &record
                     && let Some(hold) = ShipHold::pending(log_path(dir, launch), *at)
@@ -485,7 +499,13 @@ impl History {
                 Outcome::Unlisted { .. } | Outcome::RetryBase { .. } | Outcome::NotInOrigin { .. },
             ) => Some((*at, Stage::AfterClaim)),
             (at, Outcome::Unclaimed) => Some((*at, Stage::BeforeClaim)),
-            (_, Outcome::Ready | Outcome::NoQueue { .. }) => None,
+            (
+                _,
+                Outcome::Reading
+                | Outcome::Ready
+                | Outcome::NoQueue { .. }
+                | Outcome::Blocked { .. },
+            ) => None,
         }
     }
 
@@ -508,6 +528,7 @@ impl History {
                 // Learning a repository is an expected retry and leaves backoff alone. A
                 // commit origin lacks pauses the lane with a fault instead.
                 Outcome::Unclaimed
+                | Outcome::Reading
                 | Outcome::Unlisted { .. }
                 | Outcome::RetryBase { .. }
                 | Outcome::NotInOrigin { .. } => {
@@ -516,7 +537,7 @@ impl History {
                 Outcome::Ready | Outcome::NoQueue { .. } => {
                     streaks.failing.remove(&key);
                 }
-                Outcome::Failed { reason, .. } => {
+                Outcome::Failed { reason, .. } | Outcome::Blocked { reason } => {
                     let count = streaks
                         .failing
                         .get(&key)
@@ -580,7 +601,7 @@ pub(super) fn log_path(logs: &Path, launch: &Id) -> PathBuf {
     logs.join(format!("{launch}.log"))
 }
 
-fn lock_log(log: &Path) -> Result<Option<fs::File>, Error> {
+pub(super) fn lock_log(log: &Path) -> Result<Option<fs::File>, Error> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -885,6 +906,69 @@ mod tests {
         lanes.refresh(&history, every);
         assert!(matches!(
             lanes.starts(&history, "build", began),
+            Starts::Open
+        ));
+    }
+
+    #[test]
+    fn a_live_reader_preserves_the_streak_until_it_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = history(dir.path());
+        let logs = dir.path();
+        let mut lanes = Lanes::default();
+        let every = Duration::from_secs(10);
+        for (index, outcome) in [
+            Outcome::Failed {
+                stage: Stage::BeforeClaim,
+                reason: "checkout".into(),
+            },
+            Outcome::Blocked {
+                reason: "no subject".into(),
+            },
+            Outcome::Reading,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let launch = format!("read-{index}").parse().unwrap();
+            history.confirm("review", &launch, logs, "gate");
+            setup::write(&setup::path(logs, &launch), outcome).unwrap();
+        }
+        let launch = "read-2".parse().unwrap();
+        let log = fs::File::create(log_path(logs, &launch)).unwrap();
+        log.try_lock().unwrap();
+        history.refresh();
+        assert_eq!(history.streaks().failing["review"].count, 2);
+        setup::write(
+            &setup::path(logs, &launch),
+            &Outcome::Blocked {
+                reason: "offline".into(),
+            },
+        )
+        .unwrap();
+        history.refresh();
+        lanes.refresh(&history, every);
+        assert!(matches!(
+            lanes.starts(&history, "review", SystemTime::now()),
+            Starts::Hold
+        ));
+        let retry = "read-3".parse().unwrap();
+        history.confirm("review", &retry, logs, "gate");
+        let log = fs::File::create(log_path(logs, &retry)).unwrap();
+        log.try_lock().unwrap();
+        let path = setup::path(logs, &retry);
+        setup::write(&path, &Outcome::Reading).unwrap();
+        history.refresh();
+        lanes.refresh(&history, every);
+        assert!(matches!(
+            lanes.starts(&history, "review", SystemTime::now() + every * 2),
+            Starts::Hold
+        ));
+        setup::write(&path, &Outcome::Ready).unwrap();
+        history.refresh();
+        lanes.refresh(&history, every);
+        assert!(matches!(
+            lanes.starts(&history, "review", SystemTime::now()),
             Starts::Open
         ));
     }

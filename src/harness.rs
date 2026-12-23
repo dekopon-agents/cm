@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{CardKind, EngineRow, FindingBody, Pin, RemedyWord, VerdictWord};
 use crate::error::Error;
+use crate::reason::{Decision, Reason};
 pub(crate) use crate::spawn::Ran;
 use crate::spawn::{HarnessOutput, Spec};
 use crate::spend::{Counts, Kit, Meter};
@@ -48,7 +49,8 @@ pub struct Run {
     pub meter: Option<Meter>,
     /// Claude's `session_id` or the thread id from Codex's `thread.started`.
     pub session_id: Option<String>,
-    last_line: Vec<u8>,
+    pub(crate) last_line: Vec<u8>,
+    pub(crate) used_tokens: bool,
 }
 
 impl Run {
@@ -67,6 +69,36 @@ impl Run {
 
         let event: Event = crate::strict::subset(&self.last_line).ok()?;
         (event.kind == "turn.failed").then_some(event.error.message)
+    }
+
+    /// Match the provider's final event, never text in a reply or a partial stream.
+    pub(crate) fn usage_refusal(&self, account: &str) -> Option<String> {
+        let Ran::Exited(status) = self.status else {
+            return None;
+        };
+        let code = status.code()?;
+        if account == "codex" {
+            return self
+                .turn_failure()
+                .filter(|message| message.starts_with("You've hit your usage limit"));
+        }
+        if !account.starts_with("claude:") || code != 1 {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct ResultLine {
+            r#type: String,
+            is_error: bool,
+            api_error_status: u16,
+            api_error: String,
+            result: Option<String>,
+        }
+        let event = whole::<ResultLine>(std::str::from_utf8(&self.last_line).ok()?).ok()?;
+        (event.r#type == "result"
+            && event.is_error
+            && event.api_error_status == 429
+            && event.api_error == "usage_limit_reached")
+            .then(|| event.result.unwrap_or(event.api_error))
     }
 
     /// Only a final Codex failure identifies a refusal. Cancellation, a cutoff or a signal can
@@ -97,6 +129,8 @@ pub(crate) enum Ends<'a> {
         kit: Option<&'a Kit>,
         retry_of: Option<&'a crate::Id>,
     },
+    /// A standalone review has no lease. Reserve stdout for its receipt.
+    Review { kit: &'a Kit, cancel: &'a Path },
     /// A draft check has no lease and reserves stdout for the verdict.
     Draft {
         cancel: &'a Path,
@@ -144,11 +178,18 @@ pub fn ran(
     let executable = Path::new(program)
         .file_name()
         .and_then(|name| name.to_str());
+    if launch.claude(executable) {
+        // Claude's `git fsmonitor--daemon`, started to show what each command changed, can
+        // outlive it and hold hundreds of megabytes.
+        command.env("CLAUDE_CODE_BASH_EDIT_DIFF", "0");
+    }
     let options = match args {
         [exec, options @ ..] if exec == "exec" && executable == Some("codex") => {
             let options_only = || options.iter().take_while(|arg| *arg != "--");
             command.arg(exec);
             match ends {
+                // Review sets both destinations explicitly, including for wrappers.
+                Ends::Review { .. } => {}
                 Ends::WithResult { .. } | Ends::Draft { .. } => {
                     if !options_only().any(|arg| {
                         arg.starts_with("-o")
@@ -213,7 +254,7 @@ pub fn ran(
             ..
         } => (lease_until, cancel),
         Ends::WithWrite { until, .. } => (Some(until), None),
-        Ends::Draft { cancel, .. } => (None, Some(cancel)),
+        Ends::Review { cancel, .. } | Ends::Draft { cancel, .. } => (None, Some(cancel)),
     };
     let cutoff = lease_until.map(|end| end.saturating_sub(LEFT));
     let mut session_id = None;
@@ -221,9 +262,7 @@ pub fn ran(
         if let Some(stream) = &mut stream {
             stream.read(line);
         }
-        if attempt.is_some() {
-            evidence.read(line);
-        }
+        evidence.read(line);
         if let Some(id) = session(line, ends) {
             session_id = Some(id);
         }
@@ -232,7 +271,7 @@ pub fn ran(
     let waited = child.wait(program, cutoff, cancel, DRAIN, |event| match event {
         HarnessOutput::Cutoff => cut = true,
         HarnessOutput::Bytes(bytes) => {
-            if !matches!(ends, Ends::Draft { .. })
+            if !matches!(ends, Ends::Draft { .. } | Ends::Review { .. })
                 && let Err(cause) = pass.send(bytes.to_vec())
             {
                 eprintln!("cm work: passing on the worker's stdout: {cause}");
@@ -264,6 +303,7 @@ pub fn ran(
     if let Some(stream) = stream {
         stream.finish();
     }
+    let used_tokens = evidence.used_tokens;
     let attempt_id = attempt.map(|start| {
         start.finish(attempt::Status::Terminal {
             outcome: attempt::Outcome::from(waited.as_ref().map(|(status, _)| status)),
@@ -282,6 +322,7 @@ pub fn ran(
         meter: last,
         session_id,
         last_line: line,
+        used_tokens,
     })
 }
 
@@ -342,7 +383,9 @@ fn session(line: &[u8], ends: Ends<'_>) -> Option<String> {
 
     let line = whole::<Line>(std::str::from_utf8(line).ok()?).ok()?;
     match line.r#type.as_deref() {
-        Some("thread.started") if matches!(ends, Ends::Draft { .. }) => line.thread_id,
+        Some("thread.started") if matches!(ends, Ends::Draft { .. } | Ends::Review { .. }) => {
+            line.thread_id
+        }
         _ => line.session_id,
     }
 }
@@ -393,6 +436,7 @@ mod tests {
             status: Ran::Exited(ExitStatus::from_raw(0)),
             meter: None,
             session_id: None,
+            used_tokens: false,
             last_line: format!("{raw}\r\n").into_bytes(),
         };
         assert_eq!(run.codex_refusal(), Some(raw.as_str()));
@@ -416,6 +460,34 @@ mod tests {
         assert_eq!(run.codex_refusal(), None);
         run.status = Ran::Cancelled;
         assert_eq!(run.codex_refusal(), None);
+    }
+
+    #[test]
+    fn incomplete_runs_cannot_refuse_an_account() {
+        let mut run = Run {
+            attempt_id: None,
+            status: Ran::Exited(ExitStatus::from_raw(256)),
+            meter: None,
+            session_id: None,
+            used_tokens: false,
+            last_line:
+                json!({"type":"turn.failed","error":{"message":"You've hit your usage limit"}})
+                    .to_string()
+                    .into_bytes(),
+        };
+        assert!(run.usage_refusal("codex").is_some());
+        assert!(run.usage_refusal("claude:blue").is_none());
+        for status in [
+            Ran::Cancelled,
+            Ran::Exited(ExitStatus::from_raw(libc::SIGTERM)),
+            Ran::Cut {
+                cutoff: 1,
+                program: "codex".into(),
+            },
+        ] {
+            run.status = status;
+            assert!(run.usage_refusal("codex").is_none());
+        }
     }
 
     #[test]
@@ -509,9 +581,10 @@ pub fn schema(kind: CardKind) -> serde_json::Value {
         CardKind::Bug => (
             serde_json::json!({
                 "result": {"type": ["string", "null"], "enum": ["resume", "replace", "none", null]},
+                "reason": text("With resume or replace, why, in one line: it is what the next reader of the card's history gets. Null with none or an ask."),
                 "ask": text("A question only a person can answer, in place of a result. Null with a result."),
             }),
-            &["result", "ask"],
+            &["result", "reason", "ask"],
         ),
         // No worker of this cm takes a check card: the claim's intake gives it back before a
         // schema is written. The arm is here only to keep the match total.
@@ -549,12 +622,12 @@ struct Worked {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Judged {
-    verdict: VerdictWord,
-    findings: Vec<FindingBody>,
+pub(crate) struct Judged {
+    pub(crate) verdict: VerdictWord,
+    pub(crate) findings: Vec<FindingBody>,
     // Require the key even when null. Serde otherwise defaults a missing Option to None.
     #[serde(deserialize_with = "Option::deserialize")]
-    blocked: Option<String>,
+    pub(crate) blocked: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -565,11 +638,12 @@ enum Word {
     None,
 }
 
-/// A bug card's result: exactly one of the two.
+/// A bug card's result: exactly one of `result` and `ask`, and `reason` with a remedy.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Remedied {
     result: Option<Word>,
+    reason: Option<String>,
     ask: Option<String>,
 }
 
@@ -589,7 +663,8 @@ pub enum Outcome {
         verdict: VerdictWord,
         findings: Vec<FindingBody>,
     },
-    Result(Option<RemedyWord>),
+    /// A bug card's decision, or none for a lane's bug card.
+    Result(Option<Decision>),
 }
 
 /// Step 6: `.cm/result.json` as this kind of card's schema has it. A file that is missing,
@@ -627,13 +702,27 @@ pub fn said(dir: &Path, kind: CardKind) -> Outcome {
             Err(e) => unmatched(e),
         },
         CardKind::Bug => match crate::strict::from_slice(&text) {
-            Ok(Remedied { result, ask }) => match (result, ask) {
-                (Some(Word::Resume), None) => Outcome::Result(Some(RemedyWord::Resume)),
-                (Some(Word::Replace), None) => Outcome::Result(Some(RemedyWord::Replace)),
-                (Some(Word::None), None) => Outcome::Result(None),
-                (None, Some(ask)) => Outcome::Ask(ask),
-                _ => neither("result and ask"),
-            },
+            Ok(Remedied {
+                result,
+                reason,
+                ask,
+            }) => {
+                let decided = |word: RemedyWord| match reason.as_deref().and_then(Reason::reported)
+                {
+                    Some(reason) => Outcome::Result(Some(Decision { word, reason })),
+                    None => Outcome::Invalid(format!(
+                        "{RESULT} has {word} and no reason: say why in one line under \"reason\""
+                    )),
+                };
+                match (result, ask) {
+                    (Some(Word::Resume), None) => decided(RemedyWord::Resume),
+                    (Some(Word::Replace), None) => decided(RemedyWord::Replace),
+                    // The API takes no reason with these, so one given is left out.
+                    (Some(Word::None), None) => Outcome::Result(None),
+                    (None, Some(ask)) => Outcome::Ask(ask),
+                    _ => neither("result and ask"),
+                }
+            }
             Err(e) => unmatched(e),
         },
         // Unreachable in practice: the claim's intake gives a check claim back.

@@ -5,7 +5,8 @@
 //! `release-preview` artifact is `preview-<run>.json`, else `preview.json`; its `semver-floor`
 //! is `floor-<run>.json`, and without one the run has none; with `floor-<run>.error` its
 //! download fails with that text. A read whose answer file has a `.slow` file beside it, naming
-//! seconds, is answered that much later.
+//! seconds, is answered that much later. While `silent` exists no read is answered, as when
+//! `gh` cannot connect.
 
 use super::*;
 
@@ -40,6 +41,10 @@ case "$1 $2" in
         esac
         shift
     done
+    if [ "$name" = ci-floor ]; then
+        cp "$d/ci-floor-$run.json" "$to/ci-floor.json"
+        exit $?
+    fi
     if [ "$name" = semver-floor ]; then
         if [ -f "$d/floor-$run.error" ]; then
             cat "$d/floor-$run.error" >&2
@@ -59,11 +64,20 @@ case "$1 $2" in
 "api graphql")
     page=""
     for a in "$@"; do
-        case "$a" in cursor=*) page="-${a#cursor=}" ;; esac
+        case "$a" in
+        cursor=*) page="-${a#cursor=}" ;;
+        owner=*) owner="${a#owner=}" ;;
+        name=*) name="${a#name=}" ;;
+        esac
     done
-    cat "$d/graphql$page.json"
+    cat "$d/graphql-$owner-$name$page.json"
     exit 0 ;;
 "api "*)
+    if [ -f "$d/silent" ]; then
+        echo "error connecting to api.example.net" >&2
+        echo "check your internet connection or https://status.example.net" >&2
+        exit 1
+    fi
     f="$d/$(printf '%s' "$2" | tr -c 'A-Za-z0-9.-' '_').json"
     if [ -f "${f%.json}.slow" ]; then
         sleep "$(cat "${f%.json}.slow")"
@@ -120,7 +134,8 @@ fn line(commits: &[(String, &str)], below: &str) -> Vec<Value> {
         .map(|(i, (oid, branch))| {
             let parent = commits.get(i + 1).map_or(below, |(p, _)| p.as_str());
             let number = u64::from_str_radix(&oid[32..], 16).unwrap();
-            json!({"oid": oid, "parents": {"nodes": [{"oid": parent}]},
+            json!({"oid": oid, "message": format!("Merge {branch}"),
+                "parents": {"nodes": [{"oid": parent}]},
                 "associatedPullRequests": {"nodes": [{"number": number, "headRefName": branch,
                     "baseRefName": "main", "mergeCommit": {"oid": oid}}]}})
         })
@@ -254,12 +269,28 @@ impl Forge {
 
     /// A page of main's history, with the first parent of the newest release's commit.
     fn history(&self, page: &str, tag_parent: &str, nodes: Vec<Value>, next: Option<&str>) {
+        self.history_for(REPO, page, tag_parent, nodes, next);
+    }
+
+    fn history_for(
+        &self,
+        repo: &str,
+        page: &str,
+        tag_parent: &str,
+        nodes: Vec<Value>,
+        next: Option<&str>,
+    ) {
         let body = json!({"data": {"repository": {
             "tag": {"parents": {"nodes": [{"oid": tag_parent}]}},
             "main": {"target": {"history": {
                 "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
                 "nodes": nodes}}}}}});
-        fs::write(self.0.join(format!("graphql{page}.json")), body.to_string()).unwrap();
+        let repo = repo.replace('/', "-");
+        fs::write(
+            self.0.join(format!("graphql-{repo}{page}.json")),
+            body.to_string(),
+        )
+        .unwrap();
     }
 
     /// The newest release, v0.122.0 and chart-1.4.0, tagged on `main` at `commit`.
@@ -281,7 +312,7 @@ fn configure_with(rig: &Rig, every: u32, webhook: &str) {
     text.push_str(&rig.lane_settings("build", ""));
     text.push_str(&format!(
         r#"
-[release]
+[release.dekopon]
 repository = "{REPO}"
 every = {every}
 workflow = "release.yml"
@@ -317,12 +348,53 @@ fn serve_hook(rig: &Rig, lanes: Vec<Value>, refusals: usize) -> StandIn {
     api
 }
 
-/// At least `n` whole passes of a loop, then its log.
+/// A loop whose passes start 50 ms apart, or one after another when each takes longer.
+fn start(rig: &Rig, api: &StandIn) -> Runner {
+    let mut command = rig.cmd(api);
+    command.env("CM_TEST_EVERY_MS", "50");
+    rig.run_with(command, "1")
+}
+
+/// At least `n` whole passes of a loop, then its log. A pass that finds the turn `api` answers
+/// still open is not one of the `n`: the answer comes when it comes, not at the next pass.
 fn passes(rig: &Rig, api: &StandIn, n: usize) -> String {
+    let settings = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let answers = settings.contains(&format!("{}/webhooks/check", api.url));
+    let mut seen = requests(api, DEMAND).len();
+    let mut enough = seen + n + 1;
+    let runner = start(rig, api);
+    until(|| {
+        let now = requests(api, DEMAND).len();
+        if answers && turn_open(rig) {
+            enough += now - seen;
+        }
+        seen = now;
+        (seen >= enough).then_some(())
+    });
+    text(&runner.stop()).1
+}
+
+/// As `passes`, a real second from one pass to the next, as `--every 1` is in a release build:
+/// for a test of the time the passes take.
+fn whole_second_passes(rig: &Rig, api: &StandIn, n: usize) -> String {
     let before = requests(api, DEMAND).len();
     let runner = rig.run(api, "1");
     calls(api, DEMAND, before + n + 1);
     text(&runner.stop()).1
+}
+
+/// Whether `deploy.json` keeps a turn that was sent and whose answer no pass has read.
+fn turn_open(rig: &Rig) -> bool {
+    let Ok(kept) = fs::read(rig.path("state/cm/demo/deploy.json")) else {
+        return false;
+    };
+    let kept: Value = serde_json::from_slice(&kept).unwrap();
+    kept["releases"].as_object().is_some_and(|releases| {
+        releases.values().any(|release| {
+            let asked = &release["flight"]["stage"]["live"]["asked"];
+            asked["once"].is_object() || asked["again"].is_object()
+        })
+    })
 }
 
 fn release_lines(log: &str) -> Vec<&str> {
@@ -781,8 +853,10 @@ fn a_write_not_made_for_credentials_or_rate_is_made_again() {
 fn backdate(rig: &Rig, ago: u64) {
     let path = rig.path("state/cm/demo/release.json");
     let mut kept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    let at = kept["pending"]["at"].as_u64().unwrap();
-    kept["pending"]["at"] = json!(at - ago);
+    let at = kept["releases"]["dekopon"]["pending"]["at"]
+        .as_u64()
+        .unwrap();
+    kept["releases"]["dekopon"]["pending"]["at"] = json!(at - ago);
     fs::write(&path, kept.to_string()).unwrap();
 }
 
@@ -901,19 +975,24 @@ fn a_red_listed_job_names_the_other_jobs_that_did_not_pass() {
 fn a_preview_artifact_that_differs_from_what_was_asked_publishes_nothing() {
     for (chart, commit, why) in [
         (
-            "7.0.0",
+            json!("7.0.0"),
             sha(30),
             "uploaded chart_version \"7.0.0\", not 1.4.1".to_owned(),
         ),
         (
-            "1.4.1",
+            json!("1.4.1"),
             String::new(),
             "uploaded commit \"\", not a 40-character commit SHA".to_owned(),
         ),
         (
-            "1.4",
+            json!("1.4"),
             sha(30),
             "uploaded chart_version \"1.4\", not X.Y.Z".to_owned(),
+        ),
+        (
+            json!(42),
+            sha(30),
+            "uploaded chart_version \"42\", not X.Y.Z".to_owned(),
         ),
     ] {
         let rig = Rig::new();
@@ -1043,7 +1122,7 @@ fn no_webhook_file_logs_the_release_and_posts_nothing() {
 fn every_is_read_again_on_each_pass() {
     let (rig, _forge, head) = counted(7, &SIX);
     let api = serve(&rig, vec![]);
-    let runner = rig.run(&api, "1");
+    let runner = start(&rig, &api);
     let before = requests(&api, DEMAND).len();
     calls(&api, DEMAND, before + 2);
     assert_eq!(writes(&rig), Vec::<String>::new());
@@ -1053,6 +1132,76 @@ fn every_is_read_again_on_each_pass() {
     let log = text(&runner.stop()).1;
     has_line(&log, "6 of 7 card merges");
     assert_eq!(writes(&rig), vec![preview_dispatch(&head)]);
+}
+
+// Change the files at demand, after this pass has read them and renewed tokens.
+// Only the next pass sees the damage. Keep the same process through the repair.
+fn reload_after_damage(file: &str, broken: &str, diagnostic: &str) {
+    let (rig, _forge, head) = counted(7, &SIX);
+    let state = rig.basic(vec![]);
+    let settings = rig.path("settings.toml");
+    let valid = fs::read_to_string(&settings)
+        .unwrap()
+        .replace("every = 7", "every = 6");
+    let path = rig.path(file);
+    let damaged = if path == settings {
+        valid.replace("every = 6", broken)
+    } else {
+        broken.to_owned()
+    };
+    let token = rig.path("tokens/demo/build.jwt");
+    let demands = Cell::new(0);
+    let api = StandIn::start(move |req, _| {
+        if req.path == DEMAND {
+            demands.set(demands.get() + 1);
+            match demands.get() {
+                1 => {
+                    fs::remove_file(&token).unwrap();
+                    fs::write(&settings, &valid).unwrap();
+                    fs::write(&path, &damaged).unwrap();
+                }
+                2 => {
+                    assert!(token.exists(), "renewal was skipped");
+                    assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+                    if path == settings {
+                        fs::write(&settings, &valid).unwrap();
+                    } else {
+                        fs::remove_file(&path).unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+        state.answer(req)
+    });
+    let runner = start(&rig, &api);
+    calls(&api, DEMAND, 4);
+    let log = text(&runner.stop()).1;
+    has_line(&log, "6 of 7 card merges");
+    assert!(
+        log.contains(diagnostic) && !log.contains("private-value"),
+        "{log}"
+    );
+    // Only an unused journal allows the cut to proceed on the damaged pass.
+    let (before, _) = log.split_once("dispatched the preview").unwrap();
+    let expected_pass = if file.ends_with("deploy.json") { 2 } else { 3 };
+    assert_eq!(before.matches(PASS_LINE).count(), expected_pass, "{log}");
+    assert_eq!(writes(&rig), [preview_dispatch(&head)]);
+}
+
+#[test]
+fn reload_renews_and_recovers_from_invalid_release_settings() {
+    reload_after_damage("settings.toml", "every = 'private-value'", "invalid type");
+}
+
+#[test]
+fn reload_renews_and_recovers_from_broken_deploy_journal_without_a_deploy() {
+    reload_after_damage("state/cm/demo/deploy.json", "{", "deploy.json");
+}
+
+#[test]
+fn reload_renews_and_recovers_from_broken_release_journal() {
+    reload_after_damage("state/cm/demo/release.json", "{", "release.json");
 }
 
 /// Run 900 failed its first attempt on attest; once re-run, its own read shows attempt 2 in
@@ -1431,8 +1580,12 @@ fn a_newer_preview_of_the_same_source_does_not_end_a_publish_the_loop_sent() {
 
 /// What `release.json` keeps.
 fn kept(rig: &Rig) -> Value {
-    let text = fs::read_to_string(rig.path("state/cm/demo/release.json")).unwrap();
-    serde_json::from_str(&text).unwrap()
+    journal(rig, "release")["dekopon"].take()
+}
+
+fn journal(rig: &Rig, file: &str) -> Value {
+    let text = fs::read_to_string(rig.path(&format!("state/cm/demo/{file}.json"))).unwrap();
+    serde_json::from_str::<Value>(&text).unwrap()["releases"].take()
 }
 
 #[test]
@@ -1570,7 +1723,7 @@ fn major_from_1_0(refusals: usize) -> (Rig, Forge, String, PathBuf, StandIn) {
     (rig, forge, head, owner_cards, api)
 }
 
-const OWNER_CARD: &str = "release-after-1.4.0-is-major";
+const OWNER_CARD: &str = "release-dekopon-after-1.4.0-is-major";
 
 #[test]
 fn a_major_floor_from_1_0_cuts_nothing_and_files_one_owner_card() {
@@ -1585,6 +1738,8 @@ fn a_major_floor_from_1_0_cuts_nothing_and_files_one_owner_card() {
         &rig.path("ledger/origin.git"),
         &["show", &format!("main:cards/{card}.md")],
     );
+    let header = format!("+++\nname = \"cmrn:demo:card/{card}\"\nrelies_on = []\n");
+    assert!(file.starts_with(&header), "{file}");
     assert!(file.contains("classes = [\"owner-question\"]"), "{file}");
     assert!(file.contains(&head) && file.contains("v1.4.0"), "{file}");
     has_line(
@@ -1682,5 +1837,309 @@ fn a_refused_floor_download_is_read_again_not_taken_as_missing() {
     assert_eq!(writes(&rig), vec![dispatch_of(&head, "0.122.1")]);
 }
 
+const OTHER: &str = "example-org/other";
+
+fn pair(rig: &Rig, second: &str, cards: Option<&Path>) {
+    let first = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    let (base, _) = first.split_once("[release.dekopon]").unwrap();
+    let owner = cards
+        .map(|p| format!("owner_cards = {p:?}"))
+        .unwrap_or_default();
+    rig.settings(&format!(
+        r#"{base}
+[release.cm]
+repository = "{REPO}"
+workflow = "release.yml"
+tag_prefix = "cm-"
+every = 6
+card_prefix = "card/"
+jobs = ["build"]
+{owner}
+
+[release.cm-ci]
+repository = "{second}"
+workflow = "ci.yml"
+tag_prefix = "cm-ci-"
+floor = "ci-floor"
+every = 5
+card_prefix = "card/"
+jobs = ["build"]
+{owner}
+"#
+    ));
+}
+
+fn pair_tags(forge: &Forge, second: &str, version: &str, ci_version: &str, ci_tag: &str) {
+    // The forge's prefix search for cm- also returns cm-ci-.
+    forge.tags(
+        "cm-",
+        &[
+            (&format!("cm-{version}"), &sha(10)),
+            (&format!("cm-ci-{ci_version}"), ci_tag),
+        ],
+    );
+    forge.answer(&format!("repos/{second}/git/matching-refs/tags/cm-ci-"),
+        json!([[{"ref":format!("refs/tags/cm-ci-{ci_version}"),"object":{"sha":ci_tag,"type":"commit"}}]]));
+    forge.answer(
+        &format!(
+            "repos/{second}/actions/workflows/ci.yml/runs?event=workflow_dispatch&per_page=50"
+        ),
+        json!({"workflow_runs":[]}),
+    );
+}
+
+fn ci_floor(forge: &Forge, second: &str, head: &str, bump: &str) {
+    forge.answer(
+        &format!("repos/{second}/actions/runs?head_sha={head}&per_page=100"),
+        json!({"workflow_runs":[run(900, "CI", Some("success"), 1)]}),
+    );
+    fs::write(
+        forge.0.join("ci-floor-900.json"),
+        json!({"bump": bump}).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn independent_counts_and_floors_in_one_or_two_repositories() {
+    for second in [REPO, OTHER] {
+        let (rig, forge, head) = counted(6, &SIX);
+        pair(&rig, second, None);
+        let base = if second == REPO { 102 } else { 202 };
+        let ci_tag = sha(base);
+        pair_tags(&forge, second, "0.1.2", "0.4.2", &ci_tag);
+        if second == OTHER {
+            forge.history_for(
+                OTHER,
+                "",
+                &sha(201),
+                line(&merges(202, &SIX[..3]), &ci_tag),
+                None,
+            );
+        }
+        forge.ci(&head, &[run(900, "CI", Some("success"), 1)]);
+        forge.floor(900, "patch");
+        let api = serve(&rig, vec![]);
+        let log = passes(&rig, &api, 1);
+        let count = if second == REPO { 4 } else { 3 };
+        has_line(
+            &log,
+            &format!("{second}: {count} of 5 card merges since cm-ci-0.4.2"),
+        );
+        let first = format!(
+            "workflow run release.yml -R {REPO} --ref main -f sha={head} -f version=0.1.3 -f publish_commit="
+        );
+        assert_eq!(writes(&rig).as_slice(), std::slice::from_ref(&first));
+        let flight = journal(&rig, "release")["cm"].clone();
+
+        let next = sha(base + 5);
+        forge.history_for(
+            second,
+            "",
+            &sha(base - 1),
+            line(&merges(base, &SIX[..5]), &ci_tag),
+            None,
+        );
+        ci_floor(&forge, second, &next, "minor");
+        let log = passes(&rig, &api, 2);
+        has_line(&log, "ci-floor of CI run 900 says minor");
+        assert_eq!(
+            writes(&rig),
+            [
+                first,
+                format!(
+                    "workflow run ci.yml -R {second} --ref main -f sha={next} -f version=0.5.0 -f publish_commit="
+                )
+            ]
+        );
+        let state = journal(&rig, "release");
+        assert_eq!(state["cm"], flight);
+        assert_eq!(state["cm"]["flight"]["source"], head);
+        assert_eq!(state["cm-ci"]["flight"]["source"], next);
+        assert_eq!(state["cm-ci"]["flight"]["version"], "0.5.0");
+        assert_eq!(state["cm-ci"]["flight"]["basis"]["bump"], "minor");
+
+        // Finish both attempts. Each preview names its own source as the commit
+        // to tag, and its publish must use that commit and only that workflow.
+        let cuts = [
+            (REPO, "release.yml", "cm-", "0.1.3", &head, 801),
+            (second, "ci.yml", "cm-ci-", "0.5.0", &next, 811),
+        ];
+        let mut expected = writes(&rig);
+        let published = forge.after().after();
+        for (repo, workflow, prefix, version, source, id) in cuts {
+            let path = format!(
+                "repos/{repo}/actions/workflows/{workflow}/runs?event=workflow_dispatch&per_page=50"
+            );
+            let preview = run(
+                id,
+                &format!("{version} preview {source}"),
+                Some("success"),
+                1,
+            );
+            forge.answer(&path, json!({"workflow_runs":[preview]}));
+            forge.answer(
+                &format!("preview-{id}"),
+                json!({"version":version,"source":source,"commit":source}),
+            );
+            expected.push(format!(
+                "workflow run {workflow} -R {repo} --ref main -f sha={source} -f version={version} -f publish_commit={source}"
+            ));
+            let tag = format!("{prefix}{version}");
+            let publish = run(
+                id + 1,
+                &format!("{version} publish {source}"),
+                Some("success"),
+                1,
+            );
+            published.answer(&path, json!({"workflow_runs":[publish, preview]}));
+            published.answer(&format!("repos/{repo}/git/matching-refs/tags/{prefix}"),
+                json!([[{"ref":format!("refs/tags/{tag}"),"object":{"sha":source,"type":"commit"}}]]));
+            published.answer(
+                &format!("repos/{repo}/actions/runs?branch={tag}&per_page=100"),
+                json!({"workflow_runs":[run(id + 2, "build", Some("success"), 1)]}),
+            );
+            published.answer(
+                &format!("repos/{repo}/actions/runs/{}/jobs?per_page=100", id + 2),
+                json!([{"jobs":[{"name":"build","conclusion":"success"}]}]),
+            );
+        }
+        let log = passes(&rig, &api, 2);
+        let state = journal(&rig, "release");
+        assert_eq!(
+            state["cm"]["ended"][0]["tags"],
+            json!(["cm-0.1.3"]),
+            "{log}"
+        );
+        assert_eq!(
+            state["cm-ci"]["ended"][0]["tags"],
+            json!(["cm-ci-0.5.0"]),
+            "{log}"
+        );
+        assert_eq!(writes(&rig), expected);
+    }
+}
+
+#[test]
+fn equal_major_versions_file_distinct_cards_in_one_or_two_repositories() {
+    for second in [REPO, OTHER] {
+        let (rig, forge, head, cards, api) = major_from_1_0(0);
+        pair(&rig, second, Some(&cards));
+        pair_tags(&forge, second, "1.4.0", "1.4.0", &sha(10));
+        if second == OTHER {
+            forge.history_for(OTHER, "", &sha(9), line(&merges(100, &SIX), &sha(10)), None);
+        }
+        ci_floor(&forge, second, &head, "major");
+        passes(&rig, &api, 2);
+        let state = journal(&rig, "release");
+        for name in ["cm", "cm-ci"] {
+            let id = format!("release-{name}-after-1.4.0-is-major");
+            assert_eq!(state[name]["held"]["card"], id);
+            assert_eq!(
+                requests(&api, &format!("/v1/epochs/demo/cards/{id}")).len(),
+                1
+            );
+        }
+        assert!(writes(&rig).is_empty());
+    }
+}
+
+#[test]
+fn chartless_cut_sends_and_checks_only_the_core_tag_and_never_deploys() {
+    let (rig, forge, head) = counted(6, &SIX);
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replace("chart_tag_prefix = \"chart-\"", ""));
+    let commit = sha(30);
+    let preview = forge.after();
+    preview.runs(&[preview_run(801, &head, Some("success"))]);
+    fs::write(
+        preview.0.join("preview.json"),
+        json!({"version":"0.123.0", "source":head, "commit":commit}).to_string(),
+    )
+    .unwrap();
+    let published = preview.after();
+    published.runs(&[
+        preview_run(801, &head, Some("success")),
+        publish_run(802, &head, Some("success")),
+    ]);
+    published.tags("v", &[("v0.123.0", &commit)]);
+    published.tag_runs("v0.123.0", &[run(900, "build", Some("success"), 1)]);
+    published.jobs(
+        900,
+        &[
+            ("attest", Some("success")),
+            ("publish-image", Some("success")),
+        ],
+    );
+    published.history(
+        "",
+        &head,
+        line(&[(head.clone(), "card/demo/a")], &sha(105)),
+        None,
+    );
+    let api = serve(&rig, vec![]);
+    let log = passes(&rig, &api, 4);
+    has_line(&log, &format!("released v0.123.0 from {head}"));
+    let dispatch = format!(
+        "workflow run release.yml -R {REPO} --ref main -f sha={head} -f version=0.123.0 -f publish_commit="
+    );
+    assert_eq!(
+        writes(&rig),
+        [dispatch.clone(), format!("{dispatch}{commit}")]
+    );
+    assert_eq!(kept(&rig)["ended"][0]["tags"], json!(["v0.123.0"]));
+    let calls = fs::read_to_string(rig.path("home/gh-calls")).unwrap();
+    assert!(
+        !calls.contains("chart") && !calls.contains("/releases/tags/"),
+        "{calls}"
+    );
+    assert!(!rig.path("state/cm/demo/deploy.json").exists());
+}
+
+fn boot_error(rig: &Rig, api: &StandIn) -> String {
+    let before = api.requests().len();
+    let out = start(rig, api).output();
+    assert!(!out.status.success());
+    assert_eq!(before, api.requests().len());
+    text(&out).1
+}
+
+#[test]
+fn boot_refuses_bare_release_bad_names_and_all_shared_selectors() {
+    let (rig, _, _) = counted(6, &SIX);
+    let api = serve(&rig, vec![]);
+    let text = fs::read_to_string(rig.path("settings.toml")).unwrap();
+    rig.settings(&text.replace("[release.dekopon]", "[release]"));
+    let why = boot_error(&rig, &api);
+    assert!(
+        why.contains("[release]") && why.contains("[release.<name>]"),
+        "{why}"
+    );
+    for name in ["Bad", "a_b", "a.b", ""] {
+        rig.settings(&text.replace("[release.dekopon]", &format!("[release.'{name}']")));
+        let why = boot_error(&rig, &api);
+        assert!(why.contains("invalid release name"), "{why}");
+    }
+    let (_, rest) = text.split_once("[release.dekopon]").unwrap();
+    rig.settings(&format!(
+        "{text}\n[release.another-2]{}",
+        rest.replace(REPO, &REPO.to_ascii_uppercase())
+    ));
+    let why = boot_error(&rig, &api);
+    for field in ["workflow", "tag_prefix", "chart_tag_prefix", "floor"] {
+        assert!(
+            why.contains(&format!(
+                "[release.another-2] and [release.dekopon] share {field}"
+            )),
+            "{why}"
+        );
+    }
+    assert!(writes(&rig).is_empty());
+}
+
 #[path = "deploy.rs"]
 mod deploy;
+#[path = "release_paths.rs"]
+mod release_paths;
+#[path = "stuck.rs"]
+mod stuck;

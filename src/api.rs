@@ -274,6 +274,27 @@ pub async fn call<T: Serialize>(
     }
 }
 
+/// The body of `path`'s answer as the API sent it, without a token, for a read that must
+/// outlive the document this cm was built from.
+pub async fn raw(operation: &'static str, path: &str) -> Result<Vec<u8>, Error> {
+    let client = client(None)?;
+    let url = format!("{}{path}", client.baseurl());
+    let unreachable = |e: reqwest::Error| Error::Unreachable(e.without_url().to_string());
+    let answer = (client.client().get(url).send().await).map_err(unreachable)?;
+    let status = answer.status();
+    let body = answer.bytes().await.map_err(unreachable)?;
+    if status.is_server_error() {
+        return Err(Error::Unavailable(format!("{operation}: status {status}")));
+    }
+    if !status.is_success() {
+        return Err(Error::BadReply {
+            operation,
+            why: format!("status {status}"),
+        });
+    }
+    Ok(body.to_vec())
+}
+
 /// Sends the same call again while the API gives no answer or a 5xx, for up to the
 /// [`patience`]. `attempt` builds the call afresh each time, so a token renewed meanwhile
 /// is the one sent.
@@ -283,6 +304,15 @@ where
     Fut: Future<Output = Result<T, Error>>,
 {
     patiently_with(attempt, || {}).await
+}
+
+/// [`patiently`] for up to `patience` instead. With none, the call is sent once.
+pub(crate) async fn within<T, F, Fut>(patience: Duration, attempt: F) -> Result<T, Error>
+where
+    F: FnMut() -> Result<Fut, Error>,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    resending(patience, attempt, || {}, &tracing::Span::none()).await
 }
 
 /// Observe an unanswered attempt before retrying. A refusal on the retry only
@@ -301,6 +331,19 @@ where
 /// A start checks other workers before its first send. Scope the retry notice
 /// independently so that check need not run under the start's span.
 pub(crate) async fn retrying<T, F, Fut>(
+    attempt: F,
+    on_retry: impl FnMut(),
+    retry_span: &tracing::Span,
+) -> Result<T, Error>
+where
+    F: FnMut() -> Result<Fut, Error>,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    resending(patience(), attempt, on_retry, retry_span).await
+}
+
+async fn resending<T, F, Fut>(
+    patience: Duration,
     mut attempt: F,
     mut on_retry: impl FnMut(),
     retry_span: &tracing::Span,
@@ -309,7 +352,7 @@ where
     F: FnMut() -> Result<Fut, Error>,
     Fut: Future<Output = Result<T, Error>>,
 {
-    let (start, patience) = (tokio::time::Instant::now(), patience());
+    let start = tokio::time::Instant::now();
     let mut wait = Duration::from_secs(1);
     loop {
         match attempt()?.await {

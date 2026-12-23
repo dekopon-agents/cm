@@ -1,14 +1,14 @@
-//! The plan, run, read and admin commands: each one call, or for `epoch apply` three
-//! steps, on the generated client.
+//! The plan, run, read and admin commands on the generated client.
 
 mod first;
+mod header;
+pub mod ideas;
 mod moves;
-mod neighbours;
+mod trail;
 mod why;
 pub use first::first;
+pub(crate) use header::{Header, unfit};
 pub use moves::{Move, limbo};
-pub(crate) use neighbours::Header;
-pub use neighbours::{Alone, Check, alone};
 pub use why::why;
 
 use std::path::Path;
@@ -18,7 +18,9 @@ use crate::api::{self, Client, types};
 use crate::error::Error;
 use crate::git;
 use crate::id::{Id, same};
+use crate::reason::{Flag, Reason};
 use crate::tokens::Token;
+use header::Unheaded;
 use types::StateWord;
 
 /// A client holding the token kept for `name` in the epoch's folder, read now.
@@ -50,16 +52,17 @@ impl From<Dependents> for types::DependentsWord {
     }
 }
 
-/// `epoch apply`: reads the table as `HEAD` holds it, once `origin/main` holds `HEAD`,
-/// never from the disk; registers every recipe file the table names, at the commit that
-/// last changed it, so a re-run sends a revision the store already holds and adds no row;
-/// accepts the first revision of a name with none accepted, and never moves a mark;
-/// then applies the table.
+/// `epoch apply`: reads the table as `HEAD` holds it, once `origin/main` holds `HEAD` and
+/// still has that table, never from the disk; registers every recipe file the table names,
+/// at the commit that last changed it, so a re-run sends a revision the store already holds
+/// and adds no row; accepts the first revision of a name with none accepted, and never moves
+/// a mark; then says which lanes the table adds and drops, and applies it.
 pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
     let (root, path) = git::locate(file)?;
-    let head = git::published(&root, "HEAD")?;
+    let git::Published { commit: head, tip } = git::published_at_tip(&root, "HEAD")?;
     let table = git::revision(&root, &path, &head)?;
+    as_main_has_it(&root, &path, &table, &tip)?;
     let lanes = crate::lanes::parse(&table.text, &format!("{path} at {head}"))?;
     let mut recipes = Vec::new();
     for recipe in &lanes.recipes {
@@ -93,6 +96,7 @@ pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
         }));
     }
     let admin = with(epoch, "admin")?;
+    say_lane_changes(epoch, &lanes.body).await;
     let started = call!(admin, apply_epoch, epoch.as_str(), &lanes.body)?;
     let out =
         serde_json::json!({"epoch": started.epoch, "lanes": started.lanes, "recipes": recipes});
@@ -105,6 +109,58 @@ pub async fn apply(ctx: &Ctx, file: &Path) -> Result<(), Error> {
             recipes.len()
         )
     })
+}
+
+/// Refuses a table that is not the one main holds at `tip`: an older one would drop a lane
+/// added since, and a dropped lane's name can't come back in the epoch.
+fn as_main_has_it(
+    root: &Path,
+    path: &str,
+    table: &types::FileBody,
+    tip: &git::Oid,
+) -> Result<(), Error> {
+    let head = &table.commit;
+    let why = match git::revision(root, path, tip) {
+        Ok(main) if main.hash == table.hash => return Ok(()),
+        Ok(_) => {
+            format!("{path} at HEAD, {head}, is not the table origin/main holds now, at {tip}")
+        }
+        Err(why) => format!("origin/main has no table to match {path} at HEAD, {head}: {why}"),
+    };
+    Err(Error::Input(format!(
+        "{why}. Nothing was sent: pull origin/main, then apply again"
+    )))
+}
+
+/// Prints the lanes `table` adds to the epoch and the lanes it drops, one a line. The API
+/// judges the table, so a failed read is said and stops nothing; an epoch the API doesn't
+/// know has no lanes to compare.
+async fn say_lane_changes(epoch: &Id, table: &types::LanesBody) {
+    let read = async { call!(with(epoch, "read")?, get_board, epoch.as_str(), None) };
+    let board = match read.await {
+        Ok(board) => board,
+        Err(error) if crate::line::no_such_epoch(&error) => return,
+        Err(error) => {
+            eprintln!(
+                "cm: can't compare the table with epoch {epoch}'s lanes, and sends it all the same: {error}"
+            );
+            return;
+        }
+    };
+    let new: Vec<&str> = table.lanes.iter().map(|r| r.head().name.as_str()).collect();
+    let now: Vec<&str> = board.lanes.iter().map(|l| l.lane.as_str()).collect();
+    for lane in missing(&new, &now) {
+        eprintln!("cm: the table adds lane {lane}");
+    }
+    for lane in missing(&now, &new) {
+        eprintln!("cm: the table drops lane {lane}");
+    }
+}
+
+/// The names in `from` that `other` lacks.
+fn missing<'a>(from: &[&'a str], other: &[&str]) -> Vec<&'a str> {
+    let lacks = |name: &&str| !other.iter().any(|o| same(o, name));
+    from.iter().copied().filter(lacks).collect()
 }
 
 /// An accept sent again, with the same body, while the API gives no answer: a store
@@ -133,26 +189,17 @@ pub async fn prune(ctx: &Ctx) -> Result<(), Error> {
     ctx.answer(&call!(with(epoch, "admin")?, prune_epoch, epoch.as_str())?)
 }
 
-pub async fn register_idea(ctx: &Ctx, idea: Id, file: &Path, at: &str) -> Result<(), Error> {
-    let body = git::registered(file, at)?;
-    let plan = with(ctx.epoch()?, "plan")?;
-    ctx.answer(&call!(plan, register_idea, idea.as_str(), &body)?)
-}
-
-/// A card's registration: first the live cards of its repository beside it, and a stop
-/// while a planned one is unanswered, by its `relies_on` or by `alone`; then its file pushed,
-/// or read at `at`; then the card created.
+/// A card's registration: first its line's refusals counted, then its file's header checked,
+/// then the file pushed, or read at `at`, then the card created.
 pub async fn create_card(
     ctx: &Ctx,
     card: Id,
     lane: &Id,
     file: &Path,
     at: Option<&str>,
-    alone: &[Alone],
 ) -> Result<(), Error> {
     let epoch = ctx.epoch()?;
-    // The line first, before the neighbours: a line refused twice registers nothing, and its
-    // stop card is filed.
+    // A line refused twice registers nothing, and its stop card is filed.
     crate::line::check(crate::line::New {
         card: &card,
         lane,
@@ -161,53 +208,24 @@ pub async fn create_card(
         under: None,
     })
     .await?;
-    // The clients next: without a plan or a read token, nothing is pushed.
+    // The client next: without a plan token, nothing is pushed.
     let plan = with(epoch, "plan")?;
-    let read = with(epoch, "read")?;
-    // Read once: the bytes checked here are the bytes pushed.
-    let source = match at {
-        Some(at) => Source::Registered(git::registered(file, at)?),
-        None => {
-            let draft = git::Draft::read(file)?;
-            // Fetched now, so the files the neighbours pin can be read.
-            git::main_tip(draft.root())?;
-            Source::Draft(draft)
+    let file = match at {
+        Some(at) => {
+            let body = git::registered(file, at)?;
+            check_header(epoch, &card, &body.path, &body.text)?;
+            body
         }
-    };
-    let (root, path, text) = match &source {
-        Source::Registered(body) => (git::locate(file)?.0, body.path.clone(), body.text.as_str()),
-        Source::Draft(draft) => (
-            draft.root().to_path_buf(),
-            draft.path().to_owned(),
-            draft.text(),
-        ),
-    };
-    let beside = neighbours::check(
-        epoch,
-        &read,
-        card.clone(),
-        lane,
-        file,
-        &root,
-        &path,
-        text,
-        alone,
-    )
-    .await?;
-    if beside.stops() {
-        return Err(Error::Neighbours(Box::new(beside)));
-    }
-    // Both groups in full, before anything is pushed or registered.
-    if let Some(listing) = beside.listing() {
-        eprintln!("{listing}");
-    }
-    let note = beside.note();
-    let file = match source {
-        Source::Registered(body) => body,
-        Source::Draft(draft) => git::publish(&draft, note.as_deref())?,
+        None => {
+            // Read once: the bytes checked here are the bytes pushed.
+            let draft = git::Draft::read(file)?;
+            check_header(epoch, &card, draft.path(), draft.text())?;
+            git::publish(&draft)?
+        }
     };
     let body = types::CardBody {
         file,
+        follows: None,
         lane: lane.to_string(),
     };
     ctx.answer(&call!(
@@ -219,10 +237,24 @@ pub async fn create_card(
     )?)
 }
 
-/// Where a new card's file comes from: a commit main holds (`--at`), or the checkout.
-enum Source {
-    Registered(types::FileBody),
-    Draft(git::Draft),
+/// Refuses a new card's file whose header can't be read or names another card, before it is on
+/// main, where cm never changes it. A file with no header, or a header with no name, is the
+/// API's to judge.
+fn check_header(epoch: &Id, card: &Id, path: &str, text: &str) -> Result<(), Error> {
+    let why = match Header::read(text) {
+        Err(Unheaded::Missing) => return Ok(()),
+        Err(why) => why.to_string(),
+        Ok(header) => {
+            let own = format!("cmrn:{epoch}:card/{card}");
+            match header.name.and_then(|name| header::misnamed(&name, &own)) {
+                Some(why) => why,
+                None => return Ok(()),
+            }
+        }
+    };
+    Err(Error::Input(format!(
+        "{path}: {why}: nothing was pushed or registered"
+    )))
 }
 
 pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error> {
@@ -234,21 +266,40 @@ pub(crate) async fn view(epoch: &Id, card: &Id) -> Result<types::CardView, Error
     )
 }
 
-/// An edit sends the card's count of edits and the lineage it read them in.
-pub async fn edit(ctx: &Ctx, card: &Id, lane: Option<Id>, swap: Option<Id>) -> Result<(), Error> {
+enum Edit {
+    Lane(Id, Reason),
+    Swap(Id),
+}
+
+/// An edit sends the card's count of edits and the lineage it read them in, and a lane move
+/// why.
+pub async fn edit(
+    ctx: &Ctx,
+    card: &Id,
+    lane: Option<Id>,
+    swap: Option<Id>,
+    reason: Option<String>,
+) -> Result<(), Error> {
+    let edit = match (lane, swap, reason) {
+        (Some(lane), None, reason) => Edit::Lane(lane, Reason::given(Flag::Reason, reason)?),
+        (None, Some(other), None) => Edit::Swap(other),
+        (Some(_), Some(_), _) | (None, _, _) => {
+            return Err(Error::Input(
+                "give --lane with --reason, or --swap alone".to_owned(),
+            ));
+        }
+    };
     let epoch = ctx.epoch()?;
     let seen = view(epoch, card).await?;
-    let body = match (lane, swap) {
-        (Some(lane), None) => types::EditBody::ToLane(types::EditBodyToLane {
+    let body = match edit {
+        Edit::Lane(lane, reason) => types::EditBody::ToLane(types::EditBodyToLane {
             change: types::EditBodyToLaneChange::Lane,
             edits: seen.detail.edits,
             lane: lane.to_string(),
             lineage: seen.lineage,
+            reason: reason.into_text(),
         }),
-        (None, Some(other)) => swap_with(&seen, other.as_str()),
-        (Some(_), Some(_)) | (None, None) => {
-            return Err(Error::Input("give one of --lane and --swap".to_owned()));
-        }
+        Edit::Swap(other) => swap_with(&seen, other.as_str()),
     };
     ctx.answer(&call!(
         with(epoch, "plan")?,
@@ -269,8 +320,15 @@ fn swap_with(seen: &types::CardView, other: &str) -> types::EditBody {
     })
 }
 
-/// A re-pin names the commit the card is moved from, as its view shows it.
-pub async fn repin(ctx: &Ctx, card: &Id, file: &Path, at: &str) -> Result<(), Error> {
+/// A re-pin names the commit the card is moved from, as its view shows it, and why.
+pub async fn repin(
+    ctx: &Ctx,
+    card: &Id,
+    file: &Path,
+    at: &str,
+    reason: Option<String>,
+) -> Result<(), Error> {
+    let reason = Reason::given(Flag::Reason, reason)?;
     let epoch = ctx.epoch()?;
     let seen = view(epoch, card).await?;
     let types::RoleView::WorkView(work) = &seen.detail.role else {
@@ -290,6 +348,7 @@ pub async fn repin(ctx: &Ctx, card: &Id, file: &Path, at: &str) -> Result<(), Er
     let body = types::RepinBody {
         file: git::registered(file, at)?,
         from,
+        reason: reason.into_text(),
     };
     ctx.answer(&call!(
         with(epoch, "plan")?,
@@ -537,7 +596,7 @@ pub async fn note(ctx: &Ctx, card: &Id, note: String, name: &Id) -> Result<(), E
         add_card_note,
         epoch.as_str(),
         card.as_str(),
-        &types::NoteBody { note }
+        &types::CardNoteBody { answer: None, note }
     )?)
 }
 
@@ -568,6 +627,7 @@ pub async fn show_card(ctx: &Ctx, card: &Id) -> Result<(), Error> {
             text.push_str(&format!(", waits on {}", waits.join(", ")));
         }
         text.push_str(&behind(&line.stale));
+        text.push_str(&trail::plain(&seen));
         text.push_str(&format!("\n{} events in its history", seen.history.len()));
         // Only history gives both kinds of note a sequence, even within one second.
         let mut notes = Vec::new();
@@ -986,8 +1046,11 @@ pub async fn force(ctx: &Ctx, args: ForceArgs) -> Result<(), Error> {
 
 /// Sent once, never again by cm itself: a restore sent again after work resumed would roll
 /// that work back again.
-pub async fn restore(ctx: &Ctx, copy: String) -> Result<(), Error> {
-    let body = types::RestoreBody { copy };
+pub async fn restore(ctx: &Ctx, copy: String, reason: Option<String>) -> Result<(), Error> {
+    let body = types::RestoreBody {
+        copy,
+        reason: Reason::given(Flag::Reason, reason)?.into_text(),
+    };
     ctx.answer(&call!(with(ctx.epoch()?, "admin")?, restore, &body)?)
 }
 

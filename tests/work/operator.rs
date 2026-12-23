@@ -2997,3 +2997,142 @@ fn attempts_preserve_mixed_claude_keys_and_one_meter() {
     assert_eq!(spend["total"], json!({"runs":1,"cost_usd":0.3,"unknown":0}));
     assert_eq!(api.requests()[2].json()["usage"]["input_tokens"], 8);
 }
+
+#[test]
+fn five_hour_hold_precedes_both_manual_starts_and_direct_claims() {
+    for (settings, script, detail) in common::five_hour_cases() {
+        let op = Operator::new(false, FILES);
+        let api = work_api(op.claim());
+        op.gauge("codex", None, &script);
+        if let Some(settings) = settings {
+            op.settings_prefix(settings);
+        }
+        for direct in [false, true] {
+            let mut cmd = op.work(&api);
+            cmd.arg("--worktree").arg(&op.work);
+            if settings.is_some() {
+                cmd.arg("--settings")
+                    .arg(op.path("config/cm/settings.toml"));
+            }
+            if direct {
+                cmd.args(["--launch", "recorded", "--", "codex", "-"]);
+            }
+            let out = cmd.output().unwrap();
+            let err = text(&out).1;
+            assert!(!out.status.success() && err.contains(&detail), "{err}");
+            assert!(!err.contains("weekly gauge"), "{err}");
+            assert!(api.requests().is_empty());
+        }
+    }
+}
+
+#[test]
+fn manual_reserves_require_an_explicit_settings_file() {
+    let op = Operator::new(false, FILES);
+    op.settings_prefix("[reserve]\ncodex = { weekly = 0 }");
+    op.gauge("codex", None, &weekly(95, None));
+    let api = work_api(op.claim());
+    let out = op.work(&api).output().unwrap();
+    assert!(text(&out).1.contains("ceiling 95%"), "{:?}", text(&out));
+    assert!(api.requests().is_empty());
+    let out = op
+        .work(&api)
+        .arg("--settings")
+        .arg(op.path("config/cm/settings.toml"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(api.requests()[0].path.ends_with("/starts"));
+}
+
+#[test]
+fn a_manual_start_takes_the_second_listed_account_while_the_first_is_held() {
+    let op = Operator::new(false, FILES);
+    let first = op.claude();
+    let second = op.path(".claude-second");
+    std::fs::create_dir(&second).unwrap();
+    let path = op.path("config/cm/settings.toml");
+    let settings = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("profile = 'testing'", "profiles = ['testing', 'second']");
+    std::fs::write(&path, settings).unwrap();
+    tool(
+        &op.path("bin"),
+        "codexbar",
+        r#"
+printf '%s\n' "${CLAUDE_CONFIG_DIR##*/}" >> "$HOME/gauge-calls"
+cat "$HOME/used${CLAUDE_CONFIG_DIR##*/}"
+"#,
+    );
+    tool(
+        &op.path("bin"),
+        "harness",
+        &format!("printf '%s' \"$CLAUDE_CONFIG_DIR\" > \"$HOME/ran\"\n{ASK}"),
+    );
+    let used = |profile: &str, five_hour: u32, weekly: u32| {
+        let reading = json!([{"usage": {
+            "primary": {"windowMinutes": 300, "usedPercent": five_hour},
+            "secondary": {"usedPercent": weekly}
+        }}]);
+        std::fs::write(
+            op.path(&format!("used.claude-{profile}")),
+            reading.to_string(),
+        )
+        .unwrap();
+    };
+    // A held first account, then one with room again, for a new launch and a recorded one.
+    for (weekly, expected, reads) in [
+        (90, &second, ".claude-testing\n.claude-second\n"),
+        (89, &first, ".claude-testing\n"),
+    ] {
+        used("testing", 0, weekly);
+        used("second", 0, 0);
+        for recorded in [false, true] {
+            let _ = std::fs::remove_file(op.path("gauge-calls"));
+            let api = work_api(op.claim());
+            let otlp = common::telemetry::collector();
+            let mut cm = op.work(&api);
+            cm.env("OTEL_EXPORTER_OTLP_ENDPOINT", &otlp.url)
+                .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json");
+            cm.arg("--settings").arg(&path);
+            if recorded {
+                cm.args(["--launch", &format!("recorded-{weekly}")]);
+            }
+            let out = cm.output().unwrap();
+            assert!(out.status.success(), "{:?}", text(&out));
+            let ran = std::fs::read_to_string(op.path("ran")).unwrap();
+            assert_eq!(ran, expected.to_str().unwrap());
+            let calls = std::fs::read_to_string(op.path("gauge-calls")).unwrap();
+            assert_eq!(calls, reads);
+            use common::telemetry::{attribute, named, spans};
+            let all = spans(&otlp, "/v1/traces", "Human decision needed");
+            let account = expected.file_name().unwrap().to_str().unwrap();
+            let account = account.replace(".claude-", "claude:");
+            for name in ["cm.start", "cm.claim", "cm.worker"] {
+                if recorded && name == "cm.start" {
+                    continue;
+                }
+                let span = named(&all, name);
+                assert_eq!(
+                    attribute(span, "cm.account")["stringValue"],
+                    account,
+                    "{name}"
+                );
+            }
+        }
+    }
+    used("testing", 0, 95);
+    used("second", 100, 0);
+    let api = work_api(op.claim());
+    let out = op.work(&api).arg("--settings").arg(&path).output().unwrap();
+    let err = text(&out).1;
+    assert!(!out.status.success(), "{err}");
+    for said in [
+        "claude:testing held (95% weekly",
+        "claude:second held (100% 5-hour",
+        "claude:testing is held by the weekly gauge, claude:second is held by the 5-hour gauge",
+    ] {
+        assert!(err.contains(said), "{said}: {err}");
+    }
+    assert!(api.requests().is_empty());
+}

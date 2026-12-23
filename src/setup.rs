@@ -1,4 +1,4 @@
-//! The setup outcome of one launch, published by cm before handing control to the harness.
+//! The setup outcome of one launch. A reader can still report that it checked nothing.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,6 +24,10 @@ pub(crate) enum Stage {
 pub(crate) enum Outcome {
     Unclaimed,
     Ready,
+    Reading,
+    Blocked {
+        reason: String,
+    },
     /// A named ship released its gate without pausing the whole lane.
     NoQueue {
         reason: String,
@@ -178,6 +182,23 @@ pub(crate) fn publish(path: Option<&Path>, outcome: &Outcome) {
     if let Err(error) = write(path, outcome) {
         crate::run::logging::diagnostic!("cm: could not record worktree setup: {error}");
     }
+}
+
+// A killed writer can leave a private temporary file, never a partial observation.
+pub(crate) fn prepared(
+    root: &Path,
+    record: &impl Serialize,
+) -> Result<tempfile::NamedTempFile, Error> {
+    let bytes = serde_json::to_vec(record).map_err(|e| Error::Input(e.to_string()))?;
+    prepared_bytes(root, &bytes)
+}
+
+pub(crate) fn prepared_bytes(root: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, Error> {
+    let mut temp = tempfile::NamedTempFile::new_in(root).map_err(|e| Error::io(root, e))?;
+    temp.write_all(bytes)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|e| Error::io(root, e))?;
+    Ok(temp)
 }
 
 pub(crate) fn write(path: &Path, record: &impl Serialize) -> Result<(), Error> {

@@ -114,7 +114,17 @@ class CIPolicy
     manifest = package == "cm" ? "Cargo.toml" : "cm-ci/Cargo.toml"
     match = /\A#{Regexp.escape(package)}-([0-9]+\.[0-9]+\.[0-9]+)\z/.match(tag)
     match && commit?(sha) && checkout.is_a?(Hash) && checkout["sha"] == sha &&
-      checkout["merge_base_with_main"] == sha && checkout[manifest] == match[1]
+      (checkout["merge_base_with_main"] == sha || (package == "cm" && version_commit?(checkout))) &&
+      checkout[manifest] == match[1]
+  end
+
+  # One commit on top of main that changes only cm's version, as dispatch-release.yml makes it.
+  def version_commit?(checkout)
+    parents = checkout["parents"]
+    files = checkout["changed_files"]
+    parents.is_a?(Array) && parents.size == 1 && commit?(parents.first) &&
+      checkout["merge_base_with_main"] == parents.first &&
+      files.is_a?(Array) && (files - %w[Cargo.toml Cargo.lock]).empty?
   end
 
   def costs(saved)
